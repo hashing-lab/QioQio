@@ -1,0 +1,48 @@
+# Codex 0.171.0 local-capture result (BLOCKED for transparent POST)
+
+Test setup:
+  codex exec --ignore-user-config --ephemeral --skip-git-repo-check
+  isolated CODEX_HOME with a test-only auth.json dummy key
+  mitmdump --mode local:codex --set allow_hosts='api.openai.com:443|chatgpt.com:443'
+  addon scope disabled for this diagnostic (llm_require_process_scope=false)
+
+Observed extension log (debug stream, selected lines):
+  2026-11-20 17:18:18.223 ... Handling new flow: ProcessInfo(pid: 73751,
+      path: Optional("/opt/homebrew/Caskroom/codex/0.171.0/bin/codex"))
+  2026-11-20 17:18:18.224 ... Intercepting...
+  2026-11-20 17:18:18.231 ... Handling new flow: ProcessInfo(pid: 73751,
+      path: Optional("/opt/homebrew/Caskroom/codex/0.171.0/bin/codex"))
+  2026-11-20 17:18:18.232 ... Intercepting...
+
+The two captured flows are the Codex WebSocket upgrade attempts.  The addon
+refused them deliberately with HTTP 426 so Codex would fall back to HTTP SSE:
+
+  {"event":"websocket_refused","protocol":"openai_responses",
+   "host":"api.openai.com","path":"/v1/responses","method":"GET",
+   "pid":73751,"process":"codex","capture_mode":"local"}
+
+After the 426, Codex logged:
+  WARN codex_core::client: falling back to HTTP
+  ... url: https://api.openai.com/v1/responses ... auth error code: invalid_api_key
+
+Those HTTPS POSTs received real OpenAI 401 responses (cf-ray headers present),
+but produced:
+  - no addon capture record
+  - no gateway record
+  - no new "Handling new flow" entry for the codex PID
+
+Conclusion:
+  Transparent local capture of Codex's HTTPS POST was NOT verified.  The POSTs
+  did not appear as new flows in the extension.  This is consistent with reuse
+  of an already-established connection or a helper/background process, but the
+  exact socket owner was not conclusively identified.  The MVP therefore does
+  not claim Codex transparent takeover.
+
+Working alternative:
+  Codex via explicit per-process proxy mode (HTTPS_PROXY -> our mitmproxy,
+  mitmproxy upstream -> Clash) PASSES, including a function_call/tool call and
+  the second multi-turn request.  See docs/evidence/04-codex-agent.txt.
+
+Note:
+  The requirement explicitly does not require migrating already-established
+  TLS long connections.  This result is reported as a limitation, not hidden.

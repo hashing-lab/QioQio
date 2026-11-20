@@ -1,0 +1,54 @@
+Endpoint-first routing / bypass / passthrough matrix
+Command: ./scripts/test_router_endpoint_matrix.sh
+
+=== unknown application -> known endpoints ===
+PASS: curl (unknown app) -> OpenAI Chat gateway
+PASS: curl (unknown app) -> Anthropic gateway
+
+=== known endpoint, unsupported path/method ===
+PASS: unsupported path passed through
+PASS: invalid JSON body passed through
+
+=== ordinary HTTPS passthrough ===
+PASS: GitHub through frontend (global bypass)
+
+=== application bypass ===
+PASS: application bypass_llm passed through
+
+=== endpoint path bypass ===
+PASS: endpoint path bypass passed through
+
+=== custom OpenAI-compatible endpoint ===
+PASS: custom endpoint -> gateway
+
+=== summary: PASS=8 FAIL=0 ===
+
+== frontend routing decisions (selected) ==
+{"decision": "gateway", "reason": "known_endpoint_mitm", "phase": "pre_tls", "host": "api.openai.com", "port": 443, "path": null, "method": null, "app": "curl", "request_modified": false, "endpoint_id": "openai-responses"}
+{"decision": "gateway", "reason": "known_endpoint_mitm", "phase": "pre_tls", "host": "api.anthropic.com", "port": 443, "path": null, "method": null, "app": "curl", "request_modified": false, "endpoint_id": "anthropic-messages"}
+{"decision": "gateway", "reason": "known_endpoint_mitm", "phase": "pre_tls", "host": "api.openai.com", "port": 443, "path": null, "method": null, "app": "curl", "request_modified": false, "endpoint_id": "openai-responses"}
+{"decision": "gateway", "reason": "known_endpoint_mitm", "phase": "pre_tls", "host": "api.openai.com", "port": 443, "path": null, "method": null, "app": "curl", "request_modified": false, "endpoint_id": "openai-responses"}
+{"decision": "passthrough", "reason": "global_bypass", "phase": "pre_tls", "host": "github.com", "port": 443, "path": null, "method": null, "app": "curl", "request_modified": false, "endpoint_id": ""}
+{"decision": "gateway", "reason": "known_endpoint_mitm", "phase": "pre_tls", "host": "api.openai.com", "port": 443, "path": null, "method": null, "app": "curl", "request_modified": false, "endpoint_id": "openai-responses"}
+{"decision": "passthrough", "reason": "application_bypass_llm", "phase": "pre_tls", "host": "api.openai.com", "port": 443, "path": null, "method": null, "app": "curl", "request_modified": false, "endpoint_id": ""}
+{"decision": "gateway", "reason": "known_endpoint_mitm", "phase": "pre_tls", "host": "api.openai.com", "port": 443, "path": null, "method": null, "app": "curl", "request_modified": false, "endpoint_id": "openai-responses"}
+{"decision": "gateway", "reason": "known_endpoint", "phase": "request", "host": "localtest.me", "port": 8080, "path": "/v1/chat/completions", "method": "POST", "app": "curl", "request_modified": true, "endpoint_id": "custom-matrix"}
+
+== addon routing decisions (selected) ==
+{"event": "routing_decision", "decision": "gateway", "reason": "known_endpoint", "host": "api.openai.com", "path": "/v1/chat/completions", "method": "POST", "application": "curl", "request_modified": true, "endpoint_id": "openai-chat", "status": null}
+{"event": "routing_decision", "decision": "gateway", "reason": "known_endpoint", "host": "api.anthropic.com", "path": "/v1/messages", "method": "POST", "application": "curl", "request_modified": true, "endpoint_id": "anthropic-messages", "status": null}
+{"event": "routing_decision", "decision": "passthrough", "reason": "unknown_endpoint", "host": "api.openai.com", "path": "/v1/models", "method": "POST", "application": "curl", "request_modified": false, "endpoint_id": "", "status": null}
+{"event": "passthrough_response", "decision": null, "reason": "unknown_endpoint", "host": "api.openai.com", "path": "/v1/models", "method": null, "application": "curl", "request_modified": false, "endpoint_id": null, "status": 404}
+{"event": "routing_decision", "decision": "gateway", "reason": "known_endpoint", "host": "api.openai.com", "path": "/v1/responses", "method": "POST", "application": "curl", "request_modified": true, "endpoint_id": "openai-responses", "status": null}
+{"event": "passthrough", "decision": "passthrough", "reason": "non_json_body", "host": "api.openai.com", "path": "/v1/responses", "method": "POST", "application": "curl", "request_modified": false, "endpoint_id": null, "status": null}
+{"event": "passthrough_response", "decision": null, "reason": "non_json_body", "host": "api.openai.com", "path": "/v1/responses", "method": null, "application": "curl", "request_modified": false, "endpoint_id": null, "status": 401}
+{"event": "routing_decision", "decision": "gateway", "reason": "known_endpoint", "host": "api.openai.com", "path": "/v1/chat/completions", "method": "POST", "application": "curl", "request_modified": true, "endpoint_id": "openai-chat", "status": null}
+{"event": "routing_decision", "decision": "passthrough", "reason": "endpoint_bypass", "host": "api.openai.com", "path": "/v1/chat/completions", "method": "POST", "application": "curl", "request_modified": false, "endpoint_id": "", "status": null}
+{"event": "passthrough_response", "decision": null, "reason": "endpoint_bypass", "host": "api.openai.com", "path": "/v1/chat/completions", "method": null, "application": "curl", "request_modified": false, "endpoint_id": null, "status": 401}
+{"event": "routing_decision", "decision": "gateway", "reason": "known_endpoint", "host": "localtest.me", "path": "/v1/chat/completions", "method": "POST", "application": "unknown", "request_modified": true, "endpoint_id": "custom-matrix", "status": null}
+
+== gateway requests ==
+{"protocol": "openai_chat", "host": "api.openai.com", "path": "/v1/chat/completions", "original_model": "gpt-4o-mini", "routed_model": "mock-fast", "reason": "manual_model_selection", "application": "curl", "endpoint_id": "openai-chat", "request_modified": true}
+{"protocol": "anthropic_messages", "host": "api.anthropic.com", "path": "/v1/messages", "original_model": "claude-3-5-sonnet-20241022", "routed_model": "mock-fast", "reason": "manual_model_selection", "application": "curl", "endpoint_id": "anthropic-messages", "request_modified": true}
+{"protocol": "openai_chat", "host": "api.openai.com", "path": "/v1/chat/completions", "original_model": "gpt-4o-mini", "routed_model": "mock-fast", "reason": "manual_model_selection", "application": "curl", "endpoint_id": "openai-chat", "request_modified": true}
+{"protocol": "openai_chat", "host": "localtest.me", "path": "/v1/chat/completions", "original_model": "gpt-4o-mini", "routed_model": "mock-fast", "reason": "manual_model_selection", "application": "unknown", "endpoint_id": "custom-matrix", "request_modified": true}

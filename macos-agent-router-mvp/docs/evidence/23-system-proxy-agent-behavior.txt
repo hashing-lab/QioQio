@@ -1,0 +1,33 @@
+Agent behavior with ONLY macOS System Proxy (no HTTPS_PROXY)
+
+== Codex 0.171.0 ==
+Observed: native WebSocket attempts timed out and Codex fell back to HTTP;
+the HTTP POST was captured through the System Proxy and mocked.
+CMD codex exec --ignore-user-config --ephemeral --skip-git-repo-check --sandbox read-only --model gpt-5 --output-last-message /var/folders/q9/kv1rgzmd33317h52wmx6fgzr0000gn/T/agent-router-codex-dx2_0b6y/last.txt Reply with exactly: AGENT_ROUTER_AGENT_OK
+[mock-strong] AGENT_ROUTER_MOCK_OK: this response was produced by the local agent-router mock gateway, not by the upstream provider. Original model=gpt-5; classified as complex; route_score=1.000; signals=long:20030,complex:prove,derive,reason,root cause,tools:9,model_hint:strong.
+Reply with exactly: AGENT_ROUTER_AGENT_OK
+2026-11-20T11:40:16.558920Z  WARN codex_core::responses_retry: stream disconnected - retrying sampling request (1/5 in 190ms)... turn_id=01a1f8c1-6be8-7c81-8ba6-a7211e4690e3 retries=1 max_retries=5 sampling_error=request timed out
+2026-11-20T11:40:31.760885Z  WARN codex_core::responses_retry: stream disconnected - retrying sampling request (2/5 in 390ms)... turn_id=01a1f8c1-6be8-7c81-8ba6-a7211e4690e3 retries=2 max_retries=5 sampling_error=request timed out
+2026-11-20T11:40:47.163125Z  WARN codex_core::responses_retry: stream disconnected - retrying sampling request (3/5 in 816ms)... turn_id=01a1f8c1-6be8-7c81-8ba6-a7211e4690e3 retries=3 max_retries=5 sampling_error=request timed out
+2026-11-20T11:41:02.989370Z  WARN codex_core::responses_retry: stream disconnected - retrying sampling request (4/5 in 1.455s)... turn_id=01a1f8c1-6be8-7c81-8ba6-a7211e4690e3 retries=4 max_retries=5 sampling_error=request timed out
+2026-11-20T11:41:19.452334Z  WARN codex_core::responses_retry: stream disconnected - retrying sampling request (5/5 in 3.433s)... turn_id=01a1f8c1-6be8-7c81-8ba6-a7211e4690e3 retries=5 max_retries=5 sampling_error=request timed out
+2026-11-20T11:41:37.893376Z  WARN codex_core::client: falling back to HTTP
+warning: Falling back from WebSockets to HTTPS transport. request timed out
+[mock-strong] AGENT_ROUTER_MOCK_OK: this response was produced by the local agent-router mock gateway, not by the upstream provider. Original model=gpt-5; classified as complex; route_score=1.000; signals=long:20030,complex:prove,derive,reason,root cause,tools:9,model_hint:strong.
+[mock-strong] AGENT_ROUTER_MOCK_OK: this response was produced by the local agent-router mock gateway, not by the upstream provider. Original model=gpt-5; classified as complex; route_score=1.000; signals=long:20030,complex:prove,derive,reason,root cause,tools:9,model_hint:strong.LAST_END
+
+frontend decisions for codex:
+{"ts":1795174784.828521,"event":"decision","phase":"pre_tls","decision":"gateway","reason":"known_endpoint_mitm","host":"chatgpt.com","port":443,"app":"codex","pid":88939,"launch_session_id":"","source":"socket_attribution","confidence":"best_effort","request_modified":false,"endpoint_id":"openai-codex-backend"}
+{"ts":1795174784.829977,"event":"decision","phase":"pre_tls","decision":"gateway","reason":"known_endpoint_mitm","host":"chatgpt.com","port":443,"app":"codex","pid":88939,"launch_session_id":"","source":"socket_attribution","confidence":"best_effort","request_modified":false,"endpoint_id":"openai-codex-backend"}
+{"ts":1795174786.556793,"event":"decision","phase":"pre_tls","decision":"gateway","reason":"known_endpoint_mitm","host":"chatgpt.com","port":443,"app":"codex","pid":88939,"launch_session_id":"","source":"socket_attribution","confidence":"best_effort","request_modified":false,"endpoint_id":"openai-codex-backend"}
+{"ts":1795174844.7064698,"event":"decision","phase":"pre_tls","decision":"passthrough","reason":"unknown_endpoint","host":"ab.chatgpt.com","port":443,"app":"codex","pid":88939,"launch_session_id":"","source":"socket_attribution","confidence":"best_effort","request_modified":false,"endpoint_id":""}
+{"ts":1795174897.948006,"event":"decision","phase":"pre_tls","decision":"gateway","reason":"known_endpoint_mitm","host":"api.openai.com","port":443,"app":"codex","pid":88939,"launch_session_id":"","source":"socket_attribution","confidence":"best_effort","request_modified":false,"endpoint_id":"openai-responses"}
+
+== Claude Code ==
+CMD claude --bare --no-session-persistence -p --output-format text --max-turns 1 --model sonnet Reply with exactly: AGENT_ROUTER_AGENT_OK
+EXIT 1
+Failed to authenticate. API Error: 403 Request not allowed
+frontend decisions for claude:
+
+Conclusion: system proxy alone is honored by Python/CFNetwork-style clients;
+Codex native WS connector and Claude Code Node client do not use it without env/extension.

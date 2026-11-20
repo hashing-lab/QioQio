@@ -1,0 +1,138 @@
+import {
+  ArrowUpRight,
+  EyeOff,
+  List,
+  Pencil,
+  Pin,
+  PinOff,
+  SlidersHorizontal,
+  UserPlus,
+} from "lucide-react";
+import type { Agent, Strategy } from "@/data/types";
+import type { MenuEntry } from "@/components/ui/menu";
+import { useQio, type Store } from "@/store/useQio";
+import {
+  agentRuleId,
+  agentStrategy,
+  actionLabel,
+  bypassAvailability,
+  defaultRule,
+  modelName,
+  UNKNOWN_ID,
+} from "@/lib/routing";
+
+/** One menu definition for both right-click and the ··· button. */
+export function buildAgentMenu(agent: Agent, s: Store): MenuEntry[] {
+  const current = agentStrategy(agent.id, s.rules);
+  const def = defaultRule(s.rules).action;
+  const set = (st: Strategy) => s.setAgentStrategy(agent.id, st);
+  const bp = bypassAvailability(agent, s.settings);
+  const isUnknown = agent.id === UNKNOWN_ID;
+  const routeHint =
+    current.kind === "route" ? actionLabel(current, s.models, s.providers) : undefined;
+  const providerName = (id: string) => s.providers.find((p) => p.id === id)?.name ?? id;
+
+  const modelEntries: MenuEntry[] = [
+    { type: "label", label: "最近使用" },
+    ...s.recentModels.map((mid): MenuEntry => {
+      const m = s.models.find((x) => x.id === mid);
+      const provider =
+        current.kind === "route" && m?.providers.includes(current.provider)
+          ? current.provider
+          : (m?.providers[0] ?? "openai");
+      const isCur = current.kind === "route" && current.model === mid;
+      return {
+        type: "item",
+        label: modelName(mid, s.models),
+        hint: providerName(provider) + (isCur ? " ✓" : ""),
+        onSelect: () =>
+          set({
+            kind: "route",
+            model: mid,
+            provider,
+            fallbackProvider: current.kind === "route" ? current.fallbackProvider : undefined,
+          }),
+      };
+    }),
+    { type: "separator" },
+    {
+      type: "item",
+      label: "选择其他模型与 Provider…",
+      icon: <SlidersHorizontal />,
+      onSelect: () => s.selectAgent(agent.id, true),
+    },
+  ];
+
+  const entries: MenuEntry[] = [
+    {
+      type: "radio",
+      label: "路由策略",
+      value: current.kind,
+      onChange: (v) => {
+        if (v === "inherit") set({ kind: "inherit" });
+        if (v === "keep") set({ kind: "keep" });
+        if (v === "passthrough") set({ kind: "passthrough" });
+        if (v === "bypass") set({ kind: "bypass" });
+      },
+      options: [
+        { value: "inherit", label: "继承默认", hint: actionLabel(def, s.models, s.providers) },
+        { value: "route", label: "指定模型", hint: routeHint, sub: modelEntries },
+        { value: "keep", label: "保持原模型" },
+        { value: "passthrough", label: "透传", hint: "不解密" },
+        {
+          value: "bypass",
+          label: "绕过 Gateway",
+          hint: bp.ok ? "不经过 Gateway" : "系统代理不支持",
+          disabled: !bp.ok,
+        },
+      ],
+    },
+    { type: "separator" },
+  ];
+  if (!isUnknown)
+    entries.push({
+      type: "item",
+      label: agent.pinned ? "取消置顶" : "置顶",
+      icon: agent.pinned ? <PinOff /> : <Pin />,
+      onSelect: () => s.togglePin(agent.id),
+      hint: "P",
+    });
+  entries.push(
+    {
+      type: "item",
+      label: "查看请求记录",
+      icon: <List />,
+      onSelect: () => s.showTraffic(agent.id),
+    },
+    {
+      type: "item",
+      label: current.kind === "inherit" ? "在路由规则中查看（默认规则）" : "在路由规则中查看",
+      icon: <ArrowUpRight />,
+      onSelect: () => s.showRule(current.kind === "inherit" ? "r-default" : agentRuleId(agent.id)),
+    },
+    { type: "separator" },
+  );
+  if (isUnknown)
+    entries.push({
+      type: "item",
+      label: "为未知进程创建 Agent…",
+      icon: <UserPlus />,
+      onSelect: () => useQio.setState({ page: "agents", agentsTab: "unknown" }),
+    });
+  else
+    entries.push(
+      {
+        type: "item",
+        label: "编辑 Agent…",
+        icon: <Pencil />,
+        onSelect: () => s.setEditAgent(agent.id),
+      },
+      {
+        type: "item",
+        label: "从 Dock 隐藏",
+        icon: <EyeOff />,
+        onSelect: () => s.setHidden(agent.id, true),
+      },
+    );
+  return entries;
+}

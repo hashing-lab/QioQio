@@ -1,0 +1,13 @@
+[package]
+name = "qioqio-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "qioqio 命令行入口（无 GUI 场景调试用）"
+
+[dependencies]
+qioqio-core.workspace = true
+qioqio-gateway.workspace = true
+
+[lints]
+workspace = true

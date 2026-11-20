@@ -1,0 +1,12 @@
+[package]
+name = "qioqio-capture"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "流量捕获：进程归属、请求元数据"
+
+[dependencies]
+qioqio-core.workspace = true
+
+[lints]
+workspace = true

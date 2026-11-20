@@ -1,0 +1,52 @@
+Regression after WebSocket integration
+======================================
+
+Both tests ran on 2026-11-20 after the Codex WS changes.
+
+--- ./scripts/test_curl_local.sh ---
+
+=== 1. curl HTTPS transparent capture, non-streaming (PID scope, endpoint unchanged) ===
+PASS: non-stream response carries mock route
+PASS: client received mock response body
+PASS: original model preserved in metadata
+
+=== 2. curl HTTPS transparent capture, SSE streaming ===
+PASS: SSE content type
+PASS: complex request routed to mock-strong
+PASS: SSE message_start
+PASS: SSE content_block_delta
+PASS: SSE message_stop
+PASS: SSE marker fragment
+PASS: SSE marker completion
+
+=== 3. non-target process is not captured ===
+PASS: non-target curl reached real API (401 with dummy key)
+PASS: non-target curl was not mocked
+
+=== 4. repeated start is idempotent ===
+PASS: second start did not spawn a duplicate
+
+=== 5. stop restores real connectivity ===
+PASS: after stop, real API is reachable again
+PASS: after stop, no mock interception
+
+=== 6. target process: DNS + non-LLM passthrough + LLM replacement ===
+PASS: non-LLM HTTPS still works
+PASS: LLM request captured
+PASS: LLM response replaced
+PASS: DNS resolution still works
+
+=== summary: PASS=19 FAIL=0 ===
+
+--- ./scripts/test_claude.sh ---
+=== Claude Code: transparent local capture, text/SSE ===
+PASS: Claude Code received the mock response (local capture, no endpoint change)
+CMD claude --bare --no-session-persistence -p --output-format text --max-turns 1 --model sonnet Reply with exactly: AGENT_ROUTER_AGENT_OK
+EXIT 0
+[mock-fast] AGENT_ROUTER_MOCK_OK: this response was produced by the local agent-router mock gateway, not by the upstream provider. Original model=claude-sonnet-5-5; classified as short/simple; route_score=0.100; signals=tools:3.
+
+=== Claude Code: tool call + multi-turn (local capture) ===
+PASS: Claude Code received the final mock response after executing the tool
+PASS: two LLM turns observed (tool_use then text)
+
+=== summary: PASS=3 FAIL=0 ===

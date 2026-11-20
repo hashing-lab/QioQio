@@ -1,0 +1,22 @@
+# Loopback flow is not delivered to NETransparentProxyProvider
+
+Target: curl http://127.0.0.1:18080/ (same PID that local capture targeted)
+Result: HTTP status 200
+
+mitmproxy flow log (no request flow should appear):
+```
+[17:48:24.459] Existing mitmproxy redirector app is up-to-date.
+[17:48:24.460] Loading script /Volumes/data/git/qioqio/macos-agent-router-mvp/addons/llm_interceptor.py
+[17:48:24.461] Initializing macOS proxy ...
+[17:48:24.462] Starting redirector app...
+[17:48:24.464] agent-router: loaded (mode=local, gateway=http://127.0.0.1:8787, pids=[], paths=[])
+[17:48:24.492] Redirector app exited successfully.
+[17:48:24.492] Waiting for control channel...
+[17:48:24.540] Control channel connected.
+[17:48:24.541] macOS proxy successfully initialized.
+[17:48:24.541] Local redirector started.
+```
+
+Conclusion: the local HTTP server received the request directly; no HTTPFlow
+appeared in mitmproxy.  This is why Clash system-proxy traffic at
+127.0.0.1:7890 is not visible to transparent local capture.

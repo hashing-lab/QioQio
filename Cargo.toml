@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/*",
+    "app/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["qioqio contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.dependencies]
+# 内部 crate：统一从这里引用，保证版本一致
+qioqio-core = { path = "crates/qioqio-core" }
+qioqio-capture = { path = "crates/qioqio-capture" }
+qioqio-gateway = { path = "crates/qioqio-gateway" }
+
+# 外部依赖：版本收敛在 workspace 层，子 crate 用 `xx.workspace = true`
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+lto = "thin"
+strip = true

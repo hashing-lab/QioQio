@@ -1,0 +1,41 @@
+macOS System Proxy takeover/restore — automated test
+Command: ./scripts/test_router_system_proxy.sh --yes
+
+snapshot HTTP 127.0.0.1 7890
+PASS: takeover started
+PASS: System Proxy points at the frontend (18080)
+PASS: LLM through macOS system proxy was mocked
+PASS: ordinary HTTPS through system proxy works
+PASS: restore completed
+PASS: original proxy snapshot verified
+
+=== summary: PASS=6 FAIL=0 ===
+original restored: True
+
+== original snapshot ==
+capturedAt 2026-11-20T12:09:44Z
+active {'HTTPEnable': 1, 'HTTPProxy': '127.0.0.1', 'HTTPPort': 7890, 'HTTPSEnable': 1, 'HTTPSProxy': '127.0.0.1', 'HTTPSPort': 7890, 'SOCKSEnable': 1, 'SOCKSProxy': '127.0.0.1', 'SOCKSPort': 7890, 'ProxyAutoConfigEnable': 0, 'ProxyAutoDiscoveryEnable': 0}
+service USB 10/100/1000 LAN {'HTTPEnable': 1, 'HTTPProxy': '127.0.0.1', 'HTTPPort': 7890, 'HTTPSEnable': 1, 'HTTPSProxy': '127.0.0.1', 'HTTPSPort': 7890, 'SOCKSEnable': 1, 'SOCKSPort': 7890, 'ProxyAutoConfigEnable': 0, 'ProxyAutoDiscoveryEnable': 0}
+service Tailscale {'HTTPEnable': 1, 'HTTPProxy': '127.0.0.1', 'HTTPPort': 7890, 'HTTPSEnable': 1, 'HTTPSProxy': '127.0.0.1', 'HTTPSPort': 7890, 'SOCKSEnable': 1, 'SOCKSPort': 7890, 'ProxyAutoConfigEnable': 0, 'ProxyAutoDiscoveryEnable': 0}
+service Thunderbolt Bridge {'HTTPEnable': 1, 'HTTPProxy': '127.0.0.1', 'HTTPPort': 7890, 'HTTPSEnable': 1, 'HTTPSProxy': '127.0.0.1', 'HTTPSPort': 7890, 'SOCKSEnable': 1, 'SOCKSPort': 7890, 'ProxyAutoConfigEnable': 0, 'ProxyAutoDiscoveryEnable': 0}
+service AX88179A {'HTTPEnable': 1, 'HTTPProxy': '127.0.0.1', 'HTTPPort': 7890, 'HTTPSEnable': 1, 'HTTPSProxy': '127.0.0.1', 'HTTPSPort': 7890, 'SOCKSEnable': 1, 'SOCKSPort': 7890, 'ProxyAutoConfigEnable': 0, 'ProxyAutoDiscoveryEnable': 0}
+service Ethernet Adapter (en3) {'HTTPEnable': None, 'HTTPProxy': None, 'HTTPPort': None, 'HTTPSEnable': None, 'HTTPSProxy': None, 'HTTPSPort': None, 'SOCKSEnable': None, 'SOCKSPort': None, 'ProxyAutoConfigEnable': None, 'ProxyAutoDiscoveryEnable': None}
+service Wi-Fi {'HTTPEnable': 1, 'HTTPProxy': '127.0.0.1', 'HTTPPort': 7890, 'HTTPSEnable': 1, 'HTTPSProxy': '127.0.0.1', 'HTTPSPort': 7890, 'SOCKSEnable': 1, 'SOCKSPort': 7890, 'ProxyAutoConfigEnable': 0, 'ProxyAutoDiscoveryEnable': 0}
+service iPhone USB {'HTTPEnable': 1, 'HTTPProxy': '127.0.0.1', 'HTTPPort': 7890, 'HTTPSEnable': 1, 'HTTPSProxy': '127.0.0.1', 'HTTPSPort': 7890, 'SOCKSEnable': 1, 'SOCKSPort': 7890, 'ProxyAutoConfigEnable': 0, 'ProxyAutoDiscoveryEnable': 0}
+service Ethernet Adapter (en4) {'HTTPEnable': None, 'HTTPProxy': None, 'HTTPPort': None, 'HTTPSEnable': None, 'HTTPSProxy': None, 'HTTPSPort': None, 'SOCKSEnable': None, 'SOCKSPort': None, 'ProxyAutoConfigEnable': None, 'ProxyAutoDiscoveryEnable': None}
+
+== restore result ==
+{
+  "event": "restore",
+  "recovered": false,
+  "reason": "no_active_journal",
+  "phase": "restored"
+}
+
+== current active proxy after test ==
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1

@@ -1,0 +1,19 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Frontend
+node_modules/
+app/dist/
+
+# Tauri 生成物
+app/src-tauri/target/
+app/src-tauri/gen/schemas/
+
+# macOS
+.DS_Store
+
+# 环境与日志
+.env
+.env.*
+*.log

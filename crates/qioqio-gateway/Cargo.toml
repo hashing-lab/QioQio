@@ -1,0 +1,12 @@
+[package]
+name = "qioqio-gateway"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "本地网关：路由、上游管理、协议适配"
+
+[dependencies]
+qioqio-core.workspace = true
+
+[lints]
+workspace = true

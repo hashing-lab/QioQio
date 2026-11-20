@@ -1,0 +1,38 @@
+Process Discovery and Console Launch Session evidence
+
+== launch test output ==
+launchSessionId=launch-20261120-195831-266eb0
+PASS: unknown agent reached the gateway through its launch proxy
+PASS: launch session associated with discovered application
+PASS: gateway log carries launchSessionId
+
+=== summary: PASS=3 FAIL=0 ===
+
+== launch session record ==
+{
+  "launchSessionId": "launch-20261120-201318-56bba5",
+  "rootPid": 96050,
+  "processStartTime": 1795176798.0,
+  "executablePath": "/opt/homebrew/Cellar/python@3.15/3.15.2/Frameworks/Python.framework/Versions/3.15/bin/python3.15",
+  "signingIdentifier": "python3-555549442ef290c61c3c322ea55131231fb9972c",
+  "proxyPort": 52517,
+  "frontendPid": 96049,
+  "status": "exited",
+  "exitCode": 0,
+  "source": "console_launch",
+  "confidence": "authoritative",
+  "descendants": []
+}
+
+== discovery record ==
+{"ts": 1795176798.3305721, "applicationId": "app-f2ac6ba8f7ab5850", "stableKey": "launch:/opt/homebrew/Cellar/python@3.15/3.15.2/Frameworks/Python.framework/Versions/3.15/bin/python3.15:unknown-agent", "name": "unknown-agent", "executablePath": "/opt/homebrew/Cellar/python@3.15/3.15.2/Frameworks/Python.framework/Versions/3.15/bin/python3.15", "bundleId": null, "signingIdentifier": "python3-555549442ef290c61c3c322ea55131231fb9972c", "pid": 96050, "processStartTime": 1795176798.0, "launchSessionId": "launch-20261120-201318-56bba5", "source": "console_launch", "confidence": "authoritative", "endpoint": "api.openai.com", "policy": "inherit", "nameSeen": "unknown-agent"}
+
+== frontend launch decision ==
+{"ts":1795176798.2761369,"event":"ready","listen":"127.0.0.1:52517","mitm":"127.0.0.1:19901","upstream":"http://127.0.0.1:7890","launch_session_id":"launch-20261120-201318-56bba5","token":true}
+{"ts":1795176798.331039,"event":"decision","phase":"pre_tls","decision":"gateway","reason":"known_endpoint_mitm","host":"api.openai.com","port":443,"app":"unknown-agent","pid":96050,"launch_session_id":"launch-20261120-201318-56bba5","source":"console_launch","confidence":"authoritative","request_modified":false,"endpoint_id":"openai-responses"}
+
+== gateway request metadata ==
+{"event": "request", "application": "unknown-agent", "application_source": "console_launch", "application_confidence": "authoritative", "launch_session_id": "launch-20261120-201318-56bba5", "endpoint_id": "openai-chat", "host": "api.openai.com", "path": "/v1/chat/completions", "request_modified": true}
+
+== socket attribution pytest ==
+...                                                                      [100%]
