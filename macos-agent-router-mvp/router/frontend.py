@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
+import hmac
 import json
 import os
 import select
@@ -29,10 +31,11 @@ import socketserver
 import sys
 import threading
 import time
-from dataclasses import dataclass
+import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 from router.config import (
     discovery_log_file,
@@ -48,6 +51,7 @@ from router.discovery import DiscoveryStore
 from router.endpoints import EndpointRegistry
 from router.policy import AppIdentity, BypassPolicy, Decision
 from router.process_info import ProcessAttributor
+from router.upstream import UpstreamManager
 
 MAX_HEAD = 64 * 1024
 SOCKET_TIMEOUT = 15.0
@@ -106,11 +110,42 @@ def _host_port(target: str, default_port: int = 443) -> tuple[str, int]:
         host = target[1:end]
         rest = target[end + 1 :]
         port = int(rest[1:]) if rest.startswith(":") and rest[1:] else default_port
-        return host, port
-    if ":" in target:
+    elif ":" in target:
         host, port_text = target.rsplit(":", 1)
-        return host, int(port_text)
-    return target, default_port
+        if not port_text:
+            raise ValueError("empty port in authority")
+        port = int(port_text)
+    else:
+        host, port = target, default_port
+    _validate_authority(host, port)
+    return host, port
+
+
+def _validate_authority(host: str, port: int) -> None:
+    """Reject malformed or dangerous CONNECT/absolute-form authorities.
+
+    Stage 2 (docs/implementation/03 stage task B): the CONNECT target must be
+    a sane host/port pair before any tunnel is opened.  Loop recursion (the
+    proxy targeting its own listen/MITM ports) is rejected per request in
+    ``FrontendRuntime.is_forbidden_local_target``.
+    """
+
+    if not host:
+        raise ValueError("empty host in authority")
+    if len(host) > 253:
+        raise ValueError("host too long")
+    for char in host:
+        if char.isspace() or ord(char) < 0x21 or ord(char) > 0x7E:
+            raise ValueError("invalid character in host")
+    if any(ch in host for ch in "/?#@"):
+        raise ValueError("invalid character in host")
+    if not 1 <= port <= 65535:
+        raise ValueError(f"port outside 1-65535: {port}")
+
+
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.lower().rstrip(".").strip("[]")
+    return normalized in ("localhost", "::1") or normalized.startswith("127.")
 
 
 @dataclass
@@ -130,6 +165,19 @@ class FrontendConfig:
     launch_name: str = ""
     launch_root_pid: int | None = None
     launch_registry_file: str = ""
+    # Per-session secret (stage 3, task B): when set, flows on this dedicated
+    # entry must present it (Proxy-Authorization) to keep authoritative
+    # attribution; wrong credentials are refused with 407.
+    session_secret_file: str = ""
+    # Other QioQio service ports (gateway/control/socks).  The upstream must
+    # never collide with them, and CONNECT targets pointing at them are
+    # treated as proxy-loop attempts (stage 2 task E).
+    reserved_ports: tuple[int, ...] = field(default_factory=tuple)
+
+    def local_service_ports(self) -> set[int]:
+        ports = {self.listen_port, self.mitm_port}
+        ports.update(self.reserved_ports)
+        return ports
 
 
 class FrontendRuntime:
@@ -146,21 +194,76 @@ class FrontendRuntime:
         except OSError:
             self.token = ""
         self.log_path = Path(config.log_file) if config.log_file else log_path("frontend.jsonl")
+        self.session_secret = ""
+        if config.session_secret_file:
+            try:
+                self.session_secret = (
+                    Path(config.session_secret_file).read_text(encoding="utf-8").strip()
+                )
+            except OSError as exc:
+                # A launch entry that promised a per-session secret must not
+                # silently degrade to "unconfigured ⇒ authoritative": that is
+                # exactly the port-borrowing scenario the secret exists to
+                # prevent (launch.py:15-18).  Refuse to serve the entry.
+                raise ValueError(
+                    f"session-secret file unreadable ({config.session_secret_file}): {exc}"
+                ) from exc
         self._log_lock = threading.Lock()
         self._stop = threading.Event()
         self._upstream_parts = urlsplit(config.upstream) if config.upstream else None
-        if self._upstream_parts is not None and self._upstream_parts.scheme not in ("http", ""):
-            raise ValueError("upstream must be an http:// proxy URL")
+        # Stage 2 task E: the upstream must be explicit (http://, socks5://,
+        # direct:// or empty).  The frontend never resolves "auto"/"system" on
+        # its own and never consults the macOS system proxy; implicit upstream
+        # discovery lives in orchestrator._resolve_upstream, which passes an
+        # explicit URL.  A silent "auto" treated as direct would mask
+        # configuration errors, so it is rejected here.
+        self.upstream_scheme = ""
+        if self._upstream_parts is not None:
+            scheme = (self._upstream_parts.scheme or "").lower()
+            if scheme in ("", "direct"):
+                if self._upstream_parts.hostname or self._upstream_parts.path not in ("", "/", None):
+                    raise ValueError(
+                        "upstream must be explicit: http://host:port, socks5://host:port, direct:// or empty"
+                    )
+                self._upstream_parts = None
+            elif scheme in ("http", "socks5", "socks5h"):
+                if not self._upstream_parts.hostname or not self._upstream_parts.port:
+                    raise ValueError(f"{scheme} upstream requires host and port")
+                self.upstream_scheme = "socks5" if scheme.startswith("socks5") else "http"
+            else:
+                raise ValueError(
+                    "upstream must be explicit: http://host:port, socks5://host:port, direct:// or empty"
+                )
         self._validate_ports()
+        # Stage 5: one upstream manager shared with the SOCKS5 frontend; the
+        # validated parts/scheme from above are reused so both frontends can
+        # never diverge in upstream semantics.
+        self.upstream_manager = UpstreamManager(
+            self._upstream_parts, self.upstream_scheme
+        )
 
     def _validate_ports(self) -> None:
-        ports = {self.config.listen_port, self.config.mitm_port}
+        local_ports = self.config.local_service_ports()
         if self._upstream_parts and self._upstream_parts.port:
             upstream_port = self._upstream_parts.port
-            if upstream_port in ports:
-                raise ValueError("proxy loop: upstream port equals listen/mitm port")
+            if upstream_port in local_ports:
+                raise ValueError("proxy loop: upstream port equals a QioQio service port")
         if self.config.listen_port == self.config.mitm_port:
             raise ValueError("proxy loop: listen port equals mitm port")
+
+    def is_forbidden_local_target(self, host: str, port: int) -> bool:
+        """True when a request targets this proxy (or an internal service).
+
+        Prevents ``client -> frontend -> frontend`` (and frontend -> mitm via
+        the exposed proxy entry) recursion loops on loopback.
+        """
+
+        if not _is_loopback_host(host):
+            return False
+        return port in self.config.local_service_ports()
+
+    def next_connection_id(self) -> str:
+        return "conn-" + uuid.uuid4().hex[:12]
 
     def log(self, event: str, **fields: Any) -> None:
         record = {"ts": time.time(), "event": event, **fields}
@@ -175,8 +278,52 @@ class FrontendRuntime:
         except OSError:
             pass
 
-    def app_identity(self, peer_port: int) -> AppIdentity:
+    # Session credential states reported in the decision log:
+    #   unconfigured - no secret on this entry (legacy behavior)
+    #   verified     - Proxy-Authorization matched the session secret
+    #   absent       - no credential presented; attribution downgraded
+    #   invalid      - wrong credential; the request is refused (407)
+    SESSION_AUTH_STATES = ("unconfigured", "verified", "absent", "invalid")
+
+    def session_auth_status(self, headers: list[tuple[str, str]]) -> str:
+        """Check the Proxy-Authorization credential against the session secret.
+
+        The injected proxy URL carries the secret as userinfo, so HTTP clients
+        that support proxy credentials present ``Basic`` auth automatically;
+        ``Bearer <secret>`` is accepted as well.
+        """
+
+        if not self.session_secret:
+            return "unconfigured"
+        value = _header(headers, "Proxy-Authorization")
+        if not value:
+            return "absent"
+        candidate = ""
+        scheme, _, rest = value.partition(" ")
+        scheme = scheme.lower()
+        rest = rest.strip()
+        if scheme == "basic":
+            try:
+                decoded = base64.b64decode(rest, validate=True).decode("utf-8", "replace")
+            except (binascii.Error, ValueError):
+                return "invalid"
+            candidate = decoded.partition(":")[2]
+        elif scheme == "bearer":
+            candidate = rest
+        else:
+            return "invalid"
+        if candidate and hmac.compare_digest(candidate, self.session_secret):
+            return "verified"
+        return "invalid"
+
+    def app_identity(self, peer_port: int, session_auth: str = "unconfigured") -> AppIdentity:
         if self.config.launch_session_id:
+            # A flow that cannot prove it inherited the session environment
+            # (no credential on a secret-guarded entry) is not authoritative:
+            # another local process could be borrowing the port.
+            confidence = (
+                "authoritative" if session_auth in ("unconfigured", "verified") else "best_effort"
+            )
             record = None
             path = Path(self.config.launch_registry_file) if self.config.launch_registry_file else launch_registry_file()
             data = read_json(path, [])
@@ -194,20 +341,23 @@ class FrontendRuntime:
                     pid=int(record.get("rootPid") or 0) or None,
                     process_start_time=record.get("processStartTime"),
                     launch_session_id=self.config.launch_session_id,
-                    source="console_launch",
-                    confidence="authoritative",
+                    source=str(record.get("source") or "console_launch"),
+                    confidence=confidence,
                 )
             return AppIdentity(
                 name=self.config.launch_name or os.path.basename(self.config.launch_executable),
                 executable=self.config.launch_executable,
                 launch_session_id=self.config.launch_session_id,
                 source="console_launch",
-                confidence="authoritative",
+                confidence=confidence,
                 pid=self.config.launch_root_pid,
             )
         info = self.attributor.by_local_port(peer_port)
         if info is None:
             return AppIdentity(source="unknown", confidence="unknown")
+        # Pass source/confidence through honestly: a shared-connection
+        # attribution arrives with confidence="unknown" and must stay there
+        # (stage-6 task F), a plain socket attribution stays best_effort.
         return AppIdentity(
             name=info.name,
             executable=info.executable,
@@ -215,8 +365,9 @@ class FrontendRuntime:
             signing_identifier=info.signing_identifier,
             pid=info.pid,
             process_start_time=info.start_time,
-            source="socket_attribution",
-            confidence="best_effort",
+            source=info.source,
+            confidence=info.confidence,
+            script_path=info.script_path,
         )
 
 
@@ -225,6 +376,12 @@ class ProxyHandler(socketserver.BaseRequestHandler):
 
     def setup(self) -> None:
         self.request.settimeout(SOCKET_TIMEOUT)
+        # Stage 2 task F: every connection gets a stable id that follows the
+        # decision log and the MITM metadata headers.
+        self.connection_id = self.runtime.next_connection_id()
+        self.bytes_to_upstream = 0
+        self.bytes_to_client = 0
+        self.close_reason = "done"
 
     def handle(self) -> None:
         try:
@@ -234,13 +391,20 @@ class ProxyHandler(socketserver.BaseRequestHandler):
         if not str(peer[0]).startswith(("127.", "::1")):
             self._send_error(403, "loopback clients only")
             return
+        self.runtime.log(
+            "connection.open",
+            connection_id=self.connection_id,
+            peer_port=int(peer[1]) if len(peer) > 1 else 0,
+        )
         head_result = _read_head(self.request)
         if head_result is None:
+            self.close_reason = "head_unreadable"
             return
         head, rest = head_result
         try:
             method, target, version, headers = _parse_head(head)
         except ValueError:
+            self.close_reason = "malformed_request"
             self._send_error(400, "malformed request")
             return
         if method == "CONNECT":
@@ -248,7 +412,20 @@ class ProxyHandler(socketserver.BaseRequestHandler):
         elif method in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
             self._handle_http(method, target, version, headers, rest, peer)
         else:
+            self.close_reason = "unsupported_method"
             self._send_error(405, "unsupported method")
+
+    def finish(self) -> None:
+        try:
+            super().finish()
+        finally:
+            self.runtime.log(
+                "connection.closed",
+                connection_id=self.connection_id,
+                reason=self.close_reason,
+                bytes_to_upstream=self.bytes_to_upstream,
+                bytes_to_client=self.bytes_to_client,
+            )
 
     # -- CONNECT ---------------------------------------------------------
 
@@ -261,15 +438,42 @@ class ProxyHandler(socketserver.BaseRequestHandler):
     ) -> None:
         try:
             host, port = _host_port(target, 443)
-        except ValueError:
-            self._send_error(400, "bad CONNECT authority")
+        except ValueError as exc:
+            self.close_reason = "bad_authority"
+            self._send_error(400, f"bad CONNECT authority: {exc}")
             return
-        app = self.runtime.app_identity(int(peer[1]))
+        if self.runtime.is_forbidden_local_target(host, port):
+            self.close_reason = "proxy_loop_target"
+            self.runtime.log(
+                "proxy_loop_blocked",
+                connection_id=self.connection_id,
+                host=host,
+                port=port,
+            )
+            self._send_error(403, "proxy loop target refused")
+            return
+        session_auth = self.runtime.session_auth_status(headers)
+        if session_auth == "invalid":
+            # A wrong credential is unambiguous misuse of the dedicated
+            # entry (stale or spoofed secret); refuse it explicitly instead
+            # of silently mis-attributing the flow.
+            self.close_reason = "session_secret_invalid"
+            self.runtime.log(
+                "session_auth_rejected",
+                connection_id=self.connection_id,
+                launch_session_id=self.runtime.config.launch_session_id,
+                host=host,
+                port=port,
+            )
+            self._send_error(407, "invalid session credential")
+            return
+        app = self.runtime.app_identity(int(peer[1]), session_auth=session_auth)
         endpoint_rule = self.runtime.registry.host_match(host, port)
         decision = self.runtime.policy.pre_tls(app, host, port, endpoint_rule)
         self.runtime.discovery.observe(app, host=host, policy=decision.app_policy)
         self.runtime.log(
             "decision",
+            connection_id=self.connection_id,
             phase="pre_tls",
             decision=decision.action,
             reason=decision.reason,
@@ -280,6 +484,7 @@ class ProxyHandler(socketserver.BaseRequestHandler):
             launch_session_id=app.launch_session_id,
             source=app.source,
             confidence=app.confidence,
+            session_auth=session_auth,
             request_modified=False,
             endpoint_id=decision.endpoint_id,
         )
@@ -311,9 +516,11 @@ class ProxyHandler(socketserver.BaseRequestHandler):
                 timeout=SOCKET_TIMEOUT,
             )
         except OSError as exc:
+            self.close_reason = "mitm_unavailable"
             self._send_error(502, f"mitm backend unavailable: {exc}")
             return False
-        upstream.settimeout(None)
+        # The socket keeps its SOCKET_TIMEOUT until the CONNECT response has
+        # been read, so a hung MITM backend cannot stall the client forever.
         payload = _b64_json(
             {
                 "name": app.name,
@@ -337,6 +544,7 @@ class ProxyHandler(socketserver.BaseRequestHandler):
             lines.append(f"X-Agent-Router-Token: {self.runtime.token}")
         lines.append(f"X-Agent-Router-App: {payload}")
         lines.append(f"X-Agent-Router-Client-Port: {self.client_address[1]}")
+        lines.append(f"X-Agent-Router-Connection-Id: {self.connection_id}")
         request = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
         try:
             upstream.sendall(request)
@@ -345,15 +553,19 @@ class ProxyHandler(socketserver.BaseRequestHandler):
                 raise OSError("mitm backend closed")
             status_line = response[0].split(b"\r\n", 1)[0].decode("iso-8859-1")
             if " 200 " not in status_line:
+                self.close_reason = "mitm_refused"
                 self._send_error(502, f"mitm backend refused: {status_line}")
                 upstream.close()
                 return False
+            upstream.settimeout(None)
             self._send_established()
             if rest:
                 upstream.sendall(rest)
+                self.bytes_to_upstream += len(rest)
             self._pipe(self.request, upstream)
             return True
         except OSError:
+            self.close_reason = "mitm_tunnel_error"
             try:
                 upstream.close()
             except OSError:
@@ -364,15 +576,18 @@ class ProxyHandler(socketserver.BaseRequestHandler):
         try:
             upstream = self._open_upstream(host, port)
         except OSError as exc:
+            self.close_reason = "upstream_unavailable"
             self._send_error(502, f"upstream unavailable: {exc}")
             return False
         try:
             self._send_established()
             if rest:
                 upstream.sendall(rest)
+                self.bytes_to_upstream += len(rest)
             self._pipe(self.request, upstream)
             return True
         except OSError:
+            self.close_reason = "tunnel_error"
             try:
                 upstream.close()
             except OSError:
@@ -380,30 +595,15 @@ class ProxyHandler(socketserver.BaseRequestHandler):
             return False
 
     def _open_upstream(self, host: str, port: int) -> socket.socket:
-        parts = self.runtime._upstream_parts
-        if parts is None or not parts.hostname:
-            sock = socket.create_connection((host, port), timeout=SOCKET_TIMEOUT)
-            sock.settimeout(None)
-            return sock
-        sock = socket.create_connection((parts.hostname, parts.port or 80), timeout=SOCKET_TIMEOUT)
-        authority = f"{host}:{port}"
-        headers = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
-        if parts.username:
-            user = unquote(parts.username)
-            password = unquote(parts.password or "")
-            token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
-            headers.append(f"Proxy-Authorization: Basic {token}")
-        sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("ascii"))
-        response = _read_head(sock)
-        if response is None:
-            sock.close()
-            raise OSError("upstream proxy closed during CONNECT")
-        status = response[0].split(b"\r\n", 1)[0].decode("iso-8859-1")
-        if " 200 " not in status:
-            sock.close()
-            raise OSError(f"upstream proxy refused CONNECT: {status}")
-        sock.settimeout(None)
-        return sock
+        """Open a tunnel through the shared explicit UpstreamManager (stage 5).
+
+        The verified stage-2 HTTP-CONNECT and SOCKS5 client code moved verbatim
+        into ``router/upstream.py`` so the SOCKS5 frontend cannot diverge from
+        the HTTP frontend.  ``preserve_domain=False`` keeps the documented
+        stage-2 behavior (resolve locally before the SOCKS5 handshake).
+        """
+
+        return self.runtime.upstream_manager.open_tunnel(host, port, preserve_domain=False)
 
     # -- plain HTTP ------------------------------------------------------
 
@@ -419,21 +619,52 @@ class ProxyHandler(socketserver.BaseRequestHandler):
         if not target.startswith("http://"):
             self._send_error(400, "expected absolute-form HTTP proxy request")
             return
-        parts = urlsplit(target)
-        host, port = parts.hostname, parts.port or 80
+        try:
+            parts = urlsplit(target)
+            host, port = parts.hostname or "", parts.port or 80
+            _validate_authority(host, port)
+        except ValueError as exc:
+            self.close_reason = "bad_authority"
+            self._send_error(400, f"bad request target: {exc}")
+            return
         if not host:
             self._send_error(400, "missing host")
             return
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
-        app = self.runtime.app_identity(int(peer[1]))
+        if self.runtime.is_forbidden_local_target(host, port):
+            self.close_reason = "proxy_loop_target"
+            self.runtime.log(
+                "proxy_loop_blocked",
+                connection_id=self.connection_id,
+                host=host,
+                port=port,
+                method=method,
+            )
+            self._send_error(403, "proxy loop target refused")
+            return
+        session_auth = self.runtime.session_auth_status(headers)
+        if session_auth == "invalid":
+            self.close_reason = "session_secret_invalid"
+            self.runtime.log(
+                "session_auth_rejected",
+                connection_id=self.connection_id,
+                launch_session_id=self.runtime.config.launch_session_id,
+                host=host,
+                port=port,
+                method=method,
+            )
+            self._send_error(407, "invalid session credential")
+            return
+        app = self.runtime.app_identity(int(peer[1]), session_auth=session_auth)
         websocket = _header(headers, "upgrade").lower() == "websocket"
         match = self.runtime.registry.match(host, port, method, path, websocket=websocket)
         decision = self.runtime.policy.request(app, match, host, path, method, websocket)
         self.runtime.discovery.observe(app, host=host, policy=decision.app_policy)
         self.runtime.log(
             "decision",
+            connection_id=self.connection_id,
             phase="request",
             decision=decision.action,
             reason=decision.reason,
@@ -446,6 +677,7 @@ class ProxyHandler(socketserver.BaseRequestHandler):
             launch_session_id=app.launch_session_id,
             source=app.source,
             confidence=app.confidence,
+            session_auth=session_auth,
             request_modified=decision.request_modified,
             endpoint_id=decision.endpoint_id,
             websocket=websocket,
@@ -475,6 +707,7 @@ class ProxyHandler(socketserver.BaseRequestHandler):
                 timeout=SOCKET_TIMEOUT,
             )
         except OSError as exc:
+            self.close_reason = "mitm_unavailable"
             self._send_error(502, f"mitm backend unavailable: {exc}")
             return
         payload = _b64_json(
@@ -496,6 +729,7 @@ class ProxyHandler(socketserver.BaseRequestHandler):
             enriched.append(("X-Agent-Router-Token", self.runtime.token))
         enriched.append(("X-Agent-Router-App", payload))
         enriched.append(("X-Agent-Router-Client-Port", str(self.client_address[1])))
+        enriched.append(("X-Agent-Router-Connection-Id", self.connection_id))
         head = f"{method} {target} {version}\r\n" + "".join(
             f"{name}: {value}\r\n" for name, value in enriched
         ) + "\r\n"
@@ -504,8 +738,10 @@ class ProxyHandler(socketserver.BaseRequestHandler):
             upstream.sendall(head.encode("iso-8859-1"))
             if rest:
                 upstream.sendall(rest)
+                self.bytes_to_upstream += len(rest)
             self._pipe(self.request, upstream)
         except OSError:
+            self.close_reason = "mitm_relay_error"
             try:
                 upstream.close()
             except OSError:
@@ -529,6 +765,23 @@ class ProxyHandler(socketserver.BaseRequestHandler):
             else:
                 upstream = socket.create_connection((host, port), timeout=SOCKET_TIMEOUT)
             upstream.settimeout(None)
+            # Stage 2 task B: normalize the absolute-form proxy target to
+            # origin-form.  Method, unknown headers and the body are passed
+            # through verbatim; only the proxy-hop headers (Proxy-Connection,
+            # Proxy-Authorization) are dropped, and Host is synthesized from
+            # the authority when the client omitted it (RFC 7231 5.4).
+            authority = host if port == 80 else f"{host}:{port}"
+            forwarded: list[tuple[str, str]] = []
+            saw_host = False
+            for name, value in headers:
+                lowered = name.lower()
+                if lowered in ("proxy-connection", "proxy-authorization"):
+                    continue
+                if lowered == "host":
+                    saw_host = True
+                forwarded.append((name, value))
+            if not saw_host:
+                forwarded.insert(0, ("Host", authority))
             path = urlsplit(target).path or "/"
             query = urlsplit(target).query
             if query:
@@ -536,17 +789,29 @@ class ProxyHandler(socketserver.BaseRequestHandler):
             # Both direct connections and CONNECT tunnels to an upstream
             # proxy expect origin-form on the wire.
             request_line = f"{method} {path} {version}\r\n"
-            head = request_line + "".join(f"{name}: {value}\r\n" for name, value in headers) + "\r\n"
+            head = request_line + "".join(f"{name}: {value}\r\n" for name, value in forwarded) + "\r\n"
             upstream.sendall(head.encode("iso-8859-1"))
+            self.bytes_to_upstream += len(head)
             if rest:
                 upstream.sendall(rest)
+                self.bytes_to_upstream += len(rest)
             self._pipe(self.request, upstream)
         except OSError:
+            self.close_reason = "upstream_unavailable"
             self._send_error(502, "upstream unavailable")
 
     # -- relay -----------------------------------------------------------
 
     def _pipe(self, client: socket.socket, upstream: socket.socket) -> None:
+        """Bidirectional byte relay with backpressure and half-close.
+
+        select() detects readability; sendall() blocks while the receiving
+        peer's TCP window is full, which is the backpressure mechanism.  EOF
+        on one side half-closes the write side of the other so protocols that
+        rely on half-close (chunked SSE, WS close, "Upload Complete" patterns)
+        keep working.  Bytes are counted for the connection metadata log.
+        """
+
         sockets = [client, upstream]
         open_reads = set(sockets)
         try:
@@ -572,7 +837,12 @@ class ProxyHandler(socketserver.BaseRequestHandler):
                     try:
                         other.sendall(data)
                     except (BrokenPipeError, OSError):
+                        self.close_reason = "peer_write_error"
                         return
+                    if source is client:
+                        self.bytes_to_upstream += len(data)
+                    else:
+                        self.bytes_to_client += len(data)
         finally:
             for sock in sockets:
                 try:
@@ -581,6 +851,7 @@ class ProxyHandler(socketserver.BaseRequestHandler):
                     pass
 
     def _send_error(self, status: int, message: str) -> None:
+        self.close_reason = f"error_{status}"
         body = f"agent-router: {message}\n".encode("utf-8", "replace")
         header = (
             f"HTTP/1.1 {status} Error\r\n"
@@ -624,30 +895,66 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--launch-name", default="")
     parser.add_argument("--launch-root-pid", type=int, default=None)
     parser.add_argument("--launch-registry", default="")
+    parser.add_argument(
+        "--session-secret-file",
+        default="",
+        help="file (0600) holding this session's proxy credential; connections "
+        "presenting it keep authoritative attribution, connections without it "
+        "are downgraded to best_effort, wrong credentials get 407",
+    )
+    parser.add_argument(
+        "--reserved-ports",
+        default="",
+        help="comma-separated QioQio service ports (gateway/control/socks); "
+        "upstream must not collide with them and loopback CONNECT targets "
+        "pointing at them are rejected",
+    )
     parser.add_argument("--pid-file", default="")
     return parser.parse_args(argv)
 
 
+def _parse_reserved_ports(value: str) -> tuple[int, ...]:
+    ports: list[int] = []
+    for item in (value or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        port = int(item)
+        if not 1 <= port <= 65535:
+            raise ValueError(f"reserved port outside 1-65535: {port}")
+        ports.append(port)
+    return tuple(ports)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    config = FrontendConfig(
-        listen_host=args.listen_host,
-        listen_port=args.listen_port,
-        mitm_host=args.mitm_host,
-        mitm_port=args.mitm_port,
-        upstream=args.upstream,
-        token_file=args.token_file,
-        registry_file=args.registry,
-        policy_file=args.policy,
-        log_file=args.log,
-        discovery_file=args.discovery,
-        launch_session_id=args.launch_session_id,
-        launch_executable=args.launch_executable,
-        launch_name=args.launch_name,
-        launch_root_pid=args.launch_root_pid,
-        launch_registry_file=args.launch_registry,
-    )
-    runtime = FrontendRuntime(config)
+    try:
+        reserved_ports = _parse_reserved_ports(args.reserved_ports)
+        config = FrontendConfig(
+            listen_host=args.listen_host,
+            listen_port=args.listen_port,
+            mitm_host=args.mitm_host,
+            mitm_port=args.mitm_port,
+            upstream=args.upstream,
+            token_file=args.token_file,
+            registry_file=args.registry,
+            policy_file=args.policy,
+            log_file=args.log,
+            discovery_file=args.discovery,
+            launch_session_id=args.launch_session_id,
+            launch_executable=args.launch_executable,
+            launch_name=args.launch_name,
+            launch_root_pid=args.launch_root_pid,
+            launch_registry_file=args.launch_registry,
+            session_secret_file=args.session_secret_file,
+            reserved_ports=reserved_ports,
+        )
+        runtime = FrontendRuntime(config)
+    except (ValueError, OSError) as exc:
+        # Configuration errors (bad upstream scheme, port collisions) must
+        # fail fast with a clear message, never start a half-configured proxy.
+        print(f"agent-router frontend: configuration error: {exc}", file=sys.stderr)
+        return 2
     server = make_server(runtime)
     if args.pid_file:
         Path(args.pid_file).write_text(str(os.getpid()), encoding="utf-8")

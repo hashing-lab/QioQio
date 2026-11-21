@@ -35,6 +35,7 @@ from capture.llm import (
 from gateway.protocols import (
     build_non_stream_response,
     build_sse_events,
+    estimate_tokens,
     make_tool_call,
     response_headers,
 )
@@ -55,6 +56,7 @@ class GatewayState:
         tool_mode: str,
         max_body: int,
         ws_upstream_url: str = "",
+        route_heuristic: bool = False,
     ):
         self.log = log
         self.stats = stats
@@ -62,6 +64,11 @@ class GatewayState:
         self.tool_mode = tool_mode
         self.max_body = max_body
         self.ws_upstream_url = ws_upstream_url
+        # ARCH §10: content-based difficulty routing is NOT part of the MVP.
+        # The heuristic decide() stays available only as an explicitly opted-in
+        # test mode (--route-heuristic); a direct call without routing headers
+        # observes (keeps the original model) like the canonical keep strategy.
+        self.route_heuristic = route_heuristic
 
 
 def _clean_path(path: str) -> str:
@@ -184,6 +191,7 @@ class Handler(BaseHTTPRequestHandler):
             endpoint_id=self.headers.get("X-Mock-Endpoint-Id", ""),
             decision=self.headers.get("X-Mock-Decision", ""),
             requested_model=self.headers.get("X-Mock-Requested-Model", ""),
+            route_mode=self.headers.get("X-Mock-Route-Mode", ""),
         )
         try:
             session.run()
@@ -220,14 +228,41 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         meta = extract_request_metadata(protocol, payload)
-        decision = decide(meta)
-        requested_model = str(self.headers.get("X-Mock-Requested-Model", "") or "")
-        if requested_model in ("mock-fast", "mock-strong"):
+        requested_model = str(self.headers.get("X-Mock-Requested-Model", "") or "").strip()
+        route_mode = str(self.headers.get("X-Mock-Route-Mode", "") or "").strip().lower()
+        # The route_mode recorded on the log line: the explicit header wins,
+        # otherwise what the decision branch actually did (rule/keep/heuristic).
+        effective_mode = route_mode or ("rule" if requested_model else "")
+        if route_mode == "keep":
+            # Canonical `keep` strategy: parse and record the request but
+            # answer with the ORIGINAL model — never rewrite (ARCH §5).
+            decision = RouteDecision(
+                model=meta.model or "original-model-unknown",
+                score=0.0,
+                reason="keep_original",
+            )
+        elif requested_model:
             decision = RouteDecision(
                 model=requested_model,
                 score=0.0,
-                reason="manual_model_selection",
+                reason="rule_model_selection",
             )
+        elif getattr(self.state, "route_heuristic", False):
+            # Explicit opt-in test mode (--route-heuristic); never on the
+            # product path (ARCH §10: automatic difficulty routing is out of
+            # scope for the MVP).
+            decision = decide(meta)
+            effective_mode = "heuristic"
+        else:
+            # A direct gateway call without routing headers (e.g. the
+            # onboarding probe) must observe, not auto-route: keep the
+            # original model exactly like the canonical keep strategy.
+            decision = RouteDecision(
+                model=meta.model or "original-model-unknown",
+                score=0.0,
+                reason="no_route_headers_keep_original",
+            )
+            effective_mode = "keep"
         tool_call = make_tool_call(meta, payload, self.state.tool_mode)
         stream = bool(payload.get("stream")) or self.headers.get("X-Mock-Stream") == "1"
 
@@ -259,7 +294,14 @@ class Handler(BaseHTTPRequestHandler):
             "launch_session_id": self.headers.get("X-Mock-Launch-Session", ""),
             "endpoint_id": self.headers.get("X-Mock-Endpoint-Id", ""),
             "decision": self.headers.get("X-Mock-Decision", ""),
-            "request_modified": True,
+            "strategy": self.headers.get("X-Mock-Strategy", ""),
+            "selected_rule_id": self.headers.get("X-Mock-Rule-Id", ""),
+            "provider": self.headers.get("X-Mock-Provider", ""),
+            # Honest rewrite flag: the addon sends route_mode = decision
+            # strategy ("keep"/"route"/…); a model rewrite happened for every
+            # explicit non-keep mode, while the no-header default observes.
+            "route_mode": effective_mode,
+            "request_modified": effective_mode not in ("keep", ""),
             "status": 200,
         }
 
@@ -282,6 +324,7 @@ class Handler(BaseHTTPRequestHandler):
             for key, value in headers.items():
                 self.send_header(key, value)
             self.end_headers()
+            first_byte_at = time.time()
             disconnected = False
             try:
                 self.wfile.write(body)
@@ -291,8 +334,16 @@ class Handler(BaseHTTPRequestHandler):
             record = {
                 **base_record,
                 "duration_ms": round((time.time() - started) * 1000, 3),
+                "ttft_ms": round((first_byte_at - started) * 1000, 3),
                 "client_disconnected": disconnected,
                 "bytes_sent": len(body),
+                "tokens_in": estimate_tokens(meta.prompt_chars),
+                "tokens_out": estimate_tokens(len(body)),
+                "tokens_cached": 0,
+                # These are locally generated estimates, never upstream usage:
+                # they must be labelled as such (contract §1.10 usage.quality).
+                "usage_quality": "estimated",
+                "usage_method": "chars_per_4(non_stream_body)",
             }
             self.state.log.write(record)
             self.state.stats.record(record)
@@ -319,8 +370,13 @@ class Handler(BaseHTTPRequestHandler):
 
         disconnected = False
         bytes_sent = 0
+        ttft_ms: float | None = None
+        first_event_at: float | None = None
         try:
             for event in build_sse_events(protocol, decision, meta, tool_call):
+                if first_event_at is None:
+                    first_event_at = time.time()
+                    ttft_ms = round((first_event_at - base_record["ts"]) * 1000, 3)
                 self.wfile.write(event)
                 self.wfile.flush()
                 bytes_sent += len(event)
@@ -333,8 +389,16 @@ class Handler(BaseHTTPRequestHandler):
             **base_record,
             "request_id": request_id,
             "duration_ms": round((time.time() - base_record["ts"]) * 1000, 3),
+            "ttft_ms": ttft_ms,
             "client_disconnected": disconnected,
             "bytes_sent": bytes_sent,
+            "tokens_in": estimate_tokens(meta.prompt_chars),
+            "tokens_out": estimate_tokens(bytes_sent),
+            "tokens_cached": 0,
+            # Locally generated estimates for an SSE stream (frame bytes, not
+            # upstream usage): labelled estimated, never authoritative.
+            "usage_quality": "estimated",
+            "usage_method": "chars_per_4(prompt)+sse_bytes",
         }
         self.state.log.write(record)
         self.state.stats.record(record)
@@ -359,6 +423,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--pid-file", default="")
     parser.add_argument("--quiet", action="store_true")
+    parser.add_argument(
+        "--route-heuristic",
+        action="store_true",
+        help="opt-in TEST mode: content-based difficulty routing (decide()); "
+        "the product path never enables it (ARCH §10)",
+    )
     return parser.parse_args(argv)
 
 
@@ -376,6 +446,7 @@ def main(argv: list[str] | None = None) -> int:
         args.tool_mode,
         args.max_body,
         args.ws_upstream_url,
+        route_heuristic=bool(args.route_heuristic),
     )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
     server.daemon_threads = True

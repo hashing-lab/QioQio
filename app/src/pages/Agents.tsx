@@ -1,10 +1,12 @@
 import * as React from "react";
-import { Info, Plus, RefreshCw, Trash2, UserPlus } from "lucide-react";
-import type { HostEntry, Protocol } from "@/data/types";
+import { Info, Play, Plus, RefreshCw, Square, Trash2, UserPlus } from "lucide-react";
+import type { HostEntry, IngressMode, Protocol } from "@/data/types";
 import { useQio } from "@/store/useQio";
 import { trafficOf, UNKNOWN_AGENT } from "@/store/selectors";
-import { ACCESS_LABEL, agentAccess, PROTOCOL_LABEL } from "@/lib/routing";
-import { ago } from "@/lib/format";
+import { refreshDiscovery, refreshUnknown } from "@/store/serverSync";
+import { INGRESS_MODE_LABEL } from "@/lib/api/schema";
+import { agentIngressText, PROTOCOL_LABEL } from "@/lib/routing";
+import { ago, clock } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
 import { Chip, Input, Segmented, Select, Spinner, Switch } from "@/components/ui/controls";
@@ -44,7 +46,15 @@ export function Agents() {
         </span>
       </div>
       <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 pb-6">
-        {tab === "agents" && <AgentTable />}
+        {tab === "agents" && (
+          <div className="flex flex-col gap-4">
+            <AgentTable />
+            <div className="grid gap-4 xl:grid-cols-2">
+              <IngressCard />
+              <LaunchCard />
+            </div>
+          </div>
+        )}
         {tab === "unknown" && <UnknownList />}
         {tab === "endpoints" && (
           <HostList
@@ -66,38 +76,178 @@ export function Agents() {
   );
 }
 
+/** 多接入方式可并存（ARCH §3）：四个独立开关，来自 GET/PATCH /api/ingress。 */
+function IngressCard() {
+  const s = useQio();
+  const modes: IngressMode[] = ["system_proxy", "cli_wrapper", "console_launch", "network_extension"];
+  const offline = s.connection !== "open";
+  const stateOf = (m: IngressMode) => s.ingress.find((i) => i.mode === m);
+  return (
+    <div className="rounded-[10px] px-3 py-3 shadow-[0_0_0_0.5px_var(--qq-line-strong)]">
+      <div className="mb-2 flex items-center gap-2">
+        <h3 className="text-[13px] font-semibold">接入方式（可并存）</h3>
+        <span className="text-[11px] text-fg-3">来自 GET /api/ingress</span>
+      </div>
+      {s.ingress.length === 0 ? (
+        <p className="text-[12px] text-fg-3">
+          {offline ? "后台服务未连接，暂不能读取接入状态" : "后台尚未上报接入状态"}
+        </p>
+      ) : (
+        <div className="flex flex-col divide-y divide-line">
+          {modes.map((m) => {
+            const st = stateOf(m);
+            const readOnly = m === "network_extension";
+            return (
+              <div key={m} className="flex min-h-[36px] items-center gap-2 py-1.5 text-[12.5px]">
+                <Switch
+                  size="sm"
+                  checked={!!st?.enabled}
+                  disabled={offline || readOnly || !st}
+                  onChange={(v) => s.setIngressMode(m, v)}
+                  label={`启用 ${INGRESS_MODE_LABEL[m]}`}
+                />
+                <span className="font-medium">{INGRESS_MODE_LABEL[m]}</span>
+                {st?.active && <Chip tone="ok">已生效</Chip>}
+                {readOnly && <Chip>本轮只读展示</Chip>}
+                {st?.detail && <span className="truncate text-[11px] text-fg-3">{st.detail}</span>}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Console Launch：真实会话列表（GET /api/launch）+ 启动 / 停止。 */
+function LaunchCard() {
+  const s = useQio();
+  const [exe, setExe] = React.useState("");
+  const [name, setName] = React.useState("");
+  const offline = s.connection !== "open";
+  const running = s.launchSessions.filter((x) => x.status === "running");
+  return (
+    <div className="rounded-[10px] px-3 py-3 shadow-[0_0_0_0.5px_var(--qq-line-strong)]">
+      <div className="mb-2 flex items-center gap-2">
+        <h3 className="text-[13px] font-semibold">控制台启动（Console Launch）</h3>
+        <span className="text-[11px] text-fg-3">
+          动态端口池 127.0.0.1 · 出示会话凭据即权威归因
+        </span>
+      </div>
+      <form
+        className="mb-2 flex gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!exe.trim()) return;
+          s.launchStart({ executable: exe.trim(), name: name.trim() || undefined });
+          setExe("");
+          setName("");
+        }}
+      >
+        <Input
+          value={exe}
+          onChange={(e) => setExe(e.target.value)}
+          placeholder="可执行文件路径，例如 /usr/local/bin/codex"
+          className="h-7 flex-1 font-mono"
+          aria-label="启动路径"
+        />
+        <Input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="显示名（可选）"
+          className="h-7 w-[140px]"
+          aria-label="启动名称"
+        />
+        <Button size="md" type="submit" disabled={!exe.trim() || offline}>
+          <Play className="size-3.5" /> 启动
+        </Button>
+      </form>
+      {s.launchSessions.length === 0 ? (
+        <p className="text-[12px] text-fg-3">
+          {offline ? "后台服务未连接" : "暂无 Launch Session"}
+        </p>
+      ) : (
+        <div className="flex flex-col divide-y divide-line">
+          {s.launchSessions.map((x) => (
+            <div key={x.id} className="flex items-center gap-2 py-1.5 text-[12.5px]">
+              <span
+                className={cn(
+                  "size-[5px] rounded-full",
+                  x.status === "running" ? "bg-ok" : "bg-fg-3/50",
+                )}
+              />
+              <span className="min-w-0 flex-1 truncate font-medium">{x.name}</span>
+              <span className="truncate font-mono text-[11px] text-fg-3">
+                127.0.0.1:{x.proxyPort} · {clock(Date.parse(x.startedAt))}
+                {x.descendants.length ? ` · ${x.descendants.length} 子进程` : ""}
+              </span>
+              {x.portSource === "ephemeral" && (
+                <Chip tone="warn">临时端口（池满回退）</Chip>
+              )}
+              <Chip tone={x.status === "running" ? "ok" : "neutral"}>
+                {x.status === "running" ? "运行中" : x.status === "exited" ? "已退出" : "已停止"}
+              </Chip>
+              {x.status === "running" && (
+                <Button size="xs" variant="ghost" className="text-err" onClick={() => s.launchStop(x.id)}>
+                  <Square className="size-3" /> 停止
+                </Button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {running.length > 0 && (
+        <p className="mt-1 text-[11px] text-fg-3">
+          经由 Console Launch 启动的进程：客户端出示会话凭据（Proxy-Authorization）时归因为
+          authoritative，未出示则降级 best_effort；
+          {running.some((x) => x.portSource === "ephemeral")
+            ? "部分会话因池满回退到临时端口。"
+            : `端口来自受控池 [${s.settings.ports.launchPool[0]}, ${s.settings.ports.launchPool[1]}]。`}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function AgentTable() {
   const s = useQio();
   const [scanning, setScanning] = React.useState(false);
+  const offline = s.connection !== "open";
+  const scan = async () => {
+    // 发现由 daemon 执行；UI 触发的是重新拉取（GET /api/discovery + /api/agents/unknown）。
+    setScanning(true);
+    await Promise.all([refreshDiscovery(), refreshUnknown()]);
+    const st = useQio.getState();
+    setScanning(false);
+    st.toast({
+      tone: "info",
+      title: "已刷新发现结果",
+      detail: `当前 ${st.agents.length} 个 Agent · ${st.unknown.filter((u) => !u.ignored).length} 个未归因进程（扫描由后台服务周期执行）`,
+    });
+  };
   return (
     <>
       <div className="mb-2.5 flex items-center gap-2">
         <span className="text-[12px] text-fg-2">
-          {s.agents.length} 个 Agent · 来源：/Applications、PATH、Homebrew、npm 全局包
+          {offline
+            ? "后台服务未连接，尚未加载 Agent 列表"
+            : `${s.agents.length} 个 Agent · 来源：/Applications、PATH、Homebrew、npm 全局包（daemon 发现）`}
         </span>
         <div className="ml-auto flex gap-1.5">
-          <Button
-            size="sm"
-            disabled={scanning}
-            onClick={() => {
-              setScanning(true);
-              window.setTimeout(() => {
-                setScanning(false);
-                s.toast({
-                  tone: "ok",
-                  title: "扫描完成",
-                  detail: `检查了 214 个应用和 1,032 个可执行文件，未发现新的 Agent`,
-                });
-              }, 1400);
-            }}
-          >
-            {scanning ? <Spinner /> : <RefreshCw className="size-3" />} 重新扫描
+          <Button size="sm" disabled={scanning || offline} onClick={() => void scan()}>
+            {scanning ? <Spinner /> : <RefreshCw className="size-3" />} 刷新发现
           </Button>
           <Button size="sm" variant="primary" onClick={() => s.setAddAgent(true)}>
             <Plus className="size-3" /> 添加 Agent
           </Button>
         </div>
       </div>
+      {offline && (
+        <div className="mb-2.5 rounded-[9px] bg-warn-soft px-3 py-2 text-[12px] text-warn">
+          后台服务未运行或不可达。启动 daemon 后此表会自动加载真实发现结果；当前不显示任何模拟
+          Agent。
+        </div>
+      )}
       <div className="overflow-x-auto rounded-[10px] shadow-[0_0_0_0.5px_var(--qq-line-strong)]">
         <table className="w-full min-w-[980px] text-[12.5px]">
           <thead>
@@ -164,7 +314,7 @@ function AgentTable() {
                     {a.attributionMethod}
                   </td>
                   <td className="px-3 text-[11.5px] text-fg-2">
-                    {ACCESS_LABEL[agentAccess(a, s.settings)]}
+                    {agentIngressText(a, s.settings)}
                   </td>
                   <td className="px-3">
                     <Chip tone={tag.tone === "plain" ? "neutral" : tag.tone}>{tag.text}</Chip>
@@ -256,6 +406,8 @@ function HostList({
   const set = (h: HostEntry[]) => s.setHosts(list, h);
   const add = () => {
     if (!val.trim()) return;
+    // 成功 Toast 由 setHosts 在 PUT 200 之后给出（失败会弹错误）——
+    // 不再在请求发出前乐观提示（UI-API-8）。
     set([
       ...hosts,
       {
@@ -265,11 +417,6 @@ function HostList({
         protocol: withProtocol ? proto : undefined,
       },
     ]);
-    s.toast({
-      tone: "ok",
-      title: `已添加 ${val.trim()}`,
-      detail: list === "bypass" ? "已写入系统代理例外，对新连接生效" : "对新请求生效",
-    });
     setVal("");
   };
   return (

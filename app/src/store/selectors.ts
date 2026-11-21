@@ -20,6 +20,7 @@ export const UNKNOWN_AGENT: Agent = {
   apiPath: "",
   nativeModels: [],
   weight: 0,
+  ingressSources: [],
 };
 
 export type Traffic = { last60s: number; lastHour: number; lastAt?: number; streaming: number };
@@ -61,10 +62,14 @@ export function dockGroups(agents: Agent[], requests: RequestLog[], now: number)
 
 export type Status = { tone: Tone; label: string; detail: string };
 
+/**
+ * 三个状态胶囊（ARCH §8「分别显示」）：数据来自 RuntimeStatus 分项健康，
+ * 不再共用一个「端口」，也不在前端推断健康（GatewayStatus 的 gateway 与 frontend 分开）。
+ */
 export function gatewayStatus(s: Store): Status {
   switch (s.gateway.status) {
     case "running":
-      return { tone: "ok", label: "运行中", detail: `127.0.0.1:${s.settings.port}` };
+      return { tone: "ok", label: "运行中", detail: `127.0.0.1:${s.settings.ports.gateway}` };
     case "starting":
       return { tone: "info", label: "启动中", detail: s.gateway.step ?? "" };
     case "unresponsive":
@@ -75,13 +80,21 @@ export function gatewayStatus(s: Store): Status {
 }
 
 export function proxyStatus(s: Store): Status {
+  const rt = s.runtime;
+  const services = rt?.systemProxy.services ?? [];
   switch (s.proxy.status) {
     case "active":
-      return s.settings.accessMode === "cli"
-        ? { tone: "neutral", label: "未使用", detail: "仅 CLI 模式" }
-        : { tone: "ok", label: "已接管", detail: "Wi‑Fi · Ethernet · TB" };
+      return {
+        tone: "ok",
+        label: "已接管",
+        detail: services.length ? services.slice(0, 3).join(" · ") : "系统代理指向 QioQio",
+      };
     case "conflict":
-      return { tone: "warn", label: "被外部修改", detail: "Wi‑Fi → 127.0.0.1:7897" };
+      return {
+        tone: "warn",
+        label: "被外部修改",
+        detail: rt?.systemProxy.externalChange ? "等待用户确认" : "与期望配置不一致",
+      };
     case "temp-restored":
       return { tone: "warn", label: "已临时恢复", detail: "自动修复中" };
     default:
@@ -89,14 +102,22 @@ export function proxyStatus(s: Store): Status {
   }
 }
 
+/** 网络 = 上游（Clash/直连）+ Internet，两个分项独立判定（RuntimeStatus.upstream/internet）。 */
 export function networkStatus(s: Store): Status {
-  if (s.gateway.status === "unresponsive")
-    return { tone: "err", label: "中断", detail: "Gateway 无响应" };
+  const rt = s.runtime;
+  if (rt?.internet.state === "down") return { tone: "err", label: "中断", detail: "Internet 不可达" };
+  if (rt?.upstream.state === "down")
+    return { tone: "err", label: "中断", detail: `上游不可达${rt.upstream.url ? `（${rt.upstream.url}）` : ""}` };
   const down = s.providers.filter((p) => p.enabled && p.health === "down");
   const total = s.providers.filter((p) => p.enabled).length;
   if (down.length)
     return { tone: "warn", label: "降级", detail: `${down.map((d) => d.name).join("、")} 超时` };
-  return { tone: "ok", label: "正常", detail: `上游 ${total}/${total} 健康` };
+  if (rt?.upstream.state === "degraded" || rt?.internet.state === "degraded")
+    return { tone: "warn", label: "降级", detail: "上游或网络质量下降" };
+  if (rt && total > 0)
+    return { tone: "ok", label: "正常", detail: `上游 ${total - down.length}/${total} 健康` };
+  if (rt) return { tone: "ok", label: "正常", detail: "上游链路健康" };
+  return { tone: "neutral", label: "未连接", detail: "后台服务未连接" };
 }
 
 export function hasIncident(s: Store) {
@@ -104,6 +125,8 @@ export function hasIncident(s: Store) {
     s.proxy.status === "conflict" ||
     s.gateway.status === "unresponsive" ||
     s.proxy.status === "temp-restored" ||
+    s.runtime?.internet.state === "down" ||
+    s.runtime?.upstream.state === "down" ||
     s.providers.some((p) => p.health === "down")
   );
 }

@@ -13,7 +13,7 @@ import {
 import type { ProxyService } from "@/data/types";
 import { useQio } from "@/store/useQio";
 import { gatewayStatus, networkStatus, proxyStatus } from "@/store/selectors";
-import { ago, clock, duration } from "@/lib/format";
+import { ago, clock } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
 import { Card, Chip, Dot, Spinner, type Tone } from "@/components/ui/controls";
@@ -25,9 +25,15 @@ export function Diagnostics() {
   const g = gatewayStatus(s);
   const p = proxyStatus(s);
   const n = networkStatus(s);
+  const rt = s.runtime;
   const conflict = s.proxy.status === "conflict";
   const incidents = s.events.filter((e) => e.kind === "incident");
   const repairs = s.events.filter((e) => e.kind === "repair");
+  const healthLabel = (st: "ok" | "degraded" | "down" | "disabled" | undefined) =>
+    st === "ok" ? "正常" : st === "degraded" ? "降级" : st === "down" ? "不可达" : st === "disabled" ? "未启用" : "—";
+  const internetTone: Tone =
+    rt?.internet.state === "down" ? "err" : rt?.internet.state === "degraded" ? "warn" : rt ? "ok" : "neutral";
+  const servicesActive = rt?.systemProxy.services.length ?? s.proxy.current.length;
 
   return (
     <div className="thin-scroll h-full overflow-y-auto px-5 pt-4 pb-8">
@@ -40,8 +46,8 @@ export function Diagnostics() {
               value={g.label}
               detail={
                 s.gateway.status === "running"
-                  ? `qioqiod · PID 5012 · 127.0.0.1:${s.settings.port} · 已运行 ${duration(s.gateway.startedAt, s.now)} · 独立于窗口运行`
-                  : g.detail
+                  ? `qioqiod${rt?.gateway.pid ? ` · PID ${rt.gateway.pid}` : ""} · 127.0.0.1:${s.settings.ports.gateway} · HTTP Frontend 127.0.0.1:${s.settings.ports.frontend} · 独立于窗口运行`
+                  : (g.detail ?? "后台服务未连接时不显示推断状态")
               }
             />
             <Row
@@ -50,35 +56,60 @@ export function Diagnostics() {
               value={p.label}
               detail={
                 s.proxy.status === "active"
-                  ? "3 个网络服务指向 QioQio"
+                  ? servicesActive
+                    ? `${servicesActive} 个网络服务指向 QioQio`
+                    : "系统代理指向 QioQio"
                   : conflict
-                    ? "Wi‑Fi 被另一程序改为 127.0.0.1:7897"
-                    : "当前为原始配置"
+                    ? (rt?.systemProxy.services.length
+                        ? `被外部修改 · 涉及：${rt.systemProxy.services.join("、")}`
+                        : "系统代理被其他程序修改，等待确认")
+                    : s.proxy.current.length
+                      ? `当前指向 ${s.proxy.current[0]?.https !== "关闭" ? s.proxy.current[0]?.https : "原始配置"}`
+                      : "快照不可用（后端未提供 /api/proxy/current）"
               }
             />
             <Row
-              tone="ok"
+              tone={s.proxy.backupAt ? "ok" : "warn"}
               title="原始配置备份"
-              value="完整"
-              detail={`保存于 ${new Date(s.proxy.backupAt).toLocaleString("zh-CN", { hour12: false })} · 包含 HTTP/HTTPS/SOCKS/PAC/例外列表 · 3 个网络服务`}
+              value={s.proxy.backupAt ? "完整" : "无备份"}
+              detail={
+                s.proxy.backupAt
+                  ? `保存于 ${new Date(s.proxy.backupAt).toLocaleString("zh-CN", { hour12: false })} · 包含 HTTP/HTTPS/SOCKS/PAC/例外列表 · ${s.proxy.backup.length || "—"} 个网络服务`
+                  : "尚未备份或后端未提供 /api/proxy/backup"
+              }
             />
             <Row
               tone={s.settings.httpsInspection ? "ok" : "warn"}
-              title="HTTPS 解析证书"
-              value={s.settings.httpsInspection ? "已信任" : "已关闭"}
+              title="HTTPS 解析"
+              value={s.settings.httpsInspection ? "已开启" : "已关闭"}
               detail={
                 s.settings.httpsInspection
-                  ? "QioQio Local CA · 仅本机 · 有效期至 2027-03"
+                  ? "需要已信任 QioQio 本地 CA（证书信任以系统钥匙串实际状态为准，QioQio 不代答）"
                   : "仅能透传，无法解析和改写"
+              }
+            />
+            <Row
+              tone={internetTone}
+              title="Internet 可达"
+              value={healthLabel(rt?.internet.state)}
+              detail={
+                rt
+                  ? "恢复配置成功 ≠ 网络恢复；此项由后台真实探测（ARCH §8）"
+                  : "后台服务未连接"
               }
             />
             <Row
               tone={n.tone}
               title="上游健康"
               value={n.label}
-              detail={s.providers
-                .map((x) => `${x.name} ${x.health === "down" ? "超时" : "OK"}`)
-                .join(" · ")}
+              detail={
+                [
+                  rt?.upstream.url ? `上游 ${rt.upstream.url}：${healthLabel(rt.upstream.state)}` : `上游：${healthLabel(rt?.upstream.state)}`,
+                  ...s.providers.map((x) => `${x.name} ${x.health === "down" ? "超时" : x.health === "unknown" ? "未测试" : "OK"}`),
+                ]
+                  .filter(Boolean)
+                  .join(" · ") || "—"
+              }
               last
             />
           </Card>
@@ -87,10 +118,20 @@ export function Diagnostics() {
             <div className="mb-3 flex items-center gap-2">
               <h3 className="text-[13px] font-semibold">系统代理：当前 vs 原始备份</h3>
               <span className="ml-auto text-[11px] text-fg-3">
-                networksetup -getwebproxy / -getsecurewebproxy
+                来源：/api/proxy/current · /api/proxy/backup
               </span>
             </div>
-            <ProxyDiff current={s.proxy.current} backup={s.proxy.backup} />
+            {s.proxy.current.length === 0 || s.proxy.backup.length === 0 ? (
+              <p className="text-[12px] text-fg-3">
+                {s.connection !== "open"
+                  ? "后台服务未连接，暂不能读取快照。"
+                  : s.proxy.backup.length === 0
+                    ? "尚无原始备份（可先执行接管，或运行 Onboarding 的备份步骤）。"
+                    : "当前系统代理快照不可用（后端可能未实现 /api/proxy/current）。"}
+              </p>
+            ) : (
+              <ProxyDiff current={s.proxy.current} backup={s.proxy.backup} />
+            )}
           </Card>
 
           <Card className="p-4">
@@ -103,14 +144,16 @@ export function Diagnostics() {
                 size="sm"
                 className="ml-auto"
                 onClick={() => s.runChecks()}
-                disabled={s.checks.running}
+                disabled={s.checks.running || s.connection !== "open"}
               >
                 {s.checks.running ? <Spinner /> : <Stethoscope className="size-3" />} 运行检查
               </Button>
             </div>
             {s.checks.items.length === 0 ? (
               <p className="text-[12px] text-fg-3">
-                检查端口监听、代理一致性、DNS、上游 TLS、证书，并发送一次测试请求。约 3 秒。
+                {s.connection !== "open"
+                  ? "后台服务未连接，无法执行真实检查。"
+                  : "由后台真实执行：端口冲突、上游可达、系统代理指向、Internet 连通（POST /api/diagnostics/checks）。"}
               </p>
             ) : (
               <ul className="flex flex-col">
@@ -255,7 +298,14 @@ export function Diagnostics() {
         }
       >
         <div className="px-5 pb-4">
-          <ProxyDiff current={s.proxy.current} backup={s.proxy.backup} afterLabel="恢复后" />
+          {s.proxy.backup.length === 0 ? (
+            <p className="text-[12px] text-warn">
+              没有可用的原始备份快照（/api/proxy/backup 不可用或尚未接管）。此时恢复操作由后台按
+              Recovery Journal 执行。
+            </p>
+          ) : (
+            <ProxyDiff current={s.proxy.current} backup={s.proxy.backup} afterLabel="恢复后" />
+          )}
         </div>
       </Sheet>
     </div>

@@ -11,12 +11,17 @@ import { ArrowDown, ArrowUp, Lock, Pause, Play, Search } from "lucide-react";
 import type { RequestLog } from "@/data/types";
 import { useQio } from "@/store/useQio";
 import { UNKNOWN_AGENT } from "@/store/selectors";
+import { ApiError, api } from "@/lib/api/client";
+import { requestFromCanonical } from "@/lib/api/adapters";
+import type { UsageBucket } from "@/lib/api/schema";
 import { clock, ms, tokens } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
-import { Chip, Input, Segmented, Select, Switch } from "@/components/ui/controls";
+import { Chip, Input, Segmented, Select, Spinner, Switch } from "@/components/ui/controls";
 import { AppCell, ModelFlow, ProviderCell, StatusCell } from "@/components/requests/cells";
 import { AgentIcon } from "@/components/agents/AgentIcon";
+
+const PAGE_LIMIT = 200;
 
 export function Traffic() {
   const tab = useQio((s) => s.trafficTab);
@@ -44,51 +49,110 @@ export function Traffic() {
 
 const col = createColumnHelper<RequestLog>();
 
+/**
+ * 请求记录（08_STAGE_7 C）：筛选/搜索/仅改写走服务端查询（GET /api/requests），
+ * 分页用 sinceId 游标；模型/Provider 过滤为已加载行上的二级过滤（契约查询参数
+ * 不含 model/provider，如实标注作用于当前结果集）。
+ */
 function RequestsTab() {
-  const s = useQio();
+  const pausedAt = useQio((s) => s.pausedAt);
+  const setPaused = useQio((s) => s.setPaused);
+  const openRequest = useQio((s) => s.openRequest);
+  const drawerReqId = useQio((s) => s.drawerReqId);
+  const now = useQio((s) => s.now);
+  const trafficApp = useQio((s) => s.trafficApp);
+  const agents = useQio((s) => s.agents);
+  const providers = useQio((s) => s.providers);
+  const version = useQio((s) => s.requestsVersion);
+
   const [q, setQ] = React.useState("");
-  const [app, setApp] = React.useState(s.trafficApp ?? "all");
+  const [queryQ, setQueryQ] = React.useState("");
+  const [app, setApp] = React.useState(trafficApp ?? "all");
   const [model, setModel] = React.useState("all");
   const [provider, setProvider] = React.useState("all");
   const [status, setStatus] = React.useState("all");
   const [rewrittenOnly, setRewrittenOnly] = React.useState(false);
   const [sorting, setSorting] = React.useState<SortingState>([]);
-  React.useEffect(() => setApp(s.trafficApp ?? "all"), [s.trafficApp]);
+  const [rows, setRows] = React.useState<RequestLog[]>([]);
+  const [nextSinceId, setNextSinceId] = React.useState<string | undefined>();
+  const [loading, setLoading] = React.useState(true);
+  const [appending, setAppending] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  React.useEffect(() => setApp(trafficApp ?? "all"), [trafficApp]);
+
+  // 搜索防抖 300ms 后作为服务端 q 参数下发。
+  React.useEffect(() => {
+    const t = window.setTimeout(() => setQueryQ(q.trim()), 300);
+    return () => window.clearTimeout(t);
+  }, [q]);
 
   const agentName = (id: string) =>
-    id === "unknown" ? "未知来源" : (s.agents.find((a) => a.id === id)?.name ?? id);
-  const providerName = (id: string) => s.providers.find((p) => p.id === id)?.name ?? id;
-  const base = s.pausedAt ? s.requests.filter((r) => r.ts <= s.pausedAt!) : s.requests;
-  const ql = q.trim().toLowerCase();
+    id === "unknown" ? "未知来源" : (agents.find((a) => a.id === id)?.name ?? id);
+  const providerName = (id: string) => providers.find((p) => p.id === id)?.name ?? id;
+
+  const abortRef = React.useRef<AbortController | null>(null);
+  const load = React.useCallback(
+    async (mode: "reset" | "more") => {
+      abortRef.current?.abort();
+      const ac = new AbortController();
+      abortRef.current = ac;
+      if (mode === "reset") setLoading(true);
+      else setAppending(true);
+      setError(null);
+      try {
+        const sinceId = mode === "more" ? nextSinceId : undefined;
+        const page = await api.requests(
+          {
+            limit: PAGE_LIMIT,
+            sinceId,
+            agentId: app === "all" ? undefined : app,
+            status: status === "all" ? undefined : (status as RequestLog["status"]),
+            modifiedOnly: rewrittenOnly || undefined,
+            q: queryQ || undefined,
+          },
+          ac.signal,
+        );
+        const mapped = page.requests.map(requestFromCanonical);
+        setRows((prev) => (mode === "more" ? [...prev, ...mapped] : mapped));
+        setNextSinceId(page.nextSinceId);
+      } catch (e) {
+        if (e instanceof ApiError && e.kind === "aborted") return;
+        setError(e instanceof ApiError ? e.userMessage : String(e));
+      } finally {
+        setLoading(false);
+        setAppending(false);
+      }
+    },
+    [app, status, rewrittenOnly, queryQ, nextSinceId],
+  );
+
+  // 筛选变化 → 重查；后台有新请求（requestsVersion）且未暂停 → 自动重查。
+  React.useEffect(() => {
+    void load("reset");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [app, status, rewrittenOnly, queryQ]);
+  React.useEffect(() => {
+    if (pausedAt) return; // 「暂停实时」：冻结结果集
+    if (!version) return; // 挂载时首个 effect 已做初始加载
+    void load("reset");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [version]);
+
+  // 模型 / Provider 为结果集内二级过滤（服务端查询参数不含这两个维度）。
   const data = React.useMemo(
     () =>
-      base.filter(
+      rows.filter(
         (r) =>
-          (app === "all" || r.app === app) &&
           (model === "all" || r.originalModel === model || r.actualModel === model) &&
-          (provider === "all" || r.provider === provider) &&
-          (status === "all" || r.status === status) &&
-          (!rewrittenOnly || (r.action === "route" && r.originalModel !== r.actualModel)) &&
-          (!ql ||
-            [
-              agentName(r.app),
-              r.endpoint,
-              r.originalModel,
-              r.actualModel,
-              r.processLabel,
-              r.ruleName,
-            ].some((x) => x?.toLowerCase().includes(ql))),
+          (provider === "all" || r.provider === provider),
       ),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [base, app, model, provider, status, rewrittenOnly, ql],
+    [rows, model, provider],
   );
   const seenModels = Array.from(
-    new Set(
-      s.requests.flatMap((r) => [r.originalModel, r.actualModel]).filter(Boolean) as string[],
-    ),
+    new Set(rows.flatMap((r) => [r.originalModel, r.actualModel]).filter(Boolean) as string[]),
   ).sort();
-  const seenProviders = Array.from(new Set(s.requests.map((r) => r.provider)));
-  const appIds = Array.from(new Set([...s.agents.map((a) => a.id), "unknown"]));
+  const seenProviders = Array.from(new Set(rows.map((r) => r.provider)));
+  const appIds = Array.from(new Set([...agents.map((a) => a.id), "unknown"]));
 
   const columns = React.useMemo(
     () => [
@@ -239,10 +303,13 @@ function RequestsTab() {
           仅改写过的
         </label>
         <div className="ml-auto flex items-center gap-2">
-          <span className="text-[11.5px] text-fg-3 tabular">{data.length} 条</span>
-          <Button size="sm" onClick={() => s.setPaused(!s.pausedAt)}>
-            {s.pausedAt ? <Play className="size-3" /> : <Pause className="size-3" />}
-            {s.pausedAt ? "继续实时" : "暂停实时"}
+          <span className="text-[11.5px] text-fg-3 tabular">
+            {data.length} 条
+            {nextSinceId ? "+（还有更多，可加载）" : ""}
+          </span>
+          <Button size="sm" onClick={() => setPaused(!pausedAt)}>
+            {pausedAt ? <Play className="size-3" /> : <Pause className="size-3" />}
+            {pausedAt ? "继续实时" : "暂停实时"}
           </Button>
         </div>
       </div>
@@ -273,12 +340,12 @@ function RequestsTab() {
             {table.getRowModel().rows.map((row, i) => (
               <tr
                 key={row.id}
-                onClick={() => s.openRequest(row.original.id)}
+                onClick={() => openRequest(row.original.id)}
                 className={cn(
                   "h-[30px] cursor-default hover:bg-hover",
                   i % 2 && "bg-black/[0.018] dark:bg-white/[0.015]",
-                  s.drawerReqId === row.original.id && "bg-accent-soft!",
-                  s.now - row.original.ts < 1600 && "qq-row-in",
+                  drawerReqId === row.original.id && "bg-accent-soft!",
+                  now - row.original.ts < 1600 && "qq-row-in",
                 )}
               >
                 {row.getVisibleCells().map((c) => (
@@ -290,55 +357,135 @@ function RequestsTab() {
             ))}
           </tbody>
         </table>
-        {data.length === 0 && (
+        {loading && rows.length === 0 && (
+          <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-fg-3">
+            <Spinner className="size-3.5" /> 正在从后台加载请求…
+          </div>
+        )}
+        {!loading && error && rows.length === 0 && (
+          <div className="flex flex-col items-center gap-2 py-12 text-[12px] text-fg-2">
+            <span>加载请求失败：{error}</span>
+            <Button size="sm" onClick={() => void load("reset")}>
+              重试
+            </Button>
+          </div>
+        )}
+        {!loading && !error && data.length === 0 && (
           <div className="py-12 text-center text-[12px] text-fg-3">没有符合筛选条件的请求</div>
         )}
+        {nextSinceId && data.length > 0 && (
+          <div className="flex items-center justify-center gap-2 border-t border-line py-2">
+            <Button size="sm" disabled={appending} onClick={() => void load("more")}>
+              {appending ? <Spinner className="size-3" /> : null} 加载更多（游标分页）
+            </Button>
+          </div>
+        )}
       </div>
+      <p className="mt-1.5 text-[11px] text-fg-3">
+        查询由后台服务执行（应用 / 状态 / 仅改写 / 搜索为服务端过滤）；模型与 Provider
+        筛选作用于当前已加载的结果集。
+      </p>
     </div>
   );
 }
 
-function seeded(n: number) {
-  const x = Math.sin(n * 9301 + 49297) * 233280;
-  return x - Math.floor(x);
-}
+const PALETTE = ["#d97757", "#2f6df0", "#8b6cf0", "#22a855", "#e0a63f", "#5bb8d4", "#b0b0b8", "#6b6b73"];
 
+/**
+ * 用量标签：总量走后端聚合（GET /api/usage，契约 §3.9）；
+ * 时间直方图与「Agent × 模型」表基于当前已拉取的真实请求日志在本地汇总（如实标注），
+ * 不编造任何样本。
+ */
 function UsageTab() {
   const s = useQio();
   const [range, setRange] = React.useState<"today" | "7d" | "30d">("7d");
-  const ids = ["claude-code", "codex", "zed", "gemini-cli", "aider", "unknown"];
-  const colors: Record<string, string> = {
-    "claude-code": "#d97757",
-    codex: "#6b6b73",
-    zed: "#2f6df0",
-    "gemini-cli": "#8b6cf0",
-    aider: "#22a855",
-    unknown: "#b0b0b8",
-  };
+  const [totals, setTotals] = React.useState<UsageBucket[] | null>(null);
+  const [usageErr, setUsageErr] = React.useState<string | null>(null);
+  const [loadingUsage, setLoadingUsage] = React.useState(true);
+
   const n = range === "today" ? 12 : range === "7d" ? 7 : 30;
-  const scale = range === "today" ? 0.12 : 1;
+  const spanMs = range === "today" ? 2 * 3_600_000 : 86_400_000;
+  const from = Date.now() - n * spanMs;
+
+  React.useEffect(() => {
+    const ac = new AbortController();
+    setLoadingUsage(true);
+    setUsageErr(null);
+    api
+      .usage({ from, to: Date.now(), groupBy: "agent" }, ac.signal)
+      .then((r) => setTotals(r.buckets))
+      .catch((e) => {
+        if (e instanceof ApiError && e.kind === "aborted") return;
+        setUsageErr(e instanceof ApiError ? e.userMessage : String(e));
+        setTotals(null);
+      })
+      .finally(() => setLoadingUsage(false));
+    return () => ac.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [range]);
+
+  // 汇总维度：范围内真实请求里 Token 用量最高的前 7 个 Agent + 「其他」。
+  const inRange = s.requests.filter((r) => r.ts >= from && r.action !== "passthrough");
+  const perAgent = new Map<string, number>();
+  for (const r of inRange) {
+    perAgent.set(r.app, (perAgent.get(r.app) ?? 0) + r.tokensIn + r.tokensOut);
+  }
+  const topIds = [...perAgent.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 7)
+    .map(([id]) => id);
+  const ids = [...topIds, "__rest__"];
+  const colorOf = (id: string) => PALETTE[Math.max(0, ids.indexOf(id)) % PALETTE.length];
+  const agentLabel = (id: string) =>
+    id === "__rest__"
+      ? "其他"
+      : id === "unknown"
+        ? "未知来源"
+        : (s.agents.find((a) => a.id === id)?.name ?? id);
+
   const buckets = Array.from({ length: n }, (_, b) => {
-    const vals = ids.map((id, k) => {
-      const w = [5.2, 3.4, 0.8, 1.2, 0.6, 0.5][k];
-      const off = id === "aider" && b % 3 ? 0 : 1;
-      return Math.round(w * (0.5 + seeded(b * 7 + k + n) * 0.9) * 1_000_000 * scale * off);
+    const lo = from + b * spanMs;
+    const hi = lo + spanMs;
+    const vals = ids.map((id) => {
+      let v = 0;
+      for (const r of inRange) {
+        if (r.ts < lo || r.ts >= hi) continue;
+        const hit = topIds.includes(r.app) ? r.app : "__rest__";
+        if (hit === id) v += r.tokensIn + r.tokensOut;
+      }
+      return v;
     });
     return { b, vals, total: vals.reduce((a, v) => a + v, 0) };
   });
-  const max = Math.max(...buckets.map((x) => x.total));
+  const max = Math.max(...buckets.map((x) => x.total), 1);
   const label = (b: number) => {
     if (range === "today") return `${String(b * 2).padStart(2, "0")}时`;
-    const d = new Date(Date.now() - (n - 1 - b) * 86_400_000);
+    const d = new Date(from + (b + 1) * spanMs - 1);
     return `${d.getMonth() + 1}/${d.getDate()}`;
   };
-  const totals = ids.map((id, k) => ({ id, total: buckets.reduce((a, x) => a + x.vals[k], 0) }));
-  const sum = totals.reduce((a, t) => a + t.total, 0);
+  // 总量优先用后端聚合；失败时回退为本地已拉取请求汇总（并明确标注）。
+  const fallbackTotals = ids.map((id) => ({
+    id,
+    total: ids.indexOf(id) === ids.length - 1 && id === "__rest__"
+      ? inRange
+          .filter((r) => !topIds.includes(r.app))
+          .reduce((a, r) => a + r.tokensIn + r.tokensOut, 0)
+      : (perAgent.get(id) ?? 0),
+  }));
+  const serverSum = (totals ?? []).reduce((a, t) => a + t.tokensIn + t.tokensOut, 0);
+  const localSum = buckets.reduce((a, x) => a + x.total, 0);
+  const totalsRows: { id: string; total: number }[] = totals
+    ? [...totals]
+        .sort((a, b) => b.tokensIn + b.tokensOut - (a.tokensIn + a.tokensOut))
+        .map((t) => ({ id: t.key, total: t.tokensIn + t.tokensOut }))
+    : fallbackTotals.filter((t) => t.total > 0);
+  const sum = totals ? serverSum : localSum;
 
   const byModel = new Map<
     string,
     { app: string; model: string; reqs: number; tin: number; tout: number }
   >();
-  for (const r of s.requests) {
+  for (const r of inRange) {
     if (!r.actualModel) continue;
     const k = r.app + "|" + r.actualModel;
     const e = byModel.get(k) ?? { app: r.app, model: r.actualModel, reqs: 0, tin: 0, tout: 0 };
@@ -363,17 +510,30 @@ function UsageTab() {
         />
         <span className="text-[12px] text-fg-2">
           共 <b className="text-fg tabular">{tokens(sum)}</b> Token
+          {totals ? "（后端 /api/usage 聚合）" : "（当前已拉取的请求汇总）"}
         </span>
+        {loadingUsage && <Spinner className="size-3.5 text-fg-3" />}
       </div>
+      {usageErr && (
+        <div className="mb-3 flex items-center gap-2 rounded-[9px] bg-warn-soft px-3 py-2 text-[12px] text-warn">
+          后端用量聚合不可用：{usageErr}。下图改用当前已拉取的请求日志汇总。
+        </div>
+      )}
       <div className="rounded-[12px] p-4 shadow-[0_0_0_0.5px_var(--qq-line-strong)]">
         <div className="mb-3 flex flex-wrap gap-x-4 gap-y-1 text-[11.5px]">
-          {totals.map((t) => (
+          {totalsRows.map((t) => (
             <span key={t.id} className="flex items-center gap-1.5 text-fg-2">
-              <span className="size-2 rounded-[2px]" style={{ background: colors[t.id] }} />
-              {t.id === "unknown" ? "未知来源" : s.agents.find((a) => a.id === t.id)?.name}
+              <span
+                className="size-2 rounded-[2px]"
+                style={{ background: colorOf(ids.includes(t.id) ? t.id : "__rest__") }}
+              />
+              {agentLabel(t.id)}
               <span className="text-fg tabular">{tokens(t.total)}</span>
             </span>
           ))}
+          {totalsRows.length === 0 && !loadingUsage && (
+            <span className="text-fg-3">范围内没有可统计的 Token（透传请求不解密，不计入）</span>
+          )}
         </div>
         <div className="flex h-[200px] items-end gap-[3px]">
           {buckets.map((bk) => (
@@ -386,12 +546,14 @@ function UsageTab() {
                 className="flex w-full max-w-[38px] flex-col-reverse overflow-hidden rounded-[4px] group-hover:opacity-80"
                 style={{ height: `${(bk.total / max) * 100}%` }}
               >
-                {bk.vals.map((v, k) => (
-                  <div
-                    key={k}
-                    style={{ height: `${(v / bk.total) * 100}%`, background: colors[ids[k]] }}
-                  />
-                ))}
+                {bk.vals.map((v, k) =>
+                  v > 0 ? (
+                    <div
+                      key={k}
+                      style={{ height: `${(v / Math.max(bk.total, 1)) * 100}%`, background: colorOf(ids[k]) }}
+                    />
+                  ) : null,
+                )}
               </div>
             </div>
           ))}
@@ -404,10 +566,13 @@ function UsageTab() {
           ))}
         </div>
         <p className="mt-2 text-[11px] text-fg-3">
-          原型使用轻量 SVG/CSS 图表；正式版使用 ECharts。
+          直方图按当前已拉取的请求日志（后台保留上限内）在本地汇总；Token 总量以后端
+          /api/usage 聚合为准。透传请求不解密，不计入 Token。
         </p>
       </div>
-      <h3 className="mt-5 mb-2 text-[13px] font-semibold">Agent × 模型（本次会话的请求）</h3>
+      <h3 className="mt-5 mb-2 text-[13px] font-semibold">
+        Agent × 模型（当前已拉取的请求）
+      </h3>
       <div className="overflow-hidden rounded-[10px] shadow-[0_0_0_0.5px_var(--qq-line-strong)]">
         <table className="w-full text-[12px]">
           <thead>
@@ -427,7 +592,7 @@ function UsageTab() {
                   <td className="px-3">
                     <span className="flex items-center gap-1.5">
                       {a && <AgentIcon agent={a} size={16} className="text-fg-2" />}
-                      {a?.name}
+                      {a?.name ?? r.app}
                     </span>
                   </td>
                   <td className="px-3 font-mono text-[11.5px]">{r.model}</td>
@@ -441,6 +606,13 @@ function UsageTab() {
                 </tr>
               );
             })}
+            {rows.length === 0 && (
+              <tr>
+                <td colSpan={5} className="px-3 py-6 text-center text-[12px] text-fg-3">
+                  当前已拉取的请求中没有可统计的模型用量
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>

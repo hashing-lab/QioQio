@@ -21,7 +21,10 @@ export function RecentRequests() {
   const rows = visible.slice(0, 9);
   const showProvider = w >= 980;
   const showLatency = w >= 860;
-  const today = s.requests.length + 1180;
+  // 真实统计：只基于后台已拉取的请求日志（不编造样本）。
+  const dayStart = new Date();
+  dayStart.setHours(0, 0, 0, 0);
+  const todayCount = s.requests.filter((r) => r.ts >= dayStart.getTime()).length;
   const errs = s.requests.filter((r) => r.status === "error").length;
   const cols = cn(
     "grid items-center gap-3 px-3",
@@ -88,9 +91,13 @@ export function RecentRequests() {
         </div>
         {rows.length === 0 && (
           <div className="px-3 py-8 text-center text-[12px] text-fg-3">
-            {s.gateway.status !== "running"
-              ? "Gateway 未运行，没有新请求"
-              : "还没有该 Agent 的请求"}
+            {s.connection !== "open"
+              ? "后台服务未连接，暂不显示请求（不展示模拟数据）"
+              : s.gateway.status !== "running"
+                ? "Gateway 未运行，没有新请求"
+                : scope === "agent"
+                  ? "还没有该 Agent 的请求"
+                  : "还没有经过 QioQio 的请求"}
           </div>
         )}
         {rows.map((r, i) => (
@@ -122,7 +129,7 @@ export function RecentRequests() {
           </button>
         ))}
         <div className="flex items-center gap-3 border-t border-line px-3 py-1.5 text-[11.5px] whitespace-nowrap text-fg-3">
-          <span className="tabular">今日 {today.toLocaleString()} 次</span>
+          <span className="tabular">今日 {todayCount.toLocaleString()} 次（已拉取 {s.requests.length} 条）</span>
           <span className="tabular">
             错误率 {((errs / Math.max(1, s.requests.length)) * 100).toFixed(1)}%
           </span>

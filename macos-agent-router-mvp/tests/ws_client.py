@@ -30,16 +30,23 @@ class WSClientError(Exception):
 
 
 class WSClient:
-    def __init__(self, host: str = "127.0.0.1", port: int = 8787, path: str = "/v1/responses"):
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8787,
+        path: str = "/v1/responses",
+        extra_headers: dict[str, str] | None = None,
+    ):
         self.sock = socket.create_connection((host, port), timeout=10)
         self.sock.settimeout(10)
         self.rfile = self.sock.makefile("rb")
         self.key = base64.b64encode(os.urandom(16)).decode("ascii")
         self.handshake_headers: dict[str, str] = {}
         self.subprotocol = ""
-        self._handshake(path)
+        self._handshake(path, extra_headers or {})
 
-    def _handshake(self, path: str) -> None:
+    def _handshake(self, path: str, extra_headers: dict[str, str]) -> None:
+        extra = "".join(f"{name}: {value}\r\n" for name, value in extra_headers.items())
         request = (
             f"GET {path} HTTP/1.1\r\n"
             "Host: 127.0.0.1\r\n"
@@ -48,6 +55,7 @@ class WSClient:
             f"Sec-WebSocket-Key: {self.key}\r\n"
             "Sec-WebSocket-Version: 13\r\n"
             "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n"
+            f"{extra}"
             "\r\n"
         ).encode("ascii")
         self.sock.sendall(request)

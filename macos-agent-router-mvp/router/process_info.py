@@ -4,6 +4,20 @@ Socket attribution is best-effort: the local TCP peer port is matched to a
 process with `lsof`, then the executable path is read with `proc_pidpath`.
 PID reuse is guarded by the process start timestamp.  We never inject code or
 read another process's memory.
+
+Stage 6 (process discovery):
+
+* ``script_from_command`` separates interpreter-run scripts (python3 a.py vs
+  python3 b.py) so they never merge into one agent merely because they share
+  an interpreter binary.
+* ``verify_process`` is the explicit PID-reuse guard: a recorded
+  (pid, start_time) pair is re-checked before it is trusted.
+* ``ProcessAttributor`` downgrades confidence to ``unknown`` when several
+  processes hold the same local port (shared connection), and drops cached
+  attributions whose process has exited.
+* User-Agent or any other HTTP header is never consulted: identity comes only
+  from socket metadata, ``proc_pidpath``, ``ps``, bundle metadata and
+  codesign identifiers.
 """
 
 from __future__ import annotations
@@ -12,13 +26,26 @@ import ctypes
 import os
 import plistlib
 import re
+import shlex
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 LIBPROC = "/usr/lib/libproc.dylib"
+
+# Identity sources (stage-6 task A).  ``network_extension`` covers the
+# transparent-proxy / local-capture path, which can only provide PID/path
+# metadata - it must never be labeled authoritative (ARCH §4).
+KNOWN_SOURCES = (
+    "console_launch",
+    "cli_wrapper",
+    "network_extension",
+    "socket_attribution",
+    "manual",
+    "unknown",
+)
 
 
 @dataclass(frozen=True)
@@ -32,6 +59,8 @@ class ProcessInfo:
     name: str = ""
     source: str = "socket_attribution"
     confidence: str = "best_effort"
+    script_path: str = ""
+    note: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -43,6 +72,8 @@ class ProcessInfo:
             "name": self.name,
             "source": self.source,
             "confidence": self.confidence,
+            "scriptPath": self.script_path or None,
+            "note": self.note or None,
         }
 
 
@@ -188,6 +219,106 @@ def display_name(executable: str, command: str, bundle: str) -> str:
     return os.path.basename(executable) if executable else "unknown"
 
 
+# Interpreter basenames whose command line may carry a script path (stage-6
+# task B).  Kept conservative on purpose: a false "script" match would split
+# one agent into several stable keys.
+_SCRIPT_EXTENSIONS = (
+    ".py",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".mts",
+    ".cts",
+    ".rb",
+    ".pl",
+    ".php",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".applescript",
+    ".scpt",
+)
+_SHELL_BASENAMES = {"bash", "sh", "zsh", "fish", "tclsh", "osascript", "pwsh", "csh", "tcsh"}
+
+
+def _is_interpreter(basename: str) -> bool:
+    lowered = basename.lower()
+    if lowered in _SHELL_BASENAMES:
+        return True
+    return lowered.startswith(
+        ("python", "node", "deno", "bun", "ruby", "perl", "php", "jupyter", "uvicorn")
+    )
+
+
+def script_from_command(command: str) -> str:
+    """Return the script path an interpreter was started with, if any.
+
+    ``python3 -u /opt/agent.py --x`` -> ``/opt/agent.py``.  ``python3 -c '…'``,
+    ``python3 -m pkg`` or non-interpreter command lines return ``""``.  Only
+    tokens that look like script paths (known extension and either an absolute
+    path or an existing relative file) qualify.
+    """
+    if not command:
+        return ""
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        parts = command.split()
+    if not parts or not _is_interpreter(os.path.basename(parts[0])):
+        return ""
+    for token in parts[1:]:
+        if token.startswith("-"):
+            continue
+        if not token.lower().endswith(_SCRIPT_EXTENSIONS):
+            continue
+        if "/" not in token and not os.path.isfile(token):
+            continue
+        return token
+    return ""
+
+
+def pid_alive(pid: int | None) -> bool:
+    """Cheap liveness probe (no subprocess); PermissionError means it exists."""
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def verify_process(
+    pid: int | None,
+    expected_start_time: float | None,
+    *,
+    tolerance: float = 2.0,
+) -> str:
+    """PID-reuse guard: re-check a recorded (pid, start_time) identity.
+
+    Returns ``match`` (same live process), ``exited`` (no such process),
+    ``reused`` (the PID now belongs to a different process) or ``unverified``
+    (start time unknown/not readable - never treated as a positive match).
+    """
+    if not pid or pid <= 0:
+        return "unverified"
+    if not pid_alive(pid):
+        return "exited"
+    if expected_start_time is None:
+        return "unverified"
+    current = process_start_time(pid)
+    if current is None:
+        return "unverified"
+    if abs(current - float(expected_start_time)) <= tolerance:
+        return "match"
+    return "reused"
+
+
 def describe_pid(pid: int, *, source: str = "socket_attribution") -> ProcessInfo | None:
     if pid <= 0:
         return None
@@ -197,6 +328,12 @@ def describe_pid(pid: int, *, source: str = "socket_attribution") -> ProcessInfo
     command = command_line(pid)
     bundle = bundle_id(executable)
     signing = signing_identifier(executable)
+    script = script_from_command(command)
+    # Metadata-only sources can never claim authoritative confidence: the
+    # network-extension path provides PID/path at best (ARCH §4).
+    confidence = "best_effort"
+    if source not in KNOWN_SOURCES:
+        source = "unknown"
     return ProcessInfo(
         pid=pid,
         executable=executable,
@@ -206,7 +343,8 @@ def describe_pid(pid: int, *, source: str = "socket_attribution") -> ProcessInfo
         signing_identifier=signing,
         name=display_name(executable, command, bundle),
         source=source,
-        confidence="best_effort",
+        confidence=confidence,
+        script_path=script,
     )
 
 
@@ -285,7 +423,17 @@ def descendants(root_pid: int) -> list[int]:
 
 
 class ProcessAttributor:
-    """Socket peer-port -> process attribution with a short cache."""
+    """Socket peer-port -> process attribution with a short cache.
+
+    Stage 6 honesty rules:
+
+    * If several processes hold the same local port (shared connection:
+      browser helpers, daemons, proxy chains) the attribution is not unique -
+      confidence degrades to ``unknown`` instead of silently taking the first
+      PID (task F: shared connection confidence downgrade).
+    * A cached entry whose process has exited is dropped and re-resolved, so a
+      closed short-lived connection cannot inherit a dead PID (race window).
+    """
 
     def __init__(self, cache_ttl: float = 2.0):
         self.cache_ttl = cache_ttl
@@ -295,9 +443,26 @@ class ProcessAttributor:
         now = time.time()
         cached = self._cache.get(local_port)
         if cached and now - cached[0] < self.cache_ttl:
-            return cached[1]
+            info = cached[1]
+            if info is None or info.pid <= 0 or pid_alive(info.pid):
+                return info
+            # Cached process died: fall through and re-resolve.
         pids = pids_for_local_port(local_port)
-        info = describe_pid(pids[0]) if pids else None
+        if not pids:
+            info = None
+        elif len(pids) == 1:
+            info = describe_pid(pids[0])
+        else:
+            info = describe_pid(pids[0])
+            if info is not None:
+                info = replace(
+                    info,
+                    confidence="unknown",
+                    note=(
+                        f"shared_connection:{len(pids)} processes hold local port "
+                        f"{local_port}; attribution is not unique"
+                    ),
+                )
         self._cache[local_port] = (now, info)
         return info
 

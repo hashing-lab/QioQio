@@ -44,6 +44,11 @@ function mismatchNote(m: RuleMatch, r: RouteInput) {
   return null;
 }
 
+/**
+ * ⚠仅 Demo 模拟器使用的前端路由模拟（原型的第二套规则引擎）。
+ * 生产路径一律调用 `POST /api/rules/dry-run`（唯一 PolicyEvaluator，00-api-contract.md §2）；
+ * 本函数不得出现在生产数据流中（store 的生产分支不引用它）。
+ */
 export function resolveRoute(input: RouteInput, rules: Rule[]): { rule: Rule; trace: TraceStep[] } {
   const trace: TraceStep[] = [];
   for (const rule of rules) {
@@ -77,8 +82,19 @@ export function isParsedEndpoint(host: string, endpoints: HostEntry[]) {
   return endpoints.some((e) => e.enabled && glob(e.host, host));
 }
 
+/** 后端未连接（rules 为空）时的兜底默认规则：默认策略 = keep（ARCH §9 首次接入先观察不改写）。 */
+export const FALLBACK_DEFAULT_RULE: Rule = {
+  id: "r-default",
+  name: "全局默认",
+  enabled: true,
+  origin: "default",
+  match: {},
+  action: { kind: "keep" },
+  hits24h: 0,
+};
+
 export function defaultRule(rules: Rule[]) {
-  return rules.find((r) => r.origin === "default")!;
+  return rules.find((r) => r.origin === "default") ?? FALLBACK_DEFAULT_RULE;
 }
 
 export function agentStrategy(agentId: string, rules: Rule[]): Strategy {
@@ -133,7 +149,7 @@ export const STRATEGY_META: Record<StrategyKind, { label: string; desc: string; 
   },
   passthrough: {
     label: "透传",
-    desc: "隧道直通，不解密：只记录主机、字节数和时长",
+    desc: "入口层（pre-TLS）直通不解密：只记录主机、字节数和时长。命中已知 Endpoint 后的 request 阶段透传发生在 TLS 终止之后，仍会解析主机与请求元数据",
     caps: { gateway: true, parse: false, rewrite: false },
   },
   bypass: {
@@ -178,15 +194,35 @@ export function bypassAvailability(
       ok: false,
       reason: "未知来源无法单独绕过：系统代理不支持按进程设置例外。可按域名加入绕过列表。",
     };
-  if (agentAccess(agent, settings) === "env-proxy") return { ok: true };
+  const access = agentAccess(agent, settings);
+  if (access === "env-proxy") return { ok: true };
+  if (access === "none") {
+    // 该 Agent 尚未经过任何接入入口（如手动登记后未产生流量）：
+    // 「通过系统代理接入」的旧理由在这里是虚假陈述。
+    return {
+      ok: false,
+      reason: `${agent.name} 目前没有经过任何接入入口（系统代理 / CLI 集成 / 控制台启动）。先让它产生一次经 QioQio 的流量，或把它的域名加入绕过列表。`,
+    };
+  }
   return {
     ok: false,
-    reason: `${agent.name} 通过系统代理接入，而系统代理无法按应用设置例外。可改用「透传」，或把它的域名加入绕过列表。`,
+    reason: `${agent.name} 通过系统代理接入，而系统代理无法按应用设置例外。可改用「透传」，或把它的域名加入绕过列表（ARCH §5）。`,
   };
 }
 
-/** Whether the agent's traffic reaches the gateway at all given the global access mode. */
+/**
+ * Agent 流量是否、以及如何到达 Gateway。
+ * 接入方式可并存（ARCH §3）：按 `ingressSources` 判定；无 canonical 数据的 Demo
+ * Agent 回退到 deprecated `access` + deprecated `settings.accessMode`。
+ */
 export function agentAccess(agent: Agent, settings: Settings): Agent["access"] | "none" {
+  if (agent.ingressSources) {
+    if (agent.ingressSources.includes("system_proxy")) return "system-proxy";
+    if (agent.ingressSources.includes("cli_wrapper") || agent.ingressSources.includes("console_launch"))
+      return "env-proxy";
+    return "none";
+  }
+  // Demo / 旧数据回退路径（生产 canonical Agent 一定带 ingressSources）。
   if (agent.access === "system-proxy" && settings.accessMode === "cli") return "none";
   return agent.access;
 }
@@ -196,6 +232,20 @@ export const ACCESS_LABEL: Record<Agent["access"] | "none", string> = {
   "env-proxy": "Shell 集成（环境变量）",
   none: "未接入",
 };
+
+const INGRESS_SOURCE_LABEL: Record<string, string> = {
+  system_proxy: "系统代理",
+  cli_wrapper: "CLI Shell 集成",
+  console_launch: "控制台启动",
+  network_extension: "Network Extension",
+};
+
+/** Agent 实际经过的入口（可多个，ARCH §3）；无 canonical 数据时回退二值 access。 */
+export function agentIngressText(agent: Agent, settings: Settings): string {
+  const src = agent.ingressSources ?? [];
+  if (src.length) return src.map((m) => INGRESS_SOURCE_LABEL[m] ?? m).join(" + ");
+  return ACCESS_LABEL[agentAccess(agent, settings)];
+}
 
 export const PROTOCOL_LABEL: Record<string, string> = {
   anthropic: "Anthropic Messages",

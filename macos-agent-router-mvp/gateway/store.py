@@ -65,6 +65,20 @@ ALLOWED_KEYS = frozenset(
         "request_modified",
         "body_bytes",
         "websocket",
+        # stage 4: policy trace / strategy / usage metadata (never bodies or
+        # credentials; values are curated by mock_gateway before logging)
+        "strategy",
+        "selected_rule_id",
+        "provider",
+        "route_mode",
+        "fallback_provider",
+        "fallback_reason",
+        "ttft_ms",
+        "tokens_in",
+        "tokens_out",
+        "tokens_cached",
+        "usage_quality",
+        "usage_method",
     }
 )
 

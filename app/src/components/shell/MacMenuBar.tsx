@@ -86,7 +86,7 @@ function MenuBarExtra() {
       <div className="flex items-center justify-between px-2 pt-1 pb-2">
         <div>
           <div className="font-semibold">QioQio</div>
-          <div className="text-[11px] text-fg-3">qioqiod · 127.0.0.1:{s.settings.port}</div>
+          <div className="text-[11px] text-fg-3">qioqiod · HTTP 127.0.0.1:{s.settings.ports.frontend} · Gateway 127.0.0.1:{s.settings.ports.gateway}</div>
         </div>
         <Switch
           checked={s.gateway.status !== "stopped"}

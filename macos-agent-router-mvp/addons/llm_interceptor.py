@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import contextvars
 import fnmatch
+import hmac
 import ipaddress
 import json
 import os
@@ -41,9 +42,18 @@ from capture.llm import (  # noqa: E402
     detect_protocol,
     extract_request_metadata,
 )
+from gateway.protocols import parse_usage  # noqa: E402
 from router.endpoints import EndpointRegistry  # noqa: E402
 from router.model_selection import ModelSelectionStrategy  # noqa: E402
-from router.policy import AppIdentity, BypassPolicy  # noqa: E402
+from router.policy import (  # noqa: E402
+    AppIdentity,
+    BypassPolicy,
+    OrderedRuleStore,
+    PolicyDecision,
+    PolicyEvaluator,
+    rules_file,
+)
+from router.providers import ProviderRegistry, providers_file  # noqa: E402
 
 _CURRENT_PROCESS: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "agent_router_process", default=None
@@ -153,6 +163,11 @@ class LLMInterceptor:
         self.require_internal_token = False
         self.model_strategy: ModelSelectionStrategy | None = None
         self.model_config_file = ""
+        self.rules_store: OrderedRuleStore | None = None
+        self.rules_config_file = ""
+        self.providers: ProviderRegistry | None = None
+        self.providers_config_file = ""
+        self.evaluator: PolicyEvaluator | None = None
         self._client_meta: dict[str, tuple[float, dict[str, Any]]] = {}
 
     def load(self, loader) -> None:  # type: ignore[no-untyped-def]
@@ -252,6 +267,18 @@ class LLMInterceptor:
             "",
             "Optional model-selection config (default/endpoint/application/manual).",
         )
+        loader.add_option(
+            "llm_rules_file",
+            str,
+            "",
+            "Ordered canonical rules JSON (empty uses the default runtime path).",
+        )
+        loader.add_option(
+            "llm_providers_file",
+            str,
+            "",
+            "Provider metadata JSON (empty uses the default runtime path).",
+        )
 
         patched = _install_process_context_patch()
         if not patched:
@@ -348,6 +375,35 @@ class LLMInterceptor:
                 self.internal_token = Path(token_path).read_text(encoding="utf-8").strip()
             except OSError:
                 self.internal_token = ""
+        rules_path = str(ctx.options.llm_rules_file or "").strip() or str(rules_file())
+        if rules_path != self.rules_config_file:
+            self.rules_config_file = rules_path
+            try:
+                self.rules_store = OrderedRuleStore(rules_path)
+            except Exception as exc:  # noqa: BLE001 - never break the proxy
+                self.rules_store = None
+                ctx.log.error(f"agent-router: cannot load ordered rules: {exc!r}")
+        providers_path = str(ctx.options.llm_providers_file or "").strip() or str(providers_file())
+        if providers_path != self.providers_config_file:
+            self.providers_config_file = providers_path
+            try:
+                from router.providers import production_keystore  # noqa: E402
+
+                self.providers = ProviderRegistry(providers_path, keystore=production_keystore())
+            except Exception as exc:  # noqa: BLE001 - never break the proxy
+                self.providers = None
+                ctx.log.error(f"agent-router: cannot load providers: {exc!r}")
+        # The single canonical evaluator (contract §2): pre-TLS and request
+        # phase decisions, dry-run and the data plane all share this instance.
+        if self.policy is not None:
+            self.evaluator = PolicyEvaluator(
+                self.policy,
+                rules=self.rules_store,
+                registry=self.registry,
+                providers=self.providers,
+            )
+        else:
+            self.evaluator = None
 
     def _process_metadata(self) -> dict[str, Any]:
         return _CURRENT_PROCESS.get() or {}
@@ -446,8 +502,10 @@ class LLMInterceptor:
         process cannot use this port as an unauthenticated MITM service.
         """
         token = str(flow.request.headers.get("X-Agent-Router-Token", "") or "")
+        # Constant-time comparison, same as the Control API gate (control.py):
+        # the port is loopback-only but timing should not leak the token.
         if self.require_internal_token and (
-            not self.internal_token or token != self.internal_token
+            not self.internal_token or not hmac.compare_digest(token, self.internal_token)
         ):
             flow.response = http.Response.make(
                 403,
@@ -499,7 +557,7 @@ class LLMInterceptor:
         port: int,
         method: str,
         path: str,
-        decision: Any,
+        decision: PolicyDecision,
         websocket: bool,
     ) -> None:
         record = {
@@ -510,17 +568,26 @@ class LLMInterceptor:
             "port": port,
             "path": path.split("?", 1)[0],
             "method": method,
-            "decision": decision.action,
+            "decision": decision.decision,
             "reason": decision.reason,
             "phase": decision.phase,
+            "strategy": decision.strategy,
+            "selected_rule_id": decision.selected_rule_id,
+            "rule_name": decision.rule_name,
+            "provider": decision.provider,
+            "fallback": decision.fallback,
+            "original_model": decision.original_model,
+            "actual_model": decision.actual_model,
             "endpoint_id": decision.endpoint_id,
+            "adapter": decision.adapter,
             "application": app.name,
             "application_source": app.source,
             "application_confidence": app.confidence,
             "pid": app.pid,
             "launch_session_id": app.launch_session_id,
-            "application_policy": decision.app_policy,
+            "application_policy": decision.app_policy_legacy,
             "request_modified": decision.request_modified,
+            "trace": [entry.to_dict() for entry in decision.trace],
             "capture_mode": self.capture_mode,
             "gateway": self.gateway_url,
         }
@@ -528,13 +595,14 @@ class LLMInterceptor:
         if self.log_metadata:
             ctx.log.info(
                 "agent-router: route "
-                f"{decision.action} reason={decision.reason} "
+                f"{decision.decision} strategy={decision.strategy} reason={decision.reason} "
+                f"rule={decision.selected_rule_id or '-'} "
                 f"host={host} path={path.split('?', 1)[0]} "
                 f"app={app.name} pid={app.pid} launch={app.launch_session_id or '-'}"
             )
 
     def _attach_app_headers(
-        self, flow: http.HTTPFlow, app: AppIdentity, decision: Any
+        self, flow: http.HTTPFlow, app: AppIdentity, decision: PolicyDecision
     ) -> None:
         flow.request.headers["X-Mock-App"] = app.name[:200]
         flow.request.headers["X-Mock-App-Source"] = app.source[:80]
@@ -542,6 +610,14 @@ class LLMInterceptor:
         flow.request.headers["X-Mock-Launch-Session"] = app.launch_session_id[:200]
         flow.request.headers["X-Mock-Decision"] = decision.reason[:80]
         flow.request.headers["X-Mock-Endpoint-Id"] = decision.endpoint_id[:120]
+        flow.request.headers["X-Mock-Strategy"] = decision.strategy[:40]
+        flow.request.headers["X-Mock-Rule-Id"] = decision.selected_rule_id[:120]
+        if decision.provider:
+            flow.request.headers["X-Mock-Provider"] = decision.provider[:120]
+        if decision.fallback:
+            flow.request.headers["X-Mock-Fallback-Reason"] = str(
+                decision.fallback.get("reason", "")
+            )[:120]
         if app.pid is not None:
             flow.request.headers["X-Mock-App-Pid"] = str(app.pid)
         if app.executable:
@@ -558,6 +634,9 @@ class LLMInterceptor:
 
         Unlike the legacy path, the application is advisory.  A request from
         an unknown process to a known LLM route still goes to the gateway.
+        Every decision comes from the single canonical ``PolicyEvaluator``
+        (contract §2) over a rule snapshot frozen at request start; the rule
+        store is shared with the frontend's pre-TLS view and ``/api/rules``.
         """
 
         if self.gateway_parts is None or self.registry is None:
@@ -573,45 +652,49 @@ class LLMInterceptor:
             and flow.request.headers.get("upgrade", "").lower() == "websocket"
         )
         app = self._app_from_flow(flow)
-        match = self.registry.match(host, port, method, path, websocket=websocket)
+
+        # Freeze the ordered rules at request start: config updates only
+        # affect new requests (contract §1.6, ARCH §6).
+        frozen = self.evaluator.freeze() if self.evaluator is not None else None
+
+        unsupported = ""
         if websocket and flow.request.headers.get("Sec-WebSocket-Protocol"):
-            # We do not know the semantics of an arbitrary subprotocol.  Do
-            # not force it through the JSON mock gateway; relay it upstream.
-            from router.policy import Decision
+            # We do not know the semantics of an arbitrary subprotocol; the
+            # evaluator turns this into a safe passthrough with trace.
+            unsupported = "unsupported_websocket_subprotocol"
 
-            decision = Decision(
-                "passthrough",
-                "unsupported_websocket_subprotocol",
-                "request",
-                app_policy=self.policy.application_policy(app) if self.policy else "inherit",
-            )
-            self._log_decision(flow, app, host, port, method, path, decision, websocket)
-            flow.metadata["agent_router_passthrough"] = {
-                "reason": decision.reason,
-                "host": host,
-                "path": path.split("?", 1)[0],
-                "started": time.time(),
-                "application": app.name,
-                "request_modified": False,
-            }
-            return
-        if self.policy is None:
-            from router.policy import Decision
+        match = self.registry.match(host, port, method, path, websocket=websocket)
 
-            if match is None:
-                decision = Decision("passthrough", "unknown_endpoint", "request")
+        meta = None
+        payload: Any = None
+        if match is not None and not websocket and not unsupported:
+            content = flow.request.content or b""
+            if len(content) > self.max_body:
+                unsupported = "body_too_large"
             else:
-                decision = Decision(
-                    "gateway",
-                    "known_endpoint",
-                    "request",
-                    endpoint_id=match.endpoint_id,
-                    request_modified=True,
-                )
-        else:
-            decision = self.policy.request(
-                app, match, host, path, method, websocket=websocket
-            )
+                try:
+                    payload = json.loads(content.decode("utf-8")) if content else {}
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    unsupported = "non_json_body"
+                else:
+                    if not isinstance(payload, dict):
+                        unsupported = "non_object_json"
+            if not unsupported and isinstance(payload, dict):
+                meta = extract_request_metadata(match.protocol, payload)
+        original_model = meta.model if meta is not None else ""
+
+        decision = self._canonical_decision(
+            app,
+            host,
+            port,
+            method,
+            path,
+            websocket=websocket,
+            match=match,
+            original_model=original_model,
+            unsupported=unsupported,
+            frozen=frozen,
+        )
         self._log_decision(flow, app, host, port, method, path, decision, websocket)
         if not decision.to_gateway:
             flow.metadata["agent_router_passthrough"] = {
@@ -621,18 +704,25 @@ class LLMInterceptor:
                 "started": time.time(),
                 "application": app.name,
                 "request_modified": False,
+                "protocol": match.protocol if match is not None else "",
             }
             return
         assert match is not None
         protocol = match.protocol
-        selection = None
-        if self.model_strategy is not None:
+        requested_model = decision.actual_model
+        selection_dict: dict[str, Any] | None = None
+        if decision.strategy == "route" and not requested_model and self.model_strategy is not None:
+            # Legacy model-selection config remains an input provider: a route
+            # decision without an explicit rule model resolves through it
+            # (manual > session > application > endpoint > default).
             session_key = app.launch_session_id or str(getattr(flow.client_conn, "id", ""))
             selection = self.model_strategy.choose(
                 endpoint_id=match.endpoint_id,
                 application_key=app.stable_key,
                 session_id=session_key,
             )
+            requested_model = selection.model
+            selection_dict = selection.to_dict()
         info = {
             "pid": app.pid,
             "process_name": app.executable,
@@ -658,6 +748,11 @@ class LLMInterceptor:
                 "launch_session_id": app.launch_session_id,
                 "endpoint_id": match.endpoint_id,
                 "decision": decision.reason,
+                "strategy": decision.strategy,
+                "selected_rule_id": decision.selected_rule_id,
+                "provider": decision.provider,
+                "original_model": original_model,
+                "request_modified": decision.request_modified,
                 "capture_mode": self.capture_mode,
                 "gateway": self.gateway_url,
             }
@@ -670,32 +765,22 @@ class LLMInterceptor:
                 websocket=True,
                 original_host=original_host,
                 original_path=original_path,
-                original_model="",
+                original_model=original_model,
                 stream=True,
+                route_mode=decision.strategy,
             )
             self._attach_app_headers(flow, app, decision)
-            if selection is not None:
-                flow.request.headers["X-Mock-Requested-Model"] = selection.model
-                flow.metadata["agent_router_model_selection"] = selection.to_dict()
+            if decision.strategy == "route" and requested_model:
+                flow.request.headers["X-Mock-Requested-Model"] = requested_model
+                if selection_dict is not None:
+                    flow.metadata["agent_router_model_selection"] = selection_dict
             return
 
-        content = flow.request.content or b""
-        if len(content) > self.max_body:
-            self._mark_unsupported_passthrough(
-                flow, app, host, path, "body_too_large", len(content)
-            )
+        if meta is None:
+            # A gateway decision without a parsed body must not forward an
+            # unparsed rewrite: fail safe to passthrough instead.
+            self._mark_unsupported_passthrough(flow, app, host, path, "unparsed_body", 0)
             return
-        try:
-            payload = json.loads(content.decode("utf-8")) if content else {}
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            self._mark_unsupported_passthrough(flow, app, host, path, "non_json_body", len(content))
-            return
-        if not isinstance(payload, dict):
-            self._mark_unsupported_passthrough(
-                flow, app, host, path, "non_object_json", len(content)
-            )
-            return
-        meta = extract_request_metadata(protocol, payload)
         record = {
             "ts": started,
             "event": "capture",
@@ -706,6 +791,7 @@ class LLMInterceptor:
             "pid": app.pid,
             "process": app.name,
             "original_model": meta.model,
+            "actual_model": requested_model or meta.model,
             "stream": meta.stream,
             "message_count": meta.message_count,
             "prompt_chars": meta.prompt_chars,
@@ -719,6 +805,11 @@ class LLMInterceptor:
             "launch_session_id": app.launch_session_id,
             "endpoint_id": match.endpoint_id,
             "decision": decision.reason,
+            "strategy": decision.strategy,
+            "selected_rule_id": decision.selected_rule_id,
+            "provider": decision.provider,
+            "fallback": decision.fallback,
+            "request_modified": decision.request_modified,
             "capture_mode": self.capture_mode,
             "gateway": self.gateway_url,
         }
@@ -734,11 +825,83 @@ class LLMInterceptor:
             original_path=original_path,
             original_model=meta.model,
             stream=meta.stream,
+            route_mode=decision.strategy,
         )
         self._attach_app_headers(flow, app, decision)
-        if selection is not None:
-            flow.request.headers["X-Mock-Requested-Model"] = selection.model
-            flow.metadata["agent_router_model_selection"] = selection.to_dict()
+        if decision.strategy == "route" and requested_model:
+            flow.request.headers["X-Mock-Requested-Model"] = requested_model
+            if selection_dict is not None:
+                flow.metadata["agent_router_model_selection"] = selection_dict
+
+    def _canonical_decision(
+        self,
+        app: AppIdentity,
+        host: str,
+        port: int,
+        method: str,
+        path: str,
+        *,
+        websocket: bool,
+        match: Any | None,
+        original_model: str,
+        unsupported: str,
+        frozen: Any | None,
+    ) -> PolicyDecision:
+        """Single decision source for the request phase (contract §2)."""
+
+        if self.evaluator is None:
+            # No bypass policy file configured: keep the historical minimal
+            # behaviour (known supported endpoint -> gateway; else passthrough).
+            if unsupported:
+                return PolicyDecision(
+                    decision="passthrough",
+                    strategy="inherit",
+                    reason=unsupported,
+                    phase="request",
+                    endpoint_id=match.endpoint_id if match else "",
+                    adapter=match.adapter if match else "",
+                )
+            if match is None:
+                return PolicyDecision(
+                    decision="passthrough",
+                    strategy="inherit",
+                    reason="unknown_endpoint",
+                    phase="request",
+                )
+            if not match.supported_by_gateway:
+                return PolicyDecision(
+                    decision="passthrough",
+                    strategy="inherit",
+                    reason="unsupported_adapter",
+                    phase="request",
+                    endpoint_id=match.endpoint_id,
+                    adapter=match.adapter,
+                    original_model=original_model,
+                    detail=match.adapter,
+                )
+            return PolicyDecision(
+                decision="route",
+                strategy="route",
+                reason="known_endpoint",
+                phase="request",
+                endpoint_id=match.endpoint_id,
+                adapter=match.adapter,
+                original_model=original_model,
+                request_modified=True,
+            )
+        return self.evaluator.evaluate(
+            app=app,
+            host=host,
+            port=port,
+            phase="request",
+            match=match,
+            method=method,
+            path=path,
+            websocket=websocket,
+            original_model=original_model,
+            unsupported=unsupported,
+            frozen=frozen,
+        )
 
     def _mark_unsupported_passthrough(
         self,
@@ -931,13 +1094,16 @@ class LLMInterceptor:
         original_path: str,
         original_model: str,
         stream: bool,
+        route_mode: str = "route",
     ) -> None:
         """Rewrite the request to the loopback gateway without touching TLS.
 
         WebSocket upgrades keep ``Upgrade``, ``Connection``,
         ``Sec-WebSocket-Key``, ``Sec-WebSocket-Version``,
         ``Sec-WebSocket-Protocol`` and ``Sec-WebSocket-Extensions`` exactly as
-        the client sent them.  Only credentials are removed.
+        the client sent them.  Only credentials are removed.  ``route_mode``
+        tells the gateway whether to rewrite the model (``route``) or answer
+        with the original model (``keep``).
         """
 
         pid = info.get("pid")
@@ -960,6 +1126,7 @@ class LLMInterceptor:
         flow.request.headers["X-Mock-Pid"] = str(pid or "")
         flow.request.headers["X-Mock-Process"] = _basename(process_path)
         flow.request.headers["X-Mock-Capture-Mode"] = self.capture_mode
+        flow.request.headers["X-Mock-Route-Mode"] = (route_mode or "route")[:40]
         if websocket:
             flow.request.headers["X-Mock-WebSocket"] = "1"
         if stream or websocket:
@@ -994,27 +1161,88 @@ class LLMInterceptor:
             flow.response.stream = True
             ctx.log.debug("agent-router: streaming SSE response from mock gateway")
 
+    def _upstream_usage(self, flow: http.HTTPFlow) -> dict[str, Any]:
+        """Parse genuine upstream usage from a buffered passthrough response.
+
+        Only non-stream JSON bodies are parsed; SSE bodies are never buffered
+        so their usage stays absent rather than being invented.  Values parsed
+        here are upstream-reported (quality=upstream).
+        """
+
+        response = flow.response
+        if response is None or response.stream:
+            return {}
+        content_type = response.headers.get("content-type", "").lower()
+        if "json" not in content_type:
+            return {}
+        passthrough = flow.metadata.get("agent_router_passthrough") or {}
+        host = str(passthrough.get("host") or flow.request.pretty_host)
+        path = str(passthrough.get("path") or flow.request.path)
+        protocol = str(passthrough.get("protocol") or "") or detect_protocol(host, path, flow.request.method)
+        if not protocol:
+            return {}
+        try:
+            text = response.get_text(strict=False)
+            payload = json.loads(text) if text else None
+        except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+            return {}
+        usage = parse_usage(protocol, payload)
+        if usage is None:
+            return {}
+        return {
+            **usage,
+            "usage_quality": "upstream",
+            "usage_method": "upstream_response",
+        }
+
+    def _gateway_usage(self, flow: http.HTTPFlow, protocol: str) -> dict[str, Any]:
+        """Parse usage from a buffered local-gateway response.
+
+        The gateway generates its own usage estimates (chars/4); they are
+        labelled estimated, never upstream (ARCH §10).
+        """
+
+        response = flow.response
+        if response is None or response.stream:
+            return {}
+        content_type = response.headers.get("content-type", "").lower()
+        if "json" not in content_type:
+            return {}
+        try:
+            text = response.get_text(strict=False)
+            payload = json.loads(text) if text else None
+        except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+            return {}
+        usage = parse_usage(protocol, payload)
+        if usage is None:
+            return {}
+        return {
+            **usage,
+            "usage_quality": "estimated",
+            "usage_method": "gateway_estimate",
+        }
+
     def response(self, flow: http.HTTPFlow) -> None:
         passthrough = flow.metadata.get("agent_router_passthrough")
         if passthrough and flow.response is not None:
-            self._write_record(
-                {
-                    "ts": time.time(),
-                    "event": "passthrough_response",
-                    "status": flow.response.status_code,
-                    "reason": passthrough.get("reason", ""),
-                    "host": passthrough.get("host", ""),
-                    "path": passthrough.get("path", ""),
-                    "application": passthrough.get("application", ""),
-                    "request_modified": False,
-                    "duration_ms": round(
-                        (time.time() - float(passthrough.get("started") or time.time())) * 1000,
-                        3,
-                    ),
-                    "capture_mode": self.capture_mode,
-                    "gateway": self.gateway_url,
-                }
-            )
+            record = {
+                "ts": time.time(),
+                "event": "passthrough_response",
+                "status": flow.response.status_code,
+                "reason": passthrough.get("reason", ""),
+                "host": passthrough.get("host", ""),
+                "path": passthrough.get("path", ""),
+                "application": passthrough.get("application", ""),
+                "request_modified": False,
+                "duration_ms": round(
+                    (time.time() - float(passthrough.get("started") or time.time())) * 1000,
+                    3,
+                ),
+                "capture_mode": self.capture_mode,
+                "gateway": self.gateway_url,
+            }
+            record.update(self._upstream_usage(flow))
+            self._write_record(record)
             return
         meta = flow.metadata.get("agent_router")
         if not meta or not meta.get("handled") or flow.response is None:
@@ -1051,6 +1279,7 @@ class LLMInterceptor:
             "path": meta.get("path", ""),
             "pid": meta.get("pid"),
             "process": meta.get("process", ""),
+            "request_id": flow.response.headers.get("X-Mock-Request-Id", ""),
             "original_model": meta.get("original_model", ""),
             "routed_model": flow.response.headers.get("x-mock-route", ""),
             "score": flow.response.headers.get("x-mock-score", ""),
@@ -1061,6 +1290,8 @@ class LLMInterceptor:
             "capture_mode": self.capture_mode,
             "gateway": self.gateway_url,
         }
+        if not meta.get("stream"):
+            record.update(self._gateway_usage(flow, str(meta.get("protocol") or "")))
         self._write_record(record)
         if self.log_metadata:
             ctx.log.info(

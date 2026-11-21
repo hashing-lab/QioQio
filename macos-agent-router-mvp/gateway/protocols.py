@@ -48,6 +48,62 @@ def estimate_tokens(chars: int) -> int:
     return max(1, (chars + 3) // 4) if chars else 0
 
 
+def parse_usage(protocol: str, payload: dict[str, Any]) -> dict[str, int] | None:
+    """Parse real upstream usage from a response payload (metadata only).
+
+    Returns ``{"tokens_in", "tokens_out", "tokens_cached"}`` using the
+    protocol's genuine usage schema, or ``None`` when the payload carries no
+    usage at all.  Callers must label the result (``quality``) themselves:
+    values parsed here are upstream-reported for passthrough responses, and
+    gateway-estimated for locally generated ones.
+    """
+
+    if not isinstance(payload, dict):
+        return None
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        # Anthropic SSE message_start carries usage inside message; OpenAI
+        # chat chunks may carry it on the chunk itself.
+        message = payload.get("message")
+        if isinstance(message, dict) and isinstance(message.get("usage"), dict):
+            usage = message["usage"]
+        else:
+            return None
+
+    def _int(value: Any) -> int:
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return 0
+
+    if protocol == ANTHROPIC_MESSAGES:
+        cached = _int(usage.get("cache_read_input_tokens")) + _int(
+            usage.get("cache_creation_input_tokens")
+        )
+        return {
+            "tokens_in": _int(usage.get("input_tokens")),
+            "tokens_out": _int(usage.get("output_tokens")),
+            "tokens_cached": cached,
+        }
+    if protocol == OPENAI_CHAT:
+        details = usage.get("prompt_tokens_details")
+        cached = _int(details.get("cached_tokens")) if isinstance(details, dict) else 0
+        return {
+            "tokens_in": _int(usage.get("prompt_tokens")),
+            "tokens_out": _int(usage.get("completion_tokens")),
+            "tokens_cached": cached,
+        }
+    if protocol == OPENAI_RESPONSES:
+        details = usage.get("input_tokens_details")
+        cached = _int(details.get("cached_tokens")) if isinstance(details, dict) else 0
+        return {
+            "tokens_in": _int(usage.get("input_tokens")),
+            "tokens_out": _int(usage.get("output_tokens")),
+            "tokens_cached": cached,
+        }
+    return None
+
+
 def _header_value(value: Any) -> str:
     text = str(value or "")
     return "".join(ch for ch in text if 32 <= ord(ch) < 127)[:200]

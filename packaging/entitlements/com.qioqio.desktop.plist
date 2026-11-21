@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  qioqio 桌面壳最小 entitlements（阶段 8 B 节）。
+
+  规则：
+  - 只申请实际用到的能力。qioqio 不使用 Network Extension、不作 App Store
+    分发，因此**绝不**出现 com.apple.developer.network-extension.* 与
+    App Sandbox（sandbox 会阻断本地 loopback 监听与 spawn CLI）。
+  - WKWebView 在 Hardened Runtime 下需要 JIT 权限（allow-jit），
+    这是唯一的 CS 权限项。
+  - 无证书 / unsigned dev build 时本文件不生效（entitlements 只在签名时嵌入）。
+-->
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+</dict>
+</plist>

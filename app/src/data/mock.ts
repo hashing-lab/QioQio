@@ -584,7 +584,9 @@ export const DEFAULT_SETTINGS = {
   appearance: "system" as const,
   menubarIcon: true,
   accessMode: "system" as const,
-  port: 7890,
+  // 7890 是用户自己的 Clash 上游端口（00-port-map §1），绝不是 QioQio 监听端口；
+  // 这里镜像 ports.frontend 的契约默认值（demoRuntime 会再以真实端口覆盖）。
+  port: 18080,
   storeBodies: false,
   logRetention: 7,
   redact: true,

@@ -5,14 +5,23 @@ tools/scproxy.swift).  Writes use Apple's SystemConfiguration-backed
 `networksetup` CLI, which is the supported mechanism for per-service proxy
 changes and works for the current admin user without disabling SIP.
 
-Safety:
-  * a complete snapshot is taken before any write;
-  * only the selected services are modified;
-  * PAC, auto-discovery and bypass domains are preserved during takeover;
-  * restore refuses to overwrite a proxy configuration that was changed by the
-    user or another program while we were active;
-  * SOCKS is snapshotted and restored but not taken over unless a SOCKS
-    frontend is enabled (not implemented in this MVP).
+Safety (stage 5 productization):
+  * the effective proxy dictionary (``SCDynamicStoreCopyProxies``) and the
+    persistent per-service configuration (``SCPreferences`` /
+    ``SCNetworkService``) are always kept apart; snapshots capture both for
+    every network service, while writes touch only the selected services;
+  * a complete snapshot is taken before any write and is the rollback source;
+  * ``apply_takeover`` is per-service atomic: a failure on service N rolls
+    back services 1..N-1 before raising;
+  * PAC / auto proxy discovery (WPAD) cannot be safely merged with an
+    explicit proxy takeover — takeover is refused, never silently disabled;
+  * SOCKS can only be taken over when the SOCKS5 frontend actually listens
+    (the caller passes its port; an empty port is refused so the system is
+    never pointed at a dead entry);
+  * restore refuses to overwrite a proxy configuration that was changed by
+    the user or another program while we were active
+    (``matches_applied`` = "current equals lastAppliedSnapshot");
+  * SOCKS is snapshotted and restored in every case.
 """
 
 from __future__ import annotations
@@ -319,20 +328,65 @@ class SystemProxyManager:
         services: Sequence[str] | None = None,
         service_mode: str = "active",
         takeover_socks: bool = False,
+        socks_host: str = "127.0.0.1",
+        socks_port: int = 0,
         dry_run: bool = False,
+        snapshot: Snapshot | None = None,
     ) -> list[str]:
-        if takeover_socks:
-            raise SystemProxyError("SOCKS takeover is not implemented in this MVP")
+        """Apply HTTP/HTTPS (and optionally SOCKS) takeover per service, atomically.
+
+        Any failure rolls back the services that were already modified (from
+        ``snapshot`` — a fresh one is captured when not supplied) before
+        raising, so the system is never left half-pointed at the router.
+        """
         if listen_host not in ("127.0.0.1", "localhost"):
             raise SystemProxyError("frontend must bind loopback")
+        if takeover_socks and (not socks_host or not 1 <= int(socks_port) <= 65535):
+            # Never point the system SOCKS setting at an empty/dead port.
+            raise SystemProxyError(
+                "SOCKS takeover requires a listening SOCKS5 frontend port"
+            )
         selected = list(services) if services else self.select_services(service_mode)
         if not selected:
             raise SystemProxyError("no network service selected")
         if dry_run:
             return selected
+        source = snapshot if snapshot is not None else self.snapshot()
         # Takeover must not leave PAC/auto-discovery winning over the proxy.
-        # We preserve them but report a conflict if PAC is active.
-        active = self.active()
+        # We preserve them but refuse when they are active — effective route
+        # would not be our explicit proxy (stage 5 §A).
+        self._assert_no_pac_conflict(source, selected)
+        applied: list[str] = []
+        try:
+            for service in selected:
+                self._set_https(service, "127.0.0.1", listen_port, True)
+                self._set_http(service, "127.0.0.1", listen_port, True)
+                if takeover_socks:
+                    self._set_socks(service, socks_host, int(socks_port), True)
+                # Preserve PAC / discovery / bypass exactly as they were.
+                applied.append(service)
+            return selected
+        except Exception:
+            rollback_errors: list[str] = []
+            for name in applied:
+                original = source.service(name)
+                if original is None:
+                    continue
+                try:
+                    self.restore_service(name, original.get("config") or {})
+                except Exception as exc:  # noqa: BLE001
+                    rollback_errors.append(f"{name}: {exc}")
+            if rollback_errors:
+                raise SystemProxyError(
+                    "takeover failed and partial rollback failed: "
+                    + "; ".join(rollback_errors)
+                ) from None
+            raise
+
+    def _assert_no_pac_conflict(self, snapshot: Snapshot, selected: Sequence[str]) -> None:
+        """Refuse takeover when PAC/WPAD is active on the effective dictionary
+        or on the persistent configuration of any selected service."""
+        active = snapshot.active
         if _boolish(active.get("ProxyAutoConfigEnable")) or _boolish(
             active.get("ProxyAutoDiscoveryEnable")
         ):
@@ -340,30 +394,93 @@ class SystemProxyManager:
                 "PAC or auto proxy discovery is active; refusing to take over "
                 "because the effective route would not be our HTTP proxy"
             )
-        for service in selected:
-            self._set_https(service, "127.0.0.1", listen_port, True)
-            self._set_http(service, "127.0.0.1", listen_port, True)
-            # Preserve PAC / discovery / bypass exactly as they were.
-        return selected
-
-    def restore(self, snapshot: Snapshot, expected_port: int | None = None) -> None:
-        if expected_port is not None:
-            active = self.active()
-            http_ours = (
-                _boolish(active.get("HTTPEnable"))
-                and str(active.get("HTTPProxy")) == "127.0.0.1"
-                and _int(active.get("HTTPPort")) == expected_port
-            )
-            https_ours = (
-                _boolish(active.get("HTTPSEnable"))
-                and str(active.get("HTTPSProxy")) == "127.0.0.1"
-                and _int(active.get("HTTPSPort")) == expected_port
-            )
-            if not (http_ours and https_ours):
-                raise ExternalProxyChange(
-                    "refusing to restore: one or both active proxy schemes were "
-                    "changed by another program"
+        for name in selected:
+            service = snapshot.service(name)
+            if service is None:
+                continue
+            config = service.get("config") or {}
+            if _boolish(config.get("ProxyAutoConfigEnable")) or _boolish(
+                config.get("ProxyAutoDiscoveryEnable")
+            ):
+                raise SystemProxyError(
+                    f"PAC or auto proxy discovery is configured on network "
+                    f"service {name!r}; refusing to take over because it could "
+                    f"not be preserved safely"
                 )
+
+    def restore_service(self, name: str, config: dict[str, Any]) -> None:
+        """Restore one service's persistent proxy configuration from a snapshot."""
+        http_enabled = _boolish(config.get("HTTPEnable"))
+        https_enabled = _boolish(config.get("HTTPSEnable"))
+        socks_enabled = _boolish(config.get("SOCKSEnable"))
+        http_host = str(config.get("HTTPProxy") or "")
+        https_host = str(config.get("HTTPSProxy") or "")
+        socks_host = str(config.get("SOCKSProxy") or "")
+        http_port = _int(config.get("HTTPPort"))
+        https_port = _int(config.get("HTTPSPort"))
+        socks_port = _int(config.get("SOCKSPort"))
+        if http_host and http_port:
+            self._set_http(name, http_host, http_port, http_enabled)
+        elif not http_enabled:
+            self.run([self.networksetup, "-setwebproxystate", name, "off"])
+        if https_host and https_port:
+            self._set_https(name, https_host, https_port, https_enabled)
+        elif not https_enabled:
+            self.run([self.networksetup, "-setsecurewebproxystate", name, "off"])
+        if socks_host and socks_port:
+            self._set_socks(name, socks_host, socks_port, socks_enabled)
+        elif not socks_enabled:
+            self.run([self.networksetup, "-setsocksfirewallproxystate", name, "off"])
+        self._set_pac(
+            name,
+            str(config.get("ProxyAutoConfigURLString") or ""),
+            _boolish(config.get("ProxyAutoConfigEnable")),
+        )
+        self._set_autodiscovery(name, _boolish(config.get("ProxyAutoDiscoveryEnable")))
+        self._set_bypass(name, config.get("ExceptionsList") or [])
+
+    def restore(
+        self,
+        snapshot: Snapshot,
+        expected_port: int | None = None,
+        socks_port: int | None = None,
+    ) -> None:
+        """Restore a snapshot; refuse unless the current state is still ours.
+
+        ``expected_port``/``socks_port`` are the ports of the *last applied*
+        takeover.  When they are given and any applied scheme no longer points
+        at them, another program owns the proxy: raise ``ExternalProxyChange``
+        instead of overwriting the user's settings.
+        """
+        if expected_port is not None or socks_port is not None:
+            active = self.active()
+            if expected_port is not None:
+                http_ours = (
+                    _boolish(active.get("HTTPEnable"))
+                    and str(active.get("HTTPProxy")) == "127.0.0.1"
+                    and _int(active.get("HTTPPort")) == expected_port
+                )
+                https_ours = (
+                    _boolish(active.get("HTTPSEnable"))
+                    and str(active.get("HTTPSProxy")) == "127.0.0.1"
+                    and _int(active.get("HTTPSPort")) == expected_port
+                )
+                if not (http_ours and https_ours):
+                    raise ExternalProxyChange(
+                        "refusing to restore: one or both active proxy schemes were "
+                        "changed by another program"
+                    )
+            if socks_port is not None:
+                socks_ours = (
+                    _boolish(active.get("SOCKSEnable"))
+                    and str(active.get("SOCKSProxy")) == "127.0.0.1"
+                    and _int(active.get("SOCKSPort")) == socks_port
+                )
+                if not socks_ours:
+                    raise ExternalProxyChange(
+                        "refusing to restore: the SOCKS proxy was changed by "
+                        "another program"
+                    )
         for service in snapshot.services:
             name = service.get("name") or ""
             if not name:
@@ -371,39 +488,12 @@ class SystemProxyManager:
             config = service.get("config") or {}
             if not config:
                 continue
-            http_enabled = _boolish(config.get("HTTPEnable"))
-            https_enabled = _boolish(config.get("HTTPSEnable"))
-            socks_enabled = _boolish(config.get("SOCKSEnable"))
-            http_host = str(config.get("HTTPProxy") or "")
-            https_host = str(config.get("HTTPSProxy") or "")
-            socks_host = str(config.get("SOCKSProxy") or "")
-            http_port = _int(config.get("HTTPPort"))
-            https_port = _int(config.get("HTTPSPort"))
-            socks_port = _int(config.get("SOCKSPort"))
-            if http_host and http_port:
-                self._set_http(name, http_host, http_port, http_enabled)
-            elif not http_enabled:
-                self.run([self.networksetup, "-setwebproxystate", name, "off"])
-            if https_host and https_port:
-                self._set_https(name, https_host, https_port, https_enabled)
-            elif not https_enabled:
-                self.run([self.networksetup, "-setsecurewebproxystate", name, "off"])
-            if socks_host and socks_port:
-                self._set_socks(name, socks_host, socks_port, socks_enabled)
-            elif not socks_enabled:
-                self.run([self.networksetup, "-setsocksfirewallproxystate", name, "off"])
-            self._set_pac(
-                name,
-                str(config.get("ProxyAutoConfigURLString") or ""),
-                _boolish(config.get("ProxyAutoConfigEnable")),
-            )
-            self._set_autodiscovery(name, _boolish(config.get("ProxyAutoDiscoveryEnable")))
-            self._set_bypass(name, config.get("ExceptionsList") or [])
+            self.restore_service(name, config)
         time.sleep(0.3)
 
     # -- verification ----------------------------------------------------
 
-    def verify_active(self, host: str, port: int) -> dict[str, Any]:
+    def verify_active(self, host: str, port: int, socks_port: int | None = None) -> dict[str, Any]:
         active = self.active()
         checks = {
             "http": _boolish(active.get("HTTPEnable"))
@@ -413,11 +503,52 @@ class SystemProxyManager:
             and str(active.get("HTTPSProxy")) == host
             and _int(active.get("HTTPSPort")) == port,
         }
+        if socks_port is not None:
+            checks["socks"] = (
+                _boolish(active.get("SOCKSEnable"))
+                and str(active.get("SOCKSProxy")) == host
+                and _int(active.get("SOCKSPort")) == socks_port
+            )
         return {
-            "ok": checks["http"] and checks["https"],
+            "ok": all(checks.values()),
             "checks": checks,
             "active": active,
         }
+
+    def matches_applied(
+        self, host: str, port: int, socks_port: int | None = None
+    ) -> bool:
+        """True when the current state still equals the last applied takeover.
+
+        This is the "current == lastAppliedSnapshot" guard: HTTP and HTTPS
+        (the schemes takeover always writes) must still point at
+        ``host:port``; SOCKS additionally when it was taken over.  A PAC or
+        auto proxy discovery enabled *after* takeover would win over the
+        explicit proxy, so it is treated as a foreign change too.
+        """
+
+        active = self.active()
+        applied = {
+            "http": _boolish(active.get("HTTPEnable"))
+            and str(active.get("HTTPProxy")) == host
+            and _int(active.get("HTTPPort")) == port,
+            "https": _boolish(active.get("HTTPSEnable"))
+            and str(active.get("HTTPSProxy")) == host
+            and _int(active.get("HTTPSPort")) == port,
+        }
+        if socks_port is not None:
+            applied["socks"] = (
+                _boolish(active.get("SOCKSEnable"))
+                and str(active.get("SOCKSProxy")) == host
+                and _int(active.get("SOCKSPort")) == socks_port
+            )
+        if not all(applied.values()):
+            return False
+        if _boolish(active.get("ProxyAutoConfigEnable")) or _boolish(
+            active.get("ProxyAutoDiscoveryEnable")
+        ):
+            return False
+        return True
 
     def is_ours(self, port: int) -> bool:
         active = self.active()

@@ -1,0 +1,588 @@
+/**
+ * QioQio canonical API schema — UI 侧唯一来源（docs/implementation/00-api-contract.md §0）。
+ *
+ * 本文件逐字段对齐 00-api-contract.md §1 的 12 个 canonical 类型与 §3 的端点请求/响应形状，
+ * daemon 侧对应 `crates/qioqio-core/src/api.rs`（serde 同名结构），由阶段 7 契约测试逐字段对拍。
+ * UI 展示用的 view-model 类型在 `@/data/types.ts`，二者之间经 `@/lib/api/adapters.ts` 映射。
+ *
+ * ⚠ 不要在本文件加入纯 UI 字段（weight/discovery/attributionMethod 等原型遗留字段只存在于
+ * data/types.ts 的 view-model）；也不要在这里引入第二个默认端口来源——端口默认值唯一来源是
+ * docs/implementation/00-port-map.md §1/§3，本文件 DEFAULT_PORTS 只是它的镜像。
+ */
+
+/** 契约版本（00-api-contract.md §0）。 */
+export const CONTRACT_VERSION = 1;
+
+/* ------------------------------------------------------------------ */
+/* 1.1 RuntimeStatus                                                   */
+/* ------------------------------------------------------------------ */
+
+export type HealthState = "ok" | "degraded" | "down" | "disabled";
+
+export type ComponentHealth = { state: HealthState; port: number; pid?: number };
+
+export type RuntimePhase =
+  | "stopped"
+  | "services_only"
+  | "applied"
+  | "active"
+  | "stopping"
+  | "restored"
+  | "failed"
+  | "external_change";
+
+export type RuntimeStatus = {
+  contractVersion: typeof CONTRACT_VERSION;
+  gateway: ComponentHealth;
+  /** HTTP Proxy Frontend（默认 18080）。 */
+  frontend: ComponentHealth;
+  /** SOCKS5 Frontend（默认 18083；未实现前恒 disabled）。 */
+  socks: ComponentHealth;
+  /** 内部 MITM（默认 18081；仅 Frontend 携带私有 token 访问，UI 只读展示）。 */
+  mitm: ComponentHealth;
+  systemProxy: { state: HealthState; services: string[]; externalChange?: boolean };
+  /** Clash/直连上游（7890 属于用户自己的服务，仅出现在这里）。 */
+  upstream: { state: HealthState; url?: string };
+  internet: { state: HealthState };
+  watchdog: { state: HealthState; pid?: number };
+  phase: RuntimePhase;
+};
+
+/* ------------------------------------------------------------------ */
+/* 1.2 IngressMode — 接入方式可并存（非单选）                          */
+/* ------------------------------------------------------------------ */
+
+export type IngressMode = "system_proxy" | "cli_wrapper" | "console_launch" | "network_extension";
+
+export type IngressState = {
+  mode: IngressMode;
+  /** 用户意图。 */
+  enabled: boolean;
+  /** 运行时实际生效。 */
+  active: boolean;
+  detail?: string;
+};
+
+export const INGRESS_MODES: IngressMode[] = [
+  "system_proxy",
+  "cli_wrapper",
+  "console_launch",
+  "network_extension",
+];
+
+export const INGRESS_MODE_LABEL: Record<IngressMode, string> = {
+  system_proxy: "macOS 系统代理",
+  cli_wrapper: "CLI Shell 集成",
+  console_launch: "控制台启动",
+  network_extension: "Network Extension",
+};
+
+/* ------------------------------------------------------------------ */
+/* 1.3 Agent / 1.4 LaunchSession                                       */
+/* ------------------------------------------------------------------ */
+
+export type AttributionConfidence = "authoritative" | "best_effort" | "unknown";
+
+/** 与后端 KNOWN_SOURCES 逐一对齐（router/discovery.py:46-53）。 */
+export type AgentAttributionSource =
+  | "console_launch"
+  | "cli_wrapper"
+  | "network_extension"
+  | "socket_attribution"
+  | "manual"
+  | "unknown";
+
+export type CanonicalAgent = {
+  /** applicationId："app-" + sha1(stableKey)[:16]。 */
+  id: string;
+  /** launch:|signing:|bundle:|exec:|pid: 前缀。 */
+  stableKey: string;
+  name: string;
+  kind: "app" | "cli" | "custom" | "unknown";
+  path: string;
+  bundleId?: string;
+  signingIdentifier?: string;
+  running: boolean;
+  pids: number[];
+  /** 该 Agent 实际经过的入口（可多个）——取代原型 access 二值。 */
+  ingressSources: IngressMode[];
+  attribution: { source: AgentAttributionSource; confidence: AttributionConfidence };
+  pinned: boolean;
+  hiddenFromDock: boolean;
+  lastSeenAt?: number;
+  lastUsedAt?: number;
+  strategyOverride: StrategyKind | "inherit";
+  /** 观测信息，只读。 */
+  endpoint?: string;
+  apiPath?: string;
+  nativeModels?: string[];
+};
+
+export type LaunchSessionStatus = "running" | "exited" | "stopped";
+
+/** 端口来源："pool"=受控池；"ephemeral"=池满回退的临时端口（如实展示）。 */
+export type LaunchPortSource = "pool" | "ephemeral";
+
+export type LaunchSession = {
+  id: string;
+  rootPid: number;
+  processStartTime?: number;
+  executable: string;
+  name: string;
+  cwd?: string;
+  /** 已脱敏参数（SENSITIVE_ARG_NAMES）。 */
+  args?: string[];
+  /** 动态池分配的 loopback 端口（默认池 [18100,18199]）。 */
+  proxyPort: number;
+  /** 池满回退临时端口时为 "ephemeral"（launch.py allocate_launch_port）。 */
+  portSource?: LaunchPortSource;
+  status: LaunchSessionStatus;
+  descendants: number[];
+  source: "console_launch" | "cli_wrapper";
+  confidence: AttributionConfidence;
+  startedAt: string;
+  stoppedAt?: string;
+};
+
+/* ------------------------------------------------------------------ */
+/* 1.5 Strategy — 五策略（ARCH §5 语义）                               */
+/* ------------------------------------------------------------------ */
+
+export type StrategyKind = "inherit" | "route" | "keep" | "passthrough" | "bypass";
+
+export type Strategy =
+  | { kind: "inherit" }
+  | { kind: "route"; model: string; provider: string; fallbackProvider?: string }
+  | { kind: "keep" }
+  | { kind: "passthrough" }
+  | { kind: "bypass" };
+
+/** 具体规则动作；`inherit` 只存在于 UI（= 删除 Agent 专属规则）。 */
+export type RuleAction = Exclude<Strategy, { kind: "inherit" }>;
+
+/* ------------------------------------------------------------------ */
+/* 1.6 Rule — 有序规则                                                 */
+/* ------------------------------------------------------------------ */
+
+export type RuleMatch = { app?: string; endpoint?: string; model?: string; process?: string };
+
+export type Rule = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  origin: "agent" | "custom" | "default";
+  /** 显式顺序；default 规则固定最后。 */
+  order: number;
+  match: RuleMatch;
+  action: RuleAction;
+  hits24h: number;
+  lastHitAt?: number;
+  updatedAt?: number;
+};
+
+/* ------------------------------------------------------------------ */
+/* 1.7 Endpoint / 1.8 BypassRule                                       */
+/* ------------------------------------------------------------------ */
+
+export type EndpointRoute = { path: string; methods: string[]; protocols: string[] };
+
+export type Endpoint = {
+  id: string;
+  provider?: string;
+  hosts: string[];
+  ports: number[];
+  protocols: ("https" | "websocket")[];
+  /** openai_responses | openai_chat | anthropic | … */
+  adapter: string;
+  routes: EndpointRoute[];
+  enabled: boolean;
+  /** custom=false 为内置（endpoints.json 5 内置）。 */
+  custom: boolean;
+};
+
+export type BypassScope = "global" | "app" | "endpoint";
+
+export type BypassRule = {
+  id: string;
+  scope: BypassScope;
+  /** global/endpoint：fnmatch 通配。 */
+  host?: string;
+  /** endpoint 可选；TLS 终止后才能匹配（ARCH §2.4）。 */
+  paths?: string[];
+  /** scope=app。 */
+  appStableKey?: string;
+  /** scope=app 时可用策略。 */
+  policy: "bypass" | "keep" | "route";
+  enabled: boolean;
+  reason?: string;
+};
+
+export type BypassSnapshot = {
+  /** global bypass host 列表。 */
+  global: string[];
+  endpoints: BypassRule[];
+  apps: BypassRule[];
+};
+
+/* ------------------------------------------------------------------ */
+/* 1.9 Provider / Model                                                */
+/* ------------------------------------------------------------------ */
+
+export type ProviderProtocol =
+  | "anthropic"
+  | "openai-chat"
+  | "openai-responses"
+  | "gemini"
+  | "openai-compat";
+
+export type ProviderHealth = "ok" | "degraded" | "down" | "unknown";
+
+export type Provider = {
+  id: string;
+  name: string;
+  baseUrl: string;
+  protocol: ProviderProtocol;
+  hosts: string[];
+  /** 只报布尔，永不回显 Key（ARCH §10）。 */
+  keyStored: boolean;
+  keyUpdatedAt?: number;
+  local?: boolean;
+  enabled: boolean;
+  health: ProviderHealth;
+  p50?: number;
+  errRate?: number;
+  lastCheckAt?: number;
+  /** $ per 1M tokens (in/out)。 */
+  price?: [number, number];
+};
+
+export type Model = {
+  id: string;
+  label: string;
+  alias?: string;
+  context: string;
+  providers: string[];
+  enabled: boolean;
+};
+
+/* ------------------------------------------------------------------ */
+/* 1.10 RequestLog                                                     */
+/* ------------------------------------------------------------------ */
+
+export type ReqStatus = "streaming" | "ok" | "error" | "tunnel";
+
+export type TraceStep = { ruleId: string; name: string; matched: boolean; note: string };
+
+export type UsageQuality = "upstream" | "estimated";
+
+export type Usage = {
+  tokensIn: number;
+  tokensOut: number;
+  cached: number;
+  quality: UsageQuality;
+  method?: string;
+};
+
+export type RequestStrategy = Exclude<StrategyKind, "inherit">;
+
+export type RequestLog = {
+  id: string;
+  ts: number;
+  endAt?: number;
+  agentId?: string;
+  /** 来源展示名（稳定身份 + 展示名）。 */
+  agentLabel: string;
+  launchSessionId?: string;
+  endpointId?: string;
+  host: string;
+  path: string;
+  method?: string;
+  originalModel: string | null;
+  actualModel: string | null;
+  provider: string;
+  strategy: RequestStrategy;
+  ruleId?: string;
+  ruleName?: string;
+  /** 唯一 PolicyEvaluator 输出。 */
+  trace: TraceStep[];
+  status: ReqStatus;
+  code?: number;
+  latency?: number;
+  ttft?: number;
+  usage?: Usage;
+  bytes?: number;
+  error?: string;
+  fallback?: { from: string; to: string; reason: string };
+  requestModified: boolean;
+};
+
+export type RequestsQuery = {
+  limit?: number;
+  sinceId?: string;
+  agentId?: string;
+  endpointId?: string;
+  status?: ReqStatus;
+  modifiedOnly?: boolean;
+  q?: string;
+};
+
+export type RequestsPage = { requests: RequestLog[]; nextSinceId?: string };
+
+export type UsageBucket = {
+  key: string;
+  tokensIn: number;
+  tokensOut: number;
+  cached: number;
+  requests: number;
+  errors: number;
+  costEstimate?: number;
+};
+
+export type UsageQuery = { from?: number; to?: number; groupBy?: "agent" | "endpoint" | "provider" | "model" };
+
+export type UsageReport = { buckets: UsageBucket[] };
+
+/* ------------------------------------------------------------------ */
+/* 1.11 DiagnosticEvent / RecoveryEvent                                */
+/* ------------------------------------------------------------------ */
+
+export type DiagnosticComponent =
+  | "gateway"
+  | "frontend"
+  | "socks"
+  | "systemProxy"
+  | "upstream"
+  | "internet"
+  | "watchdog";
+
+export type DiagnosticEvent = {
+  id: string;
+  at: number;
+  level: "info" | "warn" | "error" | "ok";
+  kind: "incident" | "repair";
+  title: string;
+  detail?: string;
+  component?: DiagnosticComponent;
+};
+
+export type RecoveryPhase =
+  | "prepared"
+  | "applied"
+  | "active"
+  | "stopping"
+  | "restored"
+  | "failed"
+  | "external_change";
+
+export type RecoveryEvent = {
+  id: string;
+  at: number;
+  phase: RecoveryPhase;
+  journalPath: string;
+  detail?: string;
+};
+
+export type RecoverySnapshot = {
+  /** Recovery Journal 当前内容（phase/expectedPort/listenHost/mitmPort/gatewayPort/controlPort 等同形字段）。 */
+  journal: Record<string, unknown>;
+  events: RecoveryEvent[];
+};
+
+/* ------------------------------------------------------------------ */
+/* 1.12 RuntimeEvent — 事件流（SSE envelope，ARCH §12）                */
+/* ------------------------------------------------------------------ */
+
+export type RuntimeEventSource = "frontend" | "gateway" | "mitm" | "watchdog" | "control" | "launch";
+
+export type RuntimeEventScope = "connection" | "request" | "session" | "system";
+
+export type RuntimeEvent = {
+  id: string;
+  at: number;
+  /** "request.started" | "request.completed" | "agent.seen" | "launch.updated"
+   *  | "proxy.changed" | "proxy.external_change" | "health.changed" | "recovery.phase" | … */
+  type: string;
+  source: RuntimeEventSource;
+  launchSessionId?: string;
+  requestId?: string;
+  agentId?: string;
+  /** 证据引用（日志行/flow id），不嵌正文。 */
+  evidence?: { kind: string; ref: string }[];
+  observation: "observed" | "inferred";
+  confidence?: AttributionConfidence;
+  scope: RuntimeEventScope;
+  /** 元数据；禁止 prompt/密钥/响应正文。 */
+  payload?: Record<string, unknown>;
+};
+
+/* ------------------------------------------------------------------ */
+/* PolicyEvaluator 输出（dry-run 与 RequestLog.trace 同一来源）         */
+/* ------------------------------------------------------------------ */
+
+export type PolicyPhase = "pre_tls" | "request";
+
+export type PolicyDecision = {
+  decision: string;
+  strategy: Strategy;
+  reason: string;
+  phase: PolicyPhase;
+  endpointId?: string;
+  trace: TraceStep[];
+};
+
+export type DryRunInput = {
+  appStableKey?: string;
+  host: string;
+  port: number;
+  path?: string;
+  method?: string;
+  ingressMode: IngressMode;
+};
+
+/* ------------------------------------------------------------------ */
+/* 端口与配置（00-port-map.md §3；默认值唯一来源为该文档）              */
+/* ------------------------------------------------------------------ */
+
+export type PortsConfig = {
+  /** 默认 18080。 */
+  frontend: number;
+  /** 默认 18081（只读，UI 不提供修改入口）。 */
+  mitm: number;
+  /** 默认 8787。 */
+  gateway: number;
+  /** 默认 18082（UI 不直连，经 UDS/token 桥）。 */
+  control: number;
+  /** 默认 18083；socksEnabled=false 时不监听。 */
+  socks: number;
+  /** 默认 [18100, 18199]。 */
+  launchPool: [number, number];
+  /** 默认 "auto"；显式形如 http://127.0.0.1:7890；"none"=直连。 */
+  upstream: string;
+};
+
+/**
+ * 端口默认值镜像自 docs/implementation/00-port-map.md §1/§3（唯一来源）。
+ * 仅作为「后端不可达时的展示兜底」；运行时真实端口一律以 GET /api/config 为准，
+ * UI 永不本地持久化端口。
+ */
+export const DEFAULT_PORTS: PortsConfig = {
+  frontend: 18080,
+  mitm: 18081,
+  gateway: 8787,
+  control: 18082,
+  socks: 18083,
+  launchPool: [18100, 18199],
+  upstream: "auto",
+};
+
+/* ------------------------------------------------------------------ */
+/* §3.1/§3.11 系统 / 设置                                              */
+/* ------------------------------------------------------------------ */
+
+export type LegacyHealth = {
+  status: "ok" | "degraded";
+  service: string;
+  pid: number;
+  /** legacy 端点（control.py）报 unix 秒浮点数；新端点一律 unix ms。 */
+  checked_at: number;
+  summary: unknown;
+};
+
+export type AppSettings = {
+  launchAtLogin: boolean;
+  closeBehavior: "hide" | "quit";
+  appearance: "system" | "light" | "dark";
+  menubarIcon: boolean;
+  ingress: IngressState[];
+  ports: PortsConfig;
+  storeBodies: boolean;
+  logRetention: number;
+  redact: boolean;
+  timeout: number;
+  retries: number;
+  concurrency: number;
+  telemetry: boolean;
+  httpsInspection: boolean;
+};
+
+export type AppConfig = {
+  ports: PortsConfig;
+  upstream: { url: string };
+  ingress: IngressState[];
+  launchAtLogin: boolean;
+};
+
+/* ------------------------------------------------------------------ */
+/* §3.3 未知来源                                                       */
+/* ------------------------------------------------------------------ */
+
+export type UnknownProcess = {
+  id: string;
+  process: string;
+  pid: number;
+  path: string;
+  requests: number;
+  hosts: string[];
+  lastSeenAt: number;
+  ignored?: boolean;
+};
+
+/* ------------------------------------------------------------------ */
+/* §3.2 系统代理快照（system_proxy.py Snapshot.to_dict 同形）           */
+/* ------------------------------------------------------------------ */
+
+export type ProxyServiceConfig = Record<string, unknown>;
+
+export type ProxyServiceSnapshot = {
+  name: string;
+  serviceId: string;
+  device: string;
+  enabled: boolean;
+  protocolEnabled: boolean;
+  config: ProxyServiceConfig;
+};
+
+/** GET /api/proxy/current|backup 的快照形状。 */
+export type ProxySnapshot = {
+  capturedAt: string;
+  active: Record<string, unknown>;
+  services: ProxyServiceSnapshot[];
+};
+
+/* ------------------------------------------------------------------ */
+/* §3.8 / §3.10 / §3.13 操作响应                                       */
+/* ------------------------------------------------------------------ */
+
+export type ProviderTestResult = { ok: boolean; latencyMs?: number; error?: string; checkedAt: string };
+
+export type DiagnosticsCheckResult = {
+  id: string;
+  ok: boolean;
+  level: "info" | "warn" | "error" | "ok";
+  title: string;
+  detail?: string;
+};
+
+/** 后端实际回包（control.py /api/takeover）：dry-run 带 conflicts/preview，
+ *  正式接管回 {systemProxy, phase}（没有 dryRun:false 字段）。 */
+export type TakeoverResult =
+  | { dryRun: true; conflicts: { port: number; holder?: string }[]; preview: Record<string, unknown> }
+  | { systemProxy: RuntimeStatus["systemProxy"]; phase?: RuntimePhase };
+
+export type ProxyRestoreResult = { restored: boolean; network: string[] };
+
+export type ConflictAction = "keep-user" | "retake" | "restore-backup";
+
+export type EnvCheckResult = {
+  macOS: string;
+  networksetupAvailable: boolean;
+  existingProxy: Record<string, unknown>;
+  conflictPorts: { port: number; holder?: string }[];
+};
+
+export type OnboardingBackupResult = { snapshotPath: string };
+
+export type GatewayTestRequestResult = { ok: boolean; ttftMs: number; marker: string };
+
+/** 统一错误体（00-api-contract.md §0；409 专用于端口冲突/外部变更）。error 为机器码。 */
+export type ApiErrorBody = { error?: string; detail?: string; contractVersion?: number };

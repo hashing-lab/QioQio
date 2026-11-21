@@ -1,8 +1,10 @@
 import * as React from "react";
 import { ChevronRight, Download, Upload } from "lucide-react";
+import type { IngressMode } from "@/data/types";
+import { INGRESS_MODE_LABEL } from "@/lib/api/schema";
 import { useQio } from "@/store/useQio";
 import { Button } from "@/components/ui/button";
-import { Input, Segmented, Select, Switch } from "@/components/ui/controls";
+import { Chip, Input, Segmented, Select, Switch } from "@/components/ui/controls";
 import { cn } from "@/lib/cn";
 
 function Group({
@@ -50,8 +52,6 @@ export function Settings() {
   const st = s.settings;
   const up = s.updateSettings;
   const [advanced, setAdvanced] = React.useState(false);
-  const [port, setPort] = React.useState(String(st.port));
-  React.useEffect(() => setPort(String(st.port)), [st.port]);
 
   const exportConfig = () => {
     const data = {
@@ -125,54 +125,82 @@ export function Settings() {
           </Item>
         </Group>
 
-        <Group title="网络" footer="监听地址固定为 127.0.0.1，Gateway 永远不对局域网开放。">
-          <Item
-            label="接入方式"
-            desc={
-              st.accessMode === "system"
-                ? "接管 macOS 系统代理；CLI 同时通过 Shell 集成接入"
-                : "只为 CLI 注入代理环境变量，不修改系统代理；桌面应用不经过 QioQio"
-            }
-          >
-            <Select
-              value={st.accessMode}
-              onChange={(v) => up({ accessMode: v as "system" | "cli" })}
-              options={[
-                { value: "system", label: "系统代理（推荐）" },
-                { value: "cli", label: "仅 CLI 环境变量" },
-              ]}
-              className="w-[170px]"
+        <Group title="接入方式（可并存，非互斥单选）" footer="各接入方式独立开关；开启 ≠ 已生效，实际生效状态见「网络诊断」。">
+          {(
+            ["system_proxy", "cli_wrapper", "console_launch", "network_extension"] as IngressMode[]
+          ).map((mode) => {
+            const row = st.ingress.find((i) => i.mode === mode);
+            const readOnly = mode === "network_extension";
+            const offline = s.connection !== "open";
+            return (
+              <Item
+                key={mode}
+                label={INGRESS_MODE_LABEL[mode]}
+                desc={
+                  readOnly
+                    ? "保留既有透明捕获路线，本轮只读展示（不重新实现）"
+                    : row?.detail ??
+                      (mode === "system_proxy"
+                        ? "接管 macOS 系统代理，遵循系统代理的应用经过 QioQio"
+                        : mode === "cli_wrapper"
+                          ? "Shell 集成为终端命令注入代理环境变量"
+                          : "控制台启动创建 Launch Session 与专属本地代理入口")
+                }
+              >
+                <div className="flex items-center gap-2">
+                  {row?.active && <Chip tone="ok">已生效</Chip>}
+                  <Switch
+                    checked={!!row?.enabled}
+                    disabled={readOnly || offline || !row}
+                    onChange={(v) => s.setIngressMode(mode, v)}
+                    label={`启用 ${INGRESS_MODE_LABEL[mode]}`}
+                  />
+                </div>
+              </Item>
+            );
+          })}
+        </Group>
+
+        <Group
+          title="服务端口"
+          footer="唯一配置落点为 daemon 的 PortsConfig（~/Library/Application Support/QioQio/config.json）；监听地址固定 127.0.0.1，启动前由后端做冲突检测。"
+        >
+          <PortItem
+            label="HTTP Frontend"
+            desc="系统代理与 CLI 接入的 HTTP 入口"
+            value={st.ports.frontend}
+            onSubmit={(n) => s.setPorts({ frontend: n })}
+          />
+          <PortItem
+            label="Gateway"
+            desc="本地 LLM Gateway"
+            value={st.ports.gateway}
+            onSubmit={(n) => s.setPorts({ gateway: n })}
+          />
+          <PortItem
+            label="SOCKS5 Frontend"
+            desc="第一版仅 TCP CONNECT"
+            value={st.ports.socks}
+            onSubmit={(n) => s.setPorts({ socks: n })}
+          />
+          <Item label="Console Launch 端口池" desc="每个 Launch Session 分配的动态 loopback 端口区间">
+            <LaunchPoolInput
+              value={st.ports.launchPool}
+              onSubmit={([lo, hi]) => s.setPorts({ launchPool: [lo, hi] })}
             />
           </Item>
-          <Item label="监听端口">
-            <form
-              className="flex gap-1.5"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const n = Number(port);
-                if (n >= 1024 && n <= 65535) {
-                  up({ port: n });
-                  s.toast({
-                    tone: "ok",
-                    title: `端口已改为 ${n}`,
-                    detail: "系统代理与 Shell 集成已同步更新",
-                  });
-                } else s.toast({ tone: "err", title: "端口需在 1024–65535 之间" });
-              }}
-            >
-              <Input
-                value={port}
-                onChange={(e) => setPort(e.target.value.replace(/\D/g, ""))}
-                className="w-[72px] text-right font-mono tabular"
-                aria-label="端口"
-              />
-              <Button size="sm" type="submit" disabled={port === String(st.port)}>
-                应用
-              </Button>
-            </form>
+          <Item label="上游（Upstream）" desc="用户自己的上游代理（如 Clash 127.0.0.1:7890）；auto=自动，none=直连。它不是 QioQio 的监听端口。">
+            <UpstreamInput value={st.ports.upstream} onSubmit={(v) => s.setPorts({ upstream: v })} />
           </Item>
-          <Item label="监听地址">
-            <span className="font-mono text-[12px] text-fg-2">127.0.0.1</span>
+          <Item label="Internal MITM" desc="仅 Frontend 携带私有 token 访问；UI 不提供修改入口">
+            <span className="font-mono text-[12px] text-fg-2">
+              127.0.0.1:{st.ports.mitm}（只读）
+            </span>
+          </Item>
+          <Item label="Control API" desc="UI 经 UDS/token 桥访问，不直连该端口">
+            <span className="font-mono text-[12px] text-fg-2">
+              127.0.0.1:{st.ports.control}（只读）
+            </span>
           </Item>
           <Item label="HTTPS 解析" desc="需要信任 QioQio 本地证书；关闭后所有请求只能透传">
             <Switch
@@ -185,17 +213,13 @@ export function Settings() {
 
         <Group title="隐私与日志" footer="请求元数据（模型、Token、延迟、状态）始终保存在本机。">
           <Item
-            label="保存请求正文（调试捕获）"
-            desc={
-              st.storeBodies
-                ? "已开启：正文 24 小时后自动删除"
-                : "默认关闭：不保存 Prompt 与响应内容"
-            }
+            label="保存请求正文（调试捕获 · 本轮未实现）"
+            desc="后端当前没有正文存储路径：Prompt 与响应正文从不落盘，只保存元数据。此开关保留为后续阶段预留位，开启无效果。"
           >
             <Switch
               checked={st.storeBodies}
               onChange={(v) => up({ storeBodies: v })}
-              label="保存请求正文"
+              label="保存请求正文（未实现）"
             />
           </Item>
           <Item label="日志保留">
@@ -291,5 +315,116 @@ export function Settings() {
         </Group>
       </div>
     </div>
+  );
+}
+
+/** 分项端口编辑（00-port-map.md §6）：提交走 PATCH /api/config ports；冲突由后端校验并返回 409。 */
+function PortItem({
+  label,
+  desc,
+  value,
+  onSubmit,
+}: {
+  label: string;
+  desc?: string;
+  value: number;
+  onSubmit: (n: number) => void;
+}) {
+  const [v, setV] = React.useState(String(value));
+  React.useEffect(() => setV(String(value)), [value]);
+  const n = Number(v);
+  const valid = Number.isFinite(n) && n >= 1024 && n <= 65535 && n !== value;
+  return (
+    <Item label={label} desc={desc}>
+      <form
+        className="flex gap-1.5"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (valid) onSubmit(n);
+        }}
+      >
+        <Input
+          value={v}
+          onChange={(e) => setV(e.target.value.replace(/\D/g, ""))}
+          className="w-[80px] text-right font-mono tabular"
+          aria-label={label}
+        />
+        <Button size="sm" type="submit" disabled={!valid}>
+          应用
+        </Button>
+      </form>
+    </Item>
+  );
+}
+
+function LaunchPoolInput({
+  value,
+  onSubmit,
+}: {
+  value: [number, number];
+  onSubmit: (range: [number, number]) => void;
+}) {
+  const [v, setV] = React.useState(`${value[0]}-${value[1]}`);
+  React.useEffect(() => setV(`${value[0]}-${value[1]}`), [value[0], value[1]]);
+  const m = v.match(/^(\d+)\s*-\s*(\d+)$/);
+  const lo = m ? Number(m[1]) : NaN;
+  const hi = m ? Number(m[2]) : NaN;
+  const valid =
+    Number.isFinite(lo) &&
+    Number.isFinite(hi) &&
+    lo >= 1024 &&
+    hi <= 65535 &&
+    lo < hi &&
+    (lo !== value[0] || hi !== value[1]);
+  return (
+    <form
+      className="flex gap-1.5"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (valid) onSubmit([lo, hi]);
+      }}
+    >
+      <Input
+        value={v}
+        onChange={(e) => setV(e.target.value)}
+        className="w-[120px] text-right font-mono tabular"
+        aria-label="Launch 端口池"
+      />
+      <Button size="sm" type="submit" disabled={!valid}>
+        应用
+      </Button>
+    </form>
+  );
+}
+
+function UpstreamInput({
+  value,
+  onSubmit,
+}: {
+  value: string;
+  onSubmit: (v: string) => void;
+}) {
+  const [v, setV] = React.useState(value);
+  React.useEffect(() => setV(value), [value]);
+  const valid =
+    (v === "auto" || v === "none" || /^https?:\/\/.+:\d+$/.test(v.trim())) && v !== value;
+  return (
+    <form
+      className="flex gap-1.5"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (valid) onSubmit(v.trim());
+      }}
+    >
+      <Input
+        value={v}
+        onChange={(e) => setV(e.target.value)}
+        className="w-[220px] font-mono"
+        aria-label="上游"
+      />
+      <Button size="sm" type="submit" disabled={!valid}>
+        应用
+      </Button>
+    </form>
   );
 }

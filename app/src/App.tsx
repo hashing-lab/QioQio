@@ -1,5 +1,6 @@
 import * as React from "react";
-import { useQio } from "@/store/useQio";
+import { useQio, cleanupLegacyPersist } from "@/store/useQio";
+import { connectRuntime, refreshAll } from "@/store/serverSync";
 import { TooltipProvider } from "@/components/ui/controls";
 import { windowRef } from "@/components/ui/window-ref";
 import { ClosedView } from "@/components/shell/ClosedView";
@@ -21,7 +22,9 @@ import { Diagnostics } from "@/pages/Diagnostics";
 import { Settings } from "@/pages/Settings";
 import { DesignNotes } from "@/pages/DesignNotes";
 import { cn } from "@/lib/cn";
+import { DEMO_MODE } from "@/lib/demo/demoMode";
 import type { Page } from "@/data/types";
+
 
 function useDarkMode() {
   const appearance = useQio((s) => s.settings.appearance);
@@ -57,12 +60,28 @@ export default function App() {
   const dark = useDarkMode();
   const windowState = useQio((s) => s.windowState);
 
+  // 数据源装配（00-ui-migration-map.md §1「tick 删除，改 SSE 驱动」）：
+  // - 生产：SSE /api/events 增量驱动 + REST 拉取（store/serverSync.ts）；此处只剩 UI 时钟。
+  // - Demo（VITE_DEMO_MODE=1）：动态加载模拟器；生产构建该分支被静态消除。
   React.useEffect(() => {
-    const t = window.setInterval(() => useQio.getState().tick(), 1000);
+    cleanupLegacyPersist();
+    if (DEMO_MODE) {
+      let stop: (() => void) | null = null;
+      void import("@/lib/demo/demoRuntime").then((m) => {
+        stop = m.startDemo();
+      });
+      return () => stop?.();
+    }
+    return connectRuntime();
+  }, []);
+
+  // UI 时钟：仅驱动「x 分钟前」等相对时间渲染，与业务数据无关。
+  React.useEffect(() => {
+    const t = window.setInterval(() => useQio.getState().setNow(), 1000);
     return () => clearInterval(t);
   }, []);
 
-  // Keep multiple open copies of the prototype in sync (mirrors a single shared daemon config).
+  // Keep multiple open copies of the prototype in sync (UI 暂态跨窗口同步；业务状态已在 daemon)。
   React.useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (e.key === useQio.persist.getOptions().name) void useQio.persist.rehydrate();
@@ -133,10 +152,13 @@ export default function App() {
 
 function AppWindow({ dark }: { dark: boolean }) {
   const page = useQio((s) => s.page);
+  const connection = useQio((s) => s.connection);
   const [ref, w] = useElementWidth<HTMLDivElement>();
   const layout = layoutFor(w);
   const [sidebarOverlay, setSidebarOverlay] = React.useState(false);
-  const PageComp = PAGES[page];
+  // DesignNotes 是原型演示入口：生产构建隐藏（08_STAGE_7 B），仅 Demo/dev 模式可达。
+  const effectivePage: Page = page === "notes" && !DEMO_MODE ? "home" : page;
+  const PageComp = PAGES[effectivePage];
   React.useEffect(() => setSidebarOverlay(false), [page, layout.sidebar]);
 
   return (
@@ -169,9 +191,15 @@ function AppWindow({ dark }: { dark: boolean }) {
           )}
           <div className="flex min-w-0 flex-1 flex-col bg-surface">
             <Toolbar onToggleSidebar={() => setSidebarOverlay((v) => !v)} dark={dark} />
-            <div className="bg-amber-100 px-4 py-1 text-xs text-amber-950" role="status">演示模式：界面数据和操作均为模拟，尚未连接本机网关。</div>
+            {DEMO_MODE ? (
+              <div className="bg-amber-100 px-4 py-1 text-xs text-amber-950" role="status">
+                演示模式：界面数据和操作均为模拟，尚未连接本机网关。
+              </div>
+            ) : (
+              connection !== "open" && <ConnectionBar state={connection} />
+            )}
             <IncidentBanner />
-            <main key={page} className="qq-fade-in min-h-0 flex-1">
+            <main key={effectivePage} className="qq-fade-in min-h-0 flex-1">
               <PageComp />
             </main>
           </div>
@@ -183,6 +211,30 @@ function AppWindow({ dark }: { dark: boolean }) {
           <Toasts />
         </LayoutContext.Provider>
       </div>
+    </div>
+  );
+}
+
+/** 未连接后台服务时的真实状态条（不显示假绿灯；migration map §2.3 判收）。 */
+function ConnectionBar({ state }: { state: "connecting" | "reconnecting" | "offline" }) {
+  const label =
+    state === "offline"
+      ? "后台服务未运行或不可达"
+      : state === "connecting"
+        ? "正在连接后台服务…"
+        : "与后台服务的连接中断，正在重连…";
+  return (
+    <div
+      role="status"
+      className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-warn/20 bg-warn-soft px-4 py-1 text-xs text-warn"
+    >
+      <span>{label}（Control API 127.0.0.1:18082 · 界面不显示模拟数据）</span>
+      <button
+        className="underline underline-offset-2 hover:opacity-80"
+        onClick={() => void refreshAll()}
+      >
+        重试
+      </button>
     </div>
   );
 }

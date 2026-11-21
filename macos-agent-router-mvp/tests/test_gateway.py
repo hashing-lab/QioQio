@@ -48,6 +48,10 @@ def gateway(tmp_path):
             str(log),
             "--delay",
             "0.05",
+            # These tests assert the content-based difficulty routing itself
+            # (ARCH §10 out-of-scope test mode); the product path never
+            # enables it (supervisor argv omits the flag).
+            "--route-heuristic",
         ],
         cwd=str(ROOT),
         stdout=subprocess.PIPE,
@@ -252,3 +256,53 @@ def test_manual_model_override_header(gateway):
     assert json.loads(data)["model"] == "mock-fast"
     records = wait_records(log, 1)
     assert records[-1]["routed_model"] == "mock-fast"
+
+
+def test_default_gateway_keeps_original_model_without_routing_headers(tmp_path):
+    """POLICY-2 (ARCH §10): a direct gateway call without routing headers must
+    observe (keep the original model), not auto-route by content difficulty.
+    The heuristic is an explicit --route-heuristic test mode only."""
+    port = free_port()
+    log = tmp_path / "gateway-default.jsonl"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "gateway.mock_gateway",
+            "--port",
+            str(port),
+            "--log",
+            str(log),
+            "--delay",
+            "0.01",
+        ],
+        cwd=str(ROOT),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    try:
+        wait_health(port)
+        payload = {
+            "model": "claude-3-5-sonnet-20241022",
+            "max_tokens": 16,
+            "stream": False,
+            "messages": [
+                {"role": "user", "content": "Debug and prove a complex race condition step by step"}
+            ],
+        }
+        response, data = post(port, "/v1/messages", payload, "anthropic_messages")
+        assert response.status == 200
+        body = json.loads(data)
+        # No auto model selection: the original model comes back untouched.
+        assert body["model"] == "claude-3-5-sonnet-20241022"
+        records = wait_records(log, 1)
+        assert records[-1]["routed_model"] == "claude-3-5-sonnet-20241022"
+        assert records[-1]["route_mode"] == "keep"
+        assert records[-1]["request_modified"] is False
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()

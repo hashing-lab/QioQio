@@ -28,14 +28,145 @@ from router.config import endpoints_file
 ADAPTER_PROTOCOLS = {
     "openai_responses": OPENAI_RESPONSES,
     "openai_chat": OPENAI_CHAT,
+    "openai_compat": OPENAI_CHAT,
     "anthropic_messages": ANTHROPIC_MESSAGES,
     "gemini": "gemini",
 }
 
-# Adapters the local mock gateway can actually answer.  Gemini is registered
-# and identifiable, but currently passes through because no compatible mock
-# adapter is implemented yet.
-GATEWAY_ADAPTERS = frozenset({"openai_responses", "openai_chat", "anthropic_messages"})
+
+@dataclass(frozen=True)
+class AdapterCapability:
+    """Declared support surface of one protocol adapter (stage-4 task §B).
+
+    Each adapter states exactly what it handles.  Anything outside the
+    declaration is a safe passthrough, never a forced rewrite.  ``gemini`` is
+    recognized so traffic is attributed and logged, but it must not pretend to
+    be supported (``gateway_support=False``).
+    """
+
+    adapter: str
+    protocol: str  # wire protocol constant (capture.llm)
+    contract_protocol: str  # contract §1.9 Provider.protocol enum value
+    methods: tuple[str, ...]
+    paths: tuple[str, ...]
+    streaming: bool
+    websocket: bool
+    subprotocols: tuple[str, ...]  # offered client subprotocols we understand
+    request_schema: str
+    response_schema: str
+    usage_schema: str
+    cancellation: str
+    gateway_support: bool
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "adapter": self.adapter,
+            "protocol": self.protocol,
+            "contractProtocol": self.contract_protocol,
+            "methods": list(self.methods),
+            "paths": list(self.paths),
+            "streaming": self.streaming,
+            "websocket": self.websocket,
+            "subprotocols": list(self.subprotocols),
+            "requestSchema": self.request_schema,
+            "responseSchema": self.response_schema,
+            "usageSchema": self.usage_schema,
+            "cancellation": self.cancellation,
+            "gatewaySupport": self.gateway_support,
+            "note": self.note,
+        }
+
+
+ADAPTER_CAPABILITIES: dict[str, AdapterCapability] = {
+    "openai_chat": AdapterCapability(
+        adapter="openai_chat",
+        protocol=OPENAI_CHAT,
+        contract_protocol="openai-chat",
+        methods=("POST",),
+        paths=("/v1/chat/completions",),
+        streaming=True,  # SSE chunks with [DONE] sentinel
+        websocket=False,
+        subprotocols=(),
+        request_schema="openai.chat.completions.v1 (model/messages/tools/stream)",
+        response_schema="openai.chat.completion.v1 (choices/message/tool_calls)",
+        usage_schema="openai.usage.v1: prompt_tokens/completion_tokens/total_tokens (+prompt_tokens_details.cached_tokens)",
+        cancellation="client disconnect stops the SSE stream; upstream write errors mark client_disconnected",
+        gateway_support=True,
+    ),
+    "openai_compat": AdapterCapability(
+        adapter="openai_compat",
+        protocol=OPENAI_CHAT,
+        contract_protocol="openai-compat",
+        methods=("POST",),
+        paths=("/v1/chat/completions",),
+        streaming=True,
+        websocket=False,
+        subprotocols=(),
+        request_schema="openai.chat.completions.v1 (OpenAI-compatible custom endpoints)",
+        response_schema="openai.chat.completion.v1",
+        usage_schema="openai.usage.v1",
+        cancellation="client disconnect stops the SSE stream",
+        gateway_support=True,
+        note="OpenAI-compatible custom endpoints ride the openai_chat codec; unknown fields must be preserved or the request falls back to safe passthrough",
+    ),
+    "openai_responses": AdapterCapability(
+        adapter="openai_responses",
+        protocol=OPENAI_RESPONSES,
+        contract_protocol="openai-responses",
+        methods=("POST", "GET"),  # GET is the native WebSocket upgrade
+        paths=("/v1/responses", "/backend-api/codex/responses"),
+        streaming=True,  # SSE events for HTTP; text frames for WS
+        websocket=True,
+        subprotocols=(),  # JSON text frames only; no subprotocol negotiation
+        request_schema="openai.responses.v1 (model/input/tools/instructions; response.create over WS)",
+        response_schema="openai.response.v1 event stream (response.created/…/response.completed)",
+        usage_schema="openai.responses.usage.v1: input_tokens/output_tokens/total_tokens (+input_tokens_details.cached_tokens)",
+        cancellation="response.interrupt (WS) or client disconnect (SSE)",
+        gateway_support=True,
+        note="Codex native WSS path is transparent; WebSocket is never downgraded to HTTP",
+    ),
+    "anthropic_messages": AdapterCapability(
+        adapter="anthropic_messages",
+        protocol=ANTHROPIC_MESSAGES,
+        contract_protocol="anthropic",
+        methods=("POST",),
+        paths=("/v1/messages",),
+        streaming=True,  # SSE: message_start/content_block_delta/message_stop
+        websocket=False,
+        subprotocols=(),
+        request_schema="anthropic.messages.v1 (model/messages/system/tools/stream)",
+        response_schema="anthropic.message.v1 (content blocks, tool_use)",
+        usage_schema="anthropic.usage.v1: input_tokens/output_tokens (+cache_creation_input_tokens/cache_read_input_tokens)",
+        cancellation="client disconnect stops the SSE stream",
+        gateway_support=True,
+    ),
+    "gemini": AdapterCapability(
+        adapter="gemini",
+        protocol="gemini",
+        contract_protocol="gemini",
+        methods=("POST",),
+        paths=(
+            "/v1beta/models/*:generateContent",
+            "/v1beta/models/*:streamGenerateContent",
+            "/v1/models/*:generateContent",
+        ),
+        streaming=True,  # recognized upstream, but not answered by the gateway
+        websocket=False,
+        subprotocols=(),
+        request_schema="gemini.generateContent.v1 (recognized for identification only)",
+        response_schema="gemini.generateContent.v1 (not emulated)",
+        usage_schema="gemini.usageMetadata.v1 (not emulated)",
+        cancellation="client disconnect (raw tunnel)",
+        gateway_support=False,
+        note="Gemini traffic is identified and logged but never rewritten: no compatible adapter is implemented, so it is a safe passthrough",
+    ),
+}
+
+# Adapters the local gateway can actually answer (derived from capabilities).
+GATEWAY_ADAPTERS = frozenset(
+    name for name, capability in ADAPTER_CAPABILITIES.items() if capability.gateway_support
+)
 
 DEFAULT_DATA: dict[str, Any] = {
     "version": 1,
@@ -159,6 +290,10 @@ class EndpointRule:
     routes: tuple[RouteRule, ...]
     enabled: bool = True
 
+    @property
+    def capability(self) -> AdapterCapability | None:
+        return ADAPTER_CAPABILITIES.get(self.adapter)
+
     def host_matches(self, host: str, port: int) -> bool:
         if not self.enabled:
             return False
@@ -183,6 +318,10 @@ class EndpointMatch:
     port: int
     route_path: str
     websocket: bool
+
+    @property
+    def capability(self) -> AdapterCapability | None:
+        return ADAPTER_CAPABILITIES.get(self.adapter)
 
     @property
     def supported_by_gateway(self) -> bool:
@@ -344,9 +483,12 @@ class EndpointRegistry:
 
     def snapshot(self) -> dict[str, Any]:
         self.reload_if_changed()
+        builtin_ids = {str(item.get("id")) for item in DEFAULT_DATA["endpoints"]}
         return {
+            "version": 1,
             "path": str(self.path),
             "load_error": self._load_error,
+            "adapters": {name: cap.to_dict() for name, cap in ADAPTER_CAPABILITIES.items()},
             "endpoints": [
                 {
                     "id": ep.id,
@@ -356,6 +498,10 @@ class EndpointRegistry:
                     "protocols": list(ep.protocols),
                     "adapter": ep.adapter,
                     "enabled": ep.enabled,
+                    # Contract §1.7: custom=False marks the built-in registry
+                    # entries; everything else arrived via the API/file.
+                    "custom": ep.id not in builtin_ids,
+                    "capability": ep.capability.to_dict() if ep.capability else None,
                     "routes": [
                         {
                             "path": route.path,

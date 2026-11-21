@@ -1,0 +1,87 @@
+/**
+ * Control API 安全桥（docs/implementation/00-port-map.md §4）。
+ *
+ * WebView 前端禁止直连无认证的 127.0.0.1:18082：
+ * - Tauri 宿主进程读取 0600 的本地 capability token 后，通过 `window.__QIOQIO_BRIDGE__`
+ *   注入 `{ controlPort, token }`（token 只存在于内存，绝不写入 localStorage/日志）；
+ * - 本文件把注入点收敛为唯一入口 `getBridge()`，API client / SSE 通道一律经它取参数；
+ * - 纯浏览器开发（无桥）时 token 为空，daemon 按 00-port-map §4 只放行 GET /api/health。
+ */
+
+import { DEFAULT_PORTS } from "./schema";
+
+export type BridgeFetch = (
+  input: { url: string; init: RequestInit },
+) => Promise<Response>;
+
+export type BridgeEventStreamFactory = (args: {
+  url: string;
+  lastEventId?: string;
+  signal: AbortSignal;
+}) => Promise<ReadableStream<Uint8Array>>;
+
+export type BridgeConfig = {
+  /** Control API 端口；默认镜像 00-port-map.md §1 的 18082。 */
+  controlPort?: number;
+  /** 宿主注入的短期 capability token；只进内存。 */
+  token?: string;
+  /** 完整 origin 覆盖（测试用）。 */
+  baseUrl?: string;
+  /** 自定义传输（UDS 桥 / Tauri command 转发）；默认 loopback fetch。 */
+  fetch?: BridgeFetch;
+  /** 自定义 SSE 传输；默认带 Authorization 头的 fetch 流解析。 */
+  eventStream?: BridgeEventStreamFactory;
+};
+
+declare global {
+  interface Window {
+    __QIOQIO_BRIDGE__?: BridgeConfig;
+  }
+}
+
+export function getBridge(): BridgeConfig {
+  return (typeof window !== "undefined" && window.__QIOQIO_BRIDGE__) || {};
+}
+
+export function controlOrigin(): string {
+  const b = getBridge();
+  if (b.baseUrl) return b.baseUrl.replace(/\/$/, "");
+  return `http://127.0.0.1:${b.controlPort ?? DEFAULT_PORTS.control}`;
+}
+
+/** 组装一次 loopback 请求；token 以 Authorization: Bearer 附加（有桥时）。 */
+export function buildRequest(path: string, init: RequestInit): { url: string; init: RequestInit } {
+  const b = getBridge();
+  // 已经是绝对 URL（如 SSE 通道传入完整地址）时不再拼接 origin，避免双重前缀。
+  const url = /^https?:\/\//i.test(path)
+    ? path
+    : `${controlOrigin()}${path.startsWith("/") ? path : `/${path}`}`;
+  const headers = new Headers(init.headers || {});
+  if (b.token) headers.set("Authorization", `Bearer ${b.token}`);
+  else headers.delete("Authorization");
+  return { url, init: { ...init, headers } };
+}
+
+export function eventStreamFactory(): BridgeEventStreamFactory {
+  const custom = getBridge().eventStream;
+  if (custom) return custom;
+  return async ({ url, lastEventId, signal }) => {
+    const { url: finalUrl, init } = buildRequest(url, {
+      method: "GET",
+      headers: {
+        Accept: "text/event-stream",
+        // 断线续传（00-api-contract.md §3.12）。
+        ...(lastEventId ? { "Last-Event-ID": lastEventId } : {}),
+        // EventSource 无法携带鉴权头，因此用 fetch 流手动解析 SSE。
+        // 注意：只带 CORS safelisted 头（Accept），避免触发 preflight——
+        // daemon 未放行 Cache-Control 时 preflight 失败会导致 SSE 永远连不上。
+      },
+      signal,
+    });
+    const res = await fetch(finalUrl, init);
+    if (!res.ok || !res.body) {
+      throw new Error(`event stream HTTP ${res.status}`);
+    }
+    return res.body;
+  };
+}

@@ -17,6 +17,8 @@ export function RequestDrawer() {
   const [tab, setTab] = React.useState<Tab>("overview");
   React.useEffect(() => setTab("overview"), [s.drawerReqId]);
   const prov = r ? s.providers.find((p) => p.id === r.provider) : undefined;
+  // passthrough / tunnel：连接元数据事件；与 Gateway 解析的 LLM 请求分开呈现（08_STAGE_7 C）。
+  const isConnectionOnly = r ? r.action === "passthrough" || r.status === "tunnel" : false;
 
   return (
     <Drawer open={!!r} onOpenChange={(v) => !v && s.openRequest(null)} label="请求详情" width={480}>
@@ -58,30 +60,70 @@ export function RequestDrawer() {
           <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[12.5px]">
             {tab === "overview" && (
               <div className="flex flex-col gap-4">
-                <KV
-                  rows={[
-                    ["模型", <ModelFlow r={r} />],
-                    ["Provider", <ProviderCell r={r} />],
-                    ["命中规则", <span>{r.ruleName}</span>],
-                    ["动作", <span>{STRATEGY_META[r.action].label}</span>],
-                    ["进程", <span className="font-mono text-[11.5px]">{r.processLabel}</span>],
-                    [
-                      "延迟",
-                      <span className="tabular">
-                        {r.status === "streaming" ? "进行中…" : ms(r.latency)}
-                      </span>,
-                    ],
-                  ]}
-                />
-                {r.action !== "passthrough" && r.status !== "error" && <Timeline r={r} />}
-                <div className="flex gap-2 rounded-[9px] bg-black/[0.03] px-3 py-2.5 text-[12px] text-fg-2 dark:bg-white/[0.04]">
-                  <Lock className="mt-px size-3.5 shrink-0 text-fg-3" />
-                  <span>
-                    {s.settings.storeBodies
-                      ? "调试捕获已开启：本请求正文保存 24 小时后自动删除。"
-                      : "请求与响应正文未保存。只记录元数据（模型、Token、延迟、状态）。可在 设置 › 隐私与日志 中临时开启调试捕获。"}
-                  </span>
-                </div>
+                {isConnectionOnly ? (
+                  <>
+                    <Chip tone="violet">连接元数据 · 未解密</Chip>
+                    <KV
+                      rows={[
+                        ["主机", <span className="font-mono text-[11.5px]">{r.endpoint}</span>],
+                        ["方法", <span className="font-mono text-[11.5px]">{r.method ?? "CONNECT"}</span>],
+                        ["进程", <span className="font-mono text-[11.5px]">{r.processLabel}</span>],
+                        ["命中规则", <span>{r.ruleName}</span>],
+                        ["动作", <span>{STRATEGY_META[r.action].label}</span>],
+                        [
+                          "传输",
+                          <span className="tabular">
+                            {r.bytes ? bytes(r.bytes) : "—"} · {r.status === "streaming" ? "进行中…" : ms(r.latency)}
+                          </span>,
+                        ],
+                        ["出口状态", <span>{r.code ? `HTTP ${r.code}` : r.status === "tunnel" ? "TCP 隧道" : "—"}</span>],
+                      ]}
+                    />
+                    <div className="flex gap-2 rounded-[9px] bg-black/[0.03] px-3 py-2.5 text-[12px] text-fg-2 dark:bg-white/[0.04]">
+                      <Lock className="mt-px size-3.5 shrink-0 text-fg-3" />
+                      <span>
+                        该连接按「透传」处理：QioQio 只记录连接元数据（主机、字节、时长），不解析
+                        URL、模型或 Token，也没有请求正文。模型与用量信息不适用于透传连接。
+                      </span>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <KV
+                      rows={[
+                        ["模型", <ModelFlow r={r} />],
+                        ["Provider", <ProviderCell r={r} />],
+                        ["命中规则", <span>{r.ruleName}</span>],
+                        ["动作", <span>{STRATEGY_META[r.action].label}</span>],
+                        ["进程", <span className="font-mono text-[11.5px]">{r.processLabel}</span>],
+                        [
+                          "延迟",
+                          <span className="tabular">
+                            {r.status === "streaming" ? "进行中…" : ms(r.latency)}
+                          </span>,
+                        ],
+                        [
+                          "改写",
+                          <span>
+                            {r.requestModified
+                              ? "请求已被改写（model/Provider）"
+                              : "请求未改写（request_modified=false）"}
+                          </span>,
+                        ],
+                      ]}
+                    />
+                    {r.status !== "error" && <Timeline r={r} />}
+                    <div className="flex gap-2 rounded-[9px] bg-black/[0.03] px-3 py-2.5 text-[12px] text-fg-2 dark:bg-white/[0.04]">
+                      <Lock className="mt-px size-3.5 shrink-0 text-fg-3" />
+                      {/* 后端无正文存储路径（gateway/store.py 白名单只收元数据）：
+                          开关的「已开启」分支在本轮不存在，不得宣称正文落盘。 */}
+                      <span>
+                        请求与响应正文未保存。只记录元数据（模型、Token、延迟、状态）；
+                        正文调试捕获属后续阶段（见 设置 › 隐私与日志）。
+                      </span>
+                    </div>
+                  </>
+                )}
               </div>
             )}
             {tab === "routing" && (
@@ -135,7 +177,7 @@ export function RequestDrawer() {
             )}
             {tab === "usage" && (
               <div className="flex flex-col gap-4">
-                {r.action === "passthrough" ? (
+                {isConnectionOnly ? (
                   <KV
                     rows={[
                       ["传输", <span className="tabular">{bytes(r.bytes)}</span>],
@@ -145,6 +187,15 @@ export function RequestDrawer() {
                   />
                 ) : (
                   <>
+                    <div className="flex items-center gap-2">
+                      <Chip tone={r.usageQuality === "estimated" ? "warn" : "ok"}>
+                        {r.usageQuality === "estimated"
+                          ? "Token 用量为估算值（usage.quality=estimated）"
+                          : r.usageQuality === "upstream"
+                            ? "Token 用量为上游上报（usage.quality=upstream）"
+                            : "无 usage 数据"}
+                      </Chip>
+                    </div>
                     <div className="grid grid-cols-3 gap-2">
                       <Stat k="输入" v={tokens(r.tokensIn)} />
                       <Stat k="缓存命中" v={tokens(r.cached)} />
@@ -155,7 +206,7 @@ export function RequestDrawer() {
                         [
                           "估算成本",
                           <span className="tabular">
-                            {prov
+                            {prov && (prov.price[0] > 0 || prov.price[1] > 0)
                               ? `$${(((r.tokensIn - r.cached) * prov.price[0] + r.cached * prov.price[0] * 0.1 + r.tokensOut * prov.price[1]) / 1e6).toFixed(4)}`
                               : "—（原始上游未配置价格）"}
                           </span>,
@@ -184,17 +235,21 @@ export function RequestDrawer() {
                       </span>,
                     ],
                     [
-                      "TLS",
+                      "处理阶段",
                       <span>
-                        {r.action === "passthrough"
-                          ? "未解密（CONNECT 隧道）"
-                          : "QioQio Local CA 解密 · TLS 1.3"}
+                        {isConnectionOnly
+                          ? "未解密（CONNECT 隧道，pre-TLS 直接转发）"
+                          : s.settings.httpsInspection
+                            ? "已由 Gateway 解析（HTTPS 需信任 QioQio 本地 CA）"
+                            : "已由 Gateway 解析（HTTPS 解析已关闭，仅 HTTP 可解析）"}
                       </span>,
                     ],
                     [
                       "重试",
                       <span>
-                        {r.code === 429 ? `1 次（设置：最多 ${s.settings.retries} 次）` : "0"}
+                        {r.code === 429
+                          ? `上游返回 429 · 设置允许重试 ${s.settings.retries} 次（是否重试由后台策略决定）`
+                          : "—"}
                       </span>,
                     ],
                     [
@@ -210,6 +265,10 @@ export function RequestDrawer() {
                 {r.trace.some((t) => t.ruleId === "-") && (
                   <Chip tone="violet">非白名单 Endpoint · 安全透传</Chip>
                 )}
+                <p className="text-[11.5px] leading-snug text-fg-3">
+                  被「绕过 Gateway」策略处理的流量不会出现在请求记录中（bypass 完全不进入
+                  QioQio）；这里的每条记录都经过 QioQio 控制链。
+                </p>
               </div>
             )}
           </div>

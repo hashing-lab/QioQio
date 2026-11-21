@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from router.config import (
+    ROOT,
     atomic_write_json,
     ensure_runtime,
     log_path,
@@ -106,6 +107,8 @@ class RecoveryJournal:
         upstream: str,
         selected_services: list[str],
         owner_pid: int | None = None,
+        socks_taken_over: bool = False,
+        socks_port: int = 0,
     ) -> dict[str, Any]:
         owner = int(owner_pid or os.getpid())
         payload = {
@@ -120,6 +123,8 @@ class RecoveryJournal:
             "mitmPort": mitm_port,
             "gatewayPort": gateway_port,
             "controlPort": control_port,
+            "socksTakenOver": socks_taken_over,
+            "socksPort": socks_port,
             "upstream": upstream,
             "selectedServices": selected_services,
             "snapshot": snapshot.to_dict(),
@@ -270,6 +275,23 @@ def recover_journal(
 
 
 class Watchdog:
+    """Independent fault monitor: never races the owner, never grabs proxy
+    ownership from the user, and never kills the frontend while the system
+    proxy still points at it (stage-1 task book §D).
+
+    Fault policy:
+      * external proxy change  -> journal ``external_change``, yield ownership
+      * owner exited           -> restore snapshot + cleanup recorded children
+      * frontend unreachable   -> try restarting it from the recorded argv;
+                                  persistent failure -> restore snapshot
+      * gateway unreachable    -> try restarting it; never touches the proxy
+                                  (frontend keeps passing ordinary traffic)
+      * upstream unreachable   -> counted; after N consecutive failures restore
+                                  the user's own proxy configuration.  Direct
+                                  fallback only happens if explicitly enabled
+                                  by configuration (never implicit).
+    """
+
     def __init__(
         self,
         journal: RecoveryJournal,
@@ -279,6 +301,12 @@ class Watchdog:
         upstream: str,
         interval: float = 2.0,
         restore_on_upstream_failure: bool = True,
+        manager: SystemProxyManager | None = None,
+        gateway_port: int | None = None,
+        state_file: str | Path | None = None,
+        max_frontend_restarts: int = 2,
+        restart_cooldown: float = 10.0,
+        restart_wait: float = 8.0,
     ):
         self.journal = journal
         self.owner_pid = owner_pid
@@ -286,7 +314,16 @@ class Watchdog:
         self.upstream = upstream
         self.interval = max(0.5, interval)
         self.restore_on_upstream_failure = restore_on_upstream_failure
+        self.manager = manager if manager is not None else SystemProxyManager()
+        self.gateway_port = gateway_port
+        self.state_file = Path(state_file) if state_file else router_state_file()
+        self.max_frontend_restarts = max_frontend_restarts
+        self.restart_cooldown = restart_cooldown
+        self.restart_wait = restart_wait
         self._stop = False
+        self._frontend_restarts = 0
+        self._gateway_restarts = 0
+        self._last_restart: dict[str, float] = {}
 
     def stop(self, *_args: Any) -> None:
         self._stop = True
@@ -298,64 +335,206 @@ class Watchdog:
         except OSError:
             return False
 
+    def _component_argv(self, name: str) -> list[str] | None:
+        state = read_json(self.state_file, {}) or {}
+        children = state.get("children") or {}
+        argv = (children.get(name) or {}).get("argv")
+        if isinstance(argv, list) and argv and argv[0] != "__stub__":
+            return [str(item) for item in argv]
+        return None
+
+    def _spawn_component(self, name: str) -> bool:
+        """Respawn a recorded child from its argv (audit-friendly, no shell)."""
+        argv = self._component_argv(name)
+        if not argv:
+            self._write(
+                log_path("watchdog.jsonl"),
+                f"{name}_restart_skipped",
+                reason="no recorded argv",
+            )
+            return False
+        log_file = log_path(name + ".log")
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            handle = log_file.open("a", encoding="utf-8")
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(ROOT),
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                text=True,
+            )
+        except OSError as exc:
+            self._write(log_path("watchdog.jsonl"), f"{name}_restart_failed", error=str(exc))
+            return False
+        deadline = time.time() + self.restart_wait
+        port = self.frontend_port if name == "frontend" else (self.gateway_port or 0)
+        restarted = False
+        while time.time() < deadline:
+            if port and self._port_open(port):
+                restarted = True
+                break
+            time.sleep(0.25)
+        if port == 0:
+            restarted = proc.poll() is None
+        if restarted:
+            # The new pid must be visible to BOTH cleanup paths (state file
+            # readers); otherwise the restarted component outlives its owner
+            # as an orphan holding the service port (start would then fail
+            # with "port already in use" until it is killed by hand).
+            self._record_restarted_child(name, proc.pid, argv)
+        return restarted
+
+    def _record_restarted_child(self, name: str, pid: int, argv: list[str]) -> None:
+        """Write the restarted child back into the router state file (NET-1)."""
+        state = read_json(self.state_file, {}) or {}
+        recorded_owner = state.get("controlPid")
+        if recorded_owner is not None and int(recorded_owner or 0) != int(self.owner_pid):
+            return  # state belongs to a different daemon life; do not touch
+        children = dict(state.get("children") or {})
+        start_time = process_started_at(pid)
+        if start_time is None:
+            # ps may lag the spawn briefly; retry once before giving up on the
+            # PID-reuse guard (a None start time weakens cleanup guards).
+            time.sleep(0.2)
+            start_time = process_started_at(pid)
+        children[name] = {
+            "pid": int(pid),
+            "owned": True,
+            "log": str(log_path(name + ".log")),
+            "startTime": start_time,
+            "argv": [str(item) for item in argv],
+            "exitCode": None,
+        }
+        state["children"] = children
+        state["updatedAt"] = time.time()
+        try:
+            atomic_write_json(self.state_file, state)
+        except OSError:
+            pass
+        self._write(
+            log_path("watchdog.jsonl"),
+            f"{name}_restart_recorded",
+            pid=int(pid),
+        )
+
+    def _try_restart(self, name: str, counter_key: str, max_restarts: int) -> bool:
+        """Restart a crashed component, honoring a cooldown and attempt cap."""
+        last = self._last_restart.get(counter_key, 0.0)
+        if time.time() - last < self.restart_cooldown:
+            return self._port_open(self.frontend_port if name == "frontend" else (self.gateway_port or 0))
+        if getattr(self, counter_key) >= max_restarts:
+            return False
+        setattr(self, counter_key, getattr(self, counter_key) + 1)
+        self._last_restart[counter_key] = time.time()
+        self._write(log_path("watchdog.jsonl"), f"{name}_restart_attempt", attempt=getattr(self, counter_key))
+        return self._spawn_component(name)
+
     def run(self) -> int:
         signal.signal(signal.SIGTERM, self.stop)
         signal.signal(signal.SIGINT, self.stop)
         ensure_runtime()
-        journal_log = log_path("watchdog.jsonl")
-        manager = SystemProxyManager()
-        failures = 0
         while not self._stop:
-            payload = self.journal.load()
-            if not payload:
-                return 0
-            phase = str(payload.get("phase") or "")
-            if phase in ("stopping", "restored", "external_change", "failed"):
-                return 0
-            owner_alive = pid_alive(self.owner_pid)
-            frontend_alive = self._port_open(self.frontend_port)
-            upstream_ok = True
-            if self.upstream and self.upstream not in ("none", "direct"):
-                try:
-                    from router.health import tcp_check
-                    from urllib.parse import urlsplit
-
-                    parts = urlsplit(self.upstream)
-                    upstream_ok = tcp_check(parts.hostname or "", parts.port or 80, 2.0)
-                except (ValueError, OSError):
-                    upstream_ok = False
-            if upstream_ok:
-                failures = 0
-            else:
-                failures += 1
-            if phase in ("applied", "active") and manager.external_change(self.frontend_port):
-                self.journal.update(
-                    "external_change",
-                    detectedAt=time.time(),
-                    reason="system_proxy_changed_by_other_program",
-                )
-                self._write(journal_log, "external_change")
-                return 0
-            if not owner_alive or not frontend_alive or (
-                failures >= 3 and self.restore_on_upstream_failure
-            ):
-                reason = (
-                    "owner_exited"
-                    if not owner_alive
-                    else "frontend_unreachable"
-                    if not frontend_alive
-                    else "upstream_unreachable"
-                )
-                self._write(journal_log, reason)
-                result = recover_journal(self.journal, manager, force=True)
-                self._write(journal_log, "recovered", result)
-                self._cleanup_children()
+            decision = self._check_once()
+            if decision in ("exit", "restored"):
                 return 0
             time.sleep(self.interval)
         return 0
 
+    def _check_once(self) -> str:
+        """Run one watchdog cycle.
+
+        Returns "exit" (nothing to watch / graceful exit), "restored" (a
+        rollback was performed), "restarted" (a component was restarted and
+        the loop continues) or "ok".
+        """
+        journal_log = log_path("watchdog.jsonl")
+        payload = self.journal.load()
+        if not payload:
+            return "exit"
+        phase = str(payload.get("phase") or "")
+        if phase in ("stopping", "restored", "external_change", "failed"):
+            return "exit"
+        owner_alive = pid_alive(self.owner_pid)
+        frontend_alive = self._port_open(self.frontend_port)
+        upstream_ok = True
+        if self.upstream and self.upstream not in ("none", "direct"):
+            try:
+                from router.health import tcp_check
+                from urllib.parse import urlsplit
+
+                parts = urlsplit(self.upstream)
+                upstream_ok = tcp_check(parts.hostname or "", parts.port or 80, 2.0)
+            except (ValueError, OSError):
+                upstream_ok = False
+        failures = getattr(self, "_upstream_failures", 0)
+        if upstream_ok:
+            failures = 0
+        else:
+            failures += 1
+        self._upstream_failures = failures
+        if phase in ("applied", "active") and self.manager.external_change(self.frontend_port):
+            self.journal.update(
+                "external_change",
+                detectedAt=time.time(),
+                reason="system_proxy_changed_by_other_program",
+            )
+            self._write(journal_log, "external_change")
+            return "exit"
+        if not owner_alive:
+            self._write(journal_log, "owner_exited")
+            result = recover_journal(self.journal, self.manager, force=True)
+            self._log_recovery(journal_log, result)
+            self._cleanup_children()
+            return "restored"
+        if not frontend_alive:
+            # Restart first; only a persistent failure restores the proxy.
+            restarted = self._try_restart("frontend", "_frontend_restarts", self.max_frontend_restarts)
+            if restarted:
+                self._write(journal_log, "frontend_restarted")
+                return "restarted"
+            self._write(journal_log, "frontend_unreachable_persistent")
+            result = recover_journal(self.journal, self.manager, force=True)
+            self._log_recovery(journal_log, result)
+            self._cleanup_children()
+            return "restored"
+        if self.gateway_port and not self._port_open(self.gateway_port):
+            # Gateway crash must not take the frontend (or the proxy
+            # configuration) down; ordinary traffic keeps flowing.
+            restarted = self._try_restart("gateway", "_gateway_restarts", 3)
+            self._write(
+                journal_log,
+                "gateway_restart",
+                restarted=bool(restarted),
+                proxy_touched=False,
+            )
+            return "restarted" if restarted else "ok"
+        if failures >= 3 and self.restore_on_upstream_failure:
+            # Roll the system proxy back to the user's own configuration.
+            # This never switches to direct implicitly.
+            self._write(journal_log, "upstream_unreachable", failures=failures)
+            result = recover_journal(self.journal, self.manager, force=True)
+            self._log_recovery(journal_log, result)
+            self._cleanup_children()
+            return "restored"
+        return "ok"
+
     def _cleanup_children(self) -> None:
         cleanup_recorded_children(self.owner_pid)
+
+    def _log_recovery(self, journal_log: Path, result: dict[str, Any]) -> None:
+        """Record the rollback result with the three network dimensions
+        (proxy_config_restored / upstream_reachable / internet_reachable)
+        kept separate."""
+        self._write(
+            journal_log,
+            "recovered",
+            result=result,
+            proxyRestored=result.get("proxyRestored"),
+            upstreamReachable=result.get("upstreamReachable"),
+            internetReachable=result.get("internetReachable"),
+        )
 
     def _write(self, path: Path, event: str, **extra: Any) -> None:
         record = {"ts": time.time(), "event": event, **extra}
@@ -372,10 +551,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Agent Router recovery watchdog")
     parser.add_argument("--owner-pid", type=int, required=True)
     parser.add_argument("--frontend-port", type=int, required=True)
+    parser.add_argument("--gateway-port", type=int, default=None)
     parser.add_argument("--upstream", default="")
     parser.add_argument("--interval", type=float, default=2.0)
     parser.add_argument("--no-restore-on-upstream-failure", action="store_true")
     parser.add_argument("--journal", default="")
+    parser.add_argument("--state-file", default="")
+    parser.add_argument("--max-frontend-restarts", type=int, default=2)
+    parser.add_argument("--restart-cooldown", type=float, default=10.0)
+    parser.add_argument("--restart-wait", type=float, default=8.0)
     parser.add_argument("--check-once", action="store_true")
     args = parser.parse_args(argv)
     journal = RecoveryJournal(args.journal or None)
@@ -386,6 +570,11 @@ def main(argv: list[str] | None = None) -> int:
         upstream=args.upstream,
         interval=args.interval,
         restore_on_upstream_failure=not args.no_restore_on_upstream_failure,
+        gateway_port=args.gateway_port,
+        state_file=args.state_file or None,
+        max_frontend_restarts=args.max_frontend_restarts,
+        restart_cooldown=args.restart_cooldown,
+        restart_wait=args.restart_wait,
     )
     if args.check_once:
         return 0 if journal.is_stale() else 1

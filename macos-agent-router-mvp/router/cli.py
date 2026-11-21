@@ -6,6 +6,9 @@ Examples:
   python -m router.cli status
   python -m router.cli policy set app-xxxx bypass_llm
   python -m router.cli launch --name my-agent -- python3 tests/fixtures/unknown_agent.py
+  python -m router.cli launch --agent codex -- --version        # CLI wrapper
+  python -m router.cli shim install --agent codex               # dry-run by default
+  python -m router.cli sessions / session <id> / stop-session <id>
   python -m router.cli restore
 """
 
@@ -25,8 +28,17 @@ from typing import Any
 
 from router.config import ROOT, ensure_runtime, log_path, recovery_journal_file, router_state_file, read_json, runtime_dir
 from router.discovery import DiscoveryStore
-from router.launch import AgentLaunchManager, LaunchRequest
+from router.launch import AgentLaunchManager, LaunchError, LaunchPoolExhausted, LaunchRequest
 from router.recovery import RecoveryJournal, pid_alive, recover_journal
+from router.shim import (
+    KNOWN_AGENTS,
+    ShimError,
+    install_shim,
+    render_path_block,
+    resolve_real_command,
+    shim_status,
+    uninstall_shim,
+)
 from router.system_proxy import SystemProxyManager
 
 
@@ -36,11 +48,23 @@ def _control_url(port: int) -> str:
 
 def _http_json(url: str, method: str = "GET", payload: dict[str, Any] | None = None, timeout: float = 5.0) -> tuple[int, Any]:
     data = json.dumps(payload).encode() if payload is not None else None
+    # Stage 1: the control API requires the local capability token on every
+    # endpoint except /api/health.  The CLI reads it from the 0600 state file
+    # written by the daemon; it is never printed or persisted elsewhere.
+    headers = {"Content-Type": "application/json"} if data else {}
+    try:
+        from router.config import control_token_file
+
+        token = control_token_file().read_text(encoding="utf-8").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    except OSError:
+        pass
     request = urllib.request.Request(
         url,
         data=data,
         method=method,
-        headers={"Content-Type": "application/json"} if data else {},
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -276,36 +300,237 @@ def cmd_models(args: argparse.Namespace) -> int:
     return 2
 
 
+def _launch_unavailable_policy(args: argparse.Namespace, executable: str, exc: Exception) -> int:
+    """Explicit failure policy when the router cannot take the launch.
+
+    Default (``fail``): refuse loudly — traffic must never silently leak to
+    direct.  ``direct`` (user's explicit choice) execs the real binary with
+    a clear stderr warning.
+    """
+
+    if getattr(args, "on_unavailable", "fail") == "direct":
+        print(
+            f"qioqio: router unavailable ({exc}); --on-unavailable direct is set, "
+            "starting WITHOUT proxy",
+            file=sys.stderr,
+        )
+        os.execv(executable, [executable, *args.child_args])
+    print(
+        json.dumps(
+            {
+                "error": "router_unavailable",
+                "detail": str(exc),
+                "policy": "fail",
+                "hint": "start the daemon (`python -m router.control start`) or pass "
+                "--on-unavailable direct to allow unproxied execution explicitly",
+            },
+            ensure_ascii=False,
+        ),
+        file=sys.stderr,
+    )
+    print("qioqio: router unavailable; refusing to run direct (default fail policy)", file=sys.stderr)
+    return 2
+
+
+def _wait_attached(manager: AgentLaunchManager, session_id: str) -> int:
+    """Foreground wait for an attach-stdio session; exit with its code.
+
+    The child stays in this process group (start_new_session=False), so the
+    terminal delivers Ctrl-C to it directly; the CLI ignores SIGINT and
+    forwards SIGTERM/SIGHUP to the child group.
+    """
+
+    session = manager.session(session_id) or {}
+    pid = int(session.get("rootPid") or 0)
+
+    def _forward(signum: int, _frame: Any) -> None:
+        if not pid:
+            return
+        try:
+            os.killpg(os.getpgid(pid), signum)
+        except OSError:
+            try:
+                os.kill(pid, signum)
+            except OSError:
+                pass
+
+    previous_int = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(sig, _forward)
+        except (ValueError, OSError):
+            pass
+    try:
+        while True:
+            current = manager.session(session_id) or {}
+            status = current.get("status")
+            if status != "running":
+                code = current.get("exitCode")
+                return int(code) if isinstance(code, int) and code >= 0 else 0
+            time.sleep(0.2)
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+
+
 def cmd_launch(args: argparse.Namespace) -> int:
-    state = _read_state()
-    control_port = int(state.get("controlPort") or args.control_port)
+    executable = args.executable or ""
+    if args.agent and not executable:
+        resolved = resolve_real_command(args.agent)
+        if not resolved:
+            print(
+                json.dumps(
+                    {
+                        "error": "agent_not_found",
+                        "detail": f"no real '{args.agent}' found on PATH "
+                        "(shim directory excluded)",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 2
+        executable = resolved
+    if not executable:
+        print(json.dumps({"error": "executable_required"}, ensure_ascii=False))
+        return 2
     environment: dict[str, str] = {}
     for item in args.env or []:
         key, sep, value = item.partition("=")
         if sep and key:
             environment[key] = value
+    source = "cli_wrapper" if (args.agent or args.from_shim) else "console_launch"
+    if args.attach_stdio:
+        # Interactive wrapper: the child owns the terminal, so the launch
+        # must happen in this process (a daemon-side launch would detach it
+        # from the TTY).
+        try:
+            manager = AgentLaunchManager()
+            session = manager.launch(
+                LaunchRequest(
+                    executable=executable,
+                    args=list(args.child_args),
+                    cwd=args.cwd or None,
+                    name=args.name,
+                    environment=environment or None,
+                    source=source,
+                    attach_stdio=True,
+                )
+            )
+        except (LaunchError, FileNotFoundError) as exc:
+            return _launch_unavailable_policy(args, executable, exc)
+        print(
+            f"qioqio: session {session['launchSessionId']} "
+            f"(dedicated proxy 127.0.0.1:{session['proxyPort']})",
+            file=sys.stderr,
+        )
+        return _wait_attached(manager, str(session["launchSessionId"]))
+    state = _read_state()
+    control_port = int(state.get("controlPort") or args.control_port)
     payload = {
-        "executable": args.executable,
+        "executable": executable,
         "args": args.child_args,
         "cwd": args.cwd,
         "name": args.name,
         "environment": environment,
+        "source": source,
     }
     status, body = _http_json(_control_url(control_port) + "/api/launch", method="POST", payload=payload, timeout=15.0)
     if status == 0:
-        manager = AgentLaunchManager()
-        body = manager.launch(
-            LaunchRequest(
-                executable=args.executable,
-                args=args.child_args,
-                cwd=args.cwd,
-                name=args.name,
-                environment=environment,
+        try:
+            manager = AgentLaunchManager()
+            body = manager.launch(
+                LaunchRequest(
+                    executable=executable,
+                    args=list(args.child_args),
+                    cwd=args.cwd or None,
+                    name=args.name,
+                    environment=environment or None,
+                    source=source,
+                )
             )
-        )
-        status = 201
+            status = 201
+        except LaunchError as exc:
+            return _launch_unavailable_policy(args, executable, exc)
     print(json.dumps(body, ensure_ascii=False, indent=2))
     return 0 if status in (200, 201) else 1
+
+
+def _cmd_session_detail(args: argparse.Namespace) -> int:
+    state = _read_state()
+    control_port = int(state.get("controlPort") or args.control_port)
+    status, body = _http_json(_control_url(control_port) + f"/api/launch/{args.session_id}")
+    if status == 0:
+        body = AgentLaunchManager().session(args.session_id)
+        status = 200 if body else 404
+    print(json.dumps(body, ensure_ascii=False, indent=2))
+    return 0 if status == 200 else 1
+
+
+def _cmd_session_events(args: argparse.Namespace) -> int:
+    state = _read_state()
+    control_port = int(state.get("controlPort") or args.control_port)
+    status, body = _http_json(
+        _control_url(control_port) + f"/api/launch/{args.session_id}/events"
+    )
+    if status == 0:
+        manager = AgentLaunchManager()
+        if manager.session(args.session_id) is None:
+            print(json.dumps({"error": "not_found"}, ensure_ascii=False))
+            return 1
+        body = {"events": manager.recent_events(args.session_id, limit=args.limit)}
+        status = 200
+    print(json.dumps(body, ensure_ascii=False, indent=2))
+    return 0 if status == 200 else 1
+
+
+def cmd_shim(args: argparse.Namespace) -> int:
+    agents = list(getattr(args, "agent", None) or KNOWN_AGENTS)
+    target_dir = getattr(args, "target_dir", "") or None
+    if args.shim_command == "status":
+        rows = shim_status(target_dir or None)
+        print(json.dumps({"shims": rows}, ensure_ascii=False, indent=2))
+        return 0
+    if args.shim_command == "install":
+        plans = []
+        failed = False
+        for name in agents:
+            try:
+                plan = install_shim(
+                    name,
+                    target_dir=target_dir or None,
+                    dry_run=not args.yes,
+                    force=args.force,
+                )
+                plans.append(plan)
+            except ShimError as exc:
+                plans.append({"agent": name, "error": str(exc)})
+                failed = True
+        print(
+            json.dumps(
+                {
+                    "dryRun": not args.yes,
+                    "note": "this command never edits shell config files; add the "
+                    "PATH block below manually to activate",
+                    "plans": plans,
+                    "pathBlock": render_path_block(target_dir or None),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 1 if failed else 0
+    if args.shim_command == "uninstall":
+        plans = []
+        failed = False
+        for name in agents:
+            try:
+                plan = uninstall_shim(name, target_dir=target_dir or None, dry_run=not args.yes)
+                plans.append(plan)
+            except ShimError as exc:
+                plans.append({"agent": name, "error": str(exc)})
+                failed = True
+        print(json.dumps({"dryRun": not args.yes, "plans": plans}, ensure_ascii=False, indent=2))
+        return 1 if failed else 0
+    return 2
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
@@ -422,16 +647,66 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--name", default="")
     p.add_argument("--cwd", default="")
     p.add_argument("--env", action="append", default=[], help="KEY=VALUE (repeatable)")
-    p.add_argument("executable")
+    p.add_argument(
+        "--agent",
+        default="",
+        help="agent command name (e.g. codex); resolves the real binary on PATH, "
+        "excluding the QioQio shim directory; marks the session cli_wrapper",
+    )
+    p.add_argument(
+        "--attach-stdio",
+        action="store_true",
+        help="interactive mode: child keeps stdin/stdout/stderr/TTY and the CLI "
+        "exits with the child's exit code",
+    )
+    p.add_argument(
+        "--from-shim",
+        action="store_true",
+        help="internal: set by PATH shims; marks the session cli_wrapper",
+    )
+    p.add_argument(
+        "--on-unavailable",
+        choices=("fail", "direct"),
+        default="fail",
+        help="policy when the router cannot take the launch: fail loudly (default, "
+        "never leaks traffic direct) or run direct with a warning (explicit user choice)",
+    )
+    p.add_argument("executable", nargs="?", default="", help="executable path (or use --agent)")
     p.add_argument("child_args", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_launch)
 
     p = sub.add_parser("sessions", help="list launch sessions")
     p.set_defaults(func=cmd_sessions)
 
+    p = sub.add_parser("session", help="show one launch session's detail")
+    p.add_argument("session_id")
+    p.set_defaults(func=_cmd_session_detail)
+
+    p = sub.add_parser("session-events", help="show a launch session's lifecycle events")
+    p.add_argument("session_id")
+    p.add_argument("--limit", type=int, default=200)
+    p.set_defaults(func=_cmd_session_events)
+
     p = sub.add_parser("stop-session", help="stop a launch session")
     p.add_argument("session_id")
     p.set_defaults(func=cmd_stop_session)
+
+    p = sub.add_parser("shim", help="optional PATH shim management (dry-run by default)")
+    shim_sub = p.add_subparsers(dest="shim_command", required=True)
+    shim_install = shim_sub.add_parser("install")
+    shim_install.add_argument("--agent", action="append", default=[], help="command name (repeatable; default codex+claude)")
+    shim_install.add_argument("--yes", action="store_true", help="actually write shim scripts (default: dry-run plan only)")
+    shim_install.add_argument("--force", action="store_true", help="allow replacing an existing QioQio shim file")
+    shim_install.add_argument("--target-dir", default="", help="override shim directory (tests/isolation)")
+    shim_install.set_defaults(func=cmd_shim)
+    shim_uninstall = shim_sub.add_parser("uninstall")
+    shim_uninstall.add_argument("--agent", action="append", default=[])
+    shim_uninstall.add_argument("--yes", action="store_true")
+    shim_uninstall.add_argument("--target-dir", default="")
+    shim_uninstall.set_defaults(func=cmd_shim)
+    shim_status_cmd = shim_sub.add_parser("status")
+    shim_status_cmd.add_argument("--target-dir", default="")
+    shim_status_cmd.set_defaults(func=cmd_shim)
 
     p = sub.add_parser("doctor", help="check control/frontend/gateway/network")
     p.set_defaults(func=cmd_doctor)

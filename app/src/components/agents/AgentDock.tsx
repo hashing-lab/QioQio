@@ -202,10 +202,21 @@ export function AgentDock() {
           >
             {sections.length === 0 && (
               <div className="flex flex-1 items-center justify-center gap-2 px-4 py-6 text-[12px] text-fg-2">
-                没有匹配「{query}」的 Agent
-                <Button size="xs" variant="tinted" onClick={() => s.setAddAgent(true)}>
-                  添加自定义 Agent
-                </Button>
+                {s.connection !== "open" ? (
+                  // 后台不可达：如实显示，不渲染模拟 Agent（migration map §2.3）。
+                  query
+                    ? `后台服务未连接，无法搜索「${query}」`
+                    : "后台服务未连接，尚未加载已发现的 Agent"
+                ) : (
+                  <>
+                    {query ? `没有匹配「${query}」的 Agent` : "尚未发现任何 Agent，等待后台扫描"}
+                    {!query && (
+                      <Button size="xs" variant="tinted" onClick={() => s.setAddAgent(true)}>
+                        添加自定义 Agent
+                      </Button>
+                    )}
+                  </>
+                )}
               </div>
             )}
             {sections.map((sec, si) => (

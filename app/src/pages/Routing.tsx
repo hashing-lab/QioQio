@@ -3,17 +3,20 @@ import { ArrowDown, ArrowUp, GripVertical, MoreHorizontal, Plus, Sparkles, X } f
 import type { Rule, RuleAction, Strategy } from "@/data/types";
 import { useQio } from "@/store/useQio";
 import { UNKNOWN_AGENT } from "@/store/selectors";
+import { ApiError, api } from "@/lib/api/client";
+import type { PolicyDecision, IngressMode } from "@/lib/api/schema";
 import {
   actionLabel,
   bypassAvailability,
+  defaultRule,
   describeMatch,
-  resolveRoute,
+  STRATEGY_META,
   UNKNOWN_ID,
 } from "@/lib/routing";
 import { ago } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
-import { Chip, Input, Select, Switch, Tip } from "@/components/ui/controls";
+import { Chip, Input, Select, Spinner, Switch, Tip } from "@/components/ui/controls";
 import { DropdownMenu } from "@/components/ui/menu";
 import { Drawer, DialogClose, DialogTitle } from "@/components/ui/dialog";
 import { AgentIcon } from "@/components/agents/AgentIcon";
@@ -25,7 +28,7 @@ export function Routing() {
   const [dragId, setDragId] = React.useState<string | null>(null);
   const [overIdx, setOverIdx] = React.useState<number | null>(null);
   const rules = s.rules.filter((r) => r.origin !== "default");
-  const def = s.rules.find((r) => r.origin === "default")!;
+  const def = defaultRule(s.rules);
 
   React.useEffect(() => {
     if (!s.focusRuleId) return;
@@ -345,11 +348,37 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
   const s = useQio();
   const [draft, setDraft] = React.useState<Rule | null>(rule);
   React.useEffect(() => setDraft(rule), [rule]);
+  // 模拟匹配输入：契约 POST /api/rules/dry-run 的入参（host/port 必填）。
   const [sim, setSim] = React.useState({
-    app: "claude-code",
-    endpoint: "api.anthropic.com",
-    model: "claude-opus-4.1",
+    app: "",
+    host: "api.anthropic.com",
+    port: "443",
+    ingress: "system_proxy" as IngressMode,
   });
+  const [simRunning, setSimRunning] = React.useState(false);
+  const [simResult, setSimResult] = React.useState<PolicyDecision | null>(null);
+  const [simError, setSimError] = React.useState<string | null>(null);
+  const runSim = async () => {
+    setSimRunning(true);
+    setSimError(null);
+    try {
+      const agent = sim.app && sim.app !== UNKNOWN_ID
+        ? s.agents.find((a) => a.id === sim.app)
+        : undefined;
+      const r = await api.dryRun({
+        host: sim.host.trim() || "example.com",
+        port: Number(sim.port) || 443,
+        ingressMode: sim.ingress,
+        appStableKey: agent?.stableKey,
+      });
+      setSimResult(r);
+    } catch (e) {
+      setSimResult(null);
+      setSimError(e instanceof ApiError ? e.userMessage : String(e));
+    } finally {
+      setSimRunning(false);
+    }
+  };
   if (!draft)
     return (
       <Drawer open={false} onOpenChange={onClose} label="编辑规则">
@@ -371,14 +400,7 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
       };
   const setMatch = (k: keyof Rule["match"], v: string) =>
     setDraft({ ...draft, match: { ...draft.match, [k]: v || undefined } });
-  const simRules = exists
-    ? s.rules.map((r) => (r.id === draft.id ? draft : r))
-    : [draft, ...s.rules];
-  const result = resolveRoute(
-    { app: sim.app, endpoint: sim.endpoint, model: sim.model || null, process: "" },
-    simRules,
-  );
-  const def = s.rules.find((r) => r.origin === "default")!.action;
+  const def = defaultRule(s.rules).action;
   const appOptions = [
     { value: "", label: "任意应用" },
     ...s.agents.map((a) => ({ value: a.id, label: a.name })),
@@ -460,6 +482,9 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
         <div className="mt-5 rounded-[10px] bg-black/[0.03] p-3 dark:bg-white/[0.04]">
           <div className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold">
             <Sparkles className="size-3.5 text-accent" /> 模拟匹配
+            <span className="ml-auto font-normal text-[10.5px] text-fg-3">
+              调用后端 dry-run evaluator（唯一 PolicyEvaluator）
+            </span>
           </div>
           <div className="grid grid-cols-3 gap-2">
             <Select
@@ -470,32 +495,71 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
               ariaLabel="模拟应用"
             />
             <Input
-              value={sim.endpoint}
-              onChange={(e) => setSim({ ...sim, endpoint: e.target.value })}
+              value={sim.host}
+              onChange={(e) => setSim({ ...sim, host: e.target.value })}
               className="font-mono"
-              aria-label="模拟 Endpoint"
+              aria-label="模拟 Endpoint 主机"
             />
             <Input
-              value={sim.model}
-              onChange={(e) => setSim({ ...sim, model: e.target.value })}
+              value={sim.port}
+              onChange={(e) => setSim({ ...sim, port: e.target.value.replace(/\D/g, "") })}
               className="font-mono"
-              aria-label="模拟模型"
+              aria-label="模拟端口"
+              placeholder="443"
             />
           </div>
-          <div className="mt-2.5 text-[12px]">
-            命中{" "}
-            <b className={result.rule.id === draft.id ? "text-accent-fg" : ""}>
-              {result.rule.id === draft.id ? "本规则" : result.rule.name}
-            </b>{" "}
-            → {actionLabel(result.rule.action, s.models, s.providers)}
+          <div className="mt-2 flex items-center gap-2">
+            <Select
+              value={sim.ingress}
+              onChange={(v) => setSim({ ...sim, ingress: v as IngressMode })}
+              options={[
+                { value: "system_proxy", label: "入口：系统代理" },
+                { value: "cli_wrapper", label: "入口：CLI Shell 集成" },
+                { value: "console_launch", label: "入口：控制台启动" },
+                { value: "network_extension", label: "入口：Network Extension" },
+              ]}
+              className="w-[180px]"
+              ariaLabel="模拟接入入口"
+            />
+            <Button size="sm" disabled={simRunning} onClick={() => void runSim()}>
+              {simRunning ? <Spinner className="size-3" /> : null} 运行模拟
+            </Button>
           </div>
-          <div className="mt-1 text-[11px] text-fg-3">
-            {result.trace
-              .filter((t) => !t.matched)
-              .slice(0, 3)
-              .map((t) => `${t.name}：${t.note}`)
-              .join("；")}
-          </div>
+          {simError && (
+            <div className="mt-2 text-[12px] text-err">dry-run 失败：{simError}</div>
+          )}
+          {simResult && (
+            <>
+              <div className="mt-2.5 text-[12px]">
+                决策 <b>{simResult.decision}</b>
+                {simResult.strategy.kind !== "inherit" && (
+                  <>
+                    {" "}
+                    → {STRATEGY_META[simResult.strategy.kind].label}
+                    {simResult.strategy.kind === "route" &&
+                      `（${actionLabel(simResult.strategy, s.models, s.providers)}）`}
+                  </>
+                )}
+                <span className="text-fg-3"> · 阶段 {simResult.phase}</span>
+                {simResult.endpointId && (
+                  <span className="text-fg-3"> · Endpoint {simResult.endpointId}</span>
+                  )}
+              </div>
+              <div className="mt-0.5 text-[11.5px] text-fg-2">{simResult.reason}</div>
+              <ol className="mt-1.5 flex flex-col gap-0.5 text-[11px] text-fg-3">
+                {simResult.trace.map((t, i) => (
+                  <li key={t.ruleId + i}>
+                    {t.matched ? "✓" : "·"} {t.name}：{t.note}
+                  </li>
+                ))}
+              </ol>
+            </>
+          )}
+          {!simResult && !simError && (
+            <div className="mt-2 text-[11px] text-fg-3">
+              输入一条示例连接（应用 / 主机 / 端口 / 接入入口），由后台评估它会命中哪条规则。
+            </div>
+          )}
         </div>
       </div>
       <div className="flex items-center gap-2 border-t border-line bg-sunken/60 px-5 py-3">

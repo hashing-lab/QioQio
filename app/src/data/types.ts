@@ -1,14 +1,30 @@
-export type StrategyKind = "inherit" | "route" | "keep" | "passthrough" | "bypass";
+/**
+ * UI view-model 类型（原型兼容层）。
+ *
+ * 权威契约类型唯一来源是 `@/lib/api/schema.ts`（00-api-contract.md §0）；本文件只保留
+ * 页面渲染所需的 view-model 形状。标 ⚠deprecated 的字段是原型遗留，经
+ * `@/lib/api/adapters.ts` 从 canonical 字段派生，仅保证本阶段页面可编译；页面接入步
+ * （阶段 7 下一步）将删除它们：
+ * - `Agent.access` → `Agent.ingressSources: IngressMode[]`（可并存，非二值单选）
+ * - `Agent.weight` → 仅 Demo 模拟器使用，真实 Agent 恒 0
+ * - `Settings.accessMode` → `Settings.ingress: IngressState[]`
+ * - `Settings.port` → `Settings.ports: PortsConfig`（7890 模糊端口语义已删除）
+ */
+import type { IngressMode, IngressState, PortsConfig } from "@/lib/api/schema";
 
-export type Strategy =
-  | { kind: "inherit" }
-  | { kind: "route"; model: string; provider: string; fallbackProvider?: string }
-  | { kind: "keep" }
-  | { kind: "passthrough" }
-  | { kind: "bypass" };
+export type { IngressMode, IngressState, PortsConfig } from "@/lib/api/schema";
+export type { StrategyKind, Strategy, RuleAction, RuleMatch, TraceStep, ReqStatus, UsageQuality } from "@/lib/api/schema";
 
-/** Concrete rule action — `inherit` only exists in the UI and means "no agent rule". */
-export type RuleAction = Exclude<Strategy, { kind: "inherit" }>;
+import type {
+  RequestStrategy,
+  ReqStatus,
+  RuleAction,
+  RuleMatch,
+  StrategyKind,
+  TraceStep,
+  Usage,
+  UsageQuality,
+} from "@/lib/api/schema";
 
 export type AgentKind = "app" | "cli" | "custom" | "unknown";
 export type Discovery = "installed-app" | "cli-found" | "manual" | "unattributed";
@@ -21,7 +37,7 @@ export type Agent = {
   discovery: Discovery;
   path: string;
   bundleId?: string;
-  /** Default interface: CLI agents are reached through shell-integrated env proxy, apps through the system proxy. */
+  /** ⚠deprecated 原型二值接入；由 ingressSources 派生（adapters.ts）。 */
   access: "system-proxy" | "env-proxy";
   running: boolean;
   pids: number[];
@@ -30,16 +46,22 @@ export type Agent = {
   attributionMethod: string;
   pinned: boolean;
   hiddenFromDock: boolean;
-  /** Endpoints & models this agent typically calls (used by the simulator). */
+  /** Endpoints & models this agent typically calls. */
   endpoint: string;
   apiPath: string;
   nativeModels: string[];
-  /** Simulated request weight while running. */
+  /** ⚠deprecated 仅 Demo 模拟器使用；真实 Agent 恒 0。 */
   weight: number;
   isNew?: boolean;
-};
 
-export type RuleMatch = { app?: string; endpoint?: string; model?: string; process?: string };
+  /* ---- canonical 透传（00-api-contract.md §1.3），页面接入步直接消费 ---- */
+  /** launch:|signing:|bundle:|exec:|pid: 前缀的稳定身份。 */
+  stableKey?: string;
+  /** 实际经过的入口（可多个）；取代 access 二值。 */
+  ingressSources?: IngressMode[];
+  strategyOverride?: StrategyKind | "inherit";
+  lastSeenAt?: number;
+};
 
 export type Rule = {
   id: string;
@@ -66,6 +88,7 @@ export type Provider = {
   baseUrl: string;
   protocol: Protocol;
   hosts: string[];
+  /** 只报布尔，永不回显 Key（ARCH §10）。 */
   keyStored: boolean;
   keyUpdatedAt?: number;
   local?: boolean;
@@ -73,6 +96,7 @@ export type Provider = {
   health: "ok" | "degraded" | "down" | "unknown";
   p50: number;
   errRate: number;
+  /** 延迟历史序列；后端暂不提供序列，生产数据为空数组（不编造样本）。 */
   latency: number[];
   lastCheckAt: number;
   /** $ per 1M tokens (in/out), for usage estimates */
@@ -88,10 +112,6 @@ export type Model = {
   enabled: boolean;
 };
 
-export type ReqStatus = "streaming" | "ok" | "error" | "tunnel";
-
-export type TraceStep = { ruleId: string; name: string; matched: boolean; note: string };
-
 export type RequestLog = {
   id: string;
   ts: number;
@@ -105,7 +125,7 @@ export type RequestLog = {
   provider: string;
   ruleId: string;
   ruleName: string;
-  action: RuleAction["kind"];
+  action: RequestStrategy;
   status: ReqStatus;
   code?: number;
   latency: number;
@@ -119,6 +139,15 @@ export type RequestLog = {
   trace: TraceStep[];
   /** Final status once the stream completes. */
   final: { status: ReqStatus; code?: number; error?: string };
+
+  /* ---- canonical 透传（00-api-contract.md §1.10）---- */
+  /** usage.quality 标记估算（ARCH §10）。 */
+  usage?: Usage;
+  usageQuality?: UsageQuality;
+  requestModified?: boolean;
+  launchSessionId?: string;
+  method?: string;
+  endpointId?: string;
 };
 
 export type UnknownProcess = {
@@ -167,7 +196,9 @@ export type Settings = {
   closeBehavior: "hide" | "quit";
   appearance: "system" | "light" | "dark";
   menubarIcon: boolean;
+  /** ⚠deprecated 单选接入方式；由 ingress 派生。真实状态见 `ingress`（可并存）。 */
   accessMode: "system" | "cli";
+  /** ⚠deprecated 单一模糊端口；由 ports.frontend 派生。真实分项见 `ports`。 */
   port: number;
   storeBodies: boolean;
   logRetention: number;
@@ -177,6 +208,10 @@ export type Settings = {
   concurrency: number;
   telemetry: boolean;
   httpsInspection: boolean;
+  /** 服务端口分项（00-port-map.md §3）：frontend/mitm(只读)/gateway/control(只读)/socks/launchPool/upstream。 */
+  ports: PortsConfig;
+  /** 多接入开关状态（可并存；network_extension 本轮只读展示）。 */
+  ingress: IngressState[];
 };
 
 export type HostEntry = {

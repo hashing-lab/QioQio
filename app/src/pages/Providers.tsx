@@ -23,9 +23,10 @@ const protocolOptions = Object.entries(PROTOCOL_LABEL).map(([value, label]) => (
 export function Providers() {
   const s = useQio();
   const { narrow } = useLayout();
-  const [sel, setSel] = React.useState(s.providers[0]?.id);
+  const [sel, setSel] = React.useState<string | undefined>(s.providers[0]?.id);
   const [adding, setAdding] = React.useState(false);
   const p = s.providers.find((x) => x.id === sel) ?? s.providers[0];
+  const offline = s.connection !== "open";
   return (
     <div className={cn("flex h-full min-h-0", narrow && "flex-col")}>
       <aside
@@ -43,6 +44,16 @@ export function Providers() {
           </Button>
         </div>
         <div className="thin-scroll flex-1 overflow-y-auto px-2 pb-3">
+          {offline && s.providers.length === 0 && (
+            <div className="px-3 py-6 text-center text-[12px] text-fg-3">
+              后台服务未连接，尚未加载 Provider（不显示模拟数据）
+            </div>
+          )}
+          {!offline && s.providers.length === 0 && (
+            <div className="px-3 py-6 text-center text-[12px] text-fg-3">
+              还没有 Provider，点击「添加」创建第一个上游
+            </div>
+          )}
           {s.providers.map((x) => (
             <button
               key={x.id}
@@ -70,7 +81,7 @@ export function Providers() {
                   sel === x.id ? "text-white/85" : "text-fg-2",
                 )}
               >
-                {x.health === "down" ? "超时" : x.health === "unknown" ? "未测试" : `${x.p50} ms`}
+                {x.health === "down" ? "超时" : x.health === "unknown" || !x.p50 ? "未测试" : `${x.p50} ms`}
                 <span className="block opacity-75">
                   {x.health === "unknown" ? "" : `${x.errRate}%`}
                 </span>
@@ -95,12 +106,14 @@ function ProviderDetail({ p }: { p: Provider }) {
   } | null>(null);
   const [keyEdit, setKeyEdit] = React.useState(false);
   const [key, setKey] = React.useState("");
+  const [keySaving, setKeySaving] = React.useState(false);
   const models = s.models.filter((m) => m.providers.includes(p.id));
   const usedBy = s.rules.filter(
     (r) =>
       r.action.kind === "route" &&
       (r.action.provider === p.id || r.action.fallbackProvider === p.id),
   );
+  const hasLatencySeries = p.latency.length >= 2;
   const max = Math.max(...p.latency, 1);
   const pts = p.latency
     .map((v, i) => `${(i / (p.latency.length - 1)) * 200},${40 - (v / max) * 34}`)
@@ -142,6 +155,17 @@ function ProviderDetail({ p }: { p: Provider }) {
             }}
           >
             {testing ? <Spinner /> : <Zap className="size-3.5" />} 测试连通性
+          </Button>
+          <Button
+            size="md"
+            variant="ghost"
+            className="text-err"
+            onClick={() => {
+              if (window.confirm(`删除 Provider「${p.name}」？使用它的路由规则需要先调整。`))
+                s.removeProvider(p.id);
+            }}
+          >
+            <XCircle className="size-3.5" /> 删除
           </Button>
         </div>
       </div>
@@ -198,19 +222,19 @@ function ProviderDetail({ p }: { p: Provider }) {
                   <Button
                     size="md"
                     variant="primary"
-                    disabled={!key}
-                    onClick={() => {
-                      s.updateProvider(p.id, { keyStored: true, keyUpdatedAt: Date.now() });
-                      setKeyEdit(false);
-                      setKey("");
-                      s.toast({
-                        tone: "ok",
-                        title: `${p.name} 的 API Key 已存入钥匙串`,
-                        detail: "QioQio 配置文件中不保存明文",
-                      });
+                    disabled={!key || keySaving}
+                    onClick={async () => {
+                      // Key 输入后立即提交到后端写 macOS Keychain；UI 不留存明文（ARCH §10）。
+                      setKeySaving(true);
+                      const ok = await s.setProviderKey(p.id, key);
+                      setKeySaving(false);
+                      if (ok) {
+                        setKeyEdit(false);
+                        setKey("");
+                      }
                     }}
                   >
-                    存入钥匙串
+                    {keySaving ? <Spinner /> : null} 存入钥匙串
                   </Button>
                   <Button size="md" onClick={() => setKeyEdit(false)}>
                     取消
@@ -232,7 +256,7 @@ function ProviderDetail({ p }: { p: Provider }) {
                       size="xs"
                       variant="ghost"
                       className="text-err"
-                      onClick={() => s.updateProvider(p.id, { keyStored: false })}
+                      onClick={() => s.removeProviderKey(p.id)}
                     >
                       移除
                     </Button>
@@ -251,7 +275,7 @@ function ProviderDetail({ p }: { p: Provider }) {
             <div>
               <div className="text-[11px] text-fg-3">p50 首字延迟</div>
               <div className="text-[18px] font-semibold tabular">
-                {p.health === "down" ? "—" : `${p.p50} ms`}
+                {p.health === "down" || !p.p50 ? "—" : `${p.p50} ms`}
               </div>
             </div>
             <div>
@@ -261,20 +285,26 @@ function ProviderDetail({ p }: { p: Provider }) {
               </div>
             </div>
           </div>
-          <svg
-            viewBox="0 0 200 42"
-            className="mt-2 h-[42px] w-full"
-            preserveAspectRatio="none"
-            aria-label="延迟趋势"
-          >
-            <polyline
-              points={pts}
-              fill="none"
-              stroke={p.health === "down" ? "var(--qq-err)" : "var(--qq-accent)"}
-              strokeWidth="1.5"
-              vectorEffect="non-scaling-stroke"
-            />
-          </svg>
+          {hasLatencySeries ? (
+            <svg
+              viewBox="0 0 200 42"
+              className="mt-2 h-[42px] w-full"
+              preserveAspectRatio="none"
+              aria-label="延迟趋势"
+            >
+              <polyline
+                points={pts}
+                fill="none"
+                stroke={p.health === "down" ? "var(--qq-err)" : "var(--qq-accent)"}
+                strokeWidth="1.5"
+                vectorEffect="non-scaling-stroke"
+              />
+            </svg>
+          ) : (
+            <p className="mt-3 text-[11.5px] text-fg-3">
+              暂无延迟序列（后端未上报历史样本；可点击「测试连通性」获取当前延迟）。
+            </p>
+          )}
           <div className="mt-1 text-[11px] text-fg-3">
             {usedBy.length
               ? `被 ${usedBy.length} 条规则使用：${usedBy.map((r) => r.name).join("、")}`
@@ -387,35 +417,32 @@ function AddProvider({
     setUrl(p.baseUrl);
     setProtocol(p.protocol);
   }, [preset, open]);
-  const add = () => {
+  const add = async () => {
     const id =
       (name || "custom").toLowerCase().replace(/[^a-z0-9]+/g, "-") +
       "-" +
       Date.now().toString(36).slice(-3);
-    s.addProvider({
+    // 权威健康数据（health/p50/errRate）由后端上报：新建时不预填任何模拟样本。
+    const created = await s.addProvider({
       id,
       name: name || "自定义",
       baseUrl: url,
       protocol,
       hosts: [url.replace(/^https?:\/\//, "").split("/")[0]],
-      keyStored: !!key,
-      keyUpdatedAt: key ? Date.now() : undefined,
+      keyStored: false,
       enabled: true,
       health: "unknown",
-      p50: 700,
+      p50: 0,
       errRate: 0,
-      latency: Array(12).fill(700),
-      lastCheckAt: Date.now(),
-      price: [1, 4],
+      latency: [],
+      lastCheckAt: 0,
+      price: [0, 0],
     });
+    if (!created) return; // 创建失败已弹错误 Toast；不再对其发 Key 写入（防 404 竞态）
+    if (key) await s.setProviderKey(id, key);
     onAdded(id);
     onOpenChange(false);
     setKey("");
-    s.toast({
-      tone: "ok",
-      title: `已添加 ${name || "自定义 Provider"}`,
-      detail: key ? "API Key 已存入钥匙串，建议立即测试连通性" : "尚未设置 API Key",
-    });
   };
   return (
     <Sheet
@@ -428,7 +455,7 @@ function AddProvider({
           <Button size="md" onClick={() => onOpenChange(false)}>
             取消
           </Button>
-          <Button size="md" variant="primary" disabled={!url || url === "https://"} onClick={add}>
+          <Button size="md" variant="primary" disabled={!url || url === "https://"} onClick={() => void add()}>
             添加
           </Button>
         </>

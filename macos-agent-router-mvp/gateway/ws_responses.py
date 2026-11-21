@@ -65,6 +65,7 @@ class ResponsesWebSocketSession:
         endpoint_id: str = "",
         decision: str = "",
         requested_model: str = "",
+        route_mode: str = "",
     ):
         self.conn = conn
         self.state = state
@@ -81,6 +82,7 @@ class ResponsesWebSocketSession:
         self.endpoint_id = endpoint_id
         self.decision = decision
         self.requested_model = requested_model
+        self.route_mode = route_mode
         self.pending: deque[Message] = deque()
         self.stop = threading.Event()
         self.active_response_id: str | None = None
@@ -245,14 +247,32 @@ class ResponsesWebSocketSession:
         request_id = uuid.uuid4().hex[:16]
         started = time.time()
         meta = extract_request_metadata(OPENAI_RESPONSES, payload)
-        decision = decide(meta)
-        if self.requested_model in ("mock-fast", "mock-strong"):
-            from gateway.routing import RouteDecision
+        from gateway.routing import RouteDecision
 
+        route_mode = str(getattr(self, "route_mode", "") or "").lower()
+        if route_mode == "keep":
+            # Canonical keep: answer with the ORIGINAL model, never rewrite.
+            decision = RouteDecision(
+                model=meta.model or "original-model-unknown",
+                score=0.0,
+                reason="keep_original",
+            )
+        elif self.requested_model:
             decision = RouteDecision(
                 model=self.requested_model,
                 score=0.0,
-                reason="manual_model_selection",
+                reason="rule_model_selection",
+            )
+        elif getattr(self.state, "route_heuristic", False):
+            # Opt-in test mode only (--route-heuristic); see mock_gateway.
+            decision = decide(meta)
+        else:
+            # ARCH §10: no automatic difficulty routing on the product path —
+            # a call without routing headers observes (keeps the original).
+            decision = RouteDecision(
+                model=meta.model or "original-model-unknown",
+                score=0.0,
+                reason="no_route_headers_keep_original",
             )
         generate = payload.get("generate", True)
         warmup = generate is False

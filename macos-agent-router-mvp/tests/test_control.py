@@ -33,13 +33,20 @@ def free_port():
 
 
 @pytest.fixture()
-def api(tmp_path):
+def api(tmp_path, monkeypatch):
+    monkeypatch.setenv("QIOQIO_APP_SUPPORT", str(tmp_path / "appsupport"))
+    monkeypatch.setattr("router.config.qioqio_config_file", lambda: tmp_path / "appsupport" / "config.json")
     discovery = DiscoveryStore(tmp_path / "discovery.jsonl")
     registry = EndpointRegistry(data=DEFAULT_DATA)
     policy = BypassPolicy(data={}, overrides_path=tmp_path / "overrides.json")
-    state = ApiState(StubSupervisor(discovery, registry, policy))
+    state = ApiState(
+        StubSupervisor(discovery, registry, policy),
+        token="test-capability-token",
+        rate_limit_per_minute=10000,
+    )
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
     server.daemon_threads = True
+    state.server_port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     port = server.server_address[1]
@@ -49,13 +56,18 @@ def api(tmp_path):
     server.server_close()
 
 
-def request(port, path, method="GET", payload=None):
+def request(port, path, method="GET", payload=None, token="test-capability-token"):
     data = json.dumps(payload).encode() if payload is not None else None
+    headers = {}
+    if data:
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}",
         data=data,
         method=method,
-        headers={"Content-Type": "application/json"} if data else {},
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=5) as response:

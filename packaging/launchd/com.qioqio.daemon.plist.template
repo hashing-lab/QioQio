@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  QioQio Daemon LaunchAgent 模板（阶段 8 C 节）。
+
+  占位符由 packaging/install-daemon.sh 渲染（sed 替换，不落明文秘密）：
+    @PYTHON_BIN@      python3 解释器绝对路径
+    @QIOQIO_ROOT@     macos-agent-router-mvp 仓库根（daemon 代码所在）
+    @QIOQIO_APP_DIR@  ~/Library/Application Support/QioQio
+    @RUNTIME_DIR@     daemon 运行时目录（logs/state/CA 均在此之下）
+    @CONFIG_DIR@      MVP 可写策略配置目录（避免写回仓库 config/）
+    @LOG_DIR@         launchd stdout/stderr 日志目录
+
+  安全设计：
+  - RunAtLoad：登录自启；KeepAlive={SuccessfulExit:false}：**仅在异常退出
+    （非 0 退出码/被信号杀死）后重启**。显式停止（POST /api/shutdown、
+    `qioqio stop`→SIGTERM）走优雅路径：恢复代理后以 0 退出，launchd 不会
+    把它再拉起——「停止 daemon 只能经 UI 显式动作」与崩溃监督不再互斥
+    （NET-2；daemon 的 _serve 对 SIGTERM/shutdown 恒以 0 退出）；
+  - 传参恒为 --no-takeover：启动即 services-only，系统代理接管永远是用户
+    显式动作（POST /api/takeover），launchd 侧绝不自动接管；
+  - 本 plist 不含任何 token/密钥/秘密（token 由 daemon 启动生成、0600 落盘）；
+  - 所有环境变量路径都在用户目录内，gui 域加载，无需 root。
+
+  归属标记（安装脚本渲染时替换；卸载/升级据此判定 plist 是否为本应用创建）：
+  RENDERED-MARKER
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.qioqio.daemon</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>@PYTHON_BIN@</string>
+        <string>-u</string>
+        <string>-m</string>
+        <string>router.control</string>
+        <string>serve</string>
+        <string>--no-takeover</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>@QIOQIO_ROOT@</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>QIOQIO_APP_SUPPORT</key>
+        <string>@QIOQIO_APP_DIR@</string>
+        <key>AGENT_ROUTER_RUNTIME</key>
+        <string>@RUNTIME_DIR@</string>
+        <key>AGENT_ROUTER_CONFIG_DIR</key>
+        <string>@CONFIG_DIR@</string>
+        <key>PYTHONPATH</key>
+        <string>@QIOQIO_ROOT@</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <!-- Restart ONLY after an abnormal exit (non-zero status / signal).
+             A graceful explicit shutdown exits 0 and stays down (NET-2). -->
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>@LOG_DIR@/daemon.launchd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOG_DIR@/daemon.launchd.err.log</string>
+</dict>
+</plist>

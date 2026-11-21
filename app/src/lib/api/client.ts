@@ -1,0 +1,411 @@
+/**
+ * 统一 typed API client（08_STAGE_7 D / docs/implementation/00-api-contract.md §3）。
+ *
+ * 统一处理：错误分类（ApiError）、超时（AbortController）、取消（外部 signal）、
+ * 重试（仅幂等 GET，网络/超时/503）、契约版本校验、loading 由调用方（store/server slice）管理。
+ * 后端是唯一事实来源：本 client 不做任何本地推断，不缓存权威状态。
+ */
+
+import { buildRequest, getBridge } from "./bridge";
+import {
+  CONTRACT_VERSION,
+  type ApiErrorBody,
+  type CanonicalAgent,
+  type AppConfig,
+  type AppSettings,
+  type BypassRule,
+  type BypassSnapshot,
+  type ConflictAction,
+  type DiagnosticsCheckResult,
+  type DiagnosticEvent,
+  type DryRunInput,
+  type Endpoint,
+  type EnvCheckResult,
+  type GatewayTestRequestResult,
+  type IngressMode,
+  type LaunchSession,
+  type LegacyHealth,
+  type Model,
+  type OnboardingBackupResult,
+  type PolicyDecision,
+  type ProxySnapshot,
+  type Provider,
+  type ProviderTestResult,
+  type RecoverySnapshot,
+  type RequestsPage,
+  type RequestsQuery,
+  type Rule,
+  type RuntimeStatus,
+  type TakeoverResult,
+  type UnknownProcess,
+  type UsageQuery,
+  type UsageReport,
+} from "./schema";
+
+export type ApiErrorKind =
+  | "network"
+  | "timeout"
+  | "http"
+  | "contract"
+  | "aborted"
+  | "invalid_response";
+
+export class ApiError extends Error {
+  readonly kind: ApiErrorKind;
+  readonly status?: number;
+  /** 后端 `{error, detail}` 中的机器码，如 "restart_required"、"launch_pool_exhausted"。 */
+  readonly code?: string;
+  readonly detail?: string;
+
+  constructor(kind: ApiErrorKind, message: string, opts?: { status?: number; code?: string; detail?: string }) {
+    super(message);
+    this.name = "ApiError";
+    this.kind = kind;
+    this.status = opts?.status;
+    this.code = opts?.code;
+    this.detail = opts?.detail;
+  }
+
+  get userMessage(): string {
+    if (this.kind === "network") return "无法连接本机后台服务（127.0.0.1）";
+    if (this.kind === "timeout") return "后台服务响应超时";
+    if (this.kind === "aborted") return "请求已取消";
+    if (this.detail) return `${this.message}${this.detail ? `：${this.detail}` : ""}`;
+    return this.message;
+  }
+}
+
+type RequestOptions = {
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  body?: unknown;
+  query?: Record<string, string | number | boolean | undefined>;
+  /** 单次请求超时（ms）；默认 10s，SSE/长操作自行覆盖。 */
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  /** 幂等请求失败时可重试；非幂等（POST/PATCH/…）一律不重试。 */
+  retry?: number;
+};
+
+const DEFAULT_TIMEOUT_MS = 10_000;
+const RETRYABLE_STATUS = new Set([502, 503, 504]);
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(t);
+        reject(new DOMException("Aborted", "AbortError"));
+      },
+      { once: true },
+    );
+  });
+}
+
+function buildUrl(path: string, query?: RequestOptions["query"]): string {
+  if (!query) return path;
+  const search = new URLSearchParams();
+  for (const [k, v] of Object.entries(query)) {
+    if (v !== undefined) search.set(k, String(v));
+  }
+  const qs = search.toString();
+  return qs ? `${path}?${qs}` : path;
+}
+
+export async function apiRequest<T = unknown>(path: string, opts: RequestOptions = {}): Promise<T> {
+  const method = opts.method ?? "GET";
+  const idempotent = method === "GET";
+  const maxRetry = opts.retry ?? (idempotent ? 2 : 0);
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+  let lastError: ApiError | undefined;
+  for (let attempt = 0; attempt <= maxRetry; attempt++) {
+    const timeout = new AbortController();
+    const timer = setTimeout(() => timeout.abort(), timeoutMs);
+    const composite = new AbortController();
+    const onOuterAbort = () => composite.abort();
+    opts.signal?.addEventListener("abort", onOuterAbort, { once: true });
+    try {
+      const { url, init } = buildRequest(buildUrl(path, opts.query), {
+        method,
+        headers: opts.body !== undefined ? { "Content-Type": "application/json" } : undefined,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        signal: composite.signal,
+      });
+      const doFetch = getBridge().fetch;
+      const res = doFetch
+        ? await doFetch({ url, init })
+        : await fetch(url, init);
+
+      if (!res.ok) {
+        let errBody: ApiErrorBody = {};
+        try {
+          errBody = (await res.json()) as ApiErrorBody;
+        } catch {
+          /* 非 JSON 错误体 */
+        }
+        const err = new ApiError("http", errBody.error || `HTTP ${res.status}`, {
+          status: res.status,
+          code: errBody.error,
+          detail: errBody.detail,
+        });
+        if (idempotent && RETRYABLE_STATUS.has(res.status) && attempt < maxRetry) {
+          lastError = err;
+          continue;
+        }
+        throw err;
+      }
+
+      if (res.status === 204) return undefined as T;
+      const text = await res.text();
+      if (!text) return undefined as T;
+      let json: unknown;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        throw new ApiError("invalid_response", "后台返回了非 JSON 响应");
+      }
+      // 契约版本校验（允许 legacy 端点暂缺该字段；显式存在且 ≠1 才拒绝）。
+      if (json && typeof json === "object" && "contractVersion" in json) {
+        const v = (json as { contractVersion: unknown }).contractVersion;
+        if (v !== CONTRACT_VERSION) {
+          throw new ApiError("contract", `契约版本不匹配：期望 ${CONTRACT_VERSION}，收到 ${String(v)}`);
+        }
+      }
+      return json as T;
+    } catch (e) {
+      if (e instanceof ApiError) {
+        if (e.kind === "contract" || e.kind === "invalid_response") throw e;
+        lastError = e;
+      } else if (e instanceof DOMException && e.name === "AbortError") {
+        if (opts.signal?.aborted) throw new ApiError("aborted", "请求已取消");
+        lastError = new ApiError("timeout", `后台响应超过 ${timeoutMs}ms`);
+      } else if (e instanceof TypeError) {
+        // fetch 网络层失败（连接拒绝/DNS）。
+        lastError = new ApiError("network", e.message || "网络错误");
+      } else {
+        throw e;
+      }
+      if (attempt >= maxRetry) break;
+      await sleep(300 * 2 ** attempt, opts.signal);
+    } finally {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onOuterAbort);
+    }
+  }
+  throw lastError ?? new ApiError("network", "请求失败");
+}
+
+/* ------------------------------------------------------------------ */
+/* §3.1 系统 / 状态 / 配置                                             */
+/* ------------------------------------------------------------------ */
+
+export const api = {
+  health: (signal?: AbortSignal) => apiRequest<LegacyHealth>("/api/health", { signal }),
+
+  status: (signal?: AbortSignal) => apiRequest<RuntimeStatus>("/api/status", { signal }),
+
+  getConfig: (signal?: AbortSignal) => apiRequest<AppConfig>("/api/config", { signal }),
+
+  patchConfig: (patch: Partial<AppConfig>) => apiRequest<AppConfig>("/api/config", { method: "PATCH", body: patch }),
+
+  /** socksEnabled 后端接受（control.py _patch_config），UI 暂无开关入口；文档经
+   *  config.json / PATCH /api/config 说明。 */
+  patchPorts: (ports: Partial<{ frontend: number; gateway: number; socks: number; socksEnabled: boolean; launchPool: [number, number]; upstream: string }>) =>
+    apiRequest<AppConfig>("/api/config", { method: "PATCH", body: { ports } }),
+
+  shutdown: () => apiRequest<{ status: "shutting_down" }>("/api/shutdown", { method: "POST", timeoutMs: 3000 }),
+
+  /* §3.2 接入 / 系统代理 */
+
+  ingress: (signal?: AbortSignal) =>
+    apiRequest<{ ingress: import("./schema").IngressState[] }>("/api/ingress", { signal }),
+
+  patchIngress: (mode: IngressMode, enabled: boolean) =>
+    apiRequest<import("./schema").IngressState[]>(`/api/ingress/${mode}`, { method: "PATCH", body: { enabled } }),
+
+  takeover: (dryRun?: boolean) =>
+    apiRequest<TakeoverResult>("/api/takeover", { method: "POST", body: { dryRun }, timeoutMs: 30_000 }),
+
+  proxyRestore: () =>
+    apiRequest<{ restored: boolean; network: string[] }>("/api/proxy/restore", { method: "POST", timeoutMs: 30_000 }),
+
+  proxyRetake: () =>
+    apiRequest<RuntimeStatus["systemProxy"]>("/api/proxy/retake", { method: "POST", timeoutMs: 30_000 }),
+
+  proxyCurrent: (signal?: AbortSignal) =>
+    apiRequest<ProxySnapshot>("/api/proxy/current", { signal }),
+
+  proxyBackup: (signal?: AbortSignal) =>
+    apiRequest<ProxySnapshot>("/api/proxy/backup", { signal }),
+
+  resolveConflict: (action: ConflictAction) =>
+    apiRequest<{ ok: boolean }>("/api/proxy/conflict/resolve", { method: "POST", body: { action }, timeoutMs: 30_000 }),
+
+  /* §3.3 Agent / 发现 / 应用 */
+
+  discovery: (signal?: AbortSignal) =>
+    apiRequest<{ applications: CanonicalAgent[] }>("/api/discovery", { signal, retry: 1 }),
+
+  application: (id: string) => apiRequest<{ application: CanonicalAgent }>(`/api/applications/${encodeURIComponent(id)}`),
+
+  /**
+   * 契约请求体为 `{strategy}`（canonical）；迁移期也接受 legacy `{policy}`。
+   * `pinned` / `hiddenFromDock` / `name` 为 UI 追加字段（契约外扩展，待后端确认）。
+   */
+  patchApplication: (
+    id: string,
+    patch: { strategy?: import("./schema").Strategy; policy?: "inherit" | "bypass_llm" | "bypass_all"; pinned?: boolean; hiddenFromDock?: boolean; name?: string },
+    ) => apiRequest<{ application: CanonicalAgent }>(`/api/applications/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
+
+  unknownAgents: (signal?: AbortSignal) => apiRequest<UnknownProcess[]>("/api/agents/unknown", { signal }),
+
+  /** 默认 ignored=true；{"ignored": false} 为「取消忽略」（control.py 支持双向）。 */
+  ignoreUnknown: (id: string, ignored = true) =>
+    apiRequest<{ ok: true }>(`/api/agents/unknown/${encodeURIComponent(id)}/ignore`, {
+      method: "POST",
+      body: { ignored },
+    }),
+
+  convertUnknown: (id: string, body: { name?: string; kind?: "app" | "cli" | "custom" }) =>
+    apiRequest<{ application: CanonicalAgent }>(`/api/agents/unknown/${encodeURIComponent(id)}/convert`, { method: "POST", body }),
+
+  /* §3.4 Launch Session */
+
+  launchSessions: (signal?: AbortSignal) => apiRequest<{ sessions: LaunchSession[] }>("/api/launch", { signal }),
+
+  launchSession: (id: string) => apiRequest<LaunchSession>(`/api/launch/${encodeURIComponent(id)}`),
+
+  launch: (body: { executable: string; args?: string[]; cwd?: string; environment?: Record<string, string>; name?: string }) =>
+    apiRequest<LaunchSession>("/api/launch", { method: "POST", body, timeoutMs: 30_000 }),
+
+  stopLaunch: (id: string) =>
+    apiRequest<LaunchSession>(`/api/launch/${encodeURIComponent(id)}/stop`, { method: "POST", timeoutMs: 30_000 }),
+
+  /* §3.5 Endpoint Registry */
+
+  endpoints: (signal?: AbortSignal) =>
+    apiRequest<{ endpoints: Endpoint[]; version: number }>("/api/endpoints", { signal }),
+
+  putEndpoints: (endpoints: Endpoint[]) => apiRequest<unknown>("/api/endpoints", { method: "PUT", body: { endpoints } }),
+
+  createEndpoint: (endpoint: Endpoint) => apiRequest<Endpoint>("/api/endpoints", { method: "POST", body: endpoint }),
+
+  patchEndpoint: (id: string, patch: Partial<Endpoint>) =>
+    apiRequest<Endpoint>(`/api/endpoints/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
+
+  deleteEndpoint: (id: string) =>
+    apiRequest<unknown>(`/api/endpoints/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  /* §3.6 Bypass Rules */
+
+  bypass: (signal?: AbortSignal) => apiRequest<BypassSnapshot>("/api/bypass", { signal }),
+
+  putBypass: (snapshot: BypassSnapshot) => apiRequest<unknown>("/api/bypass", { method: "PUT", body: snapshot }),
+
+  createBypassRule: (rule: BypassRule) => apiRequest<BypassRule>("/api/bypass", { method: "POST", body: rule }),
+
+  /** 后端未实现（bypass id 目前为内容派生、不持久化）：调用返回 409 not_implemented。
+   *  保留以对齐契约 §3.6，等待稳定 id 存储后接入（KNOWN-LIMITATIONS）。 */
+  patchBypass: (id: string, patch: Partial<BypassRule>) =>
+    apiRequest<BypassRule>(`/api/bypass/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
+
+  /** 同 patchBypass：后端未实现，调用返回 409 not_implemented。 */
+  deleteBypass: (id: string) =>
+    apiRequest<unknown>(`/api/bypass/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  /* §3.7 有序路由规则 + dry-run */
+
+  rules: (signal?: AbortSignal) => apiRequest<{ rules: Rule[] }>("/api/rules", { signal }),
+
+  /** 后端回 {"rule": …}（201）；契约 §3.7。 */
+  createRule: (rule: Pick<Rule, "id" | "name" | "enabled" | "origin" | "match" | "action">) =>
+    apiRequest<{ rule: Rule }>("/api/rules", { method: "POST", body: rule }),
+
+  /** 后端回 {"rule": …}；删除回 {"rule": null, "deleted": true}。 */
+  patchRule: (id: string, patch: Partial<Omit<Rule, "order">>) =>
+    apiRequest<{ rule: Rule }>(`/api/rules/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
+
+  deleteRule: (id: string) => apiRequest<unknown>(`/api/rules/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  reorderRules: (ids: string[]) => apiRequest<{ rules: Rule[] }>("/api/rules/reorder", { method: "POST", body: { ids } }),
+
+  dryRun: (input: DryRunInput) => apiRequest<PolicyDecision>("/api/rules/dry-run", { method: "POST", body: input }),
+
+  policySnapshot: (signal?: AbortSignal) => apiRequest<Record<string, unknown>>("/api/policy", { signal }),
+
+  /* §3.8 Provider / Model */
+
+  models: (signal?: AbortSignal) => apiRequest<Record<string, unknown>>("/api/models", { signal }),
+
+  putModels: (snapshot: Record<string, unknown>) => apiRequest<Record<string, unknown>>("/api/models", { method: "PUT", body: snapshot }),
+
+  modelCatalog: (signal?: AbortSignal) => apiRequest<{ models: Model[] }>("/api/models/catalog", { signal }),
+
+  patchModelCatalog: (models: Model[]) =>
+    apiRequest<{ models: Model[] }>("/api/models/catalog", { method: "PATCH", body: { models } }),
+
+  providers: (signal?: AbortSignal) => apiRequest<{ providers: Provider[] }>("/api/providers", { signal }),
+
+  createProvider: (provider: Provider) => apiRequest<Provider>("/api/providers", { method: "POST", body: provider }),
+
+  patchProvider: (id: string, patch: Partial<Provider>) =>
+    apiRequest<Provider>(`/api/providers/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
+
+  deleteProvider: (id: string) =>
+    apiRequest<{ ok: true }>(`/api/providers/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  /** Key 写入 macOS Keychain；204；不回显、不落盘、不进日志。 */
+  putProviderKey: (id: string, key: string) =>
+    apiRequest<undefined>(`/api/providers/${encodeURIComponent(id)}/key`, { method: "PUT", body: { key } }),
+
+  deleteProviderKey: (id: string) =>
+    apiRequest<undefined>(`/api/providers/${encodeURIComponent(id)}/key`, { method: "DELETE" }),
+
+  testProvider: (id: string, model?: string) =>
+    apiRequest<ProviderTestResult>(`/api/providers/${encodeURIComponent(id)}/test`, { method: "POST", body: { model }, timeoutMs: 30_000 }),
+
+  /* §3.9 Requests / Usage */
+
+  requests: (query: RequestsQuery, signal?: AbortSignal) =>
+    apiRequest<RequestsPage>("/api/requests", { query: query as Record<string, string | number | boolean | undefined>, signal }),
+
+  request: (id: string) => apiRequest<import("./schema").RequestLog>(`/api/requests/${encodeURIComponent(id)}`),
+
+  usage: (query: UsageQuery, signal?: AbortSignal) =>
+    apiRequest<UsageReport>("/api/usage", { query: query as Record<string, string | number | boolean | undefined>, signal }),
+
+  /* §3.10 Diagnostics */
+
+  diagnosticsChecks: (checks?: string[]) =>
+    apiRequest<{ results: DiagnosticsCheckResult[] }>("/api/diagnostics/checks", { method: "POST", body: checks ? { checks } : {}, timeoutMs: 60_000 }),
+
+  diagnosticsEvents: (query?: { limit?: number; level?: string }, signal?: AbortSignal) =>
+    apiRequest<DiagnosticEvent[]>("/api/diagnostics/events", { query, signal }),
+
+  recovery: (signal?: AbortSignal) => apiRequest<RecoverySnapshot>("/api/recovery", { signal }),
+
+  /* §3.11 Settings */
+
+  settings: (signal?: AbortSignal) => apiRequest<AppSettings>("/api/settings", { signal }),
+
+  patchSettings: (patch: Partial<Omit<AppSettings, "ingress" | "ports">>) =>
+    apiRequest<AppSettings>("/api/settings", { method: "PATCH", body: patch }),
+
+  /* §3.13 Onboarding */
+
+  onboardingEnvCheck: () =>
+    apiRequest<EnvCheckResult>("/api/onboarding/env-check", { method: "POST", timeoutMs: 30_000 }),
+
+  daemonHealth: (signal?: AbortSignal) => apiRequest<RuntimeStatus>("/api/daemon/health", { signal }),
+
+  onboardingBackup: () =>
+    apiRequest<OnboardingBackupResult>("/api/onboarding/backup", { method: "POST", timeoutMs: 30_000 }),
+
+  onboardingProvider: (body: { provider: Provider; key?: string }) =>
+    apiRequest<Provider>("/api/onboarding/provider", { method: "POST", body, timeoutMs: 30_000 }),
+
+  gatewayTestRequest: (model?: string) =>
+    apiRequest<GatewayTestRequestResult>("/api/gateway/test-request", { method: "POST", body: { model }, timeoutMs: 60_000 }),
+};

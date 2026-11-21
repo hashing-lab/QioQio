@@ -2,15 +2,18 @@ import * as React from "react";
 import { ArrowUpRight, RotateCcw, Stethoscope } from "lucide-react";
 import { useQio, type Store } from "@/store/useQio";
 import { gatewayStatus, networkStatus, proxyStatus, type Status } from "@/store/selectors";
-import { Dot, Pop, Spinner, Switch } from "@/components/ui/controls";
+import { Dot, Pop, Spinner, Switch, Tip } from "@/components/ui/controls";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
 import { duration } from "@/lib/format";
 
 export function TakeoverSwitch({ compact }: { compact?: boolean }) {
   const s = useQio();
-  const on = s.gateway.status !== "stopped";
+  // 「接管」语义 = 系统代理是否指向 QioQio（RuntimeStatus.systemProxy），
+  // 与「Gateway 服务在运行」分开（CLI-only 接入时 Gateway 照样运行）。
+  const on = s.proxy.status === "active" || s.proxy.status === "conflict";
   const starting = s.gateway.status === "starting";
+  const offline = s.connection !== "open";
   return (
     <label className="flex shrink-0 items-center gap-2 rounded-[8px] py-1 pr-1 pl-2 text-[12.5px] font-medium select-none">
       {starting ? (
@@ -23,12 +26,18 @@ export function TakeoverSwitch({ compact }: { compact?: boolean }) {
           {compact ? "接管" : on ? "接管中" : "已停止接管"}
         </span>
       )}
-      <Switch
-        checked={on}
-        onChange={(v) => s.setTakeover(v)}
-        disabled={starting || s.gateway.status === "unresponsive"}
-        label="启用或停止接管"
-      />
+      <Tip
+        content={
+          offline ? "后台服务未连接，无法修改接管状态（见顶部状态条）" : "启用或停止接管"
+        }
+      >
+        <Switch
+          checked={on}
+          onChange={(v) => s.setTakeover(v)}
+          disabled={starting || offline}
+          label="启用或停止接管"
+        />
+      </Tip>
     </label>
   );
 }
@@ -113,18 +122,24 @@ function StatusDetails({ s, focus }: { s: Store; focus: "all" | "gateway" | "pro
   const g = gatewayStatus(s);
   const p = proxyStatus(s);
   const n = networkStatus(s);
+  const rt = s.runtime;
+  const pid = (v: number | undefined) => (v ? `PID ${v}` : "—");
   const sections = [
     {
       k: "gateway",
       title: "Gateway",
       st: g,
       lines: [
-        ["监听", `127.0.0.1:${s.settings.port}`],
+        ["监听", `127.0.0.1:${s.settings.ports.gateway}`],
         [
           "进程",
-          s.gateway.status === "running"
-            ? `qioqiod · PID 5012 · 已运行 ${duration(s.gateway.startedAt, s.now)}`
-            : g.detail || "—",
+          rt?.gateway.state === "ok" || rt?.gateway.state === "degraded"
+            ? `qioqiod · ${pid(rt.gateway.pid)}${s.gateway.startedAt ? ` · 已运行 ${duration(s.gateway.startedAt, s.now)}` : ""}`
+            : (g.detail ?? "—"),
+        ],
+        [
+          "HTTP Frontend",
+          `${rt ? `${labelOf(rt.frontend.state)} · 127.0.0.1:${rt.frontend.port}` : `127.0.0.1:${s.settings.ports.frontend}`}`,
         ],
         ["说明", "独立 Daemon，关闭窗口不影响"],
       ],
@@ -136,14 +151,24 @@ function StatusDetails({ s, focus }: { s: Store; focus: "all" | "gateway" | "pro
       lines: [
         [
           "当前",
-          s.proxy.current[0]?.https === "关闭"
-            ? "关闭（原始配置）"
-            : `HTTP/HTTPS ${s.proxy.current[0]?.https}`,
+          s.proxy.current.length
+            ? s.proxy.current[0]?.https === "关闭"
+              ? "关闭（原始配置）"
+              : `HTTP/HTTPS ${s.proxy.current[0]?.https}`
+            : "快照不可用",
         ],
-        ["服务", s.proxy.current.map((x) => x.name).join("、")],
+        [
+          "服务",
+          (rt?.systemProxy.services.length
+            ? rt.systemProxy.services
+            : s.proxy.current.map((x) => x.name)
+          ).join("、") || "—",
+        ],
         [
           "备份",
-          `已保存 · ${new Date(s.proxy.backupAt).toLocaleString("zh-CN", { hour12: false, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}`,
+          s.proxy.backupAt
+            ? `已保存 · ${new Date(s.proxy.backupAt).toLocaleString("zh-CN", { hour12: false, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}`
+            : "尚未备份",
         ],
       ],
     },
@@ -151,15 +176,24 @@ function StatusDetails({ s, focus }: { s: Store; focus: "all" | "gateway" | "pro
       k: "network",
       title: "网络",
       st: n,
-      lines: s.providers
-        .filter((x) => x.enabled)
-        .map(
-          (x) =>
-            [x.name, x.health === "down" ? "超时" : `${x.p50} ms · 错误率 ${x.errRate}%`] as [
-              string,
-              string,
-            ],
-        ),
+      lines: [
+        [
+          "上游",
+          rt?.upstream.url
+            ? `${labelOf(rt.upstream.state)} · ${rt.upstream.url}`
+            : (rt ? labelOf(rt.upstream.state) : "—"),
+        ],
+        ["Internet", rt ? labelOf(rt.internet.state) : "—"],
+        ...s.providers
+          .filter((x) => x.enabled)
+          .map(
+            (x) =>
+              [x.name, x.health === "down" ? "超时" : x.health === "unknown" ? "未测试" : `${x.p50} ms · 错误率 ${x.errRate}%`] as [
+                string,
+                string,
+              ],
+          ),
+      ],
     },
   ].filter((x) => focus === "all" || x.k === focus);
   return (
@@ -205,7 +239,7 @@ function StatusDetails({ s, focus }: { s: Store; focus: "all" | "gateway" | "pro
         {(focus === "all" || focus === "proxy") &&
           s.proxy.status === "inactive" &&
           s.gateway.status === "running" &&
-          s.settings.accessMode === "system" && (
+          s.settings.ingress.some((i) => i.mode === "system_proxy" && i.enabled) && (
             <Button size="xs" variant="tinted" onClick={() => s.retakeProxy()}>
               重新接管系统代理
             </Button>
@@ -218,4 +252,18 @@ function StatusDetails({ s, focus }: { s: Store; focus: "all" | "gateway" | "pro
       </div>
     </div>
   );
+}
+
+/** HealthState → 简短中文（RuntimeStatus 分项展示用，不做前端健康推断）。 */
+function labelOf(state: "ok" | "degraded" | "down" | "disabled"): string {
+  switch (state) {
+    case "ok":
+      return "正常";
+    case "degraded":
+      return "降级";
+    case "down":
+      return "不可达";
+    default:
+      return "未启用";
+  }
 }

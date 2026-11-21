@@ -13,6 +13,7 @@ import {
 import type { Page, Scenario } from "@/data/types";
 import { useQio } from "@/store/useQio";
 import { gatewayStatus, hasIncident } from "@/store/selectors";
+import { DEMO_MODE } from "@/lib/demo/demoMode";
 import { cn } from "@/lib/cn";
 import { Dot, Tip } from "@/components/ui/controls";
 import { DropdownMenu } from "@/components/ui/menu";
@@ -110,10 +111,12 @@ export function Sidebar({ mode, onNavigate }: { mode: "full" | "icons"; onNaviga
       </div>
       <div className={cn("flex flex-col gap-[2px]", full ? "px-2.5" : "px-2")}>{NAV.map(item)}</div>
       <div className="flex-1" />
-      <div className={cn("flex flex-col gap-[2px] pb-2", full ? "px-2.5" : "px-2")}>
-        {item({ page: "notes", label: "设计说明", icon: <BookOpen /> })}
-        <DemoMenu full={full} />
-      </div>
+      {DEMO_MODE && (
+        <div className={cn("flex flex-col gap-[2px] pb-2", full ? "px-2.5" : "px-2")}>
+          {item({ page: "notes", label: "设计说明", icon: <BookOpen /> })}
+          <DemoMenu full={full} />
+        </div>
+      )}
       <div
         className={cn(
           "flex items-center gap-2 border-t border-line py-2.5 text-[11.5px] text-fg-2",
@@ -123,7 +126,7 @@ export function Sidebar({ mode, onNavigate }: { mode: "full" | "icons"; onNaviga
         <Dot tone={g.tone} />
         {full && (
           <span className="truncate">
-            qioqiod {g.label} · :{s.settings.port}
+            qioqiod {g.label} · :{s.settings.ports.frontend}
           </span>
         )}
       </div>
