@@ -287,8 +287,8 @@
   `POST /api/rules/dry-run`（唯一 PolicyEvaluator 两阶段）、`GET /api/providers`（仅 keyStored 布尔）、
   `GET /api/ingress`、`GET /api/diagnostics/events`、`GET /api/daemon/health`（status 别名）。
 - **未实现端点（一律 501 `not_implemented` JSON 信封，不伪装成功）**：
-  `PATCH /api/ingress/{mode}`、`POST /api/takeover`、`POST /api/proxy/restore|retake`、
-  `POST /api/proxy/conflict/resolve`、`GET /api/proxy/current|backup`、`GET /api/discovery`、
+  `PATCH /api/ingress/{mode}`、`POST /api/proxy/restore|retake`、
+  `POST /api/proxy/conflict/resolve`、`GET /api/discovery`、
   `GET|PATCH /api/applications/{id}`、`GET /api/agents/unknown`、`POST /api/agents/unknown/{id}/(ignore|convert)`、
   `GET|POST /api/launch`、`GET /api/launch/{id}`、`POST /api/launch/{id}/stop`、
   `GET|PUT|POST /api/endpoints`、`PATCH|DELETE /api/endpoints/{id}`、
@@ -298,16 +298,32 @@
   `POST /api/providers`、`PATCH|DELETE /api/providers/{id}`、`PUT|DELETE /api/providers/{id}/key`、
   `POST /api/providers/{id}/test`、`GET /api/recovery`、
   `POST /api/onboarding/(env-check|backup|provider)`、`POST /api/gateway/test-request`。
-  未知路径一律 404 `not_found` 信封。这些端点依赖 stage-3/5/6/7 的 launch、system proxy 事务、
-  discovery 与 registry CRUD 接线；本阶段只做了 Control API 骨架 + 501 信封。
+  未知路径一律 404 `not_found` 信封。这些端点依赖 stage-3/5/6/7 的 launch、
+  discovery 与 registry CRUD 接线。
+- **system proxy 端点分级（t-takeover-apply 起）**：
+  - `POST /api/takeover`：`{"dryRun":true}` 只读预检预览（零副作用）已实现；
+    正式链（dryRun 缺席/false）open→begin→apply→activate 已接线，但**仅在
+    backend 可用时生效**——自动化测试用显式注入/内存 Fake，生产 daemon 的
+    真实 `ScProxySystemProxyBackend` 仍不接线（`test_keychain=false` 且未
+    注入 → 501 `not_implemented`，绝不触碰真实系统代理）。成功回
+    `Applied`（`systemProxy.state="ok"` + `phase="active"`），frontend 未
+    绑定 / 请求接管 SOCKS → 409 `services_not_running`；PAC/WPAD → 409
+    `pac_conflict`；journal 锁冲突/未终态事务 → 409 `transaction_conflict`；
+    写失败回滚 → 5xx 信封 + journal `failed`。运行期重复请求幂等。
+  - `GET /api/proxy/current|backup`：已实现（只读视图；backend 未接线时
+    `current` → 501，`backup` 只读 journal 恒可用）。
+  - `POST /api/proxy/restore|retake`、`POST /api/proxy/conflict/resolve`、
+    `GET /api/recovery`、启动期 journal 恢复、`--takeover` 启动期自动接管、
+    心跳/watchdog → 属后续阶段（t-takeover-restore ④）。
 - daemon 行为限制（如实记录）：
   - `upstream=auto` 本阶段解析为 **direct**（scproxy helper 未编译，无法读系统代理）；
     解析发生时记 `upstream_auto_resolved_direct` 警告日志 + 诊断事件。显式
     `http://host:port` 与 `none` 原样生效；用户依赖系统代理上网时请显式配置 upstream。
-  - `--takeover` 已接受但**不执行任何系统代理写入**：记诊断事件后以 services_only 继续
-    （绝不假装接管）。
-  - system_proxy 组件在 `GET /api/status` 恒 `disabled`；watchdog/internet 组件恒 `disabled`
-    （未探测不假报）；upstream 仅显式配置时做 2s TCP 探测（30s 缓存）。
+  - `--takeover`（启动期自动接管）已接受但**不执行任何系统代理写入**：记诊断事件后以
+    services_only 继续（绝不假装接管）；运行期接管只走 `POST /api/takeover`。
+  - system_proxy 组件在 `GET /api/status` 默认 `disabled`；`POST /api/takeover` 成功后
+    读健康快照报 `ok` + 已接管服务列表（快照驱动，不锁事务互斥量）。watchdog/internet
+    组件恒 `disabled`（未探测不假报）；upstream 仅显式配置时做 2s TCP 探测（30s 缓存）。
   - `RuntimeStatus.gateway` 报告 LLM Gateway 已接线（经内部 MITM 承载）；
     **gateway 没有独立 8787 监听**（`qioqio-gateway` crate 中 LLM 路由内嵌 MITM），
     `gateway.port` 字段显示契约配置端口 8787，详见下方依赖边偏差条目。
@@ -318,8 +334,10 @@
   - SOCKS（18083）未实现，恒不监听；`RuntimeStatus.socks=disabled`。
   - 策略存储文件（`<home>/config/{rules,endpoints,policy,providers,models}.json`）缺失时用
     内置默认；损坏时记诊断事件后同样回退内置默认（不引入第二套决策器，但**不会**热重载）。
-  - `POST /api/shutdown` 与 SIGTERM/SIGINT 走同一优雅路径；恢复系统代理的完整事务
-    （先 restore 再停服务）属 stage-5，本阶段直接停 Frontend/MITM。
+  - `POST /api/shutdown` 与 SIGTERM/SIGINT 走同一优雅路径；槽内有接管事务时先
+    `begin_stop → restore`（CAS 恢复系统代理，restore 结果只记 metadata 日志）再停
+    Frontend/MITM；restore 失败不阻塞退出（journal 留非终态给启动期恢复，④）。
+    无在途事务时行为不变（直接停监听）。
   - ephemeral（`--ephemeral-ports`）模式下监督重启任务禁用（重启会换临时端口，探测语义
     不成立）；生产模式探测 5s 一次，冷却 1s（2^n 退避，封顶 30s），60s 窗口预算 5 次，
     耗尽后组件标 down + 诊断事件，停止自动重启。

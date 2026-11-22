@@ -15,8 +15,9 @@
 //! 9. 监督任务（探测 + 冷却/预算重启；ephemeral 测试模式禁用）。
 //!
 //! Tauri 不参与本进程生命周期（plan §5.2）；SIGTERM/SIGINT → 优雅退出。
-//! `--takeover`（system proxy 事务）本阶段未接线：如实记诊断并以
-//! services_only 继续，绝不假装接管。
+//! `--takeover`（启动期自动接管）仍未接线：如实记诊断并以 services_only
+//! 继续；正式接管只走 `POST /api/takeover`（control.rs，Fake/显式注入
+//! backend 全链），关机时对槽内事务先 `begin_stop → restore` 再停监听。
 
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,8 +57,9 @@ pub struct ServeOptions {
     pub ephemeral_ports: bool,
     /// 测试专用：Keychain 用内存 fake（隔离，绝不触碰真实钥匙串）。
     pub test_keychain: bool,
-    /// 显式 takeover 请求（本阶段 system proxy 事务未接线 → 记诊断，
-    /// 以 services_only 继续运行，绝不假装接管）。
+    /// 显式 takeover 请求（启动期自动接管属 t-takeover-restore ④，本阶段
+    /// 仍未接线 → 记诊断，以 services_only 继续运行，绝不假装接管；
+    /// 运行期接管走 `POST /api/takeover`，见 control.rs）。
     pub takeover: bool,
     /// 覆盖日志级别（缺省用 config.log_level）。
     pub log_level: Option<LogLevel>,
@@ -71,6 +73,10 @@ pub struct ServeOptions {
     /// 缺省时 `test_keychain` 门造内存 Fake；两者都缺 → `None`（生产形状，
     /// 真实 `ScProxySystemProxyBackend` 本阶段不接线，绝不触碰真实系统）。
     pub system_proxy_backend: Option<Arc<dyn qioqio_platform::backend::SystemProxyBackend>>,
+    /// 测试注入：system proxy 事务上下文（FakeClock/FakeProcessInfo/
+    /// FakeProcessControl 字面量，platform lib.rs 导出）。缺省
+    /// `SystemContext::real()`——只读 `ps`，绝不写系统；测试恒注入 fake。
+    pub system_proxy_context: Option<qioqio_platform::SystemContext>,
 }
 
 impl std::fmt::Debug for ServeOptions {
@@ -85,6 +91,7 @@ impl std::fmt::Debug for ServeOptions {
             .field("home_override", &self.home_override)
             .field("sse_heartbeat", &self.sse_heartbeat)
             .field("system_proxy_backend", &self.system_proxy_backend.is_some())
+            .field("system_proxy_context", &self.system_proxy_context)
             .finish()
     }
 }
@@ -228,6 +235,12 @@ pub struct DaemonRuntime {
     /// System Proxy 只读视图（`GET /api/proxy/current|backup` 数据源；
     /// 测试注入 Fake，生产 backend=None → 端点 501）。
     pub proxy: crate::proxy::SystemProxyView,
+    /// 常驻 system proxy 事务槽（t-takeover-apply：接管成功后持有事务与
+    /// journal 文件锁，shutdown restore 取出；proxy.rs `TransactionSlot`）。
+    pub proxy_transaction: crate::proxy::TransactionSlot,
+    /// 事务系统上下文（时钟/进程身份/进程控制；测试注入 fake，生产
+    /// `SystemContext::real()` 只读 ps）。
+    pub system_proxy_context: qioqio_platform::SystemContext,
     /// config 文档（PATCH /api/config 写）。
     pub config: AsyncRwLock<ConfigDocument>,
     /// settings 文档。
@@ -287,7 +300,8 @@ impl StartedRuntime {
     }
 
     /// 运行直到关机：Control API accept loop + 信号 + 监督任务；返回进程
-    /// 退出码（0 = 优雅退出）。
+    /// 退出码（0 = 优雅退出）。收尾顺序（t-takeover-apply）：槽内事务
+    /// `begin_stop → restore`（恢复系统代理）→ 停监听 → stopped。
     ///
     /// # Errors
     /// Control listener 任务 panic（致命）。
@@ -335,7 +349,10 @@ impl StartedRuntime {
         }
         control_task.abort();
         supervision_task.abort();
-        // 优雅收尾：停监听（先恢复网络再停服务的完整事务属 stage-5 范围）。
+        // 优雅收尾：先恢复系统代理（`POST /api/shutdown`、SIGTERM、SIGINT
+        // 汇流到同一路径），再停监听。restore 失败绝不阻塞退出——journal
+        // 留非终态给启动期恢复（t-takeover-restore）。
+        shutdown_restore(&runtime).await;
         runtime.stop_listeners();
         {
             let mut health = runtime
@@ -350,6 +367,88 @@ impl StartedRuntime {
             .logger
             .info("shutdown", serde_json::json!({"graceful": true}));
         Ok(0)
+    }
+}
+
+/// 关机收尾（t-takeover-apply）：取出槽内事务 → `begin_stop`（stopping）
+/// → `restore`（CAS 恢复；spawn_blocking，真实 backend 可达秒级）。
+///
+/// - 槽空或 phase 非 prepared/applied/active（failed/restored/
+///   external_change）→ 视为无需恢复，不报错；
+/// - restore 结果只记 metadata 日志（phase/服务计数/outcome，绝不记录
+///   代理配置内容）；restore 出错记诊断后照常退出——journal 留非终态给
+///   启动期恢复（t-takeover-restore），绝不阻塞退出。
+async fn shutdown_restore(runtime: &Arc<DaemonRuntime>) {
+    let Some(mut transaction) = runtime.proxy_transaction.take() else {
+        return;
+    };
+    let phase = transaction.phase();
+    if !matches!(
+        phase,
+        qioqio_platform::Phase::Prepared
+            | qioqio_platform::Phase::Applied
+            | qioqio_platform::Phase::Active
+    ) {
+        runtime.logger.info(
+            "takeover_restore_skipped",
+            serde_json::json!({
+                "phase": phase.as_str(),
+                "services": transaction.payload().applied_services.len(),
+            }),
+        );
+        return;
+    }
+    let services = transaction.payload().applied_services.len();
+    let joined = tokio::task::spawn_blocking(move || {
+        // begin_stop 失败不阻断 restore（stopping 只是 watchdog 协作标记；
+        // restore 只信任盘上 payload）。
+        let stop_error = transaction.begin_stop().err();
+        let outcome = transaction.restore();
+        (stop_error, outcome)
+    })
+    .await;
+    match joined {
+        Ok((stop_error, Ok(outcome))) => {
+            if let Some(err) = stop_error {
+                runtime.logger.warn(
+                    "takeover_begin_stop_failed",
+                    serde_json::json!({
+                        "error": err.to_string(),
+                    }),
+                );
+            }
+            runtime.logger.info(
+                "takeover_restored",
+                serde_json::json!({
+                    "restored": outcome.restored,
+                    "proxyRestored": outcome.proxy_restored,
+                    "externalChange": outcome.external_change,
+                    "services": services,
+                    "restoredServices": outcome.restored_services.len(),
+                    "errors": outcome.errors.len(),
+                    "reason": outcome.reason,
+                }),
+            );
+        }
+        Ok((_, Err(err))) => {
+            runtime.logger.warn(
+                "takeover_restore_failed",
+                serde_json::json!({"error": err.to_string()}),
+            );
+            runtime.diagnostics.push(
+                qioqio_contract::DiagnosticLevel::Error,
+                qioqio_contract::DiagnosticKind::Incident,
+                "system proxy restore failed during shutdown; recovery journal left non-terminal",
+                Some(err.to_string()),
+                Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+            );
+        }
+        Err(err) => {
+            runtime.logger.warn(
+                "takeover_restore_task_failed",
+                serde_json::json!({"error": err.to_string()}),
+            );
+        }
     }
 }
 
@@ -648,7 +747,8 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         tokio::net::TcpListener::bind((qioqio_contract::ports::BIND_HOST, control_target)).await?;
     let control_port = control_listener.local_addr()?.port();
 
-    // takeover 请求：本阶段未接线，如实记录并以 services_only 继续。
+    // takeover 请求：启动期自动接管（④）未接线，如实记录并以 services_only
+    // 继续；运行期接管由 `POST /api/takeover` 正式链承担。
     if options.takeover {
         logger.warn("takeover_not_implemented", serde_json::json!({}));
         diagnostics.push(
@@ -706,6 +806,12 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
     let proxy =
         crate::proxy::SystemProxyView::new(system_proxy_backend, paths.recovery_journal_file());
 
+    // 事务系统上下文（t-takeover-apply；测试注入 fake 字面量，缺省真实实现
+    // ——只读 ps / 系统时钟，绝不写系统）。
+    let system_proxy_context = options
+        .system_proxy_context
+        .unwrap_or_else(qioqio_platform::SystemContext::real);
+
     // MITM + Frontend 绑定（任一失败 → control-only 降级 + 诊断，进程存活）。
     let mut health = HealthSnapshot {
         gateway: None,
@@ -713,6 +819,8 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         mitm: None,
         socks: None,
         phase: RuntimePhase::ServicesOnly,
+        system_proxy_state: None,
+        system_proxy_services: Vec::new(),
         upstream_last_probe: None,
     };
     let mut listener_set = ListenerSet::default();
@@ -775,6 +883,8 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         }),
         providers: Arc::clone(&stores.providers),
         proxy,
+        proxy_transaction: crate::proxy::TransactionSlot::new(),
+        system_proxy_context,
         config: AsyncRwLock::new(config),
         settings: AsyncRwLock::new(settings),
         health: Mutex::new(health),

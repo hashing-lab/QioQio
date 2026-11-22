@@ -10,7 +10,9 @@
 //! - 日志/错误绝不包含 token/Authorization/query/body。
 //!
 //! 契约路由中本阶段未实现的端点一律存在并返回 501 `not_implemented`
-//! JSON 信封（不伪装成功）；未知路径 404 `not_found`。
+//! JSON 信封（不伪装成功）；未知路径 404 `not_found`。例外：
+//! `POST /api/takeover` 正式链已接线（t-takeover-apply，Fake/显式注入
+//! backend 全链；生产 backend=None 仍 501）。
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -393,7 +395,9 @@ fn bad_request(detail: &str, cors: Option<Vec<(&'static str, String)>>) -> Respo
 }
 
 /// 501 路由表（契约 §3 已登记但本阶段未实现的端点；完整清单见
-/// docs/implementation/KNOWN-LIMITATIONS.md「Stage 9.3 daemon」小节）。
+/// docs/implementation/KNOWN-LIMITATIONS.md「Stage 9.3 daemon」小节。
+/// 注意 `POST /api/takeover` 不在此表：正式链已接线（control.rs
+/// `takeover_apply`），仅 backend 未接线时在入口返回 501）。
 fn known_unimplemented(method: &Method, path: &str) -> Option<&'static str> {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     let (_, rest) = segments.split_first()?;
@@ -622,20 +626,10 @@ fn proxy_backup(
     }
 }
 
-/// `POST /api/takeover`（t-takeover-dryrun）：`{"dryRun":true}` 预检预览 ——
-/// 读两级快照 → 服务选择 → 纯校验（loopback / SOCKS 端口 / PAC/WPAD 冲突，
-/// 与正式 [`qioqio_platform::transaction::SystemProxyTransaction::begin`]
-/// 共用同一对函数）→ 端口冲突对照 → `TakeoverResult::DryRun`。
-///
-/// 硬边界（验收）：
-/// - 全程不写 journal（`<state>/recovery.json` 保持不存在/原样）、不产生
-///   任何 backend 写动词（FakeSystemProxyBackend.calls() 保持为空）；
-/// - 正式 apply 链属后续阶段（t-takeover-apply）：`dryRun` 缺席/false →
-///   仍 501 `not_implemented`，绝不伪装成功；
-/// - backend 未接线（生产形状）→ 501（同 `proxy/current` 语义）；
-/// - 读快照失败 → 503 `scproxy_failed`；
-/// - PAC/WPAD 冲突 → 409 `pac_conflict`（点名来源，绝不静默继续）；
-/// - 无服务可选 → 409 `services_not_running`。
+/// `POST /api/takeover` 入口：`{"dryRun":true}` → 只读预检预览
+/// （[`takeover_dry_run`]）；`dryRun` 缺席/false → 正式接管链
+/// （[`takeover_apply`]，t-takeover-apply）。backend 未接线（生产形状）→
+/// 501（两条路径统一入口拦截，绝不伪装成功）。
 async fn takeover(
     rt: &Arc<DaemonRuntime>,
     body: Option<Value>,
@@ -645,13 +639,6 @@ async fn takeover(
         .as_ref()
         .and_then(|value| value.get("dryRun"))
         .and_then(Value::as_bool);
-    if dry_run != Some(true) {
-        return not_implemented(
-            "system proxy takeover apply lands in a later stage; \
-             send {\"dryRun\":true} for a no-side-effect preview",
-            cors,
-        );
-    }
     let socks_taken_over = body
         .as_ref()
         .and_then(|value| value.get("takeoverSocks"))
@@ -663,6 +650,330 @@ async fn takeover(
             cors,
         );
     };
+    if dry_run == Some(true) {
+        return takeover_dry_run(rt, Arc::clone(backend), socks_taken_over, cors).await;
+    }
+    takeover_apply(rt, Arc::clone(backend), socks_taken_over, cors).await
+}
+
+/// `POST /api/takeover` 正式链（t-takeover-apply）：前置守卫（零写入）→
+/// `spawn_blocking` 内 open → begin → apply → activate（platform
+/// [`qioqio_platform::SystemProxyTransaction`]，recovery journal 是唯一
+/// 持久化事实源；startup probe = TCP connect 本 daemon frontend）→ 成功
+/// 存入常驻事务槽（proxy.rs `TransactionSlot`，事务持有 journal 文件锁活到
+/// 关机 restore）→ 运行态 `phase=active` + 已接管服务 → `Applied` 形状。
+///
+/// 硬边界（验收）：
+/// - frontend 未绑定 / 请求接管 SOCKS（本 daemon 无 SOCKS 监听）→ 409
+///   `services_not_running`（绝不把系统代理指向死端口）；
+/// - 槽内已有 active 事务 → 幂等返回当前 Applied 形状（零副作用）；
+/// - PAC/WPAD 冲突 → 409 `pac_conflict`（begin 内用同一对函数再校验一次）；
+/// - journal 文件锁被持有 / 未终态事务 / phase 流转非法 → 409
+///   `transaction_conflict`；读快照失败 → 503 `scproxy_failed`；
+/// - 链中写失败（NetworkSetup / VerifyFailed / RollbackIncomplete /
+///   journal）→ 500 `internal` + detail（回滚不完整时 detail 携带 rollback
+///   errors）。运行态以盘上 journal 为准：phase=failed 且回滚完整 →
+///   services_only；其余非终态 → failed + Error 诊断（④ 启动恢复接手）；
+/// - 错误响应一律 `ApiError` 信封，绝不是 Applied 形状（不得谎称已接管）；
+/// - 慢路径在 `spawn_blocking`，async 侧绝不跨 await 持事务互斥量，读路径
+///   一律读 [`crate::health::HealthSnapshot`]。
+async fn takeover_apply(
+    rt: &Arc<DaemonRuntime>,
+    backend: Arc<dyn qioqio_platform::backend::SystemProxyBackend>,
+    socks_taken_over: bool,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    // 前置守卫（零写入：journal 与系统代理都不碰）。
+    let resolved = rt.resolved_ports_snapshot();
+    if resolved.frontend == 0 {
+        return error_response(
+            StatusCode::CONFLICT,
+            &ApiError::new(codes::SERVICES_NOT_RUNNING).with_detail(
+                "frontend listener is not running; system proxy would point at a dead port",
+            ),
+            cors,
+        );
+    }
+    if socks_taken_over {
+        return error_response(
+            StatusCode::CONFLICT,
+            &ApiError::new(codes::SERVICES_NOT_RUNNING).with_detail(
+                "this daemon has no SOCKS listener; refusing to point system SOCKS at a dead port",
+            ),
+            cors,
+        );
+    }
+    // 幂等：槽内已有 active 事务 → 当前 Applied 形状原样返回。
+    if let Some(summary) = rt.proxy_transaction.active_summary() {
+        return applied_takeover_response(summary.applied_services, cors);
+    }
+    let upstream = rt.config.read().await.ports.upstream.clone();
+    let journal_path = rt.proxy.journal_path().to_owned();
+    let state_file = rt.paths.daemon_state_file().display().to_string();
+    let frontend_port = resolved.frontend;
+    let ctx = rt.system_proxy_context.clone();
+    let chain = tokio::task::spawn_blocking(move || {
+        run_takeover_chain(
+            backend,
+            journal_path,
+            ctx,
+            frontend_port,
+            upstream,
+            state_file,
+        )
+    })
+    .await;
+    match chain {
+        Ok(Ok((transaction, services))) => {
+            if let Some(dropped) = rt.proxy_transaction.store(transaction) {
+                // 理论不可达（幂等守卫先行 + journal flock 互斥）；诚实记
+                // 警告——丢槽会让文件锁随事务释放，绝不能谎称槽已持有。
+                rt.logger.warn(
+                    "takeover_slot_store_conflict",
+                    json!({"phase": dropped.phase().as_str()}),
+                );
+            }
+            {
+                let mut health = rt
+                    .health
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                health.phase = RuntimePhase::Active;
+                health.system_proxy_state = Some(HealthState::Ok);
+                health.system_proxy_services = services.clone();
+            }
+            rt.publish_health_event("active");
+            // metadata-only：服务计数与端口，不含代理配置内容。
+            rt.logger.info(
+                "takeover_applied",
+                json!({"services": services.len(), "frontend": frontend_port}),
+            );
+            rt.diagnostics.push(
+                qioqio_contract::DiagnosticLevel::Ok,
+                qioqio_contract::DiagnosticKind::Repair,
+                "system proxy taken over",
+                Some(format!(
+                    "services={} frontend={frontend_port}",
+                    services.len()
+                )),
+                Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+            );
+            applied_takeover_response(services, cors)
+        }
+        Ok(Err(failure)) => {
+            if failure.began {
+                takeover_apply_runtime_failure(rt, &failure.error);
+            } else {
+                rt.logger.warn(
+                    "takeover_rejected",
+                    json!({"error": failure.error.to_string()}),
+                );
+            }
+            takeover_chain_error_response(&failure.error, cors)
+        }
+        Err(join_error) => {
+            // 链任务 panic：journal 状态未知 → 运行态按 failed 处理（诚实）。
+            takeover_apply_runtime_failure(
+                rt,
+                &qioqio_platform::PlatformError::Journal(format!(
+                    "takeover task failed: {join_error}"
+                )),
+            );
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &ApiError::new(codes::INTERNAL)
+                    .with_detail(format!("takeover task failed: {join_error}")),
+                cors,
+            )
+        }
+    }
+}
+
+/// 链失败后的运行态收账（只读盘上 journal，短临界区）：phase=failed 且
+/// 回滚完整 → services_only；其余非终态（prepared 残留 / 回滚不完整）→
+/// failed + Error 诊断，journal 留给 ④ 启动恢复。
+fn takeover_apply_runtime_failure(rt: &Arc<DaemonRuntime>, error: &PlatformError) {
+    let journal_payload = rt.proxy.journal_payload().ok().flatten();
+    let phase = match journal_payload {
+        Some(payload)
+            if payload.phase == "failed"
+                && payload
+                    .rollback
+                    .as_ref()
+                    .is_some_and(|report| report.complete) =>
+        {
+            RuntimePhase::ServicesOnly
+        }
+        _ => RuntimePhase::Failed,
+    };
+    {
+        let mut health = rt
+            .health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        health.phase = phase;
+        health.system_proxy_state = None;
+        health.system_proxy_services = Vec::new();
+    }
+    rt.publish_health_event(match phase {
+        RuntimePhase::Failed => "failed",
+        _ => "services_only",
+    });
+    rt.diagnostics.push(
+        qioqio_contract::DiagnosticLevel::Error,
+        qioqio_contract::DiagnosticKind::Incident,
+        "system proxy takeover failed",
+        Some(error.to_string()),
+        Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+    );
+    rt.logger
+        .error("takeover_apply_failed", json!({"error": error.to_string()}));
+}
+
+/// 成功/幂等共用的 `Applied` 响应（external_change 本阶段恒 None：运行期
+/// 外部变更检测属 `/api/proxy/restore|retake`，④ 接线）。
+fn applied_takeover_response(
+    services: Vec<String>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let result = TakeoverResult::Applied {
+        system_proxy: SystemProxyHealth {
+            state: HealthState::Ok,
+            services,
+            external_change: None,
+        },
+        phase: Some(RuntimePhase::Active),
+    };
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(&result).unwrap_or_default(),
+        cors,
+    )
+}
+
+/// 链错误 → HTTP（不得谎称已接管：响应恒 `ApiError` 信封）。
+fn takeover_chain_error_response(
+    error: &PlatformError,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let (status, api_error) = match error {
+        PlatformError::ScProxy(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::new("scproxy_failed").with_detail(error.to_string()),
+        ),
+        PlatformError::NoServiceSelected => (
+            StatusCode::CONFLICT,
+            ApiError::new(codes::SERVICES_NOT_RUNNING)
+                .with_detail("no network service selected for takeover"),
+        ),
+        PlatformError::PacConflict(_) => (
+            StatusCode::CONFLICT,
+            ApiError::new(codes::PAC_CONFLICT).with_detail(error.to_string()),
+        ),
+        PlatformError::ActiveTransactionOwned(_)
+        | PlatformError::LockHeld(_)
+        | PlatformError::InvalidPhase { .. } => (
+            StatusCode::CONFLICT,
+            ApiError::new(codes::TRANSACTION_CONFLICT).with_detail(error.to_string()),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::new(codes::INTERNAL).with_detail(error.to_string()),
+        ),
+    };
+    error_response(status, &api_error, cors)
+}
+
+/// 正式链的失败载体：`began` 标记失败发生在 journal `prepared` 落盘之后
+/// （盘上可能有非终态 journal，运行态需收账）；预检/打开期的失败不碰盘。
+struct ChainFailure {
+    error: PlatformError,
+    began: bool,
+}
+
+/// `spawn_blocking` 内执行 open → begin → apply → activate（阻塞慢路径；
+/// 真实 backend 单服务写是子进程调用，绝不放进 async 上下文）。
+fn run_takeover_chain(
+    backend: Arc<dyn qioqio_platform::backend::SystemProxyBackend>,
+    journal_path: std::path::PathBuf,
+    ctx: qioqio_platform::SystemContext,
+    frontend_port: u16,
+    upstream: String,
+    state_file: String,
+) -> Result<(qioqio_platform::SystemProxyTransaction, Vec<String>), ChainFailure> {
+    // 预检（只读；begin 内用同一对函数再校验一次——同一快照语义）。
+    let snapshot = backend.read_snapshot().map_err(|error| ChainFailure {
+        error,
+        began: false,
+    })?;
+    let selected = select_takeover_services(&snapshot);
+    validate_takeover_request(qioqio_contract::ports::BIND_HOST, false, None, &selected).map_err(
+        |error| ChainFailure {
+            error,
+            began: false,
+        },
+    )?;
+    assert_no_pac_conflict(&snapshot, &selected).map_err(|error| ChainFailure {
+        error,
+        began: false,
+    })?;
+    let mut transaction =
+        qioqio_platform::SystemProxyTransaction::open(journal_path, Arc::clone(&backend), ctx)
+            .map_err(|error| ChainFailure {
+                error,
+                began: false,
+            })?;
+    transaction
+        .begin(qioqio_platform::BeginPlan {
+            expected: qioqio_platform::ExpectedProxy {
+                host: qioqio_contract::ports::BIND_HOST.to_string(),
+                http_port: frontend_port,
+                socks_port: None,
+            },
+            selected_services: selected,
+            upstream,
+            socks_taken_over: false,
+            state_file: Some(state_file),
+            children: std::collections::BTreeMap::new(),
+        })
+        .map_err(|error| ChainFailure {
+            // begin 的失败都发生在 journal 写入前（纯校验/读快照）；journal
+            // 写入失败属极罕见路径，④ 启动恢复兜底。
+            error,
+            began: false,
+        })?;
+    let applied = transaction
+        .apply()
+        .map_err(|error| ChainFailure { error, began: true })?;
+    // startup probe：系统代理已指向本 daemon frontend，确认监听真的活着。
+    let startup_probe = move || -> std::result::Result<(), String> {
+        std::net::TcpStream::connect(std::net::SocketAddr::from(([127, 0, 0, 1], frontend_port)))
+            .map(|_| ())
+            .map_err(|error| format!("tcp connect 127.0.0.1:{frontend_port} failed: {error}"))
+    };
+    transaction
+        .activate(Some(&startup_probe))
+        .map_err(|error| ChainFailure { error, began: true })?;
+    Ok((transaction, applied.applied_services))
+}
+
+/// `POST /api/takeover` dry-run（t-takeover-dryrun）：`{"dryRun":true}` 预检
+/// 预览 —— 读两级快照 → 服务选择 → 纯校验（loopback / SOCKS 端口 / PAC/WPAD
+/// 冲突，与正式 [`qioqio_platform::SystemProxyTransaction::begin`] 共用同一
+/// 对函数）→ 端口冲突对照 → `TakeoverResult::DryRun`。
+///
+/// 硬边界（验收）：
+/// - 全程不写 journal（`<state>/recovery.json` 保持不存在/原样）、不产生
+///   任何 backend 写动词（FakeSystemProxyBackend.calls() 保持为空）；
+/// - 读快照失败 → 503 `scproxy_failed`；
+/// - PAC/WPAD 冲突 → 409 `pac_conflict`（点名来源，绝不静默继续）；
+/// - 无服务可选 → 409 `services_not_running`。
+async fn takeover_dry_run(
+    rt: &Arc<DaemonRuntime>,
+    backend: Arc<dyn qioqio_platform::backend::SystemProxyBackend>,
+    socks_taken_over: bool,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
     // 只读快照（Fake backend 的 read_* 不产生调用记录）。
     let snapshot = match backend.read_snapshot() {
         Ok(snapshot) => snapshot,
@@ -822,7 +1133,8 @@ async fn health(
             frontend: snapshot.frontend,
             socks: Some(HealthState::Disabled),
             mitm: snapshot.mitm,
-            system_proxy: Some(HealthState::Disabled),
+            // 接管状态读 HealthSnapshot（t-takeover-apply；绝不锁事务互斥量）。
+            system_proxy: Some(snapshot.system_proxy_state.unwrap_or(HealthState::Disabled)),
             upstream: Some(upstream_state),
             internet: Some(HealthState::Disabled),
             watchdog: Some(HealthState::Disabled),
@@ -910,9 +1222,11 @@ async fn runtime_status(rt: &Arc<DaemonRuntime>) -> RuntimeStatus {
         frontend: snapshot.component(snapshot.frontend, frontend_port, pid),
         socks: snapshot.component(Some(HealthState::Disabled), ports.socks, None),
         mitm: snapshot.component(snapshot.mitm, mitm_port, pid),
+        // 接管状态读 HealthSnapshot（t-takeover-apply；接管成功 → ok + 已
+        // 接管服务；未接管 → disabled）。
         system_proxy: SystemProxyHealth {
-            state: HealthState::Disabled,
-            services: Vec::new(),
+            state: snapshot.system_proxy_state.unwrap_or(HealthState::Disabled),
+            services: snapshot.system_proxy_services.clone(),
             external_change: None,
         },
         upstream: UpstreamHealth {

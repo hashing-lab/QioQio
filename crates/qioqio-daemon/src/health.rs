@@ -167,6 +167,11 @@ pub struct HealthSnapshot {
     pub socks: Option<HealthState>,
     /// 运行 phase。
     pub phase: RuntimePhase,
+    /// 系统代理接管状态（t-takeover-apply：成功链 → Ok + 已接管服务；
+    /// 未接管/失败回滚 → None → disabled）。
+    pub system_proxy_state: Option<HealthState>,
+    /// 已接管的网络服务名（读路径一律读本快照，绝不锁事务互斥量）。
+    pub system_proxy_services: Vec<String>,
     /// upstream 探测缓存（None = 未探测）。
     pub upstream_last_probe: Option<(bool, u64)>,
 }
@@ -179,6 +184,8 @@ impl Default for HealthSnapshot {
             mitm: None,
             socks: None,
             phase: RuntimePhase::Stopped,
+            system_proxy_state: None,
+            system_proxy_services: Vec::new(),
             upstream_last_probe: None,
         }
     }

@@ -35,6 +35,9 @@ pub fn test_options(home: &Path) -> ServeOptions {
         // None → supervisor 按 test_keychain 门自动造内存 Fake（绝不触碰
         // 真实系统代理）；需要预置 active 的用例显式注入。
         system_proxy_backend: None,
+        // None → supervisor 用 SystemContext::real()（只读 ps）；事务相关
+        // 用例注入 FakeClock/FakeProcessInfo/FakeProcessControl 字面量。
+        system_proxy_context: None,
     }
 }
 

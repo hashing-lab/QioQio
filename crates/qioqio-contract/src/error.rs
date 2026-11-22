@@ -31,6 +31,10 @@ pub mod codes {
     /// takeover dry-run 预检：effective 或被选服务的持久化 config 启用
     /// PAC/WPAD → 拒绝接管（stage-5 §A；绝不静默禁用 PAC）。
     pub const PAC_CONFLICT: &str = "pac_conflict";
+    /// system proxy 事务状态冲突：已有未终态事务（本进程槽内持有或 journal
+    /// 遗留，owner pid 见 detail）或 phase 流转非法（plan §5.3；须先恢复/
+    /// 清理 journal，绝不并发接管）。
+    pub const TRANSACTION_CONFLICT: &str = "transaction_conflict";
     /// launch allowlist 未命中（fail-closed，plan §5.9）。
     pub const LAUNCH_NOT_ALLOWED: &str = "launch_not_allowed";
     /// scproxy helper 未构建（读端点不触发编译，plan §5.9）。
@@ -103,6 +107,7 @@ impl ApiError {
             | codes::BACKUP_REQUIRES_SERVICES_ONLY
             | codes::SERVICES_NOT_RUNNING
             | codes::PAC_CONFLICT
+            | codes::TRANSACTION_CONFLICT
             | codes::LAUNCH_NOT_ALLOWED
             | codes::HELPER_NOT_BUILT => 409,
             codes::CONFIG_INVALID => 503,
@@ -164,5 +169,20 @@ mod tests {
             ApiError::new(codes::PAC_CONFLICT).with_detail("PAC or auto proxy discovery is active");
         let json = serde_json::to_value(&body).unwrap();
         assert_eq!(json["error"], "pac_conflict");
+    }
+
+    #[test]
+    fn transaction_conflict_maps_to_409() {
+        // 正式 apply 链的状态冲突（journal 文件锁被持有 / 未终态事务 / phase
+        // 流转非法）：状态冲突（409），不是请求格式错，也绝不谎称已接管。
+        assert_eq!(
+            ApiError::new(codes::TRANSACTION_CONFLICT).http_status(),
+            409
+        );
+        let body = ApiError::new(codes::TRANSACTION_CONFLICT)
+            .with_detail("active transaction exists (owner pid 42)");
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(json["error"], "transaction_conflict");
+        assert_eq!(json["detail"], "active transaction exists (owner pid 42)");
     }
 }

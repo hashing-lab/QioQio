@@ -1506,6 +1506,9 @@ pub enum TakeoverResult {
         preview: Value,
     },
     Applied {
+        // 契约/UI（schema.ts `TakeoverResult`）为 camelCase `systemProxy`；
+        // untagged 枚举无容器级 rename_all，必须逐字段显式改名。
+        #[serde(rename = "systemProxy")]
         system_proxy: SystemProxyHealth,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         phase: Option<RuntimePhase>,
@@ -1853,6 +1856,31 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn takeover_result_applied_serializes_system_proxy_camel_case() {
+        // 契约/UI（schema.ts:570 `{ systemProxy; phase? }`）与
+        // RuntimeStatus.systemProxy 同为 camelCase；snake_case 形状必须
+        // 反序列化失败（untagged 双形状会互相吞）。
+        let applied = TakeoverResult::Applied {
+            system_proxy: SystemProxyHealth {
+                state: HealthState::Ok,
+                services: vec!["Wi-Fi".into(), "Ethernet".into()],
+                external_change: None,
+            },
+            phase: Some(RuntimePhase::Active),
+        };
+        let json = serde_json::to_value(&applied).unwrap();
+        assert_eq!(json["systemProxy"]["state"], "ok");
+        assert_eq!(
+            json["systemProxy"]["services"],
+            serde_json::json!(["Wi-Fi", "Ethernet"])
+        );
+        assert_eq!(json["phase"], "active");
+        assert!(json.get("system_proxy").is_none(), "no snake_case leak");
+        let parsed: TakeoverResult = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed, applied);
     }
 
     #[test]

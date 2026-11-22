@@ -355,7 +355,13 @@ async fn settings_get_patch_roundtrip() {
 
 #[tokio::test]
 async fn unimplemented_contract_routes_return_501_envelope() {
-    let running = boot("envelope").await;
+    // 生产形状（backend=None；t-takeover-apply 起 `POST /api/takeover` 不再
+    // 恒 501——其 501 只来自 backend 未接线，需在本形状下断言）。Keychain
+    // 为惰性构造，本用例不做 Provider Key 操作，不触碰真实钥匙串。
+    let home = temp_home("envelope");
+    let mut options = support::test_options(&home);
+    options.test_keychain = false;
+    let running = boot_with(home, options).await;
     let cases: Vec<(&str, &str, Option<&str>)> = vec![
         ("GET", "/api/endpoints", None),
         ("PUT", "/api/endpoints", Some("{}")),
@@ -388,6 +394,21 @@ async fn unimplemented_contract_routes_return_501_envelope() {
         assert_eq!(body["contractVersion"], 1, "{method} {path}");
         assert!(body["detail"].is_string(), "{method} {path}");
     }
+    // takeover 在 backend=None 下的 501 detail 是「未接线」而非「未实现链」。
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/takeover",
+        Some(running.token()),
+        Some("{}"),
+    )
+    .await;
+    let parsed = response.json();
+    let detail = parsed["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("not wired"),
+        "backend-None takeover must report the wiring boundary: {detail}"
+    );
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }
@@ -660,19 +681,8 @@ async fn takeover_dry_run_previews_without_any_write() {
         response.body
     );
 
-    // 显式 dryRun:false → 仍 501（正式 apply 链属 t-takeover-apply）。
-    let response = http_request(
-        running.port(),
-        "POST",
-        "/api/takeover",
-        Some(running.token()),
-        Some(r#"{"dryRun":false}"#),
-    )
-    .await;
-    assert_eq!(response.status, 501, "{}", response.body);
-    assert_eq!(response.json()["error"], "not_implemented");
-
-    // 两轮 dry-run 后零副作用复核。
+    // 两轮 dry-run 后零副作用复核（正式 apply 链已接线——t-takeover-apply，
+    // 其行为见 takeover_apply_* 用例；dry-run 自身仍绝不写）。
     assert!(fake.calls().is_empty(), "{:?}", fake.calls());
     assert!(!journal_file.exists());
     // 只读视图（proxy/backup）依旧无 journal。
@@ -758,33 +768,307 @@ async fn takeover_dry_run_reports_pac_conflict_instead_of_continuing() {
 }
 
 #[tokio::test]
-async fn takeover_dry_run_without_backend_is_501() {
-    // 生产形状（backend 未接线）：dryRun 预览也不伪装成功。
+async fn takeover_without_backend_is_501_for_all_request_shapes() {
+    // 生产形状（backend 未接线）：dryRun 预览与正式链（dryRun 缺席/false）
+    // 都不伪装成功，也绝不产生 journal。
     let home = temp_home("takendryprod");
     let mut options = support::test_options(&home);
     options.test_keychain = false;
     options.system_proxy_backend = None;
     let running = boot_with(home, options).await;
+    let journal_file = running.home.join("runtime/router/state/recovery.json");
+
+    for body in [r#"{"dryRun":true}"#, "{}", r#"{"dryRun":false}"#] {
+        let response = http_request(
+            running.port(),
+            "POST",
+            "/api/takeover",
+            Some(running.token()),
+            Some(body),
+        )
+        .await;
+        assert_eq!(response.status, 501, "body {body}: {}", response.body);
+        let parsed = response.json();
+        assert_eq!(parsed["error"], "not_implemented");
+        assert_eq!(parsed["contractVersion"], 1);
+        assert!(
+            parsed["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not wired"),
+            "backend-None 501 must report the wiring boundary: {parsed}"
+        );
+        assert!(!journal_file.exists(), "no journal on the 501 path");
+    }
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+/// 事务上下文（FakeClock/FakeProcessInfo/FakeProcessControl；零系统写，
+/// platform lib.rs 导出的注入字面量）。
+fn fake_system_context() -> qioqio_platform::SystemContext {
+    qioqio_platform::SystemContext {
+        clock: std::sync::Arc::new(qioqio_platform::FakeClock::new(100.0)),
+        process: std::sync::Arc::new(qioqio_platform::FakeProcessInfo::new()),
+        control: std::sync::Arc::new(qioqio_platform::FakeProcessControl::new()),
+    }
+}
+
+/// 以显式注入的内存 Fake + fake 事务上下文启动（绝不触碰真实系统代理）。
+async fn boot_takeover(
+    tag: &str,
+    fake: &std::sync::Arc<qioqio_platform::FakeSystemProxyBackend>,
+) -> Running {
+    let home = temp_home(tag);
+    let mut options = support::test_options(&home);
+    options.system_proxy_backend = Some(fake.clone());
+    options.system_proxy_context = Some(fake_system_context());
+    boot_with(home, options).await
+}
+
+/// t-takeover-apply 成功链 + 幂等 + 关机恢复（同一收尾代码覆盖
+/// `POST /api/shutdown`、SIGTERM、SIGINT 三条关机路径）。
+#[tokio::test]
+async fn takeover_apply_full_chain_then_shutdown_restores() {
+    let fake = std::sync::Arc::new(qioqio_platform::FakeSystemProxyBackend::new());
+    let running = boot_takeover("takeapply", &fake).await;
+    let journal_file = running.home.join("runtime/router/state/recovery.json");
+    let frontend_port = running.ports.frontend;
+
+    // POST /api/takeover {} → 200 Applied 形状。
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/takeover",
+        Some(running.token()),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.header("X-QioQio-Contract"), Some("1"));
+    let body = response.json();
+    assert_eq!(body["contractVersion"], 1);
+    assert_eq!(body["systemProxy"]["state"], "ok", "{}", response.body);
+    assert_eq!(
+        body["systemProxy"]["services"],
+        json!(["Wi-Fi", "Ethernet"]),
+        "{}",
+        response.body
+    );
+    assert_eq!(body["phase"], "active");
+    assert!(body.get("dryRun").is_none(), "{}", response.body);
+
+    // 系统确实指向本 daemon frontend（本次运行的真实临时端口）。
+    let active = fake.active_map();
+    assert_eq!(active["HTTPProxy"], json!("127.0.0.1"));
+    assert_eq!(active["HTTPSProxy"], json!("127.0.0.1"));
+    assert_eq!(active["HTTPPort"], json!(frontend_port as i64));
+    assert_eq!(active["HTTPSPort"], json!(frontend_port as i64));
+    let calls_after_apply = fake.calls().len();
+    assert!(calls_after_apply > 0, "apply must invoke backend verbs");
+
+    // GET /api/status：phase=active + systemProxy ok。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/status",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["phase"], "active");
+    assert_eq!(body["systemProxy"]["state"], "ok");
+    assert_eq!(
+        body["systemProxy"]["services"],
+        json!(["Wi-Fi", "Ethernet"])
+    );
+
+    // GET /api/proxy/backup：journalPhase=active。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/proxy/backup",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["journalPhase"], "active");
+
+    // 幂等：重复 POST {} → 同形状 200；backend 零新调用（零副作用）。
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/takeover",
+        Some(running.token()),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["systemProxy"]["state"], "ok");
+    assert_eq!(body["phase"], "active");
+    assert_eq!(
+        fake.calls().len(),
+        calls_after_apply,
+        "idempotent repeat must not invoke backend verbs"
+    );
+
+    // {"dryRun":false} 与 {} 同义 → 同样幂等命中。
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/takeover",
+        Some(running.token()),
+        Some(r#"{"dryRun":false}"#),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["phase"], "active");
+    assert_eq!(fake.calls().len(), calls_after_apply);
+
+    // 关机：request_shutdown → run_until_shutdown（与 POST /api/shutdown、
+    // SIGTERM/SIGINT 同一收尾）→ 先 begin_stop→restore 再停监听 → exit 0。
+    running.runtime.0.request_shutdown();
+    let code = tokio::time::timeout(Duration::from_secs(10), running.join)
+        .await
+        .expect("graceful stop within 10s")
+        .expect("main loop join")
+        .expect("graceful run");
+    assert_eq!(code, 0);
+
+    // 恢复证据：系统代理全关；journal 终态 restored；出现恢复动词。
+    let active = fake.active_map();
+    assert_eq!(active["HTTPEnable"], json!(0), "HTTP must be off");
+    assert_eq!(active["HTTPSEnable"], json!(0), "HTTPS must be off");
+    let journal: Value =
+        serde_json::from_str(&std::fs::read_to_string(&journal_file).unwrap()).unwrap();
+    assert_eq!(journal["phase"], "restored", "{}", journal);
+    let calls = fake.calls();
+    assert!(
+        calls.iter().any(|argv| {
+            argv.len() > 3
+                && (argv[1] == "-setwebproxystate" || argv[1] == "-setsecurewebproxystate")
+                && argv[3] == "off"
+        }),
+        "restore verbs must appear in calls: {calls:?}"
+    );
+    cleanup(&running.home);
+}
+
+/// t-takeover-apply 失败回滚：第 2 次 `-setwebproxystate` 失败 = 第 2 个
+/// 服务（Ethernet）apply 中途失败 → 500 信封 + 逆序回滚 + journal failed。
+#[tokio::test]
+async fn takeover_apply_failure_rolls_back_and_marks_journal_failed() {
+    let fake = std::sync::Arc::new(qioqio_platform::FakeSystemProxyBackend::new());
+    fake.fail_verb_on_nth("-setwebproxystate", 2);
+    let running = boot_takeover("takefail", &fake).await;
+    let journal_file = running.home.join("runtime/router/state/recovery.json");
 
     let response = http_request(
         running.port(),
         "POST",
         "/api/takeover",
         Some(running.token()),
-        Some(r#"{"dryRun":true}"#),
+        Some("{}"),
     )
     .await;
-    assert_eq!(response.status, 501, "{}", response.body);
+    assert!(
+        (500..=599).contains(&response.status),
+        "write failure must be a 5xx envelope: {} {}",
+        response.status,
+        response.body
+    );
     let body = response.json();
-    assert_eq!(body["error"], "not_implemented");
+    assert_eq!(body["error"], "internal", "{}", response.body);
+    let detail = body["detail"].as_str().unwrap_or_default();
+    assert!(!detail.is_empty(), "detail must explain the failure");
+    assert!(
+        body.get("systemProxy").is_none(),
+        "error response must not claim an applied shape: {}",
+        response.body
+    );
+    assert_ne!(body["phase"], json!("active"));
+
+    // journal 记 failed（含回滚报告）。
+    let journal: Value =
+        serde_json::from_str(&std::fs::read_to_string(&journal_file).unwrap()).unwrap();
+    assert_eq!(journal["phase"], "failed", "{}", journal);
+    assert_eq!(journal["rollback"]["complete"], true, "{}", journal);
+
+    // 已写入的 Wi-Fi（第 1 个服务）被逆序恢复 → 系统代理全关。
+    let active = fake.active_map();
+    assert_eq!(
+        active["HTTPEnable"],
+        json!(0),
+        "{}",
+        serde_json::json!(active)
+    );
+    assert_eq!(active["HTTPSEnable"], json!(0));
+
+    // 运行态如实回 services_only（回滚完整），systemProxy 非 ok。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/status",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    let body = response.json();
+    assert_ne!(body["phase"], json!("active"), "{}", body);
+    assert_eq!(body["phase"], "services_only");
+    assert_eq!(body["systemProxy"]["state"], "disabled");
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+/// t-takeover-apply 前置守卫：零写入拒绝（无 journal、无 backend 调用）。
+#[tokio::test]
+async fn takeover_apply_guards_reject_without_side_effects() {
+    let fake = std::sync::Arc::new(qioqio_platform::FakeSystemProxyBackend::new());
+    let running = boot_takeover("takeguard", &fake).await;
+    let journal_file = running.home.join("runtime/router/state/recovery.json");
+
+    // takeoverSocks:true → 409 services_not_running（本 daemon 无 SOCKS
+    // 监听，绝不把系统 SOCKS 指向死端口）。
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/takeover",
+        Some(running.token()),
+        Some(r#"{"takeoverSocks":true}"#),
+    )
+    .await;
+    assert_eq!(response.status, 409, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["error"], "services_not_running");
     assert_eq!(body["contractVersion"], 1);
     assert!(
-        !running
-            .home
-            .join("runtime/router/state/recovery.json")
-            .exists(),
-        "no journal may appear on the 501 path"
+        body.get("systemProxy").is_none(),
+        "guard rejection must not look applied: {}",
+        response.body
     );
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    assert!(
+        !journal_file.exists(),
+        "guard must not create the recovery journal"
+    );
+
+    // 拒绝后运行态仍是 services_only。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/status",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.json()["phase"], "services_only");
 
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
