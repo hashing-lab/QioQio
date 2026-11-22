@@ -117,13 +117,43 @@ pub async fn http_request_with_headers(
     body: Option<&str>,
     extra: &[(&str, &str)],
 ) -> RawResponse {
+    let host = format!("127.0.0.1:{port}");
+    http_request_with_host_extra(port, method, path, Some(&host), token, body, extra).await
+}
+
+/// Host 头可控变体（`None` = 完全不发 Host 头）：Host 校验 fail-closed 的
+/// 集成用例（t-host-header）。不要用 [`http_request_with_headers`] 的
+/// `extra` 叠第二个 Host。
+pub async fn http_request_with_host(
+    port: u16,
+    method: &str,
+    path: &str,
+    host: Option<&str>,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> RawResponse {
+    http_request_with_host_extra(port, method, path, host, token, body, &[]).await
+}
+
+async fn http_request_with_host_extra(
+    port: u16,
+    method: &str,
+    path: &str,
+    host: Option<&str>,
+    token: Option<&str>,
+    body: Option<&str>,
+    extra: &[(&str, &str)],
+) -> RawResponse {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect control port");
-    let mut request =
-        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    let mut request = format!("{method} {path} HTTP/1.1\r\n");
+    if let Some(host) = host {
+        request.push_str(&format!("Host: {host}\r\n"));
+    }
+    request.push_str("Connection: close\r\n");
     if let Some(token) = token {
         request.push_str(&format!("Authorization: Bearer {token}\r\n"));
     }

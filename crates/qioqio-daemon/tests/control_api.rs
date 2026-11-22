@@ -12,8 +12,8 @@ use qioqio_daemon::supervisor::{DaemonRuntime, ResolvedPorts};
 use serde_json::{Value, json};
 
 use support::{
-    ArcRuntime, StartedPorts, cleanup, http_request, http_request_with_headers, sse_connect,
-    temp_home,
+    ArcRuntime, StartedPorts, cleanup, http_request, http_request_with_headers,
+    http_request_with_host, sse_connect, temp_home,
 };
 
 /// 测试上下文：runtime + 端口 + token + home + 真实主循环句柄。
@@ -107,6 +107,68 @@ async fn health_is_anonymous_with_contract_shape() {
     // token 文件 0600。
     let token_file = running.home.join("runtime/router/state/control-api-token");
     assert_eq!(file_mode(&token_file), 0o600, "token file must be 0600");
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+/// Host 门 fail-closed（t-host-header）：缺失 / 无端口 / 错主机一律 403，
+/// 绝不放行（原实现在 Host 头缺失/无端口时 fail-open 回 200）。
+#[tokio::test]
+async fn host_header_gate_is_fail_closed() {
+    let running = boot("host-gate").await;
+    let port = running.port();
+
+    // 无 Host 头（HTTP/1.1；hyper 解析层不拦，会打到 handle_request）。
+    let response = http_request_with_host(port, "GET", "/api/health", None, None, None).await;
+    assert_eq!(
+        response.status, 403,
+        "no Host must be rejected: {response:?}"
+    );
+    let body = response.json();
+    assert_eq!(body["error"], "bad_request");
+    assert_eq!(
+        body["detail"],
+        "host header must match the loopback control port"
+    );
+    assert_eq!(body["contractVersion"], 1);
+
+    // Host 无端口（隐含 80；control 端口合法下界 1024）。
+    let response =
+        http_request_with_host(port, "GET", "/api/health", Some("127.0.0.1"), None, None).await;
+    assert_eq!(response.status, 403, "portless Host must be rejected");
+    assert_eq!(response.json()["error"], "bad_request");
+
+    // 端口对但主机不对（DNS rebinding 形状）。
+    let response =
+        http_request_with_host(port, "GET", "/api/health", Some("evil.example"), None, None).await;
+    assert_eq!(response.status, 403, "wrong host must be rejected");
+
+    // `localhost:{port}` 与 `127.0.0.1:{port}` 都合法 → 200。
+    let localhost = format!("localhost:{port}");
+    let loopback = format!("127.0.0.1:{port}");
+    for host in [localhost.as_str(), loopback.as_str()] {
+        let response =
+            http_request_with_host(port, "GET", "/api/health", Some(host), None, None).await;
+        assert_eq!(response.status, 200, "host {host} must pass");
+        assert_eq!(response.json()["status"], "ok");
+    }
+
+    // Host 门是 handle_request 第一步：无 Host 打需 token 的路由也是 403
+    // （不是 401 —— 止步于 Host 门，先于鉴权）。
+    let response = http_request_with_host(
+        port,
+        "GET",
+        "/api/status",
+        None,
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status, 403,
+        "token alone must not bypass the host gate"
+    );
+
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }

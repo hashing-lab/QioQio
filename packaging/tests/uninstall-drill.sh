@@ -126,16 +126,16 @@ EOF
 }
 
 # ---- 运行（每场景独立 HOME/appdir/daemon-bin；stdout+stderr 落盘断言） ----
-# $1=scenario dir  $2=python3 path  其余=脚本参数
+# $1=scenario dir  $2=python3 path  $3=scutil 模式(clean|pointing)  其余=脚本参数
 run_uninstall() {
-  local sdir="$1" py3="$2"; shift 2
+  local sdir="$1" py3="$2" scutil_mode="$3"; shift 3
   local home="$sdir/home" appdir="$sdir/app"
   : > "$sdir/launchctl.log"; : > "$sdir/security.log"
   local rc=0
   PATH="$SHIM_DIR:$PATH" \
     QIOQIO_DRILL_LAUNCHCTL_LOG="$sdir/launchctl.log" \
     QIOQIO_DRILL_SECURITY_LOG="$sdir/security.log" \
-    QIOQIO_DRILL_SCUTIL="${QIOQIO_DRILL_SCUTIL:-clean}" \
+    QIOQIO_DRILL_SCUTIL="$scutil_mode" \
     HOME="$home" QIOQIO_HOME="$appdir" \
     QIOQIO_DAEMON_DIR_OVERRIDE="$sdir/daemon-bin" \
     QIOQIO_PYTHON3="$py3" \
@@ -166,12 +166,12 @@ count_fixture_files() {  # 供零删除断言：夹具全部应存在文件数
 PY3_REAL="/usr/bin/python3"
 PY3_STUB="$SHIM_DIR/py3stub"
 
-echo "== uninstall-daemon.sh 隔离演练（tmp: $WORK） =="
+echo "== uninstall-daemon.sh 隔离演练（tmp: ${WORK}） =="
 
 # ---------------------------------------------------------- S1: 无 python3 全程 --apply
 echo "-- S1: QIOQIO_PYTHON3=exit127 stub（模拟无 CLT）+ --apply --remove-shims --purge-user-config"
 s="$WORK/s1"; make_fixture "$s" restored
-rc="$(run_uninstall "$s" "$PY3_STUB" --apply --remove-shims --purge-user-config)"
+rc="$(run_uninstall "$s" "$PY3_STUB" clean --apply --remove-shims --purge-user-config)"
 check_eq "S1 rc" "$rc" "0"
 check_has   "S1 代理门通过（clean）输出" "$s/out.log" "no enabled system proxy points at QioQio ports"
 check_has   "S1 journal 终态（sed 兜底判读）输出" "$s/out.log" "recovery journal: terminal or absent"
@@ -197,7 +197,7 @@ check_lacks  "S1 错误流无 token 泄漏" "$s/err.log" "$TOKEN"
 # ---------------------------------------------------------- S2: 代理门中止（零删除）
 echo "-- S2: scutil 报告仍指向 127.0.0.1:18080 + stub python3 + --apply → rc=3 零删除"
 s="$WORK/s2"; make_fixture "$s" restored
-QIOQIO_DRILL_SCUTIL=pointing rc="$(run_uninstall "$s" "$PY3_STUB" --apply)"
+rc="$(run_uninstall "$s" "$PY3_STUB" pointing --apply)"
 check_eq "S2 rc" "$rc" "3"
 check_has "S2 仍指向 ABORT 输出" "$s/err.log" "STILL points at 127.0.0.1 QioQio ports"
 check_has "S2 走到 curl 优雅停止尝试（失败元数据行）" "$s/err.log" "shutdown via Control API failed"
@@ -210,7 +210,7 @@ check_lacks "S2 错误流无 token 泄漏" "$s/err.log" "$TOKEN"
 # ---------------------------------------------------------- S3: journal 门中止（零删除）
 echo "-- S3: phase=prepared（非终态）+ stub python3 → sed 兜底判 open → rc=3 零删除"
 s="$WORK/s3"; make_fixture "$s" prepared
-rc="$(run_uninstall "$s" "$PY3_STUB" --apply)"
+rc="$(run_uninstall "$s" "$PY3_STUB" clean --apply)"
 check_eq "S3 rc" "$rc" "3"
 check_has "S3 journal 非终态 ABORT 输出" "$s/err.log" "journal is in a non-terminal phase"
 check_eq "S3 零文件删除（12/12）" "$(count_fixture_files "$s")" "12"
@@ -218,7 +218,7 @@ check_eq "S3 零文件删除（12/12）" "$(count_fixture_files "$s")" "12"
 # ---------------------------------------------------------- S4a: 默认 dry-run（真实 python3）零写入
 echo "-- S4a: 真实 python3 + 默认 dry-run → 输出语义不回归 + 零写入"
 s="$WORK/s4a"; make_fixture "$s" restored
-rc="$(run_uninstall "$s" "$PY3_REAL")"
+rc="$(run_uninstall "$s" "$PY3_REAL" clean)"
 check_eq "S4a rc" "$rc" "0"
 check_has "S4a DRY-RUN 模式行" "$s/out.log" "mode: DRY-RUN"
 check_has "S4a would remove plist 行" "$s/out.log" "would remove.*com.qioqio.daemon.plist"
@@ -228,7 +228,7 @@ check_eq "S4a 零写入（12/12 夹具文件仍在）" "$(count_fixture_files "$
 # ---------------------------------------------------------- S4b: 真实 python3 --apply（主路径零回归）
 echo "-- S4b: 真实 python3 + --apply --remove-shims → 与 S1 同终态（python3 主路径不回归）"
 s="$WORK/s4b"; make_fixture "$s" restored
-rc="$(run_uninstall "$s" "$PY3_REAL" --apply --remove-shims)"
+rc="$(run_uninstall "$s" "$PY3_REAL" clean --apply --remove-shims)"
 check_eq "S4b rc" "$rc" "0"
 check_absent "S4b plist 已删" "$s/home/Library/LaunchAgents/com.qioqio.daemon.plist"
 check_absent "S4b binary 已删" "$s/daemon-bin/qioqio-daemon"
@@ -241,14 +241,14 @@ check_eq     "S4b 备份存在" "$(find "$s/home" -name '.zshrc.qioqio-backup-*'
 # ---------------------------------------------------------- S5: providers.json 数组形状列举（修 latent bug）
 echo "-- S5a: 真实 python3 + --remove-provider-keys（dry-run）→ 数组形状 id 列出（原实现恒空列）"
 s="$WORK/s5a"; make_fixture "$s" restored
-rc="$(run_uninstall "$s" "$PY3_REAL" --remove-provider-keys)"
+rc="$(run_uninstall "$s" "$PY3_REAL" clean --remove-provider-keys)"
 check_eq "S5a rc" "$rc" "0"
 check_has "S5a 列出 provider alpha" "$s/out.log" "would remove keychain entry for provider: alpha"
 check_has "S5a 列出 provider beta" "$s/out.log" "would remove keychain entry for provider: beta"
 check_eq "S5a security shim 零调用（dry-run 不触 keychain）" "$(wc -c < "$s/security.log" | tr -d ' ')" "0"
 echo "-- S5b: stub python3 + --remove-provider-keys（dry-run）→ sed/grep 兜底列举"
 s="$WORK/s5b"; make_fixture "$s" restored
-rc="$(run_uninstall "$s" "$PY3_STUB" --remove-provider-keys)"
+rc="$(run_uninstall "$s" "$PY3_STUB" clean --remove-provider-keys)"
 check_eq "S5b rc" "$rc" "0"
 check_has "S5b 兜底列出 provider alpha" "$s/out.log" "would remove keychain entry for provider: alpha"
 check_has "S5b 兜底列出 provider beta" "$s/out.log" "would remove keychain entry for provider: beta"
@@ -257,13 +257,13 @@ check_eq "S5b security shim 零调用" "$(wc -c < "$s/security.log" | tr -d ' ')
 # ---------------------------------------------------------- S6: 边角
 echo "-- S6a: compact 单行 recovery.json + stub → sed 兜底同样判终态并完成 --apply"
 s="$WORK/s6a"; make_fixture "$s" restored compact
-rc="$(run_uninstall "$s" "$PY3_STUB" --apply)"
+rc="$(run_uninstall "$s" "$PY3_STUB" clean --apply)"
 check_eq "S6a rc" "$rc" "0"
 check_has "S6a journal 终态行" "$s/out.log" "recovery journal: terminal or absent"
 echo "-- S6b: 损坏 recovery.json + stub → 保守判 open → rc=3 零删除"
 s="$WORK/s6b"; make_fixture "$s" restored
 printf 'not json at all !!!\n' > "$s/app/runtime/router/state/recovery.json"
-rc="$(run_uninstall "$s" "$PY3_STUB" --apply)"
+rc="$(run_uninstall "$s" "$PY3_STUB" clean --apply)"
 check_eq "S6b rc" "$rc" "3"
 check_eq "S6b 零删除（12/12）" "$(count_fixture_files "$s")" "12"
 echo "-- S6c: --help / 未知参数"

@@ -126,9 +126,15 @@ async fn handle_request(rt: Arc<DaemonRuntime>, req: Request<Incoming>) -> Respo
     let query = req.uri().query().map(str::to_string);
     let headers = req.headers().clone();
 
-    // 1. Host 校验（跨站 DNS rebinding / 任意进程打点防护）。
-    if let Some(reject) = host_check(&rt, headers.get(http::header::HOST)) {
-        return reject;
+    // 1. Host 校验（跨站 DNS rebinding / 任意进程打点防护）。判定 fail-closed
+    //    （缺失/非 UTF-8/无端口 → false），不匹配即 403 拒绝。
+    if !host_check(&rt, headers.get(http::header::HOST)) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            &ApiError::new(codes::BAD_REQUEST)
+                .with_detail("host header must match the loopback control port"),
+            None,
+        );
     }
 
     // 2. Origin / CORS。
@@ -305,25 +311,25 @@ fn bearer_token(value: &str) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
-fn host_check(
-    rt: &Arc<DaemonRuntime>,
-    host: Option<&http::HeaderValue>,
-) -> Option<Response<BoxBody>> {
-    let host = host.and_then(|value| value.to_str().ok())?;
-    let (host_part, port_part) = host.rsplit_once(':')?;
-    let expected = rt.control_port.load(Ordering::SeqCst);
-    let ok = matches!(host_part, "127.0.0.1" | "localhost")
-        && port_part.parse::<u16>().is_ok_and(|port| port == expected);
-    if ok {
-        None
-    } else {
-        Some(error_response(
-            StatusCode::FORBIDDEN,
-            &ApiError::new(codes::BAD_REQUEST)
-                .with_detail("host header must match the loopback control port"),
-            None,
-        ))
-    }
+/// Host 头判定（纯函数、无早退）：缺失（None）/ 非 UTF-8 / 无端口 / 端口
+/// 不符 / 非 `127.0.0.1`|`localhost` 一律 false（fail-closed）。control 端口
+/// 合法下界是 1024（contract ports.rs `MIN_PORT`），无端口 Host 隐含的 80
+/// 永不合法，故直接拒绝；listener 是纯 HTTP/1（无 h2 `:authority` 路径）。
+/// 主机名大小写敏感、IPv6 字面量不匹配——维持现状，不扩大放行面。
+fn host_header_matches(host: Option<&http::HeaderValue>, expected_port: u16) -> bool {
+    host.and_then(|value| value.to_str().ok())
+        .and_then(|host| host.rsplit_once(':'))
+        .is_some_and(|(host_part, port_part)| {
+            matches!(host_part, "127.0.0.1" | "localhost")
+                && port_part
+                    .parse::<u16>()
+                    .is_ok_and(|port| port == expected_port)
+        })
+}
+
+/// 请求门第一步：Host 不匹配即拒绝（跨站 DNS rebinding / 任意进程打点防护）。
+fn host_check(rt: &Arc<DaemonRuntime>, host: Option<&http::HeaderValue>) -> bool {
+    host_header_matches(host, rt.control_port.load(Ordering::SeqCst))
 }
 
 /// JSON 响应（`X-QioQio-Contract` 头 + 顶层 `contractVersion` 注入）。
@@ -2782,5 +2788,62 @@ mod takeover_tests {
             StdListener::bind(("127.0.0.1", port)).is_ok(),
             "released port must be rebindable (probe was not leaking)"
         );
+    }
+}
+
+/// Host 判定纯函数单测（t-host-header）：判定必须 fail-closed——缺失 /
+/// 非 UTF-8 / 无端口 / 端口不符 / 错主机一律 false，绝不放行。
+#[cfg(test)]
+mod host_header_tests {
+    use super::*;
+
+    fn matches(raw: Option<&[u8]>, expected_port: u16) -> bool {
+        let header = raw.map(|bytes| http::HeaderValue::from_bytes(bytes).unwrap());
+        host_header_matches(header.as_ref(), expected_port)
+    }
+
+    #[test]
+    fn missing_host_is_rejected() {
+        // Host 头完全缺失（hyper 解析层不拦，会打到 handle_request）。
+        assert!(!host_header_matches(None, 18_082));
+    }
+
+    #[test]
+    fn non_utf8_host_is_rejected() {
+        // 非 UTF-8 字节：to_str 失败也必须拒绝（原实现此处 fail-open）。
+        assert!(!matches(Some(b"127.0.0.1:18082\xff"), 18_082));
+    }
+
+    #[test]
+    fn host_without_port_is_rejected() {
+        // 无端口（隐含 80；control 端口合法下界 1024）永不合法。
+        assert!(!matches(Some(b"127.0.0.1"), 18_082));
+        assert!(!matches(Some(b"localhost"), 18_082));
+    }
+
+    #[test]
+    fn wrong_port_is_rejected() {
+        assert!(!matches(Some(b"127.0.0.1:18081"), 18_082));
+        assert!(!matches(Some(b"127.0.0.1:1"), 18_082));
+        // 非法端口形状（溢出/空）同样拒绝。
+        assert!(!matches(Some(b"127.0.0.1:99999"), 18_082));
+        assert!(!matches(Some(b"127.0.0.1:"), 18_082));
+    }
+
+    #[test]
+    fn wrong_host_is_rejected() {
+        // 端口对但主机不对（DNS rebinding / 任意进程打点）。
+        assert!(!matches(Some(b"evil.example:18082"), 18_082));
+        assert!(!matches(Some(b"127.0.0.2:18082"), 18_082));
+        // IPv6 字面量维持现状：不匹配（不扩大放行面）。
+        assert!(!matches(Some(b"[::1]:18082"), 18_082));
+        // 大小写敏感维持现状：Loopback 不匹配。
+        assert!(!matches(Some(b"Localhost:18082"), 18_082));
+    }
+
+    #[test]
+    fn loopback_host_with_matching_port_passes() {
+        assert!(matches(Some(b"127.0.0.1:18082"), 18_082));
+        assert!(matches(Some(b"localhost:18082"), 18_082));
     }
 }
