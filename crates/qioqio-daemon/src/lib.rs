@@ -26,6 +26,7 @@ pub mod health;
 pub mod instance;
 pub mod logging;
 pub mod paths;
+pub mod proxy;
 pub mod requests;
 pub mod settings;
 pub mod sse;

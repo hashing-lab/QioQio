@@ -25,18 +25,23 @@ use hyper_util::rt::TokioIo;
 use qioqio_contract::{
     ApiError, ConfigPatch, DiagnosticLevel, DiagnosticsCheckRequest, DiagnosticsCheckResponse,
     DiagnosticsCheckResult, DryRunInput, HealthState, HealthSummary, InternetHealth, LegacyHealth,
-    LegacyHealthStatus, PortViolation, PortsConfig, RequestStatus, RequestsPage, RuntimePhase,
-    RuntimeStatus, SettingsPatch, ShutdownResponse, ShutdownStatus, SystemProxyHealth,
-    UpstreamHealth, UpstreamSpec, UsageBucket, UsageGroupBy, UsageReport, WatchdogHealth, codes,
+    LegacyHealthStatus, PortConflict, PortViolation, PortsConfig, RequestStatus, RequestsPage,
+    RuntimePhase, RuntimeStatus, SettingsPatch, ShutdownResponse, ShutdownStatus,
+    SystemProxyHealth, TakeoverResult, True, UpstreamHealth, UpstreamSpec, UsageBucket,
+    UsageGroupBy, UsageReport, WatchdogHealth, codes,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+
+use qioqio_platform::{
+    PlatformError, assert_no_pac_conflict, select_takeover_services, validate_takeover_request,
+};
 
 use crate::events::StoredEvent;
 use crate::health::HealthSnapshot;
 use crate::requests::UsageBucketAcc;
 use crate::sse::{SseBody, frame, heartbeat};
-use crate::supervisor::DaemonRuntime;
+use crate::supervisor::{DaemonRuntime, ResolvedPorts};
 use crate::token::constant_time_eq;
 
 /// mutation body 上限（1 MiB；plan §5.9）。
@@ -396,11 +401,9 @@ fn known_unimplemented(method: &Method, path: &str) -> Option<&'static str> {
         (&Method::PATCH, ["ingress", _mode]) => {
             Some("ingress enable/disable requires the system proxy transaction (stage-5)")
         }
-        (&Method::POST, ["takeover"]) => Some("system proxy takeover is implemented in stage-5"),
         (&Method::POST, ["proxy", "restore" | "retake"])
-        | (&Method::POST, ["proxy", "conflict", "resolve"])
-        | (&Method::GET, ["proxy", "current" | "backup"]) => {
-            Some("system proxy endpoints require the platform transaction (stage-5)")
+        | (&Method::POST, ["proxy", "conflict", "resolve"]) => {
+            Some("system proxy takeover/restore requires the platform transaction (stage-5)")
         }
         (&Method::GET, ["discovery"]) => Some("process discovery is implemented in stage-6"),
         (&Method::GET, ["applications", _]) | (&Method::PATCH, ["applications", _]) => {
@@ -547,6 +550,9 @@ async fn route(
             json!({"ingress": rt.settings.read().await.ingress}),
             cors,
         ),
+        (&Method::GET, ["proxy", "current"]) => proxy_current(rt, cors),
+        (&Method::GET, ["proxy", "backup"]) => proxy_backup(rt, cors),
+        (&Method::POST, ["takeover"]) => takeover(rt, body, cors).await,
         (method, _) => {
             if let Some(detail) = known_unimplemented(method, path) {
                 not_implemented(detail, cors)
@@ -555,6 +561,241 @@ async fn route(
             }
         }
     }
+}
+
+/// `GET /api/proxy/current`（t-takeover-inject 只读视图）：把 backend 的
+/// effective dictionary 原样回显（`{"current": <SC dict>}`）。
+///
+/// - backend 未接线（生产路径本阶段形状）→ 501 `not_implemented`（不伪装）；
+/// - 读失败 → 503 `scproxy_failed`（读端点绝不触发 swiftc 编译/任何写，
+///   archived control.py `_proxy_current` 同语义）。
+fn proxy_current(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(backend) = rt.proxy.backend() else {
+        return not_implemented(
+            "system proxy backend is not wired in this daemon stage (takeover lands in stage-5)",
+            cors,
+        );
+    };
+    match backend.read_active() {
+        Ok(active) => json_response(StatusCode::OK, json!({"current": active}), cors),
+        Err(err) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &ApiError::new("scproxy_failed").with_detail(err.to_string()),
+            cors,
+        ),
+    }
+}
+
+/// `GET /api/proxy/backup`：recovery journal 里最近一次接管的快照。
+///
+/// - 无 journal（未发生过事务）→ 200 空/none 形状
+///   `{"backup": null, "journalPhase": null}`；
+/// - 有事务 → `Snapshot.to_dict` 形状（capturedAt/active/services）+
+///   附加 `journalPhase`（archived control.py `_proxy_backup` 语义）；
+/// - journal 损坏 → 500 `internal`（fail-safe，绝不把未知状态当正常）。
+fn proxy_backup(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    match rt.proxy.journal_payload() {
+        Ok(Some(payload)) => json_response(
+            StatusCode::OK,
+            json!({
+                "backup": serde_json::to_value(&payload.snapshot).unwrap_or(Value::Null),
+                "journalPhase": payload.phase,
+            }),
+            cors,
+        ),
+        Ok(None) => json_response(
+            StatusCode::OK,
+            json!({"backup": Value::Null, "journalPhase": Value::Null}),
+            cors,
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(err.to_string()),
+            cors,
+        ),
+    }
+}
+
+/// `POST /api/takeover`（t-takeover-dryrun）：`{"dryRun":true}` 预检预览 ——
+/// 读两级快照 → 服务选择 → 纯校验（loopback / SOCKS 端口 / PAC/WPAD 冲突，
+/// 与正式 [`qioqio_platform::transaction::SystemProxyTransaction::begin`]
+/// 共用同一对函数）→ 端口冲突对照 → `TakeoverResult::DryRun`。
+///
+/// 硬边界（验收）：
+/// - 全程不写 journal（`<state>/recovery.json` 保持不存在/原样）、不产生
+///   任何 backend 写动词（FakeSystemProxyBackend.calls() 保持为空）；
+/// - 正式 apply 链属后续阶段（t-takeover-apply）：`dryRun` 缺席/false →
+///   仍 501 `not_implemented`，绝不伪装成功；
+/// - backend 未接线（生产形状）→ 501（同 `proxy/current` 语义）；
+/// - 读快照失败 → 503 `scproxy_failed`；
+/// - PAC/WPAD 冲突 → 409 `pac_conflict`（点名来源，绝不静默继续）；
+/// - 无服务可选 → 409 `services_not_running`。
+async fn takeover(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let dry_run = body
+        .as_ref()
+        .and_then(|value| value.get("dryRun"))
+        .and_then(Value::as_bool);
+    if dry_run != Some(true) {
+        return not_implemented(
+            "system proxy takeover apply lands in a later stage; \
+             send {\"dryRun\":true} for a no-side-effect preview",
+            cors,
+        );
+    }
+    let socks_taken_over = body
+        .as_ref()
+        .and_then(|value| value.get("takeoverSocks"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let Some(backend) = rt.proxy.backend() else {
+        return not_implemented(
+            "system proxy backend is not wired in this daemon stage",
+            cors,
+        );
+    };
+    // 只读快照（Fake backend 的 read_* 不产生调用记录）。
+    let snapshot = match backend.read_snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &ApiError::new("scproxy_failed").with_detail(err.to_string()),
+                cors,
+            );
+        }
+    };
+    let (ports, resolved) = {
+        let config = rt.config.read().await;
+        (config.ports.clone(), rt.resolved_ports_snapshot())
+    };
+    let socks_port = socks_taken_over.then_some(ports.socks);
+    let selected = select_takeover_services(&snapshot);
+    if let Err(err) = validate_takeover_request(
+        qioqio_contract::ports::BIND_HOST,
+        socks_taken_over,
+        socks_port,
+        &selected,
+    ) {
+        return match err {
+            PlatformError::NoServiceSelected => error_response(
+                StatusCode::CONFLICT,
+                &ApiError::new(codes::SERVICES_NOT_RUNNING)
+                    .with_detail("no network service selected for takeover"),
+                cors,
+            ),
+            other => bad_request(&other.to_string(), cors),
+        };
+    }
+    if let Err(err) = assert_no_pac_conflict(&snapshot, &selected) {
+        return error_response(
+            StatusCode::CONFLICT,
+            &ApiError::new(codes::PAC_CONFLICT).with_detail(err.to_string()),
+            cors,
+        );
+    }
+    let conflicts = takeover_conflicts(&resolved, &ports, socks_taken_over);
+    let frontend_port = if resolved.frontend > 0 {
+        resolved.frontend
+    } else {
+        ports.frontend
+    };
+    let preview = json!({
+        "listenHost": qioqio_contract::ports::BIND_HOST,
+        "frontendPort": frontend_port,
+        "mitmPort": resolved.mitm,
+        "gatewayPort": ports.gateway,
+        "socksPort": socks_port,
+        "socks": socks_taken_over,
+        "services": selected,
+        "upstream": explicit_upstream_display(&ports),
+    });
+    // metadata-only 日志：计数与开关，不含服务名以外内容/任何凭据。
+    rt.logger.info(
+        "takeover_dry_run",
+        json!({
+            "services": selected.len(),
+            "conflicts": conflicts.len(),
+            "socksRequested": socks_taken_over,
+        }),
+    );
+    let result = TakeoverResult::DryRun {
+        dry_run: True,
+        conflicts,
+        preview,
+    };
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(&result).unwrap_or_default(),
+        cors,
+    )
+}
+
+/// dry-run 端口冲突对照（预览用；bind 探测有 TOCTOU 窗口，不作为事务依据）：
+/// - takeover 目标端口（frontend 恒候选；socks 仅 `socks_taken_over` 时）：
+///   必须由本 daemon 自己监听 —— 否则系统代理将指向死端口或他人端口 →
+///   冲突（holder 未知 → `None`，绝不编造进程名）；
+/// - 环防护保留端口（gateway / control，supervisor.rs `reserved_ports`）：
+///   被其他进程占用才冲突（保留位空闲不阻塞接管）。
+fn takeover_conflicts(
+    resolved: &ResolvedPorts,
+    ports: &PortsConfig,
+    socks_taken_over: bool,
+) -> Vec<PortConflict> {
+    let held: Vec<u16> = [resolved.control, resolved.frontend, resolved.mitm]
+        .into_iter()
+        .filter(|port| *port > 0)
+        .collect();
+    let frontend = if resolved.frontend > 0 {
+        resolved.frontend
+    } else {
+        ports.frontend
+    };
+    let mut targets = vec![frontend];
+    if socks_taken_over {
+        targets.push(ports.socks);
+    }
+    let reserved = vec![ports.gateway, resolved.control];
+    conflict_entries(&targets, &reserved, &held, &port_in_use)
+}
+
+/// 纯分类（probe 注入 → 确定性单测）：targets 不在 held 即冲突；
+/// reserved 仅在「不在 held 且探测占用」时冲突；端口去重保序。
+fn conflict_entries(
+    targets: &[u16],
+    reserved: &[u16],
+    held: &[u16],
+    in_use: &dyn Fn(u16) -> bool,
+) -> Vec<PortConflict> {
+    let mut entries: Vec<PortConflict> = Vec::new();
+    let push = |port: u16, entries: &mut Vec<PortConflict>| {
+        if !held.contains(&port) && !entries.iter().any(|entry| entry.port == port) {
+            entries.push(PortConflict { port, holder: None });
+        }
+    };
+    for port in targets {
+        push(*port, &mut entries);
+    }
+    for port in reserved {
+        if in_use(*port) {
+            push(*port, &mut entries);
+        }
+    }
+    entries
+}
+
+/// bind 探测（127.0.0.1:port；绑定失败 = 已被占用）。仅预览用途的短阻塞。
+fn port_in_use(port: u16) -> bool {
+    std::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], port))).is_err()
 }
 
 /// `GET /api/health`（匿名；legacy 形状 + summary + contractVersion）。
@@ -1414,4 +1655,74 @@ fn unix_seconds() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod takeover_tests {
+    use super::*;
+    use std::net::TcpListener as StdListener;
+
+    /// 以确定性 probe 表驱动 [`conflict_entries`]。
+    fn entries(
+        targets: &[u16],
+        reserved: &[u16],
+        held: &[u16],
+        in_use: &[u16],
+    ) -> Vec<PortConflict> {
+        conflict_entries(targets, reserved, held, &|port| in_use.contains(&port))
+    }
+
+    #[test]
+    fn takeover_target_not_held_is_conflict_even_if_free() {
+        // frontend 目标端口没被本 daemon 持有（gateway 挂掉退回配置端口）：
+        // 即便探测显示空闲也是冲突 —— 系统代理会指向死端口。
+        let got = entries(&[18_080], &[8_787], &[18_082], &[]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].port, 18_080);
+        assert_eq!(got[0].holder, None, "holder 未知时绝不编造进程名");
+    }
+
+    #[test]
+    fn takeover_target_held_by_daemon_is_never_conflict() {
+        let got = entries(&[18_080], &[8_787], &[18_080, 18_082], &[18_080]);
+        assert!(got.is_empty(), "own listener is not a conflict: {got:?}");
+    }
+
+    #[test]
+    fn reserved_ports_conflict_only_when_other_process_holds_them() {
+        // gateway 被他人占用 → 冲突；空闲 → 不冲突；被自己持有 → 不冲突。
+        let got = entries(&[18_080], &[8_787], &[18_080], &[8_787]);
+        assert_eq!(
+            got,
+            vec![PortConflict {
+                port: 8_787,
+                holder: None,
+            }]
+        );
+        assert!(entries(&[18_080], &[8_787], &[18_080], &[]).is_empty());
+        assert!(
+            entries(&[18_080], &[8_787], &[18_080, 8_787], &[8_787]).is_empty(),
+            "reserved port held by this daemon is fine"
+        );
+    }
+
+    #[test]
+    fn duplicate_ports_report_once() {
+        // socks 目标与保留位撞同一端口 → 只报一条。
+        let got = entries(&[18_083, 18_083], &[18_083], &[], &[18_083]);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].port, 18_083);
+    }
+
+    #[test]
+    fn port_in_use_matches_real_listener() {
+        let listener = StdListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(port_in_use(port), "bound ephemeral port must read in-use");
+        drop(listener);
+        assert!(
+            StdListener::bind(("127.0.0.1", port)).is_ok(),
+            "released port must be rebindable (probe was not leaking)"
+        );
+    }
 }

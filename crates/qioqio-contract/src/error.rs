@@ -28,6 +28,9 @@ pub mod codes {
     pub const BACKUP_REQUIRES_SERVICES_ONLY: &str = "backup_requires_services_only";
     /// system_proxy ingress 开启但服务未运行（plan §5.9）。
     pub const SERVICES_NOT_RUNNING: &str = "services_not_running";
+    /// takeover dry-run 预检：effective 或被选服务的持久化 config 启用
+    /// PAC/WPAD → 拒绝接管（stage-5 §A；绝不静默禁用 PAC）。
+    pub const PAC_CONFLICT: &str = "pac_conflict";
     /// launch allowlist 未命中（fail-closed，plan §5.9）。
     pub const LAUNCH_NOT_ALLOWED: &str = "launch_not_allowed";
     /// scproxy helper 未构建（读端点不触发编译，plan §5.9）。
@@ -99,6 +102,7 @@ impl ApiError {
             | codes::BUILTIN_ENDPOINT
             | codes::BACKUP_REQUIRES_SERVICES_ONLY
             | codes::SERVICES_NOT_RUNNING
+            | codes::PAC_CONFLICT
             | codes::LAUNCH_NOT_ALLOWED
             | codes::HELPER_NOT_BUILT => 409,
             codes::CONFIG_INVALID => 503,
@@ -150,5 +154,15 @@ mod tests {
         assert_eq!(ApiError::new(codes::CONFIG_INVALID).http_status(), 503);
         assert_eq!(ApiError::new(codes::INVALID_CONFIG).http_status(), 400);
         assert_eq!(ApiError::new(codes::INTERNAL).http_status(), 500);
+    }
+
+    #[test]
+    fn pac_conflict_maps_to_409() {
+        // takeover dry-run 的 PAC/WPAD 拒绝是状态冲突（409），不是请求格式错。
+        assert_eq!(ApiError::new(codes::PAC_CONFLICT).http_status(), 409);
+        let body =
+            ApiError::new(codes::PAC_CONFLICT).with_detail("PAC or auto proxy discovery is active");
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(json["error"], "pac_conflict");
     }
 }

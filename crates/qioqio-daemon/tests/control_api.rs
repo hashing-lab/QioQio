@@ -37,7 +37,16 @@ impl Running {
 
 async fn boot(tag: &str) -> Running {
     let home = temp_home(tag);
-    let started = qioqio_daemon::start_runtime(support::test_options(&home))
+    let options = support::test_options(&home);
+    boot_with(home, options).await
+}
+
+/// 以给定选项启动（测试注入 backend / 生产形状用例走这里）。
+async fn boot_with(
+    home: std::path::PathBuf,
+    options: qioqio_daemon::supervisor::ServeOptions,
+) -> Running {
+    let started = qioqio_daemon::start_runtime(options)
         .await
         .expect("daemon start");
     let runtime = ArcRuntime(started.runtime.clone());
@@ -354,7 +363,6 @@ async fn unimplemented_contract_routes_return_501_envelope() {
         ("DELETE", "/api/endpoints/ep-1", None),
         ("GET", "/api/rules", None),
         ("POST", "/api/takeover", Some("{}")),
-        ("GET", "/api/proxy/current", None),
         ("POST", "/api/proxy/restore", None),
         ("GET", "/api/discovery", None),
         ("GET", "/api/models", None),
@@ -380,6 +388,404 @@ async fn unimplemented_contract_routes_return_501_envelope() {
         assert_eq!(body["contractVersion"], 1, "{method} {path}");
         assert!(body["detail"].is_string(), "{method} {path}");
     }
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn proxy_current_echoes_preset_fake_active_and_backup_reads_journal() {
+    let home = temp_home("proxyview");
+    // 预置 active 的内存 Fake（显式注入；绝不触碰真实系统代理）。
+    let fake = std::sync::Arc::new(qioqio_platform::FakeSystemProxyBackend::new());
+    fake.set_active("HTTPEnable", json!(1));
+    fake.set_active("HTTPProxy", json!("127.0.0.1"));
+    fake.set_active("HTTPPort", json!(18_080));
+    let mut options = support::test_options(&home);
+    options.system_proxy_backend = Some(fake.clone());
+    let running = boot_with(home, options).await;
+
+    // GET /api/proxy/current：回显预置的 effective dictionary。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/proxy/current",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.header("X-QioQio-Contract"), Some("1"));
+    let body = response.json();
+    assert_eq!(body["contractVersion"], 1);
+    assert_eq!(body["current"]["HTTPEnable"], 1, "{}", response.body);
+    assert_eq!(body["current"]["HTTPProxy"], "127.0.0.1");
+    assert_eq!(body["current"]["HTTPPort"], 18_080);
+
+    // 活视图：fake 再改，端点即时反映（无缓存）。
+    fake.set_active("HTTPSEnable", json!(1));
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/proxy/current",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.json()["current"]["HTTPSEnable"], 1);
+
+    // 只读性证据：读端点全程不产生任何 networksetup 形状的 backend 调用。
+    assert!(
+        fake.calls().is_empty(),
+        "read endpoints must not invoke backend verbs: {:?}",
+        fake.calls()
+    );
+
+    // GET /api/proxy/backup：无事务 → 空/none 形状。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/proxy/backup",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["contractVersion"], 1);
+    assert_eq!(body["backup"], Value::Null, "{}", response.body);
+    assert_eq!(body["journalPhase"], Value::Null);
+
+    // 写一个真实事务 journal（begin → active）→ backup 返回快照。
+    let journal = qioqio_platform::journal::RecoveryJournal::new(
+        running.runtime.0.proxy.journal_path().to_owned(),
+    );
+    let frontend_port = running.ports.frontend;
+    let payload = journal
+        .begin(qioqio_platform::journal::JournalBegin {
+            expected: qioqio_platform::journal::ExpectedProxy {
+                host: "127.0.0.1".into(),
+                http_port: frontend_port,
+                socks_port: None,
+            },
+            selected_services: vec!["Wi-Fi".into()],
+            snapshot: qioqio_platform::ProxySnapshot {
+                captured_at: "2026-11-21T00:00:00Z".into(),
+                active: serde_json::from_value(json!({
+                    "HTTPEnable": 1,
+                    "HTTPProxy": "127.0.0.1",
+                    "HTTPPort": frontend_port,
+                }))
+                .unwrap(),
+                services: vec![qioqio_platform::ServiceSnapshot {
+                    name: "Wi-Fi".into(),
+                    service_id: "svc-0".into(),
+                    device: "en0".into(),
+                    enabled: true,
+                    protocol_enabled: true,
+                    config: serde_json::from_value(json!({"HTTPEnable": 1})).unwrap(),
+                }],
+            },
+            owner: qioqio_platform::journal::OwnerInfo::default(),
+            now: 100.0,
+            ..qioqio_platform::journal::JournalBegin::default()
+        })
+        .unwrap();
+    journal
+        .update(payload.generation, 110.0, |p| p.phase = "active".into())
+        .unwrap();
+
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/proxy/backup",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["journalPhase"], "active");
+    assert_eq!(body["backup"]["capturedAt"], "2026-11-21T00:00:00Z");
+    assert_eq!(body["backup"]["active"]["HTTPProxy"], "127.0.0.1");
+    assert_eq!(body["backup"]["active"]["HTTPPort"], frontend_port);
+    assert_eq!(body["backup"]["services"][0]["name"], "Wi-Fi");
+    assert_eq!(body["backup"]["services"][0]["serviceId"], "svc-0");
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn proxy_current_default_fake_reports_initial_all_off_shape() {
+    // 不显式注入：test_keychain 门自动造 Fake（supervisor 注入范式）。
+    let running = boot("proxydefault").await;
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/proxy/current",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["current"]["HTTPEnable"], 0);
+    assert_eq!(body["current"]["HTTPSEnable"], 0);
+    assert_eq!(body["current"]["ExceptionsList"], json!(["*.local"]));
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn proxy_current_without_backend_is_501_and_backup_still_reads_journal() {
+    // 生产形状：test_keychain=false 且无注入 → backend=None。
+    // （SecurityCliKeychain 仅惰性构造，本用例不做任何 Provider Key 操作，
+    // 全程不触碰真实 Keychain/系统代理。）
+    let home = temp_home("proxyprod");
+    let mut options = support::test_options(&home);
+    options.test_keychain = false;
+    let running = boot_with(home, options).await;
+
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/proxy/current",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 501, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["error"], "not_implemented");
+    assert_eq!(body["contractVersion"], 1);
+    assert!(body["detail"].is_string());
+
+    // backup 只读 journal 文件，不依赖 backend → none 形状可用。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/proxy/backup",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["backup"], Value::Null);
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn takeover_dry_run_previews_without_any_write() {
+    let home = temp_home("takendry");
+    // 显式注入内存 Fake（硬约束：绝不构造真实后端/触碰系统设置）。
+    let fake = std::sync::Arc::new(qioqio_platform::FakeSystemProxyBackend::new());
+    let mut options = support::test_options(&home);
+    options.system_proxy_backend = Some(fake.clone());
+    let running = boot_with(home, options).await;
+    let journal_file = running.home.join("runtime/router/state/recovery.json");
+
+    // POST /api/takeover {"dryRun":true} → 200 dryRun 形状。
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/takeover",
+        Some(running.token()),
+        Some(r#"{"dryRun":true}"#),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.header("X-QioQio-Contract"), Some("1"));
+    let body = response.json();
+    assert_eq!(body["contractVersion"], 1);
+    assert_eq!(body["dryRun"], true, "{}", response.body);
+    assert!(body["conflicts"].is_array(), "{}", response.body);
+    // preview 含将接管的服务（Fake 初始态：Wi-Fi + Ethernet 均为 active）。
+    assert_eq!(body["preview"]["services"], json!(["Wi-Fi", "Ethernet"]));
+    assert_eq!(body["preview"]["listenHost"], "127.0.0.1");
+    assert_eq!(
+        body["preview"]["frontendPort"],
+        running.ports.frontend as u64
+    );
+    assert_eq!(body["preview"]["mitmPort"], running.ports.mitm as u64);
+    assert_eq!(body["preview"]["socks"], false);
+    assert_eq!(body["preview"]["socksPort"], Value::Null);
+    assert_eq!(
+        body["preview"]["upstream"],
+        Value::Null,
+        "auto upstream 不编造"
+    );
+
+    // 验收①：dry-run 后 FakeBackend.calls() 无任何写动词（read_* 不记录，
+    // 出现任何记录都意味着越界写）。
+    assert!(
+        fake.calls().is_empty(),
+        "dry-run must not invoke backend verbs: {:?}",
+        fake.calls()
+    );
+    // 验收②：journal 文件未被创建。
+    assert!(
+        !journal_file.exists(),
+        "dry-run must not create the recovery journal"
+    );
+    // 系统态零变化（Fake effective dictionary 全关如初）。
+    let active = fake.active_map();
+    assert_eq!(active["HTTPEnable"], json!(0));
+    assert_eq!(active["HTTPSEnable"], json!(0));
+    assert_eq!(active["SOCKSEnable"], json!(0));
+
+    // takeoverSocks:true → preview 带 socks 端口；SOCKS 前端本阶段不在本
+    // daemon 手里 → conflicts 里如实给出台账条目（holder 未知 → null）。
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/takeover",
+        Some(running.token()),
+        Some(r#"{"dryRun":true,"takeoverSocks":true}"#),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["dryRun"], true);
+    assert_eq!(body["preview"]["socks"], true);
+    assert_eq!(body["preview"]["socksPort"], 18_083);
+    assert!(
+        body["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["port"] == 18_083),
+        "socks target not held by this daemon must be listed: {}",
+        response.body
+    );
+
+    // 显式 dryRun:false → 仍 501（正式 apply 链属 t-takeover-apply）。
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/takeover",
+        Some(running.token()),
+        Some(r#"{"dryRun":false}"#),
+    )
+    .await;
+    assert_eq!(response.status, 501, "{}", response.body);
+    assert_eq!(response.json()["error"], "not_implemented");
+
+    // 两轮 dry-run 后零副作用复核。
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    assert!(!journal_file.exists());
+    // 只读视图（proxy/backup）依旧无 journal。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/proxy/backup",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.json()["journalPhase"], Value::Null);
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn takeover_dry_run_reports_pac_conflict_instead_of_continuing() {
+    let home = temp_home("takendrypac");
+    let fake = std::sync::Arc::new(qioqio_platform::FakeSystemProxyBackend::new());
+    // 预置 effective 级 PAC（fake.rs enable_pac：绝不触碰真实系统）。
+    fake.enable_pac("http://pac.example/proxy.pac");
+    let mut options = support::test_options(&home);
+    options.system_proxy_backend = Some(fake.clone());
+    let running = boot_with(home, options).await;
+    let journal_file = running.home.join("runtime/router/state/recovery.json");
+
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/takeover",
+        Some(running.token()),
+        Some(r#"{"dryRun":true}"#),
+    )
+    .await;
+    assert_eq!(response.status, 409, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["error"], "pac_conflict", "{}", response.body);
+    assert_eq!(body["contractVersion"], 1);
+    let detail = body["detail"].as_str().unwrap_or("");
+    assert!(
+        detail.contains("effective route"),
+        "rejection reason must name the source: {detail}"
+    );
+    // 拒绝路径同样零副作用。
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    assert!(!journal_file.exists());
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+
+    // service 级 PAC：持久化 config 启用 → 拒绝并点名服务。
+    let home = temp_home("takendrypacsvc");
+    let fake = std::sync::Arc::new(qioqio_platform::FakeSystemProxyBackend::new());
+    fake.set_service_config("Wi-Fi", "ProxyAutoConfigEnable", json!(1));
+    let mut options = support::test_options(&home);
+    options.system_proxy_backend = Some(fake.clone());
+    let running = boot_with(home, options).await;
+    let journal_file = running.home.join("runtime/router/state/recovery.json");
+
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/takeover",
+        Some(running.token()),
+        Some(r#"{"dryRun":true}"#),
+    )
+    .await;
+    assert_eq!(response.status, 409, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["error"], "pac_conflict");
+    let detail = body["detail"].as_str().unwrap_or("");
+    assert!(
+        detail.contains("Wi-Fi"),
+        "service-level PAC must name the service: {detail}"
+    );
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    assert!(!journal_file.exists());
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn takeover_dry_run_without_backend_is_501() {
+    // 生产形状（backend 未接线）：dryRun 预览也不伪装成功。
+    let home = temp_home("takendryprod");
+    let mut options = support::test_options(&home);
+    options.test_keychain = false;
+    options.system_proxy_backend = None;
+    let running = boot_with(home, options).await;
+
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/takeover",
+        Some(running.token()),
+        Some(r#"{"dryRun":true}"#),
+    )
+    .await;
+    assert_eq!(response.status, 501, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["error"], "not_implemented");
+    assert_eq!(body["contractVersion"], 1);
+    assert!(
+        !running
+            .home
+            .join("runtime/router/state/recovery.json")
+            .exists(),
+        "no journal may appear on the 501 path"
+    );
+
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }

@@ -127,6 +127,86 @@ pub struct ApplyOutcome {
     pub applied_services: Vec<String>,
 }
 
+/// 服务选择（Python `select_services("active")` 的纯函数版本，只读快照）：
+/// 启用且有网络设备（active）的服务优先；否则退到有持久化代理 config 的
+/// 服务；再否则退到全部名字。空快照 → 空列表（由校验拒绝）。
+#[must_use]
+pub fn select_takeover_services(snapshot: &ProxySnapshot) -> Vec<String> {
+    let active: Vec<String> = snapshot
+        .services
+        .iter()
+        .filter(|service| service.enabled && !service.device.is_empty())
+        .map(|service| service.name.clone())
+        .collect();
+    if !active.is_empty() {
+        return active;
+    }
+    let configured: Vec<String> = snapshot
+        .services
+        .iter()
+        .filter(|service| !service.name.is_empty() && !service.config.is_empty())
+        .map(|service| service.name.clone())
+        .collect();
+    if !configured.is_empty() {
+        return configured;
+    }
+    snapshot
+        .services
+        .iter()
+        .filter(|service| !service.name.is_empty())
+        .map(|service| service.name.clone())
+        .collect()
+}
+
+/// 接管请求的纯校验（`begin` 与 dry-run 预览共用；不落盘、不触碰
+/// backend）：loopback host、SOCKS 必须带端口（绝不把系统 SOCKS 指向
+/// 空/死端口，system_proxy.py:344-348）、服务非空。
+///
+/// # Errors
+/// [`PlatformError::NotLoopback`] / [`PlatformError::SocksNeedsPort`] /
+/// [`PlatformError::NoServiceSelected`]。
+pub fn validate_takeover_request(
+    host: &str,
+    socks_taken_over: bool,
+    socks_port: Option<u16>,
+    selected: &[String],
+) -> Result<()> {
+    if host != BIND_HOST && host != "localhost" {
+        return Err(PlatformError::NotLoopback(host.to_string()));
+    }
+    if socks_taken_over && socks_port.is_none_or(|port| port == 0) {
+        return Err(PlatformError::SocksNeedsPort);
+    }
+    if selected.is_empty() {
+        return Err(PlatformError::NoServiceSelected);
+    }
+    Ok(())
+}
+
+/// PAC/WPAD 拒绝（`_assert_no_pac_conflict` 语义：effective 字典或任一
+/// 被选服务的持久化 config 启用 PAC/WPAD → 拒绝接管，绝不静默禁用）。
+///
+/// # Errors
+/// [`PlatformError::PacConflict`]（detail 点名 effective 级或服务级来源）。
+pub fn assert_no_pac_conflict(snapshot: &ProxySnapshot, selected: &[String]) -> Result<()> {
+    if pac_or_wpad_enabled(&snapshot.active) {
+        return Err(PlatformError::PacConflict(
+            "PAC or auto proxy discovery is active; the effective route would not be our HTTP proxy".into(),
+        ));
+    }
+    for name in selected {
+        if let Some(service) = snapshot.service(name)
+            && pac_or_wpad_enabled(&service.config)
+        {
+            return Err(PlatformError::PacConflict(format!(
+                "PAC or auto proxy discovery is configured on network service {name:?}; \
+                 refusing to take over because it could not be preserved safely"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// CAS restore 的结果。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RestoreOutcome {
@@ -277,20 +357,15 @@ impl SystemProxyTransaction {
         // 全新事务（phase 为空）或上一个事务已终态才允许；prepared/applied/
         // active/stopping 中途再来一个 begin 属于编程错误。
         self.require_phase(&[Phase::Restored, Phase::ExternalChange, Phase::Failed])?;
-        let host = plan.expected.host.clone();
-        if host != BIND_HOST && host != "localhost" {
-            return Err(PlatformError::NotLoopback(host));
-        }
-        if plan.socks_taken_over && plan.expected.socks_port.is_none_or(|port| port == 0) {
-            // 绝不把系统 SOCKS 指向空/死端口（system_proxy.py:344-348）。
-            return Err(PlatformError::SocksNeedsPort);
-        }
-        if plan.selected_services.is_empty() {
-            return Err(PlatformError::NoServiceSelected);
-        }
+        validate_takeover_request(
+            &plan.expected.host,
+            plan.socks_taken_over,
+            plan.expected.socks_port,
+            &plan.selected_services,
+        )?;
         // 完整快照（两级）先于任何写。
         let snapshot = self.backend.read_snapshot()?;
-        self.assert_no_pac_conflict(&snapshot, &plan.selected_services)?;
+        assert_no_pac_conflict(&snapshot, &plan.selected_services)?;
         let now = self.now();
         let owner = OwnerInfo {
             pid: std::process::id(),
@@ -308,27 +383,6 @@ impl SystemProxyTransaction {
             state_file: plan.state_file,
             now,
         })?;
-        Ok(())
-    }
-
-    /// PAC/WPAD 拒绝（`_assert_no_pac_conflict` 语义：effective 字典或任一
-    /// 被选服务的持久化 config 启用 PAC/WPAD → 拒绝接管，绝不静默禁用）。
-    fn assert_no_pac_conflict(&self, snapshot: &ProxySnapshot, selected: &[String]) -> Result<()> {
-        if pac_or_wpad_enabled(&snapshot.active) {
-            return Err(PlatformError::PacConflict(
-                "PAC or auto proxy discovery is active; the effective route would not be our HTTP proxy".into(),
-            ));
-        }
-        for name in selected {
-            if let Some(service) = snapshot.service(name)
-                && pac_or_wpad_enabled(&service.config)
-            {
-                return Err(PlatformError::PacConflict(format!(
-                    "PAC or auto proxy discovery is configured on network service {name:?}; \
-                     refusing to take over because it could not be preserved safely"
-                )));
-            }
-        }
         Ok(())
     }
 
@@ -790,5 +844,197 @@ impl ProxyGuard {
             changed |= !self.scheme_ours(active, "SOCKS", socks_port);
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    use crate::clock::FakeClock;
+    use crate::model::ServiceSnapshot;
+    use crate::process::{FakeProcessControl, FakeProcessInfo};
+    use serde_json::json;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "qioqio-platform-txn-plan-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn service(name: &str, index: usize, device: &str, config: JsonMap) -> ServiceSnapshot {
+        ServiceSnapshot {
+            name: name.to_string(),
+            service_id: format!("svc-{index}"),
+            device: device.to_string(),
+            enabled: true,
+            protocol_enabled: true,
+            config,
+        }
+    }
+
+    #[test]
+    fn select_services_prefers_active_then_configured_then_all() {
+        // active（enabled + device）优先。
+        let snapshot = ProxySnapshot {
+            services: vec![
+                service("Wi-Fi", 0, "en0", JsonMap::new()),
+                service("Ethernet", 1, "en1", JsonMap::new()),
+            ],
+            ..ProxySnapshot::default()
+        };
+        assert_eq!(
+            select_takeover_services(&snapshot),
+            vec!["Wi-Fi".to_string(), "Ethernet".to_string()]
+        );
+
+        // 无 active 设备 → 有持久化 config 的服务。
+        let mut configured = JsonMap::new();
+        configured.insert("HTTPEnable".into(), json!(0));
+        let headless = ProxySnapshot {
+            services: vec![
+                service("Tailscale", 0, "", JsonMap::new()),
+                service("CorpVPN", 1, "", configured),
+            ],
+            ..ProxySnapshot::default()
+        };
+        assert_eq!(
+            select_takeover_services(&headless),
+            vec!["CorpVPN".to_string()]
+        );
+
+        // 全空 → 全部名字兜底。
+        let bare = ProxySnapshot {
+            services: vec![service("USB-LAN", 0, "", JsonMap::new())],
+            ..ProxySnapshot::default()
+        };
+        assert_eq!(select_takeover_services(&bare), vec!["USB-LAN".to_string()]);
+        assert!(select_takeover_services(&ProxySnapshot::default()).is_empty());
+    }
+
+    #[test]
+    fn validate_request_rejects_non_loopback_socks_and_empty_selection() {
+        assert!(matches!(
+            validate_takeover_request("0.0.0.0", false, None, &["Wi-Fi".into()]),
+            Err(PlatformError::NotLoopback(_))
+        ));
+        assert!(matches!(
+            validate_takeover_request(BIND_HOST, false, None, &[]),
+            Err(PlatformError::NoServiceSelected)
+        ));
+        // socks 接管必须带非 0 端口。
+        assert!(matches!(
+            validate_takeover_request(BIND_HOST, true, None, &["Wi-Fi".into()]),
+            Err(PlatformError::SocksNeedsPort)
+        ));
+        assert!(matches!(
+            validate_takeover_request(BIND_HOST, true, Some(0), &["Wi-Fi".into()]),
+            Err(PlatformError::SocksNeedsPort)
+        ));
+        assert!(
+            validate_takeover_request(BIND_HOST, true, Some(18_083), &["Wi-Fi".into()]).is_ok()
+        );
+        assert!(validate_takeover_request("localhost", false, None, &["Wi-Fi".into()]).is_ok());
+    }
+
+    #[test]
+    fn pac_conflict_is_reported_with_source_named() {
+        let snapshot = ProxySnapshot {
+            services: vec![service("Wi-Fi", 0, "en0", JsonMap::new())],
+            ..ProxySnapshot::default()
+        };
+
+        // clean → Ok。
+        assert!(assert_no_pac_conflict(&snapshot, &["Wi-Fi".into()]).is_ok());
+
+        // effective 级 PAC → 拒绝。
+        let mut pac_active = snapshot.clone();
+        pac_active
+            .active
+            .insert("ProxyAutoConfigEnable".into(), json!(1));
+        let err = assert_no_pac_conflict(&pac_active, &["Wi-Fi".into()]).unwrap_err();
+        assert!(matches!(err, PlatformError::PacConflict(_)), "{err}");
+        assert!(err.to_string().contains("effective route"));
+
+        // effective 级 WPAD → 拒绝。
+        let mut wpad_active = snapshot.clone();
+        wpad_active
+            .active
+            .insert("ProxyAutoDiscoveryEnable".into(), json!(1));
+        assert!(assert_no_pac_conflict(&wpad_active, &["Wi-Fi".into()]).is_err());
+
+        // service 级 PAC → 拒绝并点名服务。
+        let mut service_pac = snapshot;
+        let mut config = JsonMap::new();
+        config.insert("ProxyAutoConfigEnable".into(), json!(1));
+        service_pac.services[0].config = config;
+        let err = assert_no_pac_conflict(&service_pac, &["Wi-Fi".into()]).unwrap_err();
+        assert!(
+            err.to_string().contains("\"Wi-Fi\""),
+            "service-level PAC must name the service: {err}"
+        );
+        // 未被选中的服务带 PAC 不阻塞（接管只写被选服务）。
+        let mut config = JsonMap::new();
+        config.insert("ProxyAutoConfigEnable".into(), json!(1));
+        let other_pac = ProxySnapshot {
+            services: vec![
+                service("Ethernet", 1, "en1", config),
+                service("Wi-Fi", 0, "en0", JsonMap::new()),
+            ],
+            ..ProxySnapshot::default()
+        };
+        assert!(
+            assert_no_pac_conflict(&other_pac, &["Wi-Fi".into()]).is_ok(),
+            "PAC on an unselected service must not block takeover"
+        );
+    }
+
+    #[test]
+    fn begin_rejects_plan_without_touching_backend_or_journal() {
+        // begin 的纯校验前置：loopback/socks/服务非空/PAC 全走同一对函数。
+        // 这里用 Fake backend 验证：校验失败时 read_snapshot 都不会被调用
+        // 之外的任何写动词（Fake 的 calls 只记录写 verb）。
+        let dir = temp_dir("plan-begin");
+        let journal_path = dir.join("recovery.json");
+        let backend = Arc::new(crate::fake::FakeSystemProxyBackend::new());
+        let ctx = SystemContext {
+            clock: Arc::new(FakeClock::new(100.0)),
+            process: Arc::new(FakeProcessInfo::new()),
+            control: Arc::new(FakeProcessControl::new()),
+        };
+        let mut tx =
+            SystemProxyTransaction::open(journal_path.clone(), backend.clone(), ctx).unwrap();
+        let mut plan = BeginPlan {
+            expected: ExpectedProxy {
+                host: "10.0.0.1".into(),
+                http_port: 18_080,
+                socks_port: None,
+            },
+            selected_services: vec!["Wi-Fi".into()],
+            ..BeginPlan::default()
+        };
+        assert!(matches!(
+            tx.begin(plan.clone()),
+            Err(PlatformError::NotLoopback(_))
+        ));
+        plan.expected.host = BIND_HOST.to_string();
+        plan.selected_services = Vec::new();
+        assert!(matches!(
+            tx.begin(plan),
+            Err(PlatformError::NoServiceSelected)
+        ));
+        assert!(
+            backend.calls().is_empty(),
+            "no write verbs: {:?}",
+            backend.calls()
+        );
+        assert!(!journal_path.exists(), "journal must not be created");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

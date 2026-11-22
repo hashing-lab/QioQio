@@ -74,5 +74,5 @@ pub use process::{
 pub use recover::{RecoveryOptions, RecoveryReport, owner_alive, recover_journal};
 pub use transaction::{
     ApplyOutcome, BeginPlan, Phase, RestoreOutcome, SystemContext, SystemProxyTransaction,
-    restore_payload,
+    assert_no_pac_conflict, restore_payload, select_takeover_services, validate_takeover_request,
 };

@@ -49,7 +49,7 @@ use crate::settings::SettingsDocument;
 use crate::token;
 
 /// serve 选项。
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ServeOptions {
     /// 测试专用：control/frontend/mitm 绑临时端口（0），真实端口写
     /// `runtime-ports.json`。生产路径绝不允许（端口只来自配置）。
@@ -67,6 +67,26 @@ pub struct ServeOptions {
     pub home_override: Option<std::path::PathBuf>,
     /// 测试注入：SSE 心跳间隔（生产恒 15s）。
     pub sse_heartbeat: Option<Duration>,
+    /// 测试注入：显式 System Proxy backend（预置 active/失败注入用）。
+    /// 缺省时 `test_keychain` 门造内存 Fake；两者都缺 → `None`（生产形状，
+    /// 真实 `ScProxySystemProxyBackend` 本阶段不接线，绝不触碰真实系统）。
+    pub system_proxy_backend: Option<Arc<dyn qioqio_platform::backend::SystemProxyBackend>>,
+}
+
+impl std::fmt::Debug for ServeOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServeOptions")
+            .field("ephemeral_ports", &self.ephemeral_ports)
+            .field("test_keychain", &self.test_keychain)
+            .field("takeover", &self.takeover)
+            .field("log_level", &self.log_level)
+            .field("supervision", &self.supervision)
+            .field("home_override", &self.home_override)
+            .field("sse_heartbeat", &self.sse_heartbeat)
+            .field("system_proxy_backend", &self.system_proxy_backend.is_some())
+            .finish()
+    }
 }
 
 /// 监督参数（冷却 + 预算，避免 crash loop）。
@@ -205,6 +225,9 @@ pub struct DaemonRuntime {
     pub sources: Arc<PolicySources>,
     /// provider 注册表（`/api/providers` 视图）。
     pub providers: Arc<ProviderRegistry>,
+    /// System Proxy 只读视图（`GET /api/proxy/current|backup` 数据源；
+    /// 测试注入 Fake，生产 backend=None → 端点 501）。
+    pub proxy: crate::proxy::SystemProxyView,
     /// config 文档（PATCH /api/config 写）。
     pub config: AsyncRwLock<ConfigDocument>,
     /// settings 文档。
@@ -670,6 +693,19 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
             .with_selection(stores.selection.clone()),
     );
 
+    // System Proxy 只读视图（t-takeover-inject；注入范式同上：显式测试注入
+    // > test_keychain 门造内存 Fake > 生产 None）。真实
+    // ScProxySystemProxyBackend 本阶段不接线——构造本对象绝不触碰
+    // networksetup / scutil / scproxy。
+    let system_proxy_backend: Option<Arc<dyn qioqio_platform::backend::SystemProxyBackend>> =
+        options.system_proxy_backend.clone().or_else(|| {
+            options
+                .test_keychain
+                .then_some(Arc::new(qioqio_platform::FakeSystemProxyBackend::new()) as _)
+        });
+    let proxy =
+        crate::proxy::SystemProxyView::new(system_proxy_backend, paths.recovery_journal_file());
+
     // MITM + Frontend 绑定（任一失败 → control-only 降级 + 诊断，进程存活）。
     let mut health = HealthSnapshot {
         gateway: None,
@@ -738,6 +774,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
             endpoints: stores.endpoints,
         }),
         providers: Arc::clone(&stores.providers),
+        proxy,
         config: AsyncRwLock::new(config),
         settings: AsyncRwLock::new(settings),
         health: Mutex::new(health),

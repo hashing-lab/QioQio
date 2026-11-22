@@ -32,6 +32,9 @@ pub fn test_options(home: &Path) -> ServeOptions {
         supervision: None,
         home_override: Some(home.to_path_buf()),
         sse_heartbeat: Some(Duration::from_millis(300)),
+        // None → supervisor 按 test_keychain 门自动造内存 Fake（绝不触碰
+        // 真实系统代理）；需要预置 active 的用例显式注入。
+        system_proxy_backend: None,
     }
 }
 

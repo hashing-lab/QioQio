@@ -123,6 +123,13 @@ impl Paths {
         self.state_dir.join("runtime-ports.json")
     }
 
+    /// Recovery journal（system proxy 事务的唯一持久化事实源；
+    /// `GET /api/proxy/backup` 只读视图的数据来源）。
+    #[must_use]
+    pub fn recovery_journal_file(&self) -> PathBuf {
+        self.state_dir.join("recovery.json")
+    }
+
     /// 连接元数据事件 JSONL（0600）。
     #[must_use]
     pub fn events_log_file(&self) -> PathBuf {
