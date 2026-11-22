@@ -35,5 +35,10 @@ uuid = { version = "1", features = ["v4"] }
 # leaf 证书有效期（rcgen 依赖 time；0.3.5x 起无 feature 门控，now-1d → +398d）
 time = "0.3"
 
+[dev-dependencies]
+# 回归测试解析 CA/leaf 扩展：2026-11-23 真机 MITM 验证发现缺 CA:TRUE/EKU 的
+# 证书虽能被 rustls 测试信任，但被 OpenSSL/LibreSSL/Node 拒链（error 79）。
+x509-parser = "0.18"
+
 [lints]
 workspace = true

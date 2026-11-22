@@ -20,11 +20,10 @@ pub fn ensure_ca(store: &CaStorePaths) -> Result<LeafCertAuthority> {
     store.ensure_layout()?;
     let key_pair = rcgen::KeyPair::generate()
         .map_err(|err| DaemonError::Other(format!("generate CA key: {err}")))?;
-    let mut params = rcgen::CertificateParams::new(vec!["QioQio Local CA".to_string()])
+    // CA 参数与 gateway 共用（BasicConstraints CA:TRUE + keyCertSign、无 SAN），
+    // 避免 daemon 侧再复制一份后漂移（2026-11-23 真机拒链教训）。
+    let params = LeafCertAuthority::new_ca_params()
         .map_err(|err| DaemonError::Other(format!("CA params: {err}")))?;
-    params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, "QioQio Local CA");
     let cert = params
         .self_signed(&key_pair)
         .map_err(|err| DaemonError::Other(format!("self-sign CA: {err}")))?;

@@ -55,17 +55,35 @@ impl LeafCertAuthority {
     /// 密钥生成/签名失败。
     pub fn generate() -> Result<Self> {
         let ca_key = rcgen::KeyPair::generate().map_err(cert_error)?;
-        let mut params = rcgen::CertificateParams::new(vec!["QioQio Local CA".to_string()])
-            .map_err(cert_error)?;
+        let params = Self::new_ca_params()?;
+        let ca_cert = params.self_signed(&ca_key).map_err(cert_error)?;
+        Self::from_parts(ca_cert.der().clone(), ca_key.serialize_der())
+    }
+
+    /// 构造本地 CA 证书参数（测试 `generate()` 与 daemon `ca init` 共用）。
+    ///
+    /// 链校验要求签发者带 BasicConstraints CA:TRUE 与 keyCertSign（缺两者时
+    /// OpenSSL 报 error 79 invalid CA certificate，Node/curl 全部拒链）；SAN 必须
+    /// 留空——把 CN 当 SAN 写入会产生含空格的非法 DNS 名，SecureTransport/LibreSSL
+    /// 直接以 invalid name syntax 拒绝（2026-11-23 真机 MITM 验证发现）。
+    ///
+    /// # Errors
+    /// 有效期计算失败。
+    pub fn new_ca_params() -> Result<rcgen::CertificateParams> {
+        let mut params = rcgen::CertificateParams::new(Vec::new()).map_err(cert_error)?;
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, "QioQio Local CA");
-        params.not_before = now_offset_utc()
-            .checked_sub(time::Duration::days(1))
-            .unwrap_or_else(now_offset_utc);
-        params.not_after = plus_days(now_offset_utc(), 3650)?;
-        let ca_cert = params.self_signed(&ca_key).map_err(cert_error)?;
-        Self::from_parts(ca_cert.der().clone(), ca_key.serialize_der())
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let now = now_offset_utc();
+        params.not_before = now.checked_sub(time::Duration::days(1)).unwrap_or(now);
+        params.not_after = plus_days(now, 3650)?;
+        Ok(params)
     }
 
     /// 从持久化材料构造（PEM 证书 + PKCS#8 PEM 私钥；daemon 从
@@ -164,6 +182,11 @@ impl LeafCertAuthority {
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, host);
+        // 链校验兼容（真机验证教训）：leaf 需要 CA:FALSE、KeyUsage 与 EKU
+        // serverAuth；缺失时部分客户端（SecureTransport）拒绝握手或拒链。
+        params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         let now = now_offset_utc();
         params.not_before = now.checked_sub(time::Duration::days(1)).unwrap_or(now);
         params.not_after = plus_days(now, 398)?;
@@ -377,11 +400,7 @@ mod tests {
         // 生成 CA 材料（PEM），走与 daemon `ca init` 相同的 install_ca_material
         // 落盘（0600 key / 0644 cert），再用生产加载路径读取。
         let kp = rcgen::KeyPair::generate().unwrap();
-        let mut params =
-            rcgen::CertificateParams::new(vec!["QioQio Local CA".to_string()]).unwrap();
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, "QioQio Local CA");
+        let params = LeafCertAuthority::new_ca_params().unwrap();
         let cert = params.self_signed(&kp).unwrap();
         let audit =
             install_ca_material(&store, cert.pem().as_bytes(), kp.serialize_pem().as_bytes())
@@ -410,5 +429,63 @@ mod tests {
                 .unwrap()
         );
         assert!(pem_block_to_der("nonsense", "PRIVATE KEY").is_err());
+    }
+
+    /// 2026-11-23 真机 MITM 验证回归：rustls 测试直接信任 CA 时放行了
+    /// 缺 BasicConstraints/EKU 的证书，但 OpenSSL（error 79 invalid CA
+    /// certificate）、LibreSSL/SecureTransport（invalid name syntax，SAN 含
+    /// 空格的 CA CN）与 Node 全部拒链。此测试把扩展要求钉死。
+    #[test]
+    fn ca_and_leaf_extensions_satisfy_chain_verification() {
+        use x509_parser::prelude::*;
+
+        let authority = LeafCertAuthority::generate().unwrap();
+        let (_, ca) = parse_x509_certificate(authority.ca_cert_der().as_ref()).unwrap();
+        let mut ca_true = false;
+        let mut key_cert_sign = false;
+        for ext in ca.extensions() {
+            match ext.parsed_extension() {
+                ParsedExtension::BasicConstraints(bc) if bc.ca => ca_true = true,
+                ParsedExtension::KeyUsage(ku) if ku.key_cert_sign() => key_cert_sign = true,
+                ParsedExtension::SubjectAlternativeName(_) => {
+                    panic!("CA 不应携带 SAN（CN 不是合法 DNS 名）")
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            ca_true,
+            "CA 缺 BasicConstraints CA:TRUE（OpenSSL error 79）"
+        );
+        assert!(key_cert_sign, "CA 缺 keyCertSign");
+
+        let certified = authority.leaf_for("api.anthropic.com").unwrap();
+        let leaf_der = certified
+            .cert
+            .first()
+            .expect("leaf chain presents leaf first");
+        let (_, leaf) = parse_x509_certificate(leaf_der.as_ref()).unwrap();
+        let mut san_host = false;
+        let mut ca_false = false;
+        let mut server_auth = false;
+        for ext in leaf.extensions() {
+            match ext.parsed_extension() {
+                ParsedExtension::SubjectAlternativeName(san) => {
+                    assert!(
+                        san.general_names.iter().any(
+                            |g| matches!(g, GeneralName::DNSName(n) if *n == "api.anthropic.com")
+                        ),
+                        "leaf SAN 应为请求 host"
+                    );
+                    san_host = true;
+                }
+                ParsedExtension::BasicConstraints(bc) if !bc.ca => ca_false = true,
+                ParsedExtension::ExtendedKeyUsage(eku) if eku.server_auth => server_auth = true,
+                _ => {}
+            }
+        }
+        assert!(san_host, "leaf 缺 SAN=host");
+        assert!(ca_false, "leaf 缺 BasicConstraints CA:FALSE");
+        assert!(server_auth, "leaf 缺 EKU serverAuth");
     }
 }
