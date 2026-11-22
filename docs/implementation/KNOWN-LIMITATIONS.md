@@ -330,6 +330,18 @@
   - `upstream=auto` 本阶段解析为 **direct**（scproxy helper 未编译，无法读系统代理）；
     解析发生时记 `upstream_auto_resolved_direct` 警告日志 + 诊断事件。显式
     `http://host:port` 与 `none` 原样生效；用户依赖系统代理上网时请显式配置 upstream。
+    **→ 第 8 轮 t-upstream-scutil 消解（2026-11-23，原始记录保留）**：supervisor
+    启动时现在经只读 `scutil --proxy` 解析 `auto`：`HTTPSEnable=1` 且
+    `HTTPSProxy`（裸 IP/hostname）+ `HTTPSPort`（1..=65535）合法 → 解析为显式
+    upstream（gateway 仍只见显式值，数据面绝不隐式读系统代理；另有防环守卫：
+    解析出的端口撞任何 QioQio 服务端口 → 回退 direct，覆盖「接管/恢复窗口内
+    系统代理指着自己 frontend」场景）；PAC 启用 / HTTPS 未启用 / 输出形状非法 /
+    scutil 执行失败 → 保持失败安全回退 direct，`upstream_auto_resolved_direct`
+    警告语义保留（具体原因进 metadata-only detail，无 scutil 原文）。scutil
+    执行点可注入（`ServeOptions.scutil_proxy`；ephemeral 测试路径缺省短路为
+    NoScutilReader），测试全部走注入桩、零真实 scutil 子进程。
+    **真机只读验证 NOT TESTED（所有者执行）**：系统代理指向 127.0.0.1:7890
+    时启动 daemon → 核对 `upstream_auto_resolved` 日志与流量走 7890。
   - `--takeover`（启动期自动接管）已接受但**不执行任何系统代理写入**：记诊断事件后以
     services_only 继续（绝不假装接管）；运行期接管/恢复走
     `POST /api/takeover|proxy/retake|proxy/restore`。

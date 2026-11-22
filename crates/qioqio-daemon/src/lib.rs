@@ -32,6 +32,7 @@ pub mod settings;
 pub mod sse;
 pub mod supervisor;
 pub mod token;
+pub mod upstream_auto;
 
 pub use error::{DaemonError, Result};
 pub use events::{BridgeSink, EventBus, StoredEvent};

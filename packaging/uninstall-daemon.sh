@@ -26,7 +26,14 @@
 # 永远不碰：用户原有证书、Clash/Mihomo 配置、其他代理软件配置、用户文件。
 # 默认（无 --apply）= 全程 dry-run 报告，零写入。
 #
-# 环境变量：QIOQIO_HOME 覆盖数据目录（测试隔离用）。
+# 环境变量：
+#   QIOQIO_HOME              覆盖数据目录（测试隔离用）；
+#   QIOQIO_DAEMON_DIR_OVERRIDE 覆盖 binary 目录（测试隔离用）；
+#   QIOQIO_PYTHON3           覆盖 python3 路径（默认 /usr/bin/python3；仅为测试
+#                            钩子——指向 exit 127 的 stub 即可模拟无 CLT 机器）。
+# 运行时依赖：/usr/bin/curl（macOS 保证项）、sed/grep/awk；python3 仅在
+#   recovery/config/providers JSON 提取处作为主路径，全部带 sed/grep 兜底
+#   （无 python3 全程可完成，见 packaging/README.md「运行时依赖披露」）。
 # 退出码：0 成功；1 环境错误；2 用法错误；3 安全门中止（代理未确认恢复）。
 set -euo pipefail
 
@@ -42,6 +49,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="${QIOQIO_HOME:-$HOME/Library/Application Support/QioQio}"
 STATE_DIR="$APP_DIR/runtime/router/state"
 DAEMON_DIR="${QIOQIO_DAEMON_DIR_OVERRIDE:-$HOME/.local/share/qioqio/bin}"
+# python3 测试钩子：默认仍是 macOS 自带的 /usr/bin/python3（有它=行为与历史版本
+# 完全一致）；下面所有 python3 调用点都带无 python3 的 sed/grep 兜底。
+PYTHON3_BIN="${QIOQIO_PYTHON3:-/usr/bin/python3}"
 # 系统代理若指向这些契约端口，视为「指向本应用」（唯一来源 qioqio-contract::ports）
 QIOQIO_PORTS="18080 18081 18082"
 
@@ -61,6 +71,19 @@ done
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 warn() { echo "WARN: $*" >&2; }
+
+# —— 无 python3 时的兜底字段提取（机器写 JSON；daemon 侧 to_string_pretty / ——
+# —— journal to_vec_pretty，每字段独占一行；compact 单行同样匹配）——
+# 提取首个 "key": "value" 的字符串值；无匹配输出空（调用方走保守分支）。
+json_str_field() {
+  [[ -f "$1" ]] || return 0
+  sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" 2>/dev/null | head -n 1
+}
+# 提取首个 "key": <digits> 的数值；无匹配输出空。
+json_num_field() {
+  [[ -f "$1" ]] || return 0
+  sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | head -n 1
+}
 
 # 读取启用中的系统代理 host:port 组合（scutil 元数据，只读）。
 # 输出行形如 "HTTP 127.0.0.1:18080"。
@@ -96,15 +119,20 @@ points_at_qioqio() {
 journal_is_open() {
   local journal="$STATE_DIR/recovery.json"
   [[ -f "$journal" ]] || return 1
-  local phase
-  phase="$(/usr/bin/python3 -I -c "
+  local phase=""
+  # 主路径 python3（语义与历史版本一致）；调用失败（无 CLT = 无 python3）时
+  # 走 sed 兜底：同样只认机器写格式里的首个 "phase" 行；提取不到 = 空 = 保守
+  # 判 open（与 python 缺失时的历史降级方向一致，只会中止、绝不误删）。
+  if ! phase="$("$PYTHON3_BIN" -I -c "
 import json,sys
 try:
     doc = json.load(open(sys.argv[1]))
     print(str(doc.get('phase', '')))
 except Exception:
     print('__unparseable__')
-" "$journal" 2>/dev/null)"
+" "$journal" 2>/dev/null)"; then
+    phase="$(json_str_field "$journal" phase)"
+  fi
   case "$phase" in
     restored|failed|external_change) return 1 ;;  # 终态：无需恢复
     "") return 0 ;;                                # 无 phase 字段 = 保守视为打开
@@ -116,28 +144,29 @@ except Exception:
 shutdown_via_api() {
   local token_file="$STATE_DIR/control-api-token" port token
   [[ -f "$token_file" ]] || return 1
-  port="$(/usr/bin/python3 -I -c "
+  # 端口提取：主路径 python3（解析不到回落 18082，与历史一致）；无 python3 时
+  # sed 兜底（同样回落 18082）；两者都失败才放弃优雅停止（调用方 || true 继续）。
+  port=""
+  if ! port="$("$PYTHON3_BIN" -I -c "
 import json,sys
 try:
     print(json.load(open(sys.argv[1])).get('ports', {}).get('control') or 18082)
 except Exception:
     print(18082)
-" "$APP_DIR/config.json" 2>/dev/null)" || return 1
+" "$APP_DIR/config.json" 2>/dev/null)"; then
+    port="$(json_num_field "$APP_DIR/config.json" control)"
+    [[ -n "$port" ]] || port=18082
+  fi
   token="$(head -c 256 "$token_file" 2>/dev/null)" || return 1
-  /usr/bin/python3 -I - "$port" "$token" <<'PY'
-import sys, urllib.request
-port, token = sys.argv[1], sys.argv[2]
-req = urllib.request.Request(
-    f"http://127.0.0.1:{port}/api/shutdown",
-    data=b"{}", method="POST",
-    headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-try:
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        print("graceful shutdown via Control API:", resp.status)
-except Exception as exc:
-    print("shutdown via Control API failed (daemon may be down):", exc)
-    raise SystemExit(1)
-PY
+  # POST 用 /usr/bin/curl（macOS 保证项，无 CLT 机器也在；替代 urllib 后本函数
+  # 不再依赖 python3）。失败只回元数据行，不回显 token。
+  if ! /usr/bin/curl --max-time 15 -fsS -o /dev/null \
+      -w 'graceful shutdown via Control API: %{http_code}\n' \
+      -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+      --data '{}' "http://127.0.0.1:${port}/api/shutdown"; then
+    echo "shutdown via Control API failed (daemon may be down)" >&2
+    return 1
+  fi
 }
 
 echo "== uninstall plan: $LABEL (Rust daemon) =="
@@ -247,16 +276,25 @@ if [[ "$REMOVE_SHIMS" -eq 1 ]]; then
       if [[ "$APPLY" -eq 1 ]]; then
         backup="$rc.qioqio-backup-$(date +%Y%m%d-%H%M%S)"
         cp -p "$rc" "$backup"
-        /usr/bin/python3 -I - "$rc" "$SHIM_MARKER_BEGIN" "$SHIM_MARKER_END" <<'PY'
-import sys
-path, begin, end = sys.argv[1], sys.argv[2], sys.argv[3]
-text = open(path, encoding="utf-8").read()
-if begin in text:
-    head, rest = text.split(begin, 1)
-    _, tail = rest.split(end, 1)
-    open(path, "w", encoding="utf-8").write(head + tail)
-    print(f"   removed PATH block from {path} (backup saved beforehand)")
-PY
+        # sed 定界删块（替代原 python3 改写；写入方 render_path_block 保证
+        # marker 独立成行，行锚定 range delete 与其字符串切分等价）。
+        # marker 无 sed 元字符（仅 #、空格、<、>）；begin 在而 end 缺失时保留
+        # 原文件只告警——绝不半删，也绝不让 set -e 在已备份后中止整个清理。
+        if grep -q "$SHIM_MARKER_END" "$rc"; then
+          tmp_rc="$rc.qioqio-tmp-$$"
+          # 写回走 cat >（穿透 symlink，保持软链/mode 与原 python open("w") 语义
+          # 一致；失败时 rc 可能被截断，但 backup 就在旁边可手工恢复）。
+          if sed "/^${SHIM_MARKER_BEGIN}\$/,/^${SHIM_MARKER_END}\$/d" "$rc" > "$tmp_rc" \
+            && cat "$tmp_rc" > "$rc"; then
+            rm -f "$tmp_rc"
+            echo "   removed PATH block from $rc (backup saved beforehand)"
+          else
+            rm -f "$tmp_rc"
+            warn "failed to rewrite $rc; PATH block kept (backup: $backup)"
+          fi
+        else
+          warn "$rc has begin marker without end marker; PATH block kept (backup: $backup)"
+        fi
       else
         echo "   would remove PATH block from $rc (backup first)"
       fi
@@ -288,15 +326,34 @@ if [[ "$REMOVE_KEYS" -eq 1 ]]; then
   echo "-- Provider Keys in Keychain (service QioQio.ProviderKeys) --"
   PROVIDERS_JSON="$APP_DIR/config/providers.json"
   if [[ -f "$PROVIDERS_JSON" ]]; then
-    ids="$(/usr/bin/python3 -I -c "
+    # 主路径 python3：支持两种文档形状——dict（早期手写/旧测试夹具）与数组
+    # （archive providers.py 与 Rust ProviderRegistry 两个真实写入方都是数组，
+    #   原实现 .keys() 对数组抛异常 → 恒空列 → keychain 清理静默无效）。
+    ids=""
+    if ! ids="$("$PYTHON3_BIN" -I -c "
 import json,sys
 try:
     doc = json.load(open(sys.argv[1]))
-    print(' '.join(doc.get('providers', {}).keys()))
+    provs = doc.get('providers', {})
+    if isinstance(provs, dict):
+        ids = [str(k) for k in provs.keys()]
+    elif isinstance(provs, list):
+        ids = [str(p.get('id')) for p in provs
+               if isinstance(p, dict) and p.get('id') is not None]
+    else:
+        ids = []
+    print(' '.join(ids))
 except Exception as exc:
     print('', end='')
     print('could not parse providers.json: %s' % exc, file=sys.stderr)
-" "$PROVIDERS_JSON" 2>/dev/null || true)"
+" "$PROVIDERS_JSON" 2>/dev/null)"; then
+      # 无 python3 兜底：逐行提取数组形状的 "id": "..."（两代写入方一致）。
+      ids="$(grep -o '"id"[[:space:]]*:[[:space:]]*"[^"]*"' "$PROVIDERS_JSON" 2>/dev/null \
+        | sed 's/.*:[[:space:]]*"//; s/"$//' | tr '\n' ' ')" || ids=""
+      if [[ -z "$ids" && -s "$PROVIDERS_JSON" ]]; then
+        warn "providers.json 无法无 python3 解析；Keychain 条目全部保留"
+      fi
+    fi
     for id in $ids; do
       if [[ "$APPLY" -eq 1 ]]; then
         security delete-generic-password -s "QioQio.ProviderKeys" -a "$id" >/dev/null 2>&1 \

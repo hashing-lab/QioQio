@@ -9,7 +9,8 @@
 //! 4. 策略平面（rules/endpoints/policy/providers/models；缺失 → 内置默认，
 //!    损坏 → 记诊断后用内置默认，绝不引入第二套决策器）；
 //! 5. CA ensure（缺失本地生成，0600，不自动信任）；
-//! 6. upstream 解析（auto 本阶段如实降级 Direct + 诊断）；
+//! 6. upstream 解析（auto → 只读 `scutil --proxy` 解析为显式值；失败安全
+//!    回退 Direct + 诊断，t-upstream-scutil）；
 //! 7. Control API 监听（先起：gateway bind 失败也能暴露诊断）；
 //! 8. MITM → Frontend（真实端口写回 service config 副本防环）；
 //! 9. 监督任务（探测 + 冷却/预算重启；ephemeral 测试模式禁用）。
@@ -24,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use qioqio_contract::{HealthState, IngressMode, RuntimePhase, UpstreamSpec};
+use qioqio_contract::{HealthState, IngressMode, PortViolation, RuntimePhase, UpstreamSpec};
 use qioqio_core::LogLevel;
 use qioqio_gateway::config::{GatewayConfig, Limits, Timeouts, UpstreamRoute};
 use qioqio_gateway::events::EventSink;
@@ -49,6 +50,9 @@ use crate::paths::{Paths, write_private_atomic};
 use crate::requests::{FlowBridge, RequestStore};
 use crate::settings::SettingsDocument;
 use crate::token;
+use crate::upstream_auto::{
+    AutoUpstreamReject, NoScutilReader, RealScutilProxyReader, ScutilProxyReader,
+};
 
 /// serve 选项。
 #[derive(Clone, Default)]
@@ -80,6 +84,11 @@ pub struct ServeOptions {
     /// FakeProcessControl 字面量，platform lib.rs 导出）。缺省
     /// `SystemContext::real()`——只读 `ps`，绝不写系统；测试恒注入 fake。
     pub system_proxy_context: Option<qioqio_platform::SystemContext>,
+    /// 测试注入：`scutil --proxy` 只读输出源（t-upstream-scutil）。缺省时
+    /// ephemeral 测试路径**绝不 spawn 真实 scutil**（短路为
+    /// `NoScutilReader`，auto 如实回退 direct）；生产路径 spawn 只读
+    /// `scutil --proxy`（参数数组无 shell、无 stdin、5s 超时）。
+    pub scutil_proxy: Option<Arc<dyn ScutilProxyReader>>,
 }
 
 impl std::fmt::Debug for ServeOptions {
@@ -95,6 +104,7 @@ impl std::fmt::Debug for ServeOptions {
             .field("sse_heartbeat", &self.sse_heartbeat)
             .field("system_proxy_backend", &self.system_proxy_backend.is_some())
             .field("system_proxy_context", &self.system_proxy_context)
+            .field("scutil_proxy", &self.scutil_proxy.is_some())
             .finish()
     }
 }
@@ -867,6 +877,73 @@ pub fn derive_timeouts(timeout_secs: u32) -> Timeouts {
     }
 }
 
+/// auto 回退告警事件名（t-upstream-scutil 前既有语义保留：改动即诊断面
+/// 契约变更，需同步 UI/文档）。
+const UPSTREAM_AUTO_DIRECT_EVENT: &str = "upstream_auto_resolved_direct";
+
+/// upstream 解析决策（纯决策；日志/诊断副作用只由
+/// [`warn_upstream_auto_direct`] 承担，单测可直接断言）。
+#[derive(Debug)]
+enum UpstreamResolution {
+    /// 配置或 auto 解析成功得到的显式路由。
+    Resolved(UpstreamRoute),
+    /// `auto` 解析失败/被拒 → 安全回退 Direct（携带 metadata-only 原因）。
+    FallbackDirect(AutoUpstreamReject),
+}
+
+/// 已解析的配置 upstream spec → 路由；`auto` 经注入的只读 scutil reader
+/// 解析为显式值（t-upstream-scutil）。
+///
+/// 失败面（读取失败 / PAC / 未启用 / 形状非法 / 端口越界 / 撞服务端口）
+/// 一律 [`UpstreamResolution::FallbackDirect`]（调用方记
+/// `upstream_auto_resolved_direct` 警告 + 诊断后回退 Direct，绝不猜）；
+/// 只有非 auto 配置的形状错误才 `Err`（启动失败，与既有语义一致）。
+fn decide_upstream(
+    spec: &UpstreamSpec,
+    reader: &dyn ScutilProxyReader,
+    service_ports: &[u16],
+) -> std::result::Result<UpstreamResolution, PortViolation> {
+    match spec {
+        UpstreamSpec::Auto => match crate::upstream_auto::resolve_auto_upstream(reader) {
+            // 防代理环：解析出的 upstream 不得撞任何 QioQio 服务端口——
+            // 接管/恢复窗口内系统代理指向自己 frontend（127.0.0.1:18080）
+            // 是真实场景，把「自己」当 upstream 会成环（另见 gateway
+            // `upstream_conflict` 对显式配置的同类防线）。
+            Ok(resolved @ UpstreamSpec::Explicit { port, .. }) if service_ports.contains(&port) => {
+                Ok(UpstreamResolution::FallbackDirect(
+                    AutoUpstreamReject::SelfLoop(port),
+                ))
+            }
+            Ok(resolved) => {
+                UpstreamRoute::from_resolved(&resolved).map(UpstreamResolution::Resolved)
+            }
+            Err(reject) => Ok(UpstreamResolution::FallbackDirect(reject)),
+        },
+        resolved => UpstreamRoute::from_resolved(resolved).map(UpstreamResolution::Resolved),
+    }
+}
+
+/// auto 回退告警：`upstream_auto_resolved_direct` 警告日志 + Warn 诊断
+/// （metadata-only：原因串只含键名/端口/截断 host，无 scutil 原文）。
+fn warn_upstream_auto_direct(
+    logger: &Logger,
+    diagnostics: &DiagnosticStore,
+    reject: &AutoUpstreamReject,
+) {
+    let reason = reject.reason();
+    logger.warn(
+        UPSTREAM_AUTO_DIRECT_EVENT,
+        serde_json::json!({ "reason": reason }),
+    );
+    diagnostics.push(
+        qioqio_contract::DiagnosticLevel::Warn,
+        qioqio_contract::DiagnosticKind::Incident,
+        "upstream=auto resolved to direct",
+        Some(reason),
+        Some(qioqio_contract::DiagnosticComponent::Upstream),
+    );
+}
+
 /// 启动运行时（组装 + 绑定全部监听；不进入主循环）。
 ///
 /// # Errors
@@ -936,26 +1013,34 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         }
     };
 
-    // upstream 解析（supervisor 侧；auto 本阶段如实降级 Direct）。
+    // upstream 解析（supervisor 侧；auto → 只读 scutil 解析，失败安全回退
+    // Direct，t-upstream-scutil）。scutil 执行点可注入：显式注入桩 > ephemeral
+    // 测试路径短路（绝不 spawn 真实 scutil）> 生产只读 `scutil --proxy`。
+    let scutil_reader: Arc<dyn ScutilProxyReader> = match options.scutil_proxy.clone() {
+        Some(reader) => reader,
+        None if options.ephemeral_ports => Arc::new(NoScutilReader),
+        None => Arc::new(RealScutilProxyReader::new()),
+    };
     let upstream_route = match config.ports.parse_upstream() {
-        Ok(UpstreamSpec::Auto) => {
-            logger.warn(
-                "upstream_auto_resolved_direct",
-                serde_json::json!({"reason": "system proxy read (scproxy helper) not available in this stage"}),
-            );
-            diagnostics.push(
-                qioqio_contract::DiagnosticLevel::Warn,
-                qioqio_contract::DiagnosticKind::Incident,
-                "upstream=auto resolved to direct (system proxy read unavailable)",
-                None,
-                Some(qioqio_contract::DiagnosticComponent::Upstream),
-            );
-            UpstreamRoute::Direct
+        Ok(spec) => {
+            match decide_upstream(&spec, scutil_reader.as_ref(), &config.ports.service_ports()) {
+                Ok(UpstreamResolution::Resolved(route)) => {
+                    if matches!(spec, UpstreamSpec::Auto) {
+                        // host:port 经 UpstreamRoute::display（无凭据语义）。
+                        logger.info(
+                            "upstream_auto_resolved",
+                            serde_json::json!({ "upstream": route.display() }),
+                        );
+                    }
+                    route
+                }
+                Ok(UpstreamResolution::FallbackDirect(reject)) => {
+                    warn_upstream_auto_direct(&logger, &diagnostics, &reject);
+                    UpstreamRoute::Direct
+                }
+                Err(violation) => return Err(DaemonError::PortViolation(violation)),
+            }
         }
-        Ok(spec) => match UpstreamRoute::from_resolved(&spec) {
-            Ok(route) => route,
-            Err(violation) => return Err(DaemonError::PortViolation(violation)),
-        },
         Err(violation) => return Err(DaemonError::Ports(vec![violation])),
     };
 
@@ -1517,5 +1602,180 @@ mod tests {
             derive_timeouts(45).upstream_connect,
             Duration::from_secs(10)
         );
+    }
+
+    // -- t-upstream-scutil：auto 解析决策 + 告警语义 ------------------------------
+
+    /// 注入桩：固定输出/错误（绝不 spawn 真实 scutil）。
+    struct FixedReader(std::result::Result<String, AutoUpstreamReject>);
+
+    impl crate::upstream_auto::ScutilProxyReader for FixedReader {
+        fn proxy_output(&self) -> std::result::Result<String, AutoUpstreamReject> {
+            self.0.clone()
+        }
+    }
+
+    /// 拒绝被调用的桩：非 auto 配置绝不触 scutil。
+    struct PanicReader;
+
+    impl crate::upstream_auto::ScutilProxyReader for PanicReader {
+        fn proxy_output(&self) -> std::result::Result<String, AutoUpstreamReject> {
+            panic!("explicit/none upstream must never read scutil");
+        }
+    }
+
+    fn default_service_ports() -> Vec<u16> {
+        qioqio_contract::PortsConfig::default()
+            .service_ports()
+            .to_vec()
+    }
+
+    fn scutil_https_on(host: &str, port: &str) -> String {
+        format!("HTTPSEnable : 1\nHTTPSProxy : {host}\nHTTPSPort : {port}\n")
+    }
+
+    #[test]
+    fn auto_resolves_to_explicit_http_with_injected_stub() {
+        let decision = decide_upstream(
+            &UpstreamSpec::Auto,
+            &FixedReader(Ok(scutil_https_on("127.0.0.1", "7890"))),
+            &default_service_ports(),
+        )
+        .expect("stub output must resolve");
+        match decision {
+            UpstreamResolution::Resolved(UpstreamRoute::Http { host, port }) => {
+                assert_eq!(host, "127.0.0.1");
+                assert_eq!(port, 7890);
+            }
+            other => panic!("expected Resolved(Http), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auto_fallbacks_keep_direct_and_warn_semantics() {
+        // 验收②：空输出 / HTTPSEnable=0 / PAC=1 / 格式异常 / 端口越界
+        // → FallbackDirect，且 `upstream_auto_resolved_direct` 告警语义保留。
+        let cases: [(&str, &str); 5] = [
+            ("", "empty output"),
+            (
+                "HTTPSEnable : 0\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 7890\n",
+                "HTTPSEnable=0",
+            ),
+            (
+                "HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 7890\nProxyAutoConfigEnable : 1\n",
+                "PAC enabled",
+            ),
+            (
+                "HTTPSEnable : 1\nHTTPSProxy : http://1.2.3.4\nHTTPSPort : 7890\n",
+                "malformed host",
+            ),
+            (
+                "HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 70000\n",
+                "port out of range",
+            ),
+        ];
+        for (output, tag) in cases {
+            let logger = Logger::new(LogLevel::Debug, "");
+            let diagnostics = DiagnosticStore::new();
+            let decision = decide_upstream(
+                &UpstreamSpec::Auto,
+                &FixedReader(Ok(output.to_string())),
+                &default_service_ports(),
+            )
+            .expect("fallback decisions are Ok, never Err");
+            let UpstreamResolution::FallbackDirect(reject) = decision else {
+                panic!("[{tag}] expected FallbackDirect");
+            };
+            // 回退路由由调用点写死 Direct（upstream_route == UpstreamRoute::Direct）。
+            // 这里验证告警语义：事件名保留 + Warn 诊断（Incident/Upstream/detail）。
+            assert_eq!(UPSTREAM_AUTO_DIRECT_EVENT, "upstream_auto_resolved_direct");
+            warn_upstream_auto_direct(&logger, &diagnostics, &reject);
+            let events = diagnostics.query(10, Some(qioqio_contract::DiagnosticLevel::Warn));
+            assert_eq!(events.len(), 1, "[{tag}] exactly one warn diagnostic");
+            assert!(
+                events[0].title.contains("resolved to direct"),
+                "[{tag}] title: {}",
+                events[0].title
+            );
+            assert_eq!(
+                events[0].component,
+                Some(qioqio_contract::DiagnosticComponent::Upstream),
+                "[{tag}]"
+            );
+            assert_eq!(
+                events[0].detail.as_deref(),
+                Some(reject.reason().as_str()),
+                "[{tag}] detail must carry the metadata-only reason"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_scutil_spawn_failure_falls_back_direct() {
+        let decision = decide_upstream(
+            &UpstreamSpec::Auto,
+            &FixedReader(Err(AutoUpstreamReject::ScutilFailed(
+                "exit 1: boom".to_string(),
+            ))),
+            &default_service_ports(),
+        )
+        .expect("read failure must be a fallback, not a startup error");
+        assert!(matches!(
+            decision,
+            UpstreamResolution::FallbackDirect(AutoUpstreamReject::ScutilFailed(_))
+        ));
+    }
+
+    #[test]
+    fn auto_resolved_self_loop_port_falls_back_direct() {
+        // 系统代理指着自己 frontend（接管/恢复窗口真实场景）→ 防环回退。
+        let output = scutil_https_on("127.0.0.1", "18080");
+        let decision = decide_upstream(
+            &UpstreamSpec::Auto,
+            &FixedReader(Ok(output)),
+            &default_service_ports(),
+        )
+        .expect("self-loop must be a fallback, not a startup error");
+        assert!(matches!(
+            decision,
+            UpstreamResolution::FallbackDirect(AutoUpstreamReject::SelfLoop(18_080))
+        ));
+    }
+
+    #[test]
+    fn explicit_and_none_configs_bypass_scutil() {
+        // 显式 http://host:port / none 原样生效，绝不触 scutil（PanicReader）。
+        let explicit = qioqio_contract::parse_upstream_str("http://127.0.0.1:7890").unwrap();
+        let decision = decide_upstream(&explicit, &PanicReader, &default_service_ports())
+            .expect("explicit passthrough");
+        match decision {
+            UpstreamResolution::Resolved(UpstreamRoute::Http { port, .. }) => {
+                assert_eq!(port, 7890);
+            }
+            other => panic!("expected Resolved(Http), got {other:?}"),
+        }
+        let none = qioqio_contract::parse_upstream_str("none").unwrap();
+        let decision =
+            decide_upstream(&none, &PanicReader, &default_service_ports()).expect("none");
+        assert!(matches!(
+            decision,
+            UpstreamResolution::Resolved(UpstreamRoute::Direct)
+        ));
+    }
+
+    #[test]
+    fn no_reader_injection_is_unavailable_fallback() {
+        // ephemeral 测试路径缺省形状：NoScutilReader → Unavailable 回退
+        // （证明测试路径零真实 scutil）。
+        let decision = decide_upstream(
+            &UpstreamSpec::Auto,
+            &NoScutilReader,
+            &default_service_ports(),
+        )
+        .expect("unavailable must be a fallback");
+        assert!(matches!(
+            decision,
+            UpstreamResolution::FallbackDirect(AutoUpstreamReject::Unavailable)
+        ));
     }
 }

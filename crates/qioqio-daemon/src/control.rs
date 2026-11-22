@@ -2429,9 +2429,15 @@ async fn check_upstream(rt: &Arc<DaemonRuntime>) -> DiagnosticsCheckResult {
             id: "upstream".to_string(),
             ok: false,
             level: DiagnosticLevel::Warn,
-            title: "upstream=auto resolved to direct (system proxy read unavailable in this stage)"
+            // t-upstream-scutil 后本检查仍是 config 级（不重复执行 scutil）：
+            // 启动期已由 supervisor 经只读 scutil 解析，回退时留有
+            // `upstream_auto_resolved_direct` 诊断；这里如实指路而非谎报。
+            title: "upstream=auto resolved at startup (read-only scutil; failures fall back to direct)"
                 .to_string(),
-            detail: None,
+            detail: Some(
+                "config-level check; the actual startup outcome is in the upstream_auto_resolved_direct diagnostic when a fallback happened"
+                    .to_string(),
+            ),
         },
         Ok(UpstreamSpec::Direct) => DiagnosticsCheckResult {
             id: "upstream".to_string(),
