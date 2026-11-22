@@ -15,6 +15,7 @@
 //! 9. 监督任务（探测 + 冷却/预算重启；ephemeral 测试模式禁用）。
 //!
 //! Tauri 不参与本进程生命周期（plan §5.2）；SIGTERM/SIGINT → 优雅退出。
+//! 启动期 journal 恢复已接线（t-takeover-restore ④，`startup_recover`）；
 //! `--takeover`（启动期自动接管）仍未接线：如实记诊断并以 services_only
 //! 继续；正式接管只走 `POST /api/takeover`（control.rs，Fake/显式注入
 //! backend 全链），关机时对槽内事务先 `begin_stop → restore` 再停监听。
@@ -57,9 +58,11 @@ pub struct ServeOptions {
     pub ephemeral_ports: bool,
     /// 测试专用：Keychain 用内存 fake（隔离，绝不触碰真实钥匙串）。
     pub test_keychain: bool,
-    /// 显式 takeover 请求（启动期自动接管属 t-takeover-restore ④，本阶段
-    /// 仍未接线 → 记诊断，以 services_only 继续运行，绝不假装接管；
-    /// 运行期接管走 `POST /api/takeover`，见 control.rs）。
+    /// 显式 takeover 请求（启动期自动接管仍未接线 → 记诊断，以 services_only
+    /// 继续运行，绝不假装接管；启动期 stale journal 恢复已随
+    /// t-takeover-restore ④ 接线，见 `startup_recover`；运行期接管/恢复走
+    /// `POST /api/takeover|proxy/restore|proxy/retake|proxy/conflict/resolve`，
+    /// 见 control.rs）。
     pub takeover: bool,
     /// 覆盖日志级别（缺省用 config.log_level）。
     pub log_level: Option<LogLevel>,
@@ -241,6 +244,9 @@ pub struct DaemonRuntime {
     /// 事务系统上下文（时钟/进程身份/进程控制；测试注入 fake，生产
     /// `SystemContext::real()` 只读 ps）。
     pub system_proxy_context: qioqio_platform::SystemContext,
+    /// recovery 事件（t-takeover-restore ④：启动期恢复与 restore/retake/
+    /// conflict resolve 的结果；`GET /api/recovery` events 来源）。
+    pub recovery_events: Mutex<Vec<qioqio_contract::RecoveryEvent>>,
     /// config 文档（PATCH /api/config 写）。
     pub config: AsyncRwLock<ConfigDocument>,
     /// settings 文档。
@@ -452,6 +458,172 @@ async fn shutdown_restore(runtime: &Arc<DaemonRuntime>) {
     }
 }
 
+/// 启动期 journal 恢复（t-takeover-restore ④；NET-3，recovery.py
+/// `_recover_self_proxy_loop` 的 v2 对应物）。
+///
+/// - 只读预检先走：无 journal / 终态 → 零动作（绝不创建锁文件、绝不写盘）；
+/// - journal 损坏 → 诊断（journal 原样保留，绝不静默删除——fail-safe）；
+/// - backend 未接线（生产本阶段形状）→ 只记诊断，绝不假装恢复；
+/// - 未终态且 backend 可用 → [`qioqio_platform::recover_journal`]
+///   （`force=false`：owner 存活时绝不抢——单实例 flock 已排除本进程，
+///   owner 存活即另一实例 / CLI 仍持有）；
+/// - 慢路径在 `spawn_blocking`（journal I/O + 可能的 children SIGTERM）；
+/// - 结果全部落 metadata-only 日志 + 诊断 + recovery 事件
+///   （`GET /api/recovery` 的 events）。绝不记录代理配置内容。
+async fn startup_recover(
+    runtime: &Arc<DaemonRuntime>,
+    backend: Option<Arc<dyn qioqio_platform::backend::SystemProxyBackend>>,
+) {
+    let journal = qioqio_platform::RecoveryJournal::new(runtime.proxy.journal_path().to_owned());
+    let now = runtime.system_proxy_context.clock.now();
+    let payload = match journal.load(now) {
+        Ok(Some(payload)) => payload,
+        Ok(None) => return,
+        Err(err) => {
+            runtime.diagnostics.push(
+                qioqio_contract::DiagnosticLevel::Error,
+                qioqio_contract::DiagnosticKind::Incident,
+                "recovery journal unreadable at startup; left untouched (fail-safe)",
+                Some(err.to_string()),
+                Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+            );
+            runtime.logger.error(
+                "startup_recovery_journal_unreadable",
+                serde_json::json!({"error": err.to_string()}),
+            );
+            return;
+        }
+    };
+    if payload.is_terminal() {
+        return;
+    }
+    let Some(backend) = backend else {
+        runtime.diagnostics.push(
+            qioqio_contract::DiagnosticLevel::Warn,
+            qioqio_contract::DiagnosticKind::Incident,
+            "non-terminal recovery journal left; system proxy backend is not wired in this stage",
+            Some(format!(
+                "phase={} owner_pid={}",
+                payload.phase, payload.owner.pid
+            )),
+            Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+        );
+        runtime.record_recovery_event(
+            &payload.phase,
+            "backend not wired; recovery deferred".into(),
+        );
+        return;
+    };
+    let phase_before = payload.phase.clone();
+    let ctx = runtime.system_proxy_context.clone();
+    let joined = {
+        let journal = journal.clone();
+        tokio::task::spawn_blocking(move || {
+            qioqio_platform::recover_journal(
+                &journal,
+                backend,
+                &ctx,
+                qioqio_platform::RecoveryOptions::default(),
+            )
+        })
+        .await
+    };
+    let report = match joined {
+        Ok(Ok(report)) => report,
+        Ok(Err(err)) => {
+            runtime.diagnostics.push(
+                qioqio_contract::DiagnosticLevel::Error,
+                qioqio_contract::DiagnosticKind::Incident,
+                "startup recovery failed; journal left as-is",
+                Some(err.to_string()),
+                Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+            );
+            runtime.record_recovery_event(&phase_before, format!("recover_journal error: {err}"));
+            return;
+        }
+        Err(join_error) => {
+            runtime.diagnostics.push(
+                qioqio_contract::DiagnosticLevel::Error,
+                qioqio_contract::DiagnosticKind::Incident,
+                "startup recovery task failed; journal state unknown",
+                Some(join_error.to_string()),
+                Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+            );
+            runtime.record_recovery_event(
+                &phase_before,
+                format!("recovery task failed: {join_error}"),
+            );
+            return;
+        }
+    };
+    // journal 的当前 phase（恢复动作可能已把它推进到终态；load 失败如实回退）。
+    let phase_after = journal
+        .load(runtime.system_proxy_context.clock.now())
+        .ok()
+        .flatten()
+        .map(|payload| payload.phase)
+        .unwrap_or_else(|| phase_before.clone());
+    runtime.record_recovery_event(
+        &phase_after,
+        format!(
+            "startup recovery: reason={} restored={} external_change={} errors={}",
+            report.reason,
+            report.restored_services.len(),
+            report.external_change,
+            report.errors.len(),
+        ),
+    );
+    runtime.logger.info(
+        "startup_recovery",
+        serde_json::json!({
+            "recovered": report.recovered,
+            "reason": report.reason,
+            "externalChange": report.external_change,
+            "restoredServices": report.restored_services.len(),
+            "terminatedChildren": report.terminated_children.len(),
+            "errors": report.errors.len(),
+        }),
+    );
+    if report.recovered {
+        runtime.diagnostics.push(
+            qioqio_contract::DiagnosticLevel::Ok,
+            qioqio_contract::DiagnosticKind::Repair,
+            "stale system proxy recovered at startup",
+            Some(format!(
+                "services={} reason={}",
+                report.restored_services.len(),
+                report.reason
+            )),
+            Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+        );
+    } else if report.external_change {
+        runtime.diagnostics.push(
+            qioqio_contract::DiagnosticLevel::Warn,
+            qioqio_contract::DiagnosticKind::Incident,
+            "startup recovery yielded to an externally modified system proxy; \
+             resolve via /api/proxy/conflict/resolve",
+            Some(format!(
+                "services changed; see /api/recovery (reason={})",
+                report.reason
+            )),
+            Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+        );
+    } else if report.reason == "restore_failed" {
+        let detail = if report.errors.is_empty() {
+            "verification failed; journal phase=failed".to_string()
+        } else {
+            format!("errors: {}", report.errors.join("; "))
+        };
+        runtime.diagnostics.push(
+            qioqio_contract::DiagnosticLevel::Error,
+            qioqio_contract::DiagnosticKind::Incident,
+            "startup recovery could not restore the system proxy",
+            Some(detail),
+            Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+        );
+    }
+}
+
 impl DaemonRuntime {
     /// 请求优雅关机（幂等）。
     pub fn request_shutdown(&self) {
@@ -493,6 +665,32 @@ impl DaemonRuntime {
             qioqio_contract::RuntimeEventScope::System,
             serde_json::json!({"phase": phase}),
         );
+    }
+
+    /// 追加一条 recovery 事件（`GET /api/recovery` 的 events；上限 64，丢最旧）。
+    /// `phase` 为 journal phase 词表（未知词跳过——绝不编造 phase）。
+    pub fn record_recovery_event(&self, phase: &str, detail: String) {
+        let Ok(parsed) = serde_json::from_value::<qioqio_contract::RecoveryPhase>(
+            serde_json::Value::String(phase.to_string()),
+        ) else {
+            return;
+        };
+        let mut events = self
+            .recovery_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = format!("rec-{}", events.len() + 1);
+        events.push(qioqio_contract::RecoveryEvent {
+            id,
+            at: crate::events::now_unix_ms(),
+            phase: parsed,
+            journal_path: self.proxy.journal_path().display().to_string(),
+            detail: Some(detail),
+        });
+        if events.len() > 64 {
+            let excess = events.len() - 64;
+            events.drain(..excess);
+        }
     }
 
     /// FlowSink 桥（测试/CLI 注入 FlowRecord 用；与 MITM 同一管线）。
@@ -645,6 +843,30 @@ fn load_policy_stores(
     }
 }
 
+/// settings.timeout（秒，默认 30）→ gateway `Timeouts` 派生（t-settings-wire）。
+///
+/// 映射语义（如实约束，另见 KNOWN-LIMITATIONS §10）：
+/// - `settings.timeout` 是用户意图的「上游等待上限（秒）」，映射到
+///   `upstream_connect`（frontend → 上游 TCP/代理 connect 窗口，
+///   消费点 frontend.rs `UpstreamConnector::new`）。
+/// - 派生取 `clamp(1..=10)`：**只允许收紧** gateway 历史默认 10s，不放宽。
+///   放宽涉及整体超时预算拆分（head/mitm_handshake 是否随之放大），保留给
+///   后续 t-settings-limits 决策；本阶段放宽输入不放大任何窗口。
+/// - 下限 1s 防呆：timeout=0 派生 1s（0 等于 connect 立即失败，不引入禁用语义）。
+/// - `head` / `mitm_handshake` 保持 gateway 历史默认 15s：客户端头部读取与
+///   内部 MITM 握手窗口不属于「上游超时」语义，本任务不改。
+/// - 默认 settings（timeout=30）→ clamp(30)=10s，与既有 `Timeouts::default()`
+///   完全一致，默认行为零回归。
+/// - 派生只发生在 `start_runtime`（启动快照）：`PATCH /api/settings` 改
+///   timeout 持久化并回显，但**下次 daemon 启动才生效**（不做热重载）。
+#[must_use]
+pub fn derive_timeouts(timeout_secs: u32) -> Timeouts {
+    Timeouts {
+        upstream_connect: Duration::from_secs(u64::from(timeout_secs.clamp(1, 10))),
+        ..Timeouts::default()
+    }
+}
+
 /// 启动运行时（组装 + 绑定全部监听；不进入主循环）。
 ///
 /// # Errors
@@ -778,7 +1000,10 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         session_secret: None,
         ingress_mode: IngressMode::SystemProxy,
         limits: Limits::default(),
-        timeouts: Timeouts::default(),
+        // t-settings-wire：settings.timeout 派生 upstream_connect（启动快照；
+        // 映射语义见 `derive_timeouts`。默认 30s → 与 Timeouts::default() 一致）。
+        // limits 本阶段仍取默认：settings 无对应消费字段（t-settings-limits）。
+        timeouts: derive_timeouts(settings.timeout),
     };
 
     // LLM Gateway（provider key 解析经 Keychain 抽象；测试注入 fake）。
@@ -803,8 +1028,10 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
                 .test_keychain
                 .then_some(Arc::new(qioqio_platform::FakeSystemProxyBackend::new()) as _)
         });
-    let proxy =
-        crate::proxy::SystemProxyView::new(system_proxy_backend, paths.recovery_journal_file());
+    let proxy = crate::proxy::SystemProxyView::new(
+        system_proxy_backend.clone(),
+        paths.recovery_journal_file(),
+    );
 
     // 事务系统上下文（t-takeover-apply；测试注入 fake 字面量，缺省真实实现
     // ——只读 ps / 系统时钟，绝不写系统）。
@@ -885,6 +1112,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         proxy,
         proxy_transaction: crate::proxy::TransactionSlot::new(),
         system_proxy_context,
+        recovery_events: Mutex::new(Vec::new()),
         config: AsyncRwLock::new(config),
         settings: AsyncRwLock::new(settings),
         health: Mutex::new(health),
@@ -899,6 +1127,13 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         started_at: Instant::now(),
         _instance_lock: instance_lock,
     });
+
+    // 启动期 journal 恢复（t-takeover-restore ④；NET-3）：崩溃 / launchd
+    // restart 留下的未终态 journal 在 ready 前收账，绝不带病运行。位置在
+    // Control bind（746）之后、ready/对外可观测之前——恢复诊断进 runtime
+    // 的事件与诊断 store，Control accept loop 到 run_until_shutdown 才启动，
+    // 任何请求都不可能观察到恢复前的状态。
+    startup_recover(&runtime, system_proxy_backend).await;
 
     // runtime-ports.json + daemon-state.json（0600）。
     write_private_atomic(
@@ -1255,5 +1490,32 @@ mod tests {
                 RestartDecision::GiveUp => break,
             }
         }
+    }
+
+    #[test]
+    fn settings_timeout_derives_upstream_connect_only() {
+        // 收紧方向：timeout=7 → upstream_connect 7s；head/mitm_handshake
+        // 保持 gateway 历史默认（不在「上游超时」语义内）。
+        let derived = derive_timeouts(7);
+        assert_eq!(derived.upstream_connect, Duration::from_secs(7));
+        assert_eq!(derived.head, Timeouts::default().head);
+        assert_eq!(derived.mitm_handshake, Timeouts::default().mitm_handshake);
+
+        // 默认 settings（timeout=30）→ 与既有 Timeouts::default() 完全一致
+        // （默认行为零回归）。
+        assert_eq!(
+            derive_timeouts(SettingsDocument::default().timeout),
+            Timeouts::default(),
+            "default timeout=30 must map to historical Timeouts::default()"
+        );
+
+        // 防呆下限：0 → 1s（0 等于 connect 立即失败，不引入禁用语义）。
+        assert_eq!(derive_timeouts(0).upstream_connect, Duration::from_secs(1));
+
+        // 放宽方向本阶段不放大（t-settings-limits 决策）：45 → 历史默认 10s。
+        assert_eq!(
+            derive_timeouts(45).upstream_connect,
+            Duration::from_secs(10)
+        );
     }
 }

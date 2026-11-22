@@ -383,6 +383,14 @@ type RuntimeEvent = {
 | GET /api/settings | — | `{launchAtLogin, closeBehavior, appearance, menubarIcon, ingress: IngressState[], ports: PortsConfig, storeBodies, logRetention, redact, timeout, retries, concurrency, telemetry, httpsInspection}` | 新 |
 | PATCH /api/settings | 局部；**无** `accessMode`、**无** 单一 `port` 字段 | Settings | 新 |
 
+运行参数生效语义（t-settings-wire，2026-11-23，daemon 如实实现）：
+`timeout` 已接线 gateway `upstream_connect`（supervisor `derive_timeouts`
+派生：`clamp(1..=10)`，仅收紧方向生效、不放宽；默认 30 → 历史默认 10s，
+`head`/`mitm_handshake` 恒 15s）。gateway config 是**启动快照**——PATCH 的
+timeout 改动只做持久化 + 回显，**下次 daemon 启动才生效（无热重载）**。
+`retries`/`concurrency`/`telemetry` 为保留字段（接受并持久化/回显，运行时
+无消费者；telemetry 恒无遥测出口，值不影响行为）。
+
 ### 3.12 事件流
 
 | 方法/路径 | 请求 | 响应 | 版本/状态 |

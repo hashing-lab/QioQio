@@ -296,7 +296,7 @@
   `GET|POST /api/rules`、`PATCH|DELETE /api/rules/{id}`、`POST /api/rules/reorder`、
   `GET|PUT /api/models`、`GET|PATCH /api/models/catalog`、
   `POST /api/providers`、`PATCH|DELETE /api/providers/{id}`、`PUT|DELETE /api/providers/{id}/key`、
-  `POST /api/providers/{id}/test`、`GET /api/recovery`、
+  `POST /api/providers/{id}/test`、
   `POST /api/onboarding/(env-check|backup|provider)`、`POST /api/gateway/test-request`。
   未知路径一律 404 `not_found` 信封。这些端点依赖 stage-3/5/6/7 的 launch、
   discovery 与 registry CRUD 接线。
@@ -313,14 +313,26 @@
   - `GET /api/proxy/current|backup`：已实现（只读视图；backend 未接线时
     `current` → 501，`backup` 只读 journal 恒可用）。
   - `POST /api/proxy/restore|retake`、`POST /api/proxy/conflict/resolve`、
-    `GET /api/recovery`、启动期 journal 恢复、`--takeover` 启动期自动接管、
-    心跳/watchdog → 属后续阶段（t-takeover-restore ④）。
+    `GET /api/recovery`、启动期 journal 恢复（supervisor `startup_recover`，
+    `force=false`：活 owner 绝不抢）→ 已接线（t-takeover-restore ④）。
+    restore/retake/resolve 仅在 backend 可用时生效（生产本阶段仍 501）；
+    `GET /api/recovery` 只读 journal 恒可用（损坏 → 500 `internal`）。
+    restore 的 external_change → 409 `external_change` 信封 + 被改服务归因、
+    零写入（journal `external_change` 终态）；resolve 前提 `phase=external_change`
+    （否则 409 `transaction_conflict`），`restore_backup` 无 `confirm` → 400
+    `confirmation_required`，confirm 后**有意覆盖**（无 expected_port 守卫、
+    绕过 CAS，journal 快照逐服务写回 → `restored`）。
+  - `--takeover` 启动期自动接管、心跳/watchdog → 仍未接线（后续阶段）；
+    运行期外部变更检测（watchdog 维度）不在 ④ 范围：active 接管中系统被
+    外部改写不会主动报警，经用户 `POST /api/proxy/restore`（CAS 检出 →
+    409）或下次启动的启动期恢复兜底。
 - daemon 行为限制（如实记录）：
   - `upstream=auto` 本阶段解析为 **direct**（scproxy helper 未编译，无法读系统代理）；
     解析发生时记 `upstream_auto_resolved_direct` 警告日志 + 诊断事件。显式
     `http://host:port` 与 `none` 原样生效；用户依赖系统代理上网时请显式配置 upstream。
   - `--takeover`（启动期自动接管）已接受但**不执行任何系统代理写入**：记诊断事件后以
-    services_only 继续（绝不假装接管）；运行期接管只走 `POST /api/takeover`。
+    services_only 继续（绝不假装接管）；运行期接管/恢复走
+    `POST /api/takeover|proxy/retake|proxy/restore`。
   - system_proxy 组件在 `GET /api/status` 默认 `disabled`；`POST /api/takeover` 成功后
     读健康快照报 `ok` + 已接管服务列表（快照驱动，不锁事务互斥量）。watchdog/internet
     组件恒 `disabled`（未探测不假报）；upstream 仅显式配置时做 2s TCP 探测（30s 缓存）。
@@ -341,12 +353,29 @@
   - ephemeral（`--ephemeral-ports`）模式下监督重启任务禁用（重启会换临时端口，探测语义
     不成立）；生产模式探测 5s 一次，冷却 1s（2^n 退避，封顶 30s），60s 窗口预算 5 次，
     耗尽后组件标 down + 诊断事件，停止自动重启。
-  - `GET|PATCH /api/settings` 的运行参数（timeout/retries/concurrency/logRetention/
-    redact/telemetry/httpsInspection）**已接受、已持久化并在 GET 回显，但运行时无
-    任何消费者**：gateway 超时恒为 supervisor.rs:658 硬编码的 `Timeouts::default()`
-    （head 15s/upstream 10s/mitm 15s），ingress 恒写死 SystemProxy——用户改
-    timeout=45 会看到 200 成功而实际仍 15s。方向全部 fail-safe（redact=false 仍
-    恒脱敏、storeBodies=true 仍不落正文、无遥测出口），详见 §12-1。
+  - `GET|PATCH /api/settings` 运行参数接线状态（t-settings-wire，2026-11-23 更新，
+    替换本条早前「全部无消费者」描述）：
+    - `timeout` **已接线**：supervisor `derive_timeouts`（supervisor.rs）从
+      settings.timeout 派生 gateway `Timeouts.upstream_connect`（消费点
+      frontend.rs `UpstreamConnector::new`）。映射语义 `clamp(1..=10)`：
+      **只允许收紧** gateway 历史默认 10s、不放宽（放宽涉及整体超时预算拆分，
+      保留给 t-settings-limits），下限 1s 防呆；默认 settings（timeout=30）→
+      clamp(30)=10s，与既有 `Timeouts::default()` 完全一致（默认行为零回归）。
+      `head`/`mitm_handshake` 保持 15s 历史默认（不在「上游超时」语义内）。
+    - **gateway config 是启动快照：PATCH timeout 后下次 daemon 启动才生效
+      （无热重载）**；`settings_patched` 日志的 `gatewayAppliesOnNextStart`
+      字段如实标记（metadata-only）。用户改 timeout=45（放宽方向）会看到
+      200 成功但 upstream_connect 仍 10s——这是注释/文档明示的 clamp 语义，
+      非静默失效。
+    - `retries`/`concurrency`/`logRetention`/`redact`/`telemetry`/
+      `httpsInspection`/`storeBodies` 仍为**保留字段**（接受、持久化、GET 回显，
+      运行时无消费者；方向全部 fail-safe：恒脱敏、不落正文、无遥测出口）。
+      retries/concurrency 的真实落点拆分至 t-settings-limits。
+    - telemetry 注释矛盾已消解：原 settings.rs:40 注释「恒 false」与
+      apply_patch 接受 true 矛盾；现注释+文档统一为「**接受任意布尔并持久化/
+      回显（UI 冻结面有真实开关），daemon 无任何遥测出口，值不影响任何行为**」，
+      不做 400 拒绝（详见 §12-1 尾注）。
+    - ingress 仍恒写死 SystemProxy（ingress 意图的接管链归 takeover 系列任务）。
 - CLI（qioqio-cli）限制：
   - 依赖面遵守 plan §4.2：**不依赖 daemon crate**（自建阻塞式 loopback HTTP 客户端）；
     布局解析与 daemon `paths.rs` 为镜像实现（同 QIOQIO_HOME/QIOQIO_APP_SUPPORT 语义），
@@ -444,7 +473,7 @@ qioqio-daemon` / `cargo build -p qioqio-app` / `pnpm -C app build`），不改�
 
 | # | 严重度 | 限制 | 位置与事实 |
 |---|---|---|---|
-| 1 | **medium** | **settings 运行参数无运行时消费者**：`PATCH /api/settings` 接受并持久化 timeout/retries/concurrency/logRetention/redact/telemetry/httpsInspection 并回 200，`GET` 原样回显为"已生效"，但 gateway 侧超时恒为硬编码 `Timeouts::default()`（head 15s/upstream 10s/mitm 15s）、ingress 恒写死 `IngressMode::SystemProxy`。用户改 timeout=45 会看到 200 成功而实际仍 15s。方向全部 fail-safe（logging.rs scrub 无条件脱敏不受 redact 控制、store_bodies 零消费、telemetry 无出口），不伤数据安全。另 settings.rs:40 注释称 telemetry「恒 false」与 apply_patch :164 `set!(telemetry)` 接受并存储矛盾 | `crates/qioqio-daemon/src/settings.rs:143-174,40`、`crates/qioqio-daemon/src/control.rs:848-856`、`crates/qioqio-daemon/src/supervisor.rs:652-659`；复核 grep：`crates/qioqio-gateway/src/` 中 SettingsDocument/SettingsPatch/settings 引用为 0，`rt.settings` 仅 control.rs:547/702/715/814 读写回显 |
+| 1 | **medium** | **settings 运行参数无运行时消费者**：`PATCH /api/settings` 接受并持久化 timeout/retries/concurrency/logRetention/redact/telemetry/httpsInspection 并回 200，`GET` 原样回显为"已生效"，但 gateway 侧超时恒为硬编码 `Timeouts::default()`（head 15s/upstream 10s/mitm 15s）、ingress 恒写死 `IngressMode::SystemProxy`。用户改 timeout=45 会看到 200 成功而实际仍 15s。方向全部 fail-safe（logging.rs scrub 无条件脱敏不受 redact 控制、store_bodies 零消费、telemetry 无出口），不伤数据安全。另 settings.rs:40 注释称 telemetry「恒 false」与 apply_patch :164 `set!(telemetry)` 接受并存储矛盾 | `crates/qioqio-daemon/src/settings.rs:143-174,40`、`crates/qioqio-daemon/src/control.rs:848-856`、`crates/qioqio-daemon/src/supervisor.rs:652-659`；复核 grep：`crates/qioqio-gateway/src/` 中 SettingsDocument/SettingsPatch/settings 引用为 0，`rt.settings` 仅 control.rs:547/702/715/814 读写回显。**→ 第 7 轮 t-settings-wire 部分消解（2026-11-23，原始记录保留）**：① timeout 已接线——supervisor `derive_timeouts` 从 settings.timeout 派生 `Timeouts.upstream_connect`（clamp 1..=10，仅收紧方向；默认 30 → 历史默认 10s 零回归），gateway config 为启动快照，PATCH 后下次启动生效（`settings_patched.gatewayAppliesOnNextStart` 披露）；② telemetry 注释矛盾已消解——采用「接受任意布尔并持久化/回显（UI 冻结面有真实开关，Settings.tsx:281），daemon 无任何遥测出口」，不 400 拒绝；③ retries/concurrency 等仍为保留字段（无消费者），真实落点拆分至新任务 t-settings-limits；④ ingress 恒写死 SystemProxy 不变。现行状态详见 §10 对应条目 |
 | 2 | **medium** | **uninstall-daemon.sh 存在 5 处 `/usr/bin/python3 -I` 真实运行时调用**（recovery.json phase 解析 / config.json 端口解析 / Control API shutdown POST / `--remove-shims` rc PATH block 改写 / providers.json 列举），文档此前未披露。系统自带解释器（本机 /usr/bin/python3 = 3.9.6）可用，无 CLT 的 macOS 上卸载会受影响；`:250` 的 PATH block 改写无兜底，缺 python3 会在已备份后中止脚本 | `packaging/uninstall-daemon.sh:100,119,127,250,291`（grep 实测 5 处）；降级见 §11 对应条目 |
 | 3 | low | **Control API host_check 对缺失 Host 头放行**：`host.and_then(...)?` 在 Host 头完全缺失（或非 UTF-8、或无端口）时返回 None=不拒绝，DNS-rebinding 防护存在该缺口。危害受限：除 `/api/health`（匿名+独立限流、仅元数据）外全部端点仍需 Bearer token（常量时间比较） | `crates/qioqio-daemon/src/control.rs:301`（`let host = host.and_then(\|value\| value.to_str().ok())?;`） |
 | 4 | low | **journal 前向兼容隐患**：`from_value` 把 `version >= 2` 一律按 v2 读入并强制改写 `payload.version = 2`；JournalPayload 无 `deny_unknown_fields`，未来 v3 的新增字段会被静默丢弃，且下一次 CAS 写（update/heartbeat/begin）会把 v3 journal 整体覆写降级为 v2 文档而非显式报错。当前无 v3 存在，无现行危害 | `crates/qioqio-platform/src/journal.rs:233-237`、`JOURNAL_VERSION=2`（journal.rs:35） |

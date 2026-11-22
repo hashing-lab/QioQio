@@ -356,8 +356,11 @@ async fn settings_get_patch_roundtrip() {
 #[tokio::test]
 async fn unimplemented_contract_routes_return_501_envelope() {
     // 生产形状（backend=None；t-takeover-apply 起 `POST /api/takeover` 不再
-    // 恒 501——其 501 只来自 backend 未接线，需在本形状下断言）。Keychain
-    // 为惰性构造，本用例不做 Provider Key 操作，不触碰真实钥匙串。
+    // 恒 501——其 501 只来自 backend 未接线，需在本形状下断言；
+    // t-takeover-restore 起 proxy/restore|retake|conflict/resolve 同理，
+    // GET /api/recovery 是纯 journal 只读视图、不再 501，见
+    // takeover_recovery.rs 的 backend=None 用例）。Keychain 为惰性构造，
+    // 本用例不做 Provider Key 操作，不触碰真实钥匙串。
     let home = temp_home("envelope");
     let mut options = support::test_options(&home);
     options.test_keychain = false;
@@ -369,13 +372,11 @@ async fn unimplemented_contract_routes_return_501_envelope() {
         ("DELETE", "/api/endpoints/ep-1", None),
         ("GET", "/api/rules", None),
         ("POST", "/api/takeover", Some("{}")),
-        ("POST", "/api/proxy/restore", None),
         ("GET", "/api/discovery", None),
         ("GET", "/api/models", None),
         ("POST", "/api/providers/p1/test", Some("{}")),
         ("PUT", "/api/providers/p1/key", Some(r#"{"key":"sk"}"#)),
         ("GET", "/api/launch", None),
-        ("GET", "/api/recovery", None),
         (
             "PATCH",
             "/api/ingress/system_proxy",

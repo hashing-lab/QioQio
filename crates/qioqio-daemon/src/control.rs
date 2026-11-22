@@ -12,7 +12,10 @@
 //! 契约路由中本阶段未实现的端点一律存在并返回 501 `not_implemented`
 //! JSON 信封（不伪装成功）；未知路径 404 `not_found`。例外：
 //! `POST /api/takeover` 正式链已接线（t-takeover-apply，Fake/显式注入
-//! backend 全链；生产 backend=None 仍 501）。
+//! backend 全链；生产 backend=None 仍 501）；`POST /api/proxy/restore`、
+//! `/api/proxy/retake`、`/api/proxy/conflict/resolve` 与 `GET /api/recovery`
+//! 已接线（t-takeover-restore ④：restore/retake/resolve 走 platform 事务与
+//! CAS；recovery 视图只读 journal，backend=None 也可用）。
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -25,12 +28,13 @@ use hyper::body::Incoming;
 use hyper::service::Service;
 use hyper_util::rt::TokioIo;
 use qioqio_contract::{
-    ApiError, ConfigPatch, DiagnosticLevel, DiagnosticsCheckRequest, DiagnosticsCheckResponse,
-    DiagnosticsCheckResult, DryRunInput, HealthState, HealthSummary, InternetHealth, LegacyHealth,
-    LegacyHealthStatus, PortConflict, PortViolation, PortsConfig, RequestStatus, RequestsPage,
-    RuntimePhase, RuntimeStatus, SettingsPatch, ShutdownResponse, ShutdownStatus,
-    SystemProxyHealth, TakeoverResult, True, UpstreamHealth, UpstreamSpec, UsageBucket,
-    UsageGroupBy, UsageReport, WatchdogHealth, codes,
+    ApiError, ConfigPatch, ConflictAction, DiagnosticLevel, DiagnosticsCheckRequest,
+    DiagnosticsCheckResponse, DiagnosticsCheckResult, DryRunInput, HealthState, HealthSummary,
+    InternetHealth, LegacyHealth, LegacyHealthStatus, PortConflict, PortViolation, PortsConfig,
+    ProxyRestoreResult, RecoveryEvent, RecoverySnapshot, RequestStatus, RequestsPage, RuntimePhase,
+    RuntimeStatus, SettingsPatch, ShutdownResponse, ShutdownStatus, SystemProxyHealth,
+    TakeoverResult, True, UpstreamHealth, UpstreamSpec, UsageBucket, UsageGroupBy, UsageReport,
+    WatchdogHealth, codes,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -396,18 +400,16 @@ fn bad_request(detail: &str, cors: Option<Vec<(&'static str, String)>>) -> Respo
 
 /// 501 路由表（契约 §3 已登记但本阶段未实现的端点；完整清单见
 /// docs/implementation/KNOWN-LIMITATIONS.md「Stage 9.3 daemon」小节。
-/// 注意 `POST /api/takeover` 不在此表：正式链已接线（control.rs
-/// `takeover_apply`），仅 backend 未接线时在入口返回 501）。
+/// 注意 `POST /api/takeover` 与 `POST /api/proxy/restore|retake`、
+/// `POST /api/proxy/conflict/resolve`、`GET /api/recovery` 不在此表：
+/// 正式链已接线（t-takeover-apply / t-takeover-restore ④），仅 backend
+/// 未接线时在入口返回 501）。
 fn known_unimplemented(method: &Method, path: &str) -> Option<&'static str> {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     let (_, rest) = segments.split_first()?;
     match (method, rest) {
         (&Method::PATCH, ["ingress", _mode]) => {
             Some("ingress enable/disable requires the system proxy transaction (stage-5)")
-        }
-        (&Method::POST, ["proxy", "restore" | "retake"])
-        | (&Method::POST, ["proxy", "conflict", "resolve"]) => {
-            Some("system proxy takeover/restore requires the platform transaction (stage-5)")
         }
         (&Method::GET, ["discovery"]) => Some("process discovery is implemented in stage-6"),
         (&Method::GET, ["applications", _]) | (&Method::PATCH, ["applications", _]) => {
@@ -459,7 +461,6 @@ fn known_unimplemented(method: &Method, path: &str) -> Option<&'static str> {
         | (&Method::POST, ["providers", _, "test"]) => {
             Some("provider CRUD / key management is planned with the Keychain wiring")
         }
-        (&Method::GET, ["recovery"]) => Some("recovery journal view is wired in stage-5"),
         (&Method::POST, ["onboarding", "env-check" | "backup" | "provider"])
         | (&Method::POST, ["gateway", "test-request"]) => {
             Some("onboarding helpers are implemented in stage-7/8")
@@ -507,6 +508,10 @@ async fn route(
             )
         }
         (&Method::PATCH, ["config"]) => patch_config(rt, body, cors).await,
+        // GET /api/settings：回显持久化 settings（ports/launchAtLogin 从
+        // config 拼装）。timeout 已接线 gateway（supervisor 启动快照派生
+        // upstream_connect）；PATCH 后需重启 daemon 才生效（见 patch_settings
+        // 文档注释与 KNOWN-LIMITATIONS §10）。
         (&Method::GET, ["settings"]) => {
             let settings = app_settings(rt).await;
             json_response(
@@ -557,6 +562,12 @@ async fn route(
         (&Method::GET, ["proxy", "current"]) => proxy_current(rt, cors),
         (&Method::GET, ["proxy", "backup"]) => proxy_backup(rt, cors),
         (&Method::POST, ["takeover"]) => takeover(rt, body, cors).await,
+        (&Method::POST, ["proxy", "restore"]) => proxy_restore(rt, cors).await,
+        (&Method::POST, ["proxy", "retake"]) => proxy_retake(rt, cors).await,
+        (&Method::POST, ["proxy", "conflict", "resolve"]) => {
+            proxy_conflict_resolve(rt, body, cors).await
+        }
+        (&Method::GET, ["recovery"]) => recovery_snapshot(rt, cors),
         (method, _) => {
             if let Some(detail) = known_unimplemented(method, path) {
                 not_implemented(detail, cors)
@@ -624,6 +635,720 @@ fn proxy_backup(
             cors,
         ),
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* t-takeover-restore ④：restore / retake / conflict resolve / recovery */
+/* ------------------------------------------------------------------ */
+
+/// `GET /api/recovery`（t-takeover-restore ④）：recovery journal 视图 +
+/// recovery 事件列表（启动期恢复与 restore/retake/conflict resolve 的
+/// 结果记录）。只读：绝不触发恢复动作、绝不触碰 backend。
+///
+/// - journal 损坏 → 500 `internal`（fail-safe：绝不把未知状态当正常，
+///   与 `GET /api/proxy/backup` 同规则）；
+/// - 无 journal → `journal: null`（200，形状照常返回）。
+fn recovery_snapshot(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let journal = match rt.proxy.journal_payload() {
+        Ok(payload) => payload
+            .map(|payload| serde_json::to_value(&payload).unwrap_or(Value::Null))
+            .unwrap_or(Value::Null),
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &ApiError::new(codes::INTERNAL).with_detail(err.to_string()),
+                cors,
+            );
+        }
+    };
+    let events: Vec<RecoveryEvent> = rt
+        .recovery_events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let snapshot = RecoverySnapshot { journal, events };
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(&snapshot).unwrap_or_default(),
+        cors,
+    )
+}
+
+/// `POST /api/proxy/restore`（t-takeover-restore ④）：立即恢复系统代理。
+///
+/// 优先级：槽内事务（唯一持有 journal 文件锁的对象，t-takeover-apply 存入）
+/// → 盘上 journal（崩溃遗留的他人 owner；经 owner 存活守卫 + platform
+/// [`qioqio_platform::restore_payload`] CAS 恢复）。
+///
+/// 硬边界（验收）：
+/// - external_change 场景绝不写任何代理：restore_payload 指纹 CAS 先行，
+///   一个字都不写 → 409 `external_change` + 被改服务归因（契约 §0：409
+///   专用于外部变更），journal → external_change（终态）；
+/// - journal owner 仍存活 → 409 `transaction_conflict`（绝不抢——启动期
+///   [`crate::supervisor::startup_recover`] 同一判定）；
+/// - 无 journal / 终态 → 200 `{restored:false, network:[]}`（诚实：没有
+///   可恢复的东西，不伪装成功）；
+/// - 成功 → 200 [`ProxyRestoreResult`]（restored=验证对拍通过；network=
+///   实际恢复的服务）+ 运行态收账 services_only；
+/// - backend 未接线（生产本阶段形状）→ 501。
+async fn proxy_restore(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(backend) = rt.proxy.backend() else {
+        return not_implemented(
+            "system proxy backend is not wired in this daemon stage",
+            cors,
+        );
+    };
+    // 槽内事务优先（本进程自己的接管）。
+    if let Some(transaction) = rt.proxy_transaction.take() {
+        return restore_via_transaction(rt, transaction, cors).await;
+    }
+    restore_from_journal(rt, Arc::clone(backend), cors).await
+}
+
+/// 槽内事务路径：取出 → `begin_stop`（stopping）→ `restore`（CAS）。
+/// 取出后不回存：restore 之后事务必为终态（restored/external_change/failed），
+/// 槽空即「本进程无在途接管」，关机收尾不会再重复 restore。
+async fn restore_via_transaction(
+    rt: &Arc<DaemonRuntime>,
+    mut transaction: qioqio_platform::SystemProxyTransaction,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let services = transaction.payload().applied_services.len();
+    let joined = tokio::task::spawn_blocking(move || {
+        // begin_stop 失败不阻断 restore（watchdog 协作标记；restore 只信任
+        // 盘上 payload）。
+        let stop_error = transaction.begin_stop().err();
+        let outcome = transaction.restore();
+        (stop_error, outcome)
+    })
+    .await;
+    match joined {
+        Ok((stop_error, Ok(outcome))) => {
+            if let Some(err) = stop_error {
+                rt.logger.warn(
+                    "proxy_restore_begin_stop_failed",
+                    json!({"error": err.to_string()}),
+                );
+            }
+            rt.logger.info(
+                "proxy_restore_slot",
+                json!({"services": services, "externalChange": outcome.external_change}),
+            );
+            respond_restore_outcome(rt, outcome, cors).await
+        }
+        Ok((_, Err(err))) => restore_error_response(rt, &err, cors),
+        Err(join_error) => {
+            // 链任务 panic：journal 状态未知 → 运行态如实收账。
+            mark_system_proxy_released(rt);
+            rt.diagnostics.push(
+                DiagnosticLevel::Error,
+                qioqio_contract::DiagnosticKind::Incident,
+                "system proxy restore task failed; journal state unknown",
+                Some(join_error.to_string()),
+                Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+            );
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &ApiError::new(codes::INTERNAL)
+                    .with_detail(format!("restore task failed: {join_error}")),
+                cors,
+            )
+        }
+    }
+}
+
+/// 无槽内事务的 journal 路径（owner=已死的其他进程 / CLI 遗留）。
+async fn restore_from_journal(
+    rt: &Arc<DaemonRuntime>,
+    backend: Arc<dyn qioqio_platform::backend::SystemProxyBackend>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let journal_path = rt.proxy.journal_path().to_owned();
+    let ctx = rt.system_proxy_context.clone();
+    let joined = tokio::task::spawn_blocking(
+        move || -> std::result::Result<JournalRestoreStep, qioqio_platform::PlatformError> {
+            let journal = qioqio_platform::RecoveryJournal::new(journal_path);
+            let now = ctx.clock.now();
+            let Some(payload) = journal.load(now)? else {
+                return Ok(JournalRestoreStep::NothingToRestore);
+            };
+            if payload.is_terminal() {
+                return Ok(JournalRestoreStep::NothingToRestore);
+            }
+            // owner 存活守卫：与启动期 recover_journal 同一 staleness 判定。
+            if matches!(
+                journal.staleness(ctx.clock.as_ref(), ctx.process.as_ref()),
+                qioqio_platform::StaleReason::OwnerAlive
+            ) {
+                return Ok(JournalRestoreStep::OwnerAlive(payload.owner.pid));
+            }
+            let mut payload = payload;
+            let outcome =
+                qioqio_platform::restore_payload(&mut payload, &journal, backend.as_ref(), now)?;
+            Ok(JournalRestoreStep::Outcome(outcome))
+        },
+    )
+    .await;
+    match joined {
+        Ok(Ok(JournalRestoreStep::NothingToRestore)) => {
+            rt.logger.info("proxy_restore_noop", json!({}));
+            empty_restore_response(cors)
+        }
+        Ok(Ok(JournalRestoreStep::OwnerAlive(pid))) => error_response(
+            StatusCode::CONFLICT,
+            &ApiError::new(codes::TRANSACTION_CONFLICT).with_detail(format!(
+                "recovery journal owner is still alive (pid {pid}); refusing to restore over a live owner"
+            )),
+            cors,
+        ),
+        Ok(Ok(JournalRestoreStep::Outcome(outcome))) => {
+            respond_restore_outcome(rt, outcome, cors).await
+        }
+        Ok(Err(err)) => restore_error_response(rt, &err, cors),
+        Err(join_error) => {
+            mark_system_proxy_released(rt);
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &ApiError::new(codes::INTERNAL)
+                    .with_detail(format!("restore task failed: {join_error}")),
+                cors,
+            )
+        }
+    }
+}
+
+/// journal 路径的中间结果。
+enum JournalRestoreStep {
+    /// 无 journal / 终态。
+    NothingToRestore,
+    /// owner 仍存活（另一实例 / CLI）。
+    OwnerAlive(u32),
+    /// restore_payload 完成（终态 phase 由 outcome 推导）。
+    Outcome(qioqio_platform::RestoreOutcome),
+}
+
+/// restore 成功路径的统一收账与响应（槽内与 journal 路径共用）。
+async fn respond_restore_outcome(
+    rt: &Arc<DaemonRuntime>,
+    outcome: qioqio_platform::RestoreOutcome,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    if outcome.external_change {
+        // 外部变更：restore_payload 已让出所有权、一个字未写。
+        mark_system_proxy_released(rt);
+        rt.record_recovery_event(
+            "external_change",
+            format!(
+                "restore yielded to external change in {} service(s); nothing written",
+                outcome.external_services.len()
+            ),
+        );
+        rt.diagnostics.push(
+            DiagnosticLevel::Warn,
+            qioqio_contract::DiagnosticKind::Incident,
+            "system proxy restore yielded to an external change",
+            Some(format!(
+                "changed services: {}",
+                outcome.external_services.join(", ")
+            )),
+            Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+        );
+        rt.logger.warn(
+            "proxy_restore_external_change",
+            json!({"services": outcome.external_services.len()}),
+        );
+        return external_change_response(&outcome.external_services, cors);
+    }
+    // 与 restore_payload 的终态选择一致：errors 空 + 对拍通过 → restored。
+    let ok = outcome.errors.is_empty() && outcome.proxy_restored;
+    let final_phase = if ok { "restored" } else { "failed" };
+    mark_system_proxy_released(rt);
+    rt.record_recovery_event(
+        final_phase,
+        format!(
+            "restore: reason={} services={} errors={}",
+            outcome.reason,
+            outcome.restored_services.len(),
+            outcome.errors.len()
+        ),
+    );
+    if ok {
+        rt.diagnostics.push(
+            DiagnosticLevel::Ok,
+            qioqio_contract::DiagnosticKind::Repair,
+            "system proxy restored",
+            Some(format!("services={}", outcome.restored_services.len())),
+            Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+        );
+        rt.logger.info(
+            "proxy_restored",
+            json!({"services": outcome.restored_services.len()}),
+        );
+    } else {
+        rt.diagnostics.push(
+            DiagnosticLevel::Error,
+            qioqio_contract::DiagnosticKind::Incident,
+            "system proxy restore incomplete; journal phase=failed",
+            Some(outcome.errors.join("; ")),
+            Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+        );
+        rt.logger.error(
+            "proxy_restore_failed",
+            json!({"errors": outcome.errors.len()}),
+        );
+    }
+    // 契约形状：restored=验证对拍通过（诚实——部分失败不算已恢复）；
+    // network=实际恢复的服务。
+    let result = ProxyRestoreResult {
+        restored: ok,
+        network: outcome.restored_services.clone(),
+    };
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(&result).unwrap_or_default(),
+        cors,
+    )
+}
+
+/// 无可恢复的东西（无 journal / 终态）→ 200 空 result（不伪装成功）。
+fn empty_restore_response(cors: Option<Vec<(&'static str, String)>>) -> Response<BoxBody> {
+    let result = ProxyRestoreResult {
+        restored: false,
+        network: Vec::new(),
+    };
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(&result).unwrap_or_default(),
+        cors,
+    )
+}
+
+/// restore 平台错误 → 500（journal 未知状态不阻塞 daemon，诊断已记）。
+fn restore_error_response(
+    rt: &Arc<DaemonRuntime>,
+    err: &qioqio_platform::PlatformError,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    mark_system_proxy_released(rt);
+    rt.diagnostics.push(
+        DiagnosticLevel::Error,
+        qioqio_contract::DiagnosticKind::Incident,
+        "system proxy restore failed",
+        Some(err.to_string()),
+        Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+    );
+    rt.logger
+        .error("proxy_restore_error", json!({"error": err.to_string()}));
+    error_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &ApiError::new(codes::INTERNAL).with_detail(err.to_string()),
+        cors,
+    )
+}
+
+/// external_change → 409 信封（契约 §0：409 专用于端口冲突/外部变更）；
+/// detail 归因被改服务（metadata：服务名，绝不含代理配置内容）。
+fn external_change_response(
+    external_services: &[String],
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let detail = if external_services.is_empty() {
+        "system proxy state no longer matches the applied fingerprint; nothing was written"
+            .to_string()
+    } else {
+        format!(
+            "externally modified services: {}; nothing was written; \
+             resolve via /api/proxy/conflict/resolve (keep_user | retake | restore_backup)",
+            external_services.join(", ")
+        )
+    };
+    error_response(
+        StatusCode::CONFLICT,
+        &ApiError::new("external_change").with_detail(detail),
+        cors,
+    )
+}
+
+/// 释放接管后的运行态收账：systemProxy 清空（→ disabled）；仅把 Active
+/// 降回 services_only（gateway 已 failed 时保持 failed——restore 不改变
+/// 监听器状态，不得谎报）。
+fn mark_system_proxy_released(rt: &Arc<DaemonRuntime>) {
+    {
+        let mut health = rt
+            .health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if health.phase == RuntimePhase::Active {
+            health.phase = RuntimePhase::ServicesOnly;
+        }
+        health.system_proxy_state = None;
+        health.system_proxy_services = Vec::new();
+    }
+    rt.publish_health_event("services_only");
+}
+
+/// `POST /api/proxy/retake`（t-takeover-restore ④）：重新执行完整接管事务。
+///
+/// 语义对齐 Python `resolve_conflict("retake")`（stage-5 §B）：基于当前
+/// 新设置重跑 takeover 链，fresh snapshot 自动成为新备份。实现上与
+/// `POST /api/takeover` 正式链完全同一（守卫/幂等/409 语义一致）：
+/// - frontend 未绑定 → 409 `services_not_running`（服务存活的等价守卫；
+///   Rust daemon restore 不停监听，故 Python 的「restore 后 retake 必失败」
+///   形状不存在）；
+/// - external_change journal 是终态 → open() 允许新 generation；
+/// - 未终态遗留 journal → 409 `transaction_conflict`（须先 restore /
+///   启动期恢复）。
+async fn proxy_retake(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(backend) = rt.proxy.backend() else {
+        return not_implemented(
+            "system proxy backend is not wired in this daemon stage",
+            cors,
+        );
+    };
+    rt.logger.info("proxy_retake_requested", json!({}));
+    takeover_apply(rt, Arc::clone(backend), false, cors).await
+}
+
+/// `POST /api/proxy/conflict/resolve`（t-takeover-restore ④）：external_change
+/// 的三个显式处理动作（契约 §3.2 [`ConflictAction`]；stage-5 §B 语义）。
+///
+/// - 状态前提：journal `phase=external_change`（无冲突可解 → 409
+///   `transaction_conflict`）；
+/// - `keep_user`：确认外部变更、绝不回写（journal 注记 + 事件）；
+/// - `retake`：重跑 takeover 链（见 [`proxy_retake`]）；
+/// - `restore_backup`：无 `confirm:true` → 400 `confirmation_required`；
+///   confirm 后**有意覆盖**（无 expected_port 守卫、绕过 CAS，journal 快照
+///   逐服务写回，`journal → restored`）；
+/// - 缺 body / 未知 action → 400；backend 未接线 → 501。
+async fn proxy_conflict_resolve(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(backend) = rt.proxy.backend() else {
+        return not_implemented(
+            "system proxy backend is not wired in this daemon stage",
+            cors,
+        );
+    };
+    let Some(body) = body else {
+        return bad_request(
+            r#"missing JSON body: {"action": "keep_user" | "retake" | "restore_backup"}"#,
+            cors,
+        );
+    };
+    let action: ConflictAction =
+        match serde_json::from_value(body.get("action").cloned().unwrap_or(Value::Null)) {
+            Ok(action) => action,
+            Err(_) => {
+                return bad_request(
+                    "action must be one of keep_user | retake | restore_backup",
+                    cors,
+                );
+            }
+        };
+    let confirm = body
+        .get("confirm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // 状态前提：journal phase == external_change（Python resolve_conflict
+    // 的 phase 守卫；无冲突可解是状态冲突 → 409）。
+    let payload = match rt.proxy.journal_payload() {
+        Ok(Some(payload)) => payload,
+        Ok(None) => return no_conflict_response("no recovery journal", cors),
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &ApiError::new(codes::INTERNAL).with_detail(err.to_string()),
+                cors,
+            );
+        }
+    };
+    if payload.phase != "external_change" {
+        return no_conflict_response(
+            &format!("journal phase is {:?}, not external_change", payload.phase),
+            cors,
+        );
+    }
+    match action {
+        ConflictAction::KeepUser => resolve_keep_user(rt, &payload, cors).await,
+        ConflictAction::Retake => {
+            // 重跑 takeover 链；事后按盘上 journal 记 recovery 事件（响应即
+            // takeover 的 Applied/错误形状）。
+            let response = takeover_apply(rt, Arc::clone(backend), false, cors).await;
+            let phase = rt
+                .proxy
+                .journal_payload()
+                .ok()
+                .flatten()
+                .map(|payload| payload.phase)
+                .unwrap_or_default();
+            if phase == "active" {
+                rt.record_recovery_event(
+                    "active",
+                    "conflict resolved: retake (fresh takeover applied)".into(),
+                );
+            } else {
+                rt.record_recovery_event(
+                    &phase,
+                    "conflict resolve retake did not reach active".into(),
+                );
+            }
+            response
+        }
+        ConflictAction::RestoreBackup => {
+            if !confirm {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &ApiError::new("confirmation_required").with_detail(
+                        "restore_backup deliberately overwrites the current proxy settings; call again with {\"confirm\": true}",
+                    ),
+                    cors,
+                );
+            }
+            resolve_restore_backup(rt, Arc::clone(backend), payload.generation, cors).await
+        }
+    }
+}
+
+/// 无冲突可解 → 409 `transaction_conflict`（外部变更类状态冲突的缺位形态）。
+fn no_conflict_response(
+    detail: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    error_response(
+        StatusCode::CONFLICT,
+        &ApiError::new(codes::TRANSACTION_CONFLICT)
+            .with_detail(format!("no external-change conflict to resolve ({detail})")),
+        cors,
+    )
+}
+
+/// `keep_user`：确认外部变更、绝不回写。journal 已终态 external_change，
+/// 只补审计注记（generation CAS；短阻塞在 spawn_blocking）。
+async fn resolve_keep_user(
+    rt: &Arc<DaemonRuntime>,
+    payload: &qioqio_platform::JournalPayload,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let journal_path = rt.proxy.journal_path().to_owned();
+    let ctx = rt.system_proxy_context.clone();
+    let generation = payload.generation;
+    let joined = tokio::task::spawn_blocking(move || {
+        let journal = qioqio_platform::RecoveryJournal::new(journal_path);
+        journal.update(generation, ctx.clock.now(), |payload| {
+            payload.notes.push(
+                "conflict resolved: keep_user (external change kept, never rewritten)".into(),
+            );
+        })
+    })
+    .await;
+    match joined {
+        Ok(Ok(_)) => {
+            mark_system_proxy_released(rt);
+            rt.record_recovery_event("external_change", "conflict resolved: keep_user".into());
+            rt.logger
+                .info("conflict_resolved", json!({"action": "keep_user"}));
+            json_response(
+                StatusCode::OK,
+                json!({"resolution": "keep_user", "phase": "external_change"}),
+                cors,
+            )
+        }
+        Ok(Err(err)) => {
+            rt.logger
+                .error("conflict_resolve_failed", json!({"action": "keep_user"}));
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &ApiError::new(codes::INTERNAL).with_detail(err.to_string()),
+                cors,
+            )
+        }
+        Err(join_error) => {
+            rt.logger
+                .error("conflict_resolve_failed", json!({"action": "keep_user"}));
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &ApiError::new(codes::INTERNAL)
+                    .with_detail(format!("keep_user task failed: {join_error}")),
+                cors,
+            )
+        }
+    }
+}
+
+/// `restore_backup`（confirm 后）的有意覆盖执行（spawn_blocking）。
+///
+/// 锁语义与 [`qioqio_platform::recover_journal`] 相同：短暂动作，
+/// generation CAS 提供并发保护，不取 JournalLock（journal 此刻已是终态
+/// external_change，不存在活 owner）。
+async fn resolve_restore_backup(
+    rt: &Arc<DaemonRuntime>,
+    backend: Arc<dyn qioqio_platform::backend::SystemProxyBackend>,
+    generation: u64,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let journal_path = rt.proxy.journal_path().to_owned();
+    let ctx = rt.system_proxy_context.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        run_restore_backup(backend, journal_path, ctx, generation)
+    })
+    .await;
+    match joined {
+        Ok(Ok(outcome)) => {
+            let ok = outcome.errors.is_empty() && outcome.proxy_restored;
+            mark_system_proxy_released(rt);
+            rt.record_recovery_event(
+                if ok { "restored" } else { "failed" },
+                format!(
+                    "conflict resolved: restore_backup (deliberate overwrite) services={} errors={}",
+                    outcome.restored_services.len(),
+                    outcome.errors.len()
+                ),
+            );
+            if ok {
+                rt.diagnostics.push(
+                    DiagnosticLevel::Ok,
+                    qioqio_contract::DiagnosticKind::Repair,
+                    "conflict resolved: backup restored over current settings (confirmed)",
+                    Some(format!("services={}", outcome.restored_services.len())),
+                    Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+                );
+                rt.logger.info(
+                    "conflict_resolved",
+                    json!({"action": "restore_backup", "restored": true}),
+                );
+            } else {
+                rt.diagnostics.push(
+                    DiagnosticLevel::Error,
+                    qioqio_contract::DiagnosticKind::Incident,
+                    "restore_backup could not restore the backup; journal phase=failed",
+                    Some(outcome.errors.join("; ")),
+                    Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+                );
+                rt.logger.warn(
+                    "conflict_resolved",
+                    json!({"action": "restore_backup", "restored": false}),
+                );
+            }
+            let result = ProxyRestoreResult {
+                restored: ok,
+                network: outcome.restored_services,
+            };
+            json_response(
+                StatusCode::OK,
+                serde_json::to_value(&result).unwrap_or_default(),
+                cors,
+            )
+        }
+        Ok(Err(err)) => {
+            rt.logger.error(
+                "conflict_resolve_failed",
+                json!({"action": "restore_backup", "error": err.to_string()}),
+            );
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &ApiError::new(codes::INTERNAL).with_detail(err.to_string()),
+                cors,
+            )
+        }
+        Err(join_error) => {
+            rt.logger.error(
+                "conflict_resolve_failed",
+                json!({"action": "restore_backup", "error": join_error.to_string()}),
+            );
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &ApiError::new(codes::INTERNAL)
+                    .with_detail(format!("restore_backup task failed: {join_error}")),
+                cors,
+            )
+        }
+    }
+}
+
+/// restore_backup 的实际写回（有意覆盖：无 expected_port 守卫、绕过 CAS；
+/// stage-5 §B「confirm 即授权」语义）。
+///
+/// 恢复顺序与 [`qioqio_platform::restore_payload`] 一致（applying 优先、
+/// applied 逆序）；每服务独立、跨服务继续、汇总错误；验证对拍后
+/// `journal → restored`（失败 → failed + 回滚报告）。空配置服务显式全关
+/// （platform `restore_config_or_off`，plan §5.3.2 修复 Python 跳过缺陷）。
+fn run_restore_backup(
+    backend: Arc<dyn qioqio_platform::backend::SystemProxyBackend>,
+    journal_path: std::path::PathBuf,
+    ctx: qioqio_platform::SystemContext,
+    expected_generation: u64,
+) -> qioqio_platform::Result<qioqio_platform::RestoreOutcome> {
+    let journal = qioqio_platform::RecoveryJournal::new(journal_path);
+    let now = ctx.clock.now();
+    let payload = journal
+        .load(now)?
+        .ok_or_else(|| qioqio_platform::PlatformError::Journal("journal missing".into()))?;
+    let snapshot_services: std::collections::BTreeMap<String, qioqio_platform::model::JsonMap> =
+        payload
+            .snapshot
+            .services
+            .iter()
+            .map(|service| (service.name.clone(), service.config.clone()))
+            .collect();
+    let mut order: Vec<String> = Vec::new();
+    if let Some(applying) = &payload.applying_service {
+        order.push(applying.clone());
+    }
+    let mut applied = payload.applied_services.clone();
+    applied.reverse();
+    for service in applied {
+        if !order.contains(&service) {
+            order.push(service);
+        }
+    }
+    let mut outcome = qioqio_platform::RestoreOutcome::default();
+    for name in &order {
+        let Some(recorded) = snapshot_services.get(name) else {
+            continue;
+        };
+        let config = qioqio_platform::restore::restore_config_or_off(recorded);
+        match backend.restore(name, &config) {
+            Ok(()) => outcome.restored_services.push(name.clone()),
+            Err(error) => outcome.errors.push(format!("{name}: {error}")),
+        }
+    }
+    let active_after = backend.read_active()?;
+    outcome.proxy_restored =
+        qioqio_platform::fingerprint::effective_maps_equiv(&payload.snapshot.active, &active_after);
+    outcome.restored = true;
+    let ok = outcome.errors.is_empty() && outcome.proxy_restored;
+    journal.update(expected_generation, now, |payload| {
+        payload.phase = if ok { "restored" } else { "failed" }.to_string();
+        payload.applying_service = None;
+        payload.rollback = Some(qioqio_platform::RollbackReport {
+            restored_services: outcome.restored_services.clone(),
+            errors: outcome.errors.clone(),
+            complete: outcome.errors.is_empty(),
+        });
+        payload
+            .notes
+            .push("conflict resolved: restore_backup (deliberate overwrite after confirm)".into());
+        payload
+            .notes
+            .push(format!("verification ok={}", outcome.proxy_restored));
+    })?;
+    outcome.reason = if ok {
+        "restore_backup".to_string()
+    } else {
+        "restore_backup_failed".to_string()
+    };
+    Ok(outcome)
 }
 
 /// `POST /api/takeover` 入口：`{"dryRun":true}` → 只读预检预览
@@ -1339,6 +2064,13 @@ async fn patch_config(
 }
 
 /// `PATCH /api/settings`。
+///
+/// 生效语义（t-settings-wire 如实披露）：gateway 侧超时窗口由
+/// supervisor `start_runtime` 从 settings.timeout 派生（启动快照，
+/// 见 `derive_timeouts`），本处理器只做「持久化 + 回显」，**不做热重载**
+/// ——timeout（以及其他运行参数）改动在下次 daemon 启动时生效。
+/// `settings_patched` 日志的 `gatewayAppliesOnNextStart` 字段标记本次
+/// patch 是否触及该类参数（metadata-only）。
 async fn patch_settings(
     rt: &Arc<DaemonRuntime>,
     body: Option<Value>,
@@ -1376,6 +2108,9 @@ async fn patch_settings(
         );
     }
     drop(settings);
+    // t-settings-wire：timeout 已接线 gateway（启动快照派生），PATCH 后
+    // 下次 daemon 启动生效（无热重载）；披露进日志 metadata。
+    let gateway_applies_on_next_start = patch.timeout.is_some();
     let mut restart_required = false;
     if patch.ports.is_some() || patch.launch_at_login.is_some() {
         let mut config = rt.config.write().await;
@@ -1398,7 +2133,10 @@ async fn patch_settings(
     }
     rt.logger.info(
         "settings_patched",
-        json!({"restartRequired": restart_required}),
+        json!({
+            "restartRequired": restart_required,
+            "gatewayAppliesOnNextStart": gateway_applies_on_next_start,
+        }),
     );
     if restart_required {
         return error_response(

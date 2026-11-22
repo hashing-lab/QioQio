@@ -31,13 +31,20 @@ pub struct SettingsDocument {
     pub log_retention: u32,
     /// 脱敏开关。
     pub redact: bool,
-    /// 上游超时（秒）。
+    /// 上游等待上限（秒，默认 30）。已接线（t-settings-wire）：supervisor
+    /// `derive_timeouts` 派生 gateway `upstream_connect`（clamp 1..=10，
+    /// 仅收紧方向；默认 30 → 历史默认 10s）。gateway config 是启动快照，
+    /// PATCH 后**下次 daemon 启动生效**（无热重载）。
     pub timeout: u32,
-    /// 重试次数。
+    /// 重试次数（**保留字段**：全仓无运行时消费者——PATCH 接受并持久化、
+    /// GET 回显，不影响任何行为；真实落点拆分至 t-settings-limits）。
     pub retries: u32,
-    /// 并发上限。
+    /// 并发上限（**保留字段**：同 retries，无运行时消费者；落点
+    /// t-settings-limits）。
     pub concurrency: u32,
-    /// telemetry（恒 false：无任何遥测出口）。
+    /// telemetry 偏好（2026-11-23 与行为对齐：接受任意布尔并持久化/回显
+    /// ——UI 有真实开关（冻结面），但 daemon **无任何遥测出口**，值不影响
+    /// 任何行为；并非「恒 false」，也不做 400 拒绝）。
     pub telemetry: bool,
     /// HTTPS 检查（MITM）意图。
     pub https_inspection: bool,
@@ -233,6 +240,35 @@ mod tests {
         assert_eq!(doc.retries, 2, "untouched field unchanged");
         // 幂等：同 patch 再打 → 无变化。
         assert!(!doc.apply_patch(&patch));
+    }
+
+    #[test]
+    fn telemetry_and_reserved_fields_persist_without_runtime_effect() {
+        // t-settings-wire 消解注释矛盾：telemetry 接受任意布尔并持久化/回显
+        // （UI 冻结面有真实开关，Settings.tsx:281），daemon 无任何遥测出口
+        // ——值不影响行为，因此不 400 拒绝；retries/concurrency 为保留字段，
+        // 同样只做偏好持久化（落点 t-settings-limits）。
+        let mut doc = SettingsDocument::default();
+        assert!(!doc.telemetry);
+        let changed = doc.apply_patch(&qioqio_contract::SettingsPatch {
+            telemetry: Some(true),
+            retries: Some(5),
+            concurrency: Some(16),
+            ..Default::default()
+        });
+        assert!(changed);
+        assert!(
+            doc.telemetry,
+            "telemetry=true accepted and stored (echo-only)"
+        );
+        assert_eq!(doc.retries, 5);
+        assert_eq!(doc.concurrency, 16);
+        // 回写 false 同样接受（纯偏好持久化，无出口）。
+        assert!(doc.apply_patch(&qioqio_contract::SettingsPatch {
+            telemetry: Some(false),
+            ..Default::default()
+        }));
+        assert!(!doc.telemetry);
     }
 
     #[test]
