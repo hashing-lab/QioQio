@@ -272,13 +272,18 @@ impl TestEcosystem {
             None
         };
 
-        // 7. Frontend。
+        // 7. Frontend（与 MitmDeps 共用同一个 Flow recorder：HTTP 行与
+        //    CONNECT 隧道行都进同一记录序列，便于精确计数断言）。
         let frontend_deps = Arc::new(FrontendDeps {
             policy: Arc::clone(&plane),
             sink: sink.clone(),
             resolver: Arc::new(FixedIdentityResolver::new(
                 setup.identity.clone().unwrap_or_else(test_identity),
             )),
+            flow: setup
+                .flow
+                .clone()
+                .map(|recorder| recorder as Arc<dyn FlowSink>),
         });
         let frontend = FrontendServer::bind(Arc::new(config.clone()), frontend_deps)
             .await

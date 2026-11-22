@@ -34,6 +34,7 @@ use crate::{
     config::GatewayConfig,
     error::{GatewayError, Result},
     events::{EventSink, new_connection_id},
+    flow::{FlowKind, FlowOutcome, FlowRecord, FlowSink},
     forward::{BoxBody, ForwardError, box_incoming_limited, forward_request},
     headers::{sanitize_request_headers, sanitize_response_headers},
     identity::IdentityResolver,
@@ -60,6 +61,9 @@ pub struct FrontendDeps {
     pub policy: Arc<PolicyPlane>,
     pub sink: Arc<dyn EventSink>,
     pub resolver: Arc<dyn IdentityResolver>,
+    /// metadata-only Flow 记录出口（pre-TLS raw CONNECT 隧道落 `tunnel` 行；
+    /// 与 MITM 共用同一 [`FlowSink`]）。None = 不采集。
+    pub flow: Option<Arc<dyn FlowSink>>,
 }
 
 /// 已绑定的 Frontend 监听。
@@ -435,6 +439,18 @@ impl FrontendService {
         {
             Ok(stream) => stream,
             Err(err) => {
+                if let Some(flow) = &self.deps.flow {
+                    let meta = TunnelMeta::new(&decision, &identity, &authority);
+                    flow.record(meta.flow_record(
+                        &self.connection_id,
+                        0,
+                        0,
+                        0,
+                        StatusCode::BAD_GATEWAY.as_u16(),
+                        FlowOutcome::UpstreamError,
+                        &format!("upstream unavailable: {err}"),
+                    ));
+                }
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     &format!("upstream unavailable: {err}"),
@@ -444,12 +460,17 @@ impl FrontendService {
         };
         let connection_id = self.connection_id.clone();
         let sink = Arc::clone(&self.deps.sink);
+        let flow = self.deps.flow.clone();
+        // pre-TLS 决策与身份在 spawn 前固化为纯元数据（隧道行不感知 TLS 内部）。
+        let meta = TunnelMeta::new(&decision, &identity, &authority);
         tokio::spawn(async move {
             let mut req = req;
             match hyper::upgrade::on(&mut req).await {
                 Ok(upgraded) => {
+                    let started = std::time::Instant::now();
                     let (to_upstream, to_client) =
                         relay_bidirectional(TokioIo::new(upgraded), upstream_stream).await;
+                    let duration_ms = started.elapsed().as_millis() as u64;
                     sink.emit(
                         "connection.closed",
                         json!({
@@ -459,12 +480,34 @@ impl FrontendService {
                             "bytes_to_client": to_client,
                         }),
                     );
+                    if let Some(flow) = flow {
+                        flow.record(meta.flow_record(
+                            &connection_id,
+                            to_upstream,
+                            to_client,
+                            duration_ms,
+                            200,
+                            FlowOutcome::Completed,
+                            "",
+                        ));
+                    }
                 }
                 Err(_err) => {
                     sink.emit(
                         "connection.closed",
                         json!({"connection_id": connection_id, "reason": "upgrade_failed"}),
                     );
+                    if let Some(flow) = flow {
+                        flow.record(meta.flow_record(
+                            &connection_id,
+                            0,
+                            0,
+                            0,
+                            200,
+                            FlowOutcome::ClientCancelled,
+                            "upgrade_failed",
+                        ));
+                    }
                 }
             }
         });
@@ -595,7 +638,8 @@ impl FrontendService {
             &decision,
             &identity,
             &authority,
-            json!({"websocket": websocket, "path": path}),
+            // request 阶段决策事件带 method（真机复核：事后无法判别 GET/POST）。
+            json!({"websocket": websocket, "path": path, "method": req.method().as_str()}),
         );
 
         if websocket {
@@ -936,6 +980,79 @@ impl FrontendService {
             }),
         );
         text_response(err.status(), &err.detail(), true)
+    }
+}
+
+/// pre-TLS 隧道行元数据（CONNECT authority + 决策词 + 身份；纯元数据，
+/// 绝不携带 TLS 内部内容——ARCH §10）。
+struct TunnelMeta {
+    decision: String,
+    reason: String,
+    endpoint_id: String,
+    selected_rule_id: String,
+    rule_name: String,
+    trace: Vec<qioqio_contract::TraceStep>,
+    app: String,
+    session_id: String,
+    host: String,
+    port: u16,
+}
+
+impl TunnelMeta {
+    fn new(
+        decision: &qioqio_contract::PolicyDecision,
+        identity: &AppIdentity,
+        authority: &Authority,
+    ) -> Self {
+        Self {
+            decision: decision.decision.clone(),
+            reason: decision.reason.clone(),
+            endpoint_id: decision.endpoint_id.clone().unwrap_or_default(),
+            selected_rule_id: decision.selected_rule_id.clone().unwrap_or_default(),
+            rule_name: decision.rule_name.clone().unwrap_or_default(),
+            trace: decision.trace.clone(),
+            app: identity.name.clone(),
+            session_id: identity.launch_session_id.clone(),
+            host: authority.host().to_string(),
+            port: authority.port(),
+        }
+    }
+
+    /// 隧道 FlowRecord（kind=tunnel、method=CONNECT、path 空串——无 HTTP 语义）。
+    #[allow(clippy::too_many_arguments)] // 与 mitm::record_flow 同形
+    fn flow_record(
+        &self,
+        connection_id: &str,
+        bytes_to_upstream: u64,
+        bytes_to_client: u64,
+        duration_ms: u64,
+        status: u16,
+        outcome: FlowOutcome,
+        detail: &str,
+    ) -> FlowRecord {
+        FlowRecord {
+            connection_id: connection_id.to_string(),
+            listener: "frontend",
+            kind: FlowKind::Tunnel,
+            endpoint_id: self.endpoint_id.clone(),
+            decision: self.decision.clone(),
+            reason: self.reason.clone(),
+            selected_rule_id: self.selected_rule_id.clone(),
+            rule_name: self.rule_name.clone(),
+            trace: self.trace.clone(),
+            method: "CONNECT".to_string(),
+            host: self.host.clone(),
+            port: self.port,
+            app: self.app.clone(),
+            session_id: self.session_id.clone(),
+            bytes_to_upstream,
+            bytes_to_client,
+            duration_ms,
+            status,
+            outcome,
+            detail: detail.to_string(),
+            ..FlowRecord::default()
+        }
     }
 }
 

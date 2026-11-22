@@ -806,6 +806,10 @@ async fn bind_gateway(
             "CA material unavailable; MITM listener cannot start".to_string(),
         ));
     };
+    // 同一个 FlowSink（FlowBridge）注入 MITM 与 Frontend：HTTP 行与 CONNECT
+    // 隧道行（kind=tunnel）都进 /api/requests 的同一 ring。
+    let flow_bridge: Arc<dyn FlowSink> =
+        Arc::new(FlowBridge::new(Arc::clone(requests), sink.bus()));
     let mitm_deps = Arc::new(MitmDeps {
         policy: Arc::clone(&stores.plane),
         sink: Arc::clone(sink) as Arc<dyn EventSink>,
@@ -816,7 +820,7 @@ async fn bind_gateway(
         )),
         upstream_tls: Arc::new(UpstreamTls::new(&[])?),
         llm: Some(Arc::clone(llm)),
-        flow: Some(Arc::new(FlowBridge::new(Arc::clone(requests), sink.bus())) as Arc<dyn FlowSink>),
+        flow: Some(Arc::clone(&flow_bridge)),
     });
     let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps.clone()).await?;
     let mut service_config = config.clone();
@@ -825,6 +829,7 @@ async fn bind_gateway(
         policy: Arc::clone(&stores.plane),
         sink: Arc::clone(sink) as Arc<dyn EventSink>,
         resolver: Arc::new(UnknownIdentityResolver) as Arc<dyn IdentityResolver>,
+        flow: Some(Arc::clone(&flow_bridge)),
     });
     let frontend =
         FrontendServer::bind(Arc::new(service_config), Arc::clone(&frontend_deps)).await?;

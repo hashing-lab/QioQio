@@ -413,6 +413,7 @@ async fn requests_usage_providers_and_policy_shapes() {
     let record = qioqio_gateway::flow::FlowRecord {
         connection_id: "conn-it-1".into(),
         listener: "mitm",
+        kind: qioqio_contract::FlowKind::Http,
         endpoint_id: "ep-anthropic".into(),
         adapter: "anthropic_messages".into(),
         decision: "route".into(),
@@ -552,6 +553,146 @@ async fn requests_usage_providers_and_policy_shapes() {
     .await;
     assert_eq!(response.status, 200);
     assert!(response.json()["ingress"].is_array());
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+/// 经 frontend 的 pre-TLS passthrough CONNECT 隧道必须落 `status=tunnel`
+/// 行（真实 agent 流量可见性的根因修复；契约 §1.10）。
+#[tokio::test]
+async fn tunnel_connect_surfaces_in_requests_and_skips_usage() {
+    use std::time::Instant;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let running = boot("tunnel").await;
+
+    // 本地假 origin：收到字节原样回显（全部 127.0.0.1，无公网依赖）。
+    let origin = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let origin_port = origin.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = origin.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // 经 frontend CONNECT 127.0.0.1:{origin}（非 QioQio 服务端口 → 放行）。
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", running.ports.frontend))
+        .await
+        .unwrap();
+    let connect_request = format!(
+        "CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+    );
+    stream.write_all(connect_request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream.read(&mut byte).await.unwrap();
+        assert!(n > 0, "CONNECT head eof");
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"),
+        "tunnel established: {}",
+        String::from_utf8_lossy(&head)
+    );
+    // 隧道内交换几字节后断开（relay 结束 → 隧道行落盘）。
+    stream.write_all(b"ping").await.unwrap();
+    let mut echo = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echo))
+        .await
+        .expect("echo within 5s")
+        .expect("echo read");
+    assert_eq!(&echo, b"ping", "bytes must round-trip the raw tunnel");
+    drop(stream);
+
+    // /api/requests?status=tunnel 轮询到该行。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut page = None;
+    while Instant::now() < deadline {
+        let response = http_request(
+            running.port(),
+            "GET",
+            "/api/requests?status=tunnel&limit=10",
+            Some(running.token()),
+            None,
+        )
+        .await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        let body = response.json();
+        if body["requests"].as_array().map(|a| a.len()).unwrap_or(0) >= 1 {
+            page = Some(body);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let body = page.expect("tunnel row must appear in /api/requests");
+    let log = &body["requests"][0];
+    assert_eq!(log["status"], "tunnel");
+    assert_eq!(log["strategy"], "passthrough");
+    assert_eq!(log["method"], "CONNECT");
+    assert_eq!(log["host"], "127.0.0.1");
+    // 契约 RequestLog 无 port 字段（端口在 gateway FlowRecord 层留痕，
+    // gateway_proxy::connect_unknown_endpoint_records_exactly_one_tunnel_flow
+    // 已断言 host/port 与 CONNECT authority 一致）。
+    assert_eq!(log["path"], "");
+    assert_eq!(log.get("code"), None, "tunnel 行无 HTTP code");
+    assert_eq!(log.get("ttft"), None, "tunnel 行无 TTFT");
+    assert_eq!(log.get("usage"), None, "tunnel 行无 usage");
+    assert!(log["bytes"].as_u64().unwrap_or(0) > 0, "{log}");
+    assert!(log["latency"].as_f64().is_some(), "{log}");
+
+    // 无过滤的全量列表恰好这 1 行（status 查询参数与行内容一致）。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/requests?limit=10",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    let body = response.json();
+    assert_eq!(body["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(body["requests"][0]["status"], "tunnel");
+
+    // /api/usage：隧道行不产生桶、不计 requests。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/usage?groupBy=model",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    let body = response.json();
+    assert_eq!(
+        body["buckets"].as_array().unwrap().len(),
+        0,
+        "tunnel rows must not create usage buckets: {}",
+        response.body
+    );
+
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }

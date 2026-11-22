@@ -9,7 +9,9 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 
-use qioqio_contract::{FallbackInfo, Usage};
+use qioqio_contract::{FallbackInfo, TraceStep, Usage};
+
+pub use qioqio_contract::FlowKind;
 
 /// 请求终态（唯一终态语义；取消与失败不混入 completed）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -32,11 +34,20 @@ pub struct FlowRecord {
     pub connection_id: String,
     /// `frontend` | `mitm`。
     pub listener: &'static str,
+    /// `tunnel`（pre-TLS raw CONNECT，无 HTTP 语义）| `http`（MITM 终止的
+    /// 请求行）。缺省 `http`（既有 MITM 记录不感知该字段）。
+    pub kind: FlowKind,
     pub endpoint_id: String,
     pub adapter: String,
     /// canonical 决策词（route|keep|passthrough|bypass）。
     pub decision: String,
     pub reason: String,
+    /// 命中的路由规则 id（无规则/未命中 = 空串；default 命中 = "default"）。
+    pub selected_rule_id: String,
+    /// 命中规则的展示名（空串 = 未命中任何规则）。
+    pub rule_name: String,
+    /// 唯一 PolicyEvaluator 的评估轨迹（metadata-only：rule id/名/命中/说明）。
+    pub trace: Vec<TraceStep>,
     pub method: String,
     pub host: String,
     pub port: u16,
@@ -76,10 +87,14 @@ impl Default for FlowRecord {
         Self {
             connection_id: String::new(),
             listener: "mitm",
+            kind: FlowKind::Http,
             endpoint_id: String::new(),
             adapter: String::new(),
             decision: String::new(),
             reason: String::new(),
+            selected_rule_id: String::new(),
+            rule_name: String::new(),
+            trace: Vec::new(),
             method: String::new(),
             host: String::new(),
             port: 0,
@@ -220,6 +235,52 @@ mod tests {
     }
 
     #[test]
+    fn rule_identity_and_trace_serialize_metadata_only() {
+        let mut record = sample();
+        record.selected_rule_id = "rule-demo".to_string();
+        record.rule_name = "Demo rule".to_string();
+        record.trace = vec![
+            qioqio_contract::TraceStep {
+                rule_id: "rule-demo".to_string(),
+                name: "Demo rule".to_string(),
+                matched: true,
+                note: "matched: endpoint=ep-anthropic model=claude-*".to_string(),
+            },
+            qioqio_contract::TraceStep {
+                rule_id: "endpoint-registry".to_string(),
+                name: "Endpoint registry".to_string(),
+                matched: false,
+                note: "no enabled endpoint route for api.anthropic.com".to_string(),
+            },
+        ];
+        let json = serde_json::to_string(&record).unwrap();
+        // 规则身份与轨迹按契约 camelCase 落盘。
+        assert!(json.contains("\"selectedRuleId\":\"rule-demo\""), "{json}");
+        assert!(json.contains("\"ruleName\":\"Demo rule\""), "{json}");
+        assert!(json.contains("\"ruleId\":\"rule-demo\""), "{json}");
+        assert!(json.contains("\"matched\":true"), "{json}");
+        // 轨迹 note 只含 host/rule/app/model 元数据——无正文/凭据通道。
+        for banned in [
+            "prompt",
+            "authorization",
+            "cookie",
+            "apiKey",
+            "\"body\"",
+            "\"system\"",
+            "\"messages\"",
+        ] {
+            assert!(
+                !json.to_ascii_lowercase().contains(&banned.to_ascii_lowercase()),
+                "flow trace must never carry {banned}: {json}"
+            );
+        }
+        // 缺省记录：空串/空轨迹（既有构造点走 ..default 不受影响）。
+        let empty = serde_json::to_string(&FlowRecord::default()).unwrap();
+        assert!(empty.contains("\"selectedRuleId\":\"\""), "{empty}");
+        assert!(empty.contains("\"trace\":[]"), "{empty}");
+    }
+
+    #[test]
     fn outcome_words_are_snake_case() {
         assert_eq!(
             serde_json::to_value(FlowOutcome::ClientCancelled).unwrap(),
@@ -229,6 +290,42 @@ mod tests {
             serde_json::to_value(FlowOutcome::Completed).unwrap(),
             "completed"
         );
+    }
+
+    #[test]
+    fn tunnel_record_is_metadata_only_and_snake_case_kind() {
+        let tunnel = FlowRecord {
+            connection_id: "conn-t1".to_string(),
+            listener: "frontend",
+            kind: FlowKind::Tunnel,
+            decision: "passthrough".to_string(),
+            reason: "unknown_endpoint".to_string(),
+            method: "CONNECT".to_string(),
+            host: "open.bigmodel.cn".to_string(),
+            port: 443,
+            app: "claude".to_string(),
+            status: 200,
+            duration_ms: 1500,
+            bytes_to_upstream: 320,
+            bytes_to_client: 1024,
+            outcome: FlowOutcome::Completed,
+            ..FlowRecord::default()
+        };
+        let json = serde_json::to_string(&tunnel).unwrap();
+        assert!(json.contains("\"kind\":\"tunnel\""), "{json}");
+        assert!(json.contains("\"method\":\"CONNECT\""), "{json}");
+        // 缺省 kind = http（既有 MITM 记录序列化不变）。
+        let http_json = serde_json::to_string(&sample()).unwrap();
+        assert!(http_json.contains("\"kind\":\"http\""), "{http_json}");
+        // 元数据之外无任何正文/凭据通道。
+        for banned in ["prompt", "authorization", "cookie", "apiKey", "\"body\""] {
+            assert!(
+                !json
+                    .to_ascii_lowercase()
+                    .contains(&banned.to_ascii_lowercase()),
+                "tunnel record must never carry {banned}: {json}"
+            );
+        }
     }
 
     #[test]

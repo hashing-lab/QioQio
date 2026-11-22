@@ -175,6 +175,17 @@ async fn sse_fragments_crlf_multiline_are_byte_identical_with_usage() {
     .expect("flow record");
     assert!(record.streaming, "{record:?}");
     assert_eq!(record.decision, "keep");
+    // 决策身份随记录落盘：已知 endpoint + default keep + 完整评估轨迹。
+    assert_eq!(record.endpoint_id, "ep-local-test");
+    assert_eq!(record.selected_rule_id, "default");
+    assert_eq!(record.rule_name, "Default rule");
+    assert!(
+        record
+            .trace
+            .iter()
+            .any(|step| step.rule_id == "default" && step.matched),
+        "trace must contain the default-rule hit: {record:?}"
+    );
     assert_eq!(record.status, 200);
     let usage = record.usage.expect("usage parsed from upstream SSE");
     assert_eq!(usage.quality, UsageQuality::Upstream);
@@ -437,6 +448,16 @@ async fn ws_codex_native_path_relay_echo_ping_pong_close() {
     assert_eq!(record.endpoint_id, "ep-codex-test");
     assert!(record.bytes_to_upstream > 0);
     assert!(record.bytes_to_client > 0);
+    // WS relay 行带真实决策词与评估轨迹（不再硬编码 keep / 丢 trace）。
+    assert_eq!(record.decision, "keep", "真实决策词（default keep）: {record:?}");
+    assert_eq!(record.selected_rule_id, "default");
+    assert!(
+        record
+            .trace
+            .iter()
+            .any(|step| step.rule_id == "default" && step.matched),
+        "ws relay row must carry the evaluator trace: {record:?}"
+    );
 }
 
 #[tokio::test]
@@ -752,6 +773,22 @@ async fn llm_route_rewrites_model_and_injects_provider_key() {
     assert_eq!(flow.model_source, "rule");
     assert!(flow.request_modified);
     assert_eq!(flow.outcome, FlowOutcome::Completed);
+    // route 命中：规则身份 + 评估轨迹随记录落盘（含被压过的 default 留痕）。
+    assert_eq!(flow.endpoint_id, "ep-local-test");
+    assert_eq!(flow.selected_rule_id, "rule-e2e-route");
+    assert_eq!(flow.rule_name, "E2E route");
+    assert!(
+        flow.trace
+            .iter()
+            .any(|step| step.rule_id == "rule-e2e-route" && step.matched),
+        "trace must contain the matched route rule: {flow:?}"
+    );
+    assert!(
+        flow.trace
+            .iter()
+            .any(|step| step.rule_id == "default" && !step.matched),
+        "default rule must appear as not evaluated: {flow:?}"
+    );
     let usage = flow.usage.clone().expect("usage from provider SSE");
     assert_eq!(
         (usage.tokens_in, usage.tokens_out, usage.cached),
@@ -815,6 +852,19 @@ async fn llm_keep_forwards_original_model_and_records_metadata() {
         "keep 也要解析 original_model"
     );
     assert_eq!(flow.provider, "", "keep 无 provider 改写");
+    // 已知路由请求（POST /v1/messages，无规则 → default keep）：
+    // endpoint 非空 + trace 非空且含 default 命中步（复核验收口径）。
+    assert_eq!(flow.endpoint_id, "ep-local-test", "{flow:?}");
+    assert!(
+        !flow.trace.is_empty()
+            && flow
+                .trace
+                .iter()
+                .any(|step| step.rule_id == "default" && step.matched),
+        "trace must contain the default-rule hit: {flow:?}"
+    );
+    assert_eq!(flow.selected_rule_id, "default");
+    assert_eq!(flow.rule_name, "Default rule");
     assert!(
         flow.usage.is_none() || flow.usage.as_ref().unwrap().quality == UsageQuality::Upstream,
         "usage 缺席（echo 非 LLM 响应）或为真实 upstream 值，绝不编造"
@@ -988,6 +1038,15 @@ async fn llm_unknown_provider_degrades_to_keep() {
     assert_eq!(flow.decision, "keep");
     assert!(!flow.request_modified);
     assert_eq!(flow.original_model, "claude-sonnet-4");
+    // 降级 keep 仍带规则身份与轨迹（命中的是 rule-ghost，而非 default）。
+    assert_eq!(flow.endpoint_id, "ep-local-test");
+    assert_eq!(flow.selected_rule_id, "rule-ghost");
+    assert!(
+        flow.trace
+            .iter()
+            .any(|step| step.rule_id == "rule-ghost" && step.matched),
+        "trace must contain the ghost-rule hit: {flow:?}"
+    );
 }
 
 #[test]
@@ -1087,6 +1146,7 @@ async fn llm_unsupported_adapter_identified_but_never_rewritten() {
             resolver: Arc::new(qioqio_gateway::FixedIdentityResolver::new(
                 test_identity_with_session("sess-gemini"),
             )),
+            flow: Some(Arc::clone(&recorder) as Arc<dyn qioqio_gateway::FlowSink>),
         }),
     )
     .await

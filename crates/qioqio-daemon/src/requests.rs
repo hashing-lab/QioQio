@@ -1,14 +1,14 @@
 //! RequestLog 存储 + usage 聚合（daemon `/api/requests`、`/api/usage`）。
 //!
 //! 数据来源：gateway MITM 的 metadata-only [`FlowRecord`]（经 `FlowSink`
-//! 注入）。转换处只映射元数据；`trace` 本阶段如实为空（gateway 侧 FlowRecord
-//! 未携带 trace，stage-7 阶段接 PolicyPlane 返回值后补齐——KNOWN-LIMITATIONS
-//! 有对应条目）。绝不记录 prompt/Authorization/Cookie/token/body。
+//! 注入）。转换处只映射元数据；`trace`/规则身份随 FlowRecord 原样透传
+//!（PolicyEvaluator 输出，note 只含 host/rule/app/model 元数据）。
+//! 绝不记录 prompt/Authorization/Cookie/token/body。
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use qioqio_contract::{RequestLog, RequestStatus, RequestStrategy, UsageGroupBy};
+use qioqio_contract::{FlowKind, RequestLog, RequestStatus, RequestStrategy, UsageGroupBy};
 use qioqio_gateway::flow::{FlowOutcome, FlowRecord, FlowSink};
 
 /// ring 容量。
@@ -167,6 +167,11 @@ impl RequestStore {
             {
                 continue;
             }
+            if log.status == RequestStatus::Tunnel {
+                // CONNECT 隧道行无 token 语义，也不计入 requests（契约 §1.10：
+                // tunnel 行只是连接留痕，不进 usage 聚合）。
+                continue;
+            }
             let key = group_key(log, group_by);
             let entry = buckets.entry(key).or_default();
             entry.tokens_in += log.usage.as_ref().map(|u| u.tokens_in).unwrap_or(0);
@@ -305,6 +310,14 @@ pub fn flow_to_request_log(record: &FlowRecord) -> RequestLog {
         FlowOutcome::UpstreamError => (RequestStatus::Error, Some("upstream_error".into())),
         FlowOutcome::Rejected => (RequestStatus::Error, Some("rejected".into())),
     };
+    // tunnel 行（pre-TLS raw CONNECT）：只有连接元数据——无 code/ttft/usage
+    //（契约 §1.10 status="tunnel"；UI 仅在 code 缺失时按 TCP 隧道展示）。
+    let is_tunnel = record.kind == FlowKind::Tunnel;
+    let status = if is_tunnel {
+        RequestStatus::Tunnel
+    } else {
+        status
+    };
     RequestLog {
         // id 由 store push 时按序号编号（`req-<n>`）。
         id: String::new(),
@@ -337,20 +350,28 @@ pub fn flow_to_request_log(record: &FlowRecord) -> RequestLog {
         actual_model: non_empty(record.actual_model.clone()),
         provider: record.provider.clone(),
         strategy,
-        rule_id: None,
-        rule_name: None,
-        trace: Vec::new(),
+        rule_id: non_empty(record.selected_rule_id.clone()),
+        rule_name: non_empty(record.rule_name.clone()),
+        trace: record.trace.clone(),
         status,
-        code: if record.status == 0 {
+        code: if is_tunnel || record.status == 0 {
             None
         } else {
             Some(record.status)
         },
         latency: Some(record.duration_ms as f64),
-        ttft: record.ttft_ms.map(|v| v as f64),
+        ttft: if is_tunnel {
+            None
+        } else {
+            record.ttft_ms.map(|v| v as f64)
+        },
         // usage（含 quality）来自 gateway 对真实 upstream 响应的解析；缺失时
         // 如实缺席，不做本地估算编造。
-        usage: record.usage.clone(),
+        usage: if is_tunnel {
+            None
+        } else {
+            record.usage.clone()
+        },
         bytes: Some(record.bytes_to_client + record.bytes_to_upstream),
         error,
         fallback: record.fallback.clone(),
@@ -365,16 +386,25 @@ fn non_empty(value: String) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qioqio_contract::{FallbackInfo, Usage, UsageQuality};
+    use qioqio_contract::{FallbackInfo, TraceStep, Usage, UsageQuality};
 
     fn sample_record() -> FlowRecord {
         FlowRecord {
             connection_id: "conn-abc".into(),
             listener: "mitm",
+            kind: qioqio_contract::FlowKind::Http,
             endpoint_id: "ep-anthropic".into(),
             adapter: "anthropic_messages".into(),
             decision: "route".into(),
             reason: "rule:demo".into(),
+            selected_rule_id: "rule-demo".into(),
+            rule_name: "Demo rule".into(),
+            trace: vec![TraceStep {
+                rule_id: "rule-demo".into(),
+                name: "Demo rule".into(),
+                matched: true,
+                note: "matched: endpoint=ep-anthropic".into(),
+            }],
             method: "POST".into(),
             host: "api.anthropic.com".into(),
             port: 443,
@@ -415,13 +445,118 @@ mod tests {
         assert_eq!(log.latency, Some(900.0));
         assert_eq!(log.ttft, Some(120.0));
         assert_eq!(log.bytes, Some(4096 + 1024));
-        assert!(log.trace.is_empty(), "trace 本阶段如实为空");
+        // 规则身份与评估轨迹随 FlowRecord 原样透传。
+        assert_eq!(log.rule_id.as_deref(), Some("rule-demo"));
+        assert_eq!(log.rule_name.as_deref(), Some("Demo rule"));
+        assert_eq!(log.trace.len(), 1);
+        assert_eq!(log.trace[0].rule_id, "rule-demo");
+        assert!(log.trace[0].matched);
         assert!(log.error.is_none());
         assert!(log.fallback.is_some());
         // 空模型 → None（不是空串）。
         let mut empty_model = sample_record();
         empty_model.original_model = String::new();
         assert_eq!(flow_to_request_log(&empty_model).original_model, None);
+    }
+
+    #[test]
+    fn missing_rule_identity_maps_to_none_and_empty_trace() {
+        // 未命中任何规则（如真机 GET /v1/messages 经 MITM 的 passthrough）：
+        // rule_id/rule_name 为空串 → None，trace 原样透传（含 endpoint-registry
+        // 未命中步），/api/requests/{id}.trace 不再恒空但仍如实。
+        let mut record = sample_record();
+        record.decision = "passthrough".into();
+        record.selected_rule_id = String::new();
+        record.rule_name = String::new();
+        record.trace = vec![TraceStep {
+            rule_id: "endpoint-registry".into(),
+            name: "Endpoint registry".into(),
+            matched: false,
+            note: "no enabled endpoint route for api.anthropic.com".into(),
+        }];
+        let log = flow_to_request_log(&record);
+        assert_eq!(log.strategy, RequestStrategy::Passthrough);
+        assert_eq!(log.rule_id, None, "空串规则 id → None（与 endpoint_id 同法）");
+        assert_eq!(log.rule_name, None);
+        assert_eq!(log.trace.len(), 1);
+        assert_eq!(log.trace[0].rule_id, "endpoint-registry");
+        assert!(!log.trace[0].matched);
+        // 序列化不含任何正文/凭据通道（metadata-only 边界不回归）。
+        let json = serde_json::to_string(&log).unwrap();
+        for banned in ["prompt", "authorization", "cookie", "apiKey", "\"body\""] {
+            assert!(
+                !json.to_ascii_lowercase().contains(&banned.to_ascii_lowercase()),
+                "request log must never carry {banned}: {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn tunnel_record_maps_to_tunnel_row_without_code_ttft_usage() {
+        let tunnel = FlowRecord {
+            connection_id: "conn-t".into(),
+            listener: "frontend",
+            kind: qioqio_contract::FlowKind::Tunnel,
+            decision: "passthrough".into(),
+            reason: "unknown_endpoint".into(),
+            method: "CONNECT".into(),
+            host: "open.bigmodel.cn".into(),
+            port: 443,
+            path: String::new(),
+            app: "claude".into(),
+            status: 200,
+            duration_ms: 1500,
+            bytes_to_upstream: 320,
+            bytes_to_client: 1024,
+            outcome: FlowOutcome::Completed,
+            ..FlowRecord::default()
+        };
+        let log = flow_to_request_log(&tunnel);
+        assert_eq!(log.status, RequestStatus::Tunnel);
+        assert_eq!(log.strategy, RequestStrategy::Passthrough);
+        assert_eq!(log.method.as_deref(), Some("CONNECT"));
+        assert_eq!(log.code, None, "tunnel 行无 HTTP code");
+        assert_eq!(log.ttft, None);
+        assert_eq!(log.usage, None);
+        assert_eq!(log.path, "");
+        assert_eq!(log.agent_label, "claude");
+        assert_eq!(log.bytes, Some(320 + 1024));
+        assert!(log.error.is_none());
+        // bypass 决策同样映射（决策词 → strategy）。
+        let mut bypass = tunnel.clone();
+        bypass.decision = "bypass".into();
+        assert_eq!(
+            flow_to_request_log(&bypass).strategy,
+            RequestStrategy::Bypass
+        );
+    }
+
+    #[test]
+    fn usage_skips_tunnel_rows() {
+        let store = std::sync::Arc::new(RequestStore::new());
+        let bus = std::sync::Arc::new(crate::events::EventBus::default());
+        let bridge = FlowBridge::new(std::sync::Arc::clone(&store), bus);
+        bridge.record(sample_record());
+        let tunnel = FlowRecord {
+            connection_id: "conn-t".into(),
+            listener: "frontend",
+            kind: qioqio_contract::FlowKind::Tunnel,
+            decision: "passthrough".into(),
+            method: "CONNECT".into(),
+            host: "open.bigmodel.cn".into(),
+            port: 443,
+            status: 200,
+            duration_ms: 100,
+            outcome: FlowOutcome::Completed,
+            ..FlowRecord::default()
+        };
+        bridge.record(tunnel);
+        let buckets = store.usage(None, None, UsageGroupBy::Model);
+        // 隧道行不产生桶，也不增加 requests 计数。
+        assert_eq!(buckets.len(), 1, "tunnel row must not create a bucket");
+        let total: u64 = buckets.iter().map(|b| b.requests).sum();
+        assert_eq!(total, 1, "tunnel row must not be counted as a request");
+        assert_eq!(store.len(), 2, "tunnel row itself is still stored");
     }
 
     #[test]

@@ -18,8 +18,9 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use qioqio_contract::AttributionConfidence;
+use qioqio_contract::{AttributionConfidence, FlowKind};
 use qioqio_gateway::events::CaptureSink;
+use qioqio_gateway::flow::{FlowOutcome, FlowRecorder};
 use qioqio_gateway::{
     FixedIdentityResolver, FrontendDeps, FrontendServer, GatewayConfig, GatewayError, Limits,
     MitmDeps, MitmServer, PolicyPlane, UpstreamRoute,
@@ -27,7 +28,7 @@ use qioqio_gateway::{
 use qioqio_policy::{AppIdentity, BypassConfig, EndpointRegistry, OrderedRuleStore};
 use support::{
     TestEcosystem, http_get_via_mitm, https_get_with_alpn, raw_http, target_port_of, test_config,
-    wait_for_event, wait_for_event_matching,
+    wait_for_event, wait_for_event_matching, wait_for_flow,
 };
 
 async fn spawn_ecosystem(
@@ -52,6 +53,7 @@ fn frontend_deps(sink: Arc<CaptureSink>, policy: Arc<PolicyPlane>) -> Arc<Fronte
         policy,
         sink,
         resolver: Arc::new(FixedIdentityResolver::new(known_identity())),
+        flow: None,
     })
 }
 
@@ -241,6 +243,265 @@ async fn connect_unknown_endpoint_raw_tunnel_relay_bytes() {
 }
 
 #[tokio::test]
+async fn connect_unknown_endpoint_records_exactly_one_tunnel_flow() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        test_config(),
+        BypassConfig::empty(),
+        support::LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..support::LlmTestSetup::default()
+        },
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+    // CONNECT 到 127.0.0.1（非 registry host）→ pre-TLS passthrough raw tunnel。
+    let (status, body) = https_get_with_alpn(
+        eco.frontend_port(),
+        "127.0.0.1",
+        origin_port,
+        "/echo",
+        &[],
+        &ca_cert,
+        b"http/1.1",
+    )
+    .await;
+    assert_eq!(status, 200, "raw tunnel must serve the request: {body}");
+    assert!(body.contains("origin-echo"), "{body}");
+
+    // 隧道结束必须恰好落 1 条 kind=tunnel 记录（metadata-only）。
+    let record = wait_for_flow(
+        recorder.as_ref(),
+        |r| {
+            r.listener == "frontend"
+                && r.kind == FlowKind::Tunnel
+                && r.method == "CONNECT"
+                && r.host == "127.0.0.1"
+                && r.port == origin_port
+                && r.path.is_empty()
+                && r.decision == "passthrough"
+                && r.outcome == FlowOutcome::Completed
+                && r.status == 200
+                && r.bytes_to_upstream > 0
+                && r.bytes_to_client > 0
+                && r.usage.is_none()
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("frontend must record exactly one tunnel flow row");
+    assert_eq!(record.app, "test-agent", "identity reaches the tunnel row");
+    // pre-TLS 决策的评估轨迹随隧道行落盘（未知 endpoint → endpoint-registry
+    // 未命中步），/api/requests 的 tunnel 行 trace 不再恒空。
+    assert!(
+        record
+            .trace
+            .iter()
+            .any(|step| step.rule_id == "endpoint-registry" && !step.matched),
+        "tunnel row must carry the pre-TLS trace: {record:?}"
+    );
+    assert_eq!(record.selected_rule_id, "", "unknown endpoint 未命中规则");
+    let records = recorder.snapshot();
+    assert_eq!(
+        records.len(),
+        1,
+        "exactly one record (no doubles): {records:?}"
+    );
+}
+
+#[tokio::test]
+async fn connect_known_endpoint_records_http_flow_not_tunnel() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        test_config(),
+        BypassConfig::empty(),
+        support::LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..support::LlmTestSetup::default()
+        },
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+    // 走 MITM 的已知 endpoint CONNECT。
+    let (status, body) = https_get_with_alpn(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[],
+        &ca_cert,
+        b"http/1.1",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let record = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.listener == "mitm" && r.path == "/v1/messages",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("mitm http flow row");
+    assert_eq!(record.kind, FlowKind::Http);
+    // method 不再缺失（此前恒空串）。
+    assert_eq!(record.method, "GET", "mitm row must carry the real method");
+    // 已知 endpoint（无规则 → default keep）：决策词/endpoint/规则身份/trace
+    // 全部落进 FlowRecord（/api/requests/{id}.trace 的数据源）。
+    assert_eq!(record.decision, "keep", "no rules → default keep: {record:?}");
+    assert_eq!(record.endpoint_id, "ep-local-test");
+    assert_eq!(record.selected_rule_id, "default");
+    assert_eq!(record.rule_name, "Default rule");
+    assert!(
+        record
+            .trace
+            .iter()
+            .any(|step| step.rule_id == "default" && step.matched),
+        "trace must contain the default-rule hit: {record:?}"
+    );
+    // CONNECT 自身不落隧道行（不重复计数）。
+    let records = recorder.snapshot();
+    assert!(
+        records.iter().all(|r| r.kind != FlowKind::Tunnel),
+        "mitm'd CONNECT must not also produce a tunnel row: {records:?}"
+    );
+    assert_eq!(records.len(), 1, "exactly the http row: {records:?}");
+}
+
+#[tokio::test]
+async fn mitm_known_host_non_routed_request_records_passthrough_trace() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        test_config(),
+        BypassConfig::empty(),
+        support::LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..support::LlmTestSetup::default()
+        },
+    )
+    .await;
+    // 真机 2026-11-23 场景的 loopback 复现：已知 host（CONNECT 命中
+    // ep-local-test → 进 MITM），但请求 path 不在该 endpoint 的 routes 里
+    //（内置注册表对 /v1/messages 只登记 POST——该精确组合由
+    // src/mitm.rs 的 base_flow_record 单测钉住）→ request 阶段 passthrough。
+    let plain_port = target_port_of(&eco, "origin_plain");
+    let ca_cert = eco.ca_cert_der();
+    let (status, body) = https_get_with_alpn(
+        eco.frontend_port(),
+        eco.known_host(),
+        plain_port,
+        "/v1/healthz",
+        &[],
+        &ca_cert,
+        b"http/1.1",
+    )
+    .await;
+    assert_eq!(status, 200, "non-routed path must still relay: {body}");
+
+    let record = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.listener == "mitm" && r.path == "/v1/healthz",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("mitm http flow row for non-routed request");
+    assert_eq!(record.decision, "passthrough", "{record:?}");
+    assert_eq!(record.endpoint_id, "", "非路由请求无 endpoint");
+    assert_eq!(record.method, "GET");
+    assert!(
+        record
+            .trace
+            .iter()
+            .any(|step| step.rule_id == "endpoint-registry" && !step.matched),
+        "trace must explain the registry miss: {record:?}"
+    );
+    // 决策事件带 method（真机复核：request 阶段 decision 事件缺 method）。
+    assert!(
+        wait_for_event_matching(
+            &sink,
+            |name, fields| {
+                name == "decision"
+                    && fields["listener"] == "mitm"
+                    && fields["phase"] == "request"
+                    && fields["method"] == "GET"
+            },
+            Duration::from_secs(3)
+        )
+        .await,
+        "request-phase decision must carry method: {:?}",
+        sink.snapshot()
+    );
+}
+
+#[tokio::test]
+async fn connect_global_bypass_records_exactly_one_bypass_tunnel_flow() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let bypass = BypassConfig::from_json(
+        &serde_json::json!({"global_bypass_hosts": ["localhost"]}),
+        None,
+    )
+    .unwrap();
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        test_config(),
+        bypass,
+        support::LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..support::LlmTestSetup::default()
+        },
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+    // global bypass 命中 known host → raw tunnel + decision=bypass。
+    let (status, body) = https_get_with_alpn(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[],
+        &ca_cert,
+        b"http/1.1",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(body.contains("tls-origin-echo"), "{body}");
+    let record = wait_for_flow(
+        recorder.as_ref(),
+        |r| {
+            r.kind == FlowKind::Tunnel
+                && r.decision == "bypass"
+                && r.method == "CONNECT"
+                && r.host == eco.known_host()
+                && r.port == origin_port
+                && r.outcome == FlowOutcome::Completed
+                && r.bytes_to_upstream > 0
+                && r.bytes_to_client > 0
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("bypass tunnel flow row");
+    // bypass 硬门的评估轨迹同样随隧道行落盘。
+    assert!(
+        record
+            .trace
+            .iter()
+            .any(|step| step.rule_id == "pre-tls:global-bypass" && step.matched),
+        "bypass tunnel row must carry the hard-gate trace: {record:?}"
+    );
+    let records = recorder.snapshot();
+    assert_eq!(records.len(), 1, "exactly one bypass row: {records:?}");
+}
+
+#[tokio::test]
 async fn connect_known_endpoint_goes_through_mitm_with_tls() {
     let sink = Arc::new(CaptureSink::default());
     let eco = spawn_ecosystem(Arc::clone(&sink), |_| {}).await;
@@ -273,7 +534,8 @@ async fn connect_known_endpoint_goes_through_mitm_with_tls() {
     );
     assert!(!seen.contains("x-mock-protocol"), "{seen}");
 
-    // 事件链：pre_tls keep/route → MITM request 阶段 decision(listener=mitm)。
+    // 事件链：pre_tls keep/route → MITM request 阶段 decision(listener=mitm，
+    // 带 method——真机复核：request 阶段 decision 事件缺 method)。
     let identity_reached = wait_for_event_matching(
         &sink,
         |name, fields| {
@@ -281,6 +543,7 @@ async fn connect_known_endpoint_goes_through_mitm_with_tls() {
                 && fields["listener"] == "mitm"
                 && fields["app"] == "test-agent"
                 && fields["confidence"] == "authoritative"
+                && fields["method"] == "GET"
         },
         Duration::from_secs(3),
     )

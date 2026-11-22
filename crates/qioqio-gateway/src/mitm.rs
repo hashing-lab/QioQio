@@ -260,6 +260,7 @@ fn emit_decision(
     identity: &AppIdentity,
     decision: &qioqio_contract::PolicyDecision,
     authority: &Authority,
+    method: &str,
     path: &str,
     websocket: bool,
 ) {
@@ -275,6 +276,7 @@ fn emit_decision(
             "reason": legacy.reason,
             "host": authority.host(),
             "port": authority.port(),
+            "method": method,
             "path": path,
             "websocket": websocket,
             "endpoint_id": decision.endpoint_id,
@@ -556,10 +558,11 @@ impl OriginService {
                 &identity,
                 &decision,
                 &self.origin,
+                &method,
                 &path,
                 true,
             );
-            return self.handle_websocket(req, &path).await;
+            return self.handle_websocket(req, &path, &decision).await;
         }
 
         // HTTP：共用转发路径（决策/LLM route/Flow 记录与明文入口同一实现）。
@@ -583,6 +586,7 @@ impl OriginService {
         &self,
         req: Request<Incoming>,
         path: &str,
+        decision: &qioqio_contract::PolicyDecision,
     ) -> http::Response<BoxBody> {
         let endpoint_match = self.deps.policy.endpoints().match_request(
             self.origin.host(),
@@ -744,6 +748,8 @@ impl OriginService {
             .map(|m| m.endpoint_id)
             .unwrap_or_default();
         let adapter_name = endpoint_match.map(|m| m.adapter).unwrap_or_default();
+        // request 阶段决策（含 trace）随 relay 行落盘（不再硬编码 keep）。
+        let ws_decision = decision.clone();
         let flow = self.deps.flow.clone();
         let sink = Arc::clone(&self.deps.sink);
         let host = self.origin.host().to_string();
@@ -767,7 +773,11 @@ impl OriginService {
                             listener: "mitm",
                             endpoint_id,
                             adapter: adapter_name,
-                            decision: "keep".to_string(),
+                            decision: ws_decision.decision.clone(),
+                            reason: ws_decision.reason.clone(),
+                            selected_rule_id: ws_decision.selected_rule_id.clone().unwrap_or_default(),
+                            rule_name: ws_decision.rule_name.clone().unwrap_or_default(),
+                            trace: ws_decision.trace.clone(),
                             method: ws_method,
                             host,
                             port,
@@ -795,6 +805,11 @@ impl OriginService {
                             listener: "mitm",
                             endpoint_id,
                             adapter: adapter_name,
+                            decision: ws_decision.decision.clone(),
+                            reason: ws_decision.reason.clone(),
+                            selected_rule_id: ws_decision.selected_rule_id.clone().unwrap_or_default(),
+                            rule_name: ws_decision.rule_name.clone().unwrap_or_default(),
+                            trace: ws_decision.trace.clone(),
                             method: ws_method,
                             host,
                             port,
@@ -883,6 +898,7 @@ async fn forward_http_request(
         identity,
         &decision,
         origin,
+        &method,
         &path,
         false,
     );
@@ -905,6 +921,7 @@ async fn forward_http_request(
             &decision,
             identity,
             origin,
+            &method,
             &path,
             &original_model,
             adapter_name,
@@ -982,6 +999,7 @@ async fn forward_http_request(
                 &decision,
                 identity,
                 origin,
+                &method,
                 &path,
                 &original_model,
                 adapter_name,
@@ -1009,6 +1027,7 @@ async fn forward_http_request(
             &decision,
             identity,
             origin,
+            &method,
             &path,
             &original_model,
             adapter_name,
@@ -1048,6 +1067,7 @@ fn base_flow_record(
     decision: &qioqio_contract::PolicyDecision,
     identity: &AppIdentity,
     origin: &Authority,
+    method: &str,
     path: &str,
     original_model: &str,
     adapter_name: &str,
@@ -1060,7 +1080,10 @@ fn base_flow_record(
         adapter: adapter_name.to_string(),
         decision: decision.decision.clone(),
         reason: decision.reason.clone(),
-        method: String::new(),
+        selected_rule_id: decision.selected_rule_id.clone().unwrap_or_default(),
+        rule_name: decision.rule_name.clone().unwrap_or_default(),
+        trace: decision.trace.clone(),
+        method: method.to_string(),
         host: origin.host().to_string(),
         port: origin.port(),
         path: path.to_string(),
@@ -1084,6 +1107,7 @@ fn record_flow(
     decision: &qioqio_contract::PolicyDecision,
     identity: &AppIdentity,
     origin: &Authority,
+    method: &str,
     path: &str,
     original_model: &str,
     adapter_name: &str,
@@ -1103,6 +1127,7 @@ fn record_flow(
         decision,
         identity,
         origin,
+        method,
         path,
         original_model,
         adapter_name,
@@ -1241,5 +1266,142 @@ impl Service<Request<Incoming>> for OriginService {
             connection_id: self.connection_id.clone(),
         };
         Box::pin(async move { Ok(this.handle(req).await) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qioqio_contract::IngressMode;
+    use qioqio_policy::{BypassConfig, EndpointRegistry, OrderedRuleStore, PolicyEvaluator};
+
+    /// 真机 2026-11-23 场景的根因钉子：内置注册表对 /v1/messages 只登记
+    /// POST——已知 host（api.anthropic.com:443）经 MITM 的 GET /v1/messages
+    /// 在 request 阶段不命中任何 route → passthrough，且 trace 含
+    /// endpoint-registry 未命中步。base_flow_record 必须把该决策原样带入
+    /// FlowRecord（/api/requests/{id}.trace 不再恒空的根因修复）。
+    #[test]
+    fn base_flow_record_carries_passthrough_trace_for_known_host_non_routed_request() {
+        let rules = OrderedRuleStore::new();
+        let evaluator = PolicyEvaluator::new(&BypassConfig::empty(), &rules, None);
+        let app = AppIdentity::default();
+        let endpoint_match =
+            EndpointRegistry::builtin().match_request("api.anthropic.com", 443, "GET", "/v1/messages", false);
+        assert!(endpoint_match.is_none(), "builtin registry has POST-only /v1/messages");
+        let input = qioqio_policy::EvaluateInput::request(
+            &app,
+            "api.anthropic.com",
+            443,
+            endpoint_match.as_ref(),
+            "GET",
+            "/v1/messages",
+            "",
+            IngressMode::SystemProxy,
+        );
+        let decision = evaluator.evaluate(&input);
+        assert_eq!(decision.decision, "passthrough");
+        assert!(decision.endpoint_id.is_none());
+        assert!(
+            decision
+                .trace
+                .iter()
+                .any(|step| step.rule_id == "endpoint-registry" && !step.matched),
+            "trace must explain the registry miss: {decision:?}"
+        );
+
+        let origin = Authority::from_parts("api.anthropic.com", 443).unwrap();
+        let record = base_flow_record(
+            "conn-get",
+            &decision,
+            &app,
+            &origin,
+            "GET",
+            "/v1/messages",
+            "",
+            "anthropic_messages",
+            0,
+        );
+        assert_eq!(record.decision, "passthrough");
+        assert_eq!(record.endpoint_id, "", "非路由请求无 endpoint");
+        assert_eq!(record.selected_rule_id, "");
+        assert_eq!(record.rule_name, "");
+        assert_eq!(record.method, "GET");
+        assert!(
+            record
+                .trace
+                .iter()
+                .any(|step| step.rule_id == "endpoint-registry" && !step.matched),
+            "flow record must carry the evaluator trace: {record:?}"
+        );
+    }
+
+    /// route 规则命中：base_flow_record 带命中规则 id/名与完整 trace。
+    #[test]
+    fn base_flow_record_carries_route_rule_identity_and_trace() {
+        let mut rules = OrderedRuleStore::new();
+        rules
+            .add_rule(
+                qioqio_policy::RoutingRule::from_value(&serde_json::json!({
+                    "id": "rule-unit",
+                    "name": "Unit rule",
+                    "origin": "custom",
+                    "order": 10,
+                    "match": {"endpoint": "anthropic-messages"},
+                    "action": {"kind": "route", "model": "mock-strong", "provider": "mock"}
+                }))
+                .unwrap(),
+                0.0,
+            )
+            .unwrap();
+        let evaluator = PolicyEvaluator::new(&BypassConfig::empty(), &rules, None);
+        let app = AppIdentity::default();
+        let endpoint_match =
+            EndpointRegistry::builtin().match_request("api.anthropic.com", 443, "POST", "/v1/messages", false);
+        assert_eq!(endpoint_match.as_ref().map(|m| m.endpoint_id.as_str()), Some("anthropic-messages"));
+        let input = qioqio_policy::EvaluateInput::request(
+            &app,
+            "api.anthropic.com",
+            443,
+            endpoint_match.as_ref(),
+            "POST",
+            "/v1/messages",
+            "claude-sonnet-4",
+            IngressMode::SystemProxy,
+        );
+        let decision = evaluator.evaluate(&input);
+        // 无 provider 注册表 → 数据面后续由 LlmGateway 降级；规则身份与 trace 已在决策里。
+        assert_eq!(decision.decision, "route");
+        assert_eq!(decision.selected_rule_id.as_deref(), Some("rule-unit"));
+        assert_eq!(decision.rule_name.as_deref(), Some("Unit rule"));
+        assert!(
+            decision
+                .trace
+                .iter()
+                .any(|step| step.rule_id == "rule-unit" && step.matched),
+            "{decision:?}"
+        );
+
+        let origin = Authority::from_parts("api.anthropic.com", 443).unwrap();
+        let record = base_flow_record(
+            "conn-post",
+            &decision,
+            &app,
+            &origin,
+            "POST",
+            "/v1/messages",
+            "claude-sonnet-4",
+            "anthropic_messages",
+            0,
+        );
+        assert_eq!(record.selected_rule_id, "rule-unit");
+        assert_eq!(record.rule_name, "Unit rule");
+        assert_eq!(record.endpoint_id, "anthropic-messages");
+        assert!(
+            record
+                .trace
+                .iter()
+                .any(|step| step.rule_id == "rule-unit" && step.matched),
+            "{record:?}"
+        );
     }
 }
