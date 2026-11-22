@@ -14,11 +14,16 @@
 mod support;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::{Method, Request};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use qioqio_contract::{AttributionConfidence, FlowKind};
+use qioqio_contract::{AttributionConfidence, FlowKind, UsageQuality};
 use qioqio_gateway::events::CaptureSink;
 use qioqio_gateway::flow::{FlowOutcome, FlowRecorder};
 use qioqio_gateway::{
@@ -27,7 +32,8 @@ use qioqio_gateway::{
 };
 use qioqio_policy::{AppIdentity, BypassConfig, EndpointRegistry, OrderedRuleStore};
 use support::{
-    TestEcosystem, http_get_via_mitm, https_get_with_alpn, raw_http, target_port_of, test_config,
+    TestEcosystem, http_get_via_mitm, https_get_with_alpn, https_post_with_alpn, raw_http,
+    sse_llm_expected_bytes, target_port_of, test_config, tls_connect_via_proxy_with_alpn,
     wait_for_event, wait_for_event_matching, wait_for_flow,
 };
 
@@ -101,6 +107,14 @@ async fn absolute_form_http_unknown_endpoint_forwarded_raw() {
             .iter()
             .any(|(_, fields)| fields["decision"] == "passthrough" && fields["phase"] == "request"),
         "request-phase passthrough decision expected: {decisions:?}"
+    );
+    // 明文入口的 request 阶段决策事件同样带 method（extra 载荷；
+    // 真机复核：request 阶段 decision 事件缺 method，事后无法判别 GET/POST）。
+    assert!(
+        decisions
+            .iter()
+            .any(|(_, fields)| fields["phase"] == "request" && fields["extra"]["method"] == "GET"),
+        "frontend request decision must carry method: {decisions:?}"
     );
     assert!(
         wait_for_event(&sink, "connection.closed", Duration::from_secs(2)).await,
@@ -352,7 +366,10 @@ async fn connect_known_endpoint_records_http_flow_not_tunnel() {
     assert_eq!(record.method, "GET", "mitm row must carry the real method");
     // 已知 endpoint（无规则 → default keep）：决策词/endpoint/规则身份/trace
     // 全部落进 FlowRecord（/api/requests/{id}.trace 的数据源）。
-    assert_eq!(record.decision, "keep", "no rules → default keep: {record:?}");
+    assert_eq!(
+        record.decision, "keep",
+        "no rules → default keep: {record:?}"
+    );
     assert_eq!(record.endpoint_id, "ep-local-test");
     assert_eq!(record.selected_rule_id, "default");
     assert_eq!(record.rule_name, "Default rule");
@@ -389,13 +406,14 @@ async fn mitm_known_host_non_routed_request_records_passthrough_trace() {
     // 真机 2026-11-23 场景的 loopback 复现：已知 host（CONNECT 命中
     // ep-local-test → 进 MITM），但请求 path 不在该 endpoint 的 routes 里
     //（内置注册表对 /v1/messages 只登记 POST——该精确组合由
-    // src/mitm.rs 的 base_flow_record 单测钉住）→ request 阶段 passthrough。
-    let plain_port = target_port_of(&eco, "origin_plain");
+    // src/mitm.rs 的 base_flow_record 单测钉住）→ request 阶段 passthrough
+    // （endpoint 声明 https → 原样 TLS 转发 origin）。
+    let tls_port = target_port_of(&eco, "origin_tls");
     let ca_cert = eco.ca_cert_der();
     let (status, body) = https_get_with_alpn(
         eco.frontend_port(),
         eco.known_host(),
-        plain_port,
+        tls_port,
         "/v1/healthz",
         &[],
         &ca_cert,
@@ -403,6 +421,7 @@ async fn mitm_known_host_non_routed_request_records_passthrough_trace() {
     )
     .await;
     assert_eq!(status, 200, "non-routed path must still relay: {body}");
+    assert!(body.contains("origin-echo"), "{body}");
 
     let record = wait_for_flow(
         recorder.as_ref(),
@@ -697,7 +716,17 @@ async fn mitm_rejects_wrong_internal_token_403() {
 #[tokio::test]
 async fn mitm_h2_alpn_end_to_end() {
     let sink = Arc::new(CaptureSink::default());
-    let eco = spawn_ecosystem(Arc::clone(&sink), |_| {}).await;
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        test_config(),
+        BypassConfig::empty(),
+        support::LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..support::LlmTestSetup::default()
+        },
+    )
+    .await;
     let origin_port = target_port_of(&eco, "origin_tls");
     let ca_cert = eco.ca_cert_der();
 
@@ -715,6 +744,26 @@ async fn mitm_h2_alpn_end_to_end() {
     assert_eq!(status, 200, "h2 through MITM must work: {body}");
     assert!(body.contains("tls-origin-echo"), "{body}");
 
+    // h2 GET 经 MITM 恰好落 1 条 http FlowRecord（t-h2-flow-guard：不重复、
+    // 不缺行；已 MITM 的 CONNECT 不再产生隧道行）。
+    let record = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.listener == "mitm" && r.path == "/v1/messages" && r.outcome == FlowOutcome::Completed,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("h2 GET must record exactly one completed flow row");
+    assert_eq!(record.kind, FlowKind::Http);
+    assert_eq!(record.method, "GET", "{record:?}");
+    assert_eq!(record.status, 200);
+    assert_eq!(
+        record.decision, "keep",
+        "no rules → default keep: {record:?}"
+    );
+    assert!(!record.streaming, "text/plain 响应非流式: {record:?}");
+    let records = recorder.snapshot();
+    assert_eq!(records.len(), 1, "exactly one h2 row: {records:?}");
+
     // MITM 侧决策事件带 alpn=h2（connection.closed）。
     let found = wait_for_event_matching(
         &sink,
@@ -728,6 +777,196 @@ async fn mitm_h2_alpn_end_to_end() {
         found,
         "mitm h2 session must be recorded: {:?}",
         sink.snapshot()
+    );
+}
+
+/// h2（claude 实际 ALPN）POST+SSE 经 MITM：恰好 1 条 Completed 记录，
+/// method=POST、streaming=true、usage 为上游真实值（usage 解析挂在 h2 路径）。
+#[tokio::test]
+async fn mitm_h2_post_sse_records_exactly_one_completed_flow() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        test_config(),
+        BypassConfig::empty(),
+        support::LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..support::LlmTestSetup::default()
+        },
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    let request_body = serde_json::json!({
+        "model": "claude-sonnet-4",
+        "max_tokens": 64,
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let (status, sse_body, headers) = https_post_with_alpn(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/sse-llm",
+        &[],
+        &request_body,
+        &ca_cert,
+        b"h2",
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "h2 POST+SSE through MITM must work: {sse_body}"
+    );
+    assert!(
+        headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("content-type")
+                && value.contains("text/event-stream")),
+        "SSE content-type expected: {headers:?}"
+    );
+    // 读尽 SSE：字节与 origin 原样一致（usage 解析不得改变内容/顺序）。
+    assert_eq!(
+        sse_body.into_bytes(),
+        sse_llm_expected_bytes(),
+        "SSE bytes must be byte-identical end to end"
+    );
+
+    // 恰好 1 条 Completed：method/streaming/usage 全部来自 h2 真实链路。
+    let record = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/sse-llm" && r.outcome == FlowOutcome::Completed,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("h2 POST+SSE must record exactly one completed flow row");
+    assert_eq!(record.listener, "mitm");
+    assert_eq!(record.kind, FlowKind::Http);
+    assert_eq!(record.method, "POST", "{record:?}");
+    assert!(record.streaming, "{record:?}");
+    assert_eq!(record.status, 200);
+    assert_eq!(
+        record.decision, "keep",
+        "endpoint hit → default keep: {record:?}"
+    );
+    let usage = record
+        .usage
+        .expect("usage must be parsed from upstream SSE over h2");
+    assert_eq!(usage.quality, UsageQuality::Upstream);
+    assert_eq!(
+        (usage.tokens_in, usage.tokens_out, usage.cached),
+        (35, 17, 4),
+        "usage must equal the real upstream values: {usage:?}"
+    );
+    let records = recorder.snapshot();
+    assert_eq!(records.len(), 1, "exactly one h2 row: {records:?}");
+}
+
+/// h2 客户端读到首块后中断流：drop response body → hyper h2 client 对该
+/// stream 发 RST_STREAM(CANCEL)（等价 abort 手段；随后 drop sender 关连接）。
+/// 守卫：取消传导到 origin，且恰好 1 条 ClientCancelled（tap Drop 唯一终态，
+/// 不出现 Completed 双记录）。
+#[tokio::test]
+async fn mitm_h2_client_abort_records_exactly_one_client_cancelled() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        test_config(),
+        BypassConfig::empty(),
+        support::LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..support::LlmTestSetup::default()
+        },
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    // h2 client：POST /sse-cancel（持续 SSE 流，最长 8s）。
+    let tls = tls_connect_via_proxy_with_alpn(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        &ca_cert,
+        b"h2",
+    )
+    .await;
+    let io = TokioIo::new(tls);
+    let (mut sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake(io)
+        .await
+        .expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "https://{}:{}/sse-cancel",
+            eco.known_host(),
+            origin_port
+        ))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(
+            r#"{"model":"claude-sonnet-4","stream":true}"#.to_string(),
+        )))
+        .unwrap();
+    let response = sender.send_request(request).await.expect("h2 request");
+    assert_eq!(response.status(), 200, "SSE head must arrive over h2");
+
+    // 读到首个数据块后中断：drop body（RST_STREAM CANCEL）+ drop sender。
+    let mut body = response.into_body();
+    let mut got_first_chunk = false;
+    let first = tokio::time::timeout(
+        Duration::from_secs(5),
+        http_body_util::BodyExt::frame(&mut body),
+    )
+    .await;
+    if let Ok(Some(Ok(frame))) = first
+        && frame.data_ref().is_some()
+    {
+        got_first_chunk = true;
+    }
+    assert!(
+        got_first_chunk,
+        "must receive the first SSE chunk before abort: {:?}",
+        recorder.snapshot()
+    );
+    drop(body);
+    drop(sender);
+
+    // 取消传导到 origin（upstream send 失败置位 observed 标记）。
+    let observed = eco.sse_cancel_observed();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !observed.load(Ordering::SeqCst) {
+        if std::time::Instant::now() > deadline {
+            panic!(
+                "upstream must observe the h2 client abort: {:?}",
+                recorder.snapshot()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 恰好 1 条 ClientCancelled（唯一终态；无 Completed 双记录）。
+    let record = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/sse-cancel" && r.outcome == FlowOutcome::ClientCancelled,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("h2 abort must record exactly one client_cancelled row");
+    assert_eq!(record.method, "POST", "{record:?}");
+    assert!(record.streaming, "{record:?}");
+    assert!(record.bytes_to_client > 0, "{record:?}");
+    let records = recorder.snapshot();
+    assert_eq!(
+        records.len(),
+        1,
+        "exactly one client_cancelled row: {records:?}"
     );
 }
 

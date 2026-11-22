@@ -203,7 +203,9 @@ impl TestEcosystem {
 
         // 5. endpoint 注册表：
         //    - ep-local-test（anthropic_messages）：/v1/messages、/sse、/sse-llm、
-        //      /sse-cancel、/v1/realtime（WS 路由但 adapter 无 WS 能力 → 501）；
+        //      /sse-cancel（GET+POST——h2 POST+SSE 用例需要 POST 命中 adapter，
+        //      否则 registry miss → 无 usage 解析）、/v1/realtime（WS 路由但
+        //      adapter 无 WS 能力 → 501）；
         //    - ep-codex-test（openai_responses）：Codex 原生 WS 路由（可 relay）。
         let endpoints_json = serde_json::json!({
             "version": 1,
@@ -218,8 +220,8 @@ impl TestEcosystem {
                     {"path": "/v1/messages", "methods": ["GET", "POST"], "protocols": ["https"]},
                     {"path": "/v1/realtime", "methods": ["GET"], "protocols": ["websocket", "https"]},
                     {"path": "/sse", "methods": ["GET"], "protocols": ["https"]},
-                    {"path": "/sse-llm", "methods": ["GET"], "protocols": ["https"]},
-                    {"path": "/sse-cancel", "methods": ["GET"], "protocols": ["https"]}
+                    {"path": "/sse-llm", "methods": ["GET", "POST"], "protocols": ["https"]},
+                    {"path": "/sse-cancel", "methods": ["GET", "POST"], "protocols": ["https"]}
                 ],
                 "enabled": true
             }, {
@@ -1176,19 +1178,107 @@ pub async fn https_post(
     (parts.status.as_u16(), bytes.to_vec(), headers)
 }
 
-/// CONNECT + TLS 原始流（WS 测试客户端用；调用方自行收发握手与帧）。
-pub async fn tls_connect_via_proxy(
+/// HTTPS POST 经指定 ALPN（h2 → hyper h2 client；否则 h1）。JSON body；
+/// 响应读到底（SSE 读尽），返回 (status, body, headers)。
+/// claude 实际 ALPN=h2：POST+SSE 经 MITM 的守卫用例走该入口。
+#[allow(clippy::too_many_arguments)]
+pub async fn https_post_with_alpn(
+    proxy_port: u16,
+    host: &str,
+    port: u16,
+    path: &str,
+    request_headers: &[(&str, &str)],
+    body: &serde_json::Value,
+    ca_cert: &CertificateDer<'static>,
+    alpn: &[u8],
+) -> (u16, String, Vec<(String, String)>) {
+    let tls = tls_connect_via_proxy_with_alpn(proxy_port, host, port, ca_cert, alpn).await;
+    let io = TokioIo::new(tls);
+    let request = post_request(host, port, path, request_headers, body);
+    if alpn == b"h2" {
+        let (mut sender, connection) =
+            hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .handshake(io)
+                .await
+                .expect("h2 handshake");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let response = sender.send_request(request).await.expect("h2 request");
+        let (parts, body) = response.into_parts();
+        let headers = header_pairs(&parts.headers);
+        let bytes = body.collect().await.expect("body").to_bytes();
+        return (
+            parts.status.as_u16(),
+            String::from_utf8_lossy(&bytes).to_string(),
+            headers,
+        );
+    }
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("h1 handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let response = sender.send_request(request).await.expect("h1 request");
+    let (parts, body) = response.into_parts();
+    let headers = header_pairs(&parts.headers);
+    let bytes = body.collect().await.expect("body").to_bytes();
+    (
+        parts.status.as_u16(),
+        String::from_utf8_lossy(&bytes).to_string(),
+        headers,
+    )
+}
+
+/// POST 请求构造（JSON body；额外头加在 Content-Type 之后）。
+fn post_request(
+    host: &str,
+    port: u16,
+    path: &str,
+    request_headers: &[(&str, &str)],
+    body: &serde_json::Value,
+) -> Request<Full<Bytes>> {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(format!("https://{host}:{port}{path}"))
+        .header(http::header::CONTENT_TYPE, "application/json");
+    for (name, value) in request_headers {
+        builder = builder.header(*name, *value);
+    }
+    builder
+        .body(Full::new(Bytes::from(body.to_string())))
+        .expect("static post request")
+}
+
+/// 响应头 → (name, value) 对（大小写保留原样）。
+fn header_pairs(headers: &http::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                value.to_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+/// CONNECT + TLS 原始流（ALPN 显式指定；调用方自行收发握手与帧，
+/// h2 流中断用例借它保住 sender/body 的中断时机）。
+pub async fn tls_connect_via_proxy_with_alpn(
     proxy_port: u16,
     host: &str,
     port: u16,
     ca_cert: &CertificateDer<'static>,
+    alpn: &[u8],
 ) -> TlsStream<TcpStream> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_cert.clone()).unwrap();
     let mut client_config = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    client_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    client_config.alpn_protocols = vec![alpn.to_vec()];
     let connector = TlsConnector::from(Arc::new(client_config));
     let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
     let request = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
@@ -1198,6 +1288,16 @@ pub async fn tls_connect_via_proxy(
     assert_eq!(status, 200, "CONNECT must succeed: {head}");
     let server_name = ServerName::try_from(host.to_string()).unwrap();
     connector.connect(server_name, stream).await.unwrap()
+}
+
+/// CONNECT + TLS 原始流（WS 测试客户端用；ALPN 固定 http/1.1）。
+pub async fn tls_connect_via_proxy(
+    proxy_port: u16,
+    host: &str,
+    port: u16,
+    ca_cert: &CertificateDer<'static>,
+) -> TlsStream<TcpStream> {
+    tls_connect_via_proxy_with_alpn(proxy_port, host, port, ca_cert, b"http/1.1").await
 }
 
 /// 明文 known endpoint：absolute-form 请求（frontend → MITM plain entry）。

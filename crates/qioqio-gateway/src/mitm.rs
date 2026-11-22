@@ -775,7 +775,10 @@ impl OriginService {
                             adapter: adapter_name,
                             decision: ws_decision.decision.clone(),
                             reason: ws_decision.reason.clone(),
-                            selected_rule_id: ws_decision.selected_rule_id.clone().unwrap_or_default(),
+                            selected_rule_id: ws_decision
+                                .selected_rule_id
+                                .clone()
+                                .unwrap_or_default(),
                             rule_name: ws_decision.rule_name.clone().unwrap_or_default(),
                             trace: ws_decision.trace.clone(),
                             method: ws_method,
@@ -807,7 +810,10 @@ impl OriginService {
                             adapter: adapter_name,
                             decision: ws_decision.decision.clone(),
                             reason: ws_decision.reason.clone(),
-                            selected_rule_id: ws_decision.selected_rule_id.clone().unwrap_or_default(),
+                            selected_rule_id: ws_decision
+                                .selected_rule_id
+                                .clone()
+                                .unwrap_or_default(),
                             rule_name: ws_decision.rule_name.clone().unwrap_or_default(),
                             trace: ws_decision.trace.clone(),
                             method: ws_method,
@@ -1283,11 +1289,20 @@ mod tests {
     #[test]
     fn base_flow_record_carries_passthrough_trace_for_known_host_non_routed_request() {
         let rules = OrderedRuleStore::new();
-        let evaluator = PolicyEvaluator::new(&BypassConfig::empty(), &rules, None);
+        let bypass = BypassConfig::empty();
+        let evaluator = PolicyEvaluator::new(&bypass, &rules, None);
         let app = AppIdentity::default();
-        let endpoint_match =
-            EndpointRegistry::builtin().match_request("api.anthropic.com", 443, "GET", "/v1/messages", false);
-        assert!(endpoint_match.is_none(), "builtin registry has POST-only /v1/messages");
+        let endpoint_match = EndpointRegistry::builtin().match_request(
+            "api.anthropic.com",
+            443,
+            "GET",
+            "/v1/messages",
+            false,
+        );
+        assert!(
+            endpoint_match.is_none(),
+            "builtin registry has POST-only /v1/messages"
+        );
         let input = qioqio_policy::EvaluateInput::request(
             &app,
             "api.anthropic.com",
@@ -1353,11 +1368,20 @@ mod tests {
                 0.0,
             )
             .unwrap();
-        let evaluator = PolicyEvaluator::new(&BypassConfig::empty(), &rules, None);
+        let bypass = BypassConfig::empty();
+        let evaluator = PolicyEvaluator::new(&bypass, &rules, None);
         let app = AppIdentity::default();
-        let endpoint_match =
-            EndpointRegistry::builtin().match_request("api.anthropic.com", 443, "POST", "/v1/messages", false);
-        assert_eq!(endpoint_match.as_ref().map(|m| m.endpoint_id.as_str()), Some("anthropic-messages"));
+        let endpoint_match = EndpointRegistry::builtin().match_request(
+            "api.anthropic.com",
+            443,
+            "POST",
+            "/v1/messages",
+            false,
+        );
+        assert_eq!(
+            endpoint_match.as_ref().map(|m| m.endpoint_id.as_str()),
+            Some("anthropic-messages")
+        );
         let input = qioqio_policy::EvaluateInput::request(
             &app,
             "api.anthropic.com",

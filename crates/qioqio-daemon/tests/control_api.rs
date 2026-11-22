@@ -418,6 +418,14 @@ async fn requests_usage_providers_and_policy_shapes() {
         adapter: "anthropic_messages".into(),
         decision: "route".into(),
         reason: "rule:it".into(),
+        selected_rule_id: "rule-it".into(),
+        rule_name: "IT rule".into(),
+        trace: vec![qioqio_contract::TraceStep {
+            rule_id: "rule-it".into(),
+            name: "IT rule".into(),
+            matched: true,
+            note: "matched: endpoint=ep-anthropic".into(),
+        }],
         method: "POST".into(),
         host: "api.anthropic.com".into(),
         port: 443,
@@ -468,6 +476,12 @@ async fn requests_usage_providers_and_policy_shapes() {
     assert_eq!(log["provider"], "mock");
     assert_eq!(log["usage"]["tokensIn"], 11);
     assert_eq!(log["usage"]["quality"], "upstream");
+    // 规则身份与评估轨迹随 /api/requests（含单条）透出——不再恒空。
+    assert_eq!(log["ruleId"], "rule-it");
+    assert_eq!(log["ruleName"], "IT rule");
+    assert_eq!(log["trace"].as_array().unwrap().len(), 1);
+    assert_eq!(log["trace"][0]["ruleId"], "rule-it");
+    assert_eq!(log["trace"][0]["matched"], true);
     let request_id = log["id"].as_str().unwrap().to_string();
     // 单条 + 404。
     let response = http_request(
@@ -479,6 +493,9 @@ async fn requests_usage_providers_and_policy_shapes() {
     )
     .await;
     assert_eq!(response.status, 200);
+    let single = response.json();
+    assert_eq!(single["trace"].as_array().unwrap().len(), 1, "{single}");
+    assert_eq!(single["trace"][0]["ruleId"], "rule-it");
     let response = http_request(
         running.port(),
         "GET",
@@ -660,6 +677,19 @@ async fn tunnel_connect_surfaces_in_requests_and_skips_usage() {
     assert_eq!(log.get("usage"), None, "tunnel 行无 usage");
     assert!(log["bytes"].as_u64().unwrap_or(0) > 0, "{log}");
     assert!(log["latency"].as_f64().is_some(), "{log}");
+    // pre-TLS 决策轨迹随隧道行透出（未知 endpoint → endpoint-registry 未命中）；
+    // /api/requests/{id}.trace 不再恒空。
+    let trace = log["trace"].as_array().expect("trace array on tunnel row");
+    assert!(
+        trace
+            .iter()
+            .any(|step| step["ruleId"] == "endpoint-registry" && step["matched"] == false),
+        "tunnel row trace must explain the registry miss: {trace:?}"
+    );
+    assert!(
+        log.get("ruleId").is_none() || log["ruleId"].is_null(),
+        "unknown endpoint 无命中规则: {log}"
+    );
 
     // 无过滤的全量列表恰好这 1 行（status 查询参数与行内容一致）。
     let response = http_request(

@@ -197,7 +197,7 @@
 | 1 | `addAgent` / `removeAgent` | **BLOCKED**（契约 §3.3 无端点） | stage-7 第一步 §3、§7 | UI 如实 Toast「后端暂不支持」，不伪装成功；契约确认后补端点 |
 | 2 | `PATCH /api/applications/{id}` 的 `pinned/hiddenFromDock/name` | 契约外扩展字段（后端已落地，待契约确认） | stage-7 第一步 §3、stage-6 §2.4 | 契约对拍时纳入 schema 更新 |
 | 3 | `POST/PATCH/DELETE /api/bypass/{id}` 单条 CRUD | **NOT IMPLEMENTED**（UI 页面仅用 GET/PUT 全量） | stage-7 §7 | UI 需要单条编辑时补齐 |
-| 4 | Request Drawer 完整 `trace` | PARTIAL：gateway JSONL 不含逐条 evaluator trace（产品版要求），MVP 抽屉 trace 区为空（不伪造） | stage-7 §7 | 需要时让 gateway 把 trace 加入 ALLOWED_KEYS 记录 |
+| 4 | Request Drawer 完整 `trace` | 已接线（t-trace-wire）：gateway `FlowRecord` 携带 PolicyEvaluator 的 `trace`/`selected_rule_id`/`rule_name`，daemon 原样映射进 `RequestLog`，`/api/requests/{id}.trace` 随行返回（note 只含 host/rule/app/model 元数据） | stage-7 §7 | 真机复核抽屉 trace 区渲染（UI 已具备 `r.trace` 渲染） |
 | 5 | `GET /api/agents/unknown` 为裸数组（无 contractVersion 包装） | 有意偏差 | stage-6 §3/§8.6 | 对拍时 client 校验逻辑按此例外处理 |
 | 6 | `POST …/convert` 响应为 `{application: Agent}`（契约原文裸 Agent） | 有意偏差（以已交付 UI client 为准） | stage-6 §3 | 契约测试按 `{application}` 断言 |
 | 7 | bypass 409 `bypass_unavailable_for_ingress`（契约 §3.3 未定义该 409） | 有意偏差 | stage-6 §3 | 作为「策略 vs 入口能力」状态冲突处理 |
@@ -311,8 +311,10 @@
   - `RuntimeStatus.gateway` 报告 LLM Gateway 已接线（经内部 MITM 承载）；
     **gateway 没有独立 8787 监听**（`qioqio-gateway` crate 中 LLM 路由内嵌 MITM），
     `gateway.port` 字段显示契约配置端口 8787，详见下方依赖边偏差条目。
-  - `RequestLog.trace` 本阶段如实为空数组：gateway 的 `FlowRecord` 未携带 trace
-    （stage-7 阶段消费 PolicyPlane 返回值后补齐）；`agent_id` 如实缺席（无 discovery）。
+  - `RequestLog.trace` 已随 FlowRecord→RequestLog 接线（gateway 的
+    `FlowRecord` 携带 PolicyEvaluator 的 trace/规则身份，daemon 原样映射；
+    未命中规则的行 ruleId/ruleName 为 null、trace 仍如实透传）；
+    `agent_id` 如实缺席（无 discovery）。
   - SOCKS（18083）未实现，恒不监听；`RuntimeStatus.socks=disabled`。
   - 策略存储文件（`<home>/config/{rules,endpoints,policy,providers,models}.json`）缺失时用
     内置默认；损坏时记诊断事件后同样回退内置默认（不引入第二套决策器，但**不会**热重载）。

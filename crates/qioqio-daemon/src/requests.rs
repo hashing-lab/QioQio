@@ -476,7 +476,10 @@ mod tests {
         }];
         let log = flow_to_request_log(&record);
         assert_eq!(log.strategy, RequestStrategy::Passthrough);
-        assert_eq!(log.rule_id, None, "空串规则 id → None（与 endpoint_id 同法）");
+        assert_eq!(
+            log.rule_id, None,
+            "空串规则 id → None（与 endpoint_id 同法）"
+        );
         assert_eq!(log.rule_name, None);
         assert_eq!(log.trace.len(), 1);
         assert_eq!(log.trace[0].rule_id, "endpoint-registry");
@@ -485,7 +488,9 @@ mod tests {
         let json = serde_json::to_string(&log).unwrap();
         for banned in ["prompt", "authorization", "cookie", "apiKey", "\"body\""] {
             assert!(
-                !json.to_ascii_lowercase().contains(&banned.to_ascii_lowercase()),
+                !json
+                    .to_ascii_lowercase()
+                    .contains(&banned.to_ascii_lowercase()),
                 "request log must never carry {banned}: {json}"
             );
         }

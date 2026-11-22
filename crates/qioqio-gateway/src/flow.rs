@@ -270,7 +270,9 @@ mod tests {
             "\"messages\"",
         ] {
             assert!(
-                !json.to_ascii_lowercase().contains(&banned.to_ascii_lowercase()),
+                !json
+                    .to_ascii_lowercase()
+                    .contains(&banned.to_ascii_lowercase()),
                 "flow trace must never carry {banned}: {json}"
             );
         }

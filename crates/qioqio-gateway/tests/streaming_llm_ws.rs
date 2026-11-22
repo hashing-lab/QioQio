@@ -449,7 +449,10 @@ async fn ws_codex_native_path_relay_echo_ping_pong_close() {
     assert!(record.bytes_to_upstream > 0);
     assert!(record.bytes_to_client > 0);
     // WS relay 行带真实决策词与评估轨迹（不再硬编码 keep / 丢 trace）。
-    assert_eq!(record.decision, "keep", "真实决策词（default keep）: {record:?}");
+    assert_eq!(
+        record.decision, "keep",
+        "真实决策词（default keep）: {record:?}"
+    );
     assert_eq!(record.selected_rule_id, "default");
     assert!(
         record
