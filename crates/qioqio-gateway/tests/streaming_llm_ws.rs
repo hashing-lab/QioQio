@@ -344,6 +344,8 @@ async fn ws_codex_native_path_relay_echo_ping_pong_close() {
         BypassConfig::empty(),
         LlmTestSetup {
             flow: Some(Arc::clone(&recorder)),
+            // 带 launch session 的身份：relay 行的 app/session_id 形状断言用。
+            identity: Some(test_identity_with_session("ws-relay-round12")),
             ..LlmTestSetup::default()
         },
     )
@@ -461,6 +463,14 @@ async fn ws_codex_native_path_relay_echo_ping_pong_close() {
             .any(|step| step.rule_id == "default" && step.matched),
         "ws relay row must carry the evaluator trace: {record:?}"
     );
+    // relay 行身份与耗时（t-ws-rows）：app/session_id 非空、duration_ms 实测。
+    assert_eq!(record.app, "test-agent", "{record:?}");
+    assert_eq!(record.session_id, "ws-relay-round12", "{record:?}");
+    assert!(
+        record.duration_ms > 0,
+        "relay 行必须携带实测耗时（毫秒向上取整）: {record:?}"
+    );
+    assert!(record.ttft_ms.is_none(), "WS 行无 TTFT 语义: {record:?}");
 }
 
 #[tokio::test]
@@ -538,7 +548,17 @@ async fn ws_unmasked_client_frame_gets_close_1002() {
 #[tokio::test]
 async fn ws_missing_sec_websocket_key_is_400() {
     let sink = Arc::new(CaptureSink::default());
-    let eco = TestEcosystem::spawn(Arc::clone(&sink), test_config(), BypassConfig::empty()).await;
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        test_config(),
+        BypassConfig::empty(),
+        LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..LlmTestSetup::default()
+        },
+    )
+    .await;
     let ca_cert = eco.ca_cert_der();
     let mut tls = tls_connect_via_proxy(
         eco.frontend_port(),
@@ -558,13 +578,71 @@ async fn ws_missing_sec_websocket_key_is_400() {
     let _ = tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut raw)).await;
     let (status, body, _) = parse_http_response(&raw);
     assert_eq!(status, 400, "missing key must be explicit 400: {body}");
+
+    // 早退也落 FlowRecord（t-ws-rows）：恰好 1 条 400 行，outcome 非完成。
+    let record = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.listener == "mitm" && r.status == 400,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("400 早退必须落 1 条 FlowRecord");
+    assert_eq!(record.method, "GET", "{record:?}");
+    assert_eq!(record.path, eco.ws_codex_path(), "{record:?}");
+    assert_eq!(record.endpoint_id, "ep-codex-test", "{record:?}");
+    assert_eq!(record.outcome, FlowOutcome::Rejected, "{record:?}");
+    assert_eq!(record.app, "test-agent", "{record:?}");
+    // decision 与该连接 request 阶段 decision 事件一致（canonical_decision）。
+    support::wait_for_event_matching(
+        &sink,
+        |name, fields| {
+            name == "decision"
+                && fields["listener"] == "mitm"
+                && fields["websocket"] == true
+                && fields["connection_id"].as_str() == Some(record.connection_id.as_str())
+        },
+        Duration::from_secs(3),
+    )
+    .await;
+    let decision_event = sink
+        .snapshot()
+        .into_iter()
+        .find(|(name, fields)| {
+            name == "decision"
+                && fields["listener"] == "mitm"
+                && fields["connection_id"].as_str() == Some(record.connection_id.as_str())
+        })
+        .map(|(_, fields)| fields)
+        .expect("request 阶段 decision 事件必须已 emit");
+    assert_eq!(
+        record.decision, decision_event["canonical_decision"],
+        "早退行 decision 必须与 request 阶段 decision 事件一致: {record:?}"
+    );
+    // 恰好 1 条行（CONNECT 隧道行不落、成功行不存在）。
+    let records = recorder.snapshot();
+    assert_eq!(records.len(), 1, "exactly one row: {records:?}");
+    // metadata-only：detail 为原因类别，无 err 原文/头值通道。
+    assert_eq!(
+        record.detail, "bad_client_websocket_handshake",
+        "{record:?}"
+    );
 }
 
 #[tokio::test]
 async fn ws_on_non_ws_adapter_mitm_path_is_explicit_501() {
     // TLS 路径：anthropic endpoint（adapter 无 WS 能力）上的 WS upgrade。
     let sink = Arc::new(CaptureSink::default());
-    let eco = TestEcosystem::spawn(Arc::clone(&sink), test_config(), BypassConfig::empty()).await;
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        test_config(),
+        BypassConfig::empty(),
+        LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..LlmTestSetup::default()
+        },
+    )
+    .await;
     let origin_port = target_port_of(&eco, "origin_tls");
     let ca_cert = eco.ca_cert_der();
     let mut tls =
@@ -593,6 +671,51 @@ async fn ws_on_non_ws_adapter_mitm_path_is_explicit_501() {
         "websocket_not_supported event expected: {:?}",
         sink.snapshot()
     );
+
+    // 501 早退同样落 FlowRecord（t-ws-rows）：恰好 1 条 501 Rejected 行。
+    let record = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.listener == "mitm" && r.status == 501,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("501 早退必须落 1 条 FlowRecord");
+    assert_eq!(record.method, "GET", "{record:?}");
+    assert_eq!(record.path, "/v1/realtime", "{record:?}");
+    assert_eq!(record.endpoint_id, "ep-local-test", "{record:?}");
+    assert_eq!(record.adapter, "anthropic_messages", "{record:?}");
+    assert_eq!(record.outcome, FlowOutcome::Rejected, "{record:?}");
+    assert_eq!(record.app, "test-agent", "{record:?}");
+    assert_eq!(record.detail, "websocket_not_supported_by_endpoint_adapter");
+    // decision 与该连接 request 阶段 decision 事件一致（canonical_decision）。
+    support::wait_for_event_matching(
+        &sink,
+        |name, fields| {
+            name == "decision"
+                && fields["listener"] == "mitm"
+                && fields["websocket"] == true
+                && fields["connection_id"].as_str() == Some(record.connection_id.as_str())
+        },
+        Duration::from_secs(3),
+    )
+    .await;
+    let decision_event = sink
+        .snapshot()
+        .into_iter()
+        .find(|(name, fields)| {
+            name == "decision"
+                && fields["listener"] == "mitm"
+                && fields["connection_id"].as_str() == Some(record.connection_id.as_str())
+        })
+        .map(|(_, fields)| fields)
+        .expect("request 阶段 decision 事件必须已 emit");
+    assert_eq!(
+        record.decision, decision_event["canonical_decision"],
+        "早退行 decision 必须与 request 阶段 decision 事件一致: {record:?}"
+    );
+    // 恰好 1 条行（CONNECT 隧道行不落、501 后无上游行）。
+    let records = recorder.snapshot();
+    assert_eq!(records.len(), 1, "exactly one row: {records:?}");
 }
 
 #[tokio::test]

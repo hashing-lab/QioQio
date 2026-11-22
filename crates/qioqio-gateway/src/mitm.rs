@@ -600,6 +600,15 @@ impl OriginService {
             .and_then(|m| m.capability())
             .map(|capability| capability.websocket)
             .unwrap_or(false);
+        // endpoint 身份一次解析（成功行/失败行/事件共用同一来源）。
+        let endpoint_id = endpoint_match
+            .as_ref()
+            .map(|m| m.endpoint_id.clone())
+            .unwrap_or_default();
+        let adapter_name = endpoint_match
+            .as_ref()
+            .map(|m| m.adapter.clone())
+            .unwrap_or_default();
         if !ws_capable {
             self.deps.sink.emit(
                 "websocket_not_supported",
@@ -610,6 +619,16 @@ impl OriginService {
                     "listener": "mitm",
                     "adapter": endpoint_match.as_ref().map(|m| m.adapter.as_str()),
                 }),
+            );
+            self.record_ws_handshake_failure(
+                decision,
+                req.method().as_str(),
+                path,
+                &endpoint_id,
+                &adapter_name,
+                StatusCode::NOT_IMPLEMENTED.as_u16(),
+                FlowOutcome::Rejected,
+                "websocket_not_supported_by_endpoint_adapter",
             );
             return text_response(
                 StatusCode::NOT_IMPLEMENTED,
@@ -622,6 +641,16 @@ impl OriginService {
         let client_key = match ws::validate_client_handshake(req.headers()) {
             Ok(key) => key,
             Err(err) => {
+                self.record_ws_handshake_failure(
+                    decision,
+                    req.method().as_str(),
+                    path,
+                    &endpoint_id,
+                    &adapter_name,
+                    StatusCode::BAD_REQUEST.as_u16(),
+                    FlowOutcome::Rejected,
+                    "bad_client_websocket_handshake",
+                );
                 return text_response(
                     StatusCode::BAD_REQUEST,
                     &format!("bad websocket handshake: {err}"),
@@ -640,6 +669,16 @@ impl OriginService {
         {
             Ok(stream) => stream,
             Err(err) => {
+                self.record_ws_handshake_failure(
+                    decision,
+                    req.method().as_str(),
+                    path,
+                    &endpoint_id,
+                    &adapter_name,
+                    StatusCode::BAD_GATEWAY.as_u16(),
+                    FlowOutcome::UpstreamError,
+                    "upstream_connect_failed",
+                );
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     &format!("upstream unavailable: {err}"),
@@ -661,6 +700,16 @@ impl OriginService {
             {
                 Ok(tls) => WsUpstreamIo::Tls(Box::new(tls)),
                 Err(err) => {
+                    self.record_ws_handshake_failure(
+                        decision,
+                        req.method().as_str(),
+                        path,
+                        &endpoint_id,
+                        &adapter_name,
+                        StatusCode::BAD_GATEWAY.as_u16(),
+                        FlowOutcome::UpstreamError,
+                        "upstream_tls_handshake_failed",
+                    );
                     return text_response(
                         StatusCode::BAD_GATEWAY,
                         &format!("upstream tls unavailable: {err}"),
@@ -689,6 +738,16 @@ impl OriginService {
         );
         let mut stream = stream;
         if let Err(err) = stream.write_all(&handshake).await {
+            self.record_ws_handshake_failure(
+                decision,
+                req.method().as_str(),
+                path,
+                &endpoint_id,
+                &adapter_name,
+                StatusCode::BAD_GATEWAY.as_u16(),
+                FlowOutcome::UpstreamError,
+                "upstream_handshake_write_failed",
+            );
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 &format!("upstream handshake write failed: {err}"),
@@ -699,6 +758,16 @@ impl OriginService {
             match ws::read_upgrade_head(&mut stream, MAX_UPGRADE_HEAD_BYTES).await {
                 Ok(head) => head,
                 Err(err) => {
+                    self.record_ws_handshake_failure(
+                        decision,
+                        req.method().as_str(),
+                        path,
+                        &endpoint_id,
+                        &adapter_name,
+                        StatusCode::BAD_GATEWAY.as_u16(),
+                        FlowOutcome::UpstreamError,
+                        "upstream_upgrade_read_failed",
+                    );
                     return text_response(
                         StatusCode::BAD_GATEWAY,
                         &format!("upstream upgrade failed: {err}"),
@@ -707,6 +776,16 @@ impl OriginService {
                 }
             };
         if !extra_bytes.is_empty() {
+            self.record_ws_handshake_failure(
+                decision,
+                req.method().as_str(),
+                path,
+                &endpoint_id,
+                &adapter_name,
+                StatusCode::BAD_GATEWAY.as_u16(),
+                FlowOutcome::UpstreamError,
+                "upstream_data_before_upgrade",
+            );
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream sent data before upgrade completed",
@@ -715,6 +794,16 @@ impl OriginService {
         }
         if let Err(err) = ws::validate_upstream_handshake(status, &response_headers, &upstream_key)
         {
+            self.record_ws_handshake_failure(
+                decision,
+                req.method().as_str(),
+                path,
+                &endpoint_id,
+                &adapter_name,
+                StatusCode::BAD_GATEWAY.as_u16(),
+                FlowOutcome::UpstreamError,
+                "upstream_websocket_refused",
+            );
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 &format!("upstream websocket refused: {err}"),
@@ -740,14 +829,6 @@ impl OriginService {
         let identity = self.identity.clone();
         let ws_path = path.to_string();
         let ws_method = req.method().as_str().to_string();
-        let endpoint_id = self
-            .deps
-            .policy
-            .endpoints()
-            .match_request(self.origin.host(), self.origin.port(), "GET", path, true)
-            .map(|m| m.endpoint_id)
-            .unwrap_or_default();
-        let adapter_name = endpoint_match.map(|m| m.adapter).unwrap_or_default();
         // request 阶段决策（含 trace）随 relay 行落盘（不再硬编码 keep）。
         let ws_decision = decision.clone();
         let flow = self.deps.flow.clone();
@@ -755,6 +836,10 @@ impl OriginService {
         let host = self.origin.host().to_string();
         let port = self.origin.port();
         tokio::spawn(async move {
+            // 耗时从 upgrade await 起算（101 已回给客户端，relay 行的
+            // duration_ms = 本行记录时点 − upgrade 等待起点；不足 1ms 也
+            // 向上取整为 1，恒 > 0）。
+            let started = Instant::now();
             let mut req = req;
             match hyper::upgrade::on(&mut req).await {
                 Ok(client_io) => {
@@ -769,31 +854,22 @@ impl OriginService {
                             }
                         };
                         flow.record(FlowRecord {
-                            connection_id,
-                            listener: "mitm",
-                            endpoint_id,
-                            adapter: adapter_name,
-                            decision: ws_decision.decision.clone(),
-                            reason: ws_decision.reason.clone(),
-                            selected_rule_id: ws_decision
-                                .selected_rule_id
-                                .clone()
-                                .unwrap_or_default(),
-                            rule_name: ws_decision.rule_name.clone().unwrap_or_default(),
-                            trace: ws_decision.trace.clone(),
-                            method: ws_method,
-                            host,
-                            port,
-                            path: ws_path,
-                            app: identity.name,
-                            session_id: identity.launch_session_id,
-                            status: 101,
-                            streaming: true,
                             bytes_to_upstream: result.client_to_upstream,
                             bytes_to_client: result.upstream_to_client,
                             outcome,
                             detail: format!("ws relay outcome={:?}", result.outcome),
-                            ..FlowRecord::default()
+                            ..ws_relay_flow_record(
+                                &connection_id,
+                                &endpoint_id,
+                                &adapter_name,
+                                &ws_decision,
+                                &ws_method,
+                                &host,
+                                port,
+                                &ws_path,
+                                &identity,
+                                (started.elapsed().as_micros() as u64).div_ceil(1000),
+                            )
                         });
                     }
                 }
@@ -804,33 +880,67 @@ impl OriginService {
                     );
                     if let Some(flow) = flow {
                         flow.record(FlowRecord {
-                            connection_id,
-                            listener: "mitm",
-                            endpoint_id,
-                            adapter: adapter_name,
-                            decision: ws_decision.decision.clone(),
-                            reason: ws_decision.reason.clone(),
-                            selected_rule_id: ws_decision
-                                .selected_rule_id
-                                .clone()
-                                .unwrap_or_default(),
-                            rule_name: ws_decision.rule_name.clone().unwrap_or_default(),
-                            trace: ws_decision.trace.clone(),
-                            method: ws_method,
-                            host,
-                            port,
-                            path: ws_path,
-                            status: 101,
-                            streaming: true,
                             outcome: FlowOutcome::ClientCancelled,
                             detail: "upgrade socket unavailable".to_string(),
-                            ..FlowRecord::default()
+                            ..ws_relay_flow_record(
+                                &connection_id,
+                                &endpoint_id,
+                                &adapter_name,
+                                &ws_decision,
+                                &ws_method,
+                                &host,
+                                port,
+                                &ws_path,
+                                &identity,
+                                (started.elapsed().as_micros() as u64).div_ceil(1000),
+                            )
                         });
                     }
                 }
             }
         });
         response
+    }
+
+    /// WS 握手/上游失败早退路径的 Flow 记录：status=本端实际回给客户端的码，
+    /// outcome=Rejected（网关显式拒绝）/UpstreamError（上游失败），detail=原因
+    /// 类别（metadata-only：不含 err 原文/上游响应正文/凭据）。
+    #[allow(clippy::too_many_arguments)]
+    fn record_ws_handshake_failure(
+        &self,
+        decision: &qioqio_contract::PolicyDecision,
+        method: &str,
+        path: &str,
+        endpoint_id: &str,
+        adapter: &str,
+        status: u16,
+        outcome: FlowOutcome,
+        detail: &str,
+    ) {
+        let Some(flow) = self.deps.flow.as_ref() else {
+            return;
+        };
+        flow.record(FlowRecord {
+            connection_id: self.connection_id.clone(),
+            listener: "mitm",
+            endpoint_id: endpoint_id.to_string(),
+            adapter: adapter.to_string(),
+            decision: decision.decision.clone(),
+            reason: decision.reason.clone(),
+            selected_rule_id: decision.selected_rule_id.clone().unwrap_or_default(),
+            rule_name: decision.rule_name.clone().unwrap_or_default(),
+            trace: decision.trace.clone(),
+            method: method.to_string(),
+            host: self.origin.host().to_string(),
+            port: self.origin.port(),
+            path: path.to_string(),
+            app: self.identity.name.clone(),
+            session_id: self.identity.launch_session_id.clone(),
+            status,
+            outcome,
+            detail: detail.to_string(),
+            ..FlowRecord::default()
+        });
     }
 }
 
@@ -1148,6 +1258,46 @@ fn record_flow(
     flow.record(record);
 }
 
+/// WS relay 行的公共字段构造：relay 成功行与 upgrade 失败行共用同一基础，
+/// 字段形状（app/session_id/status=101/streaming/决策+trace）按构造保证
+/// 一致；outcome/detail/字节计数由调用方按终态覆盖。
+#[allow(clippy::too_many_arguments)]
+fn ws_relay_flow_record(
+    connection_id: &str,
+    endpoint_id: &str,
+    adapter: &str,
+    decision: &qioqio_contract::PolicyDecision,
+    method: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    identity: &AppIdentity,
+    duration_ms: u64,
+) -> FlowRecord {
+    FlowRecord {
+        connection_id: connection_id.to_string(),
+        listener: "mitm",
+        endpoint_id: endpoint_id.to_string(),
+        adapter: adapter.to_string(),
+        decision: decision.decision.clone(),
+        reason: decision.reason.clone(),
+        selected_rule_id: decision.selected_rule_id.clone().unwrap_or_default(),
+        rule_name: decision.rule_name.clone().unwrap_or_default(),
+        trace: decision.trace.clone(),
+        method: method.to_string(),
+        host: host.to_string(),
+        port,
+        path: path.to_string(),
+        app: identity.name.clone(),
+        session_id: identity.launch_session_id.clone(),
+        // status=101：本端已向客户端交付 Switching Protocols。
+        status: 101,
+        streaming: true,
+        duration_ms,
+        ..FlowRecord::default()
+    }
+}
+
 fn req_method(word: &str) -> Method {
     Method::from_bytes(word.as_bytes()).unwrap_or(Method::GET)
 }
@@ -1427,5 +1577,91 @@ mod tests {
                 .any(|step| step.rule_id == "rule-unit" && step.matched),
             "{record:?}"
         );
+    }
+
+    /// WS relay 行形状（t-ws-rows）：upgrade 失败行与 relay 成功行共用
+    /// [`ws_relay_flow_record`] 基础 —— app/session_id 来自身份、status 恒
+    /// 101（本端已响应的状态码）、决策词/规则身份/trace 原样、duration_ms
+    /// 透传（>0），metadata-only（无 Authorization/body 通道）。
+    #[test]
+    fn ws_relay_flow_record_carries_identity_status_and_trace() {
+        let app = AppIdentity {
+            name: "codex".to_string(),
+            launch_session_id: "ws-42".to_string(),
+            ..AppIdentity::default()
+        };
+        let rules = OrderedRuleStore::new();
+        let bypass = BypassConfig::empty();
+        let evaluator = PolicyEvaluator::new(&bypass, &rules, None);
+        let endpoint_match = EndpointRegistry::builtin().match_request(
+            "chatgpt.com",
+            443,
+            "GET",
+            "/backend-api/codex/responses",
+            true,
+        );
+        let decision = evaluator.evaluate(&qioqio_policy::EvaluateInput::request(
+            &app,
+            "chatgpt.com",
+            443,
+            endpoint_match.as_ref(),
+            "GET",
+            "/backend-api/codex/responses",
+            "",
+            IngressMode::SystemProxy,
+        ));
+
+        // upgrade 失败行：Err 臂在基础之上只覆盖 outcome/detail。
+        let endpoint_id = endpoint_match
+            .as_ref()
+            .map(|m| m.endpoint_id.clone())
+            .unwrap_or_default();
+        let adapter_name = endpoint_match
+            .as_ref()
+            .map(|m| m.adapter.clone())
+            .unwrap_or_default();
+        let record = FlowRecord {
+            outcome: FlowOutcome::ClientCancelled,
+            detail: "upgrade socket unavailable".to_string(),
+            ..ws_relay_flow_record(
+                "conn-ws-fail",
+                &endpoint_id,
+                &adapter_name,
+                &decision,
+                "GET",
+                "chatgpt.com",
+                443,
+                "/backend-api/codex/responses",
+                &app,
+                7,
+            )
+        };
+        assert_eq!(record.app, "codex", "{record:?}");
+        assert_eq!(record.session_id, "ws-42", "{record:?}");
+        assert_eq!(record.status, 101, "本端已响应的状态码保持 101: {record:?}");
+        assert!(record.streaming);
+        assert_eq!(record.listener, "mitm");
+        assert_eq!(record.decision, decision.decision);
+        assert_eq!(
+            record.selected_rule_id,
+            decision.selected_rule_id.unwrap_or_default()
+        );
+        assert!(
+            record
+                .trace
+                .iter()
+                .any(|step| step.rule_id == "default" && step.matched),
+            "决策 trace 原样随行: {record:?}"
+        );
+        assert_eq!(record.duration_ms, 7, "duration_ms 透传（>0）");
+        assert_eq!(record.outcome, FlowOutcome::ClientCancelled);
+        // 行内无凭据/正文通道（metadata-only 形状钉子）。
+        let json = serde_json::to_string(&record).unwrap();
+        for banned in ["authorization", "cookie", "apiKey", "\"body\"", "prompt"] {
+            assert!(
+                !json.to_ascii_lowercase().contains(banned),
+                "ws flow row must never carry {banned}: {json}"
+            );
+        }
     }
 }

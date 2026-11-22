@@ -760,6 +760,19 @@ async fn mitm_h2_alpn_end_to_end() {
         record.decision, "keep",
         "no rules → default keep: {record:?}"
     );
+    // 规则身份断言（t-h2-recorder 残余）：default keep 的规则身份与轨迹。
+    assert_eq!(record.selected_rule_id, "default", "{record:?}");
+    assert!(
+        !record.rule_name.is_empty(),
+        "rule_name 非空（default 命中）: {record:?}"
+    );
+    assert!(
+        record
+            .trace
+            .iter()
+            .any(|step| step.rule_id == "default" && step.matched),
+        "h2 row must carry the default-rule trace step: {record:?}"
+    );
     assert!(!record.streaming, "text/plain 响应非流式: {record:?}");
     let records = recorder.snapshot();
     assert_eq!(records.len(), 1, "exactly one h2 row: {records:?}");
@@ -850,6 +863,19 @@ async fn mitm_h2_post_sse_records_exactly_one_completed_flow() {
     assert_eq!(
         record.decision, "keep",
         "endpoint hit → default keep: {record:?}"
+    );
+    // 规则身份断言（t-h2-recorder 残余）：default keep 的规则身份与轨迹。
+    assert_eq!(record.selected_rule_id, "default", "{record:?}");
+    assert!(
+        !record.rule_name.is_empty(),
+        "rule_name 非空（default 命中）: {record:?}"
+    );
+    assert!(
+        record
+            .trace
+            .iter()
+            .any(|step| step.rule_id == "default" && step.matched),
+        "h2 SSE row must carry the default-rule trace step: {record:?}"
     );
     let usage = record
         .usage

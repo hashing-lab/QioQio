@@ -32,6 +32,11 @@ use crate::process::ProcessInfo;
 use qioqio_contract::ports::BIND_HOST;
 
 /// journal schema 版本（v2；v1 由 [`JournalPayload::from_value`] 升级读入）。
+///
+/// 前向兼容：更高版本的 journal 由 [`JournalPayload::from_value`] 保形读入
+/// （`version` 与未知字段原样保留在内存/磁盘上，见
+/// [`JournalPayload::extra`]），只有语义未知的 `phase` 才显式拒绝；本常量
+/// 只表示「本代码理解的 schema 版本」，不再作为读入时的强制改写目标。
 pub const JOURNAL_VERSION: u64 = 2;
 /// v1 journal（Python 归档）的版本号。
 pub const LEGACY_JOURNAL_VERSION: u64 = 1;
@@ -128,7 +133,8 @@ pub struct RollbackReport {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct JournalPayload {
-    /// schema 版本；读入 v1 时升级为 2 并记录 `legacyUpgradedAt`。
+    /// schema 版本；读入 v1 时升级为 2 并记录 `legacyUpgradedAt`；读入更高
+    /// 版本时原样保留磁盘版本号（保形回写，不降级——见 [`Self::extra`]）。
     pub version: u64,
     /// 每次 takeover +1；更新需 `expected_generation`。
     pub generation: u64,
@@ -179,6 +185,13 @@ pub struct JournalPayload {
     /// v1 升级时间。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_upgraded_at: Option<f64>,
+    /// 未来版本（`version > JOURNAL_VERSION`）journal 的未知字段兜底：
+    /// 读入时原样收进本表、CAS 写回时原样落盘（保形回写，绝不静默丢弃）。
+    /// 当前版本（== 2）的 journal 本表恒为空；`begin()` 写全新 v2 payload
+    /// 时也恒为空（替换旧文档是显式语义）。容器级 `#[serde(default)]` 保证
+    /// 缺席时为空表，空表序列化不产生任何键。
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl JournalPayload {
@@ -210,7 +223,15 @@ impl JournalPayload {
 
     /// 从 JSON 读入；v1（Python 归档）就地升级为 v2。
     ///
-    /// 升级映射（plan §5.3.6）：
+    /// 前向兼容（保形读入）：`version > JOURNAL_VERSION` 的更高版本 journal
+    /// 不再被降级改写——已知字段照常反序列化、未知字段进 [`Self::extra`]，
+    /// 内存中的 `version` 保留磁盘版本号；后续 CAS 写（[`RecoveryJournal::update`]
+    /// / heartbeat / lease）会把版本号与未知字段原样落盘，信息零丢失。仅当
+    /// `phase` 不在 [`PHASES`] 词表（语义真正未知，无法判定恢复动作）时显式
+    /// 返回 [`PlatformError::InvalidPayload`]，走既有 fail-safe 路径（恢复
+    /// 程序不动作、不覆盖现场）。`== JOURNAL_VERSION` 与 v1 升级路径行为不变。
+    ///
+    /// v1 升级映射（plan §5.3.6）：
     /// - `owner = {pid: ownerPid, startTime: ownerStartedAt}`；generation=0；
     /// - `expected = {host: listenHost || 127.0.0.1, httpPort: expectedPort,
     ///   socksPort: socksTakenOver ? socksPort : 缺席}`；
@@ -220,8 +241,8 @@ impl JournalPayload {
     /// - `applied_fingerprint` 缺失：不允许走普通 CAS。
     ///
     /// # Errors
-    /// 顶层不是 object、phase 不在词表、缺 owner/expectedPort 时返回
-    /// [`PlatformError::InvalidPayload`]。
+    /// 顶层不是 object、未来版本且 phase 不在词表、v1 缺 owner/expectedPort
+    /// 时返回 [`PlatformError::InvalidPayload`]。
     pub fn from_value(value: &serde_json::Value, now: f64) -> Result<Self> {
         let obj = value.as_object().ok_or_else(|| {
             PlatformError::InvalidPayload("journal top level must be an object".into())
@@ -231,8 +252,16 @@ impl JournalPayload {
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(LEGACY_JOURNAL_VERSION);
         if version >= JOURNAL_VERSION {
-            let mut payload: Self = serde_json::from_value(value.clone())?;
-            payload.version = JOURNAL_VERSION;
+            // 仅未来版本的 phase 语义未知才拒绝；当前版本（== 2）与既有
+            // 行为一致：词表校验只发生在 v1 升级分支。
+            let phase = string_of_field(obj, "phase");
+            if version > JOURNAL_VERSION && !PHASES.contains(&phase.as_str()) {
+                return Err(PlatformError::InvalidPayload(format!(
+                    "unknown phase {phase:?} in v{version} journal"
+                )));
+            }
+            // version 原样保留（未来版本不降级为 2）；未知字段进 extra。
+            let payload: Self = serde_json::from_value(value.clone())?;
             return Ok(payload);
         }
         // -- v1 升级 ------------------------------------------------------
@@ -320,6 +349,7 @@ impl JournalPayload {
             socks_port: u16::try_from(socks_port).unwrap_or(0),
             notes: Vec::new(),
             legacy_upgraded_at: Some(now),
+            extra: BTreeMap::new(),
         })
     }
 }
@@ -548,6 +578,10 @@ impl RecoveryJournal {
 
     /// 写入全新事务（generation + 1，phase=prepared）。
     ///
+    /// 整表替换语义：无论旧 journal 是什么版本/终态，落盘的都是本代码理解
+    /// 的全新 v2 payload（`extra` 为空）——旧文档的未知字段不带入。仅继承
+    /// `generation + 1`。
+    ///
     /// # Errors
     /// 读盘 / 写盘失败。
     pub fn begin(&self, request: JournalBegin) -> Result<JournalPayload> {
@@ -593,6 +627,9 @@ impl RecoveryJournal {
             socks_port,
             notes: Vec::new(),
             legacy_upgraded_at: None,
+            // 全新事务按本代码理解的 schema（v2）整表替换旧文档：未知字段
+            // 不带入（替换是显式语义，见 begin 文档与 KNOWN-LIMITATIONS）。
+            extra: BTreeMap::new(),
         };
         self.write(&payload)?;
         Ok(payload)
@@ -1220,6 +1257,102 @@ mod tests {
         payload.owner.start_time = Some(0.0); // 必然不匹配
         journal.write(&payload).unwrap();
         assert!(!journal.owner_alive(&clock, &process));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn future_version_journal_roundtrips_with_unknown_fields() {
+        let dir = temp_dir("fwd");
+        let path = dir.join("recovery.json");
+        let v3 = serde_json::json!({
+            "version": 3,
+            "generation": 5,
+            "phase": "applied",
+            "createdAt": 900.0,
+            "updatedAt": 950.0,
+            "futureField": {"keep": true, "nested": [1, 2, 3]},
+            "notes": ["written-by-v3"]
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&v3).unwrap()).unwrap();
+        let journal = RecoveryJournal::new(path.clone());
+        // 保形读入：version 不降级，未知字段进 extra。
+        let loaded = journal.load(1000.0).unwrap().unwrap();
+        assert_eq!(loaded.version, 3);
+        assert_eq!(
+            loaded.extra.get("futureField"),
+            Some(&serde_json::json!({"keep": true, "nested": [1, 2, 3]}))
+        );
+        // CAS 改写后：版本号与未知字段原样落盘，被改的 v2 字段已更新。
+        journal
+            .update(5, 1001.0, |payload| {
+                payload.notes.push("touched-by-v2".into())
+            })
+            .unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["version"], 3, "CAS 回写不得把版本号降级为 2");
+        assert_eq!(
+            raw["futureField"], v3["futureField"],
+            "未知字段必须原样保留"
+        );
+        assert_eq!(
+            raw["notes"],
+            serde_json::json!(["written-by-v3", "touched-by-v2"])
+        );
+        assert_eq!(raw["updatedAt"], serde_json::json!(1001.0));
+        // 回写后的文件可再次 load，信息不丢。
+        let again = journal.load(1001.0).unwrap().unwrap();
+        assert_eq!(again.version, 3);
+        assert_eq!(
+            again.extra.get("futureField"),
+            loaded.extra.get("futureField")
+        );
+        assert_eq!(
+            again.notes,
+            vec!["written-by-v3".to_string(), "touched-by-v2".to_string()]
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn future_version_with_unknown_phase_is_rejected() {
+        let bad = serde_json::json!({"version": 3, "phase": "bogus"});
+        let err = JournalPayload::from_value(&bad, 0.0).unwrap_err();
+        assert!(matches!(err, PlatformError::InvalidPayload(_)));
+        // 当前版本（== 2）行为不变：phase 不校验。
+        let ok = serde_json::json!({"version": 2, "phase": "bogus"});
+        assert!(JournalPayload::from_value(&ok, 0.0).is_ok());
+    }
+
+    #[test]
+    fn begin_over_terminal_future_journal_writes_fresh_v2() {
+        let dir = temp_dir("fwd-begin");
+        let path = dir.join("recovery.json");
+        let v3 = serde_json::json!({
+            "version": 3,
+            "generation": 2,
+            "phase": "restored",
+            "futureField": "must-not-survive"
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&v3).unwrap()).unwrap();
+        let journal = RecoveryJournal::new(path.clone());
+        let payload = journal
+            .begin(JournalBegin {
+                owner: OwnerInfo {
+                    pid: 7,
+                    start_time: Some(50.0),
+                },
+                now: 100.0,
+                ..JournalBegin::default()
+            })
+            .unwrap();
+        // 只继承 generation + 1；文档是全新 v2 payload。
+        assert_eq!(payload.generation, 3);
+        assert_eq!(payload.version, JOURNAL_VERSION);
+        assert!(payload.extra.is_empty());
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["version"], JOURNAL_VERSION);
+        assert_eq!(raw["phase"], "prepared");
+        assert!(raw.get("futureField").is_none(), "旧未知字段不得带入新事务");
         let _ = fs::remove_dir_all(dir);
     }
 }
