@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# 校验一个 .app bundle 的打包红线（阶段 8 B 节）：
+# 校验一个 .app bundle 的打包红线（阶段 8 B 节红线保持 + Stage 9 Rust 迁移新增项）：
 #   1) bundle 内绝不允许出现 CA 私钥材料（ca.key / *.p12 / 含 PRIVATE KEY 的
 #      *.pem / mitmproxy 目录）；
 #   2) entitlements 绝不允许包含未申请的 Network Extension 权限；
-#   3) 打印真实签名状态（unsigned dev build 是合法结果，只要如实标注）。
+#   3) bundle 内不得包含 Python 运行时/脚本材料（Rust daemon 迁移红线：
+#      正式运行不依赖 Python/mitmdump，release 不含 Python runtime/venv）；
+#   4) 官方 Redirector.app（Network Extension 宿主）必须保持**独立外部依赖**：
+#      不得嵌入本 bundle、不得出现在 Contents/ 下（不重签、不分发）；
+#   5) 打印真实签名状态（unsigned dev build 是合法结果，只要如实标注）。
 #
 # 用法：./packaging/verify-bundle.sh /path/to/QioQio.app
 set -euo pipefail
@@ -51,7 +55,31 @@ else
   echo "   no code signature / no embedded entitlements (OK for unsigned dev build)"
 fi
 
-# --- 3) 签名状态如实报告 ---
+# --- 3) Python runtime / 脚本材料不得进包（Rust 迁移红线）---
+echo "-- python runtime scan --"
+PY_HITS="$(find "$APP" \
+  \( -name 'libpython*' -o -name 'python3*' -o -name 'python' -o -name '*.pyc' \
+     -o -name 'pyvenv.cfg' -o -name 'mitmdump*' \) 2>/dev/null || true)"
+if [[ -n "$PY_HITS" ]]; then
+  echo "FAIL: python runtime material inside bundle:" >&2
+  echo "$PY_HITS" >&2
+  FAIL=1
+else
+  echo "   no python interpreter / venv / mitmdump inside bundle"
+fi
+
+# --- 4) Redirector.app 必须是独立外部依赖（不嵌入、不重签）---
+echo "-- redirector embedding scan --"
+REDIR_HITS="$(find "$APP" -name '*Redirector*.app' -o -name '*redirector*.app' 2>/dev/null || true)"
+if [[ -n "$REDIR_HITS" ]]; then
+  echo "FAIL: Redirector.app must stay an external dependency; never embed it:" >&2
+  echo "$REDIR_HITS" >&2
+  FAIL=1
+else
+  echo "   no embedded Redirector.app (external dependency preserved)"
+fi
+
+# --- 5) 签名状态如实报告 ---
 echo "-- signature status --"
 if command -v codesign >/dev/null 2>&1; then
   if codesign -dv "$APP" 2>&1 | sed 's/^/   /'; then
@@ -64,7 +92,7 @@ if command -v spctl >/dev/null 2>&1; then
   spctl -a -vv "$APP" 2>&1 | sed 's/^/   spctl: /' || true
 fi
 
-# --- 4) 基本身份信息 ---
+# --- 6) 基本身份信息 ---
 PLIST="$APP/Contents/Info.plist"
 if [[ -f "$PLIST" ]]; then
   ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST" 2>/dev/null || echo '?')"

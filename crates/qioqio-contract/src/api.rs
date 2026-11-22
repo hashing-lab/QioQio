@@ -1,0 +1,1895 @@
+//! Canonical API 类型（docs/implementation/00-api-contract.md §1–§3；UI 镜像
+//! `app/src/lib/api/schema.ts`）。
+//!
+//! 字段命名逐段对齐契约文档：
+//! - 顶层 JSON 一律 camelCase（`contractVersion` / `systemProxy` / `launchPool`…）；
+//! - 例外：legacy `/api/health` 的 `checked_at` 保持 snake_case（schema.ts `LegacyHealth`）；
+//! - 可选字段用 `Option` + 缺省省略（JSON 中缺席而非 `null`；Python 归档会输出
+//!   `null`，Rust 端以缺席为准，UI 的 `field?: T` 两种都接受）。
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::ports::{
+    DEFAULT_FRONTEND_PORT, DEFAULT_GATEWAY_PORT, DEFAULT_MITM_PORT, DEFAULT_SOCKS_PORT, PortsConfig,
+};
+use crate::version::CONTRACT_VERSION;
+
+fn default_contract_version() -> u32 {
+    CONTRACT_VERSION
+}
+
+/// 回复体携带的契约版本字段（默认 1，序列化恒出现）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractVersion {
+    #[serde(rename = "contractVersion", default = "default_contract_version")]
+    pub contract_version: u32,
+}
+
+impl Default for ContractVersion {
+    fn default() -> Self {
+        Self {
+            contract_version: CONTRACT_VERSION,
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.1 RuntimeStatus                                                   */
+/* ------------------------------------------------------------------ */
+
+/// 组件健康四态（契约 §1.1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthState {
+    Ok,
+    Degraded,
+    Down,
+    Disabled,
+}
+
+/// 可监听组件的健康条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentHealth {
+    pub state: HealthState,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+/// 系统代理健康（契约 §1.1 `systemProxy`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemProxyHealth {
+    pub state: HealthState,
+    /// 被接管的网络服务名列表。
+    pub services: Vec<String>,
+    /// 检测到外部变更时为 true。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_change: Option<bool>,
+}
+
+/// 上游（Clash/直连）健康。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamHealth {
+    pub state: HealthState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Internet 可达性。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InternetHealth {
+    pub state: HealthState,
+}
+
+/// Watchdog 健康。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchdogHealth {
+    pub state: HealthState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+/// 运行时 phase（对齐 Recovery Journal phase 词表）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimePhase {
+    Stopped,
+    ServicesOnly,
+    Applied,
+    Active,
+    Stopping,
+    Restored,
+    Failed,
+    ExternalChange,
+}
+
+/// 运行时各组件独立状态（契约 §1.1 canonical RuntimeStatus）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeStatus {
+    pub contract_version: u32,
+    pub gateway: ComponentHealth,
+    /// HTTP Proxy Frontend（默认 18080）。
+    pub frontend: ComponentHealth,
+    /// SOCKS5 Frontend（默认 18083；未实现前恒 disabled）。
+    pub socks: ComponentHealth,
+    /// 内部 MITM（默认 18081，不出现在普通 UI）。
+    pub mitm: ComponentHealth,
+    pub system_proxy: SystemProxyHealth,
+    pub upstream: UpstreamHealth,
+    pub internet: InternetHealth,
+    pub watchdog: WatchdogHealth,
+    pub phase: RuntimePhase,
+}
+
+impl RuntimeStatus {
+    /// 以契约版本 1 与全 disabled 组件构造骨架（daemon 逐项填充）。
+    pub fn skeleton(phase: RuntimePhase) -> Self {
+        let disabled = |port: u16| ComponentHealth {
+            state: HealthState::Disabled,
+            port,
+            pid: None,
+        };
+        Self {
+            contract_version: CONTRACT_VERSION,
+            gateway: disabled(DEFAULT_GATEWAY_PORT),
+            frontend: disabled(DEFAULT_FRONTEND_PORT),
+            socks: disabled(DEFAULT_SOCKS_PORT),
+            mitm: disabled(DEFAULT_MITM_PORT),
+            system_proxy: SystemProxyHealth {
+                state: HealthState::Disabled,
+                services: Vec::new(),
+                external_change: None,
+            },
+            upstream: UpstreamHealth {
+                state: HealthState::Disabled,
+                url: None,
+            },
+            internet: InternetHealth {
+                state: HealthState::Disabled,
+            },
+            watchdog: WatchdogHealth {
+                state: HealthState::Disabled,
+                pid: None,
+            },
+            phase,
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* §5.5 HealthSummary（/api/health 的缓存分项摘要）                     */
+/* ------------------------------------------------------------------ */
+
+/// `/api/health` 的 `summary`：只含缓存分项状态，不含 argv/journal/文件路径/
+/// 探测明细（plan §5.5）。全部字段可选——缓存未就绪时如实缺席。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<HealthState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontend: Option<HealthState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks: Option<HealthState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mitm: Option<HealthState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_proxy: Option<HealthState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<HealthState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internet: Option<HealthState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchdog: Option<HealthState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<RuntimePhase>,
+}
+
+/// legacy `/api/health` 响应（契约 §3.1；`checked_at` 保持 snake_case）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LegacyHealth {
+    pub status: LegacyHealthStatus,
+    pub service: String,
+    pub pid: u32,
+    /// legacy 端点报 unix 秒浮点数（schema.ts 注释；新端点一律 unix ms）。
+    pub checked_at: f64,
+    /// 缓存分项摘要（plan §5.5）。
+    pub summary: HealthSummary,
+    /// 契约 §0：legacy 响应追加 contractVersion。
+    #[serde(rename = "contractVersion", default = "default_contract_version")]
+    pub contract_version: u32,
+}
+
+/// legacy health 顶层状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegacyHealthStatus {
+    Ok,
+    Degraded,
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.2 IngressMode                                                     */
+/* ------------------------------------------------------------------ */
+
+/// 接入方式（可并存，非单选）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngressMode {
+    SystemProxy,
+    CliWrapper,
+    ConsoleLaunch,
+    NetworkExtension,
+}
+
+/// 单个接入方式的意图/实际状态（契约 §1.2 `IngressState`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngressState {
+    pub mode: IngressMode,
+    /// 用户意图。
+    pub enabled: bool,
+    /// 运行时实际生效。
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.3 Agent / 1.4 LaunchSession                                       */
+/* ------------------------------------------------------------------ */
+
+/// 归因置信度。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributionConfidence {
+    Authoritative,
+    BestEffort,
+    #[default]
+    Unknown,
+}
+
+/// 归因来源（与 discovery KNOWN_SOURCES 对齐）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributionSource {
+    ConsoleLaunch,
+    CliWrapper,
+    NetworkExtension,
+    SocketAttribution,
+    Manual,
+    #[default]
+    Unknown,
+}
+
+/// Agent 类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    App,
+    Cli,
+    Custom,
+    Unknown,
+}
+
+/// canonical Agent（契约 §1.3；`id = "app-" + sha1(stableKey)[:16]`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Agent {
+    pub id: String,
+    /// `launch:|exec:<script>|signing:|bundle:|exec:|pid:` 前缀稳定身份。
+    pub stable_key: String,
+    pub name: String,
+    pub kind: AgentKind,
+    /// executablePath。
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_identifier: Option<String>,
+    pub running: bool,
+    pub pids: Vec<u32>,
+    /// 该 Agent 实际经过的入口（可多个）。
+    pub ingress_sources: Vec<IngressMode>,
+    pub attribution: Attribution,
+    pub pinned: bool,
+    pub hidden_from_dock: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<f64>,
+    /// UI 选择态（`inherit` = 无覆盖，落到默认规则）。
+    pub strategy_override: StrategyKind,
+    /// 观测信息（只读）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_models: Option<Vec<String>>,
+}
+
+/// 归因三元组（契约 §1.3 `attribution`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attribution {
+    pub source: AttributionSource,
+    pub confidence: AttributionConfidence,
+}
+
+/// Launch 会话状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchSessionStatus {
+    Running,
+    Exited,
+    Stopped,
+}
+
+/// 端口来源：`pool` = 受控池；`ephemeral` = 池满回退的临时端口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchPortSource {
+    Pool,
+    Ephemeral,
+}
+
+/// Launch 会话（契约 §1.4；args 已脱敏）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchSession {
+    pub id: String,
+    pub root_pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<f64>,
+    pub executable: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    /// 动态池分配的 loopback 端口。
+    pub proxy_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_source: Option<LaunchPortSource>,
+    pub status: LaunchSessionStatus,
+    pub descendants: Vec<u32>,
+    pub source: LaunchSource,
+    pub confidence: AttributionConfidence,
+    /// RFC3339。
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<String>,
+}
+
+/// Launch 会话来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchSource {
+    ConsoleLaunch,
+    CliWrapper,
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.5 Strategy                                                        */
+/* ------------------------------------------------------------------ */
+
+/// 五策略词表（`inherit` 只是 UI 选择态，不是数据面决策）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrategyKind {
+    Inherit,
+    Route,
+    Keep,
+    Passthrough,
+    Bypass,
+}
+
+/// canonical 策略（discriminated union，`kind` 判别；契约 §1.5）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum Strategy {
+    Inherit,
+    Route {
+        model: String,
+        #[serde(default)]
+        provider: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_provider: Option<String>,
+    },
+    Keep,
+    Passthrough,
+    Bypass,
+}
+
+/// 规则/数据面动作：`Exclude<Strategy, { kind: "inherit" }>`（契约 §1.6）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum RuleAction {
+    Route {
+        model: String,
+        #[serde(default)]
+        provider: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_provider: Option<String>,
+    },
+    #[default]
+    Keep,
+    Passthrough,
+    Bypass,
+}
+
+impl RuleAction {
+    /// 动作的策略词。
+    pub fn kind(&self) -> StrategyKind {
+        match self {
+            RuleAction::Route { .. } => StrategyKind::Route,
+            RuleAction::Keep => StrategyKind::Keep,
+            RuleAction::Passthrough => StrategyKind::Passthrough,
+            RuleAction::Bypass => StrategyKind::Bypass,
+        }
+    }
+
+    /// route 动作的 (model, provider, fallback_provider)。
+    pub fn route_parts(&self) -> (&str, &str, Option<&str>) {
+        match self {
+            RuleAction::Route {
+                model,
+                provider,
+                fallback_provider,
+            } => (model, provider, fallback_provider.as_deref()),
+            _ => ("", "", None),
+        }
+    }
+}
+
+impl From<&RuleAction> for Strategy {
+    fn from(action: &RuleAction) -> Self {
+        match action {
+            RuleAction::Route {
+                model,
+                provider,
+                fallback_provider,
+            } => Strategy::Route {
+                model: model.clone(),
+                provider: provider.clone(),
+                fallback_provider: fallback_provider.clone(),
+            },
+            RuleAction::Keep => Strategy::Keep,
+            RuleAction::Passthrough => Strategy::Passthrough,
+            RuleAction::Bypass => Strategy::Bypass,
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.6 RuleMatch / Rule                                                */
+/* ------------------------------------------------------------------ */
+
+/// 规则匹配条件：非空字段全部按 fnmatch 通配命中（大小写不敏感）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleMatch {
+    /// stableKey 通配。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// endpoint id 通配。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// original model 通配（仅 request 阶段生效）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// executable basename / app name 通配。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<String>,
+}
+
+impl RuleMatch {
+    /// 无任何约束（匹配一切）。
+    pub fn is_empty(&self) -> bool {
+        self.app.as_deref().unwrap_or("").is_empty()
+            && self.endpoint.as_deref().unwrap_or("").is_empty()
+            && self.model.as_deref().unwrap_or("").is_empty()
+            && self.process.as_deref().unwrap_or("").is_empty()
+    }
+}
+
+/// 规则来源。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleOrigin {
+    Agent,
+    #[default]
+    Custom,
+    Default,
+}
+
+/// canonical 有序规则（契约 §1.6）。`hits24h` 如实上报（本阶段恒 0）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub origin: RuleOrigin,
+    /// 显式顺序；default 规则固定最后。
+    pub order: i64,
+    pub match_: RuleMatch,
+    pub action: RuleAction,
+    pub hits24h: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_hit_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<f64>,
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.7 Endpoint                                                        */
+/* ------------------------------------------------------------------ */
+
+/// endpoint 支持的协议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointProtocol {
+    Https,
+    Websocket,
+}
+
+/// endpoint 内的路由条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointRoute {
+    pub path: String,
+    pub methods: Vec<String>,
+    pub protocols: Vec<EndpointProtocol>,
+}
+
+/// canonical Endpoint（契约 §1.7；`custom=false` 为内置注册表条目）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointConfig {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub hosts: Vec<String>,
+    pub ports: Vec<u16>,
+    pub protocols: Vec<EndpointProtocol>,
+    /// `openai_responses | openai_chat | anthropic | …`
+    pub adapter: String,
+    pub routes: Vec<EndpointRoute>,
+    pub enabled: bool,
+    pub custom: bool,
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.8 BypassRule / BypassSnapshot                                     */
+/* ------------------------------------------------------------------ */
+
+/// bypass 作用域。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BypassScope {
+    Global,
+    App,
+    Endpoint,
+}
+
+/// canonical bypass 规则（契约 §1.8）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BypassRule {
+    pub id: String,
+    pub scope: BypassScope,
+    /// global/endpoint：fnmatch 通配。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// endpoint 可选；TLS 终止后才能匹配。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    /// scope=app。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_stable_key: Option<String>,
+    /// scope=app 时可用策略。
+    pub policy: BypassPolicyKind,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// app 级 bypass 规则可承载的策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BypassPolicyKind {
+    Bypass,
+    Keep,
+    Route,
+}
+
+/// `/api/bypass` 快照（契约 §3.6）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BypassSnapshot {
+    /// global bypass host 列表。
+    pub global: Vec<String>,
+    pub endpoints: Vec<BypassRule>,
+    pub apps: Vec<BypassRule>,
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.9 Provider / Model                                                */
+/* ------------------------------------------------------------------ */
+
+/// Provider 协议（kebab-case，契约 §1.9）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderProtocol {
+    Anthropic,
+    OpenaiChat,
+    OpenaiResponses,
+    Gemini,
+    OpenaiCompat,
+}
+
+/// Provider 健康四态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderHealth {
+    Ok,
+    Degraded,
+    Down,
+    Unknown,
+}
+
+/// canonical Provider（**无密钥**：只有 `keyStored` 布尔，永不回显 Key）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub protocol: ProviderProtocol,
+    pub hosts: Vec<String>,
+    /// 只报布尔，永不回显 Key（ARCH §10）。
+    pub key_stored: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_updated_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<bool>,
+    pub enabled: bool,
+    pub health: ProviderHealth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p50: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub err_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_check_at: Option<f64>,
+    /// $ per 1M tokens (in/out)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<(f64, f64)>,
+}
+
+/// Model 目录条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Model {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    pub context: String,
+    pub providers: Vec<String>,
+    pub enabled: bool,
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.10 RequestLog / FlowRecord（仅元数据）                             */
+/* ------------------------------------------------------------------ */
+
+/// 请求终态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestStatus {
+    Streaming,
+    Ok,
+    Error,
+    Tunnel,
+}
+
+/// 请求策略（Exclude inherit）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestStrategy {
+    Route,
+    Keep,
+    Passthrough,
+    Bypass,
+}
+
+/// 评估轨迹单步（唯一 PolicyEvaluator 输出；契约 §1.10 `trace`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceStep {
+    pub rule_id: String,
+    pub name: String,
+    pub matched: bool,
+    pub note: String,
+}
+
+/// 一条 [`TraceStep`] 的轨迹序列。
+pub type DecisionTrace = Vec<TraceStep>;
+
+/// usage 质量：上游真实值或本地估算（估算必须标记，ARCH §10）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageQuality {
+    Upstream,
+    Estimated,
+}
+
+/// token 用量（仅计数，不含任何正文）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cached: u64,
+    pub quality: UsageQuality,
+    /// 估算方法说明（quality=estimated 时建议填写）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+}
+
+impl Usage {
+    /// 无 method 的便捷构造。
+    pub fn counts(tokens_in: u64, tokens_out: u64, cached: u64, quality: UsageQuality) -> Self {
+        Self {
+            tokens_in,
+            tokens_out,
+            cached,
+            quality,
+            method: None,
+        }
+    }
+}
+
+/// provider fallback 记录（只在请求提交上游前发生）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FallbackInfo {
+    pub from: String,
+    pub to: String,
+    pub reason: String,
+}
+
+/// 请求日志（**仅元数据**：绝不包含 prompt/响应正文/Authorization/Cookie/Token）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestLog {
+    pub id: String,
+    /// unix ms。
+    pub ts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// 来源展示名（稳定身份 + 展示名）。
+    pub agent_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
+    pub host: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    pub original_model: Option<String>,
+    pub actual_model: Option<String>,
+    pub provider: String,
+    pub strategy: RequestStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_name: Option<String>,
+    /// 唯一 PolicyEvaluator 输出。
+    pub trace: DecisionTrace,
+    pub status: RequestStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<FallbackInfo>,
+    pub request_modified: bool,
+}
+
+/// 连接级 flow 记录（仅元数据：tunnel/raw 透传也如实留痕；契约 §1.12 evidence
+/// 的 "flow id" 指向这类记录）。不含任何请求/响应正文。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowRecord {
+    pub id: String,
+    /// unix ms。
+    pub ts: u64,
+    /// `tunnel`（raw tunnel/CONNECT）或 `http`（MITM 后可见请求行）。
+    pub kind: FlowKind,
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_mode: Option<IngressMode>,
+    /// 评估结论（bypass/passthrough 时无 endpointId）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_in: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_out: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<f64>,
+}
+
+/// flow 类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowKind {
+    Tunnel,
+    Http,
+}
+
+/* ------------------------------------------------------------------ */
+/* §3.9 Requests / Usage 查询形状                                       */
+/* ------------------------------------------------------------------ */
+
+/// `GET /api/requests` 查询参数。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<RequestStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
+}
+
+/// `GET /api/requests` 响应。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestsPage {
+    pub requests: Vec<RequestLog>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_since_id: Option<String>,
+}
+
+/// `GET /api/usage` 聚合维度。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageGroupBy {
+    Agent,
+    Endpoint,
+    Provider,
+    #[default]
+    Model,
+}
+
+/// `GET /api/usage` 查询。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<UsageGroupBy>,
+}
+
+/// usage 聚合桶。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageBucket {
+    pub key: String,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cached: u64,
+    pub requests: u64,
+    pub errors: u64,
+    /// 无可靠价格数据时如实缺席（诚实性：不编造 cost）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_estimate: Option<f64>,
+}
+
+/// `GET /api/usage` 响应。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageReport {
+    pub buckets: Vec<UsageBucket>,
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.11 DiagnosticEvent / RecoveryEvent / §3.10 Diagnostics             */
+/* ------------------------------------------------------------------ */
+
+/// 诊断事件组件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiagnosticComponent {
+    Gateway,
+    Frontend,
+    Socks,
+    SystemProxy,
+    Upstream,
+    Internet,
+    Watchdog,
+}
+
+/// 诊断事件级别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticLevel {
+    Info,
+    Warn,
+    Error,
+    Ok,
+}
+
+/// 诊断事件类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticKind {
+    Incident,
+    Repair,
+}
+
+/// 诊断事件（契约 §1.11）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticEvent {
+    pub id: String,
+    /// unix ms。
+    pub at: u64,
+    pub level: DiagnosticLevel,
+    pub kind: DiagnosticKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<DiagnosticComponent>,
+}
+
+/// Recovery phase（journal 词表；不含 `prepared` 之外的暂态扩展）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryPhase {
+    Prepared,
+    Applied,
+    Active,
+    Stopping,
+    Restored,
+    Failed,
+    ExternalChange,
+}
+
+/// Recovery 事件（契约 §1.11）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryEvent {
+    pub id: String,
+    /// unix ms。
+    pub at: u64,
+    pub phase: RecoveryPhase,
+    pub journal_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// `GET /api/recovery` 响应：journal 当前内容 + 事件列表。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoverySnapshot {
+    /// journal 原样内容（daemon 侧转发的 JSON 对象）。
+    pub journal: Value,
+    pub events: Vec<RecoveryEvent>,
+}
+
+/// `POST /api/diagnostics/checks` 请求。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticsCheckRequest {
+    /// 缺省执行全部检查。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<String>>,
+}
+
+/// 单项诊断结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsCheckResult {
+    pub id: String,
+    pub ok: bool,
+    pub level: DiagnosticLevel,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// `POST /api/diagnostics/checks` 响应。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticsCheckResponse {
+    pub results: Vec<DiagnosticsCheckResult>,
+}
+
+/// `GET /api/diagnostics/events` 查询。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsEventsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<DiagnosticLevel>,
+}
+
+/* ------------------------------------------------------------------ */
+/* §2 PolicyEvaluator 输出 / dry-run                                    */
+/* ------------------------------------------------------------------ */
+
+/// 评估阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyPhase {
+    PreTls,
+    Request,
+}
+
+/// canonical 策略决策（唯一 PolicyEvaluator 输出；契约 §2）。
+///
+/// `decision` 是数据面动作；`strategy` 记录用户请求的策略（bypass 在某些入口
+/// 只能降级为 passthrough——trace 解释差异）。`trace` 随 RequestLog 与 dry-run
+/// 返回。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyDecision {
+    /// `route | keep | passthrough | bypass`。
+    pub decision: String,
+    /// 用户请求的策略（含 `inherit`，见 [`Strategy`]）。
+    pub strategy: Strategy,
+    pub reason: String,
+    pub phase: PolicyPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<FallbackInfo>,
+    pub request_modified: bool,
+    /// legacy 视图的 application policy（`inherit|bypass_llm|bypass_all`）。
+    pub app_policy_legacy: String,
+    #[serde(default)]
+    pub detail: String,
+    pub trace: DecisionTrace,
+}
+
+impl PolicyDecision {
+    /// 最小骨架（其余字段为缺省值）。
+    pub fn empty(phase: PolicyPhase) -> Self {
+        Self {
+            decision: String::new(),
+            strategy: Strategy::Inherit,
+            reason: String::new(),
+            phase,
+            selected_rule_id: None,
+            rule_name: None,
+            endpoint_id: None,
+            adapter: None,
+            original_model: None,
+            actual_model: None,
+            provider: None,
+            fallback_provider: None,
+            fallback: None,
+            request_modified: false,
+            app_policy_legacy: "inherit".to_string(),
+            detail: String::new(),
+            trace: Vec::new(),
+        }
+    }
+
+    /// route/keep 都进 Gateway（legacy action `gateway`）；passthrough/bypass
+    /// 都是 raw tunnel（legacy action `passthrough`）。默认规则命中的 legacy
+    /// reason 归一为 `known_endpoint`（保持 Python 归档行为）。
+    pub fn to_gateway(&self) -> bool {
+        self.decision == "route" || self.decision == "keep"
+    }
+
+    /// legacy `Decision` 形状（frontend 等旧消费者使用）。
+    pub fn legacy_view(&self) -> LegacyDecision {
+        let mut reason = self.reason.clone();
+        if self.to_gateway() {
+            let rule = self.selected_rule_id.as_deref().unwrap_or("");
+            if rule.is_empty() || rule == "default" {
+                reason = "known_endpoint".to_string();
+            }
+        }
+        LegacyDecision {
+            action: if self.to_gateway() {
+                "gateway".to_string()
+            } else {
+                "passthrough".to_string()
+            },
+            reason,
+            phase: self.phase,
+            endpoint_id: self.endpoint_id.clone(),
+            application_policy: self.app_policy_legacy.clone(),
+            request_modified: self.request_modified,
+            detail: self.detail.clone(),
+        }
+    }
+}
+
+/// legacy `Decision`（`router/policy.py` Decision 同形，proxy frontend 消费）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct LegacyDecision {
+    /// `gateway | passthrough`。
+    pub action: String,
+    pub reason: String,
+    pub phase: PolicyPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
+    /// 字段名沿用 Python `application_policy`。
+    #[serde(default)]
+    pub application_policy: String,
+    pub request_modified: bool,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// dry-run 输入（契约 §3.7 `POST /api/rules/dry-run`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DryRunInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_stable_key: Option<String>,
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    pub ingress_mode: IngressMode,
+}
+
+/// dry-run 两阶段结果（键名沿用 Python `dry_run` 的 `pre_tls`/`request`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DryRunPhases {
+    pub pre_tls: PolicyDecision,
+    pub request: PolicyDecision,
+}
+
+/// dry-run 响应：主决策（有 path 时为 request 阶段）展开在顶层 +
+/// 两阶段完整结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DryRunResponse {
+    #[serde(flatten)]
+    pub primary: PolicyDecision,
+    pub phases: DryRunPhases,
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.12 RuntimeEvent                                                    */
+/* ------------------------------------------------------------------ */
+
+/// 事件来源（契约 §1.12）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEventSource {
+    Frontend,
+    Gateway,
+    Mitm,
+    Watchdog,
+    Control,
+    Launch,
+}
+
+/// 事件作用域。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEventScope {
+    Connection,
+    Request,
+    Session,
+    System,
+}
+
+/// 观测性质：直接观测或推断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEventObservation {
+    Observed,
+    Inferred,
+}
+
+/// 证据引用（日志行 / flow id），不嵌正文。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventEvidence {
+    pub kind: String,
+    pub r#ref: String,
+}
+
+/// 已知事件类型（开放集合；`type` 字段本身是 string，未知类型必须原样保留）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RuntimeEventType {
+    #[serde(rename = "request.started")]
+    RequestStarted,
+    #[serde(rename = "request.completed")]
+    RequestCompleted,
+    #[serde(rename = "agent.seen")]
+    AgentSeen,
+    #[serde(rename = "launch.updated")]
+    LaunchUpdated,
+    #[serde(rename = "proxy.changed")]
+    ProxyChanged,
+    #[serde(rename = "proxy.external_change")]
+    ProxyExternalChange,
+    #[serde(rename = "health.changed")]
+    HealthChanged,
+    #[serde(rename = "recovery.phase")]
+    RecoveryPhase,
+    #[serde(rename = "session.failed")]
+    SessionFailed,
+}
+
+impl RuntimeEventType {
+    /// 事件类型字符串（`request.started` 等点分小写形式）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RuntimeEventType::RequestStarted => "request.started",
+            RuntimeEventType::RequestCompleted => "request.completed",
+            RuntimeEventType::AgentSeen => "agent.seen",
+            RuntimeEventType::LaunchUpdated => "launch.updated",
+            RuntimeEventType::ProxyChanged => "proxy.changed",
+            RuntimeEventType::ProxyExternalChange => "proxy.external_change",
+            RuntimeEventType::HealthChanged => "health.changed",
+            RuntimeEventType::RecoveryPhase => "recovery.phase",
+            RuntimeEventType::SessionFailed => "session.failed",
+        }
+    }
+}
+
+/// 运行时事件（SSE `data` 载荷；契约 §1.12）。`payload` 只允许元数据，
+/// 禁止 prompt/密钥/响应正文。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeEvent {
+    pub id: String,
+    /// unix ms。
+    pub at: u64,
+    /// 事件类型字符串（开放集合，如 `request.started`）。
+    pub r#type: String,
+    pub source: RuntimeEventSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Vec<EventEvidence>>,
+    pub observation: RuntimeEventObservation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<AttributionConfidence>,
+    pub scope: RuntimeEventScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
+impl RuntimeEvent {
+    /// 以已知事件类型构造（`type` 用 [`RuntimeEventType::as_str`]）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: impl Into<String>,
+        at: u64,
+        event_type: RuntimeEventType,
+        source: RuntimeEventSource,
+        observation: RuntimeEventObservation,
+        scope: RuntimeEventScope,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            at,
+            r#type: event_type.as_str().to_string(),
+            source,
+            launch_session_id: None,
+            request_id: None,
+            agent_id: None,
+            evidence: None,
+            observation,
+            confidence: None,
+            scope,
+            payload: None,
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* §3.1 / §3.11 Config / Settings                                       */
+/* ------------------------------------------------------------------ */
+
+/// `GET /api/config` 响应（契约 §3.1）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    pub ports: PortsConfig,
+    pub upstream: UpstreamSetting,
+    pub ingress: Vec<IngressState>,
+    pub launch_at_login: bool,
+}
+
+/// config/settings 里的 upstream 展示形状。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamSetting {
+    pub url: String,
+}
+
+/// `PATCH /api/config` 请求（局部字段；非法 → 400 `invalid_config`，
+/// 冲突/需重启 → 409）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<PortsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_at_login: Option<bool>,
+}
+
+/// 关闭窗口行为。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseBehavior {
+    Hide,
+    Quit,
+}
+
+/// 外观。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    System,
+    Light,
+    Dark,
+}
+
+/// `GET /api/settings` 响应（契约 §3.11；无 `accessMode`、无单一 `port` 字段）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub launch_at_login: bool,
+    pub close_behavior: CloseBehavior,
+    pub appearance: Appearance,
+    pub menubar_icon: bool,
+    pub ingress: Vec<IngressState>,
+    pub ports: PortsConfig,
+    pub store_bodies: bool,
+    pub log_retention: u32,
+    pub redact: bool,
+    pub timeout: u32,
+    pub retries: u32,
+    pub concurrency: u32,
+    pub telemetry: bool,
+    pub https_inspection: bool,
+}
+
+/// `PATCH /api/settings` 请求（全部局部）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_at_login: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_behavior: Option<CloseBehavior>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appearance: Option<Appearance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menubar_icon: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress: Option<Vec<IngressState>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<PortsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_bodies: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_retention: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redact: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_inspection: Option<bool>,
+}
+
+/* ------------------------------------------------------------------ */
+/* §3.2 / §3.3 / §3.13 操作响应                                          */
+/* ------------------------------------------------------------------ */
+
+/// `POST /api/shutdown` 202 响应。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShutdownResponse {
+    /// 恒 `shutting_down`。
+    pub status: ShutdownStatus,
+}
+
+/// shutdown 状态枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShutdownStatus {
+    ShuttingDown,
+}
+
+/// `POST /api/proxy/restore` 响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyRestoreResult {
+    pub restored: bool,
+    /// 被恢复的网络服务列表。
+    pub network: Vec<String>,
+}
+
+/// external_change 处理动作（契约 §3.2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictAction {
+    KeepUser,
+    Retake,
+    RestoreBackup,
+}
+
+/// 端口冲突条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortConflict {
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+}
+
+/// `POST /api/takeover` 响应（dry-run 带预览；正式接管回 systemProxy + phase）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TakeoverResult {
+    DryRun {
+        #[serde(rename = "dryRun")]
+        dry_run: True,
+        conflicts: Vec<PortConflict>,
+        preview: Value,
+    },
+    Applied {
+        system_proxy: SystemProxyHealth,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<RuntimePhase>,
+    },
+}
+
+/// serde 单元 `true`（dryRun 字段恒为 true）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct True;
+
+impl Serialize for True {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(true)
+    }
+}
+
+impl<'de> Deserialize<'de> for True {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = bool::deserialize(deserializer)?;
+        if value {
+            Ok(True)
+        } else {
+            Err(serde::de::Error::custom("dryRun must be true"))
+        }
+    }
+}
+
+/// `POST /api/providers/{id}/test` 响应（metadata-only：只探测 baseUrl，
+/// 不读取/发送 Provider Key）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderTestResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// RFC3339。
+    pub checked_at: String,
+}
+
+/// 未知进程（契约 §3.3；UI types.ts 同形）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnknownProcess {
+    pub id: String,
+    pub process: String,
+    pub pid: u32,
+    pub path: String,
+    pub requests: u64,
+    pub hosts: Vec<String>,
+    /// unix ms。
+    pub last_seen_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignored: Option<bool>,
+}
+
+/// onboarding 环境检查结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvCheckResult {
+    pub mac_os: String,
+    pub networksetup_available: bool,
+    pub existing_proxy: Value,
+    pub conflict_ports: Vec<PortConflict>,
+}
+
+/// onboarding backup 结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnboardingBackupResult {
+    pub snapshot_path: String,
+}
+
+/// `POST /api/gateway/test-request` 结果（真实走 Gateway 的探测请求）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayTestRequestResult {
+    pub ok: bool,
+    pub ttft_ms: f64,
+    pub marker: String,
+}
+
+/* ------------------------------------------------------------------ */
+/* §3.5 / §3.7 注册表请求形状                                            */
+/* ------------------------------------------------------------------ */
+
+/// `GET /api/endpoints` 响应。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointsResponse {
+    pub endpoints: Vec<EndpointConfig>,
+    /// 注册表文档版本，恒 1。
+    pub version: u32,
+}
+
+/// `GET /api/rules` / reorder / lifecycle 响应。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulesResponse {
+    /// 按 order 升序，default 规则固定最后。
+    pub rules: Vec<Rule>,
+}
+
+/// `POST /api/rules/reorder` 请求：全序 id 列表（必须覆盖全部非 default 规则）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesReorderRequest {
+    pub ids: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_status_serializes_contract_field_names() {
+        let mut status = RuntimeStatus::skeleton(RuntimePhase::ServicesOnly);
+        status.gateway = ComponentHealth {
+            state: HealthState::Ok,
+            port: 8787,
+            pid: Some(100),
+        };
+        status.frontend = ComponentHealth {
+            state: HealthState::Ok,
+            port: 18080,
+            pid: None,
+        };
+        status.socks = ComponentHealth {
+            state: HealthState::Disabled,
+            port: 18083,
+            pid: None,
+        };
+        status.mitm = ComponentHealth {
+            state: HealthState::Ok,
+            port: 18081,
+            pid: None,
+        };
+        status.system_proxy = SystemProxyHealth {
+            state: HealthState::Down,
+            services: vec!["Wi-Fi".into()],
+            external_change: Some(true),
+        };
+        status.upstream = UpstreamHealth {
+            state: HealthState::Degraded,
+            url: Some("http://127.0.0.1:7890".into()),
+        };
+        status.internet = InternetHealth {
+            state: HealthState::Ok,
+        };
+        status.watchdog = WatchdogHealth {
+            state: HealthState::Ok,
+            pid: Some(7),
+        };
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["contractVersion"], 1);
+        assert_eq!(json["gateway"]["port"], 8787);
+        assert_eq!(json["systemProxy"]["externalChange"], true);
+        assert_eq!(
+            json["systemProxy"]["services"],
+            serde_json::json!(["Wi-Fi"])
+        );
+        assert_eq!(json["phase"], "services_only");
+        assert_eq!(json["internet"]["state"], "ok");
+        // pid 缺席而不是 null。
+        assert!(json["frontend"].get("pid").is_none());
+        let round: RuntimeStatus = serde_json::from_value(json).unwrap();
+        assert_eq!(round, status);
+    }
+
+    #[test]
+    fn legacy_health_keeps_checked_at_snake_case() {
+        let health = LegacyHealth {
+            status: LegacyHealthStatus::Ok,
+            service: "qioqio-daemon".into(),
+            pid: 42,
+            checked_at: 1710000000.0,
+            summary: HealthSummary {
+                phase: Some(RuntimePhase::Active),
+                ..HealthSummary::default()
+            },
+            contract_version: 1,
+        };
+        let json = serde_json::to_value(&health).unwrap();
+        assert!(
+            json.get("checked_at").is_some(),
+            "checked_at 必须是 snake_case"
+        );
+        assert!(json.get("checkedAt").is_none());
+        assert_eq!(json["contractVersion"], 1);
+    }
+
+    #[test]
+    fn strategy_tagged_serialization() {
+        let route = Strategy::Route {
+            model: "mock-strong".into(),
+            provider: "mock".into(),
+            fallback_provider: Some("backup".into()),
+        };
+        let json = serde_json::to_value(&route).unwrap();
+        assert_eq!(json["kind"], "route");
+        assert_eq!(json["model"], "mock-strong");
+        assert_eq!(json["fallbackProvider"], "backup");
+        let keep = serde_json::to_value(Strategy::Keep).unwrap();
+        assert_eq!(keep, serde_json::json!({"kind": "keep"}));
+        let parsed: Strategy =
+            serde_json::from_value(serde_json::json!({"kind": "passthrough"})).unwrap();
+        assert_eq!(parsed, Strategy::Passthrough);
+    }
+
+    #[test]
+    fn rule_action_rejects_inherit() {
+        // inherit 只是 UI 态：RuleAction 词表里没有它，反序列化必须失败。
+        let parsed = serde_json::from_value::<RuleAction>(serde_json::json!({"kind": "inherit"}));
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn dry_run_response_shape_matches_contract() {
+        let decision = PolicyDecision {
+            decision: "route".into(),
+            strategy: Strategy::Route {
+                model: "mock-strong".into(),
+                provider: "mock".into(),
+                fallback_provider: None,
+            },
+            reason: "rule:dry".into(),
+            phase: PolicyPhase::Request,
+            selected_rule_id: Some("dry".into()),
+            rule_name: Some("dry".into()),
+            endpoint_id: Some("openai-responses".into()),
+            adapter: Some("openai_responses".into()),
+            original_model: Some("gpt-5".into()),
+            actual_model: Some("mock-strong".into()),
+            provider: Some("mock".into()),
+            fallback_provider: None,
+            fallback: None,
+            request_modified: true,
+            app_policy_legacy: "inherit".into(),
+            detail: String::new(),
+            trace: vec![TraceStep {
+                rule_id: "dry".into(),
+                name: "dry".into(),
+                matched: true,
+                note: "matched".into(),
+            }],
+        };
+        let response = DryRunResponse {
+            primary: decision.clone(),
+            phases: DryRunPhases {
+                pre_tls: decision.clone(),
+                request: decision,
+            },
+        };
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["decision"], "route");
+        assert_eq!(json["strategy"]["kind"], "route");
+        assert_eq!(json["phase"], "request");
+        assert_eq!(json["endpointId"], "openai-responses");
+        assert_eq!(json["trace"][0]["ruleId"], "dry");
+        assert_eq!(json["phases"]["pre_tls"]["decision"], "route");
+    }
+
+    #[test]
+    fn provider_config_has_no_key_material_field() {
+        let provider = ProviderConfig {
+            id: "mock".into(),
+            name: "Mock".into(),
+            base_url: "http://127.0.0.1:8787".into(),
+            protocol: ProviderProtocol::OpenaiCompat,
+            hosts: vec!["127.0.0.1".into()],
+            key_stored: true,
+            key_updated_at: Some(1710000000.0),
+            local: Some(true),
+            enabled: true,
+            health: ProviderHealth::Ok,
+            p50: None,
+            err_rate: None,
+            last_check_at: None,
+            price: None,
+        };
+        let json = serde_json::to_value(&provider).unwrap();
+        assert_eq!(json["baseUrl"], "http://127.0.0.1:8787");
+        assert_eq!(json["keyStored"], true);
+        assert_eq!(json["protocol"], "openai-compat");
+        // 只有 keyStored/keyUpdatedAt，不存在任何 key 字段。
+        let text = serde_json::to_string(&provider).unwrap();
+        assert!(
+            !text.contains("\"key\""),
+            " ProviderConfig 绝不携带密钥字段: {text}"
+        );
+    }
+
+    #[test]
+    fn runtime_event_type_strings_are_dotted() {
+        assert_eq!(RuntimeEventType::RequestStarted.as_str(), "request.started");
+        assert_eq!(
+            RuntimeEventType::ProxyExternalChange.as_str(),
+            "proxy.external_change"
+        );
+        let parsed: RuntimeEventType =
+            serde_json::from_value(serde_json::json!("proxy.external_change")).unwrap();
+        assert_eq!(parsed, RuntimeEventType::ProxyExternalChange);
+    }
+
+    #[test]
+    fn runtime_event_keeps_unknown_type_string() {
+        let event = RuntimeEvent {
+            id: "evt-1".into(),
+            at: 1,
+            r#type: "future.thing".into(),
+            source: RuntimeEventSource::Control,
+            launch_session_id: None,
+            request_id: None,
+            agent_id: None,
+            evidence: None,
+            observation: RuntimeEventObservation::Observed,
+            confidence: None,
+            scope: RuntimeEventScope::System,
+            payload: None,
+        };
+        let round: RuntimeEvent =
+            serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();
+        assert_eq!(round.r#type, "future.thing");
+    }
+
+    #[test]
+    fn takeover_result_dry_run_roundtrip() {
+        let dry = TakeoverResult::DryRun {
+            dry_run: True,
+            conflicts: vec![PortConflict {
+                port: 18080,
+                holder: Some("another-daemon".into()),
+            }],
+            preview: serde_json::json!({"phase": "services_only"}),
+        };
+        let json = serde_json::to_value(&dry).unwrap();
+        assert_eq!(json["dryRun"], true);
+        assert_eq!(json["conflicts"][0]["port"], 18080);
+        let parsed: TakeoverResult = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed, dry);
+        // dryRun=false 的形状不可反序列化（恒 true 标记）。
+        assert!(
+            serde_json::from_value::<TakeoverResult>(serde_json::json!({
+                "dryRun": false, "conflicts": [], "preview": {}
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn config_and_settings_field_names() {
+        let cfg = AppConfig {
+            ports: PortsConfig::default(),
+            upstream: UpstreamSetting {
+                url: "http://127.0.0.1:7890".into(),
+            },
+            ingress: vec![IngressState {
+                mode: IngressMode::SystemProxy,
+                enabled: true,
+                active: false,
+                detail: Some("not taken over".into()),
+            }],
+            launch_at_login: true,
+        };
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["launchAtLogin"], true);
+        assert_eq!(json["ingress"][0]["mode"], "system_proxy");
+        assert!(json["ingress"][0].get("detail").is_some());
+        assert_eq!(json["upstream"]["url"], "http://127.0.0.1:7890");
+    }
+
+    #[test]
+    fn ports_config_field_names_align_with_schema_ts() {
+        // schema.ts DEFAULT_PORTS 镜像：字段名 camelCase、launchPool 是二元数组。
+        let raw = serde_json::json!({
+            "frontend": 18080,
+            "mitm": 18081,
+            "gateway": 8787,
+            "control": 18082,
+            "socks": 18083,
+            "launchPool": [18100, 18199],
+            "upstream": "auto"
+        });
+        let parsed: PortsConfig = serde_json::from_value(raw).unwrap();
+        assert_eq!(parsed, PortsConfig::default());
+    }
+}

@@ -9,7 +9,8 @@
 #   - 不签名、不公证、不修改系统；--identity 需要 macOS 钥匙串中的合法
 #     Developer ID（未提供即 unsigned）；
 #   - 不把任何 CA 私钥/运行时秘密放进 bundle（build 后可用 verify-bundle.sh 复核）；
-#   - daemon（Python MVP）不在此构建；launchd 安装见 install-daemon.sh。
+#   - daemon（Rust binary，target/release/qioqio-daemon）不在此构建；
+#     由 build-release.sh 分开构建，launchd 安装见 install-daemon.sh。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -62,7 +63,10 @@ echo "   out       : $OUT_DIR"
 pnpm -C "$ROOT/app" build
 
 # 2) Tauri bundle
-BUILD_ARGS=(--target "$TARGET")
+# 默认只产 .app（--bundles app）：DMG 步骤走 Finder AppleScript，无人值守
+# 下曾实测超时失败（stage-8 报告 §D）；需要 DMG 时显式
+# QIOQIO_TAURI_BUNDLES="app dmg" 重跑。
+BUILD_ARGS=(--target "$TARGET" --bundles "${QIOQIO_TAURI_BUNDLES:-app}")
 [[ "$DEBUG" -eq 1 ]] && BUILD_ARGS+=(--debug)
 if [[ -n "$IDENTITY" ]]; then
   # 仅当用户显式提供 identity 才签名；本脚本绝不自行选择证书。
@@ -72,10 +76,14 @@ else
 fi
 
 # 3) 收集产物 + 明确标注
-SRC_BUNDLE="$ROOT/app/src-tauri/target/$TARGET/${DEBUG:+debug/}bundle/macos"
-[[ -d "$SRC_BUNDLE" ]] || SRC_BUNDLE="$ROOT/app/src-tauri/target/$TARGET/release/bundle/macos"
-[[ -d "$SRC_BUNDLE" ]] || SRC_BUNDLE="$ROOT/app/src-tauri/target/${DEBUG:+debug/}bundle/macos"
-[[ -d "$SRC_BUNDLE" ]] || die "bundle directory not found after build (looked under target/$TARGET)"
+# Tauri 是 workspace 成员：bundle 落在 workspace 根 target/（stage-8 清单 §2.4
+# 实录），不在 app/src-tauri/target/；两处都探测以兼容独立/成员两种布局。
+PROFILE_DIR=release
+[[ "$DEBUG" -eq 1 ]] && PROFILE_DIR=debug
+SRC_BUNDLE="$ROOT/app/src-tauri/target/$TARGET/$PROFILE_DIR/bundle/macos"
+[[ -d "$SRC_BUNDLE" ]] || SRC_BUNDLE="$ROOT/target/$TARGET/$PROFILE_DIR/bundle/macos"
+[[ -d "$SRC_BUNDLE" ]] || SRC_BUNDLE="$ROOT/target/$PROFILE_DIR/bundle/macos"
+[[ -d "$SRC_BUNDLE" ]] || die "bundle directory not found after build (looked under workspace and app/src-tauri target dirs)"
 
 APP_PATH="$(find "$SRC_BUNDLE" -maxdepth 1 -name '*.app' | head -1)"
 [[ -n "$APP_PATH" ]] || die "no .app found in $SRC_BUNDLE"

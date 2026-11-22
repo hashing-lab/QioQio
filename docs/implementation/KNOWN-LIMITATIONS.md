@@ -269,3 +269,170 @@
 4. **环境相关**：§2.5 #22-24（归因）、§2.1 #6（真实 reboot，需 launchd 就绪后更有意义）、§3.1/3.5（UDP/QUIC 行为）。
 5. **随 Tauri 装配**：§2.6 #25-27/#29（真实 daemon 对拍、桥注入、WebView SSE、对话框动画）。
 6. **阶段 8 产品化收口**：§6 全部 + §7 契约缺口 + §2.7 #31/#33。
+
+---
+
+## 10. Stage 9.3 Rust daemon（qioqio-daemon / qioqio-cli）端点实现状态
+
+- 日期：2026-11-22 · 范围：`crates/qioqio-daemon`（bin `qioqio-daemon`）与 `crates/qioqio-cli`。
+- 口径：daemon 是唯一 composition root（PolicyPlane + Frontend/MITM + 事件/请求记录 + 监督重启）；
+  全部自动化测试只用临时 `QIOQIO_HOME` + `--ephemeral-ports`（0 端口临时监听）+
+  `--insecure-test-keychain`（内存 fake），**绝不触碰真实系统代理/Keychain/launchd**。
+- 已实现端点（真实返回，全部带 `X-QioQio-Contract: 1` 头与顶层 `contractVersion`）：
+  `GET /api/health`（匿名 + 120/min 独立限流桶）、`GET /api/status`、`GET|PATCH /api/config`、
+  `GET|PATCH /api/settings`、`POST /api/shutdown`（202 → 优雅退出 exit 0）、
+  `GET /api/events`（SSE，15s 心跳，`Last-Event-ID` ring 回放，`?types=` 过滤）、
+  `POST|GET /api/diagnostics/checks`（ports/config_file/ca/upstream 真实执行）、
+  `GET /api/requests`、`GET /api/requests/{id}`、`GET /api/usage`、`GET /api/policy`、
+  `POST /api/rules/dry-run`（唯一 PolicyEvaluator 两阶段）、`GET /api/providers`（仅 keyStored 布尔）、
+  `GET /api/ingress`、`GET /api/diagnostics/events`、`GET /api/daemon/health`（status 别名）。
+- **未实现端点（一律 501 `not_implemented` JSON 信封，不伪装成功）**：
+  `PATCH /api/ingress/{mode}`、`POST /api/takeover`、`POST /api/proxy/restore|retake`、
+  `POST /api/proxy/conflict/resolve`、`GET /api/proxy/current|backup`、`GET /api/discovery`、
+  `GET|PATCH /api/applications/{id}`、`GET /api/agents/unknown`、`POST /api/agents/unknown/{id}/(ignore|convert)`、
+  `GET|POST /api/launch`、`GET /api/launch/{id}`、`POST /api/launch/{id}/stop`、
+  `GET|PUT|POST /api/endpoints`、`PATCH|DELETE /api/endpoints/{id}`、
+  `GET|PUT|POST /api/bypass`、`PATCH|DELETE /api/bypass/{id}`、
+  `GET|POST /api/rules`、`PATCH|DELETE /api/rules/{id}`、`POST /api/rules/reorder`、
+  `GET|PUT /api/models`、`GET|PATCH /api/models/catalog`、
+  `POST /api/providers`、`PATCH|DELETE /api/providers/{id}`、`PUT|DELETE /api/providers/{id}/key`、
+  `POST /api/providers/{id}/test`、`GET /api/recovery`、
+  `POST /api/onboarding/(env-check|backup|provider)`、`POST /api/gateway/test-request`。
+  未知路径一律 404 `not_found` 信封。这些端点依赖 stage-3/5/6/7 的 launch、system proxy 事务、
+  discovery 与 registry CRUD 接线；本阶段只做了 Control API 骨架 + 501 信封。
+- daemon 行为限制（如实记录）：
+  - `upstream=auto` 本阶段解析为 **direct**（scproxy helper 未编译，无法读系统代理）；
+    解析发生时记 `upstream_auto_resolved_direct` 警告日志 + 诊断事件。显式
+    `http://host:port` 与 `none` 原样生效；用户依赖系统代理上网时请显式配置 upstream。
+  - `--takeover` 已接受但**不执行任何系统代理写入**：记诊断事件后以 services_only 继续
+    （绝不假装接管）。
+  - system_proxy 组件在 `GET /api/status` 恒 `disabled`；watchdog/internet 组件恒 `disabled`
+    （未探测不假报）；upstream 仅显式配置时做 2s TCP 探测（30s 缓存）。
+  - `RuntimeStatus.gateway` 报告 LLM Gateway 已接线（经内部 MITM 承载）；
+    **gateway 没有独立 8787 监听**（`qioqio-gateway` crate 中 LLM 路由内嵌 MITM），
+    `gateway.port` 字段显示契约配置端口 8787，详见下方依赖边偏差条目。
+  - `RequestLog.trace` 本阶段如实为空数组：gateway 的 `FlowRecord` 未携带 trace
+    （stage-7 阶段消费 PolicyPlane 返回值后补齐）；`agent_id` 如实缺席（无 discovery）。
+  - SOCKS（18083）未实现，恒不监听；`RuntimeStatus.socks=disabled`。
+  - 策略存储文件（`<home>/config/{rules,endpoints,policy,providers,models}.json`）缺失时用
+    内置默认；损坏时记诊断事件后同样回退内置默认（不引入第二套决策器，但**不会**热重载）。
+  - `POST /api/shutdown` 与 SIGTERM/SIGINT 走同一优雅路径；恢复系统代理的完整事务
+    （先 restore 再停服务）属 stage-5，本阶段直接停 Frontend/MITM。
+  - ephemeral（`--ephemeral-ports`）模式下监督重启任务禁用（重启会换临时端口，探测语义
+    不成立）；生产模式探测 5s 一次，冷却 1s（2^n 退避，封顶 30s），60s 窗口预算 5 次，
+    耗尽后组件标 down + 诊断事件，停止自动重启。
+  - `GET|PATCH /api/settings` 的运行参数（timeout/retries/concurrency/logRetention/
+    redact/telemetry/httpsInspection）**已接受、已持久化并在 GET 回显，但运行时无
+    任何消费者**：gateway 超时恒为 supervisor.rs:658 硬编码的 `Timeouts::default()`
+    （head 15s/upstream 10s/mitm 15s），ingress 恒写死 SystemProxy——用户改
+    timeout=45 会看到 200 成功而实际仍 15s。方向全部 fail-safe（redact=false 仍
+    恒脱敏、storeBodies=true 仍不落正文、无遥测出口），详见 §12-1。
+- CLI（qioqio-cli）限制：
+  - 依赖面遵守 plan §4.2：**不依赖 daemon crate**（自建阻塞式 loopback HTTP 客户端）；
+    布局解析与 daemon `paths.rs` 为镜像实现（同 QIOQIO_HOME/QIOQIO_APP_SUPPORT 语义），
+    两份实现的一致性由双方单测对拍，未提取到 qioqio-core（core 归属其他 crate，未越界修改）。
+  - `ca init` 本地路径已实现（rcgen 生成 + platform `install_ca_material` 落盘 0600；
+    与 daemon `ca.rs` 为同语义副本）；`ca trust`（Keychain 写入）未实现。
+  - 依赖偏差（plan §4.2 矩阵未列）：CLI 为 `ca init` 直接依赖 rcgen（本属 gateway 的
+    内部实现细节），未经由共享 crate；stage-9 后续如建共享 CA crate 应收敛此边。
+  - `events` 子命令为原始 SSE 帧转发（Ctrl-C 结束）；未做 `--last-id` 之外的续传状态持久化。
+- 测试证据（本阶段实际运行）：
+  - `cargo test -p qioqio-daemon -p qioqio-cli`：**59 通过**（daemon 27 单测 + 15
+    control_api + 3 spawn_binary + 1 cli_end_to_end；CLI 5 单测 + 8 fake-control
+    端点对拍；8 个 test binary 全 ok——勘误：早前记录「46 通过」只计了 daemon
+    部分、漏加 CLI 的 13，分项数字无误，总数以 59 为准；2026-11-22 复核轮实跑
+    逐套件 5/0/8/27/0/1/15/3 确认），
+    0 失败；`cargo fmt --all -- --check` 干净；`cargo clippy -p qioqio-daemon -p qioqio-cli
+    --all-targets -- -D warnings` 干净；`cargo build -p qioqio-daemon` 成功。
+  - 覆盖项：health 形状与匿名限流入口、token 强制（401 信封）、Host/Origin/chunked/
+    content-type/body-limit 拒绝路径、config 原子 0600 写 + 损坏隔离 + restart_required 409、
+    settings PATCH 往返、SSE 心跳（注入 300ms 窗口）与 Last-Event-ID 回放、501 信封全表、
+    dry-run 两阶段、requests/usage/providers/policy 视图、诊断 checks、单实例锁（同 home
+    第二实例拒绝）、SIGTERM/`POST /api/shutdown` 优雅退出（exit 0）、CLI 退出码 0/1/2/3、
+    CLI `ca init` 0600 复用。
+  - **NOT TESTED（人工项，与本阶段自动化隔离原则一致）**：真实系统代理接管全链（#1）、
+    真实 Keychain Provider Key（#21）、真实 macOS 重启恢复（#6）、真实 Clash upstream（#8）、
+    `security` CLI 真实 Keychain 后端（daemon 生产 Keychain 路径已接线但测试注入 fake）。
+
+---
+
+## 11. Stage 9.4 打包 / 安装链路状态（2026-11-22，如实清单）
+
+范围：`packaging/`（Rust 迁移版）与相关文档；全部验证为**隔离目录演练**，
+真实安装/卸载/签名/公证未执行（无人值守边界）。证据等级：下列「已落地」各项为
+stage-9.4 轮的隔离演练实测；最终独立复核轮（2026-11-22）未重跑这些写盘/演练类
+命令（超出其只读授权），并对其中的措辞/覆盖缺口给出了修正——见 §12-5~§12-8。
+
+- **已落地（stage-9.4 轮隔离演练实测；最终复核未重跑）**：
+  - `packaging/build-release.sh` 全管线 rc=0：daemon（cargo release）与 Tauri app
+    **分开构建**；RELEASE-MANIFEST.txt（version/target/sha256）+ SHA256SUMS.txt；
+    release 目录红线扫描（无 Python runtime/venv/mitmdump、无 CA 私钥材料）。
+  - `packaging/verify-bundle.sh` 红线：无 CA 私钥材料、无 Network Extension
+    entitlement、**无 Python runtime**、**不嵌入 Redirector.app**（保持独立外部
+    依赖，不重签）、bundleId=com.qioqio.desktop、签名状态如实报告。阴性 PASS +
+    阳性 4 用例（私钥/python3/嵌入 Redirector/错 bundleId）各自 FAIL 实测。
+  - `packaging/install-daemon.sh`（默认 dry-run，`--apply` 显式）：Rust daemon
+    binary 安装至稳定路径 `~/.local/share/qioqio/bin/qioqio-daemon`（0700 目录/
+    0755 binary，原子替换+滚动备份）；plist 渲染 + `plutil -lint`；**绝不改写**
+    用户数据；外部 plist CONFLICT 拒绝；漂移需显式 `--upgrade`（先备份）。
+  - `packaging/uninstall-daemon.sh` 固定顺序：**先系统代理恢复门**（scutil 只读
+    探测 QioQio 端口；指向本应用→优雅 shutdown 后复查；仍指向或 journal 非终态
+    → rc=3 **零删除**），再只删归属标记匹配的 plist、安装器命名空间的 binary、
+    内容级 marker 归属的 shim/PATH block/CA/Provider Key（全部可选 flag+确认）。
+    运行时依赖披露（最终复核补充）：本脚本有 **5 处 `/usr/bin/python3 -I` 调用**
+    （`uninstall-daemon.sh:100` recovery.json phase 解析、`:119` config.json 端口
+    解析、`:127` Control API shutdown POST、`:250` `--remove-shims` 改写 rc PATH
+    block、`:291` providers.json 列举）——这是 macOS 系统自带解释器（本机实测
+    /usr/bin/python3 为 Python 3.9.6），非归档 Python 代码 import，但与「正式运行
+    不依赖 Python」叙事的偏差此前未披露，现如实记录；降级方向保守（phase 解析失败
+    →视为 journal open→删除前 rc=3 零删除；shutdown 失败 `|| true` 继续；`:250`
+    的 PATH block 改写无兜底，无 python3 环境会在已备份后中止脚本）。详见 §12-2。
+  - `packaging/dev-stack.sh`：**先探测 daemon health，已运行就绝不 build/run**；
+    隔离 `.runtime-dev` + 内存 Keychain + services-only。
+  - `launchd/com.qioqio.daemon.plist.template`：Rust binary（`serve`，恒不含
+    `--takeover`＝services-only），KeepAlive={SuccessfulExit:false} 保留；
+    渲染后 `plutil -lint` OK。
+- **RETIRED（如实报缺，不伪装）**：
+  - `packaging/install-cli-shim.sh`：Python shim 实现已归档，Rust CLI 尚无
+    `shim` 子命令 → 脚本如实退出 rc=1 并给出替代指引。**CLI PATH shim 是当前
+    功能缺口**（影响：`qioqio` 需手动加 PATH）。
+  - `packaging/migrate-config.sh`：迁移已内置于 daemon 启动路径
+    （`config.rs::load_migrating`：schema 升级 / 损坏隔离 `*.corrupt-<epoch>` /
+    0600 收紧；`supervisor.rs` 接线）→ 脚本退出 0 并说明，零写入。
+- **NOT TESTED（人工步骤）**：
+  1. 真实 `launchctl bootstrap` + reboot 后 KeepAlive 行为（plist 已 lint，未加载）；
+  2. 真实系统代理指向 QioQio 时的 uninstall 恢复门（只做了 scutil 解析器 fixture
+     测试与干净路径实测）；
+  3. 真实 Keychain 的 CA / Provider Key 删除（`--remove-ca`/`--remove-provider-keys`
+     逻辑实测用的是"目标不存在"分支 + 真实自签证书 SHA-1 比对路径）；
+  4. Developer ID 签名与公证（环境无证书，BLOCKED 与 stage-8 一致）；
+  5. 真实升级（旧版本→新版本）全流程。
+- 依赖边与布局偏差（对拍 CI 用）：`CRATE-DEPENDENCY-GRAPH.md` §3（platform→core
+  未建、capture/gateway 无 core 边、gateway→platform 为任务书要求、recovery/
+  launch/proxy 未独立成包）；tauri bundle 落 workspace 根 `target/`（build-app.sh
+  已兼容两布局）。
+
+---
+
+## 12. 最终独立复核新增限制（2026-11-22，逐条经代码事实核对）
+
+最终门禁全部通过（`cargo fmt --check` / `cargo test --workspace` / `cargo clippy
+-D warnings` / `cargo tree -p qioqio-app`（禁用依赖命中=无）/ `cargo build -p
+qioqio-daemon` / `cargo build -p qioqio-app` / `pnpm -C app build`），不改变以下
+**如实存在的限制**。每条均由复核轮独立确认 + 本文档维护者对源码逐条复核（命令
+与行号见各条）。
+
+| # | 严重度 | 限制 | 位置与事实 |
+|---|---|---|---|
+| 1 | **medium** | **settings 运行参数无运行时消费者**：`PATCH /api/settings` 接受并持久化 timeout/retries/concurrency/logRetention/redact/telemetry/httpsInspection 并回 200，`GET` 原样回显为"已生效"，但 gateway 侧超时恒为硬编码 `Timeouts::default()`（head 15s/upstream 10s/mitm 15s）、ingress 恒写死 `IngressMode::SystemProxy`。用户改 timeout=45 会看到 200 成功而实际仍 15s。方向全部 fail-safe（logging.rs scrub 无条件脱敏不受 redact 控制、store_bodies 零消费、telemetry 无出口），不伤数据安全。另 settings.rs:40 注释称 telemetry「恒 false」与 apply_patch :164 `set!(telemetry)` 接受并存储矛盾 | `crates/qioqio-daemon/src/settings.rs:143-174,40`、`crates/qioqio-daemon/src/control.rs:848-856`、`crates/qioqio-daemon/src/supervisor.rs:652-659`；复核 grep：`crates/qioqio-gateway/src/` 中 SettingsDocument/SettingsPatch/settings 引用为 0，`rt.settings` 仅 control.rs:547/702/715/814 读写回显 |
+| 2 | **medium** | **uninstall-daemon.sh 存在 5 处 `/usr/bin/python3 -I` 真实运行时调用**（recovery.json phase 解析 / config.json 端口解析 / Control API shutdown POST / `--remove-shims` rc PATH block 改写 / providers.json 列举），文档此前未披露。系统自带解释器（本机 /usr/bin/python3 = 3.9.6）可用，无 CLT 的 macOS 上卸载会受影响；`:250` 的 PATH block 改写无兜底，缺 python3 会在已备份后中止脚本 | `packaging/uninstall-daemon.sh:100,119,127,250,291`（grep 实测 5 处）；降级见 §11 对应条目 |
+| 3 | low | **Control API host_check 对缺失 Host 头放行**：`host.and_then(...)?` 在 Host 头完全缺失（或非 UTF-8、或无端口）时返回 None=不拒绝，DNS-rebinding 防护存在该缺口。危害受限：除 `/api/health`（匿名+独立限流、仅元数据）外全部端点仍需 Bearer token（常量时间比较） | `crates/qioqio-daemon/src/control.rs:301`（`let host = host.and_then(\|value\| value.to_str().ok())?;`） |
+| 4 | low | **journal 前向兼容隐患**：`from_value` 把 `version >= 2` 一律按 v2 读入并强制改写 `payload.version = 2`；JournalPayload 无 `deny_unknown_fields`，未来 v3 的新增字段会被静默丢弃，且下一次 CAS 写（update/heartbeat/begin）会把 v3 journal 整体覆写降级为 v2 文档而非显式报错。当前无 v3 存在，无现行危害 | `crates/qioqio-platform/src/journal.rs:233-237`、`JOURNAL_VERSION=2`（journal.rs:35） |
+| 5 | low | **daemon 版 `write_private_atomic` 临时文件名只含 pid**（`.{name}.tmp-{pid}`，create(true)+truncate(true)），无计数器/随机后缀（platform 版 journal.rs:355-363 有 COUNTER 且 create_new）。同进程两任务并发写同一文件会撞同一 tmp 路径产生交错写入。当前所有调用点已串行化（PATCH config/settings 均先取 `rt.config` 写锁；state 写在生命周期顺序内），属潜在隐患非现行 bug | `crates/qioqio-daemon/src/paths.rs:171`；调用点 grep 全量核实 |
+| 6 | low | **uninstall 恢复门 host 匹配只认 `127.0.0.1:*`**：`[[ "$hp" == 127.0.0.1:* ]]`，代理指向 `localhost:1808x`/`::1` 时门失效继续删除。本应用自身写代理恒用 127.0.0.1（`qioqio-contract/src/ports.rs:31 BIND_HOST`），仅影响用户手工配置等价 loopback 别名的场景；实测本机 scutil --proxy 指向 127.0.0.1:7890（Clash，不在 18080-18082），门正常通过 | `packaging/uninstall-daemon.sh:86` |
+| 7 | low | **build-release.sh stage 目录私钥扫描是纯内容匹配**：`grep 'BEGIN .*PRIVATE KEY'` 检不出 DER 编码的 .p12（复核实测：内含私钥的 DER p12 静默通过扫描）。缓解：.app 内文件由 verify-bundle.sh 按 `*.p12` 文件名扫描拦截（实测放进 bundle→FAIL rc=1），缺口仅覆盖 stage 目录里 .app 之外的杂散文件，属纵深防御缺口非主红线绕过 | `packaging/build-release.sh:136-141`；verify-bundle.sh:26-27 |
+| 8 | low | **verify-bundle.sh entitlements 措辞**：codesign 成功但未输出 entitlements（stdout 为空）时仍打印「entitlements present; no network-extension keys」，与事实不符。检测能力本身正确（复核对照实验：network-extension entitlement→FAIL rc=1、仅良性 entitlement→PASS）；Tauri 真实产物恒含 CFBundleExecutable 且 unsigned dev 构建走「no code signature」分支，实际构建影响属措辞精度 | `packaging/verify-bundle.sh:46-52` |
+| 9 | low | **桌面壳 token 兜底死路径 + README 失效链接**：`runtime_state_dirs()` 第 4 候选恒指向已归档的 `<仓>/macos-agent-router-mvp/.runtime/router/state`（实测该目录仅 agent-metadata.json、无 control-api-token，当前无害；token 查找该目录排最后，取到过期 token 只会 401）；根 `README.md:4` 仍链接 `./macos-agent-router-mvp`（tracked 文件数=0，新 clone 链接失效）。README 不在 docs/ 范围、lib.rs 属代码，本轮均未改，如实记录 | `app/src-tauri/src/lib.rs:115-123`、`README.md:4`；`git ls-files macos-agent-router-mvp \| wc -l` = 0 |
+| 10 | low | **仓库根游离 `.plist` 残留**：未跟踪且未被 .gitignore 忽略（`?? .plist`，3728 字节，2026-11-22 05:24 生成），内容为 plist 模板的渲染产物（占位符已替换为本机绝对路径），疑似打包演练残留，易被误提交。文件删除不在本轮「只改 docs/ markdown」授权内，待人工清理 | `git status --short` → `?? .plist`；`git check-ignore -v .plist` exit=1 |
+| 11 | low | **stage-9 报告勘误（已回改）**：①「macos-agent-router-mvp 不再被任何跟踪文件引用」为假（见 §12-9 与历史文档引用清单）；②「未实现 HTTP/2」表述过宽（MITM 客户侧 h2 已实现：ready 事件广播 `alpn:["h2","http/1.1"]`、hyper http2 Builder 承载——`crates/qioqio-gateway/src/mitm.rs:120,409-415`；上游仅 http/1.1 `tls.rs:227-228`）；③ 历史轮「46 通过」总数错（实为 59，见 §10 勘误）。三处均已在 `stage-9-rust-migration.md` 正文修正 | `stage-9-rust-migration.md` §2/§6/§10.2 |
+| 12 | — | **复核未确认项（1 条）**：build-app.sh 顶部 for 循环「死代码」判定不成立——复核者自证 `--universal`/`--debug` 正是该循环解析的唯一入口（`--out` 分支才是占位空操作），误删会破坏构建模式；脚本保持原样 | `packaging/build-app.sh:24-31` |

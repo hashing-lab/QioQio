@@ -1,0 +1,1137 @@
+//! 流式与 LLM 网关集成测试（全部 loopback，无公网依赖）。
+//!
+//! 覆盖面（阶段任务 1-4）：
+//! 1. SSE：分片/CRLF/多行事件逐块透传（字节一致）、TTFT、客户端取消级联
+//!    取消 upstream、有界缓冲与背压、usage 解析不改变内容顺序或时序；
+//! 2. WebSocket：RFC6455 握手（Accept 计算、不协商 permessage-deflate）、
+//!    帧级 relay（分片/ping-pong/close 握手）、协议违规 1002、缺 key 400、
+//!    非 WS adapter 显式 501、half-close；
+//! 3. LLM Gateway：route（模型改写 + provider 重定向 + Keychain key 注入 +
+//!    原 Authorization 剥离）、keep（观察不改写）、fallback 只在提交前、
+//!    会话亲和（model selection）、未知 provider 降级 keep、gemini 识别但
+//!    不改写；
+//! 4. FlowSink：metadata-only FlowRecord（outcome/ttft/usage；无正文/凭据）。
+
+mod support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use qioqio_contract::{ProviderHealth, ProviderProtocol, RuleAction, UsageQuality};
+use qioqio_gateway::events::CaptureSink;
+use qioqio_gateway::flow::{FlowOutcome, FlowRecorder};
+use qioqio_gateway::llm::protocol::adapter_kind_or_error;
+use qioqio_gateway::llm::{KeyResolver, LlmGateway, store_provider_key};
+use qioqio_gateway::sse::SseDecoder;
+use qioqio_gateway::tls::LeafCertAuthority;
+use qioqio_gateway::ws;
+use qioqio_gateway::{MitmDeps, MitmServer, PolicyPlane, UpstreamRoute};
+use qioqio_platform::keychain::FakeKeychain;
+use qioqio_policy::{
+    BypassConfig, EndpointRegistry, OrderedRuleStore, ProviderMeta, ProviderRegistry,
+};
+use support::{
+    LlmTestSetup, TestEcosystem, parse_http_response, sse_llm_expected_bytes, target_port_of,
+    test_config, test_identity_with_session, tls_connect_via_proxy, wait_for_flow,
+};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+const ROUTE_RULE_JSON: &str = r#"{
+    "id": "rule-e2e-route",
+    "name": "E2E route",
+    "origin": "custom",
+    "order": 10,
+    "match": {"endpoint": "ep-local-test", "model": "claude-*"},
+    "action": {"kind": "route", "model": "mock-strong", "provider": "mock"}
+}"#;
+
+fn provider_registry(base_url: &str) -> ProviderRegistry {
+    let mut registry = ProviderRegistry::empty();
+    registry
+        .upsert(ProviderMeta {
+            id: "mock".to_string(),
+            name: "Mock".to_string(),
+            base_url: base_url.to_string(),
+            protocol: ProviderProtocol::Anthropic,
+            hosts: vec![],
+            enabled: true,
+            local: false,
+            health: ProviderHealth::Ok,
+        })
+        .unwrap();
+    registry
+}
+
+fn gateway_with_key() -> Arc<LlmGateway> {
+    let fake = FakeKeychain::new();
+    store_provider_key(&fake, "mock", "sk-mock-secret").unwrap();
+    Arc::new(LlmGateway::new(KeyResolver::new(Arc::new(fake))))
+}
+
+fn route_rule() -> OrderedRuleStore {
+    let mut store = OrderedRuleStore::new();
+    store
+        .add_rule(
+            qioqio_policy::RoutingRule::from_value(
+                &serde_json::from_str::<serde_json::Value>(ROUTE_RULE_JSON).unwrap(),
+            )
+            .unwrap(),
+            0.0,
+        )
+        .unwrap();
+    store
+}
+
+const ANTHROPIC_BODY: &str = r#"{"model":"claude-sonnet-4","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+
+// =====================================================================
+// 1. SSE
+// =====================================================================
+
+#[tokio::test]
+async fn sse_fragments_crlf_multiline_are_byte_identical_with_usage() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        test_config(),
+        BypassConfig::empty(),
+        LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..LlmTestSetup::default()
+        },
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    // 经 MITM 的已知 endpoint（keep 决策）请求 /sse-llm。
+    let tls =
+        tls_connect_via_proxy(eco.frontend_port(), eco.known_host(), origin_port, &ca_cert).await;
+    let io = hyper_util::rt::TokioIo::new(tls);
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = hyper::Request::builder()
+        .method("GET")
+        .uri(format!(
+            "https://{}:{}/sse-llm",
+            eco.known_host(),
+            origin_port
+        ))
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(
+        response
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("text/event-stream"),
+        "SSE content-type expected"
+    );
+
+    // 逐块读取（不缓冲完整响应），收集全部字节。
+    let mut body = response.into_body();
+    let mut received = Vec::new();
+    let mut chunk_count = 0usize;
+    while let Some(Ok(frame)) = http_body_util::BodyExt::frame(&mut body).await {
+        if let Some(data) = frame.data_ref() {
+            received.extend_from_slice(data);
+            chunk_count += 1;
+        }
+    }
+
+    // 字节一致（usage 解析不得改变内容顺序/时序；分片/CRLF/多行保真）。
+    let expected = sse_llm_expected_bytes();
+    assert_eq!(received, expected, "透传必须逐字节一致");
+    assert!(
+        chunk_count > 1,
+        "SSE 必须逐块到达（观察到 {chunk_count} 块）"
+    );
+
+    // 事件边界解析验证：多行 data 与 CRLF 被正确切分。
+    let mut decoder = SseDecoder::new(1024 * 1024);
+    let events = decoder.push(&received).unwrap();
+    let mut events = events;
+    events.extend(decoder.finish());
+    assert!(events.len() >= 4, "expected ≥4 events, got {events:?}");
+    assert_eq!(events[0].event.as_deref(), Some("message_start"));
+    assert_eq!(
+        events[1].data_json().unwrap()["type"],
+        "content_block_start"
+    );
+
+    // FlowRecord：streaming + usage（真实 upstream 解析）+ TTFT。
+    let record = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/sse-llm" && r.outcome == FlowOutcome::Completed,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("flow record");
+    assert!(record.streaming, "{record:?}");
+    assert_eq!(record.decision, "keep");
+    assert_eq!(record.status, 200);
+    let usage = record.usage.expect("usage parsed from upstream SSE");
+    assert_eq!(usage.quality, UsageQuality::Upstream);
+    assert_eq!(
+        (usage.tokens_in, usage.tokens_out, usage.cached),
+        (35, 17, 4)
+    );
+    let ttft = record.ttft_ms.expect("ttft");
+    assert!(ttft >= 150, "first chunk delayed ~200ms; ttft={ttft}ms");
+    assert!(record.first_event_ms.is_some());
+    assert!(record.bytes_to_client as usize >= expected.len());
+}
+
+#[tokio::test]
+async fn sse_client_cancel_cancels_upstream_and_records_once() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        test_config(),
+        BypassConfig::empty(),
+        LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..LlmTestSetup::default()
+        },
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    // 原始 socket：读两个 chunk 后直接断开（客户端取消）。
+    let mut tls =
+        tls_connect_via_proxy(eco.frontend_port(), eco.known_host(), origin_port, &ca_cert).await;
+    let request = format!(
+        "GET /sse-cancel HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
+        eco.known_host(),
+        origin_port
+    );
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 512];
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while got.iter().filter(|b| **b == b'\n').count() < 4 && std::time::Instant::now() < deadline {
+        let n = tokio::time::timeout(Duration::from_millis(500), tls.read(&mut buf))
+            .await
+            .unwrap_or(Ok(0))
+            .unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert!(!got.is_empty(), "must receive initial SSE bytes");
+    // 断开（取消）。
+    drop(tls);
+
+    // upstream 观察到取消（origin 侧 send 失败 → 标记置位）。
+    let observed = eco.sse_cancel_observed();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !observed.load(std::sync::atomic::Ordering::SeqCst) {
+        if std::time::Instant::now() > deadline {
+            panic!("upstream must observe client cancellation");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // FlowRecord：唯一终态 = client_cancelled。
+    let records = recorder.snapshot();
+    let cancelled: Vec<_> = records.iter().filter(|r| r.path == "/sse-cancel").collect();
+    assert_eq!(cancelled.len(), 1, "唯一终态记录: {records:?}");
+    assert_eq!(cancelled[0].outcome, FlowOutcome::ClientCancelled);
+    assert!(cancelled[0].bytes_to_client > 0);
+}
+
+#[tokio::test]
+async fn sse_backpressure_slow_client_receives_all_bytes_in_order() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        test_config(),
+        BypassConfig::empty(),
+        LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..LlmTestSetup::default()
+        },
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    // 慢客户端：小读 + 读间隔（origin channel 容量 1 → 全链路背压生效）。
+    let mut tls =
+        tls_connect_via_proxy(eco.frontend_port(), eco.known_host(), origin_port, &ca_cert).await;
+    let request = format!(
+        "GET /sse-cancel HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
+        eco.known_host(),
+        origin_port
+    );
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut received: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 64];
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while received.windows(2).rev().take(1).count() == 0 || received.len() < 200 {
+        if std::time::Instant::now() > deadline {
+            break;
+        }
+        let n = tokio::time::timeout(Duration::from_millis(1000), tls.read(&mut buf))
+            .await
+            .unwrap_or(Ok(0))
+            .unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        received.extend_from_slice(&buf[..n]);
+        tokio::time::sleep(Duration::from_millis(80)).await; // 慢消费
+        if received.len() > 600 {
+            break; // 足够证明顺序与持续流动
+        }
+    }
+    assert!(
+        received.len() >= 200,
+        "slow client must keep receiving: {}",
+        received.len()
+    );
+    // 顺序保持：data: {"n":k} 严格递增。
+    let text = String::from_utf8_lossy(&received).to_string();
+    let mut last_n: i64 = -1;
+    for piece in text.split("data: ") {
+        let trimmed = piece.trim().trim_end_matches('\n');
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && let Some(n) = value.get("n").and_then(|v| v.as_i64())
+        {
+            assert!(n > last_n, "order must be preserved: {n} after {last_n}");
+            last_n = n;
+        }
+    }
+    assert!(
+        last_n >= 2,
+        "expected multiple ordered events, last_n={last_n}"
+    );
+    drop(tls);
+}
+
+// =====================================================================
+// 2. WebSocket
+// =====================================================================
+
+#[tokio::test]
+async fn ws_codex_native_path_relay_echo_ping_pong_close() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        test_config(),
+        BypassConfig::empty(),
+        LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..LlmTestSetup::default()
+        },
+    )
+    .await;
+    let ca_cert = eco.ca_cert_der();
+
+    let mut conn = support::ws_connect_via_mitm(
+        eco.frontend_port(),
+        eco.known_host(),
+        eco.ws_tls_port(),
+        eco.ws_codex_path(),
+        &ca_cert,
+    )
+    .await;
+
+    // 从不协商 permessage-deflate。
+    assert!(
+        !conn
+            .response_head
+            .to_ascii_lowercase()
+            .contains("sec-websocket-extensions"),
+        "must not negotiate extensions: {}",
+        conn.response_head
+    );
+
+    // 分片文本（FIN=0 + continuation FIN=1）→ origin 重组 echo。
+    conn.send(&ws::Frame {
+        fin: false,
+        opcode: ws::Opcode::Text,
+        payload: bytes::Bytes::from_static(b"hel"),
+    })
+    .await;
+    conn.send(&ws::Frame {
+        fin: true,
+        opcode: ws::Opcode::Continuation,
+        payload: bytes::Bytes::from_static(b"lo"),
+    })
+    .await;
+    let echoed = conn
+        .recv_timeout(Duration::from_secs(5))
+        .await
+        .expect("echo");
+    assert_eq!(echoed.opcode, ws::Opcode::Text);
+    assert!(echoed.fin);
+    assert_eq!(echoed.payload.as_ref(), b"hello");
+
+    // ping → origin 端点自动 pong（RFC6455 §5.5.2）。
+    conn.send(&ws::Frame {
+        fin: true,
+        opcode: ws::Opcode::Ping,
+        payload: bytes::Bytes::from_static(b"keepalive"),
+    })
+    .await;
+    let pong = conn
+        .recv_timeout(Duration::from_secs(5))
+        .await
+        .expect("pong");
+    assert_eq!(pong.opcode, ws::Opcode::Pong);
+    assert_eq!(pong.payload.as_ref(), b"keepalive");
+
+    // binary echo。
+    conn.send(&ws::Frame {
+        fin: true,
+        opcode: ws::Opcode::Binary,
+        payload: bytes::Bytes::from_static(&[0u8, 1, 2, 255]),
+    })
+    .await;
+    let bin = conn
+        .recv_timeout(Duration::from_secs(5))
+        .await
+        .expect("bin echo");
+    assert_eq!(bin.opcode, ws::Opcode::Binary);
+    assert_eq!(bin.payload.as_ref(), &[0u8, 1, 2, 255]);
+
+    // close 握手。
+    conn.send(&ws::Frame::close(ws::CLOSE_NORMAL, "bye")).await;
+    let close = conn
+        .recv_timeout(Duration::from_secs(5))
+        .await
+        .expect("close reply");
+    assert_eq!(close.opcode, ws::Opcode::Close);
+    assert_eq!(close.close_parts(), (Some(ws::CLOSE_NORMAL), ""));
+
+    // origin 侧帧日志（echo/pong/close 语义在 origin 端点生效）。
+    let log = eco.ws_tls_log().lock().unwrap().clone();
+    assert!(
+        log.iter().any(|line| line == "Text:hello"),
+        "reassembled echo expected: {log:?}"
+    );
+    assert!(log.iter().any(|line| line.starts_with("ping:")), "{log:?}");
+    assert!(log.iter().any(|line| line == "close:1000"), "{log:?}");
+
+    // FlowRecord：WS relay 元数据。
+    let record = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.status == 101 && r.streaming,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("ws flow record");
+    assert_eq!(record.adapter, "openai_responses");
+    assert_eq!(record.endpoint_id, "ep-codex-test");
+    assert!(record.bytes_to_upstream > 0);
+    assert!(record.bytes_to_client > 0);
+}
+
+#[tokio::test]
+async fn ws_plain_frontend_relay_known_endpoint() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = TestEcosystem::spawn(Arc::clone(&sink), test_config(), BypassConfig::empty()).await;
+
+    let mut conn = support::ws_connect_plain(
+        eco.frontend_port(),
+        eco.known_host(),
+        eco.ws_plain_port(),
+        eco.ws_codex_path(),
+    )
+    .await;
+    assert!(
+        !conn
+            .response_head
+            .to_ascii_lowercase()
+            .contains("sec-websocket-extensions"),
+        "plain relay must not negotiate extensions: {}",
+        conn.response_head
+    );
+    conn.send(&ws::Frame {
+        fin: true,
+        opcode: ws::Opcode::Text,
+        payload: bytes::Bytes::from_static(b"plain-hello"),
+    })
+    .await;
+    let echoed = conn
+        .recv_timeout(Duration::from_secs(5))
+        .await
+        .expect("echo");
+    assert_eq!(echoed.payload.as_ref(), b"plain-hello");
+    conn.send(&ws::Frame::close(ws::CLOSE_NORMAL, "")).await;
+    let close = conn
+        .recv_timeout(Duration::from_secs(5))
+        .await
+        .expect("close reply");
+    assert_eq!(close.opcode, ws::Opcode::Close);
+    let log = eco.ws_plain_log().lock().unwrap().clone();
+    assert!(log.iter().any(|line| line == "Text:plain-hello"), "{log:?}");
+}
+
+#[tokio::test]
+async fn ws_unmasked_client_frame_gets_close_1002() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = TestEcosystem::spawn(Arc::clone(&sink), test_config(), BypassConfig::empty()).await;
+    let ca_cert = eco.ca_cert_der();
+    let mut conn = support::ws_connect_via_mitm(
+        eco.frontend_port(),
+        eco.known_host(),
+        eco.ws_tls_port(),
+        eco.ws_codex_path(),
+        &ca_cert,
+    )
+    .await;
+
+    // 未 mask 的客户端帧（协议违规）。
+    let frame = ws::Frame {
+        fin: true,
+        opcode: ws::Opcode::Text,
+        payload: bytes::Bytes::from_static(b"nomask"),
+    };
+    ws::write_frame(&mut conn.stream, &frame, false)
+        .await
+        .unwrap();
+    let close = conn
+        .recv_timeout(Duration::from_secs(5))
+        .await
+        .expect("close 1002");
+    assert_eq!(close.opcode, ws::Opcode::Close);
+    assert_eq!(close.close_parts().0, Some(ws::CLOSE_PROTOCOL_ERROR));
+}
+
+#[tokio::test]
+async fn ws_missing_sec_websocket_key_is_400() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = TestEcosystem::spawn(Arc::clone(&sink), test_config(), BypassConfig::empty()).await;
+    let ca_cert = eco.ca_cert_der();
+    let mut tls = tls_connect_via_proxy(
+        eco.frontend_port(),
+        eco.known_host(),
+        eco.ws_tls_port(),
+        &ca_cert,
+    )
+    .await;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        eco.ws_codex_path(),
+        eco.known_host(),
+        eco.ws_tls_port()
+    );
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut raw)).await;
+    let (status, body, _) = parse_http_response(&raw);
+    assert_eq!(status, 400, "missing key must be explicit 400: {body}");
+}
+
+#[tokio::test]
+async fn ws_on_non_ws_adapter_mitm_path_is_explicit_501() {
+    // TLS 路径：anthropic endpoint（adapter 无 WS 能力）上的 WS upgrade。
+    let sink = Arc::new(CaptureSink::default());
+    let eco = TestEcosystem::spawn(Arc::clone(&sink), test_config(), BypassConfig::empty()).await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+    let mut tls =
+        tls_connect_via_proxy(eco.frontend_port(), eco.known_host(), origin_port, &ca_cert).await;
+    let request = format!(
+        "GET /v1/realtime HTTP/1.1\r\nHost: {}:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        eco.known_host(),
+        origin_port
+    );
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut raw)).await;
+    let (status, body, _) = parse_http_response(&raw);
+    assert_eq!(status, 501, "non-WS adapter must be explicit: {body}");
+    assert!(
+        support::wait_for_event_matching(
+            &sink,
+            |name, fields| {
+                name == "websocket_not_supported"
+                    && fields["listener"] == "mitm"
+                    && fields["adapter"] == "anthropic_messages"
+            },
+            Duration::from_secs(3),
+        )
+        .await,
+        "websocket_not_supported event expected: {:?}",
+        sink.snapshot()
+    );
+}
+
+#[tokio::test]
+async fn ws_half_close_records_client_cancelled() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        test_config(),
+        BypassConfig::empty(),
+        LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..LlmTestSetup::default()
+        },
+    )
+    .await;
+    let ca_cert = eco.ca_cert_der();
+    let mut conn = support::ws_connect_via_mitm(
+        eco.frontend_port(),
+        eco.known_host(),
+        eco.ws_tls_port(),
+        eco.ws_codex_path(),
+        &ca_cert,
+    )
+    .await;
+    // 发一条文本后直接 EOF（无 close 帧 → 1006 语义）。
+    conn.send(&ws::Frame {
+        fin: true,
+        opcode: ws::Opcode::Text,
+        payload: bytes::Bytes::from_static(b"last"),
+    })
+    .await;
+    let echoed = conn
+        .recv_timeout(Duration::from_secs(5))
+        .await
+        .expect("echo");
+    assert_eq!(echoed.payload.as_ref(), b"last");
+    let stream = &mut conn.stream;
+    stream.shutdown().await.unwrap();
+    // 对端（origin echo）应观察到 EOF。
+    let log = eco.ws_tls_log().clone();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !log.lock().unwrap().iter().any(|line| line == "eof") {
+        if std::time::Instant::now() > deadline {
+            panic!(
+                "origin must observe half-close EOF: {:?}",
+                log.lock().unwrap()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // FlowRecord：无 close 帧的断开 → client_cancelled（终态唯一）。
+    let record = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.status == 101,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("ws flow record");
+    assert_eq!(record.outcome, FlowOutcome::ClientCancelled, "{record:?}");
+}
+
+// =====================================================================
+// 3. LLM Gateway
+// =====================================================================
+
+async fn spawn_route_eco(
+    sink: Arc<CaptureSink>,
+    recorder: Arc<FlowRecorder>,
+    providers: ProviderRegistry,
+    rules: OrderedRuleStore,
+    session: &str,
+) -> (TestEcosystem, support::MockProvider) {
+    let provider = support::spawn_mock_provider().await;
+    let providers = {
+        // 把 mock provider 的 base_url 指到本机 mock origin。
+        let mut registry = providers;
+        registry
+            .upsert(ProviderMeta {
+                id: "mock".to_string(),
+                name: "Mock".to_string(),
+                base_url: format!("http://127.0.0.1:{}", provider.port),
+                protocol: ProviderProtocol::Anthropic,
+                hosts: vec![],
+                enabled: true,
+                local: false,
+                health: ProviderHealth::Ok,
+            })
+            .unwrap();
+        registry
+    };
+    let eco = TestEcosystem::spawn_with_llm(
+        sink,
+        test_config(),
+        BypassConfig::empty(),
+        LlmTestSetup {
+            llm: Some(gateway_with_key()),
+            flow: Some(recorder),
+            providers: Some(providers),
+            rules: Some(rules),
+            identity: Some(test_identity_with_session(session)),
+        },
+    )
+    .await;
+    (eco, provider)
+}
+
+#[tokio::test]
+async fn llm_route_rewrites_model_and_injects_provider_key() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let providers = provider_registry("http://placeholder.invalid");
+    let (eco, provider) = spawn_route_eco(
+        Arc::clone(&sink),
+        Arc::clone(&recorder),
+        providers,
+        route_rule(),
+        "sess-route",
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    let body: serde_json::Value = serde_json::from_str(ANTHROPIC_BODY).unwrap();
+    let (status, response_bytes, _headers) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[("Authorization", "Bearer origin-secret")],
+        &body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(
+        status,
+        200,
+        "route request must succeed: {}",
+        String::from_utf8_lossy(&response_bytes)
+    );
+
+    // mock provider 收到改写后的请求：model=mock-strong、Authorization 换成
+    // provider key（origin 凭据绝不外带）、Host 换 provider。
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1, "exactly one upstream submission");
+    let record = &requests[0];
+    assert_eq!(record.path, "/v1/messages");
+    assert_eq!(
+        record.body["model"], "mock-strong",
+        "{:?}, origin model must be rewritten",
+        record.body["model"]
+    );
+    assert_eq!(record.body["max_tokens"], 64, "non-model fields preserved");
+    assert_eq!(
+        record.authorization.as_deref(),
+        Some("Bearer sk-mock-secret"),
+        "provider key injected; origin key stripped"
+    );
+    assert_eq!(
+        record.host.as_deref(),
+        Some(&*format!("127.0.0.1:{}", provider.port)),
+        "Host rewritten to provider"
+    );
+
+    // 客户端收到 mock provider 的 SSE（逐字节）。
+    let text = String::from_utf8_lossy(&response_bytes).to_string();
+    assert!(text.contains("message_start"), "{text}");
+    assert!(text.contains("\"output_tokens\":17"), "{text}");
+
+    // FlowRecord：route 决策元数据 + usage。
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.decision == "route",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("route flow record");
+    assert_eq!(flow.provider, "mock");
+    assert_eq!(flow.original_model, "claude-sonnet-4");
+    assert_eq!(flow.actual_model, "mock-strong");
+    assert_eq!(flow.model_source, "rule");
+    assert!(flow.request_modified);
+    assert_eq!(flow.outcome, FlowOutcome::Completed);
+    let usage = flow.usage.clone().expect("usage from provider SSE");
+    assert_eq!(
+        (usage.tokens_in, usage.tokens_out, usage.cached),
+        (35, 17, 4)
+    );
+    assert!(flow.ttft_ms.is_some());
+    // 敏感字段绝不入记录。
+    let json = serde_json::to_string(&flow).unwrap();
+    assert!(!json.contains("sk-mock-secret"), "{json}");
+    assert!(!json.contains("origin-secret"), "{json}");
+}
+
+#[tokio::test]
+async fn llm_keep_forwards_original_model_and_records_metadata() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let providers = provider_registry("http://placeholder.invalid");
+    // 无规则 → default keep（观察不改写）。
+    let (eco, _provider_unused) = spawn_route_eco(
+        Arc::clone(&sink),
+        Arc::clone(&recorder),
+        providers,
+        OrderedRuleStore::new(),
+        "sess-keep",
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    let body: serde_json::Value = serde_json::from_str(ANTHROPIC_BODY).unwrap();
+    let (status, response_bytes, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[("Authorization", "Bearer origin-secret")],
+        &body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response_bytes));
+
+    // origin（echo）收到原始 Authorization 与原始模型（未改写）。
+    let seen = eco.origin_seen_headers().lock().unwrap().join("\n");
+    assert!(
+        seen.contains("Bearer origin-secret"),
+        "keep 必须原样转发凭据: {seen}"
+    );
+
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/v1/messages",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("keep flow record");
+    assert_eq!(flow.decision, "keep");
+    assert!(!flow.request_modified);
+    assert_eq!(
+        flow.original_model, "claude-sonnet-4",
+        "keep 也要解析 original_model"
+    );
+    assert_eq!(flow.provider, "", "keep 无 provider 改写");
+    assert!(
+        flow.usage.is_none() || flow.usage.as_ref().unwrap().quality == UsageQuality::Upstream,
+        "usage 缺席（echo 非 LLM 响应）或为真实 upstream 值，绝不编造"
+    );
+}
+
+#[tokio::test]
+async fn llm_fallback_resolved_only_before_submission() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let provider = support::spawn_mock_provider().await;
+    let mut providers = ProviderRegistry::empty();
+    // primary down；fallback=mock 可用（同一个本机 mock origin）。
+    providers
+        .upsert(ProviderMeta {
+            id: "primary".to_string(),
+            name: "Primary".to_string(),
+            base_url: format!("http://127.0.0.1:{}", provider.port),
+            protocol: ProviderProtocol::Anthropic,
+            hosts: vec![],
+            enabled: true,
+            local: false,
+            health: ProviderHealth::Down,
+        })
+        .unwrap();
+    providers
+        .upsert(ProviderMeta {
+            id: "mock".to_string(),
+            name: "Mock".to_string(),
+            base_url: format!("http://127.0.0.1:{}", provider.port),
+            protocol: ProviderProtocol::Anthropic,
+            hosts: vec![],
+            enabled: true,
+            local: false,
+            health: ProviderHealth::Ok,
+        })
+        .unwrap();
+    let mut rules = OrderedRuleStore::new();
+    rules
+        .add_rule(
+            qioqio_policy::RoutingRule::from_value(&serde_json::json!({
+                "id": "rule-fallback",
+                "origin": "custom",
+                "order": 10,
+                "match": {"endpoint": "ep-local-test"},
+                "action": {"kind": "route", "model": "mock-strong",
+                           "provider": "primary", "fallbackProvider": "mock"}
+            }))
+            .unwrap(),
+            0.0,
+        )
+        .unwrap();
+    let eco = TestEcosystem::spawn_with_llm(
+        sink,
+        test_config(),
+        BypassConfig::empty(),
+        LlmTestSetup {
+            llm: Some(gateway_with_key()),
+            flow: Some(Arc::clone(&recorder)),
+            providers: Some(providers),
+            rules: Some(rules),
+            identity: Some(test_identity_with_session("sess-fb")),
+        },
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+    let body: serde_json::Value = serde_json::from_str(ANTHROPIC_BODY).unwrap();
+    let (status, _, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[],
+        &body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // fallback 只发生在提交前：恰好一次上游提交。
+    assert_eq!(provider.hit_count(), 1, "提交后绝不重试");
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.decision == "route",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("fallback flow record");
+    assert_eq!(flow.provider, "mock");
+    let fallback = flow.fallback.expect("fallback info recorded");
+    assert_eq!(fallback.from, "primary");
+    assert_eq!(fallback.to, "mock");
+    assert!(
+        fallback.reason.contains("provider_unavailable"),
+        "{fallback:?}"
+    );
+}
+
+#[tokio::test]
+async fn llm_unknown_provider_degrades_to_keep() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let provider = support::spawn_mock_provider().await;
+    let mut providers = ProviderRegistry::empty();
+    providers
+        .upsert(ProviderMeta {
+            id: "mock".to_string(),
+            name: "Mock".to_string(),
+            base_url: format!("http://127.0.0.1:{}", provider.port),
+            protocol: ProviderProtocol::Anthropic,
+            hosts: vec![],
+            enabled: true,
+            local: false,
+            health: ProviderHealth::Ok,
+        })
+        .unwrap();
+    // 规则指向未注册 provider → evaluator resolve_route 降级 keep。
+    let mut rules = OrderedRuleStore::new();
+    rules
+        .add_rule(
+            qioqio_policy::RoutingRule::from_value(&serde_json::json!({
+                "id": "rule-ghost",
+                "origin": "custom",
+                "order": 10,
+                "match": {"endpoint": "ep-local-test"},
+                "action": {"kind": "route", "model": "mock-strong", "provider": "ghost"}
+            }))
+            .unwrap(),
+            0.0,
+        )
+        .unwrap();
+    let eco = TestEcosystem::spawn_with_llm(
+        sink,
+        test_config(),
+        BypassConfig::empty(),
+        LlmTestSetup {
+            llm: Some(gateway_with_key()),
+            flow: Some(Arc::clone(&recorder)),
+            providers: Some(providers),
+            rules: Some(rules),
+            identity: Some(test_identity_with_session("sess-ghost")),
+        },
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+    let body: serde_json::Value = serde_json::from_str(ANTHROPIC_BODY).unwrap();
+    let (status, _, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[("Authorization", "Bearer origin-secret")],
+        &body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 200);
+    // origin 收到原样请求（模型/凭据未动）。
+    assert_eq!(provider.hit_count(), 0, "降级 keep 绝不重定向 provider");
+    let seen = eco.origin_seen_headers().lock().unwrap().join("\n");
+    assert!(seen.contains("Bearer origin-secret"), "{seen}");
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/v1/messages",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("flow record");
+    assert_eq!(flow.decision, "keep");
+    assert!(!flow.request_modified);
+    assert_eq!(flow.original_model, "claude-sonnet-4");
+}
+
+#[test]
+fn llm_route_rules_require_explicit_model_policy_validates() {
+    // route 规则必须带显式模型（policy 校验 RouteNeedsModel）；因此
+    // 「rule 模型为空 → model_selection（manual>session>application>
+    // endpoint>default）+ 会话亲和」的回退路径在数据面由 LlmGateway::plan
+    // 直接承接（见 src/llm/mod.rs 单元测试），规则层无法表达空模型。
+    let mut store = OrderedRuleStore::new();
+    let err = store
+        .add_rule(
+            qioqio_policy::RoutingRule::from_value(&serde_json::json!({
+                "id": "rule-empty-model",
+                "origin": "custom",
+                "order": 10,
+                "match": {"endpoint": "ep-local-test"},
+                "action": {"kind": "route", "model": "", "provider": "mock"}
+            }))
+            .unwrap(),
+            0.0,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, qioqio_policy::PolicyError::RouteNeedsModel),
+        "empty-model route rules must be rejected: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn llm_unsupported_adapter_identified_but_never_rewritten() {
+    // gemini endpoint：识别（endpoint match + 事件/记录带 adapter）但绝不
+    // 改写（evaluator unsupported_adapter → passthrough，原样转发 origin）。
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let mut config = test_config();
+    let _ = &mut config;
+    // 自建生态：注册表加 gemini endpoint。
+    let (ca_cert_pem, ca_key_pem) = {
+        // 与 support 内部实现一致：生成一套测试 CA 材料。
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["QioQio Test CA".to_string()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "QioQio Test CA");
+        let cert = params.self_signed(&ca_key).unwrap();
+        (cert.pem(), ca_key.serialize_pem())
+    };
+    let ca_cert_der =
+        rustls_pki_types::CertificateDer::from(support::pem_block(&ca_cert_pem, "CERTIFICATE"));
+
+    // 用 support 的 mock provider origin 当目标（可记录请求）。
+    let provider = support::spawn_mock_provider().await;
+    let target_port = provider.port;
+
+    let endpoints = serde_json::json!({
+        "version": 1,
+        "endpoints": [{
+            "id": "ep-gemini",
+            "provider": "gemini-test",
+            "hosts": ["localhost"],
+            "ports": [target_port],
+            "protocols": ["https"],
+            "adapter": "gemini",
+            "routes": [
+                {"path": "/v1beta/models/*:generateContent", "methods": ["POST"], "protocols": ["https"]}
+            ],
+            "enabled": true
+        }]
+    });
+    let registry = EndpointRegistry::from_document_str(&endpoints.to_string()).unwrap();
+    let plane = PolicyPlane::new(BypassConfig::empty(), OrderedRuleStore::new(), registry);
+    let plane = Arc::new(plane);
+    let ca = Arc::new(LeafCertAuthority::from_pem(&ca_cert_pem, &ca_key_pem).unwrap());
+    let mitm_deps = Arc::new(MitmDeps {
+        policy: Arc::clone(&plane),
+        sink: Arc::clone(&sink) as Arc<dyn qioqio_gateway::EventSink>,
+        ca: Arc::clone(&ca),
+        upstream: Arc::new(qioqio_gateway::upstream::UpstreamConnector::new(
+            UpstreamRoute::Direct,
+            Duration::from_secs(5),
+        )),
+        upstream_tls: Arc::new(
+            qioqio_gateway::tls::UpstreamTls::new(std::slice::from_ref(&ca_cert_der)).unwrap(),
+        ),
+        llm: Some(gateway_with_key()),
+        flow: Some(Arc::clone(&recorder) as Arc<dyn qioqio_gateway::FlowSink>),
+    });
+    let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps)
+        .await
+        .unwrap();
+    config.mitm_port = mitm.port();
+    qioqio_gateway::FrontendServer::bind(
+        Arc::new(config),
+        Arc::new(qioqio_gateway::FrontendDeps {
+            policy: Arc::clone(&plane),
+            sink: Arc::clone(&sink) as Arc<dyn qioqio_gateway::EventSink>,
+            resolver: Arc::new(qioqio_gateway::FixedIdentityResolver::new(
+                test_identity_with_session("sess-gemini"),
+            )),
+        }),
+    )
+    .await
+    .expect("frontend bind for gemini eco");
+
+    // 直连 MITM 明文入口（forward-host 语义）；gemini 路径。
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", mitm.port()))
+        .await
+        .unwrap();
+    let request = format!(
+        "POST /v1beta/models/gemini-2.0-flash:generateContent HTTP/1.1\r\nHost: localhost:{target_port}\r\nX-Agent-Router-Token: {token}\r\nX-Agent-Router-Forward-Host: localhost:{target_port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        token = support::INTERNAL_TOKEN,
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw)).await;
+    let (status, _, _) = parse_http_response(&raw);
+    assert_eq!(
+        status,
+        200,
+        "passthrough must forward: {}",
+        String::from_utf8_lossy(&raw)
+    );
+
+    // mock provider 收到原样 body（{}）——绝不伪装成 openai/chat 改写。
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].path,
+        "/v1beta/models/gemini-2.0-flash:generateContent"
+    );
+    assert_eq!(requests[0].body, serde_json::json!({}));
+
+    // FlowRecord：adapter=gemini、decision=passthrough（unsupported_adapter）。
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.adapter == "gemini",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("gemini flow record");
+    assert_eq!(flow.decision, "passthrough");
+    assert!(!flow.request_modified);
+    // 显式错误断言（adapter 层直接拒绝，绝不伪装 OpenAI-compatible）。
+    let err = adapter_kind_or_error("gemini").unwrap_err();
+    assert!(err.to_string().contains("no gateway adapter"));
+    let _ = RuleAction::Keep;
+}

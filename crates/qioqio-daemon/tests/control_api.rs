@@ -1,0 +1,767 @@
+//! Control API 集成测试：真实起 daemon（临时 QIOQIO_HOME + 临时端口 +
+//! 内存 Keychain），raw HTTP 验证 health 形状、token 强制、501 信封、
+//! config 原子写与 0600、SSE 心跳与续传、单实例锁与优雅退出。
+//! 绝不触碰真实系统设置/Keychain。
+
+mod support;
+
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+
+use qioqio_daemon::supervisor::{DaemonRuntime, ResolvedPorts};
+use serde_json::{Value, json};
+
+use support::{
+    ArcRuntime, StartedPorts, cleanup, http_request, http_request_with_headers, sse_connect,
+    temp_home,
+};
+
+/// 测试上下文：runtime + 端口 + token + home + 真实主循环句柄。
+struct Running {
+    runtime: ArcRuntime,
+    ports: StartedPorts,
+    token: String,
+    home: std::path::PathBuf,
+    join: tokio::task::JoinHandle<qioqio_daemon::Result<i32>>,
+}
+
+impl Running {
+    fn port(&self) -> u16 {
+        self.ports.control
+    }
+
+    fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+async fn boot(tag: &str) -> Running {
+    let home = temp_home(tag);
+    let started = qioqio_daemon::start_runtime(support::test_options(&home))
+        .await
+        .expect("daemon start");
+    let runtime = ArcRuntime(started.runtime.clone());
+    let ports = StartedPorts {
+        control: started.ports.control,
+        frontend: started.ports.frontend,
+        mitm: started.ports.mitm,
+    };
+    // 真实主循环（Control accept loop + 信号 + 监督任务）。
+    let join = tokio::spawn(started.run_until_shutdown());
+    let token =
+        std::fs::read_to_string(home.join("runtime/router/state/control-api-token")).unwrap();
+    Running {
+        runtime,
+        ports,
+        token: token.trim().to_string(),
+        home,
+        join,
+    }
+}
+
+async fn stop(running: Running) -> i32 {
+    running.runtime.0.request_shutdown();
+    let code = tokio::time::timeout(Duration::from_secs(10), running.join)
+        .await
+        .expect("graceful stop within 10s")
+        .expect("main loop join")
+        .expect("graceful run");
+    cleanup(&running.home);
+    code
+}
+
+fn file_mode(path: &std::path::Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test]
+async fn health_is_anonymous_with_contract_shape() {
+    let running = boot("health").await;
+    let response = http_request(running.port(), "GET", "/api/health", None, None).await;
+    assert_eq!(response.status, 200, "anonymous health: {}", response.body);
+    assert_eq!(
+        response.header("X-QioQio-Contract"),
+        Some("1"),
+        "contract header present"
+    );
+    let body = response.json();
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["service"], "qioqio-daemon");
+    assert!(body["pid"].as_u64().is_some());
+    assert!(
+        body["checked_at"].as_f64().is_some(),
+        "checked_at snake_case"
+    );
+    assert_eq!(body["contractVersion"], 1);
+    assert!(body["summary"].is_object());
+    assert_eq!(body["summary"]["phase"], "services_only");
+    // token 文件 0600。
+    let token_file = running.home.join("runtime/router/state/control-api-token");
+    assert_eq!(file_mode(&token_file), 0o600, "token file must be 0600");
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn token_is_enforced_on_every_non_health_route() {
+    let running = boot("auth").await;
+    // 无 token → 401 信封。
+    let response = http_request(running.port(), "GET", "/api/status", None, None).await;
+    assert_eq!(response.status, 401);
+    let body = response.json();
+    assert_eq!(body["error"], "unauthorized");
+    assert_eq!(body["contractVersion"], 1);
+    // 错 token → 401。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/status",
+        Some("wrong-token"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 401);
+    // 正确 token → 200 RuntimeStatus。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/status",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["contractVersion"], 1);
+    for key in [
+        "gateway",
+        "frontend",
+        "socks",
+        "mitm",
+        "systemProxy",
+        "upstream",
+        "internet",
+        "watchdog",
+    ] {
+        assert!(body[key].is_object(), "status.{key} present");
+    }
+    assert_eq!(body["phase"], "services_only");
+    assert_eq!(body["gateway"]["state"], "ok");
+    assert_eq!(body["frontend"]["state"], "ok");
+    assert_eq!(body["mitm"]["state"], "ok");
+    assert_eq!(body["socks"]["state"], "disabled");
+    // frontend/mitm 端口是解析后的真实端口。
+    assert_eq!(body["frontend"]["port"], running.ports.frontend as u64);
+    assert_eq!(body["mitm"]["port"], running.ports.mitm as u64);
+    // chunked body 拒绝。
+    let response = http_request_with_headers(
+        running.port(),
+        "PATCH",
+        "/api/settings",
+        Some(running.token()),
+        None,
+        &[("Transfer-Encoding", "chunked")],
+    )
+    .await;
+    assert_eq!(response.status, 400, "chunked rejected");
+    // 非 JSON content-type 拒绝。
+    let response = http_request_with_headers(
+        running.port(),
+        "PATCH",
+        "/api/settings",
+        Some(running.token()),
+        None,
+        &[("Content-Type", "text/plain")],
+    )
+    .await;
+    assert_eq!(response.status, 400, "non-JSON content type rejected");
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn config_get_patch_atomic_0600_and_restart_required() {
+    let running = boot("config").await;
+    let config_file = running.home.join("config.json");
+    assert_eq!(file_mode(&config_file), 0o600, "config.json must be 0600");
+
+    // GET 形状。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/config",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    let body = response.json();
+    assert_eq!(body["contractVersion"], 1);
+    assert_eq!(body["ports"]["control"], 18082);
+    assert_eq!(body["upstream"]["url"], "auto");
+    assert!(body["ingress"].is_array());
+    assert_eq!(body["launchAtLogin"], false);
+
+    // PATCH launchAtLogin → 200 + 落盘。
+    let response = http_request(
+        running.port(),
+        "PATCH",
+        "/api/config",
+        Some(running.token()),
+        Some(&json!({"launchAtLogin": true}).to_string()),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_file).unwrap()).unwrap();
+    assert_eq!(saved["launchAtLogin"], true);
+    assert_eq!(file_mode(&config_file), 0o600, "still 0600 after save");
+
+    // PATCH 非法端口 → 400 invalid_config（detail 带冲突码）。
+    let bad_ports = json!({
+        "ports": {"frontend": 18080, "mitm": 18081, "gateway": 80, "control": 18082,
+                  "socks": 18083, "launchPool": [18100, 18199], "upstream": "auto"}
+    });
+    let response = http_request(
+        running.port(),
+        "PATCH",
+        "/api/config",
+        Some(running.token()),
+        Some(&bad_ports.to_string()),
+    )
+    .await;
+    assert_eq!(response.status, 400);
+    assert_eq!(response.json()["error"], "invalid_config");
+    assert!(
+        response.json()["detail"]
+            .as_str()
+            .unwrap()
+            .contains("port_range")
+    );
+
+    // PATCH 冲突端口 → 400（port_conflict）。
+    let conflict_ports = json!({
+        "ports": {"frontend": 18080, "mitm": 18080, "gateway": 8787, "control": 18082,
+                  "socks": 18083, "launchPool": [18100, 18199], "upstream": "auto"}
+    });
+    let response = http_request(
+        running.port(),
+        "PATCH",
+        "/api/config",
+        Some(running.token()),
+        Some(&conflict_ports.to_string()),
+    )
+    .await;
+    assert_eq!(response.status, 400);
+    assert!(
+        response.json()["detail"]
+            .as_str()
+            .unwrap()
+            .contains("port_conflict")
+    );
+
+    // PATCH 可用但需重启的端口 → 409 restart_required（已保存）。
+    let changed_ports = json!({
+        "ports": {"frontend": 18090, "mitm": 18091, "gateway": 8787, "control": 18082,
+                  "socks": 18083, "launchPool": [18100, 18199], "upstream": "auto"}
+    });
+    let response = http_request(
+        running.port(),
+        "PATCH",
+        "/api/config",
+        Some(running.token()),
+        Some(&changed_ports.to_string()),
+    )
+    .await;
+    assert_eq!(response.status, 409);
+    assert_eq!(response.json()["error"], "restart_required");
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_file).unwrap()).unwrap();
+    assert_eq!(
+        saved["ports"]["frontend"], 18090,
+        "port change persisted for next start"
+    );
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn settings_get_patch_roundtrip() {
+    let running = boot("settings").await;
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/settings",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    let body = response.json();
+    for key in [
+        "launchAtLogin",
+        "closeBehavior",
+        "appearance",
+        "menubarIcon",
+        "ingress",
+        "ports",
+        "storeBodies",
+        "logRetention",
+        "redact",
+        "timeout",
+        "retries",
+        "concurrency",
+        "telemetry",
+        "httpsInspection",
+    ] {
+        assert!(
+            body.get(key).is_some(),
+            "settings.{key} present: {}",
+            response.body
+        );
+    }
+    let settings_file = running.home.join("settings.json");
+
+    let response = http_request(
+        running.port(),
+        "PATCH",
+        "/api/settings",
+        Some(running.token()),
+        Some(&json!({"redact": false, "timeout": 45, "appearance": "dark"}).to_string()),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    // PATCH 落盘后 settings.json 存在且 0600。
+    assert_eq!(file_mode(&settings_file), 0o600, "settings.json 0600");
+    let body = response.json();
+    assert_eq!(body["redact"], false);
+    assert_eq!(body["timeout"], 45);
+    assert_eq!(body["appearance"], "dark");
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+    assert_eq!(saved["redact"], false);
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn unimplemented_contract_routes_return_501_envelope() {
+    let running = boot("envelope").await;
+    let cases: Vec<(&str, &str, Option<&str>)> = vec![
+        ("GET", "/api/endpoints", None),
+        ("PUT", "/api/endpoints", Some("{}")),
+        ("PATCH", "/api/endpoints/ep-1", Some("{}")),
+        ("DELETE", "/api/endpoints/ep-1", None),
+        ("GET", "/api/rules", None),
+        ("POST", "/api/takeover", Some("{}")),
+        ("GET", "/api/proxy/current", None),
+        ("POST", "/api/proxy/restore", None),
+        ("GET", "/api/discovery", None),
+        ("GET", "/api/models", None),
+        ("POST", "/api/providers/p1/test", Some("{}")),
+        ("PUT", "/api/providers/p1/key", Some(r#"{"key":"sk"}"#)),
+        ("GET", "/api/launch", None),
+        ("GET", "/api/recovery", None),
+        (
+            "PATCH",
+            "/api/ingress/system_proxy",
+            Some(r#"{"enabled":true}"#),
+        ),
+        ("POST", "/api/onboarding/backup", None),
+        ("POST", "/api/gateway/test-request", Some("{}")),
+    ];
+    for (method, path, body) in cases {
+        let response =
+            http_request(running.port(), method, path, Some(running.token()), body).await;
+        assert_eq!(response.status, 501, "{method} {path}: {}", response.body);
+        assert_eq!(response.header("X-QioQio-Contract"), Some("1"));
+        let body = response.json();
+        assert_eq!(body["error"], "not_implemented", "{method} {path}");
+        assert_eq!(body["contractVersion"], 1, "{method} {path}");
+        assert!(body["detail"].is_string(), "{method} {path}");
+    }
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn unknown_route_is_404_envelope() {
+    let running = boot("notfound").await;
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/definitely-not-a-route",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 404);
+    let body = response.json();
+    assert_eq!(body["error"], "not_found");
+    assert_eq!(body["contractVersion"], 1);
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn requests_usage_providers_and_policy_shapes() {
+    let running = boot("views").await;
+    let runtime: &std::sync::Arc<DaemonRuntime> = &running.runtime.0;
+
+    // 注入一条 FlowRecord（与 MITM FlowSink 同一管线）。
+    let bridge = runtime.flow_bridge();
+    let record = qioqio_gateway::flow::FlowRecord {
+        connection_id: "conn-it-1".into(),
+        listener: "mitm",
+        endpoint_id: "ep-anthropic".into(),
+        adapter: "anthropic_messages".into(),
+        decision: "route".into(),
+        reason: "rule:it".into(),
+        method: "POST".into(),
+        host: "api.anthropic.com".into(),
+        port: 443,
+        path: "/v1/messages".into(),
+        app: "claude".into(),
+        session_id: String::new(),
+        original_model: "claude-x".into(),
+        actual_model: "mock-strong".into(),
+        model_source: "rule".into(),
+        provider: "mock".into(),
+        fallback: None,
+        request_modified: true,
+        status: 200,
+        streaming: false,
+        ttft_ms: Some(42),
+        first_event_ms: None,
+        duration_ms: 800,
+        bytes_to_upstream: 100,
+        bytes_to_client: 500,
+        usage: Some(qioqio_contract::Usage::counts(
+            11,
+            7,
+            3,
+            qioqio_contract::UsageQuality::Upstream,
+        )),
+        outcome: qioqio_gateway::flow::FlowOutcome::Completed,
+        detail: String::new(),
+    };
+    qioqio_gateway::flow::FlowSink::record(&bridge, record);
+
+    // /api/requests。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/requests?limit=10",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    let body = response.json();
+    assert_eq!(body["contractVersion"], 1);
+    assert_eq!(body["requests"].as_array().unwrap().len(), 1);
+    let log = &body["requests"][0];
+    assert_eq!(log["endpointId"], "ep-anthropic");
+    assert_eq!(log["strategy"], "route");
+    assert_eq!(log["status"], "ok");
+    assert_eq!(log["provider"], "mock");
+    assert_eq!(log["usage"]["tokensIn"], 11);
+    assert_eq!(log["usage"]["quality"], "upstream");
+    let request_id = log["id"].as_str().unwrap().to_string();
+    // 单条 + 404。
+    let response = http_request(
+        running.port(),
+        "GET",
+        &format!("/api/requests/{request_id}"),
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/requests/req-999",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 404);
+
+    // /api/usage。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/usage?groupBy=model",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    let body = response.json();
+    assert_eq!(body["buckets"].as_array().unwrap().len(), 1);
+    assert_eq!(body["buckets"][0]["tokensIn"], 11);
+    assert_eq!(body["buckets"][0]["requests"], 1);
+    assert!(
+        body["buckets"][0].get("costEstimate").is_none(),
+        "无价格数据 → costEstimate 缺席"
+    );
+
+    // /api/providers（无 key）。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/providers",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    let text = response.body.clone();
+    let body = response.json();
+    assert!(body["providers"].is_array());
+    assert!(
+        !text.contains("\"apiKey\""),
+        "provider 视图绝不携带 key 字段: {text}"
+    );
+
+    // /api/policy。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/policy",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    let body = response.json();
+    assert!(body["rules"].is_object());
+    assert!(body["endpoints"]["endpoints"].is_array());
+    assert!(body["providers"].is_object());
+    assert!(body["bypass"].is_object());
+
+    // /api/ingress。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/ingress",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    assert!(response.json()["ingress"].is_array());
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn dry_run_two_phase_decision() {
+    let running = boot("dryrun").await;
+    let input = json!({
+        "host": "api.anthropic.com",
+        "port": 443,
+        "path": "/v1/messages",
+        "method": "POST",
+        "ingressMode": "system_proxy"
+    });
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/rules/dry-run",
+        Some(running.token()),
+        Some(&input.to_string()),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["contractVersion"], 1);
+    assert_eq!(body["phase"], "request");
+    assert!(body["phases"]["pre_tls"].is_object());
+    assert_eq!(body["phases"]["pre_tls"]["phase"], "pre_tls");
+    // 内置 endpoint → gateway 侧决策（keep 默认）。
+    assert_eq!(body["phases"]["pre_tls"]["decision"], "keep");
+    assert_eq!(body["decision"], "keep");
+    assert!(body["trace"].is_array());
+    // 未知 endpoint → passthrough。
+    let unknown =
+        json!({"host": "nowhere.example.invalid", "port": 443, "ingressMode": "system_proxy"});
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/rules/dry-run",
+        Some(running.token()),
+        Some(&unknown.to_string()),
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.json()["decision"], "passthrough");
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn diagnostics_checks_report_real_results() {
+    let running = boot("diag").await;
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/diagnostics/checks",
+        Some(running.token()),
+        Some(&json!({"checks": ["ports", "config_file", "ca"]}).to_string()),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    let ids: Vec<&str> = results.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&"ports"));
+    assert!(ids.contains(&"config_file"));
+    assert!(ids.contains(&"ca"));
+    for result in results {
+        assert_eq!(result["ok"], true, "check {}: {}", result["id"], result);
+    }
+    // 未知 check id → 如实 warn，不是假 ok。
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/diagnostics/checks",
+        Some(running.token()),
+        Some(&json!({"checks": ["made-up-check"]}).to_string()),
+    )
+    .await;
+    let body = response.json();
+    assert_eq!(body["results"][0]["ok"], false);
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn sse_streams_replay_and_heartbeat() {
+    let running = boot("sse").await;
+    let runtime: &std::sync::Arc<DaemonRuntime> = &running.runtime.0;
+
+    // 1. 无 Last-Event-ID：从当前 seq 开始，只收后续事件 + 心跳。
+    let mut stream = sse_connect(running.port(), running.token(), None).await;
+    // 等订阅者就绪（handler task 建立 broadcast 订阅）。
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    runtime.publish_health_event("manual-test-event");
+    let frame = stream.read_frame().await;
+    assert!(frame.contains("event: runtime"), "frame prefix: {frame}");
+    assert!(frame.contains("id: evt-"), "frame id: {frame}");
+    assert!(
+        frame.contains("manual-test-event"),
+        "live event delivered: {frame}"
+    );
+    // 心跳（300ms 注入窗口）。
+    let heartbeat = stream.read_frame().await;
+    assert_eq!(
+        heartbeat.trim(),
+        ": ping",
+        "heartbeat comment frame: {heartbeat}"
+    );
+    drop(stream);
+
+    // 2. Last-Event-ID 续传：回放 ring 中 evt-0 之后的事件。
+    let mut replay = sse_connect(running.port(), running.token(), Some("evt-0")).await;
+    let first = replay.read_frame().await;
+    assert!(
+        first.contains("id: evt-1"),
+        "replay starts at evt-1: {first}"
+    );
+    drop(replay);
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn shutdown_endpoint_responds_202_then_exits_gracefully() {
+    let running = boot("shutdown").await;
+    // 等待 listener 就绪。
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let response = http_request(
+        running.port(),
+        "POST",
+        "/api/shutdown",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 202, "{}", response.body);
+    assert_eq!(response.json()["status"], "shutting_down");
+    // shutdown handler 自身触发 request_shutdown → 主循环退出。
+    let code = tokio::time::timeout(Duration::from_secs(10), running.join)
+        .await
+        .expect("graceful shutdown within 10s")
+        .expect("join")
+        .expect("run ok");
+    assert_eq!(code, 0, "graceful exit code 0");
+    cleanup(&running.home);
+}
+
+#[tokio::test]
+async fn graceful_request_shutdown_returns_zero() {
+    let running = boot("graceful").await;
+    // SIGTERM 等价路径：request_shutdown（真实信号由 spawn_binary.rs 覆盖）。
+    running.runtime.0.request_shutdown();
+    let code = tokio::time::timeout(Duration::from_secs(10), running.join)
+        .await
+        .expect("graceful within 10s")
+        .expect("join")
+        .expect("run");
+    assert_eq!(code, 0);
+    cleanup(&running.home);
+}
+
+#[tokio::test]
+async fn single_instance_lock_rejects_second_runtime() {
+    let home = temp_home("single");
+    let started = qioqio_daemon::start_runtime(support::test_options(&home))
+        .await
+        .expect("daemon start");
+    let runtime = ArcRuntime(started.runtime);
+    tokio::spawn(async {
+        // 不进入主循环也可以；锁已由 start_runtime 获取。
+    });
+    // 同一 home 再起一个 → InstanceHeld。
+    let second = qioqio_daemon::start_runtime(support::test_options(&home)).await;
+    match second {
+        Err(qioqio_daemon::DaemonError::InstanceHeld { pid }) => {
+            assert_eq!(pid, std::process::id());
+        }
+        Err(err) => panic!("expected InstanceHeld, got {err}"),
+        Ok(_) => panic!("second runtime on same home must be rejected"),
+    }
+    runtime.0.request_shutdown();
+    cleanup(&home);
+}
+
+/// SIGTERM 风格：直接验证 request_shutdown 后 run loop 退出码 0（真实信号
+/// 由 spawn_binary.rs 的进程级测试覆盖）。
+#[tokio::test]
+async fn resolved_ports_written_to_runtime_ports_file() {
+    let running = boot("portsfile").await;
+    let text =
+        std::fs::read_to_string(running.home.join("runtime/router/state/runtime-ports.json"))
+            .unwrap();
+    let ports: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(ports["control"], running.ports.control as u64);
+    assert_eq!(ports["frontend"], running.ports.frontend as u64);
+    assert_eq!(ports["mitm"], running.ports.mitm as u64);
+    let state_file = running.home.join("runtime/router/state/daemon-state.json");
+    let state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(state["pid"], u64::from(std::process::id()));
+    assert_eq!(state["phase"], "services_only");
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+/// ResolvedPorts re-export 形状检查（daemon crate 公共 API 稳定面）。
+#[test]
+fn resolved_ports_shape_is_public() {
+    let ports = ResolvedPorts::default();
+    assert_eq!(ports.control, 0);
+}

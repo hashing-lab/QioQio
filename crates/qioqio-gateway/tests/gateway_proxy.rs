@@ -1,0 +1,860 @@
+//! qioqio-gateway loopback 集成测试（无公网依赖）。
+//!
+//! 覆盖面（对应阶段任务清单）：
+//! 1. absolute-form HTTP/1.1 代理（origin-form 400、Host 合成、大 body、流式）
+//! 2. HTTPS CONNECT（未知 endpoint raw tunnel、已知 endpoint → MITM 链路、
+//!    MITM down → known 502 fail-closed）
+//! 3. TLS MITM（测试 CA、SAN=host、ALPN http/1.1 与 h2、明文 entry）
+//! 4. pre-TLS policy 接线（global bypass 压过 known endpoint）
+//! 5. body limit（413）
+//! 6. 客户端取消/断流（前端继续服务新连接）
+//! 7. 内部 token 拒绝（403）、会话凭据拒绝（407）、防代理环 403
+//! 8. 端口校验（listen==mitm、upstream 撞服务端口、auto upstream 拒绝）
+
+mod support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use qioqio_contract::AttributionConfidence;
+use qioqio_gateway::events::CaptureSink;
+use qioqio_gateway::{
+    FixedIdentityResolver, FrontendDeps, FrontendServer, GatewayConfig, GatewayError, Limits,
+    MitmDeps, MitmServer, PolicyPlane, UpstreamRoute,
+};
+use qioqio_policy::{AppIdentity, BypassConfig, EndpointRegistry, OrderedRuleStore};
+use support::{
+    TestEcosystem, http_get_via_mitm, https_get_with_alpn, raw_http, target_port_of, test_config,
+    wait_for_event, wait_for_event_matching,
+};
+
+async fn spawn_ecosystem(
+    sink: Arc<CaptureSink>,
+    overrides: impl FnOnce(&mut GatewayConfig),
+) -> TestEcosystem {
+    spawn_ecosystem_with_bypass(sink, overrides, BypassConfig::empty()).await
+}
+
+async fn spawn_ecosystem_with_bypass(
+    sink: Arc<CaptureSink>,
+    overrides: impl FnOnce(&mut GatewayConfig),
+    bypass: BypassConfig,
+) -> TestEcosystem {
+    let mut config = test_config();
+    overrides(&mut config);
+    TestEcosystem::spawn(sink, config, bypass).await
+}
+
+fn frontend_deps(sink: Arc<CaptureSink>, policy: Arc<PolicyPlane>) -> Arc<FrontendDeps> {
+    Arc::new(FrontendDeps {
+        policy,
+        sink,
+        resolver: Arc::new(FixedIdentityResolver::new(known_identity())),
+    })
+}
+
+fn known_identity() -> AppIdentity {
+    AppIdentity {
+        name: "test-agent".to_string(),
+        executable: "/usr/local/bin/test-agent".to_string(),
+        pid: Some(4242),
+        source: qioqio_contract::AttributionSource::CliWrapper,
+        confidence: AttributionConfidence::Authoritative,
+        ..AppIdentity::default()
+    }
+}
+
+// ---------------------------------------------------------------------
+// 1. absolute-form HTTP/1.1
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn absolute_form_http_unknown_endpoint_forwarded_raw() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(Arc::clone(&sink), |_| {}).await;
+    let origin_port = target_port_of(&eco, "origin_plain");
+
+    let (status, body, headers) = raw_http(
+        eco.frontend_port(),
+        &format!(
+            "GET http://127.0.0.1:{origin_port}/echo?q=1 HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "status line/body: {body}");
+    assert!(
+        body.contains("echo"),
+        "origin echo must pass through: {body}"
+    );
+    // 事件链：decision(passthrough) + connection.closed。
+    let decisions: Vec<_> = sink
+        .snapshot()
+        .into_iter()
+        .filter(|(name, _)| name == "decision")
+        .collect();
+    assert!(
+        decisions
+            .iter()
+            .any(|(_, fields)| fields["decision"] == "passthrough" && fields["phase"] == "request"),
+        "request-phase passthrough decision expected: {decisions:?}"
+    );
+    assert!(
+        wait_for_event(&sink, "connection.closed", Duration::from_secs(2)).await,
+        "events={:?}",
+        sink.snapshot()
+    );
+    let _ = headers;
+}
+
+#[tokio::test]
+async fn origin_form_request_is_rejected_400() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(sink, |_| {}).await;
+    let origin_port = target_port_of(&eco, "origin_plain");
+    let (status, body, _) = raw_http(
+        eco.frontend_port(),
+        &format!(
+            "GET /echo HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "origin-form must be rejected (absolute-form only)"
+    );
+    assert!(body.contains("absolute-form"), "{body}");
+}
+
+#[tokio::test]
+async fn large_body_round_trip_within_limit() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(sink, |_| {}).await;
+    let origin_port = target_port_of(&eco, "origin_plain");
+    let payload = "x".repeat(512 * 1024);
+    let (status, body, _) = raw_http(
+        eco.frontend_port(),
+        &format!(
+            "POST http://127.0.0.1:{origin_port}/echo HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        ),
+    )
+    .await;
+    assert_eq!(status, 200);
+    // origin 回显收到的 body 长度：512KiB 全量到达 = round-trip。
+    assert!(
+        body.contains("body_len=524288"),
+        "512KiB body must round-trip: {body}"
+    );
+}
+
+#[tokio::test]
+async fn sse_streaming_is_not_buffered() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(sink, |_| {}).await;
+    let origin_port = target_port_of(&eco, "origin_plain");
+    let (status, first_chunk_delay_ms, total_delay_ms) = support::sse_first_chunk_timing(
+        eco.frontend_port(),
+        &format!("http://127.0.0.1:{origin_port}/sse"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        first_chunk_delay_ms + 150 < total_delay_ms,
+        "first chunk ({first_chunk_delay_ms}ms) must arrive well before stream end ({total_delay_ms}ms)"
+    );
+}
+
+#[tokio::test]
+async fn request_over_body_limit_is_413() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(Arc::clone(&sink), |config| {
+        config.limits = Limits {
+            max_request_body_bytes: 1024,
+        };
+    })
+    .await;
+    let origin_port = target_port_of(&eco, "origin_plain");
+    let payload = "y".repeat(4096);
+    let (status, body, _) = raw_http(
+        eco.frontend_port(),
+        &format!(
+            "POST http://127.0.0.1:{origin_port}/echo HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        ),
+    )
+    .await;
+    assert_eq!(status, 413, "over-limit body must be rejected: {body}");
+    assert!(body.contains("exceeds configured limit"), "{body}");
+}
+
+// ---------------------------------------------------------------------
+// 2. CONNECT / raw tunnel
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn connect_unknown_endpoint_raw_tunnel_relay_bytes() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(Arc::clone(&sink), |_| {}).await;
+    // TLS 直连 origin（不经过 MITM）拿到基准响应。
+    let origin_port = target_port_of(&eco, "origin_tls");
+    // 经 frontend 的 CONNECT 隧道做同样请求：响应字节必须一致（无 MITM）。
+    let ca_cert = eco.ca_cert_der();
+    let (status, body) = https_get_with_alpn(
+        eco.frontend_port(),
+        "127.0.0.1",
+        origin_port,
+        "/echo",
+        &[],
+        &ca_cert,
+        b"http/1.1",
+    )
+    .await;
+    assert_eq!(status, 200, "raw tunnel must not MITM: {body}");
+    assert!(body.contains("origin-echo"), "{body}");
+    // pre-TLS 决策为 passthrough。
+    let events = sink.snapshot();
+    assert!(
+        events.iter().any(|(name, fields)| name == "decision"
+            && fields["phase"] == "pre_tls"
+            && fields["decision"] == "passthrough"),
+        "pre_tls passthrough expected: {events:?}"
+    );
+    let counted = wait_for_event_matching(
+        &sink,
+        |name, fields| {
+            name == "connection.closed"
+                && fields["bytes_to_upstream"].as_u64().unwrap_or(0) > 0
+                && fields["bytes_to_client"].as_u64().unwrap_or(0) > 0
+        },
+        Duration::from_secs(3),
+    )
+    .await;
+    assert!(
+        counted,
+        "tunnel close + byte counts must be recorded: {:?}",
+        sink.snapshot()
+    );
+}
+
+#[tokio::test]
+async fn connect_known_endpoint_goes_through_mitm_with_tls() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(Arc::clone(&sink), |_| {}).await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    // 信任网关 CA 的客户端 → leaf 证书由网关动态签发，请求成功终止于 MITM。
+    // 伪造的内部头在 TLS 内部注入，转发 origin 前必须被剥离。
+    let (status, body) = https_get_with_alpn(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[
+            ("x-agent-router-token", "spoofed"),
+            ("x-mock-protocol", "spoofed"),
+        ],
+        &ca_cert,
+        b"http/1.1",
+    )
+    .await;
+    assert_eq!(status, 200, "MITM'd request must succeed: {body}");
+    assert!(body.contains("tls-origin-echo"), "{body}");
+    // origin 侧确认：请求头里没有伪造的内部头。
+    let seen_headers = eco.origin_seen_headers();
+    let seen = seen_headers.lock().unwrap().join("\n");
+    assert!(
+        !seen.contains("x-agent-router-token"),
+        "internal headers must be stripped before origin: {seen}"
+    );
+    assert!(!seen.contains("x-mock-protocol"), "{seen}");
+
+    // 事件链：pre_tls keep/route → MITM request 阶段 decision(listener=mitm)。
+    let identity_reached = wait_for_event_matching(
+        &sink,
+        |name, fields| {
+            name == "decision"
+                && fields["listener"] == "mitm"
+                && fields["app"] == "test-agent"
+                && fields["confidence"] == "authoritative"
+        },
+        Duration::from_secs(3),
+    )
+    .await;
+    let events = sink.snapshot();
+    assert!(
+        events.iter().any(|(name, fields)| name == "decision"
+            && fields["phase"] == "pre_tls"
+            && fields["decision"] == "gateway"),
+        "pre_tls gateway decision expected: {events:?}"
+    );
+    assert!(
+        identity_reached,
+        "identity payload must reach the mitm listener: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn connect_global_bypass_overrides_known_endpoint() {
+    let sink = Arc::new(CaptureSink::default());
+    // global bypass 声明 known host → bypass 必须压过 endpoint keep（pre-TLS）。
+    let bypass = BypassConfig::from_json(
+        &serde_json::json!({"global_bypass_hosts": ["localhost"]}),
+        None,
+    )
+    .unwrap();
+    let eco = spawn_ecosystem_with_bypass(Arc::clone(&sink), |_| {}, bypass).await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+    let (status, body) = https_get_with_alpn(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[],
+        &ca_cert,
+        b"http/1.1",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(body.contains("tls-origin-echo"), "{body}");
+    let events = sink.snapshot();
+    assert!(
+        events.iter().any(|(name, fields)| name == "decision"
+            && fields["phase"] == "pre_tls"
+            && fields["reason"] == "global_bypass"),
+        "global bypass must win pre-TLS: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|(name, fields)| name == "decision" && fields["listener"] == "mitm"),
+        "bypassed host must never reach the mitm listener: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn connect_with_mitm_down_fails_closed_502() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = TestEcosystem::spawn_frontend_only(
+        sink,
+        {
+            let mut config = test_config();
+            // frontend 指向一个不存在的 MITM 端口。
+            config.mitm_port = 59999;
+            config
+        },
+        BypassConfig::empty(),
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+    let (status, body) = https_get_with_alpn(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[],
+        &ca_cert,
+        b"http/1.1",
+    )
+    .await;
+    assert_eq!(
+        status, 502,
+        "known endpoint with mitm down must fail closed: {body}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// 3. MITM listener 自身
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn mitm_rejects_missing_internal_token_403() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(Arc::clone(&sink), |_| {}).await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let mitm_port = eco.mitm_port();
+
+    // 直接连 MITM（不带 token）。
+    let (status, body) = https_get_with_alpn(
+        mitm_port,
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[],
+        &eco.ca_cert_der(),
+        b"http/1.1",
+    )
+    .await;
+    assert_eq!(status, 403, "missing token must be rejected: {body}");
+    assert!(wait_for_event(&sink, "internal_connect_rejected", Duration::from_secs(2)).await);
+}
+
+#[tokio::test]
+async fn mitm_rejects_wrong_internal_token_403() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(Arc::clone(&sink), |_| {}).await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+
+    // 带 CONNECT + 错误 token。
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", eco.mitm_port()))
+        .await
+        .unwrap();
+    let request = format!(
+        "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\nX-Agent-Router-Token: wrong-token\r\n\r\n",
+        eco.known_host(),
+        origin_port,
+        eco.known_host(),
+        origin_port
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).to_string();
+    assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+    assert!(!text.contains("internal_connect_rejected"));
+    drop(stream);
+
+    // 事件确认 invalid token 原因。
+    let events = sink.snapshot();
+    assert!(
+        events
+            .iter()
+            .any(|(name, fields)| name == "internal_connect_rejected"
+                && fields["reason"] == "invalid_internal_token"),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn mitm_h2_alpn_end_to_end() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(Arc::clone(&sink), |_| {}).await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    // 客户端只声明 h2 → MITM 协商 h2（hyper h2 处理），请求翻译为 h1 上游。
+    let (status, body) = https_get_with_alpn(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[],
+        &ca_cert,
+        b"h2",
+    )
+    .await;
+    assert_eq!(status, 200, "h2 through MITM must work: {body}");
+    assert!(body.contains("tls-origin-echo"), "{body}");
+
+    // MITM 侧决策事件带 alpn=h2（connection.closed）。
+    let found = wait_for_event_matching(
+        &sink,
+        |name, fields| {
+            name == "connection.closed" && fields["role"] == "mitm" && fields["alpn"] == "h2"
+        },
+        Duration::from_secs(3),
+    )
+    .await;
+    assert!(
+        found,
+        "mitm h2 session must be recorded: {:?}",
+        sink.snapshot()
+    );
+}
+
+#[tokio::test]
+async fn mitm_plain_entry_forwards_known_http_endpoint() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(Arc::clone(&sink), |_| {}).await;
+    let origin_port = target_port_of(&eco, "origin_plain");
+
+    let (status, body) = http_get_via_mitm(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+    )
+    .await;
+    assert_eq!(status, 200, "plain known endpoint via MITM: {body}");
+    assert!(body.contains("origin-echo"), "{body}");
+    // 明文 entry 也要有 token 门禁已过的记录（无 internal_connect_rejected）。
+    let events = sink.snapshot();
+    assert!(
+        !events
+            .iter()
+            .any(|(name, _)| name == "internal_connect_rejected"),
+        "frontend-supplied token must pass: {events:?}"
+    );
+    assert!(
+        wait_for_event_matching(
+            &sink,
+            |name, fields| { name == "decision" && fields["listener"] == "mitm" },
+            Duration::from_secs(2)
+        )
+        .await,
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn websocket_upgrade_to_known_endpoint_is_501_with_event() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(Arc::clone(&sink), |_| {}).await;
+    let origin_port = target_port_of(&eco, "origin_plain");
+    let (status, body, _) = raw_http(
+        eco.frontend_port(),
+        &format!(
+            "GET http://{}:{}/v1/realtime HTTP/1.1\r\nHost: {}:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\n\r\n",
+            eco.known_host(),
+            origin_port,
+            eco.known_host(),
+            origin_port
+        ),
+    )
+    .await;
+    assert_eq!(
+        status, 501,
+        "plain-WS through MITM must be explicit: {body}"
+    );
+    assert!(sink.contains("websocket_not_supported"));
+}
+
+// ---------------------------------------------------------------------
+// 4. 防代理环 / 会话凭据 / 取消
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn proxy_loop_target_connect_is_403() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(Arc::clone(&sink), |_| {}).await;
+    let mitm_port = eco.mitm_port();
+    // CONNECT 指向自身 frontend 端口 → 403。
+    let (status, body, _) = raw_http(
+        eco.frontend_port(),
+        &format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            eco.frontend_port(),
+            eco.frontend_port()
+        ),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(sink.contains("proxy_loop_blocked"));
+    // CONNECT 指向 MITM 端口同样拒绝（防止把 18081 当开放代理用）。
+    let (status, body, _) = raw_http(
+        eco.frontend_port(),
+        &format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            mitm_port, mitm_port
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        403,
+        "status={status} body={body} mitm={mitm_port} events={:?}",
+        sink.snapshot()
+    );
+}
+
+#[tokio::test]
+async fn wrong_session_credential_is_407() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(Arc::clone(&sink), |config| {
+        config.session_secret = Some("launch-secret".to_string());
+    })
+    .await;
+    let origin_port = target_port_of(&eco, "origin_plain");
+    let (status, body, _) = raw_http(
+        eco.frontend_port(),
+        &format!(
+            "GET http://127.0.0.1:{origin_port}/echo HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Authorization: Bearer wrong\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status, 407, "{body}");
+    assert!(sink.contains("session_auth_rejected"));
+}
+
+#[tokio::test]
+async fn correct_session_credential_is_accepted() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(Arc::clone(&sink), |config| {
+        config.session_secret = Some("launch-secret".to_string());
+    })
+    .await;
+    let origin_port = target_port_of(&eco, "origin_plain");
+    let (status, body, _) = raw_http(
+        eco.frontend_port(),
+        &format!(
+            "GET http://127.0.0.1:{origin_port}/echo HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Authorization: Bearer launch-secret\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+async fn client_cancellation_keeps_frontend_serving() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(Arc::clone(&sink), |_| {}).await;
+    let origin_port = target_port_of(&eco, "origin_plain");
+
+    // CONNECT 隧道内发起 SSE 请求，读到首 chunk 后突然断开。
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", eco.frontend_port()))
+        .await
+        .unwrap();
+    let connect_request = format!(
+        "CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+    );
+    stream.write_all(connect_request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream.read(&mut byte).await.unwrap();
+        assert!(n > 0, "CONNECT head eof");
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"));
+    let inner =
+        format!("GET /sse HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(inner.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 128];
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
+    // 读到首 chunk 后突然断开（取消）。
+    drop(stream);
+
+    // 前端必须继续服务新连接。
+    let (status, body, _) = raw_http(
+        eco.frontend_port(),
+        &format!(
+            "GET http://127.0.0.1:{origin_port}/echo HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "frontend must survive client cancellation: {body}"
+    );
+    assert!(
+        wait_for_event_matching(
+            &sink,
+            |name, fields| { name == "connection.closed" && fields["reason"] == "raw_relay_done" },
+            Duration::from_secs(3)
+        )
+        .await,
+        "events={:?}",
+        sink.snapshot()
+    );
+}
+
+#[tokio::test]
+async fn dead_origin_is_502() {
+    let sink = Arc::new(CaptureSink::default());
+    let eco = spawn_ecosystem(sink, |_| {}).await;
+    // 注册表 host 指向未监听端口（origin_plain 特例：用占位死端口）。
+    let (status, body, _) = raw_http(
+        eco.frontend_port(),
+        "GET http://127.0.0.1:59998/echo HTTP/1.1\r\nHost: 127.0.0.1:59998\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 502, "{body}");
+    assert!(body.contains("upstream unavailable"), "{body}");
+}
+
+// ---------------------------------------------------------------------
+// 5. 配置校验（防环 / token / upstream）
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn config_rejects_listen_equals_mitm() {
+    let mut config = test_config();
+    config.frontend_port = 18080;
+    config.mitm_port = 18080;
+    let err = FrontendServer::bind(
+        Arc::new(config),
+        frontend_deps(Arc::new(CaptureSink::default()), policy_plane_builtin()),
+    )
+    .await;
+    match err {
+        Err(GatewayError::Config(violations)) => assert!(
+            violations.iter().any(|v| v.code == "port_conflict"),
+            "{violations:?}"
+        ),
+        Err(other) => panic!("wrong error: {other}"),
+        Ok(_) => panic!("listen==mitm must be rejected"),
+    }
+}
+
+#[tokio::test]
+async fn config_rejects_upstream_hitting_service_port() {
+    let mut config = test_config();
+    config.frontend_port = 18080;
+    config.mitm_port = 18081;
+    config.upstream = UpstreamRoute::Http {
+        host: "127.0.0.1".to_string(),
+        port: 18080,
+    };
+    let err = FrontendServer::bind(
+        Arc::new(config),
+        frontend_deps(Arc::new(CaptureSink::default()), policy_plane_builtin()),
+    )
+    .await;
+    match err {
+        Err(GatewayError::Config(violations)) => assert!(
+            violations.iter().any(|v| v.code == "upstream_conflict"),
+            "{violations:?}"
+        ),
+        Err(other) => panic!("wrong error: {other}"),
+        Ok(_) => panic!("upstream hitting service port must be rejected"),
+    }
+}
+
+#[tokio::test]
+async fn config_rejects_empty_internal_token() {
+    let mut config = test_config();
+    config.internal_token = String::new();
+    let err = MitmServer::bind(
+        Arc::new(config),
+        Arc::new(MitmDeps {
+            policy: policy_plane_builtin(),
+            sink: Arc::new(CaptureSink::default()),
+            ca: Arc::new(qioqio_gateway::tls::LeafCertAuthority::generate().unwrap()),
+            upstream: Arc::new(qioqio_gateway::upstream::UpstreamConnector::new(
+                UpstreamRoute::Direct,
+                Duration::from_secs(5),
+            )),
+            upstream_tls: Arc::new(qioqio_gateway::tls::UpstreamTls::new(&[]).unwrap()),
+            llm: None,
+            flow: None,
+        }),
+    )
+    .await;
+    match err {
+        Err(GatewayError::Config(violations)) => assert!(
+            violations
+                .iter()
+                .any(|v| v.code == "internal_token_missing"),
+            "{violations:?}"
+        ),
+        Err(other) => panic!("wrong error: {other}"),
+        Ok(_) => panic!("empty internal token must be rejected"),
+    }
+}
+
+#[tokio::test]
+async fn raw_tunnel_routes_through_explicit_upstream_proxy() {
+    let sink = Arc::new(CaptureSink::default());
+
+    // 假上游代理：记录 CONNECT 目标并回 200。
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let seen_targets: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let seen_targets = Arc::clone(&seen_targets);
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen_targets);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some(target) = request
+                        .strip_prefix("CONNECT ")
+                        .and_then(|rest| rest.split(' ').next())
+                    {
+                        seen.lock().unwrap().push(target.to_string());
+                    }
+                    use tokio::io::AsyncWriteExt;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await;
+                    // 隧道内回显一小段数据，证明双向往来。
+                    let mut echo_buf = vec![0u8; 256];
+                    if let Ok(Ok(n)) =
+                        tokio::time::timeout(Duration::from_secs(2), sock.read(&mut echo_buf)).await
+                    {
+                        let _ = sock.write_all(&echo_buf[..n]).await;
+                    }
+                });
+            }
+        });
+    }
+
+    let eco = spawn_ecosystem(Arc::clone(&sink), |config| {
+        config.upstream = UpstreamRoute::Http {
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+        };
+    })
+    .await;
+    let origin_port = target_port_of(&eco, "origin_plain");
+
+    // CONNECT 未知 endpoint → 经显式上游代理的隧道。
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", eco.frontend_port()))
+        .await
+        .unwrap();
+    let request = format!(
+        "CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream.read(&mut byte).await.unwrap();
+        assert!(n > 0);
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"),
+        "tunnel established via upstream proxy: {}",
+        String::from_utf8_lossy(&head)
+    );
+    // 隧道内写数据 → 假代理回显 → 数据经 proxy 双向流动。
+    stream.write_all(b"via-proxy").await.unwrap();
+    let mut echo = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut echo)).await;
+    assert!(
+        String::from_utf8_lossy(&echo).contains("via-proxy"),
+        "echo through proxy tunnel: {}",
+        String::from_utf8_lossy(&echo)
+    );
+    let targets = seen_targets.lock().unwrap();
+    assert!(
+        targets
+            .iter()
+            .any(|t| t == &format!("127.0.0.1:{origin_port}")),
+        "upstream proxy must see the CONNECT target: {targets:?}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------
+
+fn policy_plane_builtin() -> Arc<PolicyPlane> {
+    Arc::new(PolicyPlane::new(
+        BypassConfig::empty(),
+        OrderedRuleStore::new(),
+        EndpointRegistry::builtin(),
+    ))
+}

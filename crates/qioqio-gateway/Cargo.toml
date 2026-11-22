@@ -3,10 +3,37 @@ name = "qioqio-gateway"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-description = "本地网关：路由、上游管理、协议适配"
+description = "本地代理网关：Frontend/内部 MITM、pre-TLS 策略接线、TLS MITM 与上游转发"
 
 [dependencies]
-qioqio-core.workspace = true
+qioqio-contract.workspace = true
+qioqio-policy.workspace = true
+qioqio-platform.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# RFC6455 Sec-WebSocket-Accept（SHA-1(base64)；workspace 已有 qioqio-policy 依赖）
+sha1.workspace = true
+# HTTP 协议层：hyper 1.x（server http1(+http2 ALPN) / client http1；不做自研协议）
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2"] }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+serde.workspace = true
+bytes = "1"
+# TLS：rustls(ring) + tokio-rustls；rcgen 动态签发 leaf 证书。
+# 不引入 mitmproxy 系 crate（stage-9 计划 §6：保持构建/审计面最小）。
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = { version = "1", features = ["std"] }
+rcgen = { version = "0.14.2", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
+# Frontend→MITM 身份 payload（b64url JSON，archive snake_case 键名兼容）与会话凭据解码
+base64 = "0.23"
+uuid = { version = "1", features = ["v4"] }
+# leaf 证书有效期（rcgen 依赖 time；0.3.5x 起无 feature 门控，now-1d → +398d）
+time = "0.3"
 
 [lints]
 workspace = true

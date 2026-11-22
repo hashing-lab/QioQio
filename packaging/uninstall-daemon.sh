@@ -1,111 +1,201 @@
 #!/usr/bin/env bash
-# 卸载 QioQio Daemon（阶段 8 C 节）。
+# 卸载 QioQio Daemon（Rust 原生 binary；Stage 9 Rust 迁移版）。
 #
 # 固定顺序（顺序即安全）：
-#   1. 恢复系统代理（daemon 在跑走 Control API；没在跑走 CLI/journal 恢复）
+#   1. 系统代理恢复门（先于一切删除动作）：
+#      a) scutil --proxy 检查是否有启用的 HTTP/HTTPS/SOCKS 代理指向 127.0.0.1
+#         的 QioQio 契约端口（18080/18081/18082）；只看元数据，不读任何秘密；
+#      b) 若指向本应用且 daemon 可达 → POST /api/shutdown 优雅停止
+#         （daemon 停止路径自带恢复；本阶段 daemon services-only，通常无接管）；
+#      c) 复查 scutil 仍指向本应用 → **中止卸载（exit 3），一个文件都不删**；
+#      d) <state>/recovery.json 处于非终态 phase（prepared|applied|active|
+#         stopping）或不可解析 → 同样中止（恢复只能由 daemon 启动路径完成）。
 #   2. 卸载 LaunchAgent（只删归属标记匹配的 ours plist）
-#   3. 移除 shell PATH block（只删 marker 定界的本应用块；块内容被外部改过
-#      → 先提示，绝不强制覆盖，除非对单个文件显式 --force）
-#   4. 可选清理（全部默认不做，必须显式 flag + 确认）：
-#        --remove-shims   删本应用创建的 CLI shim（拒绝删非 QioQio 文件）
-#        --remove-ca      只删与本应用 CA 证书 SHA-1 匹配的 login-keychain 项
-#        --purge-user-config  删 ~/Library/Application Support/QioQio（用户配置）
-#        --remove-provider-keys 删 Keychain 里本应用 Provider Key 条目
+#   3. 删除 Rust daemon binary（~/.local/share/qioqio/bin/qioqio-daemon 与本
+#      安装器创建的 .bak-* / .tmp-*）
+#   4. 可选清理（全部默认不做，必须显式 flag + --apply）：
+#        --remove-shims        删 Python 归档时代遗留的 CLI shim（只删首行为
+#                              "# qioqio cli-integration shim" 的文件）与 rc 里
+#                              marker 定界的 PATH block（删除前留时间戳备份）
+#        --remove-ca           只删与本项目 CA 证书 SHA-1 匹配的 login-keychain 项
+#                              （CA 文件已丢时无法比对，宁可保留绝不盲删）
+#        --remove-provider-keys 删 Keychain 服务 QioQio.ProviderKeys 里 providers.json
+#                              列出的 provider 条目
+#        --purge-user-config   删 ~/Library/Application Support/QioQio（确认后）
 #
 # 永远不碰：用户原有证书、Clash/Mihomo 配置、其他代理软件配置、用户文件。
-# 默认无 flag = 全程 dry-run 报告。
+# 默认（无 --apply）= 全程 dry-run 报告，零写入。
+#
+# 环境变量：QIOQIO_HOME 覆盖数据目录（测试隔离用）。
+# 退出码：0 成功；1 环境错误；2 用法错误；3 安全门中止（代理未确认恢复）。
 set -euo pipefail
 
 LABEL="com.qioqio.daemon"
 LAUNCH_AGENTS="$HOME/Library/LaunchAgents"
 PLIST_OUT="$LAUNCH_AGENTS/$LABEL.plist"
 MANAGED_MARKER="installed-by=packaging/install-daemon.sh"
+SHIM_ID_LINE="# qioqio cli-integration shim"
+SHIM_MARKER_BEGIN="# >>> qioqio cli-integration >>>"
+SHIM_MARKER_END="# <<< qioqio cli-integration <<<"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DAEMON_ROOT="$REPO_ROOT/macos-agent-router-mvp"
-APP_DIR="${QIOQIO_APP_SUPPORT:-$HOME/Library/Application Support/QioQio}"
-RUNTIME_DIR="$APP_DIR/runtime"
+APP_DIR="${QIOQIO_HOME:-$HOME/Library/Application Support/QioQio}"
+STATE_DIR="$APP_DIR/runtime/router/state"
+DAEMON_DIR="${QIOQIO_DAEMON_DIR_OVERRIDE:-$HOME/.local/share/qioqio/bin}"
+# 系统代理若指向这些契约端口，视为「指向本应用」（唯一来源 qioqio-contract::ports）
+QIOQIO_PORTS="18080 18081 18082"
 
-REMOVE_SHIMS=0; REMOVE_CA=0; PURGE_CONFIG=0; REMOVE_KEYS=0; ASSUME_YES=0
-FORCE_PATH=()
+APPLY=0
+REMOVE_SHIMS=0; REMOVE_CA=0; PURGE_CONFIG=0; REMOVE_KEYS=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --apply|--yes) APPLY=1; shift ;;
     --remove-shims) REMOVE_SHIMS=1; shift ;;
     --remove-ca) REMOVE_CA=1; shift ;;
     --purge-user-config) PURGE_CONFIG=1; shift ;;
     --remove-provider-keys) REMOVE_KEYS=1; shift ;;
-    --yes) ASSUME_YES=1; shift ;;
-    --force-path) FORCE_PATH+=("all"); shift ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 warn() { echo "WARN: $*" >&2; }
-PY="python3"
 
-echo "== uninstall plan: $LABEL =="
-echo "   mode: $([[ $ASSUME_YES -eq 1 ]] && echo APPLY || echo DRY-RUN)"
-echo "   optional: shims=$REMOVE_SHIMS ca=$REMOVE_CA purgeConfig=$PURGE_CONFIG providerKeys=$REMOVE_KEYS"
-echo
+# 读取启用中的系统代理 host:port 组合（scutil 元数据，只读）。
+# 输出行形如 "HTTP 127.0.0.1:18080"。
+active_system_proxies() {
+  scutil --proxy 2>/dev/null | awk '
+    /HTTPEnable|HTTPSEnable|SOCKSEnable/ { enabled[$1] = ($3 == 1) }
+    /HTTPProxy|HTTPSProxy|SOCKSProxy/    { sub(/;/, "", $3); host[$1] = $3 }
+    /HTTPPort|HTTPSPort|SOCKSPort/       { sub(/;/, "", $3); port[$1] = $3 }
+    END {
+      for (k in enabled) {
+        if (enabled[k]) {
+          base = substr(k, 1, length(k) - length("Enable"))
+          print base, host[base "Proxy"] ":" port[base "Port"]
+        }
+      }
+    }'
+}
 
-# ---------------------------------------------------------------- 1) 恢复代理
-echo "== step 1/4: restore system proxy (before anything else) =="
-restore_via_api() {
-  # daemon 若在跑：读 0600 token 走 Control API 恢复（token 不打印、不进日志）
-  local token_file state_file port token
-  state_file="$RUNTIME_DIR/router/state/router.json"
-  token_file="$RUNTIME_DIR/router/state/control-api-token"
-  [[ -f "$state_file" ]] || return 1
-  port="$($PY -I -c "import json,sys;print(json.load(open(sys.argv[1])).get('controlPort') or 18082)" "$state_file" 2>/dev/null)" || return 1
+# 是否指向 QioQio 契约端口。
+points_at_qioqio() {
+  local line host port
+  while IFS=' ' read -r _ hp; do
+    [[ "$hp" == 127.0.0.1:* ]] || continue
+    port="${hp##*:}"
+    for p in $QIOQIO_PORTS; do
+      [[ "$port" == "$p" ]] && return 0
+    done
+  done <<< "$(active_system_proxies)"
+  return 1
+}
+
+# recovery.json 是否处于非终态/不可解析（保守：解析不了按非终态处理）。
+journal_is_open() {
+  local journal="$STATE_DIR/recovery.json"
+  [[ -f "$journal" ]] || return 1
+  local phase
+  phase="$(/usr/bin/python3 -I -c "
+import json,sys
+try:
+    doc = json.load(open(sys.argv[1]))
+    print(str(doc.get('phase', '')))
+except Exception:
+    print('__unparseable__')
+" "$journal" 2>/dev/null)"
+  case "$phase" in
+    restored|failed|external_change) return 1 ;;  # 终态：无需恢复
+    "") return 0 ;;                                # 无 phase 字段 = 保守视为打开
+    *) return 0 ;;                                 # prepared/applied/active/stopping/…
+  esac
+}
+
+# 经 live daemon 优雅停止（其停止路径自带系统代理恢复）。token 不打印。
+shutdown_via_api() {
+  local token_file="$STATE_DIR/control-api-token" port token
   [[ -f "$token_file" ]] || return 1
+  port="$(/usr/bin/python3 -I -c "
+import json,sys
+try:
+    print(json.load(open(sys.argv[1])).get('ports', {}).get('control') or 18082)
+except Exception:
+    print(18082)
+" "$APP_DIR/config.json" 2>/dev/null)" || return 1
   token="$(head -c 256 "$token_file" 2>/dev/null)" || return 1
-  $PY -I - "$port" "$token" <<'PY'
-import json, sys, urllib.request
+  /usr/bin/python3 -I - "$port" "$token" <<'PY'
+import sys, urllib.request
 port, token = sys.argv[1], sys.argv[2]
 req = urllib.request.Request(
-    f"http://127.0.0.1:{port}/api/proxy/restore",
+    f"http://127.0.0.1:{port}/api/shutdown",
     data=b"{}", method="POST",
     headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
 try:
     with urllib.request.urlopen(req, timeout=15) as resp:
-        print("restore via Control API:", resp.status)
+        print("graceful shutdown via Control API:", resp.status)
 except Exception as exc:
-    print("restore via Control API failed:", exc)
+    print("shutdown via Control API failed (daemon may be down):", exc)
     raise SystemExit(1)
 PY
 }
-restore_via_cli() {
-  # daemon 不在跑：让 CLI 按 journal 恢复（恢复失败时绝不静默）。
-  # python3 -I 忽略 PYTHONPATH，显式 sys.path 注入。
-  $PY -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from router.cli import main; sys.argv=["router.cli","restore"]; sys.exit(main())' "$DAEMON_ROOT"
-}
 
-if restore_via_api; then
-  echo "   proxy restored via live daemon"
-elif restore_via_cli; then
-  echo "   proxy restored via CLI/journal (daemon not running)"
-else
-  warn "无法确认代理已恢复（可能本来没有接管）。继续前请人工核对："
-  warn "  scutil --proxy   # 确认 HTTP/HTTPS Proxy 不指向 127.0.0.1:18080"
-  if [[ "$ASSUME_YES" -ne 1 ]]; then
-    echo "（dry-run：不因此中止）"
+echo "== uninstall plan: $LABEL (Rust daemon) =="
+echo "   mode: $([[ $APPLY -eq 1 ]] && echo APPLY || echo DRY-RUN)"
+echo "   optional: shims=$REMOVE_SHIMS ca=$REMOVE_CA providerKeys=$REMOVE_KEYS purgeConfig=$PURGE_CONFIG"
+echo "   app dir : $APP_DIR"
+echo
+
+# ------------------------------------------------ 1) 系统代理恢复门
+echo "== step 1/4: system-proxy restore gate (before any deletion) =="
+PROXY_AT_US=0
+if points_at_qioqio; then
+  PROXY_AT_US=1
+  echo "   system proxy currently points at 127.0.0.1 QioQio port(s):"
+  active_system_proxies | sed 's/^/     /'
+  if [[ "$APPLY" -eq 1 ]]; then
+    shutdown_via_api || true
+    sleep 2
+    if points_at_qioqio; then
+      echo "ABORT: after daemon shutdown the system proxy STILL points at 127.0.0.1 QioQio ports." >&2
+      echo "  恢复系统代理是删除动作的前置条件。请人工处理后再重跑：" >&2
+      echo "    scutil --proxy" >&2
+      echo "    网络设置 → 详细信息 → 代理 → 关闭指向 127.0.0.1:18080 的 HTTP/HTTPS/SOCKS 代理" >&2
+      echo "  （本脚本绝不直接替你改写系统代理：那是 crash-recovery 之外唯一允许的" >&2
+      echo "    写系统代理路径，必须由人工确认后执行。）" >&2
+      exit 3
+    fi
+    echo "   proxy no longer points at QioQio (gate passed)"
   else
-    read -r -p "已人工确认系统代理不再指向 QioQio？输入 yes 继续: " answer
-    [[ "$answer" == "yes" ]] || die "aborted at proxy-restore gate"
+    echo "   dry-run: would POST /api/shutdown then re-verify; still-pointing → abort"
   fi
+else
+  echo "   no enabled system proxy points at QioQio ports ($QIOQIO_PORTS) — gate passed"
+fi
+
+if journal_is_open; then
+  echo "   recovery journal open at: $STATE_DIR/recovery.json" >&2
+  if [[ "$APPLY" -eq 1 ]]; then
+    echo "ABORT: journal is in a non-terminal phase; restore must run through the daemon" >&2
+    echo "  first (daemon 启动路径 NET-3 先恢复再服务)。操作：" >&2
+    echo "    launchctl kickstart -k gui/\$(id -u)/$LABEL   # 让 daemon 恢复后再优雅停止" >&2
+    echo "  恢复完成后（phase=restored）再重跑本脚本。" >&2
+    exit 3
+  fi
+  echo "   dry-run: would ABORT (journal open; restore first via daemon restart)"
+else
+  echo "   recovery journal: terminal or absent — ok"
 fi
 
 # ------------------------------------------------------- 2) LaunchAgent 移除
 echo "== step 2/4: LaunchAgent =="
 if [[ -f "$PLIST_OUT" ]]; then
   if ! grep -q "$MANAGED_MARKER" "$PLIST_OUT"; then
-    echo "CONFLICT: $PLIST_OUT 不是本安装器创建（无归属标记）。不覆盖不删除；"
-    echo "  请人工检查：plutil -p '$PLIST_OUT'"
+    warn "CONFLICT: $PLIST_OUT 不是本安装器创建（无归属标记）。不覆盖不删除；"
+    warn "  请人工检查：plutil -p '$PLIST_OUT'"
   else
-    echo "   will bootout + remove $PLIST_OUT (ours)"
-    if [[ "$ASSUME_YES" -eq 1 ]]; then
+    echo "   $([[ $APPLY -eq 1 ]] && echo removing || echo would remove) $PLIST_OUT (ours)"
+    if [[ "$APPLY" -eq 1 ]]; then
       UID_="$(id -u)"
       launchctl bootout "gui/$UID_/$LABEL" 2>/dev/null || true
       rm -f "$PLIST_OUT"
@@ -116,92 +206,76 @@ else
   echo "   no LaunchAgent plist present"
 fi
 
-# --------------------------------------------------- 3) shell PATH block
-echo "== step 3/4: shell PATH block (marker-delimited, ours only) =="
-# 用 router.shim 的 marker 常量 + 本地比对实现冲突检测：
-#   块内容与 render_path_block 完全一致 → 幂等移除（留 .qioqio-backup-<ts>）；
-#   不一致（用户改过块内内容）→ 列出文件并要求 --force-path / 手动处理。
-$PY -I - "$DAEMON_ROOT" "$ASSUME_YES" "${FORCE_PATH[*]:-}" <<'PY'
-import os, sys
-sys.path.insert(0, sys.argv[1])
-from pathlib import Path
-
-from router.shim import (SHIM_MARKER_BEGIN, SHIM_MARKER_END, render_path_block,
-                         revert_path_block)
-
-assume_yes = sys.argv[2] == "1"
-force_all = "all" in sys.argv[3].split()
-rc_candidates = ["~/.zshrc", "~/.zprofile", "~/.bashrc", "~/.bash_profile", "~/.profile"]
-expected = render_path_block(None)
-conflicts, removed = [], []
-
-for raw in rc_candidates:
-    path = Path(os.path.expanduser(raw))
-    if not path.exists():
-        continue
-    text = path.read_text(encoding="utf-8")
-    if SHIM_MARKER_BEGIN not in text:
-        continue
-    block = SHIM_MARKER_BEGIN + text.split(SHIM_MARKER_BEGIN, 1)[1].split(SHIM_MARKER_END, 1)[0] + SHIM_MARKER_END
-    if block.strip() != expected.strip():
-        conflicts.append(raw)
-        continue
-    removed.append(raw)
-    if assume_yes:
-        result = revert_path_block(path)
-        print(f"   removed block from {raw} (backup: {result.get('backup') or 'n/a'})")
-
-for raw in removed:
-    if not assume_yes:
-        print(f"   would remove block from {raw}")
-
-if conflicts:
-    print()
-    print("CONFLICT: 这些文件里的 qioqio PATH block 内容与本应用渲染的不一致，")
-    print("  疑似被外部修改过。按规则不强制覆盖。处理方式二选一：")
-    print('    a) 人工编辑删除 "# >>> qioqio cli-integration >>>" 到 "# <<< qioqio cli-integration <<<" 整段；')
-    print("    b) 确认无损失后重跑：uninstall-daemon.sh --yes --force-path")
-    for raw in conflicts:
-        print(f"   - {raw}")
-    if not (assume_yes and force_all):
-        sys.exit(3)  # conflict exit code
-    for raw in conflicts:
-        result = revert_path_block(Path(os.path.expanduser(raw)))
-        print(f"   force-removed block from {raw} (backup: {result.get('backup')})")
-sys.exit(0)
-PY
-RC=$?
-if [[ $RC -eq 3 ]]; then
-  echo "ABORTED at PATH-block conflict gate（其余步骤已执行的部分见上；未强制覆盖）。" >&2
-  exit 3
-elif [[ $RC -ne 0 ]]; then
-  die "PATH block step failed (rc=$RC)"
+# --------------------------------------------------- 3) daemon binary 移除
+echo "== step 3/4: daemon binary =="
+# 只删安装器命名空间内的文件：qioqio-daemon 本体 + 我们写的 .bak-* / .tmp-*。
+if compgen -G "$DAEMON_DIR/qioqio-daemon*" >/dev/null 2>&1; then
+  for f in "$DAEMON_DIR"/qioqio-daemon "$DAEMON_DIR"/qioqio-daemon.bak-* "$DAEMON_DIR"/.qioqio-daemon.tmp-*; do
+    [[ -e "$f" ]] || continue
+    echo "   $([[ $APPLY -eq 1 ]] && echo removing || echo would remove) $f"
+    [[ "$APPLY" -eq 1 ]] && rm -f "$f"
+  done
+else
+  echo "   no daemon binary present under $DAEMON_DIR"
 fi
 
 # --------------------------------------------------- 4) 可选清理（默认全跳过）
 echo "== step 4/4: optional cleanup =="
+
 if [[ "$REMOVE_SHIMS" -eq 1 ]]; then
-  echo "-- CLI shims (only QioQio-created files are deleted) --"
-  if [[ "$ASSUME_YES" -eq 1 ]]; then
-    $PY -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from router.cli import main; sys.argv=["router.cli","shim","uninstall","--yes","--agent","codex","--agent","claude"]; sys.exit(main())' "$DAEMON_ROOT" || \
-      warn "shim uninstall reported errors（非 QioQio 文件会被拒绝删除）"
-  else
-    echo "   dry-run: (cd '$DAEMON_ROOT' && python3 -m router.cli shim uninstall --agent codex --agent claude)"
+  echo "-- legacy CLI shims + PATH block (marker-ownership only) --"
+  # shim 文件：只删首行精确等于 SHIM_ID_LINE 的文件（内容级归属判定）。
+  if [[ -d "$DAEMON_DIR" ]]; then
+    for f in "$DAEMON_DIR"/*; do
+      [[ -f "$f" ]] || continue
+      first="$(head -n 1 "$f" 2>/dev/null || true)"
+      if [[ "$first" == "$SHIM_ID_LINE" ]]; then
+        echo "   $([[ $APPLY -eq 1 ]] && echo removing || echo would remove) shim $f (marker match)"
+        [[ "$APPLY" -eq 1 ]] && rm -f "$f"
+      fi
+    done
+    # shims.json 元数据是本应用命名文件。
+    [[ -f "$DAEMON_DIR/shims.json" ]] && {
+      echo "   $([[ $APPLY -eq 1 ]] && echo removing || echo would remove) $DAEMON_DIR/shims.json"
+      [[ "$APPLY" -eq 1 ]] && rm -f "$DAEMON_DIR/shims.json"
+    }
   fi
+  # rc PATH block：marker 定界即归属；删除前一律留时间戳备份（块内容可能含用户改动）。
+  for rc in ~/.zshrc ~/.zprofile ~/.bashrc ~/.bash_profile ~/.profile; do
+    [[ -f "$rc" ]] || continue
+    if grep -q "$SHIM_MARKER_BEGIN" "$rc"; then
+      if [[ "$APPLY" -eq 1 ]]; then
+        backup="$rc.qioqio-backup-$(date +%Y%m%d-%H%M%S)"
+        cp -p "$rc" "$backup"
+        /usr/bin/python3 -I - "$rc" "$SHIM_MARKER_BEGIN" "$SHIM_MARKER_END" <<'PY'
+import sys
+path, begin, end = sys.argv[1], sys.argv[2], sys.argv[3]
+text = open(path, encoding="utf-8").read()
+if begin in text:
+    head, rest = text.split(begin, 1)
+    _, tail = rest.split(end, 1)
+    open(path, "w", encoding="utf-8").write(head + tail)
+    print(f"   removed PATH block from {path} (backup saved beforehand)")
+PY
+      else
+        echo "   would remove PATH block from $rc (backup first)"
+      fi
+    fi
+  done
 else
-  echo "-- CLI shims: kept（加 --remove-shims 才清理）--"
+  echo "-- legacy CLI shims / PATH block: kept（加 --remove-shims 才清理）--"
 fi
 
 if [[ "$REMOVE_CA" -eq 1 ]]; then
-  # 只删「与本项目 CA 证书 SHA-1 匹配」的钥匙串项；CA 文件已不在时无法比对，
-  # 宁可保留也绝不盲删（不碰用户原有证书）。
-  CA_CERT="$RUNTIME_DIR/mitmproxy/mitmproxy-ca-cert.pem"
+  CA_CERT="$STATE_DIR/ca/qioqio-ca.crt"
   if [[ -s "$CA_CERT" ]]; then
     SHA1="$(openssl x509 -in "$CA_CERT" -noout -fingerprint -sha1 | sed 's/^.*=//; s/://g' | tr 'A-F' 'a-f')"
     echo "-- CA removal: only SHA-1 $SHA1 in login keychain --"
-    if [[ "$ASSUME_YES" -eq 1 ]]; then
+    if [[ "$APPLY" -eq 1 ]]; then
       security delete-certificate -Z "$SHA1" "$HOME/Library/Keychains/login.keychain-db" \
         && echo "   removed" || echo "   not present (nothing to remove)"
+    else
+      echo "   dry-run: would security delete-certificate -Z $SHA1"
     fi
   else
     warn "--remove-ca requested but our CA cert file is gone; 无法比对 SHA-1，跳过（保留）"
@@ -213,14 +287,26 @@ fi
 if [[ "$REMOVE_KEYS" -eq 1 ]]; then
   echo "-- Provider Keys in Keychain (service QioQio.ProviderKeys) --"
   PROVIDERS_JSON="$APP_DIR/config/providers.json"
-  if [[ "$PURGE_CONFIG" -eq 1 && -f "$PROVIDERS_JSON" ]]; then
-    ids="$($PY -I -c "import json;print(' '.join(json.load(open('$PROVIDERS_JSON')).get('providers', {}).keys()))" 2>/dev/null || true)"
+  if [[ -f "$PROVIDERS_JSON" ]]; then
+    ids="$(/usr/bin/python3 -I -c "
+import json,sys
+try:
+    doc = json.load(open(sys.argv[1]))
+    print(' '.join(doc.get('providers', {}).keys()))
+except Exception as exc:
+    print('', end='')
+    print('could not parse providers.json: %s' % exc, file=sys.stderr)
+" "$PROVIDERS_JSON" 2>/dev/null || true)"
     for id in $ids; do
-      [[ "$ASSUME_YES" -eq 1 ]] && security delete-generic-password -s "QioQio.ProviderKeys" -a "$id" >/dev/null 2>&1 \
-        && echo "   removed key for provider: $id" || echo "   no keychain entry for provider: $id"
+      if [[ "$APPLY" -eq 1 ]]; then
+        security delete-generic-password -s "QioQio.ProviderKeys" -a "$id" >/dev/null 2>&1 \
+          && echo "   removed key for provider: $id" || echo "   no keychain entry for provider: $id"
+      else
+        echo "   would remove keychain entry for provider: $id"
+      fi
     done
   else
-    warn "--remove-provider-keys 需要 --purge-user-config 且 providers.json 仍存在才能列出 provider id"
+    warn "--remove-provider-keys 需要 $PROVIDERS_JSON 仍存在才能列出 provider id（跳过）"
   fi
 else
   echo "-- Provider Keys: kept in Keychain（加 --remove-provider-keys 才清理）--"
@@ -228,12 +314,15 @@ fi
 
 if [[ "$PURGE_CONFIG" -eq 1 ]]; then
   echo "-- user config dir purge: $APP_DIR --"
-  if [[ "$ASSUME_YES" -ne 1 ]]; then
+  if [[ "$APPLY" -ne 1 ]]; then
     echo "   dry-run: would delete $APP_DIR"
   else
-    read -r -p "确认永久删除 $APP_DIR（含规则/设置/日志）？输入 DELETE 继续: " answer
-    [[ "$answer" == "DELETE" ]] || { echo "   skipped (config dir kept)"; }
-    rm -rf "$APP_DIR" && echo "   removed $APP_DIR"
+    read -r -p "确认永久删除 ${APP_DIR}（含规则/设置/日志/CA/journal）？输入 DELETE 继续: " answer || answer=""
+    if [[ "$answer" == "DELETE" ]]; then
+      rm -rf "$APP_DIR" && echo "   removed $APP_DIR"
+    else
+      echo "   skipped (config dir kept)"
+    fi
   fi
 else
   echo "-- user config dir: kept: ${APP_DIR}（加 --purge-user-config 才清理）--"

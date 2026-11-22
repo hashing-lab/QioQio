@@ -1,31 +1,508 @@
-//! qioqio CLI：不启动 GUI 时调试配置与网关模型。
+//! qioqio CLI：经 Control API（127.0.0.1 + Bearer token）操作 daemon。
 //!
-//! 用法：`qioqio-cli [--print-config]`
+//! 退出码：0 成功 / 1 用法与本地失败 / 2 控制面不可达 / 3 API 错误。
+//! JSON 输出到 stdout；错误信封原样透传（含 contractVersion）。
+//! 本地路径（daemon 停止时可用）：`ca init` / `ca info`。
+//!
+//! 不 spawn python、不依赖 mitmdump、不控制 daemon 进程生命周期、不改
+//! 真实系统代理。
 
-use qioqio_core::{AppConfig, APP_NAME, VERSION};
+use std::process::ExitCode;
 
-fn main() {
+use qioqio_cli::client::{ControlClient, Response};
+use qioqio_cli::error::CliError;
+use qioqio_cli::{ca, paths};
+use serde_json::{Value, json};
+
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("{APP_NAME} {VERSION}");
-        return;
-    }
-
-    let config = AppConfig::default();
-    if args.iter().any(|a| a == "--print-config") {
-        println!("config: log_level={}, capture_loopback={}", config.log_level, config.capture_loopback);
-    } else {
-        print_help();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("qioqio: {err}");
+            ExitCode::from(err.exit_code())
+        }
     }
 }
 
+/// 解析出的全局选项。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct GlobalOptions {
+    /// `--port`。
+    port: Option<u16>,
+    /// `--home`（覆盖 QIOQIO_HOME 解析）。
+    home: Option<std::path::PathBuf>,
+    /// `--token`。
+    token: Option<String>,
+}
+
+impl GlobalOptions {
+    /// 从参数流解析（遇子命令参数停止）。
+    ///
+    /// # Errors
+    /// 未知 flag / 非法值。
+    fn parse(args: &[String]) -> Result<(Self, usize), CliError> {
+        let mut options = Self::default();
+        let mut index = 0;
+        while index < args.len() {
+            let arg = args[index].as_str();
+            match arg {
+                "--port" => {
+                    let value = args
+                        .get(index + 1)
+                        .ok_or_else(|| CliError::Usage("--port requires a value".into()))?;
+                    options.port = Some(value.parse().map_err(|_| {
+                        CliError::Usage(format!("--port expects 1-65535, got {value}"))
+                    })?);
+                    index += 1;
+                }
+                "--home" => {
+                    let value = args
+                        .get(index + 1)
+                        .ok_or_else(|| CliError::Usage("--home requires a value".into()))?;
+                    options.home = Some(std::path::PathBuf::from(value));
+                    index += 1;
+                }
+                "--token" => {
+                    let value = args
+                        .get(index + 1)
+                        .ok_or_else(|| CliError::Usage("--token requires a value".into()))?;
+                    options.token = Some(value.to_string());
+                    index += 1;
+                }
+                _ => break,
+            }
+            index += 1;
+        }
+        Ok((options, index))
+    }
+
+    fn home(&self) -> std::path::PathBuf {
+        self.home
+            .clone()
+            .map_or_else(paths::resolve_home, std::path::PathBuf::from)
+    }
+
+    fn client(&self) -> ControlClient {
+        let target = paths::resolve_target(&self.home(), self.port, self.token.clone());
+        ControlClient::new(target.port, target.token)
+    }
+}
+
+fn run(args: &[String]) -> Result<(), CliError> {
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{} {}", qioqio_core::APP_NAME, qioqio_core::VERSION);
+        return Ok(());
+    }
+    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return Ok(());
+    }
+    let (options, consumed) = GlobalOptions::parse(args)?;
+    let rest = &args[consumed..];
+    let Some(command) = rest.first().map(String::as_str) else {
+        print_help();
+        return Ok(());
+    };
+    let command_args = &rest[1..];
+    if command == "ca" {
+        return ca_command(command_args, &options);
+    }
+    let client = options.client();
+    match command {
+        "health" => print_json(client.call("GET", "/api/health", None)?)?,
+        "status" => print_json(client.call("GET", "/api/status", None)?)?,
+        "config" => config_command(command_args, &client)?,
+        "settings" => settings_command(command_args, &client)?,
+        "requests" => requests_command(command_args, &client)?,
+        "usage" => usage_command(command_args, &client)?,
+        "providers" => print_json(client.call("GET", "/api/providers", None)?)?,
+        "policy" => print_json(client.call("GET", "/api/policy", None)?)?,
+        "ingress" => print_json(client.call("GET", "/api/ingress", None)?)?,
+        "diagnostics" => diagnostics_command(command_args, &client)?,
+        "dry-run" => dry_run_command(command_args, &client)?,
+        "events" => events_command(command_args, &client)?,
+        "shutdown" => {
+            let response = client.call("POST", "/api/shutdown", None)?;
+            print_json(response)?;
+        }
+        other => {
+            return Err(CliError::Usage(format!(
+                "unknown command {other} (see qioqio --help)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ca_command(args: &[String], options: &GlobalOptions) -> Result<(), CliError> {
+    let home = options.home();
+    let sub = args.first().map(String::as_str).unwrap_or("info");
+    let store = qioqio_platform::CaStorePaths::under(home.join("runtime/router/state"));
+    match sub {
+        "init" => {
+            ca::ensure_ca(&store)?;
+            println!("CA ready: {}", store.cert_path().display());
+            println!("note: 生成不等于信任；信任接入（Keychain）由后续阶段提供");
+            Ok(())
+        }
+        "info" => {
+            println!("{}", ca::describe(&store));
+            Ok(())
+        }
+        other => Err(CliError::Usage(format!("unknown ca subcommand {other}"))),
+    }
+}
+
+fn config_command(args: &[String], client: &ControlClient) -> Result<(), CliError> {
+    match args.first().map(String::as_str) {
+        Some("get") | None => print_json(client.call("GET", "/api/config", None)?),
+        Some("set") => {
+            let mut patch = json!({});
+            // index 从 1 起：跳过子命令词 `set`。
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--launch-at-login" => {
+                        let value = bool_arg(args, index)?;
+                        patch["launchAtLogin"] = Value::Bool(value);
+                        index += 1;
+                    }
+                    "--upstream" => {
+                        let value = args
+                            .get(index + 1)
+                            .ok_or_else(|| CliError::Usage("--upstream requires a value".into()))?
+                            .clone();
+                        // upstream 属 ports 对象：读当前 config 合并后整对象 PATCH。
+                        let current = client.call("GET", "/api/config", None)?;
+                        let body = current.json().map_err(api_body_error)?;
+                        let mut ports = body.get("ports").cloned().ok_or_else(|| {
+                            CliError::Local("config response missing ports".into())
+                        })?;
+                        ports["upstream"] = Value::String(value);
+                        patch["ports"] = ports;
+                        index += 1; // 再吃掉 value（循环底部再 +1）
+                    }
+                    other => {
+                        return Err(CliError::Usage(format!("unknown config set flag {other}")));
+                    }
+                }
+                index += 1;
+            }
+            let response = client.call("PATCH", "/api/config", Some(&patch))?;
+            print_json(response)
+        }
+        Some(other) => Err(CliError::Usage(format!(
+            "unknown config subcommand {other}"
+        ))),
+    }
+}
+
+fn settings_command(args: &[String], client: &ControlClient) -> Result<(), CliError> {
+    match args.first().map(String::as_str) {
+        Some("get") | None => print_json(client.call("GET", "/api/settings", None)?),
+        Some("set") => {
+            let mut patch = json!({});
+            // index 从 1 起：跳过子命令词 `set`。
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--timeout" => {
+                        patch["timeout"] = number_arg(args, index)?;
+                        index += 1;
+                    }
+                    "--retries" => {
+                        patch["retries"] = number_arg(args, index)?;
+                        index += 1;
+                    }
+                    "--concurrency" => {
+                        patch["concurrency"] = number_arg(args, index)?;
+                        index += 1;
+                    }
+                    "--log-retention" => {
+                        patch["logRetention"] = number_arg(args, index)?;
+                        index += 1;
+                    }
+                    "--redact" | "--telemetry" | "--menubar-icon" | "--https-inspection" => {
+                        let key = match args[index].as_str() {
+                            "--redact" => "redact",
+                            "--telemetry" => "telemetry",
+                            "--menubar-icon" => "menubarIcon",
+                            _ => "httpsInspection",
+                        };
+                        patch[key] = Value::Bool(bool_arg(args, index)?);
+                        index += 1;
+                    }
+                    "--appearance" => {
+                        patch["appearance"] = Value::String(string_arg(args, index)?);
+                        index += 1;
+                    }
+                    "--close-behavior" => {
+                        patch["closeBehavior"] = Value::String(string_arg(args, index)?);
+                        index += 1;
+                    }
+                    other => {
+                        return Err(CliError::Usage(format!(
+                            "unknown settings set flag {other}"
+                        )));
+                    }
+                }
+                index += 1;
+            }
+            let response = client.call("PATCH", "/api/settings", Some(&patch))?;
+            print_json(response)
+        }
+        Some(other) => Err(CliError::Usage(format!(
+            "unknown settings subcommand {other}"
+        ))),
+    }
+}
+
+fn requests_command(args: &[String], client: &ControlClient) -> Result<(), CliError> {
+    let mut query: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--limit" => {
+                query.push(format!("limit={}", number_arg(args, index)?));
+                index += 1;
+            }
+            "--status" => {
+                query.push(format!("status={}", string_arg(args, index)?));
+                index += 1;
+            }
+            "--q" => {
+                query.push(format!("q={}", urlencode(&string_arg(args, index)?)));
+                index += 1;
+            }
+            "--endpoint-id" => {
+                query.push(format!("endpointId={}", string_arg(args, index)?));
+                index += 1;
+            }
+            "--agent-id" => {
+                query.push(format!("agentId={}", string_arg(args, index)?));
+                index += 1;
+            }
+            "--since-id" => {
+                query.push(format!("sinceId={}", string_arg(args, index)?));
+                index += 1;
+            }
+            "--modified-only" => query.push("modifiedOnly=true".to_string()),
+            other => return Err(CliError::Usage(format!("unknown requests flag {other}"))),
+        }
+        index += 1;
+    }
+    let path = if query.is_empty() {
+        "/api/requests".to_string()
+    } else {
+        format!("/api/requests?{}", query.join("&"))
+    };
+    print_json(client.call("GET", &path, None)?)
+}
+
+fn usage_command(args: &[String], client: &ControlClient) -> Result<(), CliError> {
+    let mut query: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--group-by" => {
+                query.push(format!("groupBy={}", string_arg(args, index)?));
+                index += 1;
+            }
+            "--from" => {
+                query.push(format!("from={}", number_arg(args, index)?));
+                index += 1;
+            }
+            "--to" => {
+                query.push(format!("to={}", number_arg(args, index)?));
+                index += 1;
+            }
+            other => return Err(CliError::Usage(format!("unknown usage flag {other}"))),
+        }
+        index += 1;
+    }
+    let path = if query.is_empty() {
+        "/api/usage".to_string()
+    } else {
+        format!("/api/usage?{}", query.join("&"))
+    };
+    print_json(client.call("GET", &path, None)?)
+}
+
+fn diagnostics_command(args: &[String], client: &ControlClient) -> Result<(), CliError> {
+    let mut body = json!({});
+    let mut index = 0;
+    while index < args.len() {
+        if args[index].as_str() == "--checks" {
+            let value = string_arg(args, index)?;
+            let checks: Vec<&str> = value.split(',').map(str::trim).collect();
+            body["checks"] = json!(checks);
+            index += 1;
+        }
+        index += 1;
+    }
+    print_json(client.call("POST", "/api/diagnostics/checks", Some(&body))?)
+}
+
+fn dry_run_command(args: &[String], client: &ControlClient) -> Result<(), CliError> {
+    let mut body = json!({});
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--host" => {
+                body["host"] = Value::String(string_arg(args, index)?);
+                index += 1;
+            }
+            "--port" => {
+                body["port"] = number_arg(args, index)?;
+                index += 1;
+            }
+            "--path" => {
+                body["path"] = Value::String(string_arg(args, index)?);
+                index += 1;
+            }
+            "--method" => {
+                body["method"] = Value::String(string_arg(args, index)?);
+                index += 1;
+            }
+            "--app-key" => {
+                body["appStableKey"] = Value::String(string_arg(args, index)?);
+                index += 1;
+            }
+            "--ingress-mode" => {
+                body["ingressMode"] = Value::String(string_arg(args, index)?);
+                index += 1;
+            }
+            other => return Err(CliError::Usage(format!("unknown dry-run flag {other}"))),
+        }
+        index += 1;
+    }
+    if body["host"].is_null() || body["port"].is_null() {
+        return Err(CliError::Usage("dry-run requires --host and --port".into()));
+    }
+    if body["ingressMode"].is_null() {
+        body["ingressMode"] = Value::String("system_proxy".into());
+    }
+    print_json(client.call("POST", "/api/rules/dry-run", Some(&body))?)
+}
+
+fn events_command(args: &[String], client: &ControlClient) -> Result<(), CliError> {
+    let mut query: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--types" => {
+                query.push(format!("types={}", urlencode(&string_arg(args, index)?)));
+                index += 1;
+            }
+            "--last-id" => {
+                query.push(format!("lastId={}", string_arg(args, index)?));
+                index += 1;
+            }
+            other => return Err(CliError::Usage(format!("unknown events flag {other}"))),
+        }
+        index += 1;
+    }
+    let mut path = "/api/events".to_string();
+    if !query.is_empty() {
+        path.push('?');
+        path.push_str(&query.join("&"));
+    }
+    client.sse_tail(&path, |line| println!("{line}"))?;
+    Ok(())
+}
+
+fn bool_arg(args: &[String], index: usize) -> Result<bool, CliError> {
+    let value = args
+        .get(index + 1)
+        .ok_or_else(|| CliError::Usage(format!("{} requires true|false", args[index])))?;
+    value
+        .parse::<bool>()
+        .map_err(|_| CliError::Usage(format!("{} expects true|false, got {value}", args[index])))
+}
+
+fn number_arg(args: &[String], index: usize) -> Result<Value, CliError> {
+    let value = args
+        .get(index + 1)
+        .ok_or_else(|| CliError::Usage(format!("{} requires a number", args[index])))?;
+    value
+        .parse::<u64>()
+        .map(Value::from)
+        .map_err(|_| CliError::Usage(format!("{} expects a number, got {value}", args[index])))
+}
+
+fn string_arg(args: &[String], index: usize) -> Result<String, CliError> {
+    args.get(index + 1)
+        .cloned()
+        .ok_or_else(|| CliError::Usage(format!("{} requires a value", args[index])))
+}
+
+fn urlencode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// 打印 API 响应；错误状态码 → [`CliError::Api`]（信封原样透传）。
+fn print_json(response: Response) -> Result<(), CliError> {
+    if response.status >= 400 {
+        return Err(CliError::Api {
+            status: response.status,
+            body: response.body,
+        });
+    }
+    match response.json() {
+        Ok(value) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| response.body.clone())
+            );
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn api_body_error(err: qioqio_cli::client::ClientError) -> CliError {
+    CliError::Local(format!("response body: {err}"))
+}
+
 fn print_help() {
-    println!("{APP_NAME} {VERSION}");
+    println!("{} {}", qioqio_core::APP_NAME, qioqio_core::VERSION);
     println!();
-    println!("用法: qioqio-cli <命令>");
+    println!("用法: qioqio [--port N] [--home DIR] [--token TOKEN] <命令>");
     println!();
-    println!("命令:");
-    println!("  --print-config   打印当前生效配置");
-    println!("  --version        打印版本");
+    println!("状态:");
+    println!("  health                    GET /api/health（匿名）");
+    println!("  status                    GET /api/status");
+    println!("  diagnostics [--checks a,b] POST /api/diagnostics/checks");
+    println!("  events [--types t1,t2]    SSE 事件流 tail（Ctrl-C 结束）");
+    println!("  shutdown                  POST /api/shutdown");
+    println!("配置:");
+    println!("  config get|set            GET/PATCH /api/config");
+    println!("                            set --launch-at-login true|false | --upstream URL");
+    println!("  settings get|set          GET/PATCH /api/settings");
+    println!("                            set --timeout N --retries N --concurrency N");
+    println!("                               --log-retention N --redact b --telemetry b");
+    println!("                               --appearance v --close-behavior v ...");
+    println!("策略:");
+    println!("  policy                    GET /api/policy（evaluator 输入快照）");
+    println!("  dry-run --host H --port P [--path P] [--method M] [--app-key K]");
+    println!("          [--ingress-mode mode]");
+    println!("观测:");
+    println!("  requests [--limit N] [--status S] [--q Q] [--endpoint-id ID]");
+    println!("           [--agent-id ID] [--since-id ID] [--modified-only]");
+    println!("  usage [--group-by model|agent|endpoint|provider] [--from MS] [--to MS]");
+    println!("  providers                 GET /api/providers（无 key）");
+    println!("  ingress                   GET /api/ingress");
+    println!("本地（daemon 停止时可用）:");
+    println!("  ca init|info              生成本地 CA 材料（0600；不自动信任）");
+    println!("  --version                 打印版本");
 }

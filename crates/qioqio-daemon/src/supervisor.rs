@@ -1,0 +1,1107 @@
+//! daemon 组合根：唯一组装 PolicyPlane / Gateway(Frontend+MITM) / 事件 /
+//! 请求记录 / 监督（冷却+预算）的地方。
+//!
+//! 启动顺序（对齐 plan §5.2，裁剪到本阶段实现面）：
+//! 1. 目录布局 → config 迁移装载 → 端口校验（生产强制；`ephemeral_ports`
+//!    测试路径绑 0 并把真实端口写 `runtime-ports.json`）；
+//! 2. 单实例 flock（PID + start time 校验）；
+//! 3. control token（0600，复用既有）；
+//! 4. 策略平面（rules/endpoints/policy/providers/models；缺失 → 内置默认，
+//!    损坏 → 记诊断后用内置默认，绝不引入第二套决策器）；
+//! 5. CA ensure（缺失本地生成，0600，不自动信任）；
+//! 6. upstream 解析（auto 本阶段如实降级 Direct + 诊断）；
+//! 7. Control API 监听（先起：gateway bind 失败也能暴露诊断）；
+//! 8. MITM → Frontend（真实端口写回 service config 副本防环）；
+//! 9. 监督任务（探测 + 冷却/预算重启；ephemeral 测试模式禁用）。
+//!
+//! Tauri 不参与本进程生命周期（plan §5.2）；SIGTERM/SIGINT → 优雅退出。
+//! `--takeover`（system proxy 事务）本阶段未接线：如实记诊断并以
+//! services_only 继续，绝不假装接管。
+
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use qioqio_contract::{HealthState, IngressMode, RuntimePhase, UpstreamSpec};
+use qioqio_core::LogLevel;
+use qioqio_gateway::config::{GatewayConfig, Limits, Timeouts, UpstreamRoute};
+use qioqio_gateway::events::EventSink;
+use qioqio_gateway::flow::FlowSink;
+use qioqio_gateway::tls::{LeafCertAuthority, UpstreamTls};
+use qioqio_gateway::upstream::UpstreamConnector;
+use qioqio_gateway::{
+    FrontendDeps, FrontendHandle, FrontendServer, IdentityResolver, KeyResolver, LlmGateway,
+    MitmDeps, MitmHandle, MitmServer, PolicyPlane, UnknownIdentityResolver,
+};
+use qioqio_policy::{BypassConfig, EndpointRegistry, OrderedRuleStore, ProviderRegistry};
+use tokio::sync::RwLock as AsyncRwLock;
+use tokio::sync::watch;
+
+use crate::config::{ConfigDocument, SCHEMA_VERSION, load_migrating};
+use crate::error::{DaemonError, Result};
+use crate::events::{BridgeSink, EventBus};
+use crate::health::{DiagnosticStore, HealthSnapshot, RateLimiter};
+use crate::instance::InstanceLock;
+use crate::logging::Logger;
+use crate::paths::{Paths, write_private_atomic};
+use crate::requests::{FlowBridge, RequestStore};
+use crate::settings::SettingsDocument;
+use crate::token;
+
+/// serve 选项。
+#[derive(Debug, Clone, Default)]
+pub struct ServeOptions {
+    /// 测试专用：control/frontend/mitm 绑临时端口（0），真实端口写
+    /// `runtime-ports.json`。生产路径绝不允许（端口只来自配置）。
+    pub ephemeral_ports: bool,
+    /// 测试专用：Keychain 用内存 fake（隔离，绝不触碰真实钥匙串）。
+    pub test_keychain: bool,
+    /// 显式 takeover 请求（本阶段 system proxy 事务未接线 → 记诊断，
+    /// 以 services_only 继续运行，绝不假装接管）。
+    pub takeover: bool,
+    /// 覆盖日志级别（缺省用 config.log_level）。
+    pub log_level: Option<LogLevel>,
+    /// 覆盖监督参数（测试注入短冷却）。
+    pub supervision: Option<SupervisionConfig>,
+    /// 测试注入：覆盖 home 目录（绕过进程级 env，允许并行测试隔离）。
+    pub home_override: Option<std::path::PathBuf>,
+    /// 测试注入：SSE 心跳间隔（生产恒 15s）。
+    pub sse_heartbeat: Option<Duration>,
+}
+
+/// 监督参数（冷却 + 预算，避免 crash loop）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisionConfig {
+    /// 探测间隔。
+    pub probe_interval: Duration,
+    /// 首次重启冷却。
+    pub cooldown: Duration,
+    /// 退避上限。
+    pub backoff_max: Duration,
+    /// 预算窗口。
+    pub budget_window: Duration,
+    /// 窗口内最大重启次数（超过 → 组件标 down + 诊断，停止自动重启）。
+    pub budget_max: u32,
+}
+
+impl Default for SupervisionConfig {
+    fn default() -> Self {
+        Self {
+            probe_interval: Duration::from_secs(5),
+            cooldown: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(30),
+            budget_window: Duration::from_secs(60),
+            budget_max: 5,
+        }
+    }
+}
+
+/// 重启预算（纯逻辑，单测覆盖）。
+#[derive(Debug)]
+pub struct RestartBudget {
+    config: SupervisionConfig,
+    window_start: Instant,
+    restarts_in_window: u32,
+    consecutive_failures: u32,
+    gave_up: bool,
+}
+
+/// 一次故障检测后的重启决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartDecision {
+    /// 按 given delay 冷却后重启。
+    RestartAfter(Duration),
+    /// 预算耗尽：放弃自动重启（组件标 down + 诊断事件）。
+    GiveUp,
+}
+
+impl RestartBudget {
+    /// 构造。
+    #[must_use]
+    pub fn new(config: SupervisionConfig) -> Self {
+        Self {
+            config,
+            window_start: Instant::now(),
+            restarts_in_window: 0,
+            consecutive_failures: 0,
+            gave_up: false,
+        }
+    }
+
+    /// 组件恢复正常（重置退避与预算）。
+    pub fn on_healthy(&mut self) {
+        self.consecutive_failures = 0;
+        self.restarts_in_window = 0;
+        self.window_start = Instant::now();
+        self.gave_up = false;
+    }
+
+    /// 检测到故障 → 下一步动作（冷却按 2^n 退避，封顶 `backoff_max`）。
+    #[must_use]
+    pub fn on_failure_detected(&mut self) -> RestartDecision {
+        if self.gave_up {
+            return RestartDecision::GiveUp;
+        }
+        if self.window_start.elapsed() > self.config.budget_window {
+            self.window_start = Instant::now();
+            self.restarts_in_window = 0;
+        }
+        if self.restarts_in_window >= self.config.budget_max {
+            self.gave_up = true;
+            return RestartDecision::GiveUp;
+        }
+        let shift = self.consecutive_failures.min(10);
+        let backoff = self.config.cooldown.saturating_mul(1u32 << shift);
+        self.consecutive_failures += 1;
+        self.restarts_in_window += 1;
+        RestartDecision::RestartAfter(backoff.min(self.config.backoff_max))
+    }
+}
+
+/// 已解析的真实监听端口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResolvedPorts {
+    /// Control API。
+    pub control: u16,
+    /// Frontend。
+    pub frontend: u16,
+    /// 内部 MITM。
+    pub mitm: u16,
+}
+
+/// 策略输入源（PolicyPlane 的构建材料；`/api/policy` 快照与
+/// `POST /api/rules/dry-run` 共用同一份，保证控制面与数据面一致）。
+#[derive(Debug, Clone, Default)]
+pub struct PolicySources {
+    /// bypass 配置。
+    pub bypass: BypassConfig,
+    /// 有序规则。
+    pub rules: OrderedRuleStore,
+    /// endpoint 注册表。
+    pub endpoints: EndpointRegistry,
+}
+
+/// daemon 共享运行时状态（Control API 与监督任务共用）。
+pub struct DaemonRuntime {
+    /// 目录布局。
+    pub paths: Paths,
+    /// 结构化日志。
+    pub logger: Arc<Logger>,
+    /// 事件总线。
+    pub bus: Arc<EventBus>,
+    /// gateway 事件桥（sink）。
+    pub sink: Arc<BridgeSink>,
+    /// 请求记录存储。
+    pub requests: Arc<RequestStore>,
+    /// 诊断事件。
+    pub diagnostics: Arc<DiagnosticStore>,
+    /// 限流器。
+    pub rate_limiter: Arc<RateLimiter>,
+    /// Control API token。
+    pub token: String,
+    /// 策略平面（数据面共享同一 Arc）。
+    pub plane: Arc<PolicyPlane>,
+    /// 策略输入源（policy 快照 / dry-run）。
+    pub sources: Arc<PolicySources>,
+    /// provider 注册表（`/api/providers` 视图）。
+    pub providers: Arc<ProviderRegistry>,
+    /// config 文档（PATCH /api/config 写）。
+    pub config: AsyncRwLock<ConfigDocument>,
+    /// settings 文档。
+    pub settings: AsyncRwLock<SettingsDocument>,
+    /// 健康快照。
+    pub health: Mutex<HealthSnapshot>,
+    /// 监听句柄 + 重启材料。
+    pub listeners: Mutex<ListenerSet>,
+    /// Control API 监听器（accept loop 用；先于 gateway 绑定）。
+    pub control_listener: Arc<tokio::net::TcpListener>,
+    /// 监督参数。
+    pub supervision: SupervisionConfig,
+    /// ephemeral 测试模式（禁用监督重启——重启会换临时端口，探测语义不成立）。
+    pub ephemeral: bool,
+    /// SSE 心跳间隔（生产 15s；测试可调短）。
+    pub sse_heartbeat: Duration,
+    /// 关机信号。
+    pub shutdown_tx: watch::Sender<bool>,
+    /// 是否正在关闭。
+    pub shutting_down: AtomicBool,
+    /// Control 端口（解析后）。
+    pub control_port: AtomicU16,
+    /// 进程启动时刻。
+    pub started_at: Instant,
+    /// 单实例锁（持有至进程结束）。
+    _instance_lock: InstanceLock,
+}
+
+/// 监听句柄与重启材料。
+#[derive(Default)]
+pub struct ListenerSet {
+    /// Frontend 句柄。
+    pub frontend: Option<FrontendHandle>,
+    /// MITM 句柄。
+    pub mitm: Option<MitmHandle>,
+    /// gateway 配置模板（重启重建用；端口字段随解析更新）。
+    pub config_template: Option<GatewayConfig>,
+    /// MITM deps（重启重建用）。
+    pub mitm_deps: Option<Arc<MitmDeps>>,
+    /// Frontend deps（重启重建用）。
+    pub frontend_deps: Option<Arc<FrontendDeps>>,
+}
+
+/// 已启动但尚未进入主循环的运行时。
+pub struct StartedRuntime {
+    /// 共享运行时。
+    pub runtime: Arc<DaemonRuntime>,
+    /// 解析后的真实端口。
+    pub ports: ResolvedPorts,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl StartedRuntime {
+    /// 请求优雅关机（Control API shutdown / 信号共用）。
+    pub fn request_shutdown(&self) {
+        self.runtime.request_shutdown();
+    }
+
+    /// 运行直到关机：Control API accept loop + 信号 + 监督任务；返回进程
+    /// 退出码（0 = 优雅退出）。
+    ///
+    /// # Errors
+    /// Control listener 任务 panic（致命）。
+    pub async fn run_until_shutdown(self) -> Result<i32> {
+        let runtime = self.runtime;
+        let mut control_task =
+            tokio::spawn(crate::control::run_control_server(Arc::clone(&runtime)));
+        let supervision_task = tokio::spawn(run_supervision(Arc::clone(&runtime)));
+        let mut shutdown_rx = self.shutdown_rx;
+
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(DaemonError::Io)?;
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+            .map_err(DaemonError::Io)?;
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = sigterm.recv() => {
+                    runtime.logger.info("signal", serde_json::json!({"signal": "SIGTERM"}));
+                    runtime.request_shutdown();
+                }
+                _ = sigint.recv() => {
+                    runtime.logger.info("signal", serde_json::json!({"signal": "SIGINT"}));
+                    runtime.request_shutdown();
+                }
+                result = &mut control_task => {
+                    // control server 与本循环观察同一关机信号：谁先退出都按
+                    // 优雅路径收尾；只有「无关机信号的提前退出」才是致命。
+                    if runtime.shutting_down.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    supervision_task.abort();
+                    result
+                        .map_err(|err| DaemonError::Other(format!("control task panicked: {err}")))?
+                        .map_err(|err| DaemonError::Other(err.to_string()))?;
+                    return Err(DaemonError::Other(
+                        "control listener exited without shutdown signal".to_string(),
+                    ));
+                }
+            }
+        }
+        control_task.abort();
+        supervision_task.abort();
+        // 优雅收尾：停监听（先恢复网络再停服务的完整事务属 stage-5 范围）。
+        runtime.stop_listeners();
+        {
+            let mut health = runtime
+                .health
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            health.phase = RuntimePhase::Stopped;
+        }
+        runtime.publish_health_event("stopped");
+        write_daemon_state(&runtime, RuntimePhase::Stopped);
+        runtime
+            .logger
+            .info("shutdown", serde_json::json!({"graceful": true}));
+        Ok(0)
+    }
+}
+
+impl DaemonRuntime {
+    /// 请求优雅关机（幂等）。
+    pub fn request_shutdown(&self) {
+        if self.shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.logger
+            .info("shutdown_requested", serde_json::json!({}));
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// 停止 Gateway/Frontend 监听（幂等）。
+    pub fn stop_listeners(&self) {
+        let mut listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(frontend) = listeners.frontend.take() {
+            frontend.shutdown();
+        }
+        if let Some(mitm) = listeners.mitm.take() {
+            mitm.shutdown();
+        }
+        drop(listeners);
+        let mut health = self
+            .health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        health.frontend = Some(HealthState::Disabled);
+        health.mitm = Some(HealthState::Disabled);
+        health.gateway = Some(HealthState::Disabled);
+    }
+
+    /// 发布 phase 变化事件（`health.changed`，payload 仅 phase）。
+    pub fn publish_health_event(&self, phase: &str) {
+        self.bus.publish(
+            "health.changed",
+            qioqio_contract::RuntimeEventSource::Control,
+            qioqio_contract::RuntimeEventScope::System,
+            serde_json::json!({"phase": phase}),
+        );
+    }
+
+    /// FlowSink 桥（测试/CLI 注入 FlowRecord 用；与 MITM 同一管线）。
+    #[must_use]
+    pub fn flow_bridge(&self) -> crate::requests::FlowBridge {
+        crate::requests::FlowBridge::new(Arc::clone(&self.requests), self.sink.bus())
+    }
+
+    /// 当前解析端口快照。
+    #[must_use]
+    pub fn resolved_ports_snapshot(&self) -> ResolvedPorts {
+        let listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ResolvedPorts {
+            control: self.control_port.load(Ordering::SeqCst),
+            frontend: listeners.frontend.as_ref().map_or(0, FrontendHandle::port),
+            mitm: listeners.mitm.as_ref().map_or(0, MitmHandle::port),
+        }
+    }
+}
+
+/// 策略存储装载结果。
+struct PolicyStores {
+    plane: Arc<PolicyPlane>,
+    providers: Arc<ProviderRegistry>,
+    selection: qioqio_policy::ModelSelectionStrategy,
+    bypass: BypassConfig,
+    rules: OrderedRuleStore,
+    endpoints: EndpointRegistry,
+}
+
+/// 读单个策略存储文件：None = 缺失；Some = 文件文本（可能解析失败）。
+fn read_policy_file(
+    path: &std::path::Path,
+    degraded: &mut Vec<String>,
+    name: &str,
+) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            degraded.push(format!("{name}: read error: {err}"));
+            None
+        }
+    }
+}
+
+/// 记录降级（store 不可读 → 内置默认）。
+fn note_degraded(logger: &Logger, diagnostics: &DiagnosticStore, degraded: &[String]) {
+    for item in degraded {
+        logger.warn("policy_store_degraded", serde_json::json!({"store": item}));
+        diagnostics.push(
+            qioqio_contract::DiagnosticLevel::Warn,
+            qioqio_contract::DiagnosticKind::Incident,
+            "policy store unreadable; built-in defaults applied",
+            Some(item.clone()),
+            None,
+        );
+    }
+}
+
+/// 装载策略存储（缺失 → 内置默认；损坏 → 记诊断 + 内置默认）。
+fn load_policy_stores(
+    paths: &Paths,
+    logger: &Logger,
+    diagnostics: &DiagnosticStore,
+) -> PolicyStores {
+    let policy_dir = paths.policy_dir();
+    let mut degraded = Vec::new();
+
+    let rules_text = read_policy_file(&policy_dir.join("rules.json"), &mut degraded, "rules");
+    let endpoints_text = read_policy_file(
+        &policy_dir.join("endpoints.json"),
+        &mut degraded,
+        "endpoints",
+    );
+    let bypass_text = read_policy_file(&policy_dir.join("policy.json"), &mut degraded, "policy");
+    let providers_text = read_policy_file(
+        &policy_dir.join("providers.json"),
+        &mut degraded,
+        "providers",
+    );
+    let models_text = read_policy_file(&policy_dir.join("models.json"), &mut degraded, "models");
+
+    let rules = match rules_text {
+        None => OrderedRuleStore::new(),
+        Some(text) => OrderedRuleStore::from_document_str(&text).unwrap_or_else(|err| {
+            degraded.push(format!("rules: parse error: {err}"));
+            OrderedRuleStore::new()
+        }),
+    };
+    let endpoints = match endpoints_text {
+        None => EndpointRegistry::builtin(),
+        Some(text) => EndpointRegistry::from_document_str(&text).unwrap_or_else(|err| {
+            degraded.push(format!("endpoints: parse error: {err}"));
+            EndpointRegistry::builtin()
+        }),
+    };
+    let bypass = match bypass_text {
+        None => BypassConfig::builtin(),
+        Some(text) => {
+            let value: serde_json::Value =
+                serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+            if value.is_null() && !text.trim().is_empty() {
+                degraded.push("policy: parse error".to_string());
+            }
+            BypassConfig::from_json(&value, None).unwrap_or_else(|err| {
+                degraded.push(format!("policy: invalid document: {err}"));
+                BypassConfig::builtin()
+            })
+        }
+    };
+    let providers_registry = match providers_text {
+        None => ProviderRegistry::with_defaults(),
+        Some(text) => match serde_json::from_str::<qioqio_policy::ProvidersDocument>(&text) {
+            Ok(doc) => ProviderRegistry::from_document(&doc).unwrap_or_else(|err| {
+                degraded.push(format!("providers: invalid document: {err}"));
+                ProviderRegistry::with_defaults()
+            }),
+            Err(err) => {
+                degraded.push(format!("providers: parse error: {err}"));
+                ProviderRegistry::with_defaults()
+            }
+        },
+    };
+    let selection = match models_text {
+        None => qioqio_policy::ModelSelectionStrategy::builtin(),
+        Some(text) => qioqio_policy::ModelSelectionStrategy::from_document_str(&text)
+            .unwrap_or_else(|err| {
+                degraded.push(format!("models: parse error: {err}"));
+                qioqio_policy::ModelSelectionStrategy::builtin()
+            }),
+    };
+
+    let providers = Arc::new(providers_registry);
+    let plane = Arc::new(
+        PolicyPlane::new(bypass.clone(), rules.clone(), endpoints.clone())
+            .with_providers((*providers).clone()),
+    );
+    note_degraded(logger, diagnostics, &degraded);
+    PolicyStores {
+        plane,
+        providers,
+        selection,
+        bypass,
+        rules,
+        endpoints,
+    }
+}
+
+/// 启动运行时（组装 + 绑定全部监听；不进入主循环）。
+///
+/// # Errors
+/// 单实例锁被持有 / config 损坏 / 端口校验失败 / Control bind 失败。
+pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
+    let paths = options
+        .home_override
+        .as_deref()
+        .map_or_else(Paths::resolve, Paths::under);
+    paths.ensure_layout()?;
+
+    // config（迁移式装载：损坏隔离 + 缺省补齐 + 回写）。
+    let (config, migrated) = load_migrating(&paths.config_file())?;
+    if migrated {
+        eprintln!("qioqio-daemon: config migrated to schema v{SCHEMA_VERSION}");
+    }
+
+    // 端口校验（生产路径强制；ephemeral 测试路径绑 0）。
+    if !options.ephemeral_ports
+        && let Err(violations) = config.ports.validate()
+    {
+        return Err(DaemonError::Ports(violations));
+    }
+
+    // 单实例锁。
+    let instance_lock = InstanceLock::acquire(&paths.instance_lock_file())?;
+
+    // token（0600，复用既有）。
+    let token = token::load_or_create(&paths.control_token_file())?;
+
+    // 日志。
+    let level = options.log_level.unwrap_or(config.log_level);
+    let logger = Arc::new(Logger::new(level, &token));
+
+    // 事件/记录/诊断/限流。
+    let bus = Arc::new(EventBus::default());
+    let sink = Arc::new(BridgeSink::new(
+        Arc::clone(&bus),
+        Arc::clone(&logger),
+        paths.events_log_file(),
+    ));
+    let requests = Arc::new(RequestStore::new());
+    let diagnostics = Arc::new(DiagnosticStore::new());
+
+    // settings。
+    let settings = SettingsDocument::load(&paths.settings_file())?;
+
+    // 策略平面。
+    let stores = load_policy_stores(&paths, &logger, &diagnostics);
+
+    // CA。
+    let ca: Option<Arc<LeafCertAuthority>> = match crate::ca::ensure_ca(&paths.ca_store()) {
+        Ok(ca) => Some(Arc::new(ca)),
+        Err(err) => {
+            logger.warn(
+                "ca_ensure_failed",
+                serde_json::json!({"error": err.to_string()}),
+            );
+            diagnostics.push(
+                qioqio_contract::DiagnosticLevel::Warn,
+                qioqio_contract::DiagnosticKind::Incident,
+                "CA material unavailable; MITM disabled",
+                Some(err.to_string()),
+                None,
+            );
+            None
+        }
+    };
+
+    // upstream 解析（supervisor 侧；auto 本阶段如实降级 Direct）。
+    let upstream_route = match config.ports.parse_upstream() {
+        Ok(UpstreamSpec::Auto) => {
+            logger.warn(
+                "upstream_auto_resolved_direct",
+                serde_json::json!({"reason": "system proxy read (scproxy helper) not available in this stage"}),
+            );
+            diagnostics.push(
+                qioqio_contract::DiagnosticLevel::Warn,
+                qioqio_contract::DiagnosticKind::Incident,
+                "upstream=auto resolved to direct (system proxy read unavailable)",
+                None,
+                Some(qioqio_contract::DiagnosticComponent::Upstream),
+            );
+            UpstreamRoute::Direct
+        }
+        Ok(spec) => match UpstreamRoute::from_resolved(&spec) {
+            Ok(route) => route,
+            Err(violation) => return Err(DaemonError::PortViolation(violation)),
+        },
+        Err(violation) => return Err(DaemonError::Ports(vec![violation])),
+    };
+
+    // Control API 监听（先于 gateway：gateway bind 失败也能暴露诊断）。
+    let control_target = if options.ephemeral_ports {
+        0
+    } else {
+        config.ports.control
+    };
+    let control_listener =
+        tokio::net::TcpListener::bind((qioqio_contract::ports::BIND_HOST, control_target)).await?;
+    let control_port = control_listener.local_addr()?.port();
+
+    // takeover 请求：本阶段未接线，如实记录并以 services_only 继续。
+    if options.takeover {
+        logger.warn("takeover_not_implemented", serde_json::json!({}));
+        diagnostics.push(
+            qioqio_contract::DiagnosticLevel::Warn,
+            qioqio_contract::DiagnosticKind::Incident,
+            "--takeover requested but system proxy transaction is not implemented in this daemon stage; running services_only",
+            None,
+            Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+        );
+    }
+
+    // gateway 配置（service config 副本：真实端口防环）。
+    let gateway_config = GatewayConfig {
+        frontend_port: if options.ephemeral_ports {
+            0
+        } else {
+            config.ports.frontend
+        },
+        mitm_port: if options.ephemeral_ports {
+            0
+        } else {
+            config.ports.mitm
+        },
+        reserved_ports: vec![config.ports.gateway, config.ports.socks, control_port],
+        upstream: upstream_route,
+        internal_token: token::generate_token(),
+        session_secret: None,
+        ingress_mode: IngressMode::SystemProxy,
+        limits: Limits::default(),
+        timeouts: Timeouts::default(),
+    };
+
+    // LLM Gateway（provider key 解析经 Keychain 抽象；测试注入 fake）。
+    let keychain_backend: Arc<dyn qioqio_platform::keychain::KeychainBackend> =
+        if options.test_keychain {
+            Arc::new(qioqio_platform::keychain::FakeKeychain::new())
+        } else {
+            Arc::new(qioqio_platform::keychain::SecurityCliKeychain::new())
+        };
+    let llm = Arc::new(
+        LlmGateway::new(KeyResolver::new(keychain_backend))
+            .with_selection(stores.selection.clone()),
+    );
+
+    // MITM + Frontend 绑定（任一失败 → control-only 降级 + 诊断，进程存活）。
+    let mut health = HealthSnapshot {
+        gateway: None,
+        frontend: None,
+        mitm: None,
+        socks: None,
+        phase: RuntimePhase::ServicesOnly,
+        upstream_last_probe: None,
+    };
+    let mut listener_set = ListenerSet::default();
+    let mut resolved = ResolvedPorts {
+        control: control_port,
+        frontend: 0,
+        mitm: 0,
+    };
+
+    match bind_gateway(
+        &gateway_config,
+        &stores,
+        &sink,
+        &requests,
+        ca.as_ref(),
+        &llm,
+    )
+    .await
+    {
+        Ok(material) => {
+            resolved.frontend = material.frontend.port();
+            resolved.mitm = material.mitm.port();
+            health.frontend = Some(HealthState::Ok);
+            health.mitm = Some(HealthState::Ok);
+            health.gateway = Some(HealthState::Ok);
+            listener_set.frontend = Some(material.frontend);
+            listener_set.mitm = Some(material.mitm);
+            let mut template = gateway_config.clone();
+            template.mitm_port = resolved.mitm;
+            template.frontend_port = resolved.frontend;
+            listener_set.config_template = Some(template);
+            listener_set.mitm_deps = Some(material.mitm_deps);
+            listener_set.frontend_deps = Some(material.frontend_deps);
+        }
+        Err(err) => {
+            runtimeless_log(&logger, &diagnostics, err.to_string());
+            health.frontend = Some(HealthState::Down);
+            health.mitm = Some(HealthState::Down);
+            health.gateway = Some(HealthState::Down);
+            health.phase = RuntimePhase::Failed;
+        }
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let supervision = options.supervision.unwrap_or_default();
+    let runtime = Arc::new(DaemonRuntime {
+        paths: paths.clone(),
+        logger,
+        bus,
+        sink,
+        requests,
+        diagnostics,
+        rate_limiter: Arc::new(RateLimiter::new()),
+        token,
+        plane: Arc::clone(&stores.plane),
+        sources: Arc::new(PolicySources {
+            bypass: stores.bypass,
+            rules: stores.rules,
+            endpoints: stores.endpoints,
+        }),
+        providers: Arc::clone(&stores.providers),
+        config: AsyncRwLock::new(config),
+        settings: AsyncRwLock::new(settings),
+        health: Mutex::new(health),
+        listeners: Mutex::new(listener_set),
+        control_listener: Arc::new(control_listener),
+        supervision,
+        ephemeral: options.ephemeral_ports,
+        sse_heartbeat: options.sse_heartbeat.unwrap_or(Duration::from_secs(15)),
+        shutdown_tx,
+        shutting_down: AtomicBool::new(false),
+        control_port: AtomicU16::new(control_port),
+        started_at: Instant::now(),
+        _instance_lock: instance_lock,
+    });
+
+    // runtime-ports.json + daemon-state.json（0600）。
+    write_private_atomic(
+        &runtime.paths.runtime_ports_file(),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "control": resolved.control,
+            "frontend": resolved.frontend,
+            "mitm": resolved.mitm,
+        }))
+        .unwrap_or_default()
+        .as_slice(),
+    )?;
+    write_daemon_state(&runtime, RuntimePhase::ServicesOnly);
+
+    runtime.logger.info(
+        "ready",
+        serde_json::json!({
+            "control": resolved.control,
+            "frontend": resolved.frontend,
+            "mitm": resolved.mitm,
+            "ephemeral": options.ephemeral_ports,
+        }),
+    );
+    runtime.publish_health_event("services_only");
+
+    Ok(StartedRuntime {
+        runtime,
+        ports: resolved,
+        shutdown_rx,
+    })
+}
+
+/// gateway 绑定产物（句柄 + 重启材料）。
+struct GatewayMaterial {
+    frontend: FrontendHandle,
+    mitm: MitmHandle,
+    mitm_deps: Arc<MitmDeps>,
+    frontend_deps: Arc<FrontendDeps>,
+}
+
+/// 绑定 MITM + Frontend（真实端口写回 service config 副本）。
+async fn bind_gateway(
+    config: &GatewayConfig,
+    stores: &PolicyStores,
+    sink: &Arc<BridgeSink>,
+    requests: &Arc<RequestStore>,
+    ca: Option<&Arc<LeafCertAuthority>>,
+    llm: &Arc<LlmGateway>,
+) -> Result<GatewayMaterial> {
+    let Some(ca) = ca else {
+        return Err(DaemonError::Other(
+            "CA material unavailable; MITM listener cannot start".to_string(),
+        ));
+    };
+    let mitm_deps = Arc::new(MitmDeps {
+        policy: Arc::clone(&stores.plane),
+        sink: Arc::clone(sink) as Arc<dyn EventSink>,
+        ca: Arc::clone(ca),
+        upstream: Arc::new(UpstreamConnector::new(
+            config.upstream.clone(),
+            config.timeouts.upstream_connect,
+        )),
+        upstream_tls: Arc::new(UpstreamTls::new(&[])?),
+        llm: Some(Arc::clone(llm)),
+        flow: Some(Arc::new(FlowBridge::new(Arc::clone(requests), sink.bus())) as Arc<dyn FlowSink>),
+    });
+    let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps.clone()).await?;
+    let mut service_config = config.clone();
+    service_config.mitm_port = mitm.port();
+    let frontend_deps = Arc::new(FrontendDeps {
+        policy: Arc::clone(&stores.plane),
+        sink: Arc::clone(sink) as Arc<dyn EventSink>,
+        resolver: Arc::new(UnknownIdentityResolver) as Arc<dyn IdentityResolver>,
+    });
+    let frontend =
+        FrontendServer::bind(Arc::new(service_config), Arc::clone(&frontend_deps)).await?;
+    Ok(GatewayMaterial {
+        frontend,
+        mitm,
+        mitm_deps,
+        frontend_deps,
+    })
+}
+
+fn runtimeless_log(logger: &Logger, diagnostics: &DiagnosticStore, error: String) {
+    logger.error(
+        "gateway_bind_failed",
+        serde_json::json!({"error": error.clone()}),
+    );
+    diagnostics.push(
+        qioqio_contract::DiagnosticLevel::Error,
+        qioqio_contract::DiagnosticKind::Incident,
+        "gateway listeners failed to bind; control-only mode",
+        Some(error),
+        None,
+    );
+}
+
+/// 写 daemon-state.json（0600；仅元数据：pid/phase/端口）。
+fn write_daemon_state(runtime: &DaemonRuntime, phase: RuntimePhase) {
+    let ports = runtime.resolved_ports_snapshot();
+    let body = serde_json::json!({
+        "pid": std::process::id(),
+        "phase": phase,
+        "ports": {
+            "control": ports.control,
+            "frontend": ports.frontend,
+            "mitm": ports.mitm,
+        },
+    });
+    if let Err(err) = write_private_atomic(
+        &runtime.paths.daemon_state_file(),
+        serde_json::to_vec_pretty(&body)
+            .unwrap_or_default()
+            .as_slice(),
+    ) {
+        runtime.logger.warn(
+            "daemon_state_write_failed",
+            serde_json::json!({"error": err.to_string()}),
+        );
+    }
+}
+
+/// 监督任务：探测 frontend/mitm 端口；故障 → 冷却/预算重启；预算耗尽 →
+/// 组件标 down + 诊断事件，停止自动重启。ephemeral（测试）模式直接返回。
+pub async fn run_supervision(runtime: Arc<DaemonRuntime>) {
+    if runtime.ephemeral {
+        return;
+    }
+    let interval = runtime.supervision.probe_interval;
+    let mut budget = RestartBudget::new(runtime.supervision.clone());
+    let mut shutdown_rx = runtime.shutdown_tx.subscribe();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() { return; }
+            }
+        }
+        if runtime.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let ports = runtime.resolved_ports_snapshot();
+        let frontend_alive = probe_port(ports.frontend).await;
+        let mitm_alive = probe_port(ports.mitm).await;
+        if frontend_alive && mitm_alive {
+            budget.on_healthy();
+            continue;
+        }
+        runtime.logger.warn(
+            "listener_probe_failed",
+            serde_json::json!({
+                "frontend_port": ports.frontend,
+                "frontend_alive": frontend_alive,
+                "mitm_port": ports.mitm,
+                "mitm_alive": mitm_alive,
+            }),
+        );
+        match budget.on_failure_detected() {
+            RestartDecision::GiveUp => {
+                mark_gateway_down(&runtime);
+                return;
+            }
+            RestartDecision::RestartAfter(delay) => {
+                runtime.logger.info(
+                    "listener_restart_scheduled",
+                    serde_json::json!({"delay_ms": delay.as_millis() as u64}),
+                );
+                tokio::time::sleep(delay).await;
+                restart_gateway(&runtime).await;
+            }
+        }
+    }
+}
+
+async fn probe_port(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            tokio::net::TcpStream::connect((qioqio_contract::ports::BIND_HOST, port)),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+fn mark_gateway_down(runtime: &Arc<DaemonRuntime>) {
+    runtime.diagnostics.push(
+        qioqio_contract::DiagnosticLevel::Error,
+        qioqio_contract::DiagnosticKind::Incident,
+        "gateway restart budget exhausted; components marked down",
+        None,
+        Some(qioqio_contract::DiagnosticComponent::Frontend),
+    );
+    let mut health = runtime
+        .health
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    health.frontend = Some(HealthState::Down);
+    health.mitm = Some(HealthState::Down);
+    health.gateway = Some(HealthState::Down);
+    health.phase = RuntimePhase::Failed;
+    drop(health);
+    runtime.publish_health_event("failed");
+}
+
+/// 重建 MITM + Frontend（MITM 先行；frontend 依赖其真实端口）。
+async fn restart_gateway(runtime: &Arc<DaemonRuntime>) {
+    let (template, mitm_deps, frontend_deps, old_mitm, old_frontend) = {
+        let mut listeners = runtime
+            .listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            listeners.config_template.clone(),
+            listeners.mitm_deps.clone(),
+            listeners.frontend_deps.clone(),
+            listeners.mitm.take(),
+            listeners.frontend.take(),
+        )
+    };
+    let (Some(template), Some(mitm_deps), Some(frontend_deps)) =
+        (template, mitm_deps, frontend_deps)
+    else {
+        return;
+    };
+    match MitmServer::bind(Arc::new(template.clone()), mitm_deps).await {
+        Ok(mitm) => {
+            let mut template = template;
+            template.mitm_port = mitm.port();
+            template.frontend_port = if runtime.ephemeral {
+                0
+            } else {
+                template.frontend_port
+            };
+            match FrontendServer::bind(Arc::new(template.clone()), frontend_deps).await {
+                Ok(frontend) => {
+                    let mitm_port = mitm.port();
+                    let frontend_port = frontend.port();
+                    let mut listeners = runtime
+                        .listeners
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(old) = old_mitm {
+                        old.shutdown();
+                    }
+                    if let Some(old) = old_frontend {
+                        old.shutdown();
+                    }
+                    listeners.mitm = Some(mitm);
+                    listeners.frontend = Some(frontend);
+                    listeners.config_template = Some(template);
+                    drop(listeners);
+                    let mut health = runtime
+                        .health
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    health.frontend = Some(HealthState::Ok);
+                    health.mitm = Some(HealthState::Ok);
+                    health.gateway = Some(HealthState::Ok);
+                    if health.phase == RuntimePhase::Failed {
+                        health.phase = RuntimePhase::ServicesOnly;
+                    }
+                    drop(health);
+                    runtime.diagnostics.push(
+                        qioqio_contract::DiagnosticLevel::Ok,
+                        qioqio_contract::DiagnosticKind::Repair,
+                        "gateway listeners restarted",
+                        Some(format!("mitm={mitm_port} frontend={frontend_port}")),
+                        Some(qioqio_contract::DiagnosticComponent::Frontend),
+                    );
+                }
+                Err(err) => {
+                    runtime.logger.warn(
+                        "listener_restart_failed",
+                        serde_json::json!({"component": "frontend", "error": err.to_string()}),
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            runtime.logger.warn(
+                "listener_restart_failed",
+                serde_json::json!({"component": "mitm", "error": err.to_string()}),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> SupervisionConfig {
+        SupervisionConfig {
+            probe_interval: Duration::from_secs(1),
+            cooldown: Duration::from_millis(100),
+            backoff_max: Duration::from_millis(800),
+            budget_window: Duration::from_secs(60),
+            budget_max: 3,
+        }
+    }
+
+    #[test]
+    fn budget_backs_off_then_gives_up() {
+        let mut budget = RestartBudget::new(config());
+        let first = budget.on_failure_detected();
+        assert_eq!(
+            first,
+            RestartDecision::RestartAfter(Duration::from_millis(100))
+        );
+        let second = budget.on_failure_detected();
+        assert_eq!(
+            second,
+            RestartDecision::RestartAfter(Duration::from_millis(200))
+        );
+        let third = budget.on_failure_detected();
+        assert_eq!(
+            third,
+            RestartDecision::RestartAfter(Duration::from_millis(400))
+        );
+        // 窗口预算（3）耗尽 → GiveUp。
+        let fourth = budget.on_failure_detected();
+        assert_eq!(fourth, RestartDecision::GiveUp);
+        // GiveUp 稳定。
+        assert_eq!(budget.on_failure_detected(), RestartDecision::GiveUp);
+        // 恢复健康重置。
+        budget.on_healthy();
+        assert_eq!(
+            budget.on_failure_detected(),
+            RestartDecision::RestartAfter(Duration::from_millis(100))
+        );
+    }
+
+    #[test]
+    fn budget_backoff_is_capped() {
+        let mut cfg = config();
+        cfg.backoff_max = Duration::from_millis(300);
+        let mut budget = RestartBudget::new(cfg);
+        for _ in 0..3 {
+            let decision = budget.on_failure_detected();
+            match decision {
+                RestartDecision::RestartAfter(delay) => {
+                    assert!(delay <= Duration::from_millis(300), "capped: {delay:?}");
+                }
+                RestartDecision::GiveUp => break,
+            }
+        }
+    }
+}

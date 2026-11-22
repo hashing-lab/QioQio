@@ -86,20 +86,20 @@ pub fn resolve_control_port() -> u16 {
 ///    （`tauri dev` 的工作目录是 app/src-tauri）。
 pub fn runtime_state_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(base) = std::env::var("AGENT_ROUTER_RUNTIME") {
-        if !base.trim().is_empty() {
-            dirs.push(PathBuf::from(base).join("router").join("state"));
-        }
+    if let Ok(base) = std::env::var("AGENT_ROUTER_RUNTIME")
+        && !base.trim().is_empty()
+    {
+        dirs.push(PathBuf::from(base).join("router").join("state"));
     }
-    if let Ok(base) = std::env::var("QIOQIO_APP_SUPPORT") {
-        if !base.trim().is_empty() {
-            dirs.push(
-                PathBuf::from(base)
-                    .join("runtime")
-                    .join("router")
-                    .join("state"),
-            );
-        }
+    if let Ok(base) = std::env::var("QIOQIO_APP_SUPPORT")
+        && !base.trim().is_empty()
+    {
+        dirs.push(
+            PathBuf::from(base)
+                .join("runtime")
+                .join("router")
+                .join("state"),
+        );
     }
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(
@@ -278,11 +278,11 @@ pub fn run() {
                 has_visible_windows,
                 ..
             } => {
-                if !has_visible_windows {
-                    if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
+                if !has_visible_windows
+                    && let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL)
+                {
+                    let _ = window.show();
+                    let _ = window.set_focus();
                 }
             }
             _ => {}
@@ -295,11 +295,8 @@ mod tests {
     use std::fs;
 
     fn tmp_file(name: &str, content: Option<&str>) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "qioqio-shell-test-{}-{}",
-            std::process::id(),
-            name
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("qioqio-shell-test-{}-{}", std::process::id(), name));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         match content {

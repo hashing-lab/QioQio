@@ -1,0 +1,17 @@
+[package]
+name = "qioqio-contract"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "QioQio canonical API contract：版本化 serde DTO、PortsConfig、错误信封（零内部依赖）"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+
+[lints]
+workspace = true

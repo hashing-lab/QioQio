@@ -1,0 +1,176 @@
+{
+  "version": 1,
+  "endpoints": [
+    {
+      "id": "openai-responses",
+      "provider": "openai",
+      "hosts": [
+        "api.openai.com"
+      ],
+      "ports": [
+        443
+      ],
+      "protocols": [
+        "https",
+        "websocket"
+      ],
+      "adapter": "openai_responses",
+      "routes": [
+        {
+          "path": "/v1/responses",
+          "methods": [
+            "POST"
+          ],
+          "protocols": [
+            "https"
+          ]
+        },
+        {
+          "path": "/v1/responses",
+          "methods": [
+            "GET"
+          ],
+          "protocols": [
+            "websocket"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "openai-chat",
+      "provider": "openai",
+      "hosts": [
+        "api.openai.com"
+      ],
+      "ports": [
+        443
+      ],
+      "protocols": [
+        "https"
+      ],
+      "adapter": "openai_chat",
+      "routes": [
+        {
+          "path": "/v1/chat/completions",
+          "methods": [
+            "POST"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "anthropic-messages",
+      "provider": "anthropic",
+      "hosts": [
+        "api.anthropic.com"
+      ],
+      "ports": [
+        443
+      ],
+      "protocols": [
+        "https"
+      ],
+      "adapter": "anthropic_messages",
+      "routes": [
+        {
+          "path": "/v1/messages",
+          "methods": [
+            "POST"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "openai-codex-backend",
+      "provider": "openai",
+      "hosts": [
+        "chatgpt.com"
+      ],
+      "ports": [
+        443
+      ],
+      "protocols": [
+        "https",
+        "websocket"
+      ],
+      "adapter": "openai_responses",
+      "routes": [
+        {
+          "path": "/backend-api/codex/responses",
+          "methods": [
+            "POST"
+          ],
+          "protocols": [
+            "https"
+          ]
+        },
+        {
+          "path": "/backend-api/codex/responses",
+          "methods": [
+            "GET"
+          ],
+          "protocols": [
+            "websocket"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "gemini-generate",
+      "provider": "google",
+      "hosts": [
+        "generativelanguage.googleapis.com"
+      ],
+      "ports": [
+        443
+      ],
+      "protocols": [
+        "https"
+      ],
+      "adapter": "gemini",
+      "routes": [
+        {
+          "path": "/v1beta/models/*:generateContent",
+          "methods": [
+            "POST"
+          ]
+        },
+        {
+          "path": "/v1beta/models/*:streamGenerateContent",
+          "methods": [
+            "POST"
+          ]
+        },
+        {
+          "path": "/v1/models/*:generateContent",
+          "methods": [
+            "POST"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "custom-openai-compatible-example",
+      "provider": "custom",
+      "hosts": [
+        "api.custom-llm.local"
+      ],
+      "ports": [
+        443
+      ],
+      "protocols": [
+        "https"
+      ],
+      "adapter": "openai_chat",
+      "enabled": false,
+      "routes": [
+        {
+          "path": "/v1/chat/completions",
+          "methods": [
+            "POST"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+[package]
+name = "qioqio-policy"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "QioQio 唯一策略评估器：identity/endpoints/rules/bypass/providers/model_selection（纯数据、无 I/O）"
+
+[dependencies]
+qioqio-contract.workspace = true
+qioqio-core.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,44 @@
+[package]
+name = "qioqio-daemon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "QioQio daemon：唯一 composition root——生命周期、单实例锁、Control API、Gateway/Frontend/Policy 监督"
+
+[lib]
+name = "qioqio_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "qioqio-daemon"
+path = "src/main.rs"
+
+[dependencies]
+qioqio-contract.workspace = true
+qioqio-core.workspace = true
+qioqio-policy.workspace = true
+qioqio-platform.workspace = true
+qioqio-gateway.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# 单实例 flock（fs2；与 platform journal 同源）
+fs2.workspace = true
+uuid = { version = "1", features = ["v4"] }
+# HTTP 协议层：与 qioqio-gateway 同一套 hyper 1.x（Control API 只在 127.0.0.1）
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1"] }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+bytes = "1"
+# CA 本地生成（`qioqio ca init` / daemon ensure_ca；与 gateway 同版本 rcgen）
+rcgen = { version = "0.14.2", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
+
+[dev-dependencies]
+# 集成测试：raw socket 客户端 + 0600 权限断言
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[lints]
+workspace = true

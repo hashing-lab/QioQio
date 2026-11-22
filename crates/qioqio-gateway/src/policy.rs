@@ -1,0 +1,320 @@
+//! 唯一 PolicyEvaluator 的数据面接线。
+//!
+//! pre-TLS（CONNECT）与 request 两阶段都走 [`qioqio_policy::PolicyEvaluator`]
+//! 单一实现；数据面在每次请求开始 `freeze(now)` 后经
+//! [`EvaluateInput::with_frozen`] 传入（契约 §2「请求开始冻结策略快照」）。
+//! 本模块不产生任何第二套决策。
+//!
+//! [`MitmAppPayload`] 是 Frontend→MITM 的 `X-Agent-Router-App` 身份
+//! payload（b64url JSON，键名保持 archive snake_case 以兼容归档形状）。
+
+use base64::Engine as _;
+use qioqio_contract::{AttributionConfidence, AttributionSource, IngressMode, PolicyDecision};
+use qioqio_policy::{
+    AppIdentity, BypassConfig, EndpointRegistry, EvaluateInput, OrderedRuleStore, PolicyEvaluator,
+    ProviderRegistry,
+};
+
+use crate::events::now_unix;
+
+/// 策略输入平面（stores 由 daemon 装配；gateway 只消费）。
+#[derive(Clone)]
+pub struct PolicyPlane {
+    bypass: BypassConfig,
+    rules: OrderedRuleStore,
+    endpoints: EndpointRegistry,
+    providers: Option<ProviderRegistry>,
+}
+
+impl PolicyPlane {
+    /// 组装（daemon 在请求开始冻结快照的语义由 [`Self::pre_tls_decision`] /
+    /// [`Self::request_decision`] 内部完成）。
+    pub fn new(bypass: BypassConfig, rules: OrderedRuleStore, endpoints: EndpointRegistry) -> Self {
+        Self {
+            bypass,
+            rules,
+            endpoints,
+            providers: None,
+        }
+    }
+
+    /// 附加 provider 解析（契约 §4.2：控制面与数据面一致）。
+    #[must_use]
+    pub fn with_providers(mut self, providers: ProviderRegistry) -> Self {
+        self.providers = Some(providers);
+        self
+    }
+
+    pub fn endpoints(&self) -> &EndpointRegistry {
+        &self.endpoints
+    }
+
+    /// provider 注册表视图（LLM Gateway route 解析用；未装配 → None）。
+    pub fn providers(&self) -> Option<&ProviderRegistry> {
+        self.providers.as_ref()
+    }
+
+    /// pre-TLS（CONNECT）决策：Endpoint-first（unknown → passthrough）。
+    pub fn pre_tls_decision(
+        &self,
+        app: &AppIdentity,
+        host: &str,
+        port: u16,
+        ingress_mode: IngressMode,
+    ) -> PolicyDecision {
+        let endpoint_rule = self.endpoints.host_match(host, port);
+        let evaluator = PolicyEvaluator::new(&self.bypass, &self.rules, self.providers.as_ref());
+        let frozen = evaluator.freeze(now_unix());
+        let input = EvaluateInput::connect(app, host, port, endpoint_rule, ingress_mode)
+            .with_frozen(&frozen);
+        evaluator.evaluate(&input)
+    }
+
+    /// request 阶段决策（HTTP 路径或 MITM TLS 终止后）。
+    #[allow(clippy::too_many_arguments)] // 与 EvaluateInput::request 同形
+    pub fn request_decision(
+        &self,
+        app: &AppIdentity,
+        host: &str,
+        port: u16,
+        method: &str,
+        path: &str,
+        websocket: bool,
+        ingress_mode: IngressMode,
+    ) -> PolicyDecision {
+        self.request_decision_with_model(app, host, port, method, path, websocket, "", ingress_mode)
+    }
+
+    /// request 阶段决策（带原始模型：route 规则的 model 匹配与记录依赖它）。
+    #[allow(clippy::too_many_arguments)] // 与 EvaluateInput::request 同形
+    pub fn request_decision_with_model(
+        &self,
+        app: &AppIdentity,
+        host: &str,
+        port: u16,
+        method: &str,
+        path: &str,
+        websocket: bool,
+        original_model: &str,
+        ingress_mode: IngressMode,
+    ) -> PolicyDecision {
+        let endpoint_match = self
+            .endpoints
+            .match_request(host, port, method, path, websocket);
+        let evaluator = PolicyEvaluator::new(&self.bypass, &self.rules, self.providers.as_ref());
+        let frozen = evaluator.freeze(now_unix());
+        let input = EvaluateInput::request(
+            app,
+            host,
+            port,
+            endpoint_match.as_ref(),
+            method,
+            path,
+            original_model,
+            ingress_mode,
+        )
+        .with_frozen(&frozen);
+        evaluator.evaluate(&input)
+    }
+}
+
+impl std::fmt::Debug for PolicyPlane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolicyPlane")
+            .field("bypass_hosts", &self.bypass.global_hosts().len())
+            .field("endpoints", &self.endpoints.endpoints().len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Frontend→MITM 身份 payload（archive `_b64_json` 的 snake_case 键名）。
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MitmAppPayload {
+    pub name: String,
+    pub executable: String,
+    pub bundle_id: String,
+    pub signing_identifier: String,
+    pub pid: Option<u32>,
+    pub process_start_time: Option<f64>,
+    pub launch_session_id: String,
+    pub source: String,
+    pub confidence: String,
+    pub endpoint_id: String,
+}
+
+impl MitmAppPayload {
+    /// 由身份 + 决策的 endpoint 组装。
+    pub fn from_identity(app: &AppIdentity, endpoint_id: &str) -> Self {
+        Self {
+            name: app.name.clone(),
+            executable: app.executable.clone(),
+            bundle_id: app.bundle_id.clone(),
+            signing_identifier: app.signing_identifier.clone(),
+            pid: app.pid,
+            process_start_time: app.process_start_time,
+            launch_session_id: app.launch_session_id.clone(),
+            source: serde_json::to_value(app.source)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "unknown".to_string()),
+            confidence: serde_json::to_value(app.confidence)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "unknown".to_string()),
+            endpoint_id: endpoint_id.to_string(),
+        }
+    }
+
+    /// b64url（无 padding）编码，archive `_b64_json` 形状。
+    pub fn encode(&self) -> String {
+        let raw = serde_json::to_vec(self).unwrap_or_else(|_| Vec::new());
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    }
+
+    /// 解码（坏 payload → None → MITM 如实按 unknown 身份处理）。
+    pub fn decode(value: &str) -> Option<Self> {
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(value.trim())
+            .ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    /// 还原为 [`AppIdentity`]（未知 source/confidence 词 → unknown，不猜测）。
+    pub fn to_identity(&self) -> AppIdentity {
+        let source: AttributionSource =
+            serde_json::from_value(serde_json::Value::String(self.source.clone()))
+                .unwrap_or(AttributionSource::Unknown);
+        let confidence: AttributionConfidence =
+            serde_json::from_value(serde_json::Value::String(self.confidence.clone()))
+                .unwrap_or(AttributionConfidence::Unknown);
+        AppIdentity {
+            name: if self.name.is_empty() {
+                "unknown".to_string()
+            } else {
+                self.name.clone()
+            },
+            executable: self.executable.clone(),
+            bundle_id: self.bundle_id.clone(),
+            signing_identifier: self.signing_identifier.clone(),
+            pid: self.pid,
+            process_start_time: self.process_start_time,
+            launch_session_id: self.launch_session_id.clone(),
+            source,
+            confidence,
+            script_path: String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qioqio_contract::AttributionConfidence;
+    use qioqio_policy::{BypassConfig, EndpointRegistry, OrderedRuleStore};
+
+    fn plane() -> PolicyPlane {
+        PolicyPlane::new(
+            BypassConfig::empty(),
+            OrderedRuleStore::new(),
+            EndpointRegistry::builtin(),
+        )
+    }
+
+    #[test]
+    fn unknown_endpoint_is_passthrough() {
+        let decision = plane().pre_tls_decision(
+            &AppIdentity::default(),
+            "definitely-not-a-known-host.example",
+            443,
+            IngressMode::SystemProxy,
+        );
+        assert_eq!(decision.decision, "passthrough");
+        assert_eq!(decision.reason, "unknown_endpoint");
+        assert!(!decision.to_gateway());
+    }
+
+    #[test]
+    fn builtin_known_endpoint_keeps() {
+        // 内置 endpoint（api.anthropic.com 等）默认规则 = keep。
+        let decision = plane().pre_tls_decision(
+            &AppIdentity::default(),
+            "api.anthropic.com",
+            443,
+            IngressMode::SystemProxy,
+        );
+        assert!(
+            decision.to_gateway(),
+            "known endpoint must go to gateway: {:?}",
+            decision.decision
+        );
+    }
+
+    #[test]
+    fn global_bypass_wins_pre_tls() {
+        let bypass = BypassConfig::from_json(
+            &serde_json::json!({"global_bypass_hosts": ["api.anthropic.com"]}),
+            None,
+        )
+        .unwrap();
+        let plane = PolicyPlane::new(bypass, OrderedRuleStore::new(), EndpointRegistry::builtin());
+        let decision = plane.pre_tls_decision(
+            &AppIdentity::default(),
+            "api.anthropic.com",
+            443,
+            IngressMode::SystemProxy,
+        );
+        assert_eq!(decision.decision, "bypass");
+        assert_eq!(decision.reason, "global_bypass");
+    }
+
+    #[test]
+    fn request_phase_needs_route_match() {
+        // 已知 host 但 path 不匹配任何 route → passthrough（安全）。
+        let decision = plane().request_decision(
+            &AppIdentity::default(),
+            "api.anthropic.com",
+            443,
+            "GET",
+            "/definitely-not-an-api-route",
+            false,
+            IngressMode::SystemProxy,
+        );
+        assert_eq!(decision.decision, "passthrough");
+        assert_eq!(decision.reason, "unknown_endpoint");
+    }
+
+    #[test]
+    fn payload_round_trip_keeps_snake_case_shape() {
+        let app = AppIdentity {
+            name: "codex".to_string(),
+            executable: "/usr/local/bin/codex".to_string(),
+            pid: Some(4242),
+            launch_session_id: "session-1".to_string(),
+            source: AttributionSource::ConsoleLaunch,
+            confidence: AttributionConfidence::Authoritative,
+            ..AppIdentity::default()
+        };
+        let payload = MitmAppPayload::from_identity(&app, "ep-1");
+        let encoded = payload.encode();
+        // archive 键名保持 snake_case。
+        let decoded_raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&encoded)
+            .unwrap();
+        let text = String::from_utf8(decoded_raw).unwrap();
+        assert!(text.contains("launch_session_id"));
+        assert!(text.contains("signing_identifier"));
+        let back = MitmAppPayload::decode(&encoded).unwrap();
+        assert_eq!(back, payload);
+        let identity = back.to_identity();
+        assert_eq!(identity.source, AttributionSource::ConsoleLaunch);
+        assert_eq!(identity.confidence, AttributionConfidence::Authoritative);
+        assert_eq!(identity.pid, Some(4242));
+    }
+
+    #[test]
+    fn garbage_payload_decodes_to_none() {
+        assert!(MitmAppPayload::decode("!!!not-base64!!!").is_none());
+        assert!(MitmAppPayload::decode("").is_none());
+    }
+}
