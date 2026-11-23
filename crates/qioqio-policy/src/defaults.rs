@@ -23,6 +23,7 @@ pub const BUILTIN_ENDPOINT_IDS: &[&str] = &[
     "openai-responses",
     "openai-chat",
     "anthropic-messages",
+    "anthropic-messages-bigmodel",
     "openai-codex-backend",
     "gemini-generate",
     "custom-openai-compatible-example",
@@ -72,13 +73,13 @@ mod tests {
             .find(|e| e.id == "custom-openai-compatible-example")
             .expect("custom example present");
         assert!(!custom.enabled);
-        assert_eq!(registry.builtin_ids().len(), 6);
+        assert_eq!(registry.builtin_ids().len(), 7);
         assert!(registry.to_contract().iter().all(|e| !e.custom));
     }
 
     #[test]
     fn builtin_endpoint_counts() {
         let registry = builtin_registry();
-        assert_eq!(registry.endpoints().iter().filter(|e| e.enabled).count(), 5);
+        assert_eq!(registry.endpoints().iter().filter(|e| e.enabled).count(), 6);
     }
 }

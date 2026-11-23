@@ -46,8 +46,9 @@ fn golden_registry_fixture_roundtrips() {
     let doc2: EndpointDocument = serde_json::from_str(&reserialized).unwrap();
     let registry2 = EndpointRegistry::from_document(&doc2).unwrap();
     assert_eq!(registry.endpoints(), registry2.endpoints());
-    // 4 个唯一 host（api.openai.com 被两条 endpoint 去重共享）。
-    assert_eq!(registry.known_hosts().len(), 4);
+    // 5 个唯一 host（api.openai.com 被两条 endpoint 去重共享；
+    // anthropic-messages 与 anthropic-messages-bigmodel 各自独立 host）。
+    assert_eq!(registry.known_hosts().len(), 5);
     assert_eq!(registry.known_hosts(), registry2.known_hosts());
 }
 
@@ -108,6 +109,37 @@ fn anthropic_and_gemini_routes() {
         .match_request("api.anthropic.com", 443, "POST", "/v1/messages", false)
         .unwrap();
     assert_eq!(m.adapter, "anthropic_messages");
+    // BigModel 的 Anthropic 兼容端点（2026-11-23 真机：本机 claude 实际走
+    // open.bigmodel.cn，原为 unknown_endpoint 透传，用户决定纳入白名单）。
+    let bm = registry
+        .match_request(
+            "open.bigmodel.cn",
+            443,
+            "POST",
+            "/api/anthropic/v1/messages",
+            false,
+        )
+        .expect("POST /api/anthropic/v1/messages must match bigmodel endpoint");
+    assert_eq!(bm.endpoint_id, "anthropic-messages-bigmodel");
+    assert_eq!(bm.adapter, "anthropic_messages");
+    assert!(
+        registry
+            .match_request("open.bigmodel.cn", 443, "POST", "/v1/messages", false)
+            .is_some(),
+        "兼容 /v1/messages 直连路径"
+    );
+    // 同 host 非 POST 不命中（与 anthropic-messages 同语义）。
+    assert!(
+        registry
+            .match_request(
+                "open.bigmodel.cn",
+                443,
+                "GET",
+                "/api/anthropic/v1/messages",
+                false
+            )
+            .is_none()
+    );
     let gem = registry
         .match_request(
             "generativelanguage.googleapis.com",
@@ -241,7 +273,7 @@ fn explicit_empty_endpoints_list_disables_registry() {
 
     let missing: EndpointDocument = serde_json::from_str(r#"{"version": 1}"#).unwrap();
     let registry = EndpointRegistry::from_document(&missing).unwrap();
-    assert_eq!(registry.endpoints().len(), 6, "缺省 endpoints 落内置白名单");
+    assert_eq!(registry.endpoints().len(), 7, "缺省 endpoints 落内置白名单");
 }
 
 #[test]

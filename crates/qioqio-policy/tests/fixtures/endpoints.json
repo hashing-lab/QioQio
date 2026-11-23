@@ -81,6 +81,34 @@
       ]
     },
     {
+      "id": "anthropic-messages-bigmodel",
+      "provider": "anthropic",
+      "hosts": [
+        "open.bigmodel.cn"
+      ],
+      "ports": [
+        443
+      ],
+      "protocols": [
+        "https"
+      ],
+      "adapter": "anthropic_messages",
+      "routes": [
+        {
+          "path": "/api/anthropic/v1/messages",
+          "methods": [
+            "POST"
+          ]
+        },
+        {
+          "path": "/v1/messages",
+          "methods": [
+            "POST"
+          ]
+        }
+      ]
+    },
+    {
       "id": "openai-codex-backend",
       "provider": "openai",
       "hosts": [
