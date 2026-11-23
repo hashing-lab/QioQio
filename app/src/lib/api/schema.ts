@@ -1004,6 +1004,101 @@ export type HookStats = {
   timedOut: number;
 };
 
+export type PluginLifecycleState =
+  | "discovered"
+  | "installed"
+  | "enabled"
+  | "disabled"
+  | "failed"
+  | "updating"
+  | "rolled_back";
+
+export type PluginOrigin = "builtin_official" | "local_declarative";
+
+export type PluginTrustBoundary =
+  | "in_process_builtin"
+  | "declarative_config_only"
+  | "external_process_rpc_reserved";
+
+export type PluginUiSlot =
+  | "home_summary"
+  | "traffic_analytics"
+  | "routing_extension"
+  | "settings_section";
+
+export type PluginIntegrityMetadata = {
+  sha256?: string;
+  signed: boolean;
+  signer?: string;
+};
+
+export type PluginManifest = {
+  pluginId: string;
+  name: string;
+  version: string;
+  description: string;
+  publisher: string;
+  pluginApiVersion: number;
+  supportedQioqioVersions: string;
+  capabilities: string[];
+  requestedPermissions: string[];
+  entrypoint: string;
+  adapterType: string;
+  configSchema: Record<string, unknown>;
+  integrity?: PluginIntegrityMetadata;
+  uiSlot?: PluginUiSlot;
+};
+
+export type PluginVersionRecord = {
+  version: string;
+  manifest: PluginManifest;
+  config: Record<string, unknown>;
+  installedAt: number;
+  status: string;
+};
+
+export type PluginLifecycleEvent = {
+  action: string;
+  fromVersion?: string;
+  toVersion?: string;
+  ok: boolean;
+  detail?: string;
+  ts: number;
+};
+
+export type PluginRecord = {
+  manifest: PluginManifest;
+  origin: PluginOrigin;
+  trustBoundary: PluginTrustBoundary;
+  state: PluginLifecycleState;
+  grantedPermissions: string[];
+  config: Record<string, unknown>;
+  previousVersion?: PluginVersionRecord;
+  history: PluginLifecycleEvent[];
+  lastError?: string;
+  registeredResources: string[];
+  updatedAt: number;
+};
+
+export type PluginValidationResult = {
+  valid: boolean;
+  errors: string[];
+  grantedPermissions: string[];
+};
+
+export type ExternalMcpServerConfig = {
+  id: string;
+  name: string;
+  transport: "stdio" | "sse" | "streamable_http";
+  commandOrUrl: string;
+  args: string[];
+  envKeys: string[];
+  targetAgents: string[];
+  enabled: boolean;
+  note?: string;
+  updatedAt?: number;
+};
+
 export type RoutingGroup = {
   id: string;
   name: string;

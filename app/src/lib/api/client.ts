@@ -514,6 +514,83 @@ export const api = {
       body: input ?? {},
     }),
 
+  plugins: (signal?: AbortSignal) =>
+    apiRequest<{
+      apiVersion: number;
+      qioqioVersion: string;
+      plugins: import("./schema").PluginRecord[];
+      externalMcpServers: import("./schema").ExternalMcpServerConfig[];
+      mcpBoundaryNote: string;
+    }>("/api/plugins", { signal }),
+
+  validatePlugin: (manifest: import("./schema").PluginManifest) =>
+    apiRequest<import("./schema").PluginValidationResult>("/api/plugins/validate", {
+      method: "POST",
+      body: { manifest },
+    }),
+
+  installPlugin: (manifest: import("./schema").PluginManifest, config?: Record<string, unknown>) =>
+    apiRequest<{ plugin: import("./schema").PluginRecord }>("/api/plugins/install", {
+      method: "POST",
+      body: { manifest, config: config ?? {} },
+    }),
+
+  enablePlugin: (id: string) =>
+    apiRequest<{ plugin: import("./schema").PluginRecord }>(
+      `/api/plugins/${encodeURIComponent(id)}/enable`,
+      { method: "POST" },
+    ),
+
+  disablePlugin: (id: string) =>
+    apiRequest<{ plugin: import("./schema").PluginRecord }>(
+      `/api/plugins/${encodeURIComponent(id)}/disable`,
+      { method: "POST" },
+    ),
+
+  configurePlugin: (id: string, config: Record<string, unknown>) =>
+    apiRequest<{ plugin: import("./schema").PluginRecord }>(
+      `/api/plugins/${encodeURIComponent(id)}/config`,
+      { method: "PATCH", body: { config } },
+    ),
+
+  updatePlugin: (
+    id: string,
+    body: {
+      manifest: import("./schema").PluginManifest;
+      config?: Record<string, unknown>;
+      simulateFailure?: boolean;
+    },
+  ) =>
+    apiRequest<{
+      updated: boolean;
+      rolledBack: boolean;
+      error?: string;
+      plugin: import("./schema").PluginRecord;
+    }>(`/api/plugins/${encodeURIComponent(id)}/update`, {
+      method: "POST",
+      body,
+    }),
+
+  rollbackPlugin: (id: string) =>
+    apiRequest<{ plugin: import("./schema").PluginRecord }>(
+      `/api/plugins/${encodeURIComponent(id)}/rollback`,
+      { method: "POST" },
+    ),
+
+  uninstallPlugin: (id: string) =>
+    apiRequest<{ ok: true }>(`/api/plugins/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  upsertExternalMcp: (server: import("./schema").ExternalMcpServerConfig) =>
+    apiRequest<{ server: import("./schema").ExternalMcpServerConfig }>(
+      "/api/plugins/external-mcp",
+      { method: "POST", body: server },
+    ),
+
+  deleteExternalMcp: (id: string) =>
+    apiRequest<{ ok: true }>(`/api/plugins/external-mcp/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
   policySnapshot: (signal?: AbortSignal) => apiRequest<Record<string, unknown>>("/api/policy", { signal }),
 
   /* §3.8 Provider / Model */

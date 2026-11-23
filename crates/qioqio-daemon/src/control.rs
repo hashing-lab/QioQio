@@ -617,6 +617,20 @@ async fn route(
         (&Method::POST, ["hooks", "test"]) => test_hook_handler(rt, body, cors).await,
         (&Method::PATCH, ["hooks", id]) => patch_hook_handler(rt, id, body, cors),
         (&Method::DELETE, ["hooks", id]) => delete_hook_handler(rt, id, cors),
+        (&Method::GET, ["plugins"]) => list_plugins_handler(rt, cors),
+        (&Method::POST, ["plugins", "validate"]) => validate_plugin_handler(rt, body, cors),
+        (&Method::POST, ["plugins", "install"]) => install_plugin_handler(rt, body, cors),
+        (&Method::GET, ["plugins", "external-mcp"]) => list_external_mcp_handler(rt, cors),
+        (&Method::POST, ["plugins", "external-mcp"]) => upsert_external_mcp_handler(rt, body, cors),
+        (&Method::DELETE, ["plugins", "external-mcp", id]) => {
+            delete_external_mcp_handler(rt, id, cors)
+        }
+        (&Method::POST, ["plugins", id, "enable"]) => enable_plugin_handler(rt, id, cors),
+        (&Method::POST, ["plugins", id, "disable"]) => disable_plugin_handler(rt, id, cors),
+        (&Method::PATCH, ["plugins", id, "config"]) => configure_plugin_handler(rt, id, body, cors),
+        (&Method::POST, ["plugins", id, "update"]) => update_plugin_handler(rt, id, body, cors),
+        (&Method::POST, ["plugins", id, "rollback"]) => rollback_plugin_handler(rt, id, cors),
+        (&Method::DELETE, ["plugins", id]) => delete_plugin_handler(rt, id, cors),
         (&Method::GET, ["providers"]) => json_response(
             StatusCode::OK,
             json!({"providers": provider_views(rt)}),
@@ -5013,6 +5027,325 @@ async fn test_hook_handler(
     };
     let deliveries = rt.extensions.test_hook(input).await;
     json_response(StatusCode::OK, json!({ "deliveries": deliveries }), cors)
+}
+
+// ---------------------------------------------------------------------------
+// Stage 07：Plugin System 与外部 MCP 配置适配（严禁自建工具执行运行时）
+
+fn publish_plugin_change(rt: &Arc<DaemonRuntime>, plugin_id: &str, action: &str) {
+    rt.bus.publish(
+        "plugins.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "pluginId": plugin_id, "action": action }),
+    );
+    rt.bus.publish(
+        "middleware.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "source": "plugin", "pluginId": plugin_id }),
+    );
+    rt.bus.publish(
+        "hooks.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "source": "plugin", "pluginId": plugin_id }),
+    );
+}
+
+fn list_plugins_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    json_response(
+        StatusCode::OK,
+        json!({
+            "apiVersion": qioqio_contract::PLUGIN_API_VERSION,
+            "qioqioVersion": crate::plugins::QIOQIO_HOST_VERSION,
+            "plugins": rt.plugins.list_plugins(),
+            "externalMcpServers": rt.plugins.list_external_mcp(),
+            "mcpBoundaryNote": "External MCP adapter manages external client configurations only; QioQio does not host or execute built-in MCP tools.",
+        }),
+        cors,
+    )
+}
+
+fn validate_plugin_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let payload = body.get("manifest").cloned().unwrap_or(body);
+    let manifest: qioqio_contract::PluginManifest = match serde_json::from_value(payload) {
+        Ok(m) => m,
+        Err(err) => return bad_request(&format!("invalid plugin manifest: {err}"), cors),
+    };
+    let validation = rt.plugins.validate_manifest(&manifest);
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(validation).unwrap_or_default(),
+        cors,
+    )
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallPluginBody {
+    manifest: qioqio_contract::PluginManifest,
+    #[serde(default)]
+    config: Option<Value>,
+}
+
+fn install_plugin_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let (manifest, cfg) = if body.get("manifest").is_some() {
+        match serde_json::from_value::<InstallPluginBody>(body) {
+            Ok(parsed) => (parsed.manifest, parsed.config.unwrap_or_else(|| json!({}))),
+            Err(err) => return bad_request(&format!("invalid install payload: {err}"), cors),
+        }
+    } else {
+        match serde_json::from_value::<qioqio_contract::PluginManifest>(body) {
+            Ok(m) => (m, json!({})),
+            Err(err) => return bad_request(&format!("invalid plugin manifest: {err}"), cors),
+        }
+    };
+    match rt.plugins.install(manifest, cfg, unix_seconds()) {
+        Ok(plugin) => {
+            publish_plugin_change(rt, &plugin.manifest.plugin_id, "installed");
+            json_response(StatusCode::CREATED, json!({ "plugin": plugin }), cors)
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn enable_plugin_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    match rt.plugins.enable(&id, &rt.extensions, unix_seconds()) {
+        Ok(plugin) => {
+            publish_plugin_change(rt, &id, "enabled");
+            json_response(StatusCode::OK, json!({ "plugin": plugin }), cors)
+        }
+        Err(detail) if detail.contains("not found") => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(detail),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn disable_plugin_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    match rt.plugins.disable(&id, &rt.extensions, unix_seconds()) {
+        Ok(plugin) => {
+            publish_plugin_change(rt, &id, "disabled");
+            json_response(StatusCode::OK, json!({ "plugin": plugin }), cors)
+        }
+        Err(detail) if detail.contains("not found") => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(detail),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn configure_plugin_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let cfg = body.get("config").cloned().unwrap_or(body);
+    match rt.plugins.configure(&id, cfg, &rt.extensions, unix_seconds()) {
+        Ok(plugin) => {
+            publish_plugin_change(rt, &id, "configured");
+            json_response(StatusCode::OK, json!({ "plugin": plugin }), cors)
+        }
+        Err(detail) if detail.contains("not found") => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(detail),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdatePluginBody {
+    manifest: qioqio_contract::PluginManifest,
+    #[serde(default)]
+    config: Option<Value>,
+    #[serde(default)]
+    simulate_failure: bool,
+}
+
+fn update_plugin_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let parsed: UpdatePluginBody = match serde_json::from_value(body) {
+        Ok(p) => p,
+        Err(err) => return bad_request(&format!("invalid update payload: {err}"), cors),
+    };
+    match rt.plugins.update(
+        &id,
+        parsed.manifest,
+        parsed.config,
+        parsed.simulate_failure,
+        &rt.extensions,
+        unix_seconds(),
+    ) {
+        Ok(outcome) => {
+            publish_plugin_change(
+                rt,
+                &id,
+                if outcome.rolled_back { "rolled_back" } else { "updated" },
+            );
+            json_response(
+                StatusCode::OK,
+                serde_json::to_value(outcome).unwrap_or_default(),
+                cors,
+            )
+        }
+        Err(detail) if detail.contains("not found") => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(detail),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn rollback_plugin_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    match rt.plugins.rollback(&id, &rt.extensions, unix_seconds()) {
+        Ok(plugin) => {
+            publish_plugin_change(rt, &id, "rolled_back");
+            json_response(StatusCode::OK, json!({ "plugin": plugin }), cors)
+        }
+        Err(detail) if detail.contains("not found") => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(detail),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn delete_plugin_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    match rt.plugins.uninstall(&id, &rt.extensions) {
+        Ok(()) => {
+            publish_plugin_change(rt, &id, "uninstalled");
+            json_response(StatusCode::OK, json!({ "ok": true }), cors)
+        }
+        Err(detail) if detail.contains("not found") => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(detail),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn list_external_mcp_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    json_response(
+        StatusCode::OK,
+        json!({ "servers": rt.plugins.list_external_mcp() }),
+        cors,
+    )
+}
+
+fn upsert_external_mcp_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let payload = body.get("server").cloned().unwrap_or(body);
+    let cfg: qioqio_contract::ExternalMcpServerConfig = match serde_json::from_value(payload) {
+        Ok(c) => c,
+        Err(err) => return bad_request(&format!("invalid external mcp config: {err}"), cors),
+    };
+    match rt.plugins.upsert_external_mcp(cfg, unix_seconds()) {
+        Ok(saved) => {
+            rt.bus.publish(
+                "plugins.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "externalMcpId": saved.id, "action": "upserted" }),
+            );
+            json_response(StatusCode::CREATED, json!({ "server": saved }), cors)
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn delete_external_mcp_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    match rt.plugins.delete_external_mcp(&id) {
+        Ok(true) => {
+            rt.bus.publish(
+                "plugins.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "externalMcpId": id, "action": "deleted" }),
+            );
+            json_response(StatusCode::OK, json!({ "ok": true }), cors)
+        }
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("external mcp '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -179,6 +179,18 @@ impl Paths {
         self.policy_dir.join("hooks.json")
     }
 
+    /// Stage 07：Plugin Host 注册与生命周期状态持久化文件（`<home>/config/plugins.json`，0600）。
+    #[must_use]
+    pub fn plugins_file(&self) -> PathBuf {
+        self.policy_dir.join("plugins.json")
+    }
+
+    /// Stage 07：外部 MCP Server 配置适配文件（`<home>/config/external-mcp.json`，0600，仅存元数据/环境变量键名）。
+    #[must_use]
+    pub fn external_mcp_file(&self) -> PathBuf {
+        self.policy_dir.join("external-mcp.json")
+    }
+
     /// Control API Bearer token 文件（0600）。
     #[must_use]
     pub fn control_token_file(&self) -> PathBuf {

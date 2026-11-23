@@ -145,6 +145,17 @@ export function refreshExtensions(): Promise<boolean> {
   });
 }
 
+export function refreshPlugins(): Promise<boolean> {
+  return swallow("plugins", async () => {
+    const res = await api.plugins();
+    useQio.setState({
+      pluginApiVersion: res.apiVersion,
+      plugins: res.plugins,
+      externalMcpServers: res.externalMcpServers,
+    });
+  });
+}
+
 export function refreshProviders(): Promise<boolean> {
   return swallow("providers", async () => {
     const { providers } = await api.providers();
@@ -236,6 +247,7 @@ export async function refreshAll(): Promise<void> {
     refreshRules(),
     refreshRouting(),
     refreshExtensions(),
+    refreshPlugins(),
     refreshProviders(),
     refreshModels(),
     refreshSubscriptions(),
@@ -315,6 +327,10 @@ export function connectRuntime(): () => void {
         break;
       case "middleware.updated":
       case "hooks.updated":
+        schedule("extensions", refreshExtensions);
+        break;
+      case "plugins.updated":
+        schedule("plugins", refreshPlugins);
         schedule("extensions", refreshExtensions);
         break;
       case "recovery.phase":

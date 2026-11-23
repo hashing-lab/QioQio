@@ -4,6 +4,7 @@ import type {
   Agent,
   AgentProfile,
   DiagEvent,
+  ExternalMcpServerConfig,
   FailureKind,
   GatewayHookEvent,
   GatewayHookSpec,
@@ -15,6 +16,9 @@ import type {
   MiddlewareSpec,
   Model,
   Page,
+  PluginManifest,
+  PluginRecord,
+  PluginValidationResult,
   Provider,
   ProviderCircuitSnapshot,
   ProxyService,
@@ -73,6 +77,7 @@ import {
   refreshModels,
   refreshRouting,
   refreshExtensions,
+  refreshPlugins,
   refreshSubscriptions,
   refreshSettings,
   refreshStatus,
@@ -177,6 +182,9 @@ export type Data = {
   hooks: GatewayHookSpec[];
   hookDeliveries: HookDeliveryRecord[];
   hookStats: Record<string, HookStats>;
+  plugins: PluginRecord[];
+  pluginApiVersion: number;
+  externalMcpServers: ExternalMcpServerConfig[];
   endpoints: HostEntry[];
   bypass: HostEntry[];
   requests: RequestLog[];
@@ -322,6 +330,15 @@ type Actions = {
     connectionId?: string;
     metadata?: Record<string, unknown>;
   }) => Promise<HookDeliveryRecord[]>;
+  validatePlugin: (manifest: PluginManifest) => Promise<PluginValidationResult | null>;
+  installPlugin: (manifest: PluginManifest, config?: Record<string, unknown>) => Promise<boolean>;
+  enablePlugin: (id: string) => Promise<void>;
+  disablePlugin: (id: string) => Promise<void>;
+  configurePlugin: (id: string, config: Record<string, unknown>) => Promise<boolean>;
+  rollbackPlugin: (id: string) => Promise<void>;
+  uninstallPlugin: (id: string) => void;
+  upsertExternalMcp: (server: ExternalMcpServerConfig) => Promise<boolean>;
+  deleteExternalMcp: (id: string) => void;
   setHosts: (list: "endpoints" | "bypass", hosts: HostEntry[]) => void;
   /** Console Launch：启动会话（POST /api/launch）与停止（POST /api/launch/{id}/stop）。 */
   launchStart: (body: { executable: string; name?: string }) => void;
@@ -412,6 +429,9 @@ function initialData(): Data {
     hooks: [],
     hookDeliveries: [],
     hookStats: {},
+    plugins: [],
+    pluginApiVersion: 1,
+    externalMcpServers: [],
     endpoints: [],
     bypass: [],
     requests: [],
@@ -1531,6 +1551,104 @@ export const useQio = create<Store>()(
           toastApiError(get, e);
           return [];
         }
+      },
+      validatePlugin: async (manifest) => {
+        if (demoImpl()) return null;
+        try {
+          return await api.validatePlugin(manifest);
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return null;
+        }
+      },
+      installPlugin: async (manifest, config) => {
+        if (demoImpl()) return false;
+        try {
+          const { plugin } = await api.installPlugin(manifest, config);
+          await refreshPlugins();
+          get().toast({ tone: "ok", title: `已安装插件「${plugin.manifest.name}」` });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      enablePlugin: async (id) => {
+        if (demoImpl()) return;
+        try {
+          await api.enablePlugin(id);
+          await Promise.all([refreshPlugins(), refreshExtensions()]);
+          get().toast({ tone: "ok", title: `已启用插件 ${id}` });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        }
+      },
+      disablePlugin: async (id) => {
+        if (demoImpl()) return;
+        try {
+          await api.disablePlugin(id);
+          await Promise.all([refreshPlugins(), refreshExtensions()]);
+          get().toast({ tone: "ok", title: `已禁用插件并清理注册资源`, detail: id });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        }
+      },
+      configurePlugin: async (id, config) => {
+        if (demoImpl()) return false;
+        try {
+          await api.configurePlugin(id, config);
+          await Promise.all([refreshPlugins(), refreshExtensions()]);
+          get().toast({ tone: "ok", title: `已保存插件配置` });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      rollbackPlugin: async (id) => {
+        if (demoImpl()) return;
+        try {
+          const { plugin } = await api.rollbackPlugin(id);
+          await Promise.all([refreshPlugins(), refreshExtensions()]);
+          get().toast({
+            tone: "ok",
+            title: `已回滚插件到 v${plugin.manifest.version}`,
+          });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        }
+      },
+      uninstallPlugin: (id) => {
+        if (demoImpl()) return;
+        api
+          .uninstallPlugin(id)
+          .then(async () => {
+            await Promise.all([refreshPlugins(), refreshExtensions()]);
+            get().toast({ tone: "ok", title: "已卸载插件并清理扩展注册" });
+          })
+          .catch((e: unknown) => toastApiError(get, e));
+      },
+      upsertExternalMcp: async (server) => {
+        if (demoImpl()) return false;
+        try {
+          await api.upsertExternalMcp(server);
+          await refreshPlugins();
+          get().toast({ tone: "ok", title: `已保存外部 MCP 配置「${server.name}」` });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      deleteExternalMcp: (id) => {
+        if (demoImpl()) return;
+        api
+          .deleteExternalMcp(id)
+          .then(async () => {
+            await refreshPlugins();
+            get().toast({ tone: "ok", title: "已移除外部 MCP 配置" });
+          })
+          .catch((e: unknown) => toastApiError(get, e));
       },
       setHosts: (list, hosts) => {
         const demo = demoImpl();

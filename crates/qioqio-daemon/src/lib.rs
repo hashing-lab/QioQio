@@ -32,6 +32,7 @@ pub mod logging;
 pub mod media_strip;
 pub mod models;
 pub mod paths;
+pub mod plugins;
 pub mod providers;
 pub mod proxy;
 pub mod requests;

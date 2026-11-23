@@ -79,6 +79,17 @@ export type {
   GatewayHookSpec,
   HookDeliveryRecord,
   HookStats,
+  PluginLifecycleState,
+  PluginOrigin,
+  PluginTrustBoundary,
+  PluginUiSlot,
+  PluginIntegrityMetadata,
+  PluginManifest,
+  PluginVersionRecord,
+  PluginLifecycleEvent,
+  PluginRecord,
+  PluginValidationResult,
+  ExternalMcpServerConfig,
 } from "@/lib/api/schema";
 
 import type {

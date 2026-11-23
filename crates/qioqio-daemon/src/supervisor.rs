@@ -289,6 +289,8 @@ pub struct DaemonRuntime {
     pub routing: Arc<crate::routing::RoutingStore>,
     /// Stage 06 Middleware 与 Gateway Lifecycle Hooks 存储（与 MitmDeps 共享）。
     pub extensions: Arc<crate::extensions::ExtensionStore>,
+    /// Stage 07 Plugin Host 与外部 MCP 配置管理（严禁工具执行运行时）。
+    pub plugins: Arc<crate::plugins::PluginHost>,
     /// 当前活跃的前端监听端口（供 SocketIdentityResolver 精准匹配连接）。
     pub frontend_listener_port: Arc<AtomicU16>,
     /// 健康快照。
@@ -1221,6 +1223,14 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         paths.hooks_file(),
         Some(Arc::clone(&sink) as Arc<dyn EventSink>),
     ));
+    let plugins = Arc::new(crate::plugins::PluginHost::load_or_init(
+        paths.plugins_file(),
+        paths.external_mcp_file(),
+    ));
+    plugins.sync_enabled_to_extensions(
+        &extensions,
+        crate::events::now_unix_ms() as f64 / 1000.0,
+    );
     let babeltele = Arc::new(
         BabelTeleContextOptimizer::from_agents(settings.babel_tele_agents.clone())
             .with_options(settings.babel_tele_options.clone()),
@@ -1360,6 +1370,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         subscriptions,
         routing,
         extensions,
+        plugins,
         frontend_listener_port,
         health: Mutex::new(health),
         listeners: Mutex::new(listener_set),

@@ -1,11 +1,18 @@
 import * as React from "react";
-import { Download, Power } from "lucide-react";
-import type { BabelTeleCompressionBackend, StorageStats } from "@/lib/api/schema";
+import { Download, Plus, Power, RotateCcw, ShieldCheck, Trash2 } from "lucide-react";
+import type {
+  BabelTeleCompressionBackend,
+  ExternalMcpServerConfig,
+  PluginManifest,
+  PluginValidationResult,
+  StorageStats,
+} from "@/lib/api/schema";
 import { useQio } from "@/store/useQio";
 import { api } from "@/lib/api/client";
 import { bytes } from "@/lib/format";
 import { Button } from "@/components/ui/button";
-import { Chip, Segmented, Select, Switch } from "@/components/ui/controls";
+import { Chip, Input, Segmented, Select, Switch } from "@/components/ui/controls";
+import { Sheet } from "@/components/ui/dialog";
 import { DisclosureSection } from "@/components/ui/Primitives";
 import { StatusIndicator } from "@/components/ui/StatusIndicator";
 
@@ -54,6 +61,11 @@ export function Settings() {
   const st = s.settings;
   const up = s.updateSettings;
   const [experimentalOpen, setExperimentalOpen] = React.useState(false);
+  const [installPluginOpen, setInstallPluginOpen] = React.useState(false);
+  const [mcpName, setMcpName] = React.useState("");
+  const [mcpTransport, setMcpTransport] = React.useState<"stdio" | "sse" | "streamable_http">("stdio");
+  const [mcpCmd, setMcpCmd] = React.useState("");
+  const [mcpEnvKeys, setMcpEnvKeys] = React.useState("");
 
   const exportConfig = () => {
     const data = {
@@ -293,8 +305,269 @@ export function Settings() {
             </div>
           </Item>
         </Group>
+
+        <Group
+          title={`插件系统与扩展生态（Plugin API v${s.pluginApiVersion}）`}
+          footer="未知 API 版本、未知 Capability 与越权 Permission（跨 Provider 读取密钥、修改系统代理、信任 CA、内置工具执行）默认拒绝；禁用/卸载清理注册资源。"
+        >
+          <Item
+            label="安装声明式插件"
+            desc={`已加载 ${s.plugins.length} 个插件（官方内置不可卸载，第三方声明式遵循严格权能隔离）`}
+          >
+            <Button size="sm" onClick={() => setInstallPluginOpen(true)}>
+              <Plus className="size-3" /> 安装声明式插件
+            </Button>
+          </Item>
+          {s.plugins.map((p) => {
+            const enabled = p.state === "enabled";
+            return (
+              <div key={p.manifest.pluginId} className="flex flex-wrap items-center gap-3 px-4 py-3 text-[12px]">
+                <div className="min-w-[200px] flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[13px] font-medium text-fg">{p.manifest.name}</span>
+                    <Chip mono>v{p.manifest.version}</Chip>
+                    <Chip>{p.origin === "builtin_official" ? "官方内置" : "本地声明式"}</Chip>
+                    <Chip>{p.trustBoundary}</Chip>
+                    {p.manifest.uiSlot && <Chip>UI Slot: {p.manifest.uiSlot}</Chip>}
+                  </div>
+                  <div className="mt-0.5 text-[11.5px] text-fg-3">
+                    {p.manifest.description} · Capabilities: {p.manifest.capabilities.join(", ")} · Granted:{" "}
+                    {p.grantedPermissions.join(", ") || "none"}
+                  </div>
+                  {p.lastError && <div className="mt-0.5 font-mono text-[11px] text-err">{p.lastError}</div>}
+                </div>
+                <div className="flex items-center gap-2">
+                  {p.previousVersion && (
+                    <Button
+                      size="xs"
+                      onClick={() => void s.rollbackPlugin(p.manifest.pluginId)}
+                      title={`回滚至 v${p.previousVersion.version}`}
+                    >
+                      <RotateCcw className="size-3" /> 回滚
+                    </Button>
+                  )}
+                  <Switch
+                    size="sm"
+                    checked={enabled}
+                    onChange={(v) =>
+                      void (v
+                        ? s.enablePlugin(p.manifest.pluginId)
+                        : s.disablePlugin(p.manifest.pluginId))
+                    }
+                    label={`启用插件 ${p.manifest.name}`}
+                  />
+                  {p.origin !== "builtin_official" && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="text-err"
+                      onClick={() => s.uninstallPlugin(p.manifest.pluginId)}
+                    >
+                      <Trash2 className="size-3" />
+                    </Button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </Group>
+
+        <Group
+          title="外部 MCP Server 配置适配（非工具运行时）"
+          footer="仅管理外部 Agent 的 MCP 配置元数据（仅声明环境变量键名，严禁填写任何明文密钥）；QioQio 绝不自建 MCP Tool Server 或执行工具调用。"
+        >
+          <div className="flex flex-wrap items-center gap-2 px-4 py-3 text-[12px]">
+            <Input
+              value={mcpName}
+              onChange={(e) => setMcpName(e.target.value)}
+              placeholder="名称（如 github-mcp）"
+              className="h-7 w-[150px]"
+            />
+            <Select
+              ariaLabel="MCP 传输"
+              value={mcpTransport}
+              onChange={(v) => setMcpTransport(v as "stdio" | "sse" | "streamable_http")}
+              options={[
+                { value: "stdio", label: "stdio" },
+                { value: "sse", label: "sse" },
+                { value: "streamable_http", label: "streamable_http" },
+              ]}
+              className="w-[140px]"
+            />
+            <Input
+              value={mcpCmd}
+              onChange={(e) => setMcpCmd(e.target.value)}
+              placeholder="命令或 URL（如 npx @modelcontextprotocol/server-git）"
+              className="h-7 min-w-[200px] flex-1 font-mono"
+            />
+            <Input
+              value={mcpEnvKeys}
+              onChange={(e) => setMcpEnvKeys(e.target.value)}
+              placeholder="环境变量键名（逗号分隔，仅键名）"
+              className="h-7 w-[190px] font-mono"
+            />
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={!mcpName.trim() || !mcpCmd.trim()}
+              onClick={() => {
+                const parts = mcpCmd.trim().split(/\s+/);
+                const server: ExternalMcpServerConfig = {
+                  id: "mcp-" + Date.now().toString(36).slice(-5),
+                  name: mcpName.trim(),
+                  transport: mcpTransport,
+                  commandOrUrl: parts[0],
+                  args: parts.slice(1),
+                  envKeys: mcpEnvKeys
+                    .split(",")
+                    .map((k) => k.trim())
+                    .filter(Boolean),
+                  targetAgents: [],
+                  enabled: true,
+                };
+                void s.upsertExternalMcp(server).then((ok) => {
+                  if (ok) {
+                    setMcpName("");
+                    setMcpCmd("");
+                    setMcpEnvKeys("");
+                  }
+                });
+              }}
+            >
+              <Plus className="size-3" /> 添加配置
+            </Button>
+          </div>
+          {s.externalMcpServers.length === 0 ? (
+            <div className="px-4 py-3 text-[12px] text-fg-3">暂无外部 MCP Server 声明配置。</div>
+          ) : (
+            s.externalMcpServers.map((m) => (
+              <div key={m.id} className="flex flex-wrap items-center gap-2 px-4 py-2.5 text-[12px]">
+                <span className="font-medium text-fg">{m.name}</span>
+                <Chip>{m.transport}</Chip>
+                <Chip mono>{m.commandOrUrl} {m.args.join(" ")}</Chip>
+                {m.envKeys.length > 0 && <Chip mono>ENV: {m.envKeys.join(", ")}</Chip>}
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  className="ml-auto text-err"
+                  onClick={() => s.deleteExternalMcp(m.id)}
+                >
+                  <Trash2 className="size-3" />
+                </Button>
+              </div>
+            ))
+          )}
+        </Group>
+
+        <InstallPluginSheet open={installPluginOpen} onOpenChange={setInstallPluginOpen} />
       </div>
     </div>
+  );
+}
+
+function InstallPluginSheet({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+}) {
+  const s = useQio();
+  const [manifestText, setManifestText] = React.useState(
+    JSON.stringify(
+      {
+        pluginId: "com.local.header-note",
+        name: "Custom Header Note",
+        version: "1.0.0",
+        description: "Declarative sample middleware plugin",
+        publisher: "Local User",
+        pluginApiVersion: 1,
+        supportedQioqioVersions: ">=0.1.0",
+        capabilities: ["gateway_middleware"],
+        requestedPermissions: ["contribute_middleware"],
+        entrypoint: "decl::header",
+        adapterType: "middleware",
+        configSchema: {
+          type: "object",
+          properties: { headerName: { type: "string" }, headerValue: { type: "string" } },
+          required: ["headerName", "headerValue"],
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  const [configText, setConfigText] = React.useState(
+    '{"headerName":"x-plugin-tag","headerValue":"local-v1"}',
+  );
+  const [validation, setValidation] = React.useState<PluginValidationResult | null>(null);
+
+  const runValidate = async () => {
+    try {
+      const m = JSON.parse(manifestText) as PluginManifest;
+      setValidation(await s.validatePlugin(m));
+    } catch {
+      s.toast({ tone: "err", title: "Manifest JSON 语法错误" });
+    }
+  };
+
+  const install = async () => {
+    try {
+      const m = JSON.parse(manifestText) as PluginManifest;
+      const cfg = JSON.parse(configText) as Record<string, unknown>;
+      if (await s.installPlugin(m, cfg)) {
+        setValidation(null);
+        onOpenChange(false);
+      }
+    } catch {
+      s.toast({ tone: "err", title: "JSON 语法错误" });
+    }
+  };
+
+  return (
+    <Sheet
+      open={open}
+      onOpenChange={onOpenChange}
+      title="安装本地声明式插件"
+      description="所有 Manifest 经过严格权能校验，未知 API 版本与越权权限默认拒绝。"
+      footer={
+        <>
+          <Button size="md" onClick={() => void runValidate()}>
+            <ShieldCheck className="size-3" /> 校验 Manifest
+          </Button>
+          <Button size="md" onClick={() => onOpenChange(false)}>
+            取消
+          </Button>
+          <Button size="md" variant="primary" onClick={() => void install()}>
+            校验并安装
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-3 px-5 py-3 text-[12px]">
+        <textarea
+          value={manifestText}
+          onChange={(e) => setManifestText(e.target.value)}
+          rows={11}
+          className="w-full rounded-lg border border-line bg-surface p-2 font-mono text-[11px]"
+        />
+        <Input
+          value={configText}
+          onChange={(e) => setConfigText(e.target.value)}
+          className="h-7 font-mono"
+        />
+        {validation && (
+          <div className="rounded-lg border border-line p-2 text-[11.5px]">
+            <Chip>{validation.valid ? "校验通过" : "校验拒绝"}</Chip>
+            {validation.errors.map((e, i) => (
+              <div key={i} className="mt-1 font-mono text-err">
+                • {e}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </Sheet>
   );
 }
 

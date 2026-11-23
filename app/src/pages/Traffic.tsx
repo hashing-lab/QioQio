@@ -17,7 +17,7 @@ import type { UsageBucket } from "@/lib/api/schema";
 import { clock, ms, tokens } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
-import { Input, Segmented, Select, Spinner, Switch } from "@/components/ui/controls";
+import { Chip, Input, Segmented, Select, Spinner, Switch } from "@/components/ui/controls";
 import { AppCell, ModelFlow, ProviderCell, StatusCell } from "@/components/requests/cells";
 import { AgentIcon } from "@/components/agents/AgentIcon";
 
@@ -593,6 +593,11 @@ function UsageTab() {
     byModel.set(k, cur);
   }
   const rows = [...byModel.values()].sort((a, b) => b.tin + b.tout - (a.tin + a.tout));
+  const analyticsPlugin = s.plugins.find(
+    (p) =>
+      p.manifest.pluginId === "qioqio.builtin.analytics-slot" && p.state === "enabled",
+  );
+  const mwHitCount = inRange.filter((r) => (r.middlewareTrace?.length ?? 0) > 0).length;
 
   return (
     <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 pb-6">
@@ -683,6 +688,19 @@ function UsageTab() {
           </tbody>
         </table>
       </div>
+
+      {analyticsPlugin && (
+        <div className="mt-4 rounded-xl border border-line bg-raised p-4 text-[12px]">
+          <div className="mb-1.5 flex items-center gap-2 font-medium text-fg">
+            <Chip>Plugin Slot: traffic_analytics</Chip>
+            <span>{analyticsPlugin.manifest.name} (v{analyticsPlugin.manifest.version})</span>
+          </div>
+          <div className="text-fg-2">
+            时间范围请求数 {inRange.length} 条 · Token 合计 {tokens(sum)} · Middleware 命中请求{" "}
+            {mwHitCount} 条 · 该扩展仅读取聚合摘要，不访问密钥或核心代理控制。
+          </div>
+        </div>
+      )}
     </div>
   );
 }

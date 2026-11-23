@@ -4222,3 +4222,210 @@ async fn stage06_middleware_hooks_crud_preview_and_isolation_end_to_end() {
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }
+
+#[tokio::test]
+async fn stage07_plugin_lifecycle_permissions_rollback_and_external_mcp_end_to_end() {
+    let running = boot("stage07").await;
+    let home = running.home.clone();
+
+    // 1. 发现 5 个官方内置插件与 API 版本声明
+    let list0 = http_request(
+        running.port(),
+        "GET",
+        "/api/plugins",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(list0.status, 200);
+    let lj = list0.json();
+    assert_eq!(lj["apiVersion"], 1);
+    assert_eq!(lj["plugins"].as_array().unwrap().len(), 5);
+
+    // 2. 拒绝未知 API 版本、未知 capability 与越权 permission（execute_tools / read_other_provider_keys）
+    let bad_val = http_request(
+        running.port(),
+        "POST",
+        "/api/plugins/validate",
+        Some(running.token()),
+        Some(r#"{"pluginId":"com.bad.x","name":"Bad","version":"1.0.0","pluginApiVersion":99,"supportedQioqioVersions":">=0.1.0","capabilities":["gateway_middleware","mcp_tool_runtime"],"requestedPermissions":["read_other_provider_keys","execute_tools"],"configSchema":{"type":"object"}}"#),
+    )
+    .await;
+    assert_eq!(bad_val.status, 200);
+    assert_eq!(bad_val.json()["valid"], false);
+
+    let bad_inst = http_request(
+        running.port(),
+        "POST",
+        "/api/plugins/install",
+        Some(running.token()),
+        Some(r#"{"manifest":{"pluginId":"com.bad.x","name":"Bad","version":"1.0.0","pluginApiVersion":99,"supportedQioqioVersions":">=0.1.0","capabilities":["gateway_middleware"],"requestedPermissions":["read_other_provider_keys"],"configSchema":{"type":"object"}}}"#),
+    )
+    .await;
+    assert_eq!(bad_inst.status, 400);
+
+    // 3. 启用内置 Middleware 插件并校验注销清理
+    let en = http_request(
+        running.port(),
+        "POST",
+        "/api/plugins/qioqio.builtin.safe-header-hygiene/enable",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(en.status, 200);
+    assert_eq!(en.json()["plugin"]["state"], "enabled");
+
+    let mw_after_en = http_request(
+        running.port(),
+        "GET",
+        "/api/middleware",
+        Some(running.token()),
+        None,
+    )
+    .await
+    .json();
+    assert!(mw_after_en["middlewares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "mw-plugin-qioqio.builtin.safe-header-hygiene"));
+
+    let dis = http_request(
+        running.port(),
+        "POST",
+        "/api/plugins/qioqio.builtin.safe-header-hygiene/disable",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(dis.status, 200);
+    let mw_after_dis = http_request(
+        running.port(),
+        "GET",
+        "/api/middleware",
+        Some(running.token()),
+        None,
+    )
+    .await
+    .json();
+    assert!(mw_after_dis["middlewares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|m| m["id"] != "mw-plugin-qioqio.builtin.safe-header-hygiene"));
+
+    // 4. 声明式插件完整 lifecycle：install -> configure -> enable -> update(fail->auto rollback) -> update(v1.1.0) -> explicit rollback -> uninstall
+    let inst = http_request(
+        running.port(),
+        "POST",
+        "/api/plugins/install",
+        Some(running.token()),
+        Some(r#"{"manifest":{"pluginId":"com.decl.hdr","name":"Decl Header","version":"1.0.0","description":"decl","publisher":"QioQio","pluginApiVersion":1,"supportedQioqioVersions":">=0.1.0","capabilities":["gateway_middleware"],"requestedPermissions":["contribute_middleware"],"entrypoint":"decl","adapterType":"middleware","configSchema":{"type":"object","properties":{"headerName":{"type":"string"},"headerValue":{"type":"string"}},"required":["headerName","headerValue"]}},"config":{"headerName":"x-decl","headerValue":"v1"}}"#),
+    )
+    .await;
+    assert_eq!(inst.status, 201);
+
+    let cfg = http_request(
+        running.port(),
+        "PATCH",
+        "/api/plugins/com.decl.hdr/config",
+        Some(running.token()),
+        Some(r#"{"headerName":"x-decl","headerValue":"v1-configured"}"#),
+    )
+    .await;
+    assert_eq!(cfg.status, 200);
+
+    let en_decl = http_request(
+        running.port(),
+        "POST",
+        "/api/plugins/com.decl.hdr/enable",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(en_decl.status, 200);
+
+    let fail_upd = http_request(
+        running.port(),
+        "POST",
+        "/api/plugins/com.decl.hdr/update",
+        Some(running.token()),
+        Some(r#"{"manifest":{"pluginId":"com.decl.hdr","name":"Decl Header","version":"2.0.0","pluginApiVersion":1,"supportedQioqioVersions":">=0.1.0","capabilities":["gateway_middleware"],"requestedPermissions":["contribute_middleware"],"configSchema":{"type":"object","properties":{"headerName":{"type":"string"},"headerValue":{"type":"string"}},"required":["headerName","headerValue"]}},"config":{"headerName":"x-decl","headerValue":"v2-broken"},"simulateFailure":true}"#),
+    )
+    .await;
+    assert_eq!(fail_upd.status, 200);
+    let fuj = fail_upd.json();
+    assert_eq!(fuj["updated"], false);
+    assert_eq!(fuj["rolledBack"], true);
+    assert_eq!(fuj["plugin"]["manifest"]["version"], "1.0.0");
+
+    let ok_upd = http_request(
+        running.port(),
+        "POST",
+        "/api/plugins/com.decl.hdr/update",
+        Some(running.token()),
+        Some(r#"{"manifest":{"pluginId":"com.decl.hdr","name":"Decl Header","version":"1.1.0","pluginApiVersion":1,"supportedQioqioVersions":">=0.1.0","capabilities":["gateway_middleware"],"requestedPermissions":["contribute_middleware"],"configSchema":{"type":"object","properties":{"headerName":{"type":"string"},"headerValue":{"type":"string"}},"required":["headerName","headerValue"]}},"config":{"headerName":"x-decl","headerValue":"v1-1"}}"#),
+    )
+    .await;
+    assert_eq!(ok_upd.status, 200);
+    assert_eq!(ok_upd.json()["updated"], true);
+    assert_eq!(ok_upd.json()["plugin"]["manifest"]["version"], "1.1.0");
+
+    let rb = http_request(
+        running.port(),
+        "POST",
+        "/api/plugins/com.decl.hdr/rollback",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(rb.status, 200);
+    assert_eq!(rb.json()["plugin"]["manifest"]["version"], "1.0.0");
+
+    let uninst = http_request(
+        running.port(),
+        "DELETE",
+        "/api/plugins/com.decl.hdr",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(uninst.status, 200);
+
+    // 5. 外部 MCP Server 声明式配置 CRUD（拒绝环境变量明文密钥）与持久化检查
+    let bad_mcp = http_request(
+        running.port(),
+        "POST",
+        "/api/plugins/external-mcp",
+        Some(running.token()),
+        Some(r#"{"id":"m1","name":"Bad","transport":"stdio","commandOrUrl":"npx","envKeys":["TOKEN=sk-secret"]}"#),
+    )
+    .await;
+    assert_eq!(bad_mcp.status, 400);
+
+    let ok_mcp = http_request(
+        running.port(),
+        "POST",
+        "/api/plugins/external-mcp",
+        Some(running.token()),
+        Some(r#"{"id":"m2","name":"Filesystem","transport":"stdio","commandOrUrl":"npx","args":["@modelcontextprotocol/server-filesystem"],"envKeys":["FS_ROOT"],"targetAgents":["claude-code"],"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(ok_mcp.status, 201);
+    assert!(home.join("config/plugins.json").exists());
+    assert!(home.join("config/external-mcp.json").exists());
+
+    let del_mcp = http_request(
+        running.port(),
+        "DELETE",
+        "/api/plugins/external-mcp/m2",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(del_mcp.status, 200);
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
