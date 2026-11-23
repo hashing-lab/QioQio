@@ -238,6 +238,7 @@ impl<'a> PolicyEvaluator<'a> {
                     ingress_str(input.ingress_mode)
                 ),
                 trace: std::mem::take(&mut trace),
+                routing_explanation: None,
             };
         }
 
@@ -322,6 +323,7 @@ impl<'a> PolicyEvaluator<'a> {
                 app_policy_legacy: legacy_policy.as_str().to_string(),
                 detail: format!("ingress={}", ingress_str(input.ingress_mode)),
                 trace: std::mem::take(&mut trace),
+                routing_explanation: None,
             };
         };
 
@@ -355,6 +357,7 @@ impl<'a> PolicyEvaluator<'a> {
                     detail: "legacy bypass_llm mapped to canonical bypass (known endpoints only)"
                         .to_string(),
                     trace: std::mem::take(&mut trace),
+                    routing_explanation: None,
                 };
             }
             trace.push(TraceStep {
@@ -383,6 +386,7 @@ impl<'a> PolicyEvaluator<'a> {
                 app_policy_legacy: legacy_policy.as_str().to_string(),
                 detail: "legacy bypass_llm degraded to passthrough on this ingress".to_string(),
                 trace: std::mem::take(&mut trace),
+                routing_explanation: None,
             };
         }
 
@@ -406,6 +410,7 @@ impl<'a> PolicyEvaluator<'a> {
                 app_policy_legacy: legacy_policy.as_str().to_string(),
                 detail: "safe passthrough preserves original request semantics".to_string(),
                 trace: std::mem::take(&mut trace),
+                routing_explanation: None,
             };
         }
         if input.phase == ContractPhase::Request
@@ -431,6 +436,7 @@ impl<'a> PolicyEvaluator<'a> {
                 app_policy_legacy: legacy_policy.as_str().to_string(),
                 detail: format!("adapter '{adapter}' has no implemented gateway support"),
                 trace: std::mem::take(&mut trace),
+                routing_explanation: None,
             };
         }
 
@@ -517,6 +523,7 @@ impl<'a> PolicyEvaluator<'a> {
                 app_policy_legacy: legacy_policy.as_str().to_string(),
                 detail: format!("origin={}; order={}", origin_word(rule.origin), rule.order),
                 trace: std::mem::take(&mut trace),
+                routing_explanation: None,
             };
             if kind == StrategyKind::Route {
                 decision = self.resolve_route(&rule.action, decision, &original_model);
@@ -585,6 +592,7 @@ impl<'a> PolicyEvaluator<'a> {
                 if input.frozen.is_some() { "yes" } else { "no" }
             ),
             trace: std::mem::take(&mut trace),
+            routing_explanation: None,
         };
         if kind == StrategyKind::Route {
             decision = self.resolve_route(default_action, decision, &original_model);
@@ -602,6 +610,11 @@ impl<'a> PolicyEvaluator<'a> {
         decision: PolicyDecision,
         original_model: &str,
     ) -> PolicyDecision {
+        if let qioqio_contract::RuleAction::Route { provider, .. } = action
+            && provider.starts_with("group:")
+        {
+            return decision;
+        }
         let Some(providers) = self.providers else {
             return decision;
         };

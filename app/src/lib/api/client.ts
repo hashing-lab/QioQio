@@ -365,6 +365,58 @@ export const api = {
 
   dryRun: (input: DryRunInput) => apiRequest<PolicyDecision>("/api/rules/dry-run", { method: "POST", body: input }),
 
+  routingGroups: (signal?: AbortSignal) =>
+    apiRequest<{ version: number; groups: import("./schema").RoutingGroup[] }>("/api/routing/groups", {
+      signal,
+    }),
+
+  createRoutingGroup: (group: import("./schema").RoutingGroup) =>
+    apiRequest<{ version: number; group: import("./schema").RoutingGroup }>("/api/routing/groups", {
+      method: "POST",
+      body: group,
+    }),
+
+  patchRoutingGroup: (id: string, patch: Partial<import("./schema").RoutingGroup>) =>
+    apiRequest<{ version: number; group: import("./schema").RoutingGroup }>(
+      `/api/routing/groups/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: patch },
+    ),
+
+  deleteRoutingGroup: (id: string, force?: boolean) =>
+    apiRequest<{ ok: true; version: number }>(
+      `/api/routing/groups/${encodeURIComponent(id)}${force ? "?force=true" : ""}`,
+      { method: "DELETE" },
+    ),
+
+  intentConfig: (signal?: AbortSignal) =>
+    apiRequest<{ version: number; intent: import("./schema").IntentRouterConfig }>("/api/routing/intent", {
+      signal,
+    }),
+
+  putIntentConfig: (intent: import("./schema").IntentRouterConfig) =>
+    apiRequest<{ version: number; intent: import("./schema").IntentRouterConfig }>("/api/routing/intent", {
+      method: "PUT",
+      body: { intent },
+    }),
+
+  explainRouting: (input: {
+    groupId?: string;
+    matchedRuleId?: string;
+    agentId?: string;
+    endpointId?: string;
+    requestedModel?: string;
+    requiredApiFamily?: string;
+    requiredContextTokens?: number;
+    reasoningEffort?: string;
+    promptSnippet?: string;
+    sessionId?: string;
+    useIntent?: boolean;
+  }) =>
+    apiRequest<import("./schema").RoutingExplanation>("/api/routing/explain", {
+      method: "POST",
+      body: input,
+    }),
+
   policySnapshot: (signal?: AbortSignal) => apiRequest<Record<string, unknown>>("/api/policy", { signal }),
 
   /* §3.8 Provider / Model */

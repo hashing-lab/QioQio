@@ -446,13 +446,6 @@ fn known_unimplemented(method: &Method, path: &str) -> Option<&'static str> {
         | (&Method::DELETE, ["bypass", _]) => {
             Some("bypass CRUD is planned with the policy registry wiring")
         }
-        (&Method::GET, ["rules"])
-        | (&Method::POST, ["rules"])
-        | (&Method::PATCH, ["rules", _])
-        | (&Method::DELETE, ["rules", _])
-        | (&Method::POST, ["rules", "reorder"]) => {
-            Some("rule CRUD is planned with the policy registry wiring")
-        }
         (&Method::POST, ["onboarding", "env-check" | "backup" | "provider"])
         | (&Method::POST, ["gateway", "test-request"]) => {
             Some("onboarding helpers are implemented in stage-7/8")
@@ -583,7 +576,27 @@ async fn route(
         (&Method::GET, ["launch", id]) => launch_get(rt, id, cors),
         (&Method::POST, ["launch", id, "stop"]) => launch_stop(rt, id, cors),
         (&Method::GET, ["policy"]) => policy_snapshot(rt, cors),
-        (&Method::POST, ["rules", "dry-run"]) => dry_run(rt, body, cors),
+        (&Method::GET, ["rules"]) => json_response(
+            StatusCode::OK,
+            json!({ "rules": crate::routing::list_canonical_rules(&rt.plane) }),
+            cors,
+        ),
+        (&Method::POST, ["rules"]) => create_rule_handler(rt, body, cors),
+        (&Method::PATCH, ["rules", id]) => patch_rule_handler(rt, id, body, cors),
+        (&Method::DELETE, ["rules", id]) => delete_rule_handler(rt, id, cors),
+        (&Method::POST, ["rules", "reorder"]) => reorder_rules_handler(rt, body, cors),
+        (&Method::POST, ["rules", "dry-run"]) => dry_run(rt, body, cors).await,
+        (&Method::GET, ["routing", "groups"]) => list_routing_groups_handler(rt, cors),
+        (&Method::POST, ["routing", "groups"]) => create_routing_group_handler(rt, body, cors),
+        (&Method::PATCH, ["routing", "groups", id]) => {
+            patch_routing_group_handler(rt, id, body, cors)
+        }
+        (&Method::DELETE, ["routing", "groups", id]) => {
+            delete_routing_group_handler(rt, id, query, cors)
+        }
+        (&Method::GET, ["routing", "intent"]) => get_intent_routing_handler(rt, cors),
+        (&Method::PUT, ["routing", "intent"]) => put_intent_routing_handler(rt, body, cors),
+        (&Method::POST, ["routing", "explain"]) => explain_routing_handler(rt, body, cors).await,
         (&Method::GET, ["providers"]) => json_response(
             StatusCode::OK,
             json!({"providers": provider_views(rt)}),
@@ -3067,7 +3080,7 @@ fn policy_snapshot(
 }
 
 /// `POST /api/rules/dry-run`（唯一 PolicyEvaluator；无副作用）。
-fn dry_run(
+async fn dry_run(
     rt: &Arc<DaemonRuntime>,
     body: Option<Value>,
     cors: Option<Vec<(&'static str, String)>>,
@@ -3082,7 +3095,37 @@ fn dry_run(
     let snap = rt.plane.snapshot();
     let evaluator =
         qioqio_policy::PolicyEvaluator::new(&snap.bypass, &snap.rules, snap.providers.as_deref());
-    let response = evaluator.dry_run(&snap.endpoints, &input, "", false);
+    let mut response = evaluator.dry_run(&snap.endpoints, &input, "", false);
+    let maybe_group_id = response
+        .primary
+        .provider
+        .as_deref()
+        .and_then(|p| p.strip_prefix("group:"))
+        .map(ToOwned::to_owned);
+    if let Some(gid) = maybe_group_id {
+        let exp = rt
+            .routing
+            .explain_route(
+                crate::routing::ExplainRouteInput {
+                    group_id: Some(gid),
+                    matched_rule_id: response.primary.selected_rule_id.clone(),
+                    agent_id: input.app_stable_key.clone(),
+                    requested_model: response.primary.original_model.clone(),
+                    use_intent: Some(false),
+                    ..crate::routing::ExplainRouteInput::default()
+                },
+                &rt.plane,
+                &rt.models,
+                &rt.subscriptions,
+                &rt.key_store,
+                unix_seconds(),
+            )
+            .await;
+        response.primary.routing_explanation = Some(exp.clone());
+        if response.phases.request.selected_rule_id == response.primary.selected_rule_id {
+            response.phases.request.routing_explanation = Some(exp);
+        }
+    }
     json_response(
         StatusCode::OK,
         serde_json::to_value(response).unwrap_or_default(),
@@ -4205,8 +4248,369 @@ async fn refresh_subscription_handler(
 }
 
 // ---------------------------------------------------------------------------
-// 查询参数小工具
+// Stage 04：Rules CRUD / Routing Groups / Intent Routing / Explainability
 // ---------------------------------------------------------------------------
+
+fn create_rule_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let rule: qioqio_policy::rules::RoutingRule = match serde_json::from_value(body) {
+        Ok(r) => r,
+        Err(err) => return bad_request(&format!("invalid rule payload: {err}"), cors),
+    };
+    match crate::routing::create_rule(
+        rule,
+        &rt.plane,
+        &rt.paths.rules_file(),
+        crate::events::now_unix_ms() as f64,
+    ) {
+        Ok(created) => {
+            rt.bus.publish(
+                "rules.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "ruleId": created.id, "action": "created" }),
+            );
+            json_response(StatusCode::CREATED, json!({ "rule": created }), cors)
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn patch_rule_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let patch: qioqio_policy::rules::RulePatch = match serde_json::from_value(body) {
+        Ok(p) => p,
+        Err(err) => return bad_request(&format!("invalid rule patch: {err}"), cors),
+    };
+    match crate::routing::patch_rule(
+        &id,
+        &patch,
+        &rt.plane,
+        &rt.paths.rules_file(),
+        crate::events::now_unix_ms() as f64,
+    ) {
+        Ok(Some(updated)) => {
+            rt.bus.publish(
+                "rules.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "ruleId": id, "action": "updated" }),
+            );
+            json_response(StatusCode::OK, json!({ "rule": updated }), cors)
+        }
+        Ok(None) => {
+            // 区分 agent 规则 inherit 删除 与 未知规则 404
+            if id.starts_with("r-agent-")
+                && matches!(patch.action, Some(Strategy::Inherit))
+            {
+                rt.bus.publish(
+                    "rules.updated",
+                    qioqio_contract::RuntimeEventSource::Control,
+                    qioqio_contract::RuntimeEventScope::System,
+                    json!({ "ruleId": id, "action": "deleted" }),
+                );
+                json_response(
+                    StatusCode::OK,
+                    json!({ "rule": Value::Null, "deleted": true }),
+                    cors,
+                )
+            } else {
+                error_response(
+                    StatusCode::NOT_FOUND,
+                    &ApiError::not_found(format!("rule '{id}' not found")),
+                    cors,
+                )
+            }
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn delete_rule_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    match crate::routing::delete_rule(&id, &rt.plane, &rt.paths.rules_file()) {
+        Ok(true) => {
+            rt.bus.publish(
+                "rules.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "ruleId": id, "action": "deleted" }),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({ "rule": Value::Null, "deleted": true }),
+                cors,
+            )
+        }
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("rule '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ReorderRulesReq {
+    ids: Vec<String>,
+}
+
+fn reorder_rules_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let req: ReorderRulesReq = match serde_json::from_value(body) {
+        Ok(r) => r,
+        Err(err) => return bad_request(&format!("invalid reorder payload: {err}"), cors),
+    };
+    match crate::routing::reorder_rules(&req.ids, &rt.plane, &rt.paths.rules_file()) {
+        Ok(rules) => {
+            rt.bus.publish(
+                "rules.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "action": "reordered", "count": rules.len() }),
+            );
+            json_response(StatusCode::OK, json!({ "rules": rules }), cors)
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn list_routing_groups_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let (version, groups) = rt.routing.list_groups();
+    json_response(
+        StatusCode::OK,
+        json!({ "version": version, "groups": groups }),
+        cors,
+    )
+}
+
+fn create_routing_group_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let group: qioqio_contract::RoutingGroup = match serde_json::from_value(body) {
+        Ok(g) => g,
+        Err(err) => return bad_request(&format!("invalid routing group payload: {err}"), cors),
+    };
+    match rt
+        .routing
+        .create_group(group, crate::events::now_unix_ms() as f64)
+    {
+        Ok((version, created)) => {
+            rt.bus.publish(
+                "routing.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "kind": "group", "groupId": created.id, "version": version }),
+            );
+            json_response(
+                StatusCode::CREATED,
+                json!({ "version": version, "group": created }),
+                cors,
+            )
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn patch_routing_group_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let patch: crate::routing::GroupPatchInput = match serde_json::from_value(body) {
+        Ok(p) => p,
+        Err(err) => return bad_request(&format!("invalid routing group patch: {err}"), cors),
+    };
+    match rt
+        .routing
+        .patch_group(&id, patch, crate::events::now_unix_ms() as f64)
+    {
+        Ok(Some((version, group))) => {
+            rt.bus.publish(
+                "routing.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "kind": "group", "groupId": group.id, "version": version }),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({ "version": version, "group": group }),
+                cors,
+            )
+        }
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("routing group '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn delete_routing_group_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    query: Option<&str>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let params = query_params(query);
+    let force = param_str(&params, "force").is_some_and(|v| v == "true" || v == "1");
+    match rt
+        .routing
+        .delete_group(&id, force, &rt.plane, &rt.paths.rules_file())
+    {
+        Ok(version) => {
+            rt.bus.publish(
+                "routing.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "kind": "group_deleted", "groupId": id, "version": version }),
+            );
+            if force {
+                rt.bus.publish(
+                    "rules.updated",
+                    qioqio_contract::RuntimeEventSource::Control,
+                    qioqio_contract::RuntimeEventScope::System,
+                    json!({ "action": "group_cascade" }),
+                );
+            }
+            json_response(StatusCode::OK, json!({ "ok": true, "version": version }), cors)
+        }
+        Err(crate::routing::GroupDeleteError::NotFound) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("routing group '{id}' not found")),
+            cors,
+        ),
+        Err(crate::routing::GroupDeleteError::InUse(refs)) => error_response(
+            StatusCode::CONFLICT,
+            &ApiError::new("group_in_use").with_detail(format!(
+                "routing group '{id}' is referenced by ({}); pass ?force=true to migrate or clean up references",
+                refs.join(", ")
+            )),
+            cors,
+        ),
+        Err(crate::routing::GroupDeleteError::Storage(detail)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        ),
+    }
+}
+
+fn get_intent_routing_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let (version, intent) = rt.routing.intent_snapshot();
+    json_response(
+        StatusCode::OK,
+        json!({ "version": version, "intent": intent }),
+        cors,
+    )
+}
+
+fn put_intent_routing_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let payload = body.get("intent").cloned().unwrap_or(body);
+    let intent: qioqio_contract::IntentRouterConfig = match serde_json::from_value(payload) {
+        Ok(cfg) => cfg,
+        Err(err) => return bad_request(&format!("invalid intent router payload: {err}"), cors),
+    };
+    match rt.routing.put_intent_config(intent) {
+        Ok((version, saved)) => {
+            rt.bus.publish(
+                "routing.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "kind": "intent", "version": version }),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({ "version": version, "intent": saved }),
+                cors,
+            )
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+async fn explain_routing_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let input: crate::routing::ExplainRouteInput = match body {
+        Some(val) => match serde_json::from_value(val) {
+            Ok(parsed) => parsed,
+            Err(err) => return bad_request(&format!("invalid explain payload: {err}"), cors),
+        },
+        None => crate::routing::ExplainRouteInput::default(),
+    };
+    let explanation = rt
+        .routing
+        .explain_route(
+            input,
+            &rt.plane,
+            &rt.models,
+            &rt.subscriptions,
+            &rt.key_store,
+            unix_seconds(),
+        )
+        .await;
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(explanation).unwrap_or_default(),
+        cors,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 查询参数小工具
 
 fn query_params(query: Option<&str>) -> Vec<(String, String)> {
     let Some(query) = query else {

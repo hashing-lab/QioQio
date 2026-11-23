@@ -799,6 +799,122 @@ export type RuntimeEvent = {
 
 export type PolicyPhase = "pre_tls" | "request";
 
+export type RoutingStrategy =
+  | "fixed"
+  | "in_order"
+  | "round_robin"
+  | "weighted"
+  | "least_used"
+  | "speed_first"
+  | "cheapest_first"
+  | "small_context_first"
+  | "quota_first"
+  | "use_before_expiry"
+  | "free_first"
+  | "drain";
+
+export type RoutingCandidate = {
+  id: string;
+  providerId?: string;
+  modelId?: string;
+  subscriptionAccountId?: string;
+  nestedGroupId?: string;
+  weight: number;
+  priority: number;
+  enabled: boolean;
+  isFree: boolean;
+};
+
+export type RoutingGroup = {
+  id: string;
+  name: string;
+  description?: string;
+  enabled: boolean;
+  strategy: RoutingStrategy;
+  defaultModel?: string;
+  candidates: RoutingCandidate[];
+  fallbackGroupId?: string;
+  updatedAt?: number;
+};
+
+export type IntentMatchConditions = {
+  agent?: string;
+  endpoint?: string;
+  model?: string;
+  minContextTokens?: number;
+  maxContextTokens?: number;
+  reasoningEffort?: string;
+  keywords: string[];
+};
+
+export type IntentCategory = {
+  id: string;
+  name: string;
+  description: string;
+  targetGroupId: string;
+  priority: number;
+  enabled: boolean;
+  matchConditions: IntentMatchConditions;
+};
+
+export type IntentRouterConfig = {
+  enabled: boolean;
+  classifierProviderId?: string;
+  classifierModelId?: string;
+  timeoutMs: number;
+  defaultGroupId?: string;
+  sessionIntentPersistence: boolean;
+  minimizeInput: boolean;
+  categories: IntentCategory[];
+};
+
+export type ExcludedCandidate = {
+  candidateId: string;
+  providerId?: string;
+  modelId?: string;
+  accountId?: string;
+  reason: string;
+};
+
+export type RankedCandidate = {
+  rank: number;
+  candidateId: string;
+  providerId?: string;
+  modelId?: string;
+  accountId?: string;
+  scoreSummary: string;
+};
+
+export type IntentDecisionTrace = {
+  enabled: boolean;
+  classifier?: string;
+  matchedIntentId?: string;
+  rawConfidence?: number;
+  confidenceNote?: string;
+  latencyMs?: number;
+  matchedRule?: string;
+  fallbackReason?: string;
+  inheritedFromSession: boolean;
+};
+
+export type RoutingExplanation = {
+  configVersion: number;
+  groupId?: string;
+  strategy?: RoutingStrategy;
+  matchedRuleId?: string;
+  intent?: IntentDecisionTrace;
+  excludedCandidates: ExcludedCandidate[];
+  rankedCandidates: RankedCandidate[];
+  affinityApplied: boolean;
+  affinityNote?: string;
+  failoverUsed: boolean;
+  failoverReason?: string;
+  selectedProvider?: string;
+  selectedModel?: string;
+  selectedAccountId?: string;
+  fallbackReason?: string;
+};
+
 export type PolicyDecision = {
   decision: string;
   strategy: Strategy;
@@ -806,6 +922,7 @@ export type PolicyDecision = {
   phase: PolicyPhase;
   endpointId?: string;
   trace: TraceStep[];
+  routingExplanation?: RoutingExplanation;
 };
 
 export type DryRunInput = {

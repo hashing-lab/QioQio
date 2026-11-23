@@ -48,6 +48,16 @@ export type {
   SubscriptionQuota,
   SubscriptionAccount,
   DeviceAuthStartResponse,
+  RoutingStrategy,
+  RoutingCandidate,
+  RoutingGroup,
+  IntentMatchConditions,
+  IntentCategory,
+  IntentRouterConfig,
+  ExcludedCandidate,
+  RankedCandidate,
+  IntentDecisionTrace,
+  RoutingExplanation,
 } from "@/lib/api/schema";
 
 import type {

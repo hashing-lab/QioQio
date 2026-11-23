@@ -27,6 +27,7 @@ pub mod glob;
 pub mod identity;
 pub mod model_selection;
 pub mod providers;
+pub mod routing_engine;
 pub mod rules;
 
 pub use bypass::{BypassConfig, LegacyPolicy};

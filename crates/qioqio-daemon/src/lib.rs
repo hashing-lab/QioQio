@@ -34,6 +34,7 @@ pub mod paths;
 pub mod providers;
 pub mod proxy;
 pub mod requests;
+pub mod routing;
 pub mod settings;
 pub mod sse;
 pub mod storage;

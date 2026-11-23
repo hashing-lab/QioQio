@@ -1,6 +1,29 @@
 import * as React from "react";
-import { ArrowDown, ArrowUp, GripVertical, MoreHorizontal, Plus, Sparkles, X } from "lucide-react";
-import type { Rule, RuleAction, Strategy } from "@/data/types";
+import {
+  ArrowDown,
+  ArrowUp,
+  GitBranch,
+  GripVertical,
+  Layers,
+  MoreHorizontal,
+  Plus,
+  Route as RouteIcon,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
+import type {
+  IntentCategory,
+  IntentRouterConfig,
+  RoutingCandidate,
+  RoutingExplanation,
+  RoutingGroup,
+  RoutingStrategy,
+  Rule,
+  RuleAction,
+  Strategy,
+} from "@/data/types";
 import { useQio } from "@/store/useQio";
 import { UNKNOWN_AGENT } from "@/store/selectors";
 import { ApiError, api } from "@/lib/api/client";
@@ -16,15 +39,31 @@ import {
 import { ago } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
-import { Chip, Input, Select, Spinner, Switch, Tip } from "@/components/ui/controls";
+import { Chip, Input, Segmented, Select, Spinner, Switch, Tip } from "@/components/ui/controls";
 import { DropdownMenu } from "@/components/ui/menu";
-import { Drawer, DialogClose, DialogTitle } from "@/components/ui/dialog";
-import { NotImplementedBanner, SectionCard } from "@/components/ui/Primitives";
+import { Drawer, DialogClose, DialogTitle, Sheet } from "@/components/ui/dialog";
+import { EmptyState, SectionCard } from "@/components/ui/Primitives";
 import { AgentIcon } from "@/components/agents/AgentIcon";
 import { StrategyPicker, modelGroups } from "@/components/agents/StrategyPicker";
 
+const ROUTING_STRATEGIES: { value: RoutingStrategy; label: string; desc: string }[] = [
+  { value: "in_order", label: "In Order（配置顺序）", desc: "按候选列表与优先级从高到低依次选用，缺失指标不改变顺序。" },
+  { value: "fixed", label: "Fixed / Preferred（固定首选）", desc: "优先匹配 Group 默认模型与最高 priority，恒选最前合格候选。" },
+  { value: "round_robin", label: "Round Robin（轮询）", desc: "仅在合格候选内按请求顺序轮转游标，离线/超限自动跳过。" },
+  { value: "weighted", label: "Weighted（加权分配）", desc: "按候选 weight 比例调度（最小权重 1，上限 32），仅对合格候选生效。" },
+  { value: "least_used", label: "Least Used（最少使用优先）", desc: "按已观测请求计数升序选择，并列按优先级回退。" },
+  { value: "speed_first", label: "Speed First（低延迟优先）", desc: "按真实可观测 TTFT / P50 升序排序；未观测延迟者排在已测量之后（不伪造 0ms）。" },
+  { value: "cheapest_first", label: "Cheapest First（低成本优先）", desc: "按真实可比较每百万 Token 价格排序；未知价格排在已知之后（不伪造 $0）。" },
+  { value: "small_context_first", label: "Small Context First（最小充足上下文）", desc: "先过滤满足请求上下文窗口的候选，再选其中最小窗口；未知窗口排在最后。" },
+  { value: "quota_first", label: "Quota First（高剩余额度优先）", desc: "仅消费 known=true 真实官方额度按余量降序；缺失额度按 In Order 回退。" },
+  { value: "use_before_expiry", label: "Use Before Expiry（先用将重置额度）", desc: "仅当官方接口暴露可靠 resetAt 且余量 > 0 时按最早重置排序。" },
+  { value: "free_first", label: "Free First（已验证免费优先）", desc: "仅显式标记免费或实测 $0 者优先，绝不把未知定价当成免费。" },
+  { value: "drain", label: "Drain（耗尽当前再切换）", desc: "持续使用当前激活账号/候选，直到离线、限流或额度耗尽再切换下一个。" },
+];
+
 export function Routing() {
   const s = useQio();
+  const [tab, setTab] = React.useState<"rules" | "groups" | "intent" | "explain">("rules");
   const [editing, setEditing] = React.useState<Rule | null>(null);
   const [dragId, setDragId] = React.useState<string | null>(null);
   const [overIdx, setOverIdx] = React.useState<number | null>(null);
@@ -33,6 +72,7 @@ export function Routing() {
 
   React.useEffect(() => {
     if (!s.focusRuleId) return;
+    setTab("rules");
     const el = document.querySelector(`[data-rule="${s.focusRuleId}"]`);
     el?.scrollIntoView({ block: "center", behavior: "smooth" });
     const t = window.setTimeout(() => useQio.setState({ focusRuleId: null }), 2600);
@@ -50,78 +90,98 @@ export function Routing() {
   });
 
   return (
-    <div className="thin-scroll h-full overflow-y-auto px-5 py-5">
-      <div className="mx-auto flex max-w-[1360px] flex-col gap-4">
-        {s.apiCapabilities.rules === "not_implemented" && (
-          <NotImplementedBanner
-            title="路由规则持久化 CRUD 暂未接线 (501)"
-            detail="当前 Rust daemon 的 /api/rules 增删改查返回 501（将在阶段 04 落地）；下方全局默认规则与真实 Dry-Run Evaluator 仍可正常调用后端。"
-          />
-        )}
+    <div className="flex h-full flex-col">
+      <div className="flex flex-wrap items-center gap-3 border-b border-line px-5 py-3">
+        <Segmented
+          size="md"
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: "rules", label: `有序规则 · ${rules.length}` },
+            { value: "groups", label: `路由组 · ${s.routingGroups.length}` },
+            { value: "intent", label: s.intentConfig.enabled ? "意图路由 · 开启" : "意图路由" },
+            { value: "explain", label: "决策解释器" },
+          ]}
+        />
+        <span className="ml-auto text-[11.5px] text-fg-3 tabular">
+          路由配置版本 v{s.routingVersion} · 在途请求自动冻结入口快照
+        </span>
+      </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="max-w-[680px] text-[12.5px] leading-relaxed text-fg-2">
-            规则从上到下依次匹配，第一条全部条件吻合的规则生效。所有策略决策均由后端唯一{" "}
-            <span className="font-mono text-[11.5px] text-fg">PolicyEvaluator</span>{" "}
-            执行；修改仅对新建请求生效，不影响已开始的请求。
-          </p>
-          <div className="flex items-center gap-2">
-            <Button size="sm" onClick={() => setEditing(def)}>
-              <Sparkles className="size-3" /> Dry-Run 验证
-            </Button>
-            <Button size="sm" variant="primary" onClick={() => setEditing(newRule())}>
-              <Plus className="size-3" /> 新建规则
-            </Button>
-          </div>
-        </div>
-
-        <SectionCard>
-          <div className="overflow-x-auto">
-            <div className="min-w-[820px]">
-              <div className="grid h-8 grid-cols-[52px_minmax(150px,1.2fr)_minmax(160px,1.4fr)_minmax(150px,1.1fr)_96px_44px_32px] items-center gap-3 border-b border-line bg-black/[0.02] px-3 text-[11px] font-medium text-fg-3 dark:bg-white/[0.02]">
-                <span>优先级</span>
-                <span>名称</span>
-                <span>匹配条件</span>
-                <span>动作</span>
-                <span>24h 命中</span>
-                <span>启用</span>
-                <span />
+      <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-5">
+        <div className="mx-auto flex max-w-[1360px] flex-col gap-4">
+          {tab === "rules" && (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="max-w-[700px] text-[12.5px] leading-relaxed text-fg-2">
+                  规则从上到下依次匹配，支持指向单个 Provider 或{" "}
+                  <span className="font-mono text-[11.5px] text-fg">group:&lt;id&gt;</span>{" "}
+                  路由组；修改仅对新建请求生效，不影响已开始处理的请求。
+                </p>
+                <div className="flex items-center gap-2">
+                  <Button size="sm" onClick={() => setEditing(def)}>
+                    <Sparkles className="size-3" /> Dry-Run 验证
+                  </Button>
+                  <Button size="sm" variant="primary" onClick={() => setEditing(newRule())}>
+                    <Plus className="size-3" /> 新建规则
+                  </Button>
+                </div>
               </div>
-              {rules.map((r, i) => (
-                <RuleRow
-                  key={r.id}
-                  rule={r}
-                  index={i}
-                  last={i === rules.length - 1}
-                  focused={s.focusRuleId === r.id}
-                  dragging={dragId === r.id}
-                  dropTarget={overIdx === i && dragId !== r.id}
-                  onEdit={() => setEditing(r)}
-                  onDragStart={() => setDragId(r.id)}
-                  onDragOver={() => setOverIdx(i)}
-                  onDrop={() => {
-                    if (dragId)
-                      s.reorderRule(
-                        dragId,
-                        s.rules.findIndex((x) => x.id === r.id),
-                      );
-                    setDragId(null);
-                    setOverIdx(null);
-                  }}
-                  onDragEnd={() => {
-                    setDragId(null);
-                    setOverIdx(null);
-                  }}
-                />
-              ))}
-              <DefaultRow rule={def} focused={s.focusRuleId === def.id} />
-            </div>
-          </div>
-        </SectionCard>
 
-        <p className="text-[11.5px] text-fg-3">
-          拖动行或使用上下箭头调整优先级。全局默认规则固定在最后，不可禁用（停止接管请使用工具栏开关）。
-        </p>
+              <SectionCard>
+                <div className="overflow-x-auto">
+                  <div className="min-w-[820px]">
+                    <div className="grid h-8 grid-cols-[52px_minmax(150px,1.2fr)_minmax(160px,1.4fr)_minmax(150px,1.1fr)_96px_44px_32px] items-center gap-3 border-b border-line bg-black/[0.02] px-3 text-[11px] font-medium text-fg-3 dark:bg-white/[0.02]">
+                      <span>优先级</span>
+                      <span>名称</span>
+                      <span>匹配条件</span>
+                      <span>动作</span>
+                      <span>24h 命中</span>
+                      <span>启用</span>
+                      <span />
+                    </div>
+                    {rules.map((r, i) => (
+                      <RuleRow
+                        key={r.id}
+                        rule={r}
+                        index={i}
+                        last={i === rules.length - 1}
+                        focused={s.focusRuleId === r.id}
+                        dragging={dragId === r.id}
+                        dropTarget={overIdx === i && dragId !== r.id}
+                        onEdit={() => setEditing(r)}
+                        onDragStart={() => setDragId(r.id)}
+                        onDragOver={() => setOverIdx(i)}
+                        onDrop={() => {
+                          if (dragId)
+                            s.reorderRule(
+                              dragId,
+                              s.rules.findIndex((x) => x.id === r.id),
+                            );
+                          setDragId(null);
+                          setOverIdx(null);
+                        }}
+                        onDragEnd={() => {
+                          setDragId(null);
+                          setOverIdx(null);
+                        }}
+                      />
+                    ))}
+                    <DefaultRow rule={def} focused={s.focusRuleId === def.id} />
+                  </div>
+                </div>
+              </SectionCard>
+
+              <p className="text-[11.5px] text-fg-3">
+                拖动行或使用上下箭头调整优先级。全局默认规则固定在最后，不可禁用（停止接管请使用工具栏开关）。
+              </p>
+            </>
+          )}
+
+          {tab === "groups" && <RoutingGroupsTab />}
+          {tab === "intent" && <IntentRoutingTab />}
+          {tab === "explain" && <RoutingExplainTab />}
+        </div>
       </div>
 
       <RuleEditor rule={editing} onClose={() => setEditing(null)} />
@@ -494,6 +554,30 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
               bypass={bypass}
               recentModel={s.recentModels[0]}
             />
+            {draft.action.kind === "route" && s.routingGroups.length > 0 && (
+              <div className="mt-2.5 flex items-center gap-2 rounded-lg border border-line px-2.5 py-2 text-[11.5px]">
+                <span className="text-fg-2">绑定路由组</span>
+                <Select
+                  ariaLabel="选择路由组"
+                  value={draft.action.provider.startsWith("group:") ? draft.action.provider : ""}
+                  onChange={(val) => {
+                    if (draft.action.kind !== "route" || !val) return;
+                    setDraft({
+                      ...draft,
+                      action: { ...draft.action, provider: val },
+                    });
+                  }}
+                  options={[
+                    { value: "", label: "使用直连 Provider" },
+                    ...s.routingGroups.map((g) => ({
+                      value: `group:${g.id}`,
+                      label: `${g.name} (${g.strategy})`,
+                    })),
+                  ]}
+                  className="flex-1"
+                />
+              </div>
+            )}
           </>
         )}
 
@@ -571,6 +655,11 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
                   </li>
                 ))}
               </ol>
+              {simResult.routingExplanation && (
+                <div className="mt-2 rounded border border-line bg-surface p-2 text-[11px]">
+                  <ExplanationSummary exp={simResult.routingExplanation} />
+                </div>
+              )}
             </>
           )}
           {!simResult && !simError && (
@@ -612,5 +701,682 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
         )}
       </div>
     </Drawer>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Routing Groups 管理                                                */
+/* ------------------------------------------------------------------ */
+
+function RoutingGroupsTab() {
+  const s = useQio();
+  const [selectedId, setSelectedId] = React.useState<string | undefined>(s.routingGroups[0]?.id);
+  const [creating, setCreating] = React.useState(false);
+  const selected = s.routingGroups.find((g) => g.id === selectedId) ?? s.routingGroups[0];
+
+  const [newCandProvider, setNewCandProvider] = React.useState(s.providers[0]?.id ?? "");
+  const [newCandModel, setNewCandModel] = React.useState("");
+  const [newCandSub, setNewCandSub] = React.useState("");
+  const [newCandWeight, setNewCandWeight] = React.useState("1");
+
+  React.useEffect(() => {
+    if (!newCandProvider && s.providers[0]?.id) setNewCandProvider(s.providers[0].id);
+  }, [newCandProvider, s.providers]);
+
+  const strategyMeta = selected
+    ? ROUTING_STRATEGIES.find((x) => x.value === selected.strategy)
+    : undefined;
+
+  const addCandidate = async () => {
+    if (!selected || !newCandProvider) return;
+    const cand: RoutingCandidate = {
+      id: "cand-" + Date.now().toString(36).slice(-4),
+      providerId: newCandProvider,
+      modelId: newCandModel.trim() || selected.defaultModel || undefined,
+      subscriptionAccountId: newCandSub.trim() || undefined,
+      weight: Math.max(1, Number(newCandWeight) || 1),
+      priority: 0,
+      enabled: true,
+      isFree: false,
+    };
+    const ok = await s.patchRoutingGroup(selected.id, {
+      candidates: [...selected.candidates, cand],
+    });
+    if (ok) {
+      setNewCandModel("");
+      setNewCandSub("");
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[12px] text-fg-2">
+          将多个 Provider / Model / 官方订阅账号编组并选择可解释调度策略；策略排序前恒经过资格过滤（健康/协议/上下文/额度）。
+        </span>
+        <Button size="sm" variant="primary" onClick={() => setCreating(true)}>
+          <Plus className="size-3" /> 新建路由组
+        </Button>
+      </div>
+
+      {s.routingGroups.length === 0 ? (
+        <EmptyState
+          icon={<Layers className="size-5" />}
+          title="暂无路由组"
+          description="点击「新建路由组」创建候选池，支持 12 种透明调度策略与规则绑定（group:<id>）。"
+        />
+      ) : (
+        <div className="grid gap-4 lg:grid-cols-[300px_1fr]">
+          <SectionCard>
+            <div className="divide-y divide-line">
+              {s.routingGroups.map((g) => (
+                <button
+                  key={g.id}
+                  type="button"
+                  onClick={() => setSelectedId(g.id)}
+                  className={cn(
+                    "flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-hover",
+                    selected?.id === g.id && "bg-accent-soft",
+                  )}
+                >
+                  <Layers className="size-4 shrink-0 text-fg-3" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[13px] font-medium">{g.name}</div>
+                    <div className="truncate font-mono text-[11px] text-fg-3">
+                      {g.id} · {g.strategy} · {g.candidates.length} 候选
+                    </div>
+                  </div>
+                  {!g.enabled && <Chip>已禁用</Chip>}
+                </button>
+              ))}
+            </div>
+          </SectionCard>
+
+          {selected && (
+            <SectionCard
+              title={selected.name}
+              subtitle={`ID: ${selected.id} · 候选 ${selected.candidates.length} 个`}
+              action={
+                <div className="flex items-center gap-2">
+                  <Switch
+                    size="sm"
+                    checked={selected.enabled}
+                    onChange={(v) => void s.patchRoutingGroup(selected.id, { enabled: v })}
+                    label={`启用 ${selected.name}`}
+                  />
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="text-err"
+                    onClick={() => s.deleteRoutingGroup(selected.id)}
+                  >
+                    <Trash2 className="size-3" /> 删除
+                  </Button>
+                </div>
+              }
+            >
+              <div className="flex flex-col gap-4 p-4 text-[12.5px]">
+                <div className="grid grid-cols-[100px_1fr] items-center gap-x-3 gap-y-2.5">
+                  <label className="text-fg-2">调度策略</label>
+                  <Select
+                    value={selected.strategy}
+                    onChange={(v) =>
+                      void s.patchRoutingGroup(selected.id, { strategy: v as RoutingStrategy })
+                    }
+                    options={ROUTING_STRATEGIES.map((x) => ({ value: x.value, label: x.label }))}
+                    className="w-[280px]"
+                  />
+                  <span className="text-fg-2">策略语义</span>
+                  <div className="rounded-lg bg-black/[0.03] px-3 py-1.5 text-[11.5px] text-fg-2 dark:bg-white/[0.04]">
+                    {strategyMeta?.desc}
+                  </div>
+                  <label className="text-fg-2">默认模型</label>
+                  <Input
+                    key={selected.id + "-dm"}
+                    defaultValue={selected.defaultModel ?? ""}
+                    onBlur={(e) =>
+                      void s.patchRoutingGroup(selected.id, { defaultModel: e.target.value })
+                    }
+                    placeholder="如 gpt-4o"
+                    className="h-7 max-w-[280px] font-mono"
+                  />
+                  <label className="text-fg-2">Fallback 组</label>
+                  <Select
+                    value={selected.fallbackGroupId ?? ""}
+                    onChange={(v) =>
+                      void s.patchRoutingGroup(selected.id, { fallbackGroupId: v })
+                    }
+                    options={[
+                      { value: "", label: "无备用 Group" },
+                      ...s.routingGroups
+                        .filter((g) => g.id !== selected.id)
+                        .map((g) => ({ value: g.id, label: `${g.name} (${g.id})` })),
+                    ]}
+                    className="w-[280px]"
+                  />
+                </div>
+
+                <div>
+                  <div className="mb-2 text-[11.5px] font-semibold text-fg-3">候选成员</div>
+                  {selected.candidates.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-line px-3 py-2 text-[12px] text-fg-3">
+                      暂无候选成员；空候选组会切换至 Fallback Group 或记录 empty_candidates。
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-line rounded-lg border border-line">
+                      {selected.candidates.map((c, idx) => (
+                        <div key={c.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
+                          <span className="font-mono text-[11px] text-fg-3">#{idx + 1}</span>
+                          <Chip>
+                            {s.providers.find((p) => p.id === c.providerId)?.name ??
+                              c.providerId ??
+                              c.nestedGroupId}
+                          </Chip>
+                          {c.modelId && <Chip mono>{c.modelId}</Chip>}
+                          {c.subscriptionAccountId && <Chip>Sub: {c.subscriptionAccountId}</Chip>}
+                          <Chip>weight {c.weight}</Chip>
+                          {c.isFree && <Chip>Free</Chip>}
+                          <div className="ml-auto flex items-center gap-2">
+                            <Switch
+                              size="sm"
+                              checked={c.enabled}
+                              onChange={(v) => {
+                                const next = selected.candidates.map((x) =>
+                                  x.id === c.id ? { ...x, enabled: v } : x,
+                                );
+                                void s.patchRoutingGroup(selected.id, { candidates: next });
+                              }}
+                              label={`启用候选 ${c.id}`}
+                            />
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              className="text-err"
+                              onClick={() => {
+                                const next = selected.candidates.filter((x) => x.id !== c.id);
+                                void s.patchRoutingGroup(selected.id, { candidates: next });
+                              }}
+                            >
+                              <Trash2 className="size-3" />
+                            </Button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                    <Select
+                      ariaLabel="候选 Provider"
+                      value={newCandProvider}
+                      onChange={setNewCandProvider}
+                      options={s.providers.map((p) => ({ value: p.id, label: p.name }))}
+                      className="w-[160px]"
+                    />
+                    <Input
+                      value={newCandModel}
+                      onChange={(e) => setNewCandModel(e.target.value)}
+                      placeholder="模型 ID（可选）"
+                      className="h-7 w-[150px] font-mono"
+                    />
+                    <Input
+                      value={newCandSub}
+                      onChange={(e) => setNewCandSub(e.target.value)}
+                      placeholder="订阅账号 ID（可选）"
+                      className="h-7 w-[140px] font-mono"
+                    />
+                    <Input
+                      value={newCandWeight}
+                      onChange={(e) => setNewCandWeight(e.target.value.replace(/\D/g, ""))}
+                      placeholder="权重"
+                      className="h-7 w-[64px] font-mono"
+                    />
+                    <Button size="sm" disabled={!newCandProvider} onClick={() => void addCandidate()}>
+                      <Plus className="size-3" /> 添加候选
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </SectionCard>
+          )}
+        </div>
+      )}
+
+      <AddGroupSheet open={creating} onOpenChange={setCreating} onCreated={setSelectedId} />
+    </div>
+  );
+}
+
+function AddGroupSheet({
+  open,
+  onOpenChange,
+  onCreated,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  onCreated: (id: string) => void;
+}) {
+  const s = useQio();
+  const [id, setId] = React.useState("");
+  const [name, setName] = React.useState("");
+  const [strategy, setStrategy] = React.useState<RoutingStrategy>("in_order");
+  const [defaultModel, setDefaultModel] = React.useState("");
+
+  const submit = async () => {
+    const cleanId =
+      id.trim() ||
+      name
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-") +
+        "-" +
+        Date.now().toString(36).slice(-3);
+    const group: RoutingGroup = {
+      id: cleanId,
+      name: name.trim() || cleanId,
+      enabled: true,
+      strategy,
+      defaultModel: defaultModel.trim() || undefined,
+      candidates: [],
+    };
+    const ok = await s.createRoutingGroup(group);
+    if (ok) {
+      onCreated(cleanId);
+      setId("");
+      setName("");
+      setDefaultModel("");
+      onOpenChange(false);
+    }
+  };
+
+  return (
+    <Sheet
+      open={open}
+      onOpenChange={onOpenChange}
+      title="新建路由组"
+      description="配置变更加版本并仅作用于后续新请求；禁止自引用与循环嵌套。"
+      footer={
+        <>
+          <Button size="md" onClick={() => onOpenChange(false)}>
+            取消
+          </Button>
+          <Button size="md" variant="primary" disabled={!name.trim()} onClick={() => void submit()}>
+            创建路由组
+          </Button>
+        </>
+      }
+    >
+      <div className="grid grid-cols-[100px_1fr] items-center gap-x-3 gap-y-3 px-5 py-3 text-[12.5px]">
+        <label className="text-right text-fg-2">名称</label>
+        <Input value={name} onChange={(e) => setName(e.target.value)} className="h-7" />
+        <label className="text-right text-fg-2">Group ID</label>
+        <Input
+          value={id}
+          onChange={(e) => setId(e.target.value)}
+          placeholder="可选，如 grp-coding"
+          className="h-7 font-mono"
+        />
+        <label className="text-right text-fg-2">默认策略</label>
+        <Select
+          value={strategy}
+          onChange={(v) => setStrategy(v as RoutingStrategy)}
+          options={ROUTING_STRATEGIES.map((x) => ({ value: x.value, label: x.label }))}
+          className="w-[250px]"
+        />
+        <label className="text-right text-fg-2">默认模型</label>
+        <Input
+          value={defaultModel}
+          onChange={(e) => setDefaultModel(e.target.value)}
+          placeholder="可选，如 gpt-4o"
+          className="h-7 font-mono"
+        />
+      </div>
+    </Sheet>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* 可选 Intent Routing 配置                                           */
+/* ------------------------------------------------------------------ */
+
+function IntentRoutingTab() {
+  const s = useQio();
+  const [draft, setDraft] = React.useState<IntentRouterConfig>(s.intentConfig);
+  React.useEffect(() => setDraft(s.intentConfig), [s.intentConfig]);
+
+  const [catId, setCatId] = React.useState("");
+  const [catDesc, setCatDesc] = React.useState("");
+  const [catGroup, setCatGroup] = React.useState(s.routingGroups[0]?.id ?? "");
+  const [catKeywords, setCatKeywords] = React.useState("");
+
+  React.useEffect(() => {
+    if (!catGroup && s.routingGroups[0]?.id) setCatGroup(s.routingGroups[0].id);
+  }, [catGroup, s.routingGroups]);
+
+  const addCat = () => {
+    const id = catId.trim();
+    if (!id || !catGroup) return;
+    const cat: IntentCategory = {
+      id,
+      name: id,
+      description: catDesc.trim() || id,
+      targetGroupId: catGroup,
+      priority: 10,
+      enabled: true,
+      matchConditions: {
+        keywords: catKeywords
+          .split(",")
+          .map((k) => k.trim())
+          .filter(Boolean),
+      },
+    };
+    setDraft({ ...draft, categories: [...draft.categories, cat] });
+    setCatId("");
+    setCatDesc("");
+    setCatKeywords("");
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex items-start gap-2.5 rounded-xl border border-line bg-surface px-4 py-3 text-[12px]">
+        <ShieldAlert className="mt-0.5 size-4 shrink-0 text-fg-2" />
+        <div>
+          <div className="font-medium text-fg">
+            Intent Routing 默认关闭 · 非强制路径 · 分类失败确定性回退
+          </div>
+          <div className="text-fg-3">
+            轻量分类模型与候选路由池完全解耦；输入默认最小化（不传完整会话），无匹配/超时/错误 JSON 自动走 Default Group，不把置信度视为统计学准确率。
+          </div>
+        </div>
+      </div>
+
+      <SectionCard
+        title="Intent Router 全局策略"
+        action={
+          <Button size="sm" variant="primary" onClick={() => void s.saveIntentConfig(draft)}>
+            保存配置
+          </Button>
+        }
+      >
+        <div className="grid grid-cols-[160px_1fr] items-center gap-x-4 gap-y-3 p-4 text-[12.5px]">
+          <span className="text-fg-2">启用 Intent Routing</span>
+          <label className="flex items-center gap-2">
+            <Switch
+              size="sm"
+              checked={draft.enabled}
+              onChange={(v) => setDraft({ ...draft, enabled: v })}
+              label="启用 Intent Routing"
+            />
+            {draft.enabled ? "已开启" : "关闭（仅走确定性规则/Group）"}
+          </label>
+          <span className="text-fg-2">分类 Provider（解耦）</span>
+          <Select
+            value={draft.classifierProviderId ?? ""}
+            onChange={(v) => setDraft({ ...draft, classifierProviderId: v || undefined })}
+            options={[
+              { value: "", label: "仅规则匹配（不调用模型）" },
+              ...s.providers.map((p) => ({ value: p.id, label: p.name })),
+            ]}
+            className="w-[260px]"
+          />
+          <span className="text-fg-2">轻量分类模型 ID</span>
+          <Input
+            value={draft.classifierModelId ?? ""}
+            onChange={(e) => setDraft({ ...draft, classifierModelId: e.target.value || undefined })}
+            placeholder="如 gpt-4o-mini"
+            className="h-7 max-w-[260px] font-mono"
+          />
+          <span className="text-fg-2">分类超时（ms）</span>
+          <Input
+            value={String(draft.timeoutMs)}
+            onChange={(e) =>
+              setDraft({ ...draft, timeoutMs: Math.max(100, Number(e.target.value) || 2000) })
+            }
+            className="h-7 max-w-[140px] font-mono"
+          />
+          <span className="text-fg-2">默认回退 Group</span>
+          <Select
+            value={draft.defaultGroupId ?? ""}
+            onChange={(v) => setDraft({ ...draft, defaultGroupId: v || undefined })}
+            options={[
+              { value: "", label: "无默认回退 Group" },
+              ...s.routingGroups.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` })),
+            ]}
+            className="w-[260px]"
+          />
+          <span className="text-fg-2">最小化输入摘要</span>
+          <Switch
+            size="sm"
+            checked={draft.minimizeInput}
+            onChange={(v) => setDraft({ ...draft, minimizeInput: v })}
+            label="最小化分类输入"
+          />
+          <span className="text-fg-2">同 Session Intent 记忆</span>
+          <label className="flex items-center gap-2 text-[11.5px] text-fg-3">
+            <Switch
+              size="sm"
+              checked={draft.sessionIntentPersistence}
+              onChange={(v) => setDraft({ ...draft, sessionIntentPersistence: v })}
+              label="Session Intent Persistence"
+            />
+            默认关闭（绝不跨 Session 静默继承）
+          </label>
+        </div>
+      </SectionCard>
+
+      <SectionCard title={`意图类别（${draft.categories.length}）`}>
+        <div className="flex flex-col gap-3 p-4 text-[12px]">
+          {draft.categories.map((cat) => (
+            <div key={cat.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-line px-3 py-2">
+              <GitBranch className="size-3.5 text-fg-3" />
+              <Chip mono>{cat.id}</Chip>
+              <span className="font-medium">{cat.description}</span>
+              <Chip>→ group:{cat.targetGroupId}</Chip>
+              {cat.matchConditions.keywords.length > 0 && (
+                <span className="text-fg-3">关键词：{cat.matchConditions.keywords.join(", ")}</span>
+              )}
+              <Button
+                size="xs"
+                variant="ghost"
+                className="ml-auto text-err"
+                onClick={() =>
+                  setDraft({
+                    ...draft,
+                    categories: draft.categories.filter((x) => x.id !== cat.id),
+                  })
+                }
+              >
+                <Trash2 className="size-3" />
+              </Button>
+            </div>
+          ))}
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              value={catId}
+              onChange={(e) => setCatId(e.target.value)}
+              placeholder="类别 ID，如 code"
+              className="h-7 w-[130px] font-mono"
+            />
+            <Input
+              value={catDesc}
+              onChange={(e) => setCatDesc(e.target.value)}
+              placeholder="描述，如 编程与重构"
+              className="h-7 w-[180px]"
+            />
+            <Input
+              value={catKeywords}
+              onChange={(e) => setCatKeywords(e.target.value)}
+              placeholder="规则关键词（逗号分隔）"
+              className="h-7 w-[170px]"
+            />
+            <Select
+              ariaLabel="目标 Group"
+              value={catGroup}
+              onChange={setCatGroup}
+              options={s.routingGroups.map((g) => ({ value: g.id, label: g.name }))}
+              className="w-[150px]"
+            />
+            <Button size="sm" disabled={!catId.trim() || !catGroup} onClick={addCat}>
+              <Plus className="size-3" /> 添加类别
+            </Button>
+          </div>
+        </div>
+      </SectionCard>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* 决策解释器 UI                                                       */
+/* ------------------------------------------------------------------ */
+
+function RoutingExplainTab() {
+  const s = useQio();
+  const [groupId, setGroupId] = React.useState(s.routingGroups[0]?.id ?? "");
+  const [agentId, setAgentId] = React.useState("");
+  const [model, setModel] = React.useState("");
+  const [sessionId, setSessionId] = React.useState("");
+  const [promptSnippet, setPromptSnippet] = React.useState("");
+  const [useIntent, setUseIntent] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const [result, setResult] = React.useState<RoutingExplanation | null>(null);
+
+  React.useEffect(() => {
+    if (!groupId && s.routingGroups[0]?.id) setGroupId(s.routingGroups[0].id);
+  }, [groupId, s.routingGroups]);
+
+  const run = async () => {
+    setBusy(true);
+    const exp = await s.explainRouting({
+      groupId: groupId || undefined,
+      agentId: agentId || undefined,
+      requestedModel: model.trim() || undefined,
+      sessionId: sessionId.trim() || undefined,
+      promptSnippet: promptSnippet.trim() || undefined,
+      useIntent,
+    });
+    setResult(exp);
+    setBusy(false);
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      <SectionCard
+        title="实时路由决策解释（POST /api/routing/explain）"
+        action={
+          <Button size="sm" variant="primary" disabled={busy} onClick={() => void run()}>
+            {busy ? <Spinner /> : <RouteIcon className="size-3" />} 模拟决策解释
+          </Button>
+        }
+      >
+        <div className="grid gap-3 p-4 md:grid-cols-3 text-[12px]">
+          <Select
+            ariaLabel="目标路由组"
+            value={groupId}
+            onChange={setGroupId}
+            options={[
+              { value: "", label: "（由 Intent 或 Default Group 决定）" },
+              ...s.routingGroups.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` })),
+            ]}
+          />
+          <Select
+            ariaLabel="来源 Agent"
+            value={agentId}
+            onChange={setAgentId}
+            options={[
+              { value: "", label: "任意 Agent" },
+              ...s.agents.map((a) => ({ value: a.id, label: a.name })),
+            ]}
+          />
+          <Input
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+            placeholder="请求原始模型（如 gpt-4o）"
+            className="h-7.5 font-mono"
+          />
+          <Input
+            value={sessionId}
+            onChange={(e) => setSessionId(e.target.value)}
+            placeholder="Session ID（验证同会话粘性与隔离）"
+            className="h-7.5 font-mono"
+          />
+          <Input
+            value={promptSnippet}
+            onChange={(e) => setPromptSnippet(e.target.value)}
+            placeholder="请求片段摘要（用于 Intent 匹配测试）"
+            className="h-7.5"
+          />
+          <label className="flex items-center gap-2 text-fg-2">
+            <Switch size="sm" checked={useIntent} onChange={setUseIntent} label="启用 Intent 分类" />
+            启用 Intent 分类
+          </label>
+        </div>
+      </SectionCard>
+
+      {result && (
+        <SectionCard
+          title={`最终选中：${result.selectedProvider ?? "无"} / ${result.selectedModel ?? "—"}`}
+          subtitle={`配置版本 v${result.configVersion} · Group: ${result.groupId ?? "—"} · 策略: ${result.strategy ?? "—"}`}
+        >
+          <div className="p-4">
+            <ExplanationSummary exp={result} />
+          </div>
+        </SectionCard>
+      )}
+    </div>
+  );
+}
+
+function ExplanationSummary({ exp }: { exp: RoutingExplanation }) {
+  return (
+    <div className="flex flex-col gap-2.5 text-[12px]">
+      <div className="flex flex-wrap items-center gap-2">
+        <Chip>版本 v{exp.configVersion}</Chip>
+        {exp.matchedRuleId && <Chip>规则 {exp.matchedRuleId}</Chip>}
+        {exp.groupId && <Chip>Group {exp.groupId}</Chip>}
+        {exp.strategy && <Chip>策略 {exp.strategy}</Chip>}
+        {exp.affinityApplied && <Chip>Session Affinity 命中</Chip>}
+        {exp.failoverUsed && <Chip>Failover: {exp.failoverReason}</Chip>}
+        {exp.selectedAccountId && <Chip>账号 {exp.selectedAccountId}</Chip>}
+      </div>
+      {exp.intent && (
+        <div className="rounded border border-line px-3 py-2 text-[11.5px]">
+          <span className="font-medium">Intent 分类：</span>
+          {exp.intent.matchedIntentId ? `命中 ${exp.intent.matchedIntentId}` : "未命中"}
+          {exp.intent.classifier ? ` · 分类器 ${exp.intent.classifier}` : ""}
+          {exp.intent.rawConfidence != null
+            ? ` · 模型自报分数 ${exp.intent.rawConfidence}`
+            : ""}
+          {exp.intent.fallbackReason ? ` · 回退原因: ${exp.intent.fallbackReason}` : ""}
+        </div>
+      )}
+      {exp.excludedCandidates.length > 0 && (
+        <div>
+          <div className="mb-1 text-[11px] font-medium text-fg-3">被排除候选及原因</div>
+          <div className="flex flex-col gap-1">
+            {exp.excludedCandidates.map((ex) => (
+              <div key={ex.candidateId} className="font-mono text-[11px] text-err">
+                ✕ {ex.providerId ?? ex.candidateId}：{ex.reason}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {exp.rankedCandidates.length > 0 && (
+        <div>
+          <div className="mb-1 text-[11px] font-medium text-fg-3">合格候选排序轨迹</div>
+          <div className="flex flex-col gap-1">
+            {exp.rankedCandidates.map((r) => (
+              <div key={r.candidateId} className="font-mono text-[11px] text-fg-2">
+                #{r.rank} {r.providerId ?? r.candidateId} ({r.modelId ?? "—"}) · {r.scoreSummary}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {exp.fallbackReason && (
+        <div className="font-mono text-[11px] text-err">回退：{exp.fallbackReason}</div>
+      )}
+    </div>
   );
 }

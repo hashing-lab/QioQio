@@ -155,6 +155,18 @@ impl Paths {
         self.policy_dir.join("subscriptions.json")
     }
 
+    /// Routing Groups 持久化文件（`<home>/config/routing-groups.json`，0600）。
+    #[must_use]
+    pub fn routing_groups_file(&self) -> PathBuf {
+        self.policy_dir.join("routing-groups.json")
+    }
+
+    /// Intent Routing 持久化文件（`<home>/config/intent-routing.json`，0600）。
+    #[must_use]
+    pub fn intent_routing_file(&self) -> PathBuf {
+        self.policy_dir.join("intent-routing.json")
+    }
+
     /// Control API Bearer token 文件（0600）。
     #[must_use]
     pub fn control_token_file(&self) -> PathBuf {

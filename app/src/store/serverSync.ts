@@ -115,6 +115,17 @@ export function refreshRules(): Promise<boolean> {
   });
 }
 
+export function refreshRouting(): Promise<boolean> {
+  return swallow("routing", async () => {
+    const [gRes, iRes] = await Promise.all([api.routingGroups(), api.intentConfig()]);
+    useQio.setState({
+      routingGroups: gRes.groups,
+      routingVersion: Math.max(gRes.version, iRes.version),
+      intentConfig: iRes.intent,
+    });
+  });
+}
+
 export function refreshProviders(): Promise<boolean> {
   return swallow("providers", async () => {
     const { providers } = await api.providers();
@@ -204,6 +215,7 @@ export async function refreshAll(): Promise<void> {
     refreshUnknown(),
     refreshAgentProfiles(),
     refreshRules(),
+    refreshRouting(),
     refreshProviders(),
     refreshModels(),
     refreshSubscriptions(),
@@ -274,6 +286,12 @@ export function connectRuntime(): () => void {
         break;
       case "subscription.updated":
         schedule("subscriptions", refreshSubscriptions);
+        break;
+      case "rules.updated":
+        schedule("rules", refreshRules);
+        break;
+      case "routing.updated":
+        schedule("routing", refreshRouting);
         break;
       case "recovery.phase":
         schedule("status", refreshStatus);

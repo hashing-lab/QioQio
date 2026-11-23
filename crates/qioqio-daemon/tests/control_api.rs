@@ -590,7 +590,6 @@ async fn unimplemented_contract_routes_return_501_envelope() {
         ("PUT", "/api/endpoints", Some("{}")),
         ("PATCH", "/api/endpoints/ep-1", Some("{}")),
         ("DELETE", "/api/endpoints/ep-1", None),
-        ("GET", "/api/rules", None),
         ("POST", "/api/takeover", Some("{}")),
         (
             "PATCH",
@@ -3279,6 +3278,307 @@ async fn stage03_provider_model_subscription_end_to_end() {
     assert_eq!(done_dev.json()["subscription"]["tokenStored"], true);
 
     server_handle.abort();
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn stage04_rules_groups_strategies_intent_end_to_end() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. 起本地 Mock Classifier Upstream（valid JSON / invalid JSON / timeout）。
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let clf_port = listener.local_addr().unwrap().port();
+    let clf_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status_line, body) = if req.contains("trigger-slow-timeout") {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    (
+                        "200 OK",
+                        r#"{"choices":[{"message":{"content":"{\"intent\":\"code\"}"}}]}"#,
+                    )
+                } else if req.contains("trigger-bad-json") {
+                    (
+                        "200 OK",
+                        r#"{"choices":[{"message":{"content":"<<<NOT JSON>>>"}}]}"#,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"choices":[{"message":{"content":"{\"intent\":\"code\",\"confidence\":0.92}"}}]}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let running = boot("stage04").await;
+    let home = running.home.clone();
+
+    // 2. 创建 3 个 Provider：p-down (down)、p-anth (anthropic)、p-fast (ok openai-compat)、p-backup (ok openai-compat) + clf-mock
+    for (id, proto, health) in [
+        ("p-down", "openai-compat", "down"),
+        ("p-anth", "anthropic", "ok"),
+        ("p-fast", "openai-compat", "ok"),
+        ("p-backup", "openai-compat", "ok"),
+    ] {
+        let res = http_request(
+            running.port(),
+            "POST",
+            "/api/providers",
+            Some(running.token()),
+            Some(&format!(
+                r#"{{"id":"{id}","name":"{id}","baseUrl":"http://127.0.0.1:9","protocol":"{proto}","local":true}}"#
+            )),
+        )
+        .await;
+        assert_eq!(res.status, 201);
+        let patch = http_request(
+            running.port(),
+            "PATCH",
+            &format!("/api/providers/{id}"),
+            Some(running.token()),
+            Some(&format!(r#"{{"health":"{health}"}}"#)),
+        )
+        .await;
+        assert_eq!(patch.status, 200);
+    }
+    let clf_p = http_request(
+        running.port(),
+        "POST",
+        "/api/providers",
+        Some(running.token()),
+        Some(&format!(
+            r#"{{"id":"clf-mock","name":"Clf Mock","baseUrl":"http://127.0.0.1:{clf_port}","protocol":"openai-compat","local":true}}"#
+        )),
+    )
+    .await;
+    assert_eq!(clf_p.status, 201);
+
+    // 3. Routing Group CRUD + 防环 + explain（过滤 down/不兼容协议 + Session 粘性隔离）
+    let cycle_g = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/groups",
+        Some(running.token()),
+        Some(r#"{"id":"g-bad","name":"Cycle","strategy":"in_order","fallbackGroupId":"g-bad","candidates":[]}"#),
+    )
+    .await;
+    assert_eq!(cycle_g.status, 400);
+
+    let g_fallback = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/groups",
+        Some(running.token()),
+        Some(
+            r#"{"id":"g-fallback","name":"Fallback Pool","strategy":"in_order","defaultModel":"gpt-4o","candidates":[{"id":"cb1","providerId":"p-backup","modelId":"gpt-4o","enabled":true}]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(g_fallback.status, 201);
+
+    let g_main = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/groups",
+        Some(running.token()),
+        Some(
+            r#"{"id":"g-code","name":"Code Pool","strategy":"round_robin","defaultModel":"gpt-4o","fallbackGroupId":"g-fallback","candidates":[{"id":"c-down","providerId":"p-down","modelId":"gpt-4o","enabled":true},{"id":"c-anth","providerId":"p-anth","modelId":"claude-sonnet","enabled":true},{"id":"c-fast","providerId":"p-fast","modelId":"gpt-4o","enabled":true},{"id":"c-bak","providerId":"p-backup","modelId":"gpt-4o","enabled":true}]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(g_main.status, 201, "create group: {}", g_main.body);
+    let created_ver = g_main.json()["version"].as_u64().unwrap();
+    assert!(created_ver >= 3);
+
+    // Session A 粘性到首次选中的 c-fast，Session B 不应复用 Session A 的 affinity
+    let exp_a = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-code","requiredApiFamily":"openai","sessionId":"sess-alpha"}"#),
+    )
+    .await;
+    assert_eq!(exp_a.status, 200, "explain: {}", exp_a.body);
+    let ej = exp_a.json();
+    assert_eq!(ej["selectedProvider"], "p-fast");
+    assert_eq!(ej["excludedCandidates"].as_array().unwrap().len(), 2);
+    assert_eq!(ej["rankedCandidates"].as_array().unwrap().len(), 2);
+
+    let exp_a2 = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-code","requiredApiFamily":"openai","sessionId":"sess-alpha"}"#),
+    )
+    .await;
+    assert_eq!(exp_a2.json()["affinityApplied"], true);
+    assert_eq!(exp_a2.json()["selectedProvider"], "p-fast");
+
+    let exp_b = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-code","requiredApiFamily":"openai","sessionId":"sess-beta"}"#),
+    )
+    .await;
+    assert_eq!(exp_b.json()["affinityApplied"], false);
+
+    // 4. Rules CRUD + reorder + default action + group 引用删除 409 防护
+    let created_rule = http_request(
+        running.port(),
+        "POST",
+        "/api/rules",
+        Some(running.token()),
+        Some(
+            r#"{"id":"r-code-group","name":"Code to Group","enabled":true,"origin":"custom","match":{"endpoint":"openai-*"},"action":{"kind":"route","model":"gpt-4o","provider":"group:g-code"}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(created_rule.status, 201, "create rule: {}", created_rule.body);
+    assert_eq!(created_rule.json()["rule"]["match"]["endpoint"], "openai-*");
+
+    let created_rule2 = http_request(
+        running.port(),
+        "POST",
+        "/api/rules",
+        Some(running.token()),
+        Some(
+            r#"{"id":"r-second","name":"Second Rule","enabled":true,"origin":"custom","match":{"process":"curl"},"action":{"kind":"passthrough"}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(created_rule2.status, 201);
+
+    let reordered = http_request(
+        running.port(),
+        "POST",
+        "/api/rules/reorder",
+        Some(running.token()),
+        Some(r#"{"ids":["r-second","r-code-group"]}"#),
+    )
+    .await;
+    assert_eq!(reordered.status, 200);
+    assert_eq!(reordered.json()["rules"][0]["id"], "r-second");
+
+    // Dry-run 对 group:g-code 规则附带完整 routingExplanation
+    let dry = http_request(
+        running.port(),
+        "POST",
+        "/api/rules/dry-run",
+        Some(running.token()),
+        Some(r#"{"host":"api.openai.com","port":443,"path":"/v1/chat/completions","ingressMode":"system_proxy"}"#),
+    )
+    .await;
+    assert_eq!(dry.status, 200, "dry-run group: {}", dry.body);
+    assert_eq!(
+        dry.json()["routingExplanation"]["groupId"],
+        "g-code"
+    );
+
+    // 删除被规则引用的 Group 返回 409 group_in_use
+    let del_blocked = http_request(
+        running.port(),
+        "DELETE",
+        "/api/routing/groups/g-code",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(del_blocked.status, 409);
+    assert_eq!(del_blocked.json()["error"], "group_in_use");
+
+    // 5. Intent Routing：有效 JSON 路由至 g-code；无效 JSON / 超时确定性回退至 g-fallback
+    let put_intent = http_request(
+        running.port(),
+        "PUT",
+        "/api/routing/intent",
+        Some(running.token()),
+        Some(
+            r#"{"enabled":true,"classifierProviderId":"clf-mock","classifierModelId":"tiny-clf","timeoutMs":150,"defaultGroupId":"g-fallback","sessionIntentPersistence":false,"minimizeInput":true,"categories":[{"id":"code","name":"Code","description":"Coding and debugging","targetGroupId":"g-code","priority":10,"enabled":true,"matchConditions":{}}]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(put_intent.status, 200, "put intent: {}", put_intent.body);
+
+    let int_ok = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"promptSnippet":"implement rust hash map","useIntent":true}"#),
+    )
+    .await;
+    assert_eq!(int_ok.status, 200, "intent ok: {}", int_ok.body);
+    let ok_j = int_ok.json();
+    assert_eq!(ok_j["groupId"], "g-code");
+    assert_eq!(ok_j["intent"]["matchedIntentId"], "code");
+    assert_eq!(ok_j["intent"]["rawConfidence"], 0.92);
+
+    let int_bad_json = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"promptSnippet":"trigger-bad-json","useIntent":true}"#),
+    )
+    .await;
+    assert_eq!(int_bad_json.status, 200);
+    let bad_j = int_bad_json.json();
+    assert_eq!(bad_j["groupId"], "g-fallback");
+    assert!(bad_j["intent"]["fallbackReason"].as_str().unwrap().contains("invalid JSON"));
+
+    let int_timeout = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"promptSnippet":"trigger-slow-timeout","useIntent":true}"#),
+    )
+    .await;
+    assert_eq!(int_timeout.status, 200);
+    let to_j = int_timeout.json();
+    assert_eq!(to_j["groupId"], "g-fallback");
+    assert!(to_j["intent"]["fallbackReason"].as_str().unwrap().contains("timed out"));
+
+    // 清理强制删除 group 并确认 rules.json 已落盘
+    let del_forced = http_request(
+        running.port(),
+        "DELETE",
+        "/api/routing/groups/g-code?force=true",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(del_forced.status, 200);
+    assert!(home.join("config/routing-groups.json").exists());
+    assert!(home.join("config/intent-routing.json").exists());
+    assert!(home.join("config/rules.json").exists());
+
+    clf_server.abort();
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }

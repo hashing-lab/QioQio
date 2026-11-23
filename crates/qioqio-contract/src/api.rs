@@ -588,6 +588,7 @@ pub struct Rule {
     pub origin: RuleOrigin,
     /// 显式顺序；default 规则固定最后。
     pub order: i64,
+    #[serde(rename = "match")]
     pub match_: RuleMatch,
     pub action: RuleAction,
     pub hits24h: u64,
@@ -918,6 +919,243 @@ pub struct DeviceAuthStartResponse {
     pub authorize_url: Option<String>,
     pub state: String,
     pub expires_in_secs: u64,
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.9.1 Stage 04: Routing Groups, Strategies & Intent Routing        */
+/* ------------------------------------------------------------------ */
+
+/// 可解释路由策略（12 种）。每种策略均定义输入数据源、缺失数据处理、并列规则与回退语义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingStrategy {
+    Fixed,
+    #[default]
+    InOrder,
+    RoundRobin,
+    Weighted,
+    LeastUsed,
+    SpeedFirst,
+    CheapestFirst,
+    SmallContextFirst,
+    QuotaFirst,
+    UseBeforeExpiry,
+    FreeFirst,
+    Drain,
+}
+
+fn default_weight_one() -> u32 {
+    1
+}
+
+/// Routing Group 单个候选目标（可绑定 Provider / Model / 官方订阅账号，或浅层嵌套子 Group）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingCandidate {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_group_id: Option<String>,
+    #[serde(default = "default_weight_one")]
+    pub weight: u32,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub is_free: bool,
+}
+
+/// Routing Group 定义（支持版本冻结、优先级列表与确定性 fallback Group）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub strategy: RoutingStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub candidates: Vec<RoutingCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<f64>,
+}
+
+/// Intent 规则匹配条件（只消费真实可获取请求元数据）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentMatchConditions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+}
+
+/// 单个 Intent 分类定义。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentCategory {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub target_group_id: String,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub match_conditions: IntentMatchConditions,
+}
+
+fn default_intent_timeout_ms() -> u64 {
+    2000
+}
+
+/// 可选 Intent Routing 配置（默认关闭；分类模型与候选路由解耦）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentRouterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_model_id: Option<String>,
+    #[serde(default = "default_intent_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_group_id: Option<String>,
+    #[serde(default)]
+    pub session_intent_persistence: bool,
+    #[serde(default = "default_true_bool")]
+    pub minimize_input: bool,
+    #[serde(default)]
+    pub categories: Vec<IntentCategory>,
+}
+
+impl Default for IntentRouterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            classifier_provider_id: None,
+            classifier_model_id: None,
+            timeout_ms: default_intent_timeout_ms(),
+            default_group_id: None,
+            session_intent_persistence: false,
+            minimize_input: true,
+            categories: Vec::new(),
+        }
+    }
+}
+
+/// 被资格过滤器排除的候选及原因（可解释路由轨迹）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExcludedCandidate {
+    pub candidate_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    pub reason: String,
+}
+
+/// 策略排序后的合格候选列表条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RankedCandidate {
+    pub rank: usize,
+    pub candidate_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    pub score_summary: String,
+}
+
+/// Intent Routing 分类与回退轨迹。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentDecisionTrace {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_intent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub inherited_from_session: bool,
+}
+
+/// 单次请求的完整可解释路由决策说明（版本、规则/意图、过滤与排序、粘性、故障切换、最终选择）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingExplanation {
+    pub config_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<RoutingStrategy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<IntentDecisionTrace>,
+    #[serde(default)]
+    pub excluded_candidates: Vec<ExcludedCandidate>,
+    #[serde(default)]
+    pub ranked_candidates: Vec<RankedCandidate>,
+    #[serde(default)]
+    pub affinity_applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_note: Option<String>,
+    #[serde(default)]
+    pub failover_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 /* ------------------------------------------------------------------ */
@@ -1926,6 +2164,8 @@ pub struct PolicyDecision {
     #[serde(default)]
     pub detail: String,
     pub trace: DecisionTrace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_explanation: Option<RoutingExplanation>,
 }
 
 impl PolicyDecision {
@@ -1949,6 +2189,7 @@ impl PolicyDecision {
             app_policy_legacy: "inherit".to_string(),
             detail: String::new(),
             trace: Vec::new(),
+            routing_explanation: None,
         }
     }
 
@@ -2615,6 +2856,7 @@ mod tests {
                 matched: true,
                 note: "matched".into(),
             }],
+            routing_explanation: None,
         };
         let response = DryRunResponse {
             primary: decision.clone(),
@@ -3087,6 +3329,65 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<UnknownProcess>(u_json).unwrap(),
             unknown
+        );
+    }
+
+    #[test]
+    fn stage04_routing_dto_serde_roundtrip() {
+        let group = RoutingGroup {
+            id: "grp-fast".into(),
+            name: "Fast Pool".into(),
+            description: Some("Low latency".into()),
+            enabled: true,
+            strategy: RoutingStrategy::SpeedFirst,
+            default_model: Some("gpt-4o-mini".into()),
+            candidates: vec![RoutingCandidate {
+                id: "c1".into(),
+                provider_id: Some("openai".into()),
+                model_id: Some("gpt-4o-mini".into()),
+                subscription_account_id: None,
+                nested_group_id: None,
+                weight: 2,
+                priority: 10,
+                enabled: true,
+                is_free: false,
+            }],
+            fallback_group_id: Some("grp-safe".into()),
+            updated_at: Some(1_795_000_000_000.0),
+        };
+        let g_json = serde_json::to_value(&group).unwrap();
+        assert_eq!(g_json["strategy"], "speed_first");
+        assert_eq!(
+            serde_json::from_value::<RoutingGroup>(g_json).unwrap(),
+            group
+        );
+
+        let intent = IntentRouterConfig {
+            enabled: true,
+            classifier_provider_id: Some("openai".into()),
+            classifier_model_id: Some("gpt-4o-mini".into()),
+            timeout_ms: 1500,
+            default_group_id: Some("grp-fast".into()),
+            session_intent_persistence: false,
+            minimize_input: true,
+            categories: vec![IntentCategory {
+                id: "code".into(),
+                name: "Code".into(),
+                description: "Programming tasks".into(),
+                target_group_id: "grp-fast".into(),
+                priority: 10,
+                enabled: true,
+                match_conditions: IntentMatchConditions {
+                    agent: Some("codex".into()),
+                    keywords: vec!["refactor".into()],
+                    ..IntentMatchConditions::default()
+                },
+            }],
+        };
+        let i_json = serde_json::to_value(&intent).unwrap();
+        assert_eq!(
+            serde_json::from_value::<IntentRouterConfig>(i_json).unwrap(),
+            intent
         );
     }
 }

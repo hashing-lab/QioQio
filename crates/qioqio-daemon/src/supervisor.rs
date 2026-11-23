@@ -285,6 +285,8 @@ pub struct DaemonRuntime {
     pub models: Arc<crate::models::ModelCatalogStore>,
     /// 官方订阅账号元数据与 OAuth PKCE / Device Auth 状态存储。
     pub subscriptions: Arc<crate::subscriptions::SubscriptionStore>,
+    /// Stage 04 路由组、可解释策略与 Intent Routing 存储。
+    pub routing: Arc<crate::routing::RoutingStore>,
     /// 当前活跃的前端监听端口（供 SocketIdentityResolver 精准匹配连接）。
     pub frontend_listener_port: Arc<AtomicU16>,
     /// 健康快照。
@@ -1208,6 +1210,10 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         paths.subscriptions_file(),
         Arc::clone(&keychain_backend),
     ));
+    let routing = Arc::new(crate::routing::RoutingStore::load_or_init(
+        paths.routing_groups_file(),
+        paths.intent_routing_file(),
+    ));
     let babeltele = Arc::new(
         BabelTeleContextOptimizer::from_agents(settings.babel_tele_agents.clone())
             .with_options(settings.babel_tele_options.clone()),
@@ -1344,6 +1350,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         llm,
         models,
         subscriptions,
+        routing,
         frontend_listener_port,
         health: Mutex::new(health),
         listeners: Mutex::new(listener_set),

@@ -5,12 +5,15 @@ import type {
   AgentProfile,
   DiagEvent,
   HostEntry,
+  IntentRouterConfig,
   Model,
   Page,
   Provider,
   ProxyService,
   RequestDetail,
   RequestLog,
+  RoutingExplanation,
+  RoutingGroup,
   Rule,
   RuleAction,
   Scenario,
@@ -60,6 +63,7 @@ import {
   refreshEvents,
   refreshLaunch,
   refreshModels,
+  refreshRouting,
   refreshSubscriptions,
   refreshSettings,
   refreshStatus,
@@ -154,6 +158,9 @@ export type Data = {
   providers: Provider[];
   models: Model[];
   subscriptions: SubscriptionAccount[];
+  routingGroups: RoutingGroup[];
+  routingVersion: number;
+  intentConfig: IntentRouterConfig;
   endpoints: HostEntry[];
   bypass: HostEntry[];
   requests: RequestLog[];
@@ -255,6 +262,23 @@ type Actions = {
     },
   ) => Promise<boolean>;
   refreshSubscription: (id: string) => Promise<void>;
+  createRoutingGroup: (g: RoutingGroup) => Promise<boolean>;
+  patchRoutingGroup: (id: string, patch: Partial<RoutingGroup>) => Promise<boolean>;
+  deleteRoutingGroup: (id: string, force?: boolean) => void;
+  saveIntentConfig: (cfg: IntentRouterConfig) => Promise<boolean>;
+  explainRouting: (input: {
+    groupId?: string;
+    matchedRuleId?: string;
+    agentId?: string;
+    endpointId?: string;
+    requestedModel?: string;
+    requiredApiFamily?: string;
+    requiredContextTokens?: number;
+    reasoningEffort?: string;
+    promptSnippet?: string;
+    sessionId?: string;
+    useIntent?: boolean;
+  }) => Promise<RoutingExplanation | null>;
   setHosts: (list: "endpoints" | "bypass", hosts: HostEntry[]) => void;
   /** Console Launch：启动会话（POST /api/launch）与停止（POST /api/launch/{id}/stop）。 */
   launchStart: (body: { executable: string; name?: string }) => void;
@@ -329,6 +353,15 @@ function initialData(): Data {
     providers: [],
     models: [],
     subscriptions: [],
+    routingGroups: [],
+    routingVersion: 1,
+    intentConfig: {
+      enabled: false,
+      timeoutMs: 2000,
+      sessionIntentPersistence: false,
+      minimizeInput: true,
+      categories: [],
+    },
     endpoints: [],
     bypass: [],
     requests: [],
@@ -1242,6 +1275,83 @@ export const useQio = create<Store>()(
           });
         } catch (e: unknown) {
           toastApiError(get, e);
+        }
+      },
+      createRoutingGroup: async (g) => {
+        if (demoImpl()) return false;
+        try {
+          const { version, group } = await api.createRoutingGroup(g);
+          await refreshRouting();
+          get().toast({
+            tone: "ok",
+            title: `已创建路由组「${group.name}」`,
+            detail: `配置版本 v${version}`,
+          });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      patchRoutingGroup: async (id, patch) => {
+        if (demoImpl()) return false;
+        try {
+          const { version } = await api.patchRoutingGroup(id, patch);
+          await refreshRouting();
+          get().toast({ tone: "ok", title: "路由组已更新", detail: `配置版本 v${version}，仅对新请求生效` });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      deleteRoutingGroup: (id, force) => {
+        if (demoImpl()) return;
+        api
+          .deleteRoutingGroup(id, force)
+          .then(async () => {
+            await Promise.all([refreshRouting(), refreshRules()]);
+            get().toast({
+              tone: "ok",
+              title: "已删除路由组",
+              detail: force ? "已同步迁移/清理原引用规则" : undefined,
+            });
+          })
+          .catch((e: unknown) => {
+            if (!force && e instanceof ApiError && e.code === "group_in_use") {
+              get().toast({
+                tone: "warn",
+                title: `路由组「${id}」仍被引用`,
+                detail: e.userMessage,
+                action: {
+                  label: "强制删除并清理引用",
+                  run: () => get().deleteRoutingGroup(id, true),
+                },
+              });
+              return;
+            }
+            toastApiError(get, e);
+          });
+      },
+      saveIntentConfig: async (cfg) => {
+        if (demoImpl()) return false;
+        try {
+          const { version } = await api.putIntentConfig(cfg);
+          await refreshRouting();
+          get().toast({ tone: "ok", title: "Intent 路由配置已保存", detail: `配置版本 v${version}` });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      explainRouting: async (input) => {
+        if (demoImpl()) return null;
+        try {
+          return await api.explainRouting(input);
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return null;
         }
       },
       setHosts: (list, hosts) => {
