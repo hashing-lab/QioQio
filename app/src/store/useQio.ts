@@ -382,6 +382,9 @@ export const useQio = create<Store>()(
                         requestBodyMeta: r.requestBodyMeta,
                         responseBodyMeta: r.responseBodyMeta,
                         mediaRefs: r.mediaRefs,
+                        ingressTls: r.ingressTls,
+                        egressTlsProfile: r.egressTlsProfile,
+                        applicationAttribution: r.applicationAttribution,
                       }
                     : s.requestDetail,
               }));

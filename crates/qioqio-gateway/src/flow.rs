@@ -124,6 +124,25 @@ pub struct FlowRecord {
     /// Egress TLS / HTTP2 Profile 执行情况（默认 standard 可缺席）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_tls_profile: Option<qioqio_contract::EgressTlsExecutionInfo>,
+    /// 强本地归因来源（SocketAttribution / ConsoleLaunch / CliWrapper / Unknown；绝不由弱 TLS 指纹填充）。
+    #[serde(default)]
+    pub identity_source: qioqio_contract::AttributionSource,
+    /// 强本地归因置信度。
+    #[serde(default)]
+    pub identity_confidence: qioqio_contract::AttributionConfidence,
+    /// `AppIdentity::stable_key()` 的非 `unknown` 表示；策略与历史统计使用，绝不含 TLS 指纹。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub identity_key: String,
+    /// 由本机进程/socket 解析得到的对端 PID（仅本地元数据）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_pid: Option<u32>,
+}
+
+/// 从强身份构造随 `FlowRecord` 传递的稳定键（`"unknown"` 折为空串）。
+#[must_use]
+pub fn identity_key_for_flow(identity: &qioqio_policy::AppIdentity) -> String {
+    let key = identity.stable_key();
+    if key == "unknown" { String::new() } else { key }
 }
 
 impl Default for FlowRecord {
@@ -173,6 +192,10 @@ impl Default for FlowRecord {
             babel_tele: None,
             ingress_tls: None,
             egress_tls_profile: None,
+            identity_source: qioqio_contract::AttributionSource::Unknown,
+            identity_confidence: qioqio_contract::AttributionConfidence::Unknown,
+            identity_key: String::new(),
+            client_pid: None,
         }
     }
 }

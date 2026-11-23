@@ -101,6 +101,12 @@ impl Paths {
         &self.policy_dir
     }
 
+    /// 入站 TLS 指纹画像与手工绑定文件（`<home>/config/fingerprint-profiles.json`，0600）。
+    #[must_use]
+    pub fn fingerprint_profiles_file(&self) -> PathBuf {
+        self.policy_dir.join("fingerprint-profiles.json")
+    }
+
     /// Control API Bearer token 文件（0600）。
     #[must_use]
     pub fn control_token_file(&self) -> PathBuf {

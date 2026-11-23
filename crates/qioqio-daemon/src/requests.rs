@@ -266,7 +266,7 @@ impl RequestStore {
                 return false;
             }
             if let Some(agent) = agent_id
-                && log.agent_id.as_deref() != Some(agent)
+                && !matches_agent_filter(log, agent)
             {
                 return false;
             }
@@ -710,10 +710,11 @@ fn parse_request_id(id: &str) -> Option<u64> {
     id.strip_prefix("req-")?.parse().ok()
 }
 
-/// FlowBridge：`FlowSink` → RequestStore（+ `request.completed` 事件）。
+/// FlowBridge：`FlowSink` → RequestStore（+ `request.completed` 事件 + 入站指纹归因融合）。
 pub struct FlowBridge {
     store: std::sync::Arc<RequestStore>,
     bus: std::sync::Arc<crate::events::EventBus>,
+    attribution: Option<std::sync::Arc<crate::attribution::FingerprintAttributionStore>>,
 }
 
 impl std::fmt::Debug for FlowBridge {
@@ -723,13 +724,31 @@ impl std::fmt::Debug for FlowBridge {
 }
 
 impl FlowBridge {
-    /// 构造。
+    /// 构造（无持久化归因融合存储，测试与历史调用兼容）。
     #[must_use]
     pub fn new(
         store: std::sync::Arc<RequestStore>,
         bus: std::sync::Arc<crate::events::EventBus>,
     ) -> Self {
-        Self { store, bus }
+        Self {
+            store,
+            bus,
+            attribution: None,
+        }
+    }
+
+    /// 构造并绑定共享 [`crate::attribution::FingerprintAttributionStore`]。
+    #[must_use]
+    pub fn with_attribution(
+        store: std::sync::Arc<RequestStore>,
+        bus: std::sync::Arc<crate::events::EventBus>,
+        attribution: std::sync::Arc<crate::attribution::FingerprintAttributionStore>,
+    ) -> Self {
+        Self {
+            store,
+            bus,
+            attribution: Some(attribution),
+        }
     }
 
     /// 存储视图（Control API 查询用）。
@@ -751,7 +770,7 @@ impl FlowSink for FlowBridge {
             bytes_to_upstream: record.bytes_to_upstream,
             bytes_to_client: record.bytes_to_client,
         };
-        let log = flow_to_request_log(&record);
+        let log = flow_to_request_log_with_attribution(&record, self.attribution.as_deref());
         let seq = self.store.push_with_flags(log, flags);
         let summary = serde_json::json!({
             "requestId": format!("req-{seq}"),
@@ -772,6 +791,18 @@ impl FlowSink for FlowBridge {
 /// FlowRecord → contract RequestLog（纯元数据映射）。
 #[must_use]
 pub fn flow_to_request_log(record: &FlowRecord) -> RequestLog {
+    flow_to_request_log_with_attribution(record, None)
+}
+
+/// FlowRecord → contract RequestLog，并在存在共享归因融合存储时观测并融合入站指纹与本地强归因。
+#[must_use]
+pub fn flow_to_request_log_with_attribution(
+    record: &FlowRecord,
+    attribution: Option<&crate::attribution::FingerprintAttributionStore>,
+) -> RequestLog {
+    let now_ms = crate::events::now_unix_ms();
+    let application_attribution =
+        attribution.map(|store| store.observe_and_fuse(record, now_ms as f64));
     let strategy = match record.decision.as_str() {
         "route" => RequestStrategy::Route,
         "keep" => RequestStrategy::Keep,
@@ -935,11 +966,22 @@ pub fn flow_to_request_log(record: &FlowRecord) -> RequestLog {
         } else {
             record.egress_tls_profile.clone()
         },
+        application_attribution,
     }
 }
 
 fn non_empty(value: String) -> Option<String> {
     if value.is_empty() { None } else { Some(value) }
+}
+
+fn matches_agent_filter(log: &RequestLog, agent: &str) -> bool {
+    if log.agent_id.as_deref() == Some(agent) {
+        return true;
+    }
+    if let Some(attr) = &log.application_attribution {
+        return attr.app_id.as_deref() == Some(agent) || attr.app_name.eq_ignore_ascii_case(agent);
+    }
+    log.agent_label.eq_ignore_ascii_case(agent)
 }
 
 #[cfg(test)]

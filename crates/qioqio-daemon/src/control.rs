@@ -32,10 +32,11 @@ use qioqio_contract::{
     DiagnosticsCheckRequest, DiagnosticsCheckResponse, DiagnosticsCheckResult, DryRunInput,
     EgressTlsConfigPatch, EgressTlsConfigSnapshot, HealthState, HealthSummary, InternetHealth,
     LegacyHealth, LegacyHealthStatus, MAX_LOG_STORAGE_LIMIT_MB, MIN_LOG_STORAGE_LIMIT_MB,
-    PortConflict, PortViolation, PortsConfig, ProxyRestoreResult, RecoveryEvent, RecoverySnapshot,
-    RequestLog, RequestStatus, RequestsPage, RuntimePhase, RuntimeStatus, SettingsPatch,
-    ShutdownResponse, ShutdownStatus, SystemProxyHealth, TakeoverResult, True, UpstreamHealth,
-    UpstreamSpec, UsageBucket, UsageGroupBy, UsageReport, WatchdogHealth, codes,
+    ManualBindingUpsert, PortConflict, PortViolation, PortsConfig, ProxyRestoreResult,
+    RecoveryEvent, RecoverySnapshot, RequestLog, RequestStatus, RequestsPage, RuntimePhase,
+    RuntimeStatus, SettingsPatch, ShutdownResponse, ShutdownStatus, SystemProxyHealth,
+    TakeoverResult, True, UpstreamHealth, UpstreamSpec, UsageBucket, UsageGroupBy, UsageReport,
+    WatchdogHealth, codes,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -598,6 +599,11 @@ async fn route(
         (&Method::GET, ["recovery"]) => recovery_snapshot(rt, cors),
         (&Method::GET, ["experimental", "babeltele"]) => get_babeltele(rt, cors),
         (&Method::PATCH, ["experimental", "babeltele"]) => patch_babeltele(rt, body, cors).await,
+        (&Method::GET, ["fingerprints", "profiles"]) => get_fingerprint_profiles(rt, cors),
+        (&Method::PUT, ["fingerprints", "bindings"]) => put_fingerprint_binding(rt, body, cors),
+        (&Method::DELETE, ["fingerprints", "bindings", ja4]) => {
+            delete_fingerprint_binding(rt, ja4, cors)
+        }
         (&Method::GET, ["fingerprints", "egress"]) => get_egress_tls(rt, cors),
         (&Method::PATCH, ["fingerprints", "egress"]) => patch_egress_tls(rt, body, cors).await,
         (method, _) => {
@@ -2192,6 +2198,84 @@ async fn patch_babeltele(
         serde_json::to_value(snapshot).unwrap_or_default(),
         cors,
     )
+}
+
+/// `GET /api/fingerprints/profiles`：读取入站 JA4 观测画像、手工绑定与当前 QUIC 采集能力声明。
+fn get_fingerprint_profiles(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let snapshot = rt.attribution.snapshot();
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(snapshot).unwrap_or_default(),
+        cors,
+    )
+}
+
+/// `PUT /api/fingerprints/bindings`：新增或更新某个 JA4 的手工应用绑定并 0600 原子落盘。
+fn put_fingerprint_binding(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let upsert: ManualBindingUpsert = match serde_json::from_value(body) {
+        Ok(value) => value,
+        Err(err) => return bad_request(&format!("invalid fingerprint binding body: {err}"), cors),
+    };
+    let now_ms = crate::events::now_unix_ms();
+    match rt.attribution.upsert_binding(upsert, now_ms as f64) {
+        Ok(snapshot) => {
+            rt.logger.info(
+                "fingerprint_binding_updated",
+                json!({ "bindingsCount": snapshot.manual_bindings.len() }),
+            );
+            rt.bus.publish(
+                "fingerprint_binding_updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "bindingsCount": snapshot.manual_bindings.len() }),
+            );
+            json_response(
+                StatusCode::OK,
+                serde_json::to_value(snapshot).unwrap_or_default(),
+                cors,
+            )
+        }
+        Err(err) => bad_request(&err, cors),
+    }
+}
+
+/// `DELETE /api/fingerprints/bindings/{ja4}`：撤销指定 JA4 的手工应用绑定。
+fn delete_fingerprint_binding(
+    rt: &Arc<DaemonRuntime>,
+    ja4: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    match rt.attribution.remove_binding(ja4) {
+        Ok(Some(snapshot)) => {
+            rt.logger.info(
+                "fingerprint_binding_removed",
+                json!({ "ja4": ja4, "bindingsCount": snapshot.manual_bindings.len() }),
+            );
+            rt.bus.publish(
+                "fingerprint_binding_removed",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "ja4": ja4, "bindingsCount": snapshot.manual_bindings.len() }),
+            );
+            json_response(
+                StatusCode::OK,
+                serde_json::to_value(snapshot).unwrap_or_default(),
+                cors,
+            )
+        }
+        Ok(None) => not_found(cors),
+        Err(err) => bad_request(&err, cors),
+    }
 }
 
 /// `GET /api/fingerprints/egress`：读取 Egress TLS Profile 按目标配置与可用内置预设列表。

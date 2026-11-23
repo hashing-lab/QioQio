@@ -439,4 +439,32 @@ export const api = {
       method: "PATCH",
       body: patch,
     }),
+
+  /* TLS 指纹画像与 Egress Profile */
+
+  fingerprintProfiles: (signal?: AbortSignal) =>
+    apiRequest<import("./schema").FingerprintProfilesSnapshot>("/api/fingerprints/profiles", {
+      signal,
+    }),
+
+  upsertFingerprintBinding: (body: import("./schema").ManualBindingUpsert) =>
+    apiRequest<import("./schema").FingerprintProfilesSnapshot>("/api/fingerprints/bindings", {
+      method: "PUT",
+      body,
+    }),
+
+  deleteFingerprintBinding: (ja4: string) =>
+    apiRequest<import("./schema").FingerprintProfilesSnapshot>(
+      `/api/fingerprints/bindings/${encodeURIComponent(ja4)}`,
+      { method: "DELETE" },
+    ),
+
+  egressTlsConfig: (signal?: AbortSignal) =>
+    apiRequest<import("./schema").EgressTlsConfigSnapshot>("/api/fingerprints/egress", { signal }),
+
+  patchEgressTlsConfig: (patch: import("./schema").EgressTlsConfigPatch) =>
+    apiRequest<import("./schema").EgressTlsConfigSnapshot>("/api/fingerprints/egress", {
+      method: "PATCH",
+      body: patch,
+    }),
 };

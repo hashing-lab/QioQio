@@ -7,15 +7,44 @@ import { Chip, Spinner, Tip } from "@/components/ui/controls";
 import { cn } from "@/lib/cn";
 import { modelName } from "@/lib/routing";
 
+const ATTR_BADGE: Record<
+  NonNullable<RequestLog["applicationAttribution"]>["attributionSource"],
+  { label: string; tone: "ok" | "violet" | "warn" | "neutral" }
+> = {
+  authoritative: { label: "PID", tone: "ok" },
+  manual_binding: { label: "手工", tone: "violet" },
+  unique_fingerprint: { label: "弱指纹", tone: "neutral" },
+  shared_fingerprint: { label: "共享碰撞", tone: "warn" },
+  unknown: { label: "未知", tone: "neutral" },
+};
+
 export function AppCell({ r }: { r: RequestLog }) {
   const agents = useQio((s) => s.agents);
-  const a = getAgent({ agents }, r.app);
+  const attr = r.applicationAttribution;
+  const effectiveKey =
+    attr && attr.appName && attr.appName !== "unknown" ? attr.appName : r.app;
+  const a = getAgent({ agents }, effectiveKey);
+  const displayName =
+    attr && attr.appName && attr.appName !== "unknown"
+      ? (a && a.kind !== "unknown" ? a.name : attr.appName)
+      : attr?.attributionSource === "shared_fingerprint" && (attr.candidateApps?.length ?? 0) > 0
+        ? `未知 (${attr.candidateApps!.join("/")})`
+        : a?.kind === "unknown"
+          ? `未知 · ${r.processLabel.split(" · ")[0]}`
+          : (a?.name ?? r.app);
+  const badge = attr ? ATTR_BADGE[attr.attributionSource] : null;
   return (
-    <span className="flex min-w-0 items-center gap-1.5">
+    <span
+      className="flex min-w-0 items-center gap-1.5"
+      title={attr?.explanation ?? undefined}
+    >
       {a && <AgentIcon agent={a} size={16} className={a.kind === "unknown" ? "text-fg-2" : ""} />}
-      <span className="truncate">
-        {a?.kind === "unknown" ? `未知 · ${r.processLabel.split(" · ")[0]}` : (a?.name ?? r.app)}
-      </span>
+      <span className="truncate">{displayName}</span>
+      {badge && (
+        <Chip tone={attr?.conflict ? "warn" : badge.tone} className="shrink-0 px-1 py-0 text-[10px]">
+          {attr?.conflict ? `${badge.label}·冲突` : badge.label}
+        </Chip>
+      )}
     </span>
   );
 }

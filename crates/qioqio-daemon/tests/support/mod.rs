@@ -41,6 +41,9 @@ pub fn test_options(home: &Path) -> ServeOptions {
         // None → ephemeral 测试路径短路为 NoScutilReader：**绝不 spawn 真实
         // scutil**（t-upstream-scutil）；auto 解析用例显式注入固定输出桩。
         scutil_proxy: None,
+        // None → 默认使用只读 MacosSocketProcessResolver（未连 Frontend 时零子进程开销）；
+        // 归因/碰撞单测可注入 FakeSocketProcessResolver。
+        socket_process: None,
     }
 }
 

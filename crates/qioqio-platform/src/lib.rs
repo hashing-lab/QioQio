@@ -48,6 +48,7 @@ pub mod process;
 pub mod recover;
 pub mod restore;
 pub mod scproxy;
+pub mod socket_process;
 pub mod transaction;
 
 pub use backend::{SocksTarget, SystemProxyBackend, TakeoverSpec, VerifyExpectation, VerifyReport};
@@ -72,6 +73,11 @@ pub use process::{
     FakeProcessControl, FakeProcessInfo, ProcessControl, ProcessInfo, PsProcessInfo,
 };
 pub use recover::{RecoveryOptions, RecoveryReport, owner_alive, recover_journal};
+pub use socket_process::{
+    FakeSocketProcessResolver, MacosSocketProcessResolver, NoopSocketProcessResolver,
+    SocketPeerProcess, SocketProcessResolver, classify_process, parse_lsof_pcn,
+    parse_ps_lstart_and_args,
+};
 pub use transaction::{
     ApplyOutcome, BeginPlan, Phase, RestoreOutcome, SystemContext, SystemProxyTransaction,
     assert_no_pac_conflict, restore_payload, select_takeover_services, validate_takeover_request,

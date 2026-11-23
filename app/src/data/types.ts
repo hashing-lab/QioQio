@@ -25,12 +25,28 @@ export type {
   BabelTeleOptions,
   BabelTeleMode,
   BabelTeleMetrics,
+  IngressTlsInfo,
+  EgressTlsExecutionInfo,
+  EgressTlsFallbackMode,
+  EgressTlsProfileBinding,
+  EgressTlsConfigSnapshot,
+  EgressTlsConfigPatch,
+  AttributionFusionSource,
+  ApplicationAttribution,
+  FingerprintProfileRecord,
+  ManualFingerprintBinding,
+  ManualBindingUpsert,
+  QuicCaptureCapability,
+  FingerprintProfilesSnapshot,
 } from "@/lib/api/schema";
 
 import type {
+  ApplicationAttribution,
   BabelTeleMetrics,
   BabelTeleMode,
   BabelTeleOptions,
+  EgressTlsExecutionInfo,
+  IngressTlsInfo,
   RequestStrategy,
   ReqStatus,
   RuleAction,
@@ -164,6 +180,9 @@ export type RequestLog = {
   method?: string;
   endpointId?: string;
   babelTele?: BabelTeleMetrics;
+  ingressTls?: IngressTlsInfo;
+  egressTlsProfile?: EgressTlsExecutionInfo;
+  applicationAttribution?: ApplicationAttribution;
 };
 
 /**
@@ -179,6 +198,9 @@ export type RequestDetail = {
   requestBodyMeta?: import("@/lib/api/schema").BodyStorageMeta;
   responseBodyMeta?: import("@/lib/api/schema").BodyStorageMeta;
   mediaRefs?: import("@/lib/api/schema").MediaRef[];
+  ingressTls?: IngressTlsInfo;
+  egressTlsProfile?: EgressTlsExecutionInfo;
+  applicationAttribution?: ApplicationAttribution;
 };
 
 export type UnknownProcess = {

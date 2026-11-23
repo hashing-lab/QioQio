@@ -324,6 +324,108 @@ export type RequestLog = {
   responseBodyMeta?: BodyStorageMeta;
   mediaRefs?: MediaRef[];
   babelTele?: BabelTeleMetrics;
+  ingressTls?: IngressTlsInfo;
+  egressTlsProfile?: EgressTlsExecutionInfo;
+  applicationAttribution?: ApplicationAttribution;
+};
+
+export type IngressTlsInfo = {
+  transport?: string;
+  tlsVersion?: string;
+  alpn?: string;
+  sniPresent?: boolean;
+  ja3?: string;
+  ja3Raw?: string;
+  ja4?: string;
+  captureStatus: string;
+  capturePoint: string;
+  observedAt?: number;
+  parserVersion?: string;
+};
+
+export type EgressTlsExecutionInfo = {
+  profile: string;
+  targetKind?: string;
+  targetValue?: string;
+  fallbackMode?: string;
+  fallbackUsed?: boolean;
+  status: string;
+  reason?: string;
+};
+
+export type EgressTlsFallbackMode = "strict" | "compatibility";
+
+export type EgressTlsProfileBinding = {
+  enabled: boolean;
+  profile: string;
+  fallbackMode: EgressTlsFallbackMode;
+};
+
+export type EgressTlsConfigSnapshot = {
+  profiles: Record<string, EgressTlsProfileBinding>;
+  availablePresets: string[];
+};
+
+export type EgressTlsConfigPatch = {
+  target?: string;
+  binding?: EgressTlsProfileBinding;
+  removeTarget?: string;
+  profiles?: Record<string, EgressTlsProfileBinding>;
+};
+
+export type AttributionFusionSource =
+  | "authoritative"
+  | "manual_binding"
+  | "unique_fingerprint"
+  | "shared_fingerprint"
+  | "unknown";
+
+export type ApplicationAttribution = {
+  appName: string;
+  appId?: string;
+  attributionSource: AttributionFusionSource;
+  confidence: AttributionConfidence;
+  ja4?: string;
+  ambiguous: boolean;
+  conflict: boolean;
+  candidateApps?: string[];
+  explanation?: string;
+};
+
+export type FingerprintProfileRecord = {
+  ja4: string;
+  ja3Samples?: string[];
+  observedApps: string[];
+  totalObservations: number;
+  lastSeenAt: number;
+  ambiguous: boolean;
+  suggestedApp?: string;
+};
+
+export type ManualFingerprintBinding = {
+  ja4: string;
+  appName: string;
+  note?: string;
+  updatedAt: number;
+};
+
+export type ManualBindingUpsert = {
+  ja4: string;
+  appName: string;
+  note?: string;
+};
+
+export type QuicCaptureCapability = {
+  status: string;
+  parserReady: boolean;
+  liveCaptureActive: boolean;
+  reason: string;
+};
+
+export type FingerprintProfilesSnapshot = {
+  profiles: FingerprintProfileRecord[];
+  manualBindings: ManualFingerprintBinding[];
+  quicCapability: QuicCaptureCapability;
 };
 
 export type BabelTeleMode = "off" | "observe" | "direct" | "decoder";
@@ -661,6 +763,7 @@ export type AppSettings = {
   httpsInspection: boolean;
   babelTeleAgents?: Record<string, BabelTeleMode>;
   babelTeleOptions?: BabelTeleOptions;
+  egressTlsProfiles?: Record<string, EgressTlsProfileBinding>;
 };
 
 export type AppConfig = {

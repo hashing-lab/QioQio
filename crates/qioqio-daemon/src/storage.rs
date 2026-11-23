@@ -1334,6 +1334,7 @@ mod tests {
             babel_tele: None,
             ingress_tls: None,
             egress_tls_profile: None,
+            application_attribution: None,
         }
     }
 

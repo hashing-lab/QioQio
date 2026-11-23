@@ -1,10 +1,16 @@
 import * as React from "react";
 import { ChevronRight, Download, Upload } from "lucide-react";
-import type { BabelTeleCompressionBackend, IngressMode } from "@/data/types";
+import type {
+  BabelTeleCompressionBackend,
+  EgressTlsConfigSnapshot,
+  EgressTlsFallbackMode,
+  FingerprintProfilesSnapshot,
+  IngressMode,
+  StorageStats,
+} from "@/lib/api/schema";
 import { INGRESS_MODE_LABEL } from "@/lib/api/schema";
 import { useQio } from "@/store/useQio";
 import { api } from "@/lib/api/client";
-import type { StorageStats } from "@/lib/api/schema";
 import { bytes } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Chip, Input, Segmented, Select, Switch } from "@/components/ui/controls";
@@ -360,6 +366,8 @@ export function Settings() {
           )}
         </section>
 
+        <FingerprintAndEgressGroup connected={s.connection === "open"} onToast={s.toast} />
+
         <Group title="配置">
           <Item label="导出配置" desc="规则、Provider（不含密钥）、白名单与设置">
             <Button size="sm" onClick={exportConfig}>
@@ -602,5 +610,245 @@ function StorageQuotaItem({
         />
       </div>
     </div>
+  );
+}
+
+function FingerprintAndEgressGroup({
+  connected,
+  onToast,
+}: {
+  connected: boolean;
+  onToast: (t: { tone: "ok" | "err" | "info"; title: string; detail?: string }) => void;
+}) {
+  const [fpSnap, setFpSnap] = React.useState<FingerprintProfilesSnapshot | null>(null);
+  const [egressSnap, setEgressSnap] = React.useState<EgressTlsConfigSnapshot | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const [target, setTarget] = React.useState("provider:openai");
+  const [preset, setPreset] = React.useState("chrome_131");
+  const [fallbackMode, setFallbackMode] = React.useState<EgressTlsFallbackMode>("strict");
+  const [bindInputs, setBindInputs] = React.useState<Record<string, string>>({});
+
+  const load = React.useCallback(async () => {
+    if (!connected) return;
+    try {
+      const [fp, eg] = await Promise.all([api.fingerprintProfiles(), api.egressTlsConfig()]);
+      setFpSnap(fp);
+      setEgressSnap(eg);
+      if (eg.availablePresets.length > 0 && !eg.availablePresets.includes(preset)) {
+        setPreset(eg.availablePresets[0]);
+      }
+    } catch {
+      /* daemon 不可用或未就绪时保留空态 */
+    }
+  }, [connected, preset]);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  const bindJa4 = async (ja4: string, appName: string) => {
+    const trimmed = appName.trim();
+    if (!trimmed) return;
+    setBusy(true);
+    try {
+      const next = await api.upsertFingerprintBinding({ ja4, appName: trimmed });
+      setFpSnap(next);
+      onToast({ tone: "ok", title: "已保存手工 JA4 绑定", detail: `${ja4} -> ${trimmed}` });
+    } catch (e) {
+      onToast({ tone: "err", title: "保存绑定失败", detail: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revokeJa4 = async (ja4: string) => {
+    setBusy(true);
+    try {
+      const next = await api.deleteFingerprintBinding(ja4);
+      setFpSnap(next);
+      onToast({ tone: "ok", title: "已撤销手工绑定", detail: ja4 });
+    } catch (e) {
+      onToast({ tone: "err", title: "撤销失败", detail: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveEgressBinding = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = target.trim();
+    if (!trimmed) return;
+    setBusy(true);
+    try {
+      const next = await api.patchEgressTlsConfig({
+        target: trimmed,
+        binding: { enabled: true, profile: preset, fallbackMode },
+      });
+      setEgressSnap(next);
+      onToast({ tone: "ok", title: "已更新出站 TLS Profile", detail: `${trimmed} -> ${preset}` });
+    } catch (err) {
+      onToast({ tone: "err", title: "更新失败", detail: String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeEgressBinding = async (tgt: string) => {
+    setBusy(true);
+    try {
+      const next = await api.patchEgressTlsConfig({ removeTarget: tgt });
+      setEgressSnap(next);
+      onToast({ tone: "ok", title: "已恢复默认标准栈", detail: tgt });
+    } catch (err) {
+      onToast({ tone: "err", title: "移除失败", detail: String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const manualByJa4 = new Map((fpSnap?.manualBindings ?? []).map((b) => [b.ja4, b]));
+  const presets = egressSnap?.availablePresets ?? ["chrome_131", "firefox_133", "safari_18", "okhttp_4"];
+  const egressEntries = Object.entries(egressSnap?.profiles ?? {});
+
+  return (
+    <Group
+      title="TLS 指纹、归因与 Egress Profile"
+      footer="入站 JA4/JA3 仅做被动辅助标注与手工绑定，绝不进入 PolicyEvaluator 策略键；出站 TLS 伪装默认走 standard 原生栈，仅按显式 target 启用。"
+    >
+      <Item
+        label="QUIC Initial 实时采集状态"
+        desc={
+          fpSnap?.quicCapability.reason ??
+          "当前仅监听 TCP 代理端口；解耦版 RFC 9001/9369 QUIC Initial 与 JA4 q 解析器已就绪。"
+        }
+      >
+        <Chip tone="neutral">{fpSnap?.quicCapability.status ?? "unobservable"}</Chip>
+      </Item>
+
+      <div className="px-3.5 py-2.5">
+        <div className="mb-1.5 flex items-center justify-between">
+          <span className="text-[13px]">入站 JA4 指纹画像（{fpSnap?.profiles.length ?? 0}）</span>
+          <span className="text-[11px] text-fg-3">
+            手工绑定 {fpSnap?.manualBindings.length ?? 0} 项
+          </span>
+        </div>
+        {!fpSnap || fpSnap.profiles.length === 0 ? (
+          <div className="text-[11.5px] text-fg-3">
+            {connected ? "暂未采集到入站 TLS JA4 样本" : "daemon 未连接"}
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {fpSnap.profiles.slice(0, 8).map((prof) => {
+              const bound = manualByJa4.get(prof.ja4);
+              const draft = bindInputs[prof.ja4] ?? bound?.appName ?? prof.suggestedApp ?? "";
+              return (
+                <div
+                  key={prof.ja4}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-line bg-black/[0.015] px-2.5 py-1.5 dark:bg-white/[0.02]"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-[11px]">{prof.ja4}</span>
+                      <Chip tone={prof.ambiguous ? "warn" : "neutral"}>
+                        {prof.ambiguous ? "共享碰撞" : prof.suggestedApp ?? "未确定"}
+                      </Chip>
+                      {bound && <Chip tone="violet">手工: {bound.appName}</Chip>}
+                    </div>
+                    <div className="text-[11px] text-fg-3">
+                      观测 {prof.totalObservations} 次 · 已知应用:{" "}
+                      {prof.observedApps.length > 0 ? prof.observedApps.join(", ") : "暂无强 PID"}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      value={draft}
+                      onChange={(e) =>
+                        setBindInputs((prev) => ({ ...prev, [prof.ja4]: e.target.value }))
+                      }
+                      placeholder="应用名"
+                      className="h-7 w-[110px] text-[11px]"
+                      aria-label={`绑定 ${prof.ja4}`}
+                    />
+                    <Button
+                      size="xs"
+                      disabled={!connected || busy || !draft.trim()}
+                      onClick={() => void bindJa4(prof.ja4, draft)}
+                    >
+                      绑定
+                    </Button>
+                    {bound && (
+                      <Button
+                        size="xs"
+                        disabled={!connected || busy}
+                        onClick={() => void revokeJa4(prof.ja4)}
+                      >
+                        撤销
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <div className="px-3.5 py-2.5">
+        <div className="mb-1.5 text-[13px]">出站 Egress TLS Profile（仅按显式目标生效）</div>
+        {egressEntries.length > 0 ? (
+          <div className="mb-2 flex flex-col gap-1.5">
+            {egressEntries.map(([tgt, cfg]) => (
+              <div
+                key={tgt}
+                className="flex items-center justify-between gap-2 rounded-[8px] border border-line px-2.5 py-1.5 text-[11.5px]"
+              >
+                <span className="font-mono">
+                  {tgt} · {cfg.profile} · {cfg.fallbackMode}
+                  {cfg.enabled ? "" : "（停用）"}
+                </span>
+                <Button
+                  size="xs"
+                  disabled={!connected || busy}
+                  onClick={() => void removeEgressBinding(tgt)}
+                >
+                  移除
+                </Button>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="mb-2 text-[11.5px] text-fg-3">
+            当前全部目标均走标准原生 TLS 栈（standard）
+          </div>
+        )}
+        <form className="flex flex-wrap items-center gap-1.5" onSubmit={(e) => void saveEgressBinding(e)}>
+          <Input
+            value={target}
+            onChange={(e) => setTarget(e.target.value)}
+            placeholder="provider:openai / host:..."
+            className="h-7 w-[180px] font-mono text-[11.5px]"
+            aria-label="Egress 目标"
+          />
+          <Select
+            value={preset}
+            onChange={setPreset}
+            options={presets.map((p) => ({ value: p, label: p }))}
+            className="w-[130px]"
+          />
+          <Select
+            value={fallbackMode}
+            onChange={(v) => setFallbackMode(v as EgressTlsFallbackMode)}
+            options={[
+              { value: "strict", label: "strict" },
+              { value: "compatibility", label: "compatibility" },
+            ]}
+            className="w-[125px]"
+          />
+          <Button size="sm" type="submit" disabled={!connected || busy || !target.trim()}>
+            添加 / 更新
+          </Button>
+        </form>
+      </div>
+    </Group>
   );
 }

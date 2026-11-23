@@ -168,7 +168,10 @@ function RequestsTab() {
     new Set(baseRows.flatMap((r) => [r.originalModel, r.actualModel]).filter(Boolean) as string[]),
   ).sort();
   const seenProviders = Array.from(new Set(baseRows.map((r) => r.provider).filter(Boolean)));
-  const appIds = Array.from(new Set([...agents.map((a) => a.id), "unknown"]));
+  const fusedApps = baseRows
+    .map((r) => r.applicationAttribution?.appName ?? r.processLabel)
+    .filter((name) => Boolean(name && name !== "unknown"));
+  const appIds = Array.from(new Set([...agents.map((a) => a.id), ...fusedApps, "unknown"]));
 
   const columns = React.useMemo(
     () => [

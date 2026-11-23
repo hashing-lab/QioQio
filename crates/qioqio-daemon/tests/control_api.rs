@@ -2353,3 +2353,345 @@ async fn egress_tls_profiles_crud_validation_persistence_and_settings_sync() {
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }
+
+#[tokio::test]
+async fn fingerprint_profiles_bindings_collision_conflict_and_legacy_compat() {
+    let running = boot("fp-attrib").await;
+    let profiles_file = running.home.join("config/fingerprint-profiles.json");
+
+    // 1. 初始快照如实报告 QUIC 为 unobservable（且 parserReady = true, liveCaptureActive = false）
+    let init = http_request(
+        running.port(),
+        "GET",
+        "/api/fingerprints/profiles",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(init.status, 200, "{}", init.body);
+    let init_json = init.json();
+    assert_eq!(init_json["quicCapability"]["status"], "unobservable");
+    assert_eq!(init_json["quicCapability"]["parserReady"], true);
+    assert_eq!(init_json["quicCapability"]["liveCaptureActive"], false);
+
+    // 2. 经 FlowBridge 注入强 socket 归因的 node 与 pi 碰撞同一 JA4
+    let shared_ja4 = "t13d5212h1_b262b3658495_e44827223d20";
+    let claude_ja4 = "t13d1713h1_5b57614c22b0_7f527383e249";
+    let bridge = running.runtime.0.flow_bridge();
+    let mk_tls = |ja4: &str| qioqio_contract::IngressTlsInfo {
+        transport: Some("tcp".to_string()),
+        tls_version: Some("TLS 1.3".to_string()),
+        alpn: Some("http/1.1".to_string()),
+        sni_present: Some(true),
+        ja3: Some("209633c917b89d87ebf00565d15105b5".to_string()),
+        ja3_raw: None,
+        ja4: Some(ja4.to_string()),
+        capture_status: "captured".to_string(),
+        capture_point: "frontend_connect_mitm".to_string(),
+        observed_at: Some(1_000),
+        parser_version: Some("qioqio-tls-fp/1".to_string()),
+    };
+
+    use qioqio_gateway::flow::{FlowOutcome, FlowRecord, FlowSink};
+    bridge.record(FlowRecord {
+        connection_id: "c-node".into(),
+        endpoint_id: "anthropic-messages".into(),
+        adapter: "anthropic".into(),
+        decision: "keep".into(),
+        method: "POST".into(),
+        host: "api.anthropic.com".into(),
+        port: 443,
+        path: "/v1/messages".into(),
+        app: "node".into(),
+        identity_source: qioqio_contract::AttributionSource::SocketAttribution,
+        identity_confidence: qioqio_contract::AttributionConfidence::BestEffort,
+        identity_key: "exec:/opt/homebrew/bin/node".into(),
+        client_pid: Some(35501),
+        status: 200,
+        outcome: FlowOutcome::Completed,
+        ingress_tls: Some(mk_tls(shared_ja4)),
+        ..FlowRecord::default()
+    });
+    bridge.record(FlowRecord {
+        connection_id: "c-pi".into(),
+        endpoint_id: "openai-chat".into(),
+        adapter: "openai".into(),
+        decision: "keep".into(),
+        method: "POST".into(),
+        host: "open.bigmodel.cn".into(),
+        port: 443,
+        path: "/api/coding/paas/v4/chat/completions".into(),
+        app: "pi".into(),
+        identity_source: qioqio_contract::AttributionSource::SocketAttribution,
+        identity_confidence: qioqio_contract::AttributionConfidence::BestEffort,
+        identity_key: "exec:/opt/@earendil-works/pi-coding-agent/cli.js".into(),
+        client_pid: Some(36700),
+        status: 200,
+        outcome: FlowOutcome::Completed,
+        ingress_tls: Some(mk_tls(shared_ja4)),
+        ..FlowRecord::default()
+    });
+    // 无 PID 命中同一共享 JA4 → 必须降级 shared_fingerprint（unknown + candidates）
+    bridge.record(FlowRecord {
+        connection_id: "c-unk-shared".into(),
+        endpoint_id: "openai-chat".into(),
+        adapter: "openai".into(),
+        decision: "keep".into(),
+        method: "POST".into(),
+        host: "open.bigmodel.cn".into(),
+        port: 443,
+        path: "/api/coding/paas/v4/chat/completions".into(),
+        app: "unknown".into(),
+        status: 200,
+        outcome: FlowOutcome::Completed,
+        ingress_tls: Some(mk_tls(shared_ja4)),
+        ..FlowRecord::default()
+    });
+
+    // 3. 手工绑定接口校验（非法 400 / 合法 PUT 落盘 0600 / DELETE 不存在 404）
+    let bad_put = http_request(
+        running.port(),
+        "PUT",
+        "/api/fingerprints/bindings",
+        Some(running.token()),
+        Some(&json!({"ja4": "not-a-ja4", "appName": "claude"}).to_string()),
+    )
+    .await;
+    assert_eq!(bad_put.status, 400, "{}", bad_put.body);
+
+    let put_ok = http_request(
+        running.port(),
+        "PUT",
+        "/api/fingerprints/bindings",
+        Some(running.token()),
+        Some(&json!({"ja4": claude_ja4, "appName": "claude", "note": "manual pin"}).to_string()),
+    )
+    .await;
+    assert_eq!(put_ok.status, 200, "{}", put_ok.body);
+    assert_eq!(file_mode(&profiles_file), 0o600);
+
+    // 手工绑定指向 claude，而强 PID 指向 pi → 必须保留 pi 并标记 conflict = true
+    bridge.record(FlowRecord {
+        connection_id: "c-conflict".into(),
+        endpoint_id: "anthropic-messages".into(),
+        adapter: "anthropic".into(),
+        decision: "keep".into(),
+        method: "POST".into(),
+        host: "api.anthropic.com".into(),
+        port: 443,
+        path: "/v1/messages".into(),
+        app: "pi".into(),
+        identity_source: qioqio_contract::AttributionSource::SocketAttribution,
+        identity_confidence: qioqio_contract::AttributionConfidence::BestEffort,
+        identity_key: "exec:/usr/local/bin/pi".into(),
+        client_pid: Some(41234),
+        status: 200,
+        outcome: FlowOutcome::Completed,
+        ingress_tls: Some(mk_tls(claude_ja4)),
+        ..FlowRecord::default()
+    });
+
+    let snap = http_request(
+        running.port(),
+        "GET",
+        "/api/fingerprints/profiles",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(snap.status, 200);
+    let snap_json = snap.json();
+    let shared_prof = snap_json["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["ja4"] == shared_ja4)
+        .expect("shared profile");
+    assert_eq!(shared_prof["ambiguous"], true);
+    assert_eq!(shared_prof["observedApps"], json!(["node", "pi"]));
+
+    // GET /api/requests?agentId=pi 能命中强归因融合为 pi 的记录
+    let pi_reqs = http_request(
+        running.port(),
+        "GET",
+        "/api/requests?agentId=pi",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(pi_reqs.status, 200);
+    let items = pi_reqs.json()["requests"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 2, "both c-pi and c-conflict resolved to pi");
+    assert!(
+        items
+            .iter()
+            .any(|it| it["applicationAttribution"]["conflict"] == true)
+    );
+
+    // 确认无 PID 的 c-unk-shared 被归为 shared_fingerprint + candidates
+    let all_reqs = http_request(
+        running.port(),
+        "GET",
+        "/api/requests?limit=20",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    let unk_shared = all_reqs.json()["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["id"] == "req-3")
+        .cloned()
+        .expect("req-3");
+    assert_eq!(unk_shared["applicationAttribution"]["appName"], "unknown");
+    assert_eq!(
+        unk_shared["applicationAttribution"]["attributionSource"],
+        "shared_fingerprint"
+    );
+    assert_eq!(unk_shared["applicationAttribution"]["ambiguous"], true);
+    assert_eq!(
+        unk_shared["applicationAttribution"]["candidateApps"],
+        json!(["node", "pi"])
+    );
+
+    // 撤销 binding 后重复撤销返回 404
+    let del_ok = http_request(
+        running.port(),
+        "DELETE",
+        &format!("/api/fingerprints/bindings/{claude_ja4}"),
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(del_ok.status, 200, "{}", del_ok.body);
+    let del_missing = http_request(
+        running.port(),
+        "DELETE",
+        &format!("/api/fingerprints/bindings/{claude_ja4}"),
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(del_missing.status, 404, "{}", del_missing.body);
+
+    // 旧版历史 RequestLog JSON（无 applicationAttribution / ingressTls / egressTlsProfile）反序列化兼容且不做历史回填
+    let legacy_json = json!({
+        "id": "req-legacy-1",
+        "ts": 1000,
+        "agentLabel": "claude",
+        "host": "api.anthropic.com",
+        "path": "/v1/messages",
+        "originalModel": null,
+        "actualModel": null,
+        "provider": "anthropic",
+        "strategy": "keep",
+        "trace": [],
+        "status": "ok",
+        "requestModified": false
+    });
+    let legacy_parsed: qioqio_contract::RequestLog =
+        serde_json::from_value(legacy_json).expect("legacy RequestLog deserializes cleanly");
+    assert!(legacy_parsed.application_attribution.is_none());
+    assert!(legacy_parsed.ingress_tls.is_none());
+    assert!(legacy_parsed.egress_tls_profile.is_none());
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn socket_process_attribution_via_frontend_connect_end_to_end() {
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let home = temp_home("socket-attrib-e2e");
+    let fake_sock = Arc::new(qioqio_platform::FakeSocketProcessResolver::new());
+    let mut opts = support::test_options(&home);
+    opts.socket_process =
+        Some(Arc::clone(&fake_sock) as Arc<dyn qioqio_platform::SocketProcessResolver>);
+    let running = boot_with(home, opts).await;
+
+    // 绑定一个纯本地 TCP echo/close 端口作为 passthrough 目标（绝不触外网）
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let accept_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = target.accept().await {
+            let mut buf = [0u8; 16];
+            let _ = s.read(&mut buf).await;
+        }
+    });
+
+    // 通过预先 bind 拿固定客户端端口注入 FakeSocketProcessResolver
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let client_port = sock.local_addr().unwrap().port();
+    fake_sock.insert_for_listener(
+        running.ports.frontend,
+        client_port,
+        qioqio_platform::SocketPeerProcess {
+            pid: 36700,
+            start_time: Some(1234.0),
+            comm: "node".into(),
+            executable: "/opt/homebrew/bin/node".into(),
+            script_path: "/opt/@earendil-works/pi-coding-agent/cli.js".into(),
+            app_name: "pi".into(),
+            is_known_agent: true,
+        },
+    );
+
+    let mut conn = sock
+        .connect(
+            format!("127.0.0.1:{}", running.ports.frontend)
+                .parse()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let req = format!(
+        "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
+    );
+    conn.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = vec![0u8; 128];
+    let n = conn.read(&mut resp).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&resp[..n]).contains("200"),
+        "CONNECT response: {}",
+        String::from_utf8_lossy(&resp[..n])
+    );
+    conn.shutdown().await.unwrap();
+    drop(conn);
+    let _ = accept_task.await;
+
+    // 轮询直到隧道流记录落库（< 1s）
+    let mut found = None;
+    for _ in 0..30 {
+        let page = http_request(
+            running.port(),
+            "GET",
+            "/api/requests?limit=10",
+            Some(running.token()),
+            None,
+        )
+        .await;
+        let items = page.json()["requests"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !items.is_empty() {
+            found = Some(items[0].clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let rec = found.expect("tunnel request logged");
+    assert_eq!(rec["agentLabel"], "pi");
+    assert_eq!(rec["applicationAttribution"]["appName"], "pi");
+    assert_eq!(
+        rec["applicationAttribution"]["attributionSource"],
+        "authoritative"
+    );
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}

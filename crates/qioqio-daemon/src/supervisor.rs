@@ -37,7 +37,7 @@ use qioqio_gateway::upstream::UpstreamConnector;
 use qioqio_gateway::{
     BabelTeleContextOptimizer, ConnectionFingerprintStore, EgressTransportManager, FrontendDeps,
     FrontendHandle, FrontendServer, IdentityResolver, KeyResolver, LlmGateway, MitmDeps,
-    MitmHandle, MitmServer, PolicyPlane, UnknownIdentityResolver,
+    MitmHandle, MitmServer, PolicyPlane,
 };
 use qioqio_policy::{BypassConfig, EndpointRegistry, OrderedRuleStore, ProviderRegistry};
 use tokio::sync::RwLock as AsyncRwLock;
@@ -92,6 +92,8 @@ pub struct ServeOptions {
     /// `NoScutilReader`，auto 如实回退 direct）；生产路径 spawn 只读
     /// `scutil --proxy`（参数数组无 shell、无 stdin、5s 超时）。
     pub scutil_proxy: Option<Arc<dyn ScutilProxyReader>>,
+    /// 测试注入：本机 socket -> 进程 PID 只读归因解析器；缺省生产路径使用只读 `MacosSocketProcessResolver`。
+    pub socket_process: Option<Arc<dyn qioqio_platform::SocketProcessResolver>>,
 }
 
 impl std::fmt::Debug for ServeOptions {
@@ -108,6 +110,7 @@ impl std::fmt::Debug for ServeOptions {
             .field("system_proxy_backend", &self.system_proxy_backend.is_some())
             .field("system_proxy_context", &self.system_proxy_context)
             .field("scutil_proxy", &self.scutil_proxy.is_some())
+            .field("socket_process", &self.socket_process.is_some())
             .finish()
     }
 }
@@ -270,6 +273,10 @@ pub struct DaemonRuntime {
     pub egress: Arc<EgressTransportManager>,
     /// 入站 TLS ClientHello 被动指纹存储（与 FrontendDeps / MitmDeps 共享）。
     pub fingerprints: Arc<ConnectionFingerprintStore>,
+    /// 入站指纹画像与本机归因融合存储（持久化 `<home>/config/fingerprint-profiles.json`）。
+    pub attribution: Arc<crate::attribution::FingerprintAttributionStore>,
+    /// 当前活跃的前端监听端口（供 SocketIdentityResolver 精准匹配连接）。
+    pub frontend_listener_port: Arc<AtomicU16>,
     /// 健康快照。
     pub health: Mutex<HealthSnapshot>,
     /// 监听句柄 + 重启材料。
@@ -716,7 +723,11 @@ impl DaemonRuntime {
     /// FlowSink 桥（测试/CLI 注入 FlowRecord 用；与 MITM 同一管线）。
     #[must_use]
     pub fn flow_bridge(&self) -> crate::requests::FlowBridge {
-        crate::requests::FlowBridge::new(Arc::clone(&self.requests), self.sink.bus())
+        crate::requests::FlowBridge::with_attribution(
+            Arc::clone(&self.requests),
+            self.sink.bus(),
+            Arc::clone(&self.attribution),
+        )
     }
 
     /// 当前解析端口快照。
@@ -1136,6 +1147,16 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
             .map_err(DaemonError::Other)?,
     );
     let fingerprints = Arc::new(ConnectionFingerprintStore::default());
+    let attribution = Arc::new(
+        crate::attribution::FingerprintAttributionStore::load_or_init(
+            paths.fingerprint_profiles_file(),
+        ),
+    );
+    let socket_process: Arc<dyn qioqio_platform::SocketProcessResolver> = options
+        .socket_process
+        .clone()
+        .unwrap_or_else(|| Arc::new(qioqio_platform::MacosSocketProcessResolver::new()));
+    let frontend_listener_port = Arc::new(AtomicU16::new(0));
 
     // System Proxy 只读视图（t-takeover-inject；注入范式同上：显式测试注入
     // > test_keychain 门造内存 Fake > 生产 None）。真实
@@ -1186,6 +1207,9 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         &babeltele,
         &egress,
         &fingerprints,
+        &attribution,
+        &socket_process,
+        &frontend_listener_port,
     )
     .await
     {
@@ -1240,6 +1264,8 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         babeltele,
         egress,
         fingerprints,
+        attribution,
+        frontend_listener_port,
         health: Mutex::new(health),
         listeners: Mutex::new(listener_set),
         control_listener: Arc::new(control_listener),
@@ -1311,6 +1337,9 @@ async fn bind_gateway(
     babeltele: &Arc<BabelTeleContextOptimizer>,
     egress: &Arc<EgressTransportManager>,
     fingerprints: &Arc<ConnectionFingerprintStore>,
+    attribution: &Arc<crate::attribution::FingerprintAttributionStore>,
+    socket_process: &Arc<dyn qioqio_platform::SocketProcessResolver>,
+    frontend_listener_port: &Arc<AtomicU16>,
 ) -> Result<GatewayMaterial> {
     let Some(ca) = ca else {
         return Err(DaemonError::Other(
@@ -1318,9 +1347,12 @@ async fn bind_gateway(
         ));
     };
     // 同一个 FlowSink（FlowBridge）注入 MITM 与 Frontend：HTTP 行与 CONNECT
-    // 隧道行（kind=tunnel）都进 /api/requests 的同一 ring。
-    let flow_bridge: Arc<dyn FlowSink> =
-        Arc::new(FlowBridge::new(Arc::clone(requests), sink.bus()));
+    // 隧道行（kind=tunnel）都进 /api/requests 的同一 ring，并经归因融合存储标注。
+    let flow_bridge: Arc<dyn FlowSink> = Arc::new(FlowBridge::with_attribution(
+        Arc::clone(requests),
+        sink.bus(),
+        Arc::clone(attribution),
+    ));
     let mitm_deps = Arc::new(MitmDeps {
         policy: Arc::clone(&stores.plane),
         sink: Arc::clone(sink) as Arc<dyn EventSink>,
@@ -1342,12 +1374,16 @@ async fn bind_gateway(
     let frontend_deps = Arc::new(FrontendDeps {
         policy: Arc::clone(&stores.plane),
         sink: Arc::clone(sink) as Arc<dyn EventSink>,
-        resolver: Arc::new(UnknownIdentityResolver) as Arc<dyn IdentityResolver>,
+        resolver: Arc::new(crate::attribution::SocketIdentityResolver::new(
+            Arc::clone(socket_process),
+            Arc::clone(frontend_listener_port),
+        )) as Arc<dyn IdentityResolver>,
         flow: Some(Arc::clone(&flow_bridge)),
         fingerprints: Some(Arc::clone(fingerprints)),
     });
     let frontend =
         FrontendServer::bind(Arc::new(service_config), Arc::clone(&frontend_deps)).await?;
+    frontend_listener_port.store(frontend.port(), Ordering::Release);
     Ok(GatewayMaterial {
         frontend,
         mitm,
@@ -1519,6 +1555,9 @@ async fn restart_gateway(runtime: &Arc<DaemonRuntime>) {
                 Ok(frontend) => {
                     let mitm_port = mitm.port();
                     let frontend_port = frontend.port();
+                    runtime
+                        .frontend_listener_port
+                        .store(frontend_port, Ordering::Release);
                     let mut listeners = runtime
                         .listeners
                         .lock()

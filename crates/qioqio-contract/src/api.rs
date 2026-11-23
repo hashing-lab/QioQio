@@ -971,6 +971,9 @@ pub struct RequestLog {
     /// Egress TLS / HTTP2 Profile 执行情况（默认 standard 可缺席；不与入站 JA4 混淆）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_tls_profile: Option<EgressTlsExecutionInfo>,
+    /// 融合应用归因视图（强本地归因 > 手工绑定 > 单义指纹 > 共享冲突/未知）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_attribution: Option<ApplicationAttribution>,
 }
 
 /// 入站客户端 TLS ClientHello / QUIC Initial 被动指纹观测（metadata-only，零原始握手字节）。
@@ -1112,6 +1115,104 @@ pub struct EgressTlsConfigPatch {
     pub remove_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profiles: Option<BTreeMap<String, EgressTlsProfileBinding>>,
+}
+
+/// 融合归因来源（严格按优先级从强到弱排序，弱指纹绝不进入策略路由键）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributionFusionSource {
+    /// 本机 PID / Socket / Launch 等强验证归因。
+    Authoritative,
+    /// 用户针对某个 JA4 显式设定的手工绑定（弱辅助）。
+    ManualBinding,
+    /// 该 JA4 仅在单个非 unknown 应用上被观察过（弱启发式）。
+    UniqueFingerprint,
+    /// 该 JA4 已被多个应用/运行时共享观察过（碰撞，拒绝升权，展示候选）。
+    SharedFingerprint,
+    /// 未能归因。
+    #[default]
+    Unknown,
+}
+
+/// 请求级融合应用归因视图（独立于 PolicyEvaluator 的 `AppIdentity.stable_key`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplicationAttribution {
+    pub app_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    pub attribution_source: AttributionFusionSource,
+    pub confidence: AttributionConfidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ja4: Option<String>,
+    #[serde(default)]
+    pub ambiguous: bool,
+    #[serde(default)]
+    pub conflict: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_apps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
+}
+
+/// 单个 JA4 的历史观测画像记录。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FingerprintProfileRecord {
+    pub ja4: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ja3_samples: Vec<String>,
+    #[serde(default)]
+    pub observed_apps: Vec<String>,
+    #[serde(default)]
+    pub total_observations: u64,
+    #[serde(default)]
+    pub last_seen_at: f64,
+    #[serde(default)]
+    pub ambiguous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_app: Option<String>,
+}
+
+/// 用户针对某 JA4 的手工应用绑定。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualFingerprintBinding {
+    pub ja4: String,
+    pub app_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub updated_at: f64,
+}
+
+/// `PUT /api/fingerprints/bindings` 请求体。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualBindingUpsert {
+    pub ja4: String,
+    pub app_name: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// 运行时 QUIC Initial 指纹采集能力声明（绝不虚报未挂载的能力）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuicCaptureCapability {
+    pub status: String,
+    pub parser_ready: bool,
+    pub live_capture_active: bool,
+    pub reason: String,
+}
+
+/// `GET /api/fingerprints/profiles` 快照响应。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FingerprintProfilesSnapshot {
+    pub profiles: Vec<FingerprintProfileRecord>,
+    pub manual_bindings: Vec<ManualFingerprintBinding>,
+    pub quic_capability: QuicCaptureCapability,
 }
 
 /// 实验性 BabelTele 上下文优化模式（默认 Off）。

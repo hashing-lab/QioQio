@@ -1,8 +1,9 @@
 import * as React from "react";
 import { Check, CornerDownRight, Lock, X, XCircle } from "lucide-react";
 import { useQio } from "@/store/useQio";
+import { api } from "@/lib/api/client";
 import { Drawer, DialogClose, DialogTitle } from "@/components/ui/dialog";
-import { Chip, Segmented } from "@/components/ui/controls";
+import { Chip, Input, Segmented } from "@/components/ui/controls";
 import { Button } from "@/components/ui/button";
 import { clock, ms, tokens, bytes } from "@/lib/format";
 import { STRATEGY_META } from "@/lib/routing";
@@ -362,6 +363,16 @@ export function RequestDrawer() {
                         />
                       </div>
                     )}
+                    <TlsAndAttributionCard
+                      ingressTls={detail?.ingressTls ?? r.ingressTls}
+                      attribution={detail?.applicationAttribution ?? r.applicationAttribution}
+                      egressTls={detail?.egressTlsProfile ?? r.egressTlsProfile}
+                      connected={s.connection === "open"}
+                      onRefresh={() => {
+                        if (r.id) s.openRequest(r.id);
+                      }}
+                      onToast={s.toast}
+                    />
                   </>
                 )}
               </div>
@@ -444,6 +455,150 @@ function Stat({ k, v }: { k: string; v: string }) {
     <div className="rounded-[9px] bg-black/[0.03] px-3 py-2 dark:bg-white/[0.04]">
       <div className="text-[11px] text-fg-3">{k}</div>
       <div className="text-[17px] font-semibold tabular">{v}</div>
+    </div>
+  );
+}
+
+const FUSION_SOURCE_LABEL: Record<string, string> = {
+  authoritative: "强归因（本机 PID / Socket / Launch）",
+  manual_binding: "手工绑定（JA4 弱辅助）",
+  unique_fingerprint: "单义指纹推断（弱特征，非权威）",
+  shared_fingerprint: "共享指纹碰撞（拒绝唯一归因）",
+  unknown: "未知",
+};
+
+function TlsAndAttributionCard({
+  ingressTls,
+  attribution,
+  egressTls,
+  connected,
+  onRefresh,
+  onToast,
+}: {
+  ingressTls?: RequestLog["ingressTls"];
+  attribution?: RequestLog["applicationAttribution"];
+  egressTls?: RequestLog["egressTlsProfile"];
+  connected: boolean;
+  onRefresh: () => void;
+  onToast: (t: { tone: "ok" | "err" | "info"; title: string; detail?: string }) => void;
+}) {
+  const ja4 = ingressTls?.ja4 ?? attribution?.ja4 ?? "";
+  const [bindApp, setBindApp] = React.useState(
+    attribution?.appName && attribution.appName !== "unknown" ? attribution.appName : "",
+  );
+  const [busy, setBusy] = React.useState(false);
+
+  React.useEffect(() => {
+    setBindApp(attribution?.appName && attribution.appName !== "unknown" ? attribution.appName : "");
+  }, [ja4, attribution?.appName]);
+
+  if (!ingressTls && !attribution && !egressTls) return null;
+
+  const handleBind = async () => {
+    const trimmed = bindApp.trim();
+    if (!ja4 || !trimmed) return;
+    setBusy(true);
+    try {
+      await api.upsertFingerprintBinding({ ja4, appName: trimmed });
+      onToast({ tone: "ok", title: "已绑定入站 JA4", detail: `${ja4} -> ${trimmed}` });
+      onRefresh();
+    } catch (e) {
+      onToast({ tone: "err", title: "绑定失败", detail: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRevoke = async () => {
+    if (!ja4) return;
+    setBusy(true);
+    try {
+      await api.deleteFingerprintBinding(ja4);
+      onToast({ tone: "ok", title: "已撤销手工绑定", detail: ja4 });
+      onRefresh();
+    } catch (e) {
+      onToast({ tone: "err", title: "撤销失败", detail: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const rows: [string, React.ReactNode][] = [];
+  if (attribution) {
+    rows.push([
+      "归因结果",
+      <span className="flex flex-wrap items-center gap-1.5">
+        <span className="font-medium">{attribution.appName}</span>
+        <Chip tone={attribution.conflict || attribution.ambiguous ? "warn" : "neutral"}>
+          {FUSION_SOURCE_LABEL[attribution.attributionSource] ?? attribution.attributionSource}
+        </Chip>
+        {attribution.conflict && <Chip tone="warn">与手工绑定冲突（已保留强归因）</Chip>}
+      </span>,
+    ]);
+    if (attribution.candidateApps && attribution.candidateApps.length > 0) {
+      rows.push([
+        "候选应用",
+        <span className="font-mono text-[11px]">{attribution.candidateApps.join(", ")}</span>,
+      ]);
+    }
+    if (attribution.explanation) {
+      rows.push(["归因说明", <span className="text-fg-2">{attribution.explanation}</span>]);
+    }
+  }
+  if (ingressTls) {
+    rows.push([
+      "入站采集",
+      <span className="font-mono text-[11px]">
+        {ingressTls.captureStatus} · {ingressTls.capturePoint}
+        {ingressTls.tlsVersion ? ` · ${ingressTls.tlsVersion}` : ""}
+        {ingressTls.alpn ? ` · ${ingressTls.alpn}` : ""}
+      </span>,
+    ]);
+    if (ingressTls.ja4) {
+      rows.push(["入站 JA4", <span className="font-mono text-[11px] break-all">{ingressTls.ja4}</span>]);
+    }
+    if (ingressTls.ja3) {
+      rows.push(["入站 JA3", <span className="font-mono text-[11px] break-all">{ingressTls.ja3}</span>]);
+    }
+  }
+  if (egressTls) {
+    rows.push([
+      "出站 Profile",
+      <span className="font-mono text-[11px]">
+        {egressTls.profile} · {egressTls.status}
+        {egressTls.fallbackMode ? ` (${egressTls.fallbackMode})` : ""}
+        {egressTls.fallbackUsed ? " · 已回退" : ""}
+        {egressTls.reason ? ` · ${egressTls.reason}` : ""}
+      </span>,
+    ]);
+  }
+
+  return (
+    <div className="rounded-[10px] border border-line bg-black/[0.02] p-3 dark:bg-white/[0.025]">
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <span className="text-[12px] font-semibold">TLS 指纹与应用归因</span>
+        <Chip tone="neutral">只读观测</Chip>
+      </div>
+      <KV rows={rows} />
+      {ja4 && connected && (
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-line pt-2.5">
+          <Input
+            value={bindApp}
+            onChange={(e) => setBindApp(e.target.value)}
+            placeholder="应用名，如 claude / pi"
+            className="h-7 w-[160px] text-[11.5px]"
+            aria-label="JA4 手工绑定应用名"
+          />
+          <Button size="xs" disabled={busy || !bindApp.trim()} onClick={() => void handleBind()}>
+            手工绑定 JA4
+          </Button>
+          {attribution?.attributionSource === "manual_binding" || attribution?.conflict ? (
+            <Button size="xs" disabled={busy} onClick={() => void handleRevoke()}>
+              撤销绑定
+            </Button>
+          ) : null}
+        </div>
+      )}
     </div>
   );
 }

@@ -148,6 +148,9 @@ export function requestFromCanonical(r: CanonicalRequestLog): RequestLog {
     method: r.method,
     endpointId: r.endpointId,
     babelTele: r.babelTele,
+    ingressTls: r.ingressTls,
+    egressTlsProfile: r.egressTlsProfile,
+    applicationAttribution: r.applicationAttribution,
   };
 }
 
