@@ -4030,3 +4030,195 @@ async fn stage05_affinity_failover_circuit_concurrency_cancel_end_to_end() {
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }
+
+#[tokio::test]
+async fn stage06_middleware_hooks_crud_preview_and_isolation_end_to_end() {
+    let running = boot("stage06").await;
+    let home = running.home.clone();
+
+    // 1. 受保护头禁止修改 (400)
+    let bad_mw = http_request(
+        running.port(),
+        "POST",
+        "/api/middleware",
+        Some(running.token()),
+        Some(r#"{"id":"mw-bad","name":"Bad Header","kind":"header_normalize","phase":"request","enabled":true,"order":10,"config":{"set":{"authorization":"Bearer hijack"}}}"#),
+    )
+    .await;
+    assert_eq!(bad_mw.status, 400, "protected header must be rejected: {}", bad_mw.body);
+
+    // 2. 创建 4 个确定性顺序 Middleware：ParamTransform / ModelAlias / HistoryTrim / SystemPromptInject
+    let mws = [
+        r#"{"id":"mw-param","name":"Param Override","kind":"param_transform","phase":"request","enabled":true,"order":30,"timeoutMs":50,"errorPolicy":"fail_open","config":{"overrides":{"temperature":0.15}}}"#,
+        r#"{"id":"mw-alias","name":"Model Alias","kind":"model_alias","phase":"request","enabled":true,"order":20,"timeoutMs":50,"errorPolicy":"fail_open","config":{"aliases":{"fast-chat":"gpt-4o-mini"}}}"#,
+        r#"{"id":"mw-trim","name":"History Trim","kind":"history_trim","phase":"request","enabled":true,"order":40,"timeoutMs":50,"errorPolicy":"fail_open","config":{"maxMessages":4}}"#,
+        r#"{"id":"mw-sys","name":"System Prompt Inject","kind":"system_prompt_inject","phase":"request","enabled":true,"order":10,"timeoutMs":50,"errorPolicy":"fail_open","config":{"prompt":"INTERNAL_CONFIDENTIAL_SYS","position":"prepend"}}"#,
+    ];
+    for payload in mws {
+        let res = http_request(
+            running.port(),
+            "POST",
+            "/api/middleware",
+            Some(running.token()),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(res.status, 201, "create mw: {}", res.body);
+    }
+
+    // 3. 验证确定性重排（reorder -> mw-alias, mw-param, mw-sys, mw-trim，使 sys 先注入再经 trim 原子裁剪）
+    let reordered = http_request(
+        running.port(),
+        "POST",
+        "/api/middleware/reorder",
+        Some(running.token()),
+        Some(r#"{"ids":["mw-alias","mw-param","mw-sys","mw-trim"]}"#),
+    )
+    .await;
+    assert_eq!(reordered.status, 200, "reorder: {}", reordered.body);
+    let rj = reordered.json();
+    assert_eq!(rj["middlewares"][0]["id"], "mw-alias");
+    assert_eq!(rj["middlewares"][2]["id"], "mw-sys");
+    assert_eq!(rj["middlewares"][3]["id"], "mw-trim");
+
+    // 4. Preview：验证工具调用原子配对保留、model alias、params 与 system prompt SHA-256 脱敏审计轨迹
+    let preview_body = serde_json::json!({
+        "adapter": "openai_chat",
+        "body": {
+            "model": "fast-chat",
+            "messages": [
+                {"role":"user","content":"old q"},
+                {"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"f"}}]},
+                {"role":"tool","tool_call_id":"t1","content":"ok"},
+                {"role":"user","content":"latest"}
+            ]
+        }
+    })
+    .to_string();
+    let preview_res = http_request(
+        running.port(),
+        "POST",
+        "/api/middleware/preview",
+        Some(running.token()),
+        Some(&preview_body),
+    )
+    .await;
+    assert_eq!(preview_res.status, 200);
+    let pj = preview_res.json();
+    assert_eq!(pj["allowed"], true);
+    assert_eq!(pj["modified"], true);
+    assert_eq!(pj["body"]["model"], "gpt-4o-mini");
+    assert_eq!(pj["body"]["temperature"], 0.15);
+    let msgs = pj["body"]["messages"].as_array().unwrap();
+    // 原子保留 tool_calls + tool，外加注入 system + latest（总 4 条），裁掉了 old q
+    assert_eq!(msgs.len(), 4);
+    assert_eq!(msgs[0]["role"], "system");
+    assert_eq!(msgs[1]["role"], "assistant");
+    assert_eq!(msgs[2]["role"], "tool");
+    let sys_trace = pj["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "mw-sys")
+        .unwrap();
+    assert_eq!(sys_trace["promptMutated"], true);
+    let note = sys_trace["note"].as_str().unwrap();
+    assert!(note.contains("sha256:"));
+    assert!(!note.contains("INTERNAL_CONFIDENTIAL_SYS"));
+
+    // 5. Fail-Closed 异常隔离与禁用恢复原貌
+    let closed_mw = http_request(
+        running.port(),
+        "POST",
+        "/api/middleware",
+        Some(running.token()),
+        Some(r#"{"id":"mw-fail-closed","name":"FailClosed Gate","kind":"param_transform","phase":"request","enabled":true,"order":5,"timeoutMs":50,"errorPolicy":"fail_closed","config":{"_testForceError":"injected_gate_error"}}"#),
+    )
+    .await;
+    assert_eq!(closed_mw.status, 201);
+    let p_blocked = http_request(
+        running.port(),
+        "POST",
+        "/api/middleware/preview",
+        Some(running.token()),
+        Some(&preview_body),
+    )
+    .await
+    .json();
+    assert_eq!(p_blocked["allowed"], false);
+    assert!(p_blocked["error"].as_str().unwrap().contains("injected_gate_error"));
+
+    for id in ["mw-fail-closed", "mw-alias", "mw-param", "mw-trim", "mw-sys"] {
+        let patch = http_request(
+            running.port(),
+            "PATCH",
+            &format!("/api/middleware/{id}"),
+            Some(running.token()),
+            Some(r#"{"enabled":false}"#),
+        )
+        .await;
+        assert_eq!(patch.status, 200);
+    }
+    let p_clean = http_request(
+        running.port(),
+        "POST",
+        "/api/middleware/preview",
+        Some(running.token()),
+        Some(&preview_body),
+    )
+    .await
+    .json();
+    assert_eq!(p_clean["allowed"], true);
+    assert_eq!(p_clean["modified"], false);
+    assert_eq!(p_clean["body"]["model"], "fast-chat");
+    assert!(p_clean["trace"].as_array().unwrap().is_empty());
+
+    // 6. Hooks CRUD / 非 loopback webhook 拒绝 / 触发测试 / 落盘文件校验
+    let bad_hook = http_request(
+        running.port(),
+        "POST",
+        "/api/hooks",
+        Some(running.token()),
+        Some(r#"{"id":"hk-bad","name":"Remote Hook","kind":"local_webhook","enabled":true,"events":["request_received"],"targetUrl":"https://evil.example/exfil"}"#),
+    )
+    .await;
+    assert_eq!(bad_hook.status, 400);
+
+    let ok_hook = http_request(
+        running.port(),
+        "POST",
+        "/api/hooks",
+        Some(running.token()),
+        Some(r#"{"id":"hk-sync-audit","name":"Sync Audit","kind":"audit_log","enabled":true,"events":["request_received"],"mode":"sync","timeoutMs":100}"#),
+    )
+    .await;
+    assert_eq!(ok_hook.status, 201);
+
+    let trig = http_request(
+        running.port(),
+        "POST",
+        "/api/hooks/test",
+        Some(running.token()),
+        Some(r#"{"event":"request_received","metadata":{"probe":true}}"#),
+    )
+    .await;
+    assert_eq!(trig.status, 200);
+    assert_eq!(trig.json()["deliveries"][0]["status"], "delivered");
+
+    let list_h = http_request(
+        running.port(),
+        "GET",
+        "/api/hooks",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(list_h.status, 200);
+    assert_eq!(list_h.json()["stats"]["hk-sync-audit"]["delivered"], 1);
+
+    assert!(home.join("config/middleware.json").exists());
+    assert!(home.join("config/hooks.json").exists());
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}

@@ -204,6 +204,23 @@ export function RequestDrawer() {
                     </div>
                   </div>
                 )}
+                {r.middlewareTrace && r.middlewareTrace.length > 0 && (
+                  <div className="rounded-[9px] border border-line px-3 py-2 text-[12px]">
+                    <div className="mb-1.5 text-[11.5px] font-medium text-fg-2">
+                      Gateway Middleware 执行轨迹 ({r.middlewareTrace.length} 项)
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      {r.middlewareTrace.map((m, i) => (
+                        <div key={`${m.id}-${i}`} className="font-mono text-[11px] text-fg-2">
+                          {m.id} ({m.kind} · {m.phase}) · {m.status} · {m.durationUs}µs
+                          {m.modified ? " [modified]" : ""}
+                          {m.promptMutated ? " [promptMutated]" : ""}
+                          {m.note ? ` — ${m.note}` : ""}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 <Button
                   size="sm"
                   className="self-start"

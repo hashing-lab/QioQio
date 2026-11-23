@@ -5,8 +5,14 @@ import type {
   AgentProfile,
   DiagEvent,
   FailureKind,
+  GatewayHookEvent,
+  GatewayHookSpec,
+  HookDeliveryRecord,
+  HookStats,
   HostEntry,
   IntentRouterConfig,
+  MiddlewarePreviewResult,
+  MiddlewareSpec,
   Model,
   Page,
   Provider,
@@ -66,6 +72,7 @@ import {
   refreshLaunch,
   refreshModels,
   refreshRouting,
+  refreshExtensions,
   refreshSubscriptions,
   refreshSettings,
   refreshStatus,
@@ -165,6 +172,11 @@ export type Data = {
   intentConfig: IntentRouterConfig;
   routingCircuits: ProviderCircuitSnapshot[];
   activeAffinitySessions: number;
+  middlewares: MiddlewareSpec[];
+  middlewareVersion: number;
+  hooks: GatewayHookSpec[];
+  hookDeliveries: HookDeliveryRecord[];
+  hookStats: Record<string, HookStats>;
   endpoints: HostEntry[];
   bypass: HostEntry[];
   requests: RequestLog[];
@@ -293,6 +305,23 @@ type Actions = {
     bytesDelivered?: number;
     simulatedFailures?: FailureKind[];
   }) => Promise<RoutingExplanation | null>;
+  upsertMiddleware: (spec: MiddlewareSpec) => Promise<boolean>;
+  patchMiddleware: (id: string, patch: Partial<MiddlewareSpec>) => Promise<boolean>;
+  deleteMiddleware: (id: string) => void;
+  reorderMiddleware: (ids: string[]) => Promise<void>;
+  previewMiddleware: (input: {
+    adapter?: string;
+    headers?: Record<string, string>;
+    body?: Record<string, unknown>;
+  }) => Promise<MiddlewarePreviewResult | null>;
+  upsertHook: (spec: GatewayHookSpec) => Promise<boolean>;
+  patchHook: (id: string, patch: Partial<GatewayHookSpec>) => Promise<boolean>;
+  deleteHook: (id: string) => void;
+  testHook: (input?: {
+    event?: GatewayHookEvent;
+    connectionId?: string;
+    metadata?: Record<string, unknown>;
+  }) => Promise<HookDeliveryRecord[]>;
   setHosts: (list: "endpoints" | "bypass", hosts: HostEntry[]) => void;
   /** Console Launch：启动会话（POST /api/launch）与停止（POST /api/launch/{id}/stop）。 */
   launchStart: (body: { executable: string; name?: string }) => void;
@@ -378,6 +407,11 @@ function initialData(): Data {
     },
     routingCircuits: [],
     activeAffinitySessions: 0,
+    middlewares: [],
+    middlewareVersion: 1,
+    hooks: [],
+    hookDeliveries: [],
+    hookStats: {},
     endpoints: [],
     bypass: [],
     requests: [],
@@ -1393,6 +1427,109 @@ export const useQio = create<Store>()(
         } catch (e: unknown) {
           toastApiError(get, e);
           return null;
+        }
+      },
+      upsertMiddleware: async (spec) => {
+        if (demoImpl()) return false;
+        try {
+          const { version, middleware } = await api.upsertMiddleware(spec);
+          await refreshExtensions();
+          get().toast({
+            tone: "ok",
+            title: `已保存 Middleware「${middleware.name}」`,
+            detail: `配置版本 v${version}，仅对新请求生效`,
+          });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      patchMiddleware: async (id, patch) => {
+        if (demoImpl()) return false;
+        try {
+          await api.patchMiddleware(id, patch);
+          await refreshExtensions();
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      deleteMiddleware: (id) => {
+        if (demoImpl()) return;
+        api
+          .deleteMiddleware(id)
+          .then(async () => {
+            await refreshExtensions();
+            get().toast({ tone: "ok", title: "已移除 Middleware", detail: "已同步恢复原请求路径" });
+          })
+          .catch((e: unknown) => toastApiError(get, e));
+      },
+      reorderMiddleware: async (ids) => {
+        if (demoImpl()) return;
+        try {
+          await api.reorderMiddleware(ids);
+          await refreshExtensions();
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        }
+      },
+      previewMiddleware: async (input) => {
+        if (demoImpl()) return null;
+        try {
+          return await api.previewMiddleware(input);
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return null;
+        }
+      },
+      upsertHook: async (spec) => {
+        if (demoImpl()) return false;
+        try {
+          const { hook } = await api.upsertHook(spec);
+          await refreshExtensions();
+          get().toast({ tone: "ok", title: `已保存 Hook「${hook.name}」` });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      patchHook: async (id, patch) => {
+        if (demoImpl()) return false;
+        try {
+          await api.patchHook(id, patch);
+          await refreshExtensions();
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      deleteHook: (id) => {
+        if (demoImpl()) return;
+        api
+          .deleteHook(id)
+          .then(async () => {
+            await refreshExtensions();
+            get().toast({ tone: "ok", title: "已删除 Hook" });
+          })
+          .catch((e: unknown) => toastApiError(get, e));
+      },
+      testHook: async (input) => {
+        if (demoImpl()) return [];
+        try {
+          const { deliveries } = await api.testHook(input);
+          await refreshExtensions();
+          get().toast({
+            tone: "ok",
+            title: `已触发测试 Hook (${deliveries.length} 条同步回执)`,
+          });
+          return deliveries;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return [];
         }
       },
       setHosts: (list, hosts) => {

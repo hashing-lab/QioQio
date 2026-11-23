@@ -1287,6 +1287,8 @@ async fn llm_unsupported_adapter_identified_but_never_rewritten() {
         babeltele: None,
         egress: None,
         fingerprints: None,
+        middleware: None,
+        hooks: None,
     });
     let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps)
         .await

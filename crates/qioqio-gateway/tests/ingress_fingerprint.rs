@@ -163,6 +163,8 @@ async fn start_gateway_pair(
         babeltele: None,
         egress: None,
         fingerprints: Some(Arc::clone(&fingerprints)),
+        middleware: None,
+        hooks: None,
     });
     let mitm = MitmServer::bind(Arc::new(cfg.clone()), mitm_deps)
         .await

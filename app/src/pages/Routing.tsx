@@ -17,8 +17,17 @@ import type {
   AffinityMode,
   FailoverPolicy,
   FailureKind,
+  GatewayHookEvent,
+  GatewayHookSpec,
+  HookKind,
+  HookMode,
   IntentCategory,
   IntentRouterConfig,
+  MiddlewareErrorPolicy,
+  MiddlewareKind,
+  MiddlewarePhase,
+  MiddlewarePreviewResult,
+  MiddlewareSpec,
   ProviderCircuitSnapshot,
   RoutingCandidate,
   RoutingExplanation,
@@ -67,7 +76,7 @@ const ROUTING_STRATEGIES: { value: RoutingStrategy; label: string; desc: string 
 
 export function Routing() {
   const s = useQio();
-  const [tab, setTab] = React.useState<"rules" | "groups" | "intent" | "explain">("rules");
+  const [tab, setTab] = React.useState<"rules" | "groups" | "intent" | "explain" | "extensions">("rules");
   const [editing, setEditing] = React.useState<Rule | null>(null);
   const [dragId, setDragId] = React.useState<string | null>(null);
   const [overIdx, setOverIdx] = React.useState<number | null>(null);
@@ -105,6 +114,7 @@ export function Routing() {
             { value: "groups", label: `路由组 · ${s.routingGroups.length}` },
             { value: "intent", label: s.intentConfig.enabled ? "意图路由 · 开启" : "意图路由" },
             { value: "explain", label: "决策解释器" },
+            { value: "extensions", label: `中间件与 Hooks · ${s.middlewares.length}/${s.hooks.length}` },
           ]}
         />
         <span className="ml-auto text-[11.5px] text-fg-3 tabular">
@@ -185,6 +195,7 @@ export function Routing() {
           {tab === "groups" && <RoutingGroupsTab />}
           {tab === "intent" && <IntentRoutingTab />}
           {tab === "explain" && <RoutingExplainTab />}
+          {tab === "extensions" && <ExtensionsTab />}
         </div>
       </div>
 
@@ -1624,5 +1635,459 @@ function ExplanationSummary({ exp }: { exp: RoutingExplanation }) {
         <div className="font-mono text-[11px] text-err">回退：{exp.fallbackReason}</div>
       )}
     </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Stage 06：Gateway Middleware 与 Lifecycle Hooks 管理                  */
+/* ------------------------------------------------------------------ */
+
+const MW_KINDS: { value: MiddlewareKind; label: string; sampleConfig: string }[] = [
+  { value: "param_transform", label: "Param Transform（请求参数增改/重命名）", sampleConfig: '{"overrides":{"temperature":0.2}}' },
+  { value: "model_alias", label: "Model Alias（模型别名映射）", sampleConfig: '{"aliases":{"fast":"gpt-4o-mini"}}' },
+  { value: "header_normalize", label: "Header Normalize（安全请求头规范化）", sampleConfig: '{"set":{"x-custom-tag":"qioqio"}}' },
+  { value: "system_prompt_inject", label: "System Prompt Inject（显式注入并脱敏审计）", sampleConfig: '{"prompt":"Be concise.","position":"prepend"}' },
+  { value: "history_trim", label: "History Trim（保留系统与工具配对裁剪）", sampleConfig: '{"maxMessages":16}' },
+  { value: "sensitive_redact", label: "Sensitive Redact（敏感密钥片段脱敏）", sampleConfig: '{}' },
+  { value: "response_header_fix", label: "Response Header Fix（响应头无缓冲修正）", sampleConfig: '{"set":{"x-qioqio-mw":"ok"}}' },
+];
+
+const HOOK_EVENTS: GatewayHookEvent[] = [
+  "request_received",
+  "request_normalized",
+  "request_before_route",
+  "request_after_route",
+  "upstream_before_send",
+  "upstream_headers",
+  "upstream_chunk",
+  "response_completed",
+  "request_failed",
+  "request_cancelled",
+];
+
+function ExtensionsTab() {
+  const s = useQio();
+  const [creatingMw, setCreatingMw] = React.useState(false);
+  const [creatingHook, setCreatingHook] = React.useState(false);
+  const [previewInput, setPreviewInput] = React.useState(
+    '{\n  "model": "fast",\n  "messages": [{"role":"user","content":"hello"}]\n}',
+  );
+  const [previewRes, setPreviewRes] = React.useState<MiddlewarePreviewResult | null>(null);
+  const [previewBusy, setPreviewBusy] = React.useState(false);
+
+  const moveMw = (index: number, delta: number) => {
+    const next = [...s.middlewares];
+    const target = index + delta;
+    if (target < 0 || target >= next.length) return;
+    const [item] = next.splice(index, 1);
+    next.splice(target, 0, item);
+    void s.reorderMiddleware(next.map((m) => m.id));
+  };
+
+  const runPreview = async () => {
+    setPreviewBusy(true);
+    try {
+      const parsed = JSON.parse(previewInput) as Record<string, unknown>;
+      const res = await s.previewMiddleware({ adapter: "openai_chat", body: parsed });
+      setPreviewRes(res);
+    } catch {
+      s.toast({ tone: "err", title: "Preview 输入不是合法 JSON" });
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      <SectionCard
+        title={`Gateway Middleware 管道（v${s.middlewareVersion}）`}
+        subtitle="确定性顺序执行；禁用后零解析恢复原路径，受保护凭据头与响应流永不绕过。"
+        action={
+          <Button size="sm" variant="primary" onClick={() => setCreatingMw(true)}>
+            <Plus className="size-3" /> 添加 Middleware
+          </Button>
+        }
+      >
+        {s.middlewares.length === 0 ? (
+          <div className="p-4 text-[12px] text-fg-3">
+            暂无 Middleware；当前所有请求处于零解析快速直通状态。
+          </div>
+        ) : (
+          <div className="divide-y divide-line">
+            {s.middlewares.map((m, idx) => (
+              <div key={m.id} className="flex flex-wrap items-center gap-2.5 px-4 py-3 text-[12px]">
+                <div className="flex items-center gap-0.5">
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={idx === 0}
+                    onClick={() => moveMw(idx, -1)}
+                    aria-label="上移"
+                  >
+                    <ArrowUp className="size-3" />
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={idx === s.middlewares.length - 1}
+                    onClick={() => moveMw(idx, 1)}
+                    aria-label="下移"
+                  >
+                    <ArrowDown className="size-3" />
+                  </Button>
+                </div>
+                <span className="font-mono text-[11px] text-fg-3">#{m.order}</span>
+                <div className="min-w-[160px] flex-1">
+                  <div className="font-medium text-fg">{m.name}</div>
+                  <div className="font-mono text-[11px] text-fg-3">
+                    {m.id} · {m.kind} · {m.phase} · {m.timeoutMs}ms
+                  </div>
+                </div>
+                <Button
+                  size="xs"
+                  onClick={() =>
+                    void s.patchMiddleware(m.id, {
+                      errorPolicy: m.errorPolicy === "fail_open" ? "fail_closed" : "fail_open",
+                    })
+                  }
+                >
+                  {m.errorPolicy}
+                </Button>
+                <Switch
+                  size="sm"
+                  checked={m.enabled}
+                  onChange={(v) => void s.patchMiddleware(m.id, { enabled: v })}
+                  label={`启用 ${m.name}`}
+                />
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  className="text-err"
+                  onClick={() => s.deleteMiddleware(m.id)}
+                >
+                  <Trash2 className="size-3" />
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
+      </SectionCard>
+
+      <SectionCard
+        title="Middleware 离线 Preview（POST /api/middleware/preview）"
+        action={
+          <Button size="sm" disabled={previewBusy} onClick={() => void runPreview()}>
+            {previewBusy ? <Spinner /> : <Sparkles className="size-3" />} 运行 Preview
+          </Button>
+        }
+      >
+        <div className="grid gap-3 p-4 lg:grid-cols-2 text-[12px]">
+          <textarea
+            value={previewInput}
+            onChange={(e) => setPreviewInput(e.target.value)}
+            rows={5}
+            className="w-full rounded-lg border border-line bg-surface p-2.5 font-mono text-[11.5px]"
+          />
+          <div className="flex flex-col gap-2 rounded-lg border border-line p-2.5">
+            {previewRes ? (
+              <>
+                <div className="flex flex-wrap gap-1.5">
+                  <Chip>{previewRes.allowed ? "允许放行" : "Fail-Closed 拒绝"}</Chip>
+                  <Chip>{previewRes.modified ? "已变更" : "未变更"}</Chip>
+                </div>
+                {previewRes.error && (
+                  <div className="font-mono text-[11px] text-err">{previewRes.error}</div>
+                )}
+                <pre className="max-h-32 overflow-auto font-mono text-[11px] text-fg-2">
+                  {JSON.stringify(previewRes.body, null, 2)}
+                </pre>
+                {previewRes.trace.map((t, i) => (
+                  <div key={`${t.id}-${i}`} className="font-mono text-[11px] text-fg-3">
+                    {t.id} · {t.status} · {t.durationUs}µs
+                    {t.note ? ` — ${t.note}` : ""}
+                  </div>
+                ))}
+              </>
+            ) : (
+              <span className="text-fg-3">点击「运行 Preview」以观察顺序变换与审计 Trace。</span>
+            )}
+          </div>
+        </div>
+      </SectionCard>
+
+      <SectionCard
+        title="Gateway Lifecycle Hooks"
+        subtitle="异步 Hook 后台隔离投递不阻塞响应流；LocalWebhook 仅允许 loopback 地址。"
+        action={
+          <div className="flex items-center gap-2">
+            <Button size="sm" onClick={() => void s.testHook({ event: "request_received" })}>
+              测试触发
+            </Button>
+            <Button size="sm" variant="primary" onClick={() => setCreatingHook(true)}>
+              <Plus className="size-3" /> 添加 Hook
+            </Button>
+          </div>
+        }
+      >
+        <div className="flex flex-col gap-3 p-4 text-[12px]">
+          {s.hooks.length === 0 ? (
+            <div className="text-fg-3">暂无 Hook 订阅。</div>
+          ) : (
+            <div className="divide-y divide-line rounded-lg border border-line">
+              {s.hooks.map((h) => {
+                const st = s.hookStats[h.id];
+                return (
+                  <div key={h.id} className="flex flex-wrap items-center gap-2 px-3 py-2.5">
+                    <div className="min-w-[160px] flex-1">
+                      <div className="font-medium text-fg">{h.name}</div>
+                      <div className="font-mono text-[11px] text-fg-3">
+                        {h.kind} · {h.mode} · {h.events.join(", ")}
+                        {h.targetUrl ? ` · ${h.targetUrl}` : ""}
+                      </div>
+                    </div>
+                    {st && (
+                      <Chip mono>
+                        ok {st.delivered} / err {st.failed} / to {st.timedOut}
+                      </Chip>
+                    )}
+                    <Switch
+                      size="sm"
+                      checked={h.enabled}
+                      onChange={(v) => void s.patchHook(h.id, { enabled: v })}
+                      label={`启用 Hook ${h.name}`}
+                    />
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="text-err"
+                      onClick={() => s.deleteHook(h.id)}
+                    >
+                      <Trash2 className="size-3" />
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {s.hookDeliveries.length > 0 && (
+            <div className="rounded-lg border border-line p-2.5">
+              <div className="mb-1 text-[11px] font-medium text-fg-3">
+                最近投递观测（最多保留 200 条）
+              </div>
+              <div className="flex max-h-36 flex-col gap-1 overflow-auto font-mono text-[11px] text-fg-2">
+                {s.hookDeliveries
+                  .slice(-8)
+                  .reverse()
+                  .map((d, idx) => (
+                    <div key={`${d.hookId}-${d.tsMs}-${idx}`}>
+                      {d.hookId} · {d.event} · {d.status} · {d.durationUs}µs
+                      {d.note ? ` — ${d.note}` : ""}
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </SectionCard>
+
+      <AddMiddlewareSheet open={creatingMw} onOpenChange={setCreatingMw} />
+      <AddHookSheet open={creatingHook} onOpenChange={setCreatingHook} />
+    </div>
+  );
+}
+
+function AddMiddlewareSheet({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+}) {
+  const s = useQio();
+  const [name, setName] = React.useState("");
+  const [kind, setKind] = React.useState<MiddlewareKind>("param_transform");
+  const [errorPolicy, setErrorPolicy] = React.useState<MiddlewareErrorPolicy>("fail_open");
+  const [timeoutMs, setTimeoutMs] = React.useState("50");
+  const [configText, setConfigText] = React.useState(MW_KINDS[0].sampleConfig);
+
+  const onKindChange = (v: string) => {
+    const k = v as MiddlewareKind;
+    setKind(k);
+    const meta = MW_KINDS.find((x) => x.value === k);
+    if (meta) setConfigText(meta.sampleConfig);
+  };
+
+  const submit = async () => {
+    let config: Record<string, unknown> = {};
+    try {
+      config = JSON.parse(configText) as Record<string, unknown>;
+    } catch {
+      s.toast({ tone: "err", title: "Config JSON 语法无效" });
+      return;
+    }
+    const phase: MiddlewarePhase = kind === "response_header_fix" ? "response_headers" : "request";
+    const spec: MiddlewareSpec = {
+      id: "mw-" + Date.now().toString(36).slice(-5),
+      name: name.trim(),
+      kind,
+      phase,
+      enabled: kind !== "system_prompt_inject",
+      order: (s.middlewares.length + 1) * 10,
+      timeoutMs: Math.min(5000, Math.max(5, Number(timeoutMs) || 50)),
+      errorPolicy,
+      sideEffects: [],
+      ioSpec: phase === "response_headers" ? "headers -> headers" : "request -> request",
+      config,
+    };
+    if (await s.upsertMiddleware(spec)) {
+      setName("");
+      onOpenChange(false);
+    }
+  };
+
+  return (
+    <Sheet
+      open={open}
+      onOpenChange={onOpenChange}
+      title="新增 Gateway Middleware"
+      description="System Prompt Inject 默认禁用，需显式开启；禁止触碰认证与传输安全头。"
+      footer={
+        <>
+          <Button size="md" onClick={() => onOpenChange(false)}>
+            取消
+          </Button>
+          <Button size="md" variant="primary" disabled={!name.trim()} onClick={() => void submit()}>
+            保存 Middleware
+          </Button>
+        </>
+      }
+    >
+      <div className="grid grid-cols-[100px_1fr] items-center gap-x-3 gap-y-3 px-5 py-3 text-[12.5px]">
+        <label className="text-right text-fg-2">名称</label>
+        <Input value={name} onChange={(e) => setName(e.target.value)} className="h-7" />
+        <label className="text-right text-fg-2">类型</label>
+        <Select
+          value={kind}
+          onChange={onKindChange}
+          options={MW_KINDS.map((k) => ({ value: k.value, label: k.label }))}
+        />
+        <label className="text-right text-fg-2">错误策略</label>
+        <Select
+          value={errorPolicy}
+          onChange={(v) => setErrorPolicy(v as MiddlewareErrorPolicy)}
+          options={[
+            { value: "fail_open", label: "Fail-Open（忽略失败回滚）" },
+            { value: "fail_closed", label: "Fail-Closed（显式阻断请求）" },
+          ]}
+        />
+        <label className="text-right text-fg-2">超时 (ms)</label>
+        <Input
+          value={timeoutMs}
+          onChange={(e) => setTimeoutMs(e.target.value.replace(/\D/g, ""))}
+          className="h-7 w-28 font-mono"
+        />
+        <label className="self-start pt-1 text-right text-fg-2">Config JSON</label>
+        <textarea
+          value={configText}
+          onChange={(e) => setConfigText(e.target.value)}
+          rows={4}
+          className="w-full rounded-lg border border-line bg-surface p-2 font-mono text-[11.5px]"
+        />
+      </div>
+    </Sheet>
+  );
+}
+
+function AddHookSheet({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+}) {
+  const s = useQio();
+  const [name, setName] = React.useState("");
+  const [kind, setKind] = React.useState<HookKind>("audit_log");
+  const [mode, setMode] = React.useState<HookMode>("async");
+  const [event, setEvent] = React.useState<GatewayHookEvent>("request_received");
+  const [targetUrl, setTargetUrl] = React.useState("");
+
+  const submit = async () => {
+    const spec: GatewayHookSpec = {
+      id: "hk-" + Date.now().toString(36).slice(-5),
+      name: name.trim(),
+      kind,
+      enabled: true,
+      events: [event],
+      mode,
+      timeoutMs: 100,
+      targetUrl: kind === "local_webhook" ? targetUrl.trim() : undefined,
+    };
+    if (await s.upsertHook(spec)) {
+      setName("");
+      setTargetUrl("");
+      onOpenChange(false);
+    }
+  };
+
+  return (
+    <Sheet
+      open={open}
+      onOpenChange={onOpenChange}
+      title="新增 Gateway Hook"
+      description="仅用于观测、统计与本机 loopback 回调；不会阻塞正常流式响应。"
+      footer={
+        <>
+          <Button size="md" onClick={() => onOpenChange(false)}>
+            取消
+          </Button>
+          <Button size="md" variant="primary" disabled={!name.trim()} onClick={() => void submit()}>
+            保存 Hook
+          </Button>
+        </>
+      }
+    >
+      <div className="grid grid-cols-[100px_1fr] items-center gap-x-3 gap-y-3 px-5 py-3 text-[12.5px]">
+        <label className="text-right text-fg-2">名称</label>
+        <Input value={name} onChange={(e) => setName(e.target.value)} className="h-7" />
+        <label className="text-right text-fg-2">类型</label>
+        <Select
+          value={kind}
+          onChange={(v) => setKind(v as HookKind)}
+          options={[
+            { value: "audit_log", label: "Audit Log（元信息审计）" },
+            { value: "runtime_event_bridge", label: "Runtime Event Bridge" },
+            { value: "metrics_counter", label: "Metrics Counter" },
+            { value: "local_webhook", label: "Local Webhook（仅 loopback）" },
+          ]}
+        />
+        <label className="text-right text-fg-2">事件</label>
+        <Select
+          value={event}
+          onChange={(v) => setEvent(v as GatewayHookEvent)}
+          options={HOOK_EVENTS.map((ev) => ({ value: ev, label: ev }))}
+        />
+        <label className="text-right text-fg-2">执行模式</label>
+        <Select
+          value={mode}
+          onChange={(v) => setMode(v as HookMode)}
+          options={[
+            { value: "async", label: "Async（非阻塞后台派发）" },
+            { value: "sync", label: "Sync（同步超时受控）" },
+          ]}
+        />
+        {kind === "local_webhook" && (
+          <>
+            <label className="text-right text-fg-2">Loopback URL</label>
+            <Input
+              value={targetUrl}
+              onChange={(e) => setTargetUrl(e.target.value)}
+              placeholder="http://127.0.0.1:9001/hook"
+              className="h-7 font-mono"
+            />
+          </>
+        )}
+      </div>
+    </Sheet>
   );
 }

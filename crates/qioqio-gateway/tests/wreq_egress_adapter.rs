@@ -1115,6 +1115,8 @@ async fn mitm_websocket_upgrade_keeps_standard_path_and_marks_skipped_websocket(
         babeltele: None,
         egress: Some(egress),
         fingerprints: None,
+        middleware: None,
+        hooks: None,
     });
     let mitm = MitmServer::bind(Arc::new(cfg), mitm_deps).await.unwrap();
 

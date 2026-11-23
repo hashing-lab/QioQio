@@ -1337,6 +1337,7 @@ mod tests {
             application_attribution: None,
             affinity_info: None,
             retry_attempts: Vec::new(),
+            middleware_trace: Vec::new(),
         }
     }
 

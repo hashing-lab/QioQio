@@ -24,6 +24,7 @@ pub mod config;
 pub mod control;
 pub mod error;
 pub mod events;
+pub mod extensions;
 pub mod health;
 pub mod instance;
 pub mod launch;

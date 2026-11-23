@@ -18,9 +18,10 @@ use bytes::Bytes;
 use http_body::Body;
 use http_body_util::BodyExt as _;
 
-use qioqio_contract::UsageQuality;
+use qioqio_contract::{GatewayHookEvent, UsageQuality};
 
 use crate::flow::{FlowOutcome, FlowRecord, FlowSink};
+use crate::hooks::HookBus;
 use crate::llm::protocol::{AdapterKind, UsageAccumulator};
 use crate::sse::{DEFAULT_MAX_EVENT_BYTES, SseDecodeError, SseDecoder};
 use crate::upload::{
@@ -41,6 +42,8 @@ pub struct TapConfig {
     pub body_capture: Option<usize>,
     /// 流式透传路径（Fast-Path）的请求体观测状态（由 tap 终结时回收）。
     pub request_tap: Option<Arc<RequestTapState>>,
+    /// Stage 06：生命周期 Hook 总线（非阻塞采集 UpstreamChunk / 完成 / 取消事件）。
+    pub hooks: Option<Arc<HookBus>>,
 }
 
 /// 按响应 content-type 选择扫描器（SSE / JSON / 关闭）。
@@ -158,6 +161,8 @@ struct TapMutable {
     capture: Option<(Vec<u8>, bool, usize)>,
     sniff_binary: bool,
     request_tap: Option<Arc<RequestTapState>>,
+    hooks: Option<Arc<HookBus>>,
+    chunk_index: u64,
     finished: bool,
 }
 
@@ -211,6 +216,22 @@ impl TapMutable {
             if !text.is_empty() {
                 record.response_body = Some(text);
             }
+        }
+        if let Some(hooks) = self.hooks.take() {
+            let ev = match outcome {
+                FlowOutcome::Completed => GatewayHookEvent::ResponseCompleted,
+                FlowOutcome::ClientCancelled => GatewayHookEvent::RequestCancelled,
+                FlowOutcome::UpstreamError | FlowOutcome::Rejected => GatewayHookEvent::RequestFailed,
+            };
+            hooks.emit_nonblocking(
+                ev,
+                &record.connection_id,
+                serde_json::json!({
+                    "status": record.status,
+                    "bytesToClient": record.bytes_to_client,
+                    "durationMs": record.duration_ms,
+                }),
+            );
         }
         if let Some(sink) = self.sink.take() {
             sink.record(record);
@@ -280,6 +301,18 @@ where
                     }
                     let now = state.ttft.expect("just set");
                     state.bytes = state.bytes.saturating_add(data.len() as u64);
+                    state.chunk_index = state.chunk_index.saturating_add(1);
+                    if let Some(hooks) = state.hooks.as_ref() {
+                        hooks.emit_nonblocking(
+                            GatewayHookEvent::UpstreamChunk,
+                            &state.base.connection_id,
+                            serde_json::json!({
+                                "chunkIndex": state.chunk_index,
+                                "chunkBytes": data.len(),
+                                "elapsedMs": now.duration_since(state.started).as_millis() as u64,
+                            }),
+                        );
+                    }
                     let first_event = state.scanner.absorb(data, now);
                     if first_event {
                         state.first_event = Some(now);
@@ -359,6 +392,8 @@ pub fn tap_response(
         capture,
         sniff_binary,
         request_tap: config.request_tap,
+        hooks: config.hooks,
+        chunk_index: 0,
         finished: false,
     }));
     TapBody { inner: body, state }.boxed_unsync()
@@ -464,6 +499,7 @@ mod tests {
                 adapter: Some(AdapterKind::AnthropicMessages),
                 body_capture: None,
                 request_tap: None,
+                hooks: None,
             },
             Instant::now(),
             200,
@@ -510,6 +546,7 @@ mod tests {
                 adapter: Some(AdapterKind::AnthropicMessages),
                 body_capture: None,
                 request_tap: None,
+                hooks: None,
             },
             Instant::now(),
             200,
@@ -541,6 +578,7 @@ mod tests {
                 adapter: Some(AdapterKind::OpenAiChat),
                 body_capture: None,
                 request_tap: None,
+                hooks: None,
             },
             Instant::now(),
             200,
@@ -576,6 +614,7 @@ mod tests {
                 adapter: Some(AdapterKind::AnthropicMessages),
                 body_capture: None,
                 request_tap: None,
+                hooks: None,
             },
             Instant::now(),
             200,
@@ -612,6 +651,7 @@ mod tests {
                 adapter: Some(AdapterKind::AnthropicMessages),
                 body_capture: None,
                 request_tap: None,
+                hooks: None,
             },
             Instant::now(),
             200,

@@ -1268,6 +1268,8 @@ async fn config_rejects_empty_internal_token() {
             babeltele: None,
             egress: None,
             fingerprints: None,
+            middleware: None,
+            hooks: None,
         }),
     )
     .await;

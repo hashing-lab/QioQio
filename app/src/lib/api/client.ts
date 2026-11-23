@@ -440,6 +440,80 @@ export const api = {
       body: input,
     }),
 
+  middlewares: (signal?: AbortSignal) =>
+    apiRequest<{ version: number; middlewares: import("./schema").MiddlewareSpec[] }>(
+      "/api/middleware",
+      { signal },
+    ),
+
+  upsertMiddleware: (spec: import("./schema").MiddlewareSpec) =>
+    apiRequest<{ version: number; middleware: import("./schema").MiddlewareSpec }>(
+      "/api/middleware",
+      { method: "POST", body: spec },
+    ),
+
+  patchMiddleware: (id: string, patch: Partial<import("./schema").MiddlewareSpec>) =>
+    apiRequest<{ version: number; middleware: import("./schema").MiddlewareSpec }>(
+      `/api/middleware/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: patch },
+    ),
+
+  deleteMiddleware: (id: string) =>
+    apiRequest<{ ok: true; version: number }>(
+      `/api/middleware/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+
+  reorderMiddleware: (ids: string[]) =>
+    apiRequest<{ version: number; middlewares: import("./schema").MiddlewareSpec[] }>(
+      "/api/middleware/reorder",
+      { method: "POST", body: { ids } },
+    ),
+
+  previewMiddleware: (input: {
+    adapter?: string;
+    headers?: Record<string, string>;
+    body?: Record<string, unknown>;
+  }) =>
+    apiRequest<import("./schema").MiddlewarePreviewResult>("/api/middleware/preview", {
+      method: "POST",
+      body: input,
+    }),
+
+  hooks: (signal?: AbortSignal) =>
+    apiRequest<{
+      hooks: import("./schema").GatewayHookSpec[];
+      recentDeliveries: import("./schema").HookDeliveryRecord[];
+      stats: Record<string, import("./schema").HookStats>;
+    }>("/api/hooks", { signal }),
+
+  upsertHook: (spec: import("./schema").GatewayHookSpec) =>
+    apiRequest<{ hook: import("./schema").GatewayHookSpec }>("/api/hooks", {
+      method: "POST",
+      body: spec,
+    }),
+
+  patchHook: (id: string, patch: Partial<import("./schema").GatewayHookSpec>) =>
+    apiRequest<{ hook: import("./schema").GatewayHookSpec }>(
+      `/api/hooks/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: patch },
+    ),
+
+  deleteHook: (id: string) =>
+    apiRequest<{ ok: true }>(`/api/hooks/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  testHook: (input?: {
+    event?: import("./schema").GatewayHookEvent;
+    connectionId?: string;
+    metadata?: Record<string, unknown>;
+  }) =>
+    apiRequest<{ deliveries: import("./schema").HookDeliveryRecord[] }>("/api/hooks/test", {
+      method: "POST",
+      body: input ?? {},
+    }),
+
   policySnapshot: (signal?: AbortSignal) => apiRequest<Record<string, unknown>>("/api/policy", { signal }),
 
   /* §3.8 Provider / Model */

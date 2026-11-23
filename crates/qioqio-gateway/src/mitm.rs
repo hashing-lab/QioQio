@@ -32,7 +32,10 @@ use hyper::body::Incoming;
 use hyper::service::Service;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use qioqio_contract::ports::BIND_HOST;
-use qioqio_contract::{BabelTeleMetrics, BabelTeleMode, DevCapture};
+use qioqio_contract::{
+    BabelTeleMetrics, BabelTeleMode, DevCapture, GatewayHookEvent, MiddlewareKind,
+    MiddlewareTraceEntry,
+};
 use qioqio_policy::AppIdentity;
 use serde_json::json;
 use tokio::{
@@ -57,7 +60,9 @@ use crate::{
     flow::{FlowOutcome, FlowRecord, FlowSink},
     forward::{BoxBody, ForwardError, forward_request, full_body},
     headers::{sanitize_request_headers, sanitize_response_headers},
+    hooks::HookBus,
     llm::{AdapterKind, LlmGateway, RouteOutcome, RoutePlan, UsageAccumulator, adapter_kind_for},
+    middleware::MiddlewarePipeline,
     policy::{MitmAppPayload, PolicyPlane},
     redact::{capture_headers, mask_query},
     sse::{DEFAULT_MAX_EVENT_BYTES, SseDecoder},
@@ -92,6 +97,10 @@ pub struct MitmDeps {
     pub egress: Option<Arc<EgressTransportManager>>,
     /// 入站 TLS ClientHello 被动指纹存储（与 Frontend 共享，按 connection_id 关联 HTTP/2 多路请求）。
     pub fingerprints: Option<Arc<ConnectionFingerprintStore>>,
+    /// Stage 06：可组合请求/响应头 Middleware 管道（None = 快速直通）。
+    pub middleware: Option<Arc<MiddlewarePipeline>>,
+    /// Stage 06：生命周期 Hook 总线（None = 关闭 Hook 派发）。
+    pub hooks: Option<Arc<HookBus>>,
 }
 
 /// 已绑定的内部 MITM 监听。
@@ -1117,9 +1126,31 @@ async fn forward_http_request(
         .body_capture
         .enabled
         .then_some(config.body_capture.max_bytes);
+    let mw_snap = deps.middleware.as_ref().map(|m| m.freeze());
+
+    emit_hook(
+        deps,
+        GatewayHookEvent::RequestReceived,
+        connection_id,
+        json!({
+            "host": origin.host(),
+            "port": origin.port(),
+            "method": &method,
+            "path": &path,
+            "adapter": adapter_name,
+        }),
+    )
+    .await;
 
     if !needs_body_inspection {
         // Fast-Path：零缓冲流式直通（非 JSON / multipart / 大文件上传）。
+        emit_hook(
+            deps,
+            GatewayHookEvent::RequestBeforeRoute,
+            connection_id,
+            json!({"host": origin.host(), "fastPath": true}),
+        )
+        .await;
         let decision = deps.policy.request_decision_with_model(
             identity,
             origin.host(),
@@ -1141,6 +1172,13 @@ async fn forward_http_request(
             &path,
             false,
         );
+        emit_hook(
+            deps,
+            GatewayHookEvent::RequestAfterRoute,
+            connection_id,
+            json!({"decision": &decision.decision, "fastPath": true}),
+        )
+        .await;
         let plan = deps
             .llm
             .as_ref()
@@ -1151,6 +1189,13 @@ async fn forward_http_request(
                 dev,
                 ..RequestCapture::default()
             };
+            emit_hook(
+                deps,
+                GatewayHookEvent::RequestFailed,
+                connection_id,
+                json!({"status": 501, "detail": detail}),
+            )
+            .await;
             record_flow(
                 deps,
                 connection_id,
@@ -1188,6 +1233,54 @@ async fn forward_http_request(
                 &mut path_and_query,
             );
         }
+
+        let mut fast_req_modified = decision.request_modified;
+        let mut fast_mw_trace = Vec::new();
+        if let (Some(mw_pipe), Some(snap)) = (deps.middleware.as_ref(), mw_snap.as_ref()) {
+            let mw_out = mw_pipe
+                .apply_request(snap, adapter, &mut headers, None)
+                .await;
+            fast_mw_trace = mw_out.trace;
+            if mw_out.headers_modified {
+                fast_req_modified = true;
+            }
+            if let Some((status, reason)) = mw_out.rejected {
+                let rej_req = RequestCapture {
+                    content_type: request_mime,
+                    dev,
+                    middleware_trace: fast_mw_trace,
+                    ..RequestCapture::default()
+                };
+                emit_hook(
+                    deps,
+                    GatewayHookEvent::RequestFailed,
+                    connection_id,
+                    json!({"status": status.as_u16(), "reason": &reason}),
+                )
+                .await;
+                record_flow(
+                    deps,
+                    connection_id,
+                    &decision,
+                    identity,
+                    origin,
+                    &method,
+                    &path,
+                    "",
+                    adapter_name,
+                    0,
+                    &rej_req,
+                    Some(&provider),
+                    FlowOutcome::Rejected,
+                    status.as_u16(),
+                    None,
+                    None,
+                    &reason,
+                );
+                return text_response(status, &reason, true);
+            }
+        }
+
         let dev = finalize_dev_upstream(
             dev,
             &headers,
@@ -1221,12 +1314,19 @@ async fn forward_http_request(
             host: target.host(),
             port: target.port(),
         };
+        emit_hook(
+            deps,
+            GatewayHookEvent::UpstreamBeforeSend,
+            connection_id,
+            json!({"target": target.authority_value(), "provider": &provider}),
+        )
+        .await;
         let started = Instant::now();
         let EgressForwardResult {
             response: forwarded,
             egress_tls_profile,
         } = dispatch_forward(deps, spec, egress_target).await;
-        let response = match forwarded {
+        let mut response = match forwarded {
             Ok(response) => response,
             Err(err) => {
                 let snap = request_tap.snapshot();
@@ -1237,8 +1337,16 @@ async fn forward_http_request(
                     binary_omitted: snap.binary_omitted,
                     dev,
                     egress_tls_profile,
+                    middleware_trace: fast_mw_trace,
                 };
                 emit_upstream_error(&deps.sink, connection_id, origin, &err);
+                emit_hook(
+                    deps,
+                    GatewayHookEvent::RequestFailed,
+                    connection_id,
+                    json!({"status": err.status().as_u16(), "detail": err.detail()}),
+                )
+                .await;
                 record_flow(
                     deps,
                     connection_id,
@@ -1262,10 +1370,22 @@ async fn forward_http_request(
             }
         };
 
+        emit_hook(
+            deps,
+            GatewayHookEvent::UpstreamHeaders,
+            connection_id,
+            json!({"status": response.status().as_u16()}),
+        )
+        .await;
+        if let (Some(mw_pipe), Some(snap)) = (deps.middleware.as_ref(), mw_snap.as_ref()) {
+            fast_mw_trace.extend(mw_pipe.apply_response_headers(snap, response.headers_mut()));
+        }
+
         let capture = RequestCapture {
             content_type: request_mime,
             dev,
             egress_tls_profile,
+            middleware_trace: fast_mw_trace,
             ..RequestCapture::default()
         };
         return finish_tapped_response(
@@ -1285,7 +1405,7 @@ async fn forward_http_request(
             capture,
             provider,
             model_source,
-            decision.request_modified,
+            fast_req_modified,
             started,
             redact,
             Some(request_tap),
@@ -1326,7 +1446,23 @@ async fn forward_http_request(
         binary_omitted: false,
         dev,
         egress_tls_profile: None,
+        middleware_trace: Vec::new(),
     };
+
+    emit_hook(
+        deps,
+        GatewayHookEvent::RequestNormalized,
+        connection_id,
+        json!({"originalModel": &original_model, "bytes": orig_len}),
+    )
+    .await;
+    emit_hook(
+        deps,
+        GatewayHookEvent::RequestBeforeRoute,
+        connection_id,
+        json!({"host": origin.host(), "originalModel": &original_model}),
+    )
+    .await;
 
     // 决策（带 original_model；规则可按 model 匹配）。
     let decision = deps.policy.request_decision_with_model(
@@ -1350,6 +1486,13 @@ async fn forward_http_request(
         &path,
         false,
     );
+    emit_hook(
+        deps,
+        GatewayHookEvent::RequestAfterRoute,
+        connection_id,
+        json!({"decision": &decision.decision, "actualModel": &decision.actual_model}),
+    )
+    .await;
 
     // route 计划（提交上游之前一次性完成，含 fallback）。
     let plan = deps
@@ -1357,6 +1500,13 @@ async fn forward_http_request(
         .as_ref()
         .map(|llm| llm.plan(&deps.policy, &decision, identity, &session_key));
     if let Some(RouteOutcome::Unsupported { detail }) = &plan {
+        emit_hook(
+            deps,
+            GatewayHookEvent::RequestFailed,
+            connection_id,
+            json!({"status": 501, "detail": detail}),
+        )
+        .await;
         record_flow(
             deps,
             connection_id,
@@ -1398,6 +1548,66 @@ async fn forward_http_request(
         rewrite_model = Some(plan.model.clone());
     }
 
+    let mut mw_body_override: Option<Bytes> = None;
+    if let (Some(mw_pipe), Some(snap)) = (deps.middleware.as_ref(), mw_snap.as_ref()) {
+        let mw_out = mw_pipe
+            .apply_request(
+                snap,
+                adapter,
+                &mut headers,
+                inspected.memory_bytes().map(AsRef::as_ref),
+            )
+            .await;
+        request.middleware_trace = mw_out.trace;
+        if mw_out.headers_modified {
+            request_modified = true;
+        }
+        if let Some((status, reason)) = mw_out.rejected {
+            emit_hook(
+                deps,
+                GatewayHookEvent::RequestFailed,
+                connection_id,
+                json!({"status": status.as_u16(), "reason": &reason}),
+            )
+            .await;
+            record_flow(
+                deps,
+                connection_id,
+                &decision,
+                identity,
+                origin,
+                &method,
+                &path,
+                &original_model,
+                adapter_name,
+                orig_len,
+                &request,
+                Some(&provider),
+                FlowOutcome::Rejected,
+                status.as_u16(),
+                None,
+                None,
+                &reason,
+            );
+            return text_response(status, &reason, true);
+        }
+        if let Some(mut mw_bytes) = mw_out.body_bytes {
+            let alias_applied = request
+                .middleware_trace
+                .iter()
+                .any(|t| t.kind == MiddlewareKind::ModelAlias && t.modified);
+            if !alias_applied && let Some(ref rm) = rewrite_model {
+                let scan = crate::json_model::scan_bytes(&mw_bytes);
+                if let Some(re_model) = crate::json_model::rewrite_model_bytes(&mw_bytes, &scan, rm)
+                {
+                    mw_bytes = re_model;
+                }
+            }
+            mw_body_override = Some(mw_bytes);
+            request_modified = true;
+        }
+    }
+
     // 在请求开始时快照 Agent 对应的实验性 BabelTele 模式，确保配置变更不影响在途请求。
     let bt_mode = if decision.to_gateway() {
         deps.babeltele
@@ -1427,7 +1637,10 @@ async fn forward_http_request(
             .filter(|m| !m.is_empty())
             .unwrap_or(&original_model)
             .to_string();
-        if let Some(raw_bytes) = inspected.memory_bytes() {
+        if let Some(raw_bytes) = mw_body_override
+            .as_deref()
+            .or_else(|| inspected.memory_bytes().map(AsRef::as_ref))
+        {
             // 为 LLM Compressor 与 Mode B Decoder 复用直连上游目标（绝不递归走 Gateway）。
             let mut llm_target_opt =
                 if matches!(bt_mode, BabelTeleMode::Direct | BabelTeleMode::Decoder) {
@@ -1479,6 +1692,9 @@ async fn forward_http_request(
                 let len = modified_bytes.len() as u64;
                 let body = full_body(modified_bytes);
                 (body, len, true)
+            } else if let Some(mw_bytes) = mw_body_override {
+                let len = mw_bytes.len() as u64;
+                (full_body(mw_bytes), len, true)
             } else {
                 inspected.into_forward_body(rewrite_model.as_deref())
             }
@@ -1495,6 +1711,9 @@ async fn forward_http_request(
             });
             inspected.into_forward_body(rewrite_model.as_deref())
         }
+    } else if let Some(mw_bytes) = mw_body_override {
+        let len = mw_bytes.len() as u64;
+        (full_body(mw_bytes), len, true)
     } else {
         inspected.into_forward_body(rewrite_model.as_deref())
     };
@@ -1535,6 +1754,14 @@ async fn forward_http_request(
         port: target.port(),
     };
 
+    emit_hook(
+        deps,
+        GatewayHookEvent::UpstreamBeforeSend,
+        connection_id,
+        json!({"target": target.authority_value(), "provider": &provider}),
+    )
+    .await;
+
     // 提交上游（此后绝不重试/换 provider——fallback 只发生在提交前）。
     let started = Instant::now();
     let EgressForwardResult {
@@ -1542,10 +1769,17 @@ async fn forward_http_request(
         egress_tls_profile,
     } = dispatch_forward(deps, spec, egress_target).await;
     request.egress_tls_profile = egress_tls_profile;
-    let response = match forwarded {
+    let mut response = match forwarded {
         Ok(response) => response,
         Err(err) => {
             emit_upstream_error(&deps.sink, connection_id, origin, &err);
+            emit_hook(
+                deps,
+                GatewayHookEvent::RequestFailed,
+                connection_id,
+                json!({"status": err.status().as_u16(), "detail": err.detail()}),
+            )
+            .await;
             record_flow(
                 deps,
                 connection_id,
@@ -1568,6 +1802,19 @@ async fn forward_http_request(
             return text_response(err.status(), &err.detail(), true);
         }
     };
+
+    emit_hook(
+        deps,
+        GatewayHookEvent::UpstreamHeaders,
+        connection_id,
+        json!({"status": response.status().as_u16()}),
+    )
+    .await;
+    if let (Some(mw_pipe), Some(snap)) = (deps.middleware.as_ref(), mw_snap.as_ref()) {
+        request
+            .middleware_trace
+            .extend(mw_pipe.apply_response_headers(snap, response.headers_mut()));
+    }
 
     if let Some(dctx) = mode_b_ctx {
         let is_compressed_encoding = response
@@ -1772,6 +2019,7 @@ fn finish_tapped_response(
         base.request_modified = request_modified || decision.request_modified;
         base.fallback = decision.fallback.clone();
         base.babel_tele = babel_tele;
+        base.middleware_trace = request.middleware_trace;
         let status = parts.status.as_u16();
         let tapped = tap_response(
             body,
@@ -1785,6 +2033,7 @@ fn finish_tapped_response(
                     None
                 },
                 request_tap,
+                hooks: deps.hooks.clone(),
             },
             started,
             status,
@@ -2179,6 +2428,7 @@ fn emit_mode_b_flow(
         .as_ref()
         .and_then(|s| s.get(connection_id));
     record.egress_tls_profile = request.egress_tls_profile.clone();
+    record.middleware_trace = request.middleware_trace.clone();
     flow.record(record);
 }
 
@@ -2193,6 +2443,18 @@ struct RequestCapture {
     binary_omitted: bool,
     dev: Option<DevCapture>,
     egress_tls_profile: Option<qioqio_contract::EgressTlsExecutionInfo>,
+    middleware_trace: Vec<MiddlewareTraceEntry>,
+}
+
+async fn emit_hook(
+    deps: &MitmDeps,
+    event: GatewayHookEvent,
+    connection_id: &str,
+    metadata: serde_json::Value,
+) {
+    if let Some(hooks) = deps.hooks.as_ref() {
+        let _ = hooks.emit(event, connection_id, metadata).await;
+    }
 }
 
 /// FlowRecord 预填（时序/usage/status 由 tap 补齐）。
@@ -2290,6 +2552,7 @@ fn record_flow(
         .as_ref()
         .and_then(|s| s.get(connection_id));
     record.egress_tls_profile = request.egress_tls_profile.clone();
+    record.middleware_trace = request.middleware_trace.clone();
     flow.record(record);
 }
 

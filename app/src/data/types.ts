@@ -66,6 +66,19 @@ export type {
   RankedCandidate,
   IntentDecisionTrace,
   RoutingExplanation,
+  MiddlewareKind,
+  MiddlewarePhase,
+  MiddlewareErrorPolicy,
+  MiddlewareStatus,
+  MiddlewareSpec,
+  MiddlewareTraceEntry,
+  MiddlewarePreviewResult,
+  GatewayHookEvent,
+  HookMode,
+  HookKind,
+  GatewayHookSpec,
+  HookDeliveryRecord,
+  HookStats,
 } from "@/lib/api/schema";
 
 import type {
@@ -76,6 +89,7 @@ import type {
   BabelTeleOptions,
   EgressTlsExecutionInfo,
   IngressTlsInfo,
+  MiddlewareTraceEntry,
   RequestAffinityInfo,
   RequestStrategy,
   ReqStatus,
@@ -230,6 +244,7 @@ export type RequestLog = {
   applicationAttribution?: ApplicationAttribution;
   affinityInfo?: RequestAffinityInfo;
   retryAttempts?: AttemptRecord[];
+  middlewareTrace?: MiddlewareTraceEntry[];
 };
 
 /**

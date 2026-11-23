@@ -604,6 +604,19 @@ async fn route(
         (&Method::POST, ["routing", "simulate-failover"]) => {
             simulate_failover_handler(rt, body, cors)
         }
+        (&Method::GET, ["middleware"]) => list_middleware_handler(rt, cors),
+        (&Method::POST, ["middleware"]) => upsert_middleware_handler(rt, body, cors),
+        (&Method::POST, ["middleware", "reorder"]) => reorder_middleware_handler(rt, body, cors),
+        (&Method::POST, ["middleware", "preview"]) => {
+            preview_middleware_handler(rt, body, cors).await
+        }
+        (&Method::PATCH, ["middleware", id]) => patch_middleware_handler(rt, id, body, cors),
+        (&Method::DELETE, ["middleware", id]) => delete_middleware_handler(rt, id, cors),
+        (&Method::GET, ["hooks"]) => list_hooks_handler(rt, cors),
+        (&Method::POST, ["hooks"]) => upsert_hook_handler(rt, body, cors),
+        (&Method::POST, ["hooks", "test"]) => test_hook_handler(rt, body, cors).await,
+        (&Method::PATCH, ["hooks", id]) => patch_hook_handler(rt, id, body, cors),
+        (&Method::DELETE, ["hooks", id]) => delete_hook_handler(rt, id, cors),
         (&Method::GET, ["providers"]) => json_response(
             StatusCode::OK,
             json!({"providers": provider_views(rt)}),
@@ -4711,6 +4724,295 @@ fn simulate_failover_handler(
         serde_json::to_value(explanation).unwrap_or_default(),
         cors,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Stage 06：Gateway Middleware 与 Lifecycle Hooks CRUD / 预览 / 测试触发
+
+fn list_middleware_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let (version, middlewares) = rt.extensions.list_middleware();
+    json_response(
+        StatusCode::OK,
+        json!({ "version": version, "middlewares": middlewares }),
+        cors,
+    )
+}
+
+fn upsert_middleware_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let payload = body.get("middleware").cloned().unwrap_or(body);
+    let spec: qioqio_contract::MiddlewareSpec = match serde_json::from_value(payload) {
+        Ok(s) => s,
+        Err(err) => return bad_request(&format!("invalid middleware payload: {err}"), cors),
+    };
+    match rt.extensions.upsert_middleware(spec, unix_seconds()) {
+        Ok((version, saved)) => {
+            rt.bus.publish(
+                "middleware.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "middlewareId": saved.id, "version": version, "action": "upserted" }),
+            );
+            json_response(
+                StatusCode::CREATED,
+                json!({ "version": version, "middleware": saved }),
+                cors,
+            )
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn patch_middleware_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let patch: crate::extensions::MiddlewarePatchInput = match serde_json::from_value(body) {
+        Ok(p) => p,
+        Err(err) => return bad_request(&format!("invalid middleware patch: {err}"), cors),
+    };
+    match rt.extensions.patch_middleware(&id, patch, unix_seconds()) {
+        Ok(Some((version, saved))) => {
+            rt.bus.publish(
+                "middleware.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "middlewareId": saved.id, "version": version, "action": "updated" }),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({ "version": version, "middleware": saved }),
+                cors,
+            )
+        }
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("middleware '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn delete_middleware_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    match rt.extensions.delete_middleware(&id) {
+        Ok(Some(version)) => {
+            rt.bus.publish(
+                "middleware.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "middlewareId": id, "version": version, "action": "deleted" }),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({ "ok": true, "version": version }),
+                cors,
+            )
+        }
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("middleware '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReorderMiddlewareBody {
+    #[serde(default, alias = "orderedIds")]
+    ids: Vec<String>,
+}
+
+fn reorder_middleware_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let parsed: ReorderMiddlewareBody = match serde_json::from_value(body) {
+        Ok(p) => p,
+        Err(err) => return bad_request(&format!("invalid reorder payload: {err}"), cors),
+    };
+    match rt
+        .extensions
+        .reorder_middleware(&parsed.ids, unix_seconds())
+    {
+        Ok((version, middlewares)) => {
+            rt.bus.publish(
+                "middleware.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "version": version, "action": "reordered" }),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({ "version": version, "middlewares": middlewares }),
+                cors,
+            )
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+async fn preview_middleware_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let input: crate::extensions::MiddlewarePreviewInput = match body {
+        Some(val) => match serde_json::from_value(val) {
+            Ok(parsed) => parsed,
+            Err(err) => return bad_request(&format!("invalid preview payload: {err}"), cors),
+        },
+        None => crate::extensions::MiddlewarePreviewInput::default(),
+    };
+    let result = rt.extensions.preview_middleware(input).await;
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(result).unwrap_or_default(),
+        cors,
+    )
+}
+
+fn list_hooks_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let (hooks, recent_deliveries, stats) = rt.extensions.list_hooks();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "hooks": hooks,
+            "recentDeliveries": recent_deliveries,
+            "stats": stats,
+        }),
+        cors,
+    )
+}
+
+fn upsert_hook_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let payload = body.get("hook").cloned().unwrap_or(body);
+    let spec: qioqio_contract::GatewayHookSpec = match serde_json::from_value(payload) {
+        Ok(s) => s,
+        Err(err) => return bad_request(&format!("invalid hook payload: {err}"), cors),
+    };
+    match rt.extensions.upsert_hook(spec, unix_seconds()) {
+        Ok(saved) => {
+            rt.bus.publish(
+                "hooks.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "hookId": saved.id, "action": "upserted" }),
+            );
+            json_response(StatusCode::CREATED, json!({ "hook": saved }), cors)
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn patch_hook_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let patch: crate::extensions::HookPatchInput = match serde_json::from_value(body) {
+        Ok(p) => p,
+        Err(err) => return bad_request(&format!("invalid hook patch: {err}"), cors),
+    };
+    match rt.extensions.patch_hook(&id, patch, unix_seconds()) {
+        Ok(Some(saved)) => {
+            rt.bus.publish(
+                "hooks.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "hookId": saved.id, "action": "updated" }),
+            );
+            json_response(StatusCode::OK, json!({ "hook": saved }), cors)
+        }
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("hook '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn delete_hook_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    match rt.extensions.delete_hook(&id) {
+        Ok(true) => {
+            rt.bus.publish(
+                "hooks.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "hookId": id, "action": "deleted" }),
+            );
+            json_response(StatusCode::OK, json!({ "ok": true }), cors)
+        }
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("hook '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+async fn test_hook_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let input: crate::extensions::HookTestInput = match body {
+        Some(val) => match serde_json::from_value(val) {
+            Ok(parsed) => parsed,
+            Err(err) => return bad_request(&format!("invalid hook test payload: {err}"), cors),
+        },
+        None => crate::extensions::HookTestInput::default(),
+    };
+    let deliveries = rt.extensions.test_hook(input).await;
+    json_response(StatusCode::OK, json!({ "deliveries": deliveries }), cors)
 }
 
 // ---------------------------------------------------------------------------

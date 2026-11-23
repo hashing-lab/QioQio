@@ -453,6 +453,7 @@ export type RequestLog = {
   applicationAttribution?: ApplicationAttribution;
   affinityInfo?: RequestAffinityInfo;
   retryAttempts?: AttemptRecord[];
+  middlewareTrace?: MiddlewareTraceEntry[];
 };
 
 export type IngressTlsInfo = {
@@ -900,6 +901,107 @@ export type RoutingHealthResponse = {
   circuits: ProviderCircuitSnapshot[];
   activeSessions: number;
   nowSecs: number;
+};
+
+export type MiddlewareKind =
+  | "param_transform"
+  | "model_alias"
+  | "header_normalize"
+  | "system_prompt_inject"
+  | "history_trim"
+  | "sensitive_redact"
+  | "response_header_fix";
+
+export type MiddlewarePhase = "request" | "response_headers";
+
+export type MiddlewareErrorPolicy = "fail_open" | "fail_closed";
+
+export type MiddlewareStatus =
+  | "applied"
+  | "skipped"
+  | "timed_out"
+  | "error_fail_open"
+  | "error_fail_closed"
+  | "blocked_security";
+
+export type MiddlewareSpec = {
+  id: string;
+  name: string;
+  kind: MiddlewareKind;
+  phase: MiddlewarePhase;
+  enabled: boolean;
+  order: number;
+  timeoutMs: number;
+  errorPolicy: MiddlewareErrorPolicy;
+  sideEffects: string[];
+  ioSpec: string;
+  config: Record<string, unknown>;
+  updatedAt?: number;
+};
+
+export type MiddlewareTraceEntry = {
+  id: string;
+  kind: MiddlewareKind;
+  phase: MiddlewarePhase;
+  order: number;
+  durationUs: number;
+  status: MiddlewareStatus;
+  modified: boolean;
+  promptMutated: boolean;
+  note?: string;
+};
+
+export type MiddlewarePreviewResult = {
+  allowed: boolean;
+  error?: string;
+  modified: boolean;
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+  trace: MiddlewareTraceEntry[];
+};
+
+export type GatewayHookEvent =
+  | "request_received"
+  | "request_normalized"
+  | "request_before_route"
+  | "request_after_route"
+  | "upstream_before_send"
+  | "upstream_headers"
+  | "upstream_chunk"
+  | "response_completed"
+  | "request_failed"
+  | "request_cancelled";
+
+export type HookMode = "async" | "sync";
+
+export type HookKind = "runtime_event_bridge" | "metrics_counter" | "audit_log" | "local_webhook";
+
+export type GatewayHookSpec = {
+  id: string;
+  name: string;
+  kind: HookKind;
+  enabled: boolean;
+  events: GatewayHookEvent[];
+  mode: HookMode;
+  timeoutMs: number;
+  targetUrl?: string;
+  updatedAt?: number;
+};
+
+export type HookDeliveryRecord = {
+  hookId: string;
+  event: GatewayHookEvent;
+  connectionId: string;
+  tsMs: number;
+  durationUs: number;
+  status: string;
+  note?: string;
+};
+
+export type HookStats = {
+  delivered: number;
+  failed: number;
+  timedOut: number;
 };
 
 export type RoutingGroup = {

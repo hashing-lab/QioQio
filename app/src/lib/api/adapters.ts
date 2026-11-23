@@ -165,6 +165,7 @@ export function requestFromCanonical(r: CanonicalRequestLog): RequestLog {
     applicationAttribution: r.applicationAttribution,
     affinityInfo: r.affinityInfo,
     retryAttempts: r.retryAttempts,
+    middlewareTrace: r.middlewareTrace,
   };
 }
 

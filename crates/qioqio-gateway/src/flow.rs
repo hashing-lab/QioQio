@@ -136,6 +136,9 @@ pub struct FlowRecord {
     /// 由本机进程/socket 解析得到的对端 PID（仅本地元数据）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_pid: Option<u32>,
+    /// Stage 06：Gateway Middleware 执行轨迹（含耗时、状态与审计摘要）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub middleware_trace: Vec<qioqio_contract::MiddlewareTraceEntry>,
 }
 
 /// 从强身份构造随 `FlowRecord` 传递的稳定键（`"unknown"` 折为空串）。
@@ -196,6 +199,7 @@ impl Default for FlowRecord {
             identity_confidence: qioqio_contract::AttributionConfidence::Unknown,
             identity_key: String::new(),
             client_pid: None,
+            middleware_trace: Vec::new(),
         }
     }
 }

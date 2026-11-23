@@ -274,6 +274,8 @@ impl TestEcosystem {
                 babeltele: setup.babeltele,
                 egress: None,
                 fingerprints: None,
+                middleware: None,
+                hooks: None,
             });
             let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps)
                 .await

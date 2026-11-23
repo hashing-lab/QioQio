@@ -167,6 +167,18 @@ impl Paths {
         self.policy_dir.join("intent-routing.json")
     }
 
+    /// Stage 06：Middleware 持久化文件（`<home>/config/middleware.json`，0600）。
+    #[must_use]
+    pub fn middleware_file(&self) -> PathBuf {
+        self.policy_dir.join("middleware.json")
+    }
+
+    /// Stage 06：Gateway Hooks 持久化文件（`<home>/config/hooks.json`，0600）。
+    #[must_use]
+    pub fn hooks_file(&self) -> PathBuf {
+        self.policy_dir.join("hooks.json")
+    }
+
     /// Control API Bearer token 文件（0600）。
     #[must_use]
     pub fn control_token_file(&self) -> PathBuf {

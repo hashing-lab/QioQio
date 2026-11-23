@@ -287,6 +287,8 @@ pub struct DaemonRuntime {
     pub subscriptions: Arc<crate::subscriptions::SubscriptionStore>,
     /// Stage 04 路由组、可解释策略与 Intent Routing 存储。
     pub routing: Arc<crate::routing::RoutingStore>,
+    /// Stage 06 Middleware 与 Gateway Lifecycle Hooks 存储（与 MitmDeps 共享）。
+    pub extensions: Arc<crate::extensions::ExtensionStore>,
     /// 当前活跃的前端监听端口（供 SocketIdentityResolver 精准匹配连接）。
     pub frontend_listener_port: Arc<AtomicU16>,
     /// 健康快照。
@@ -1214,6 +1216,11 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         paths.routing_groups_file(),
         paths.intent_routing_file(),
     ));
+    let extensions = Arc::new(crate::extensions::ExtensionStore::load_or_init(
+        paths.middleware_file(),
+        paths.hooks_file(),
+        Some(Arc::clone(&sink) as Arc<dyn EventSink>),
+    ));
     let babeltele = Arc::new(
         BabelTeleContextOptimizer::from_agents(settings.babel_tele_agents.clone())
             .with_options(settings.babel_tele_options.clone()),
@@ -1291,6 +1298,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         &fingerprints,
         &attribution,
         &agents,
+        &extensions,
         &system_proxy_context.process,
         &socket_process,
         &frontend_listener_port,
@@ -1351,6 +1359,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         models,
         subscriptions,
         routing,
+        extensions,
         frontend_listener_port,
         health: Mutex::new(health),
         listeners: Mutex::new(listener_set),
@@ -1426,6 +1435,7 @@ async fn bind_gateway(
     fingerprints: &Arc<ConnectionFingerprintStore>,
     attribution: &Arc<crate::attribution::FingerprintAttributionStore>,
     agents: &Arc<crate::agents::AgentRegistry>,
+    extensions: &Arc<crate::extensions::ExtensionStore>,
     process_info: &Arc<dyn qioqio_platform::process::ProcessInfo>,
     socket_process: &Arc<dyn qioqio_platform::SocketProcessResolver>,
     frontend_listener_port: &Arc<AtomicU16>,
@@ -1458,6 +1468,8 @@ async fn bind_gateway(
         babeltele: Some(Arc::clone(babeltele)),
         egress: Some(Arc::clone(egress)),
         fingerprints: Some(Arc::clone(fingerprints)),
+        middleware: Some(extensions.pipeline()),
+        hooks: Some(extensions.hooks()),
     });
     let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps.clone()).await?;
     let mut service_config = config.clone();
