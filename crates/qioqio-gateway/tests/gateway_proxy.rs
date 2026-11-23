@@ -1264,6 +1264,7 @@ async fn config_rejects_empty_internal_token() {
             upstream_tls: Arc::new(qioqio_gateway::tls::UpstreamTls::new(&[]).unwrap()),
             llm: None,
             flow: None,
+            babeltele: None,
         }),
     )
     .await;

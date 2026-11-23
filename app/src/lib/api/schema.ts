@@ -323,6 +323,54 @@ export type RequestLog = {
   requestBodyMeta?: BodyStorageMeta;
   responseBodyMeta?: BodyStorageMeta;
   mediaRefs?: MediaRef[];
+  babelTele?: BabelTeleMetrics;
+};
+
+export type BabelTeleMode = "off" | "observe" | "direct" | "decoder";
+
+export type BabelTeleMetrics = {
+  mode: BabelTeleMode;
+  effectiveMode: string;
+  compressed: boolean;
+  compressedSegments: number;
+  skippedSegments: number;
+  skipReasons?: string[];
+  originalEstimatedTokens: number;
+  compressedEstimatedTokens: number;
+  savedRatio: number;
+  compileDurationMs: number;
+  cacheHits: number;
+  cacheMisses: number;
+  anchorsTotal: number;
+  anchorsPreserved: number;
+  anchorFallbackCount: number;
+  decoderExecuted: boolean;
+  decoderStatus: string;
+  decoderReason?: string;
+  decoderTokensIn?: number;
+  decoderTokensOut?: number;
+  decoderUsageQuality?: UsageQuality;
+  decoderDurationMs?: number;
+  decoderCostEstimate?: number;
+};
+
+export type BabelTeleCacheStats = {
+  entries: number;
+  capacity: number;
+  hits: number;
+  misses: number;
+  evictions: number;
+};
+
+export type BabelTeleConfigSnapshot = {
+  agents: Record<string, BabelTeleMode>;
+  cache: BabelTeleCacheStats;
+};
+
+export type BabelTeleConfigPatch = {
+  agent?: string;
+  mode?: BabelTeleMode;
+  agents?: Record<string, BabelTeleMode>;
 };
 
 export type MediaRef = {
@@ -586,6 +634,7 @@ export type AppSettings = {
   concurrency: number;
   telemetry: boolean;
   httpsInspection: boolean;
+  babelTeleAgents?: Record<string, BabelTeleMode>;
 };
 
 export type AppConfig = {

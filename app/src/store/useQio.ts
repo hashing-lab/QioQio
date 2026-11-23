@@ -33,6 +33,7 @@ import {
 import { demoImpl } from "@/lib/demo/demoMode";
 import type {
   AppSettings,
+  BabelTeleMode,
   BypassSnapshot,
   Endpoint,
   IngressMode,
@@ -230,6 +231,8 @@ type Actions = {
   setMenubar: (v: boolean) => void;
   setAddAgent: (v: boolean) => void;
   setEditAgent: (id: string | null) => void;
+  setAgentBabelTele: (agentKey: string, mode: BabelTeleMode) => void;
+  clearBabelTele: () => void;
   /** 手动重连（连接状态条按钮）。 */
   retryConnection: () => void;
 };
@@ -830,6 +833,42 @@ export const useQio = create<Store>()(
             await refreshSettings();
             await refreshStatus();
             get().toast({ tone: "ok", title: "服务端口配置已更新", detail: "涉及监听变更时后端会要求重启服务" });
+          })
+          .catch((e: unknown) => toastApiError(get, e));
+      },
+      setAgentBabelTele: (agentKey, mode) => {
+        const demo = demoImpl();
+        set((st) => {
+          const next = { ...(st.settings.babelTeleAgents ?? {}) };
+          if (mode === "off") {
+            delete next[agentKey];
+          } else {
+            next[agentKey] = mode;
+          }
+          return { settings: { ...st.settings, babelTeleAgents: next } };
+        });
+        if (demo) return;
+        api
+          .patchBabelTele({ agent: agentKey, mode })
+          .then(async (snap) => {
+            set((st) => ({
+              settings: { ...st.settings, babelTeleAgents: snap.agents },
+            }));
+            await refreshSettings();
+          })
+          .catch((e: unknown) => toastApiError(get, e));
+      },
+      clearBabelTele: () => {
+        const demo = demoImpl();
+        set((st) => ({ settings: { ...st.settings, babelTeleAgents: {} } }));
+        if (demo) return;
+        api
+          .patchBabelTele({ agents: {} })
+          .then(async (snap) => {
+            set((st) => ({
+              settings: { ...st.settings, babelTeleAgents: snap.agents },
+            }));
+            await refreshSettings();
           })
           .catch((e: unknown) => toastApiError(get, e));
       },

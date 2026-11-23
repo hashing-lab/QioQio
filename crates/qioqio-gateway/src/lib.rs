@@ -43,6 +43,7 @@
 //! 默认端口数字唯一来源是 [`qioqio_contract::ports`]；本 crate 不新造端口字面量。
 
 pub mod authority;
+pub mod babeltele;
 pub mod body;
 pub mod config;
 pub mod error;
@@ -67,6 +68,7 @@ pub mod upstream;
 pub mod ws;
 
 pub use authority::{Authority, AuthorityError};
+pub use babeltele::BabelTeleContextOptimizer;
 pub use config::{GatewayConfig, Limits, Timeouts, UploadConfig, UpstreamRoute};
 pub use error::{GatewayError, Result};
 pub use events::{EventSink, NoopSink};

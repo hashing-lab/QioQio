@@ -147,6 +147,7 @@ export function requestFromCanonical(r: CanonicalRequestLog): RequestLog {
     launchSessionId: r.launchSessionId,
     method: r.method,
     endpointId: r.endpointId,
+    babelTele: r.babelTele,
   };
 }
 
@@ -346,6 +347,7 @@ export function settingsFromCanonical(s: AppSettings | null): Settings {
     port: ports.frontend,
     ports,
     ingress,
+    babelTeleAgents: s?.babelTeleAgents ?? {},
   };
 }
 

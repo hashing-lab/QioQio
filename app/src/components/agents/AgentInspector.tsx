@@ -12,7 +12,7 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import type { Agent } from "@/data/types";
+import type { Agent, BabelTeleMode } from "@/data/types";
 import { cn } from "@/lib/cn";
 import { useQio } from "@/store/useQio";
 import { getAgent, trafficOf } from "@/store/selectors";
@@ -32,7 +32,7 @@ import { StrategyPicker } from "./StrategyPicker";
 import { buildAgentMenu } from "./agentMenu";
 import { DropdownMenu } from "@/components/ui/menu";
 import { Button } from "@/components/ui/button";
-import { Chip, Spinner, Tip } from "@/components/ui/controls";
+import { Chip, Select, Spinner, Tip } from "@/components/ui/controls";
 
 const DISCOVERY: Record<Agent["discovery"], string> = {
   "installed-app": "已安装应用",
@@ -229,6 +229,43 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
           ruleIndex={ruleIndex}
           inherit={strategy.kind === "inherit"}
         />
+
+        {!isUnknown && (
+          <div className="mt-4 rounded-[10px] bg-black/[0.025] px-3 py-2.5 shadow-[0_0_0_0.5px_var(--qq-line-strong)] dark:bg-white/[0.03]">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate text-[12.5px] font-medium">上下文优化</span>
+                <Chip tone="warn">实验性</Chip>
+              </div>
+              {(() => {
+                const map = s.settings.babelTeleAgents ?? {};
+                const agentKey =
+                  map[agent.id] !== undefined
+                    ? agent.id
+                    : agent.stableKey && map[agent.stableKey] !== undefined
+                      ? agent.stableKey
+                      : agent.id;
+                const mode = map[agentKey] ?? "off";
+                return (
+                  <Select
+                    value={mode}
+                    onChange={(v) => s.setAgentBabelTele(agentKey, v as BabelTeleMode)}
+                    options={[
+                      { value: "off", label: "关闭" },
+                      { value: "observe", label: "观察模式" },
+                      { value: "direct", label: "A：直接交付" },
+                      { value: "decoder", label: "B：Decoder 解码" },
+                    ]}
+                    className="w-[140px]"
+                  />
+                );
+              })()}
+            </div>
+            <p className="mt-1.5 text-[11px] leading-snug text-fg-3">
+              BabelTele 默认关闭；仅压缩历史自然语言，保护系统提示、代码、工具与缓存边界。修改仅影响新请求。
+            </p>
+          </div>
+        )}
 
         {isUnknown && (
           <div className="mt-5">

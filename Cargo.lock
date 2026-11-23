@@ -3578,6 +3578,7 @@ dependencies = [
  "qioqio-platform",
  "qioqio-policy",
  "rcgen",
+ "regex",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",

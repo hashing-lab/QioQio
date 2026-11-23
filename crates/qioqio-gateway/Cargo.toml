@@ -12,6 +12,7 @@ qioqio-platform.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+regex.workspace = true
 # RFC6455 Sec-WebSocket-Accept（SHA-1(base64)；workspace 已有 qioqio-policy 依赖）
 sha1.workspace = true
 sha2.workspace = true

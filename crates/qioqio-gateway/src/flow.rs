@@ -115,6 +115,9 @@ pub struct FlowRecord {
     /// 响应体文本预览是否已达捕获上限被截断。
     #[serde(default, skip_serializing_if = "is_false")]
     pub response_body_truncated: bool,
+    /// 实验性 BabelTele 上下文优化观测元数据（默认 None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub babel_tele: Option<qioqio_contract::BabelTeleMetrics>,
 }
 
 impl Default for FlowRecord {
@@ -161,6 +164,7 @@ impl Default for FlowRecord {
             response_binary_omitted: false,
             request_body_truncated: false,
             response_body_truncated: false,
+            babel_tele: None,
         }
     }
 }
@@ -276,6 +280,60 @@ mod tests {
         assert!(json.contains("\"ttftMs\":120"));
         assert!(json.contains("\"requestModified\":true"));
         assert!(json.contains("\"tokensIn\":25"));
+    }
+
+    #[test]
+    fn record_with_babeltele_metrics_stays_metadata_only() {
+        let mut record = sample();
+        record.babel_tele = Some(qioqio_contract::BabelTeleMetrics {
+            mode: qioqio_contract::BabelTeleMode::Decoder,
+            effective_mode: "decoder".into(),
+            compressed: true,
+            compressed_segments: 2,
+            skipped_segments: 3,
+            skip_reasons: vec![
+                "latest_user_turn".into(),
+                "role_protected".into(),
+                "tool_schema_or_call".into(),
+                "cache_boundary".into(),
+            ],
+            original_estimated_tokens: 200,
+            compressed_estimated_tokens: 90,
+            saved_ratio: 0.55,
+            compile_duration_ms: 1,
+            cache_hits: 0,
+            cache_misses: 2,
+            anchors_total: 8,
+            anchors_preserved: 8,
+            anchor_fallback_count: 0,
+            decoder_executed: true,
+            decoder_status: "executed".into(),
+            decoder_reason: None,
+            decoder_tokens_in: Some(40),
+            decoder_tokens_out: Some(60),
+            decoder_usage_quality: Some(UsageQuality::Upstream),
+            decoder_duration_ms: Some(150),
+            decoder_cost_estimate: None,
+        });
+        let json = serde_json::to_string(&record).unwrap();
+        for banned in [
+            "\"token\"",
+            "\"tokenValue\"",
+            "prompt",
+            "authorization",
+            "cookie",
+            "apiKey",
+            "\"body\"",
+            "\"system\"",
+            "\"messages\"",
+        ] {
+            assert!(
+                !json
+                    .to_ascii_lowercase()
+                    .contains(&banned.to_ascii_lowercase()),
+                "flow record with babeltele must never carry {banned}: {json}"
+            );
+        }
     }
 
     #[test]

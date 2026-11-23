@@ -28,14 +28,14 @@ use hyper::body::Incoming;
 use hyper::service::Service;
 use hyper_util::rt::TokioIo;
 use qioqio_contract::{
-    ApiError, ConfigPatch, ConflictAction, DiagnosticLevel, DiagnosticsCheckRequest,
-    DiagnosticsCheckResponse, DiagnosticsCheckResult, DryRunInput, HealthState, HealthSummary,
-    InternetHealth, LegacyHealth, LegacyHealthStatus, MAX_LOG_STORAGE_LIMIT_MB,
-    MIN_LOG_STORAGE_LIMIT_MB, PortConflict, PortViolation, PortsConfig, ProxyRestoreResult,
-    RecoveryEvent, RecoverySnapshot, RequestLog, RequestStatus, RequestsPage, RuntimePhase,
-    RuntimeStatus, SettingsPatch, ShutdownResponse, ShutdownStatus, SystemProxyHealth,
-    TakeoverResult, True, UpstreamHealth, UpstreamSpec, UsageBucket, UsageGroupBy, UsageReport,
-    WatchdogHealth, codes,
+    ApiError, BabelTeleConfigPatch, ConfigPatch, ConflictAction, DiagnosticLevel,
+    DiagnosticsCheckRequest, DiagnosticsCheckResponse, DiagnosticsCheckResult, DryRunInput,
+    HealthState, HealthSummary, InternetHealth, LegacyHealth, LegacyHealthStatus,
+    MAX_LOG_STORAGE_LIMIT_MB, MIN_LOG_STORAGE_LIMIT_MB, PortConflict, PortViolation, PortsConfig,
+    ProxyRestoreResult, RecoveryEvent, RecoverySnapshot, RequestLog, RequestStatus, RequestsPage,
+    RuntimePhase, RuntimeStatus, SettingsPatch, ShutdownResponse, ShutdownStatus,
+    SystemProxyHealth, TakeoverResult, True, UpstreamHealth, UpstreamSpec, UsageBucket,
+    UsageGroupBy, UsageReport, WatchdogHealth, codes,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -596,6 +596,8 @@ async fn route(
             proxy_conflict_resolve(rt, body, cors).await
         }
         (&Method::GET, ["recovery"]) => recovery_snapshot(rt, cors),
+        (&Method::GET, ["experimental", "babeltele"]) => get_babeltele(rt, cors),
+        (&Method::PATCH, ["experimental", "babeltele"]) => patch_babeltele(rt, body, cors).await,
         (method, _) => {
             if let Some(detail) = known_unimplemented(method, path) {
                 not_implemented(detail, cors)
@@ -2091,6 +2093,97 @@ async fn patch_config(
     )
 }
 
+/// `GET /api/experimental/babeltele`：读取实验性 BabelTele 按 Agent 模式配置与缓存统计。
+fn get_babeltele(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let snap = rt.babeltele.snapshot();
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(snap).unwrap_or_default(),
+        cors,
+    )
+}
+
+/// `PATCH /api/experimental/babeltele`：更新单个或全部 Agent 的实验性 BabelTele 模式，
+/// 并原子持久化到 `settings.json`（只影响新请求，不改变正在执行的请求）。
+async fn patch_babeltele(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let patch: BabelTeleConfigPatch = match serde_json::from_value(body) {
+        Ok(patch) => patch,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &ApiError::new(codes::INVALID_CONFIG).with_detail(format!("invalid patch: {err}")),
+                cors,
+            );
+        }
+    };
+    if patch.agent.is_none() && patch.agents.is_none() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            &ApiError::new(codes::INVALID_CONFIG)
+                .with_detail("provide either 'agent'+'mode' or 'agents' map"),
+            cors,
+        );
+    }
+    if let Some(agents) = &patch.agents {
+        rt.babeltele.replace_agents(agents);
+    }
+    if let Some(agent) = &patch.agent {
+        let trimmed = agent.trim();
+        if trimmed.is_empty() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &ApiError::new(codes::INVALID_CONFIG).with_detail("agent key must not be empty"),
+                cors,
+            );
+        }
+        let Some(mode) = patch.mode else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &ApiError::new(codes::INVALID_CONFIG)
+                    .with_detail("'mode' is required when 'agent' is specified"),
+                cors,
+            );
+        };
+        rt.babeltele.set_agent_mode(trimmed, mode);
+    }
+
+    let snapshot = rt.babeltele.snapshot();
+    {
+        let mut settings = rt.settings.write().await;
+        settings.babel_tele_agents = snapshot.agents.clone();
+        if let Err(err) = settings.save(&rt.paths.settings_file()) {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &ApiError::new(codes::INTERNAL).with_detail(err.to_string()),
+                cors,
+            );
+        }
+    }
+    rt.logger.info(
+        "experimental_babeltele_updated",
+        json!({
+            "configuredAgents": snapshot.agents.len(),
+            "mode": patch.mode,
+        }),
+    );
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(snapshot).unwrap_or_default(),
+        cors,
+    )
+}
+
+/// `GET /api/settings` / `PATCH /api/settings` 文档：
 /// `PATCH /api/settings`。
 ///
 /// 生效语义（t-settings-wire 如实披露）：gateway 侧超时窗口由
@@ -2147,6 +2240,9 @@ async fn patch_settings(
         );
     }
     let (new_limit_mb, new_retention) = (settings.log_storage_limit_mb, settings.log_retention);
+    if patch.babel_tele_agents.is_some() {
+        rt.babeltele.replace_agents(&settings.babel_tele_agents);
+    }
     drop(settings);
     if patch.log_storage_limit_mb.is_some() || patch.log_retention.is_some() {
         rt.requests.update_limits(new_limit_mb, new_retention);

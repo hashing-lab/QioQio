@@ -11,6 +11,13 @@ import type { RequestDetail, RequestLog } from "@/data/types";
 import type { BodyStorageMeta, HeaderPair } from "@/lib/api/schema";
 import { AppCell, ModelFlow, ProviderCell, StatusCell } from "./cells";
 
+const BT_MODE_LABEL: Record<string, string> = {
+  off: "关闭",
+  observe: "观察模式",
+  direct: "A：直接交付",
+  decoder: "B：Decoder 解码交付",
+};
+
 type Tab = "overview" | "routing" | "usage" | "diag" | "exchange";
 
 export function RequestDrawer() {
@@ -211,6 +218,92 @@ export function RequestDrawer() {
                         ["TTFT", <span className="tabular">{ms(r.ttft)}</span>],
                       ]}
                     />
+                    {r.babelTele && (
+                      <div className="rounded-[10px] border border-line bg-black/[0.02] p-3 dark:bg-white/[0.025]">
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                          <span className="text-[12px] font-semibold">BabelTele 上下文优化</span>
+                          <Chip tone="warn">实验性</Chip>
+                        </div>
+                        <KV
+                          rows={[
+                            [
+                              "模式 / 实际执行",
+                              <span>
+                                {BT_MODE_LABEL[r.babelTele.mode] ?? r.babelTele.mode} →{" "}
+                                <span className="font-mono text-[11px]">{r.babelTele.effectiveMode}</span>
+                              </span>,
+                            ],
+                            [
+                              "压缩执行",
+                              <span>
+                                {r.babelTele.compressed ? "是" : "否"}（压缩{" "}
+                                {r.babelTele.compressedSegments} 段 · 跳过{" "}
+                                {r.babelTele.skippedSegments} 段
+                                {r.babelTele.skipReasons?.length
+                                  ? ` · ${r.babelTele.skipReasons.join(", ")}`
+                                  : ""}
+                                ）
+                              </span>,
+                            ],
+                            [
+                              "估算上下文 Token",
+                              <span className="tabular">
+                                {tokens(r.babelTele.originalEstimatedTokens)} →{" "}
+                                {tokens(r.babelTele.compressedEstimatedTokens)}（节省{" "}
+                                {(r.babelTele.savedRatio * 100).toFixed(1)}%）
+                              </span>,
+                            ],
+                            [
+                              "编译 / 缓存 / 锚点",
+                              <span className="tabular">
+                                {ms(r.babelTele.compileDurationMs)} · 缓存 {r.babelTele.cacheHits}/
+                                {r.babelTele.cacheHits + r.babelTele.cacheMisses} · 锚点{" "}
+                                {r.babelTele.anchorsPreserved}/{r.babelTele.anchorsTotal}
+                                {r.babelTele.anchorFallbackCount > 0
+                                  ? `（回退 ${r.babelTele.anchorFallbackCount}）`
+                                  : ""}
+                              </span>,
+                            ],
+                            [
+                              "Decoder 状态",
+                              <span>
+                                {r.babelTele.decoderExecuted ? "已执行" : "未执行"}（
+                                <span className="font-mono text-[11px]">{r.babelTele.decoderStatus}</span>
+                                {r.babelTele.decoderReason ? ` · ${r.babelTele.decoderReason}` : ""}）
+                              </span>,
+                            ],
+                            ...(r.babelTele.decoderExecuted ||
+                            r.babelTele.decoderTokensIn !== undefined ||
+                            r.babelTele.decoderDurationMs !== undefined
+                              ? ([
+                                  [
+                                    "Decoder 额外用量",
+                                    <span className="tabular">
+                                      {tokens(r.babelTele.decoderTokensIn ?? 0)} in /{" "}
+                                      {tokens(r.babelTele.decoderTokensOut ?? 0)} out
+                                      {r.babelTele.decoderUsageQuality
+                                        ? ` (${r.babelTele.decoderUsageQuality})`
+                                        : ""}
+                                    </span>,
+                                  ],
+                                  [
+                                    "Decoder 耗时 / 成本",
+                                    <span className="tabular">
+                                      {r.babelTele.decoderDurationMs !== undefined
+                                        ? ms(r.babelTele.decoderDurationMs)
+                                        : "—"}
+                                      {" · "}
+                                      {r.babelTele.decoderCostEstimate !== undefined
+                                        ? `$${r.babelTele.decoderCostEstimate.toFixed(6)}`
+                                        : "—"}
+                                    </span>,
+                                  ],
+                                ] as [string, React.ReactNode][])
+                              : []),
+                          ]}
+                        />
+                      </div>
+                    )}
                   </>
                 )}
               </div>

@@ -35,8 +35,9 @@ use qioqio_gateway::flow::FlowSink;
 use qioqio_gateway::tls::{LeafCertAuthority, UpstreamTls};
 use qioqio_gateway::upstream::UpstreamConnector;
 use qioqio_gateway::{
-    FrontendDeps, FrontendHandle, FrontendServer, IdentityResolver, KeyResolver, LlmGateway,
-    MitmDeps, MitmHandle, MitmServer, PolicyPlane, UnknownIdentityResolver,
+    BabelTeleContextOptimizer, FrontendDeps, FrontendHandle, FrontendServer, IdentityResolver,
+    KeyResolver, LlmGateway, MitmDeps, MitmHandle, MitmServer, PolicyPlane,
+    UnknownIdentityResolver,
 };
 use qioqio_policy::{BypassConfig, EndpointRegistry, OrderedRuleStore, ProviderRegistry};
 use tokio::sync::RwLock as AsyncRwLock;
@@ -263,6 +264,8 @@ pub struct DaemonRuntime {
     pub config: AsyncRwLock<ConfigDocument>,
     /// settings 文档。
     pub settings: AsyncRwLock<SettingsDocument>,
+    /// 实验性 BabelTele 上下文优化器（与 MitmDeps 共享同一实例；变更只影响新请求）。
+    pub babeltele: Arc<BabelTeleContextOptimizer>,
     /// 健康快照。
     pub health: Mutex<HealthSnapshot>,
     /// 监听句柄 + 重启材料。
@@ -1122,6 +1125,9 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         LlmGateway::new(KeyResolver::new(keychain_backend))
             .with_selection(stores.selection.clone()),
     );
+    let babeltele = Arc::new(BabelTeleContextOptimizer::from_agents(
+        settings.babel_tele_agents.clone(),
+    ));
 
     // System Proxy 只读视图（t-takeover-inject；注入范式同上：显式测试注入
     // > test_keychain 门造内存 Fake > 生产 None）。真实
@@ -1169,6 +1175,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         &requests,
         ca.as_ref(),
         &llm,
+        &babeltele,
     )
     .await
     {
@@ -1220,6 +1227,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         recovery_events: Mutex::new(Vec::new()),
         config: AsyncRwLock::new(config),
         settings: AsyncRwLock::new(settings),
+        babeltele,
         health: Mutex::new(health),
         listeners: Mutex::new(listener_set),
         control_listener: Arc::new(control_listener),
@@ -1287,6 +1295,7 @@ async fn bind_gateway(
     requests: &Arc<RequestStore>,
     ca: Option<&Arc<LeafCertAuthority>>,
     llm: &Arc<LlmGateway>,
+    babeltele: &Arc<BabelTeleContextOptimizer>,
 ) -> Result<GatewayMaterial> {
     let Some(ca) = ca else {
         return Err(DaemonError::Other(
@@ -1308,6 +1317,7 @@ async fn bind_gateway(
         upstream_tls: Arc::new(UpstreamTls::new(&[])?),
         llm: Some(Arc::clone(llm)),
         flow: Some(Arc::clone(&flow_bridge)),
+        babeltele: Some(Arc::clone(babeltele)),
     });
     let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps.clone()).await?;
     let mut service_config = config.clone();

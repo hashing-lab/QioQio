@@ -13,9 +13,11 @@
 import type { IngressMode, IngressState, PortsConfig } from "@/lib/api/schema";
 
 export type { IngressMode, IngressState, PortsConfig } from "@/lib/api/schema";
-export type { StrategyKind, Strategy, RuleAction, RuleMatch, TraceStep, ReqStatus, UsageQuality } from "@/lib/api/schema";
+export type { StrategyKind, Strategy, RuleAction, RuleMatch, TraceStep, ReqStatus, UsageQuality, BabelTeleMode, BabelTeleMetrics } from "@/lib/api/schema";
 
 import type {
+  BabelTeleMetrics,
+  BabelTeleMode,
   RequestStrategy,
   ReqStatus,
   RuleAction,
@@ -148,6 +150,7 @@ export type RequestLog = {
   launchSessionId?: string;
   method?: string;
   endpointId?: string;
+  babelTele?: BabelTeleMetrics;
 };
 
 /**
@@ -230,6 +233,8 @@ export type Settings = {
   ports: PortsConfig;
   /** 多接入开关状态（可并存；network_extension 本轮只读展示）。 */
   ingress: IngressState[];
+  /** 实验性 BabelTele 按 Agent 模式映射（默认空 = 全部关闭）。 */
+  babelTeleAgents?: Record<string, BabelTeleMode>;
 };
 
 export type HostEntry = {

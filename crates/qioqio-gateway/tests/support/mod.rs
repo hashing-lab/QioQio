@@ -98,6 +98,7 @@ pub struct LlmTestSetup {
     pub providers: Option<ProviderRegistry>,
     pub rules: Option<OrderedRuleStore>,
     pub identity: Option<qioqio_policy::AppIdentity>,
+    pub babeltele: Option<Arc<qioqio_gateway::BabelTeleContextOptimizer>>,
 }
 
 pub struct TestEcosystem {
@@ -270,6 +271,7 @@ impl TestEcosystem {
                     .flow
                     .clone()
                     .map(|recorder| recorder as Arc<dyn FlowSink>),
+                babeltele: setup.babeltele,
             });
             let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps)
                 .await

@@ -834,6 +834,7 @@ async fn spawn_route_eco_with_config(
             providers: Some(providers),
             rules: Some(rules),
             identity: Some(test_identity_with_session(session)),
+            ..LlmTestSetup::default()
         },
     )
     .await;
@@ -1070,6 +1071,7 @@ async fn llm_fallback_resolved_only_before_submission() {
             providers: Some(providers),
             rules: Some(rules),
             identity: Some(test_identity_with_session("sess-fb")),
+            ..LlmTestSetup::default()
         },
     )
     .await;
@@ -1150,6 +1152,7 @@ async fn llm_unknown_provider_degrades_to_keep() {
             providers: Some(providers),
             rules: Some(rules),
             identity: Some(test_identity_with_session("sess-ghost")),
+            ..LlmTestSetup::default()
         },
     )
     .await;
@@ -1276,6 +1279,7 @@ async fn llm_unsupported_adapter_identified_but_never_rewritten() {
         ),
         llm: Some(gateway_with_key()),
         flow: Some(Arc::clone(&recorder) as Arc<dyn qioqio_gateway::FlowSink>),
+        babeltele: None,
     });
     let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps)
         .await
@@ -1542,6 +1546,7 @@ async fn spawn_route_to_provider(
             ))),
             rules: Some(route_rule()),
             identity: Some(test_identity_with_session(session)),
+            ..LlmTestSetup::default()
         },
     )
     .await

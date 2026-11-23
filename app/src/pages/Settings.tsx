@@ -321,6 +321,23 @@ export function Settings() {
                   label="匿名使用统计"
                 />
               </Item>
+              <Item
+                label="BabelTele 上下文压缩（实验性）"
+                desc="默认全部关闭；请在「应用 / Agents」检查器中为单个 Agent 开启观察模式、方案 A 或方案 B。"
+              >
+                <div className="flex items-center gap-2">
+                  <Chip tone={Object.keys(st.babelTeleAgents ?? {}).length > 0 ? "warn" : "neutral"}>
+                    {Object.keys(st.babelTeleAgents ?? {}).length > 0
+                      ? `${Object.keys(st.babelTeleAgents ?? {}).length} 个 Agent 已配置`
+                      : "全部关闭"}
+                  </Chip>
+                  {Object.keys(st.babelTeleAgents ?? {}).length > 0 && (
+                    <Button size="sm" onClick={() => s.clearBabelTele()}>
+                      全部关闭
+                    </Button>
+                  )}
+                </div>
+              </Item>
             </div>
           )}
         </section>

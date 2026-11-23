@@ -31,7 +31,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::Service;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use qioqio_contract::DevCapture;
+use qioqio_contract::{BabelTeleMetrics, BabelTeleMode, DevCapture};
 use qioqio_contract::ports::BIND_HOST;
 use qioqio_policy::AppIdentity;
 use serde_json::json;
@@ -44,6 +44,10 @@ use tokio_rustls::client::TlsStream;
 
 use crate::{
     authority::Authority,
+    babeltele::{
+        BabelTeleContextOptimizer, ModeBResponseOutcome, UpstreamDecoderTarget, UserLanguage,
+        compiler::SkipReason, decoder_failure_response,
+    },
     body::LimitBody,
     config::GatewayConfig,
     error::{GatewayError, Result},
@@ -51,9 +55,10 @@ use crate::{
     flow::{FlowOutcome, FlowRecord, FlowSink},
     forward::{BoxBody, ForwardError, forward_request},
     headers::{sanitize_request_headers, sanitize_response_headers},
-    llm::{LlmGateway, RouteOutcome, RoutePlan, adapter_kind_for},
+    llm::{AdapterKind, LlmGateway, RouteOutcome, RoutePlan, UsageAccumulator, adapter_kind_for},
     policy::{MitmAppPayload, PolicyPlane},
     redact::{capture_headers, mask_query},
+    sse::{DEFAULT_MAX_EVENT_BYTES, SseDecoder},
     tap::{TapConfig, tap_response},
     tls::{ALPN_HTTP2, LeafCertAuthority, UpstreamTls, tls_acceptor},
     upload::{
@@ -65,6 +70,7 @@ use crate::{
 
 const FORWARD_HOST_HEADER: &str = "x-agent-router-forward-host";
 const MAX_UPGRADE_HEAD_BYTES: usize = 16 * 1024;
+const MAX_MODE_B_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// MITM 依赖（daemon 装配）。`llm`/`flow` 缺省（None）时保持既有 keep
 /// 语义直通（无 usage/FlowRecord 采集）。
@@ -78,6 +84,8 @@ pub struct MitmDeps {
     pub llm: Option<Arc<LlmGateway>>,
     /// Flow 记录出口（daemon /api/requests；元数据 + 正文 + 开发模式采集）。
     pub flow: Option<Arc<dyn FlowSink>>,
+    /// 实验性 BabelTele 上下文优化器（默认 None 或全部 Agent=Off）。
+    pub babeltele: Option<Arc<BabelTeleContextOptimizer>>,
 }
 
 /// 已绑定的内部 MITM 监听。
@@ -1236,6 +1244,7 @@ async fn forward_http_request(
             started,
             redact,
             Some(request_tap),
+            None,
         );
     }
 
@@ -1343,8 +1352,94 @@ async fn forward_http_request(
         rewrite_model = Some(plan.model.clone());
     }
 
-    let (out_body, out_len, body_rewritten) =
-        inspected.into_forward_body(rewrite_model.as_deref());
+    // 在请求开始时快照 Agent 对应的实验性 BabelTele 模式，确保配置变更不影响在途请求。
+    let bt_mode = if decision.to_gateway() {
+        deps.babeltele
+            .as_ref()
+            .map_or(BabelTeleMode::Off, |opt| opt.mode_for(identity))
+    } else {
+        BabelTeleMode::Off
+    };
+
+    struct ModeBDecodeContext {
+        optimizer: Arc<BabelTeleContextOptimizer>,
+        adapter_kind: AdapterKind,
+        model: String,
+        user_language: UserLanguage,
+        target: UpstreamDecoderTarget,
+    }
+
+    let mut babel_tele_metrics: Option<BabelTeleMetrics> = None;
+    let mut mode_b_ctx: Option<ModeBDecodeContext> = None;
+
+    let (out_body, out_len, body_rewritten) = if bt_mode != BabelTeleMode::Off
+        && let Some(optimizer) = deps.babeltele.as_ref()
+        && let Some(adapter_kind) = adapter
+    {
+        let effective_model = rewrite_model
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .unwrap_or(&original_model)
+            .to_string();
+        if let Some(raw_bytes) = inspected.memory_bytes() {
+            let opt = optimizer.optimize_request_with_mode(
+                adapter_kind,
+                bt_mode,
+                raw_bytes,
+                &effective_model,
+                rewrite_model.as_deref(),
+            );
+            babel_tele_metrics = Some(opt.metrics);
+            if opt.decoder_eligible {
+                // 为 Mode B 保留直连上游目标（复用本请求已解析 Provider 与凭据，绝不递归走 Gateway）。
+                let mut dec_headers = headers.clone();
+                sanitize_request_headers(&mut dec_headers);
+                // 请求未压缩响应，保证 SSE/JSON 可解析；若上游仍回压缩流，响应侧安全跳过。
+                headers.insert(
+                    http::header::ACCEPT_ENCODING,
+                    HeaderValue::from_static("identity"),
+                );
+                mode_b_ctx = Some(ModeBDecodeContext {
+                    optimizer: Arc::clone(optimizer),
+                    adapter_kind,
+                    model: effective_model,
+                    user_language: opt.user_language,
+                    target: UpstreamDecoderTarget {
+                        authority: target.clone(),
+                        use_tls,
+                        path_and_query: path_and_query.clone(),
+                        headers: dec_headers,
+                        upstream: Arc::clone(&deps.upstream),
+                        upstream_tls: Arc::clone(&deps.upstream_tls),
+                        handshake_timeout: config.timeouts.mitm_handshake,
+                        local_service_ports: config.local_service_ports(),
+                    },
+                });
+            }
+            if let Some(modified_bytes) = opt.modified_body {
+                let len = modified_bytes.len() as u64;
+                let body = Full::new(Bytes::from(modified_bytes))
+                    .map_err(|err| Box::new(err) as crate::forward::BoxError)
+                    .boxed_unsync();
+                (body, len, true)
+            } else {
+                inspected.into_forward_body(rewrite_model.as_deref())
+            }
+        } else {
+            babel_tele_metrics = Some(BabelTeleMetrics {
+                mode: bt_mode,
+                effective_mode: "skipped".to_string(),
+                skipped_segments: 1,
+                skip_reasons: vec![SkipReason::SpilledLargePayload.code().to_string()],
+                decoder_status: "not_applicable".to_string(),
+                ..BabelTeleMetrics::default()
+            });
+            inspected.into_forward_body(rewrite_model.as_deref())
+        }
+    } else {
+        inspected.into_forward_body(rewrite_model.as_deref())
+    };
+
     if body_rewritten {
         request_modified = true;
         headers.remove(http::header::TRANSFER_ENCODING);
@@ -1404,6 +1499,55 @@ async fn forward_http_request(
         }
     };
 
+    if let Some(dctx) = mode_b_ctx {
+        let is_compressed_encoding = response
+            .headers()
+            .get(http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|enc| {
+                let norm = enc.trim().to_ascii_lowercase();
+                !norm.is_empty() && norm != "identity"
+            });
+        if response.status().is_success() && !is_compressed_encoding {
+            return finish_mode_b_response(
+                deps,
+                config,
+                response,
+                connection_id,
+                &decision,
+                identity,
+                origin,
+                &method,
+                &path,
+                &original_model,
+                adapter_name,
+                out_len,
+                request,
+                provider,
+                model_source,
+                request_modified,
+                started,
+                redact,
+                babel_tele_metrics.unwrap_or_default(),
+                dctx.optimizer,
+                dctx.adapter_kind,
+                &dctx.model,
+                dctx.user_language,
+                dctx.target,
+            )
+            .await;
+        }
+        if let Some(ref mut m) = babel_tele_metrics {
+            m.effective_mode = "decoder_skipped".to_string();
+            m.decoder_status = "skipped".to_string();
+            m.decoder_reason = Some(if !response.status().is_success() {
+                format!("upstream_status_{}", response.status().as_u16())
+            } else {
+                "compressed_response_encoding".to_string()
+            });
+        }
+    }
+
     finish_tapped_response(
         deps,
         config,
@@ -1425,6 +1569,7 @@ async fn forward_http_request(
         started,
         redact,
         None,
+        babel_tele_metrics,
     )
 }
 
@@ -1504,6 +1649,7 @@ fn finish_tapped_response(
     started: Instant,
     redact: bool,
     request_tap: Option<Arc<RequestTapState>>,
+    babel_tele: Option<BabelTeleMetrics>,
 ) -> http::Response<BoxBody> {
     let (parts, body) = response.into_parts();
     let content_type = parts
@@ -1535,6 +1681,7 @@ fn finish_tapped_response(
         base.model_source = model_source;
         base.request_modified = request_modified || decision.request_modified;
         base.fallback = decision.fallback.clone();
+        base.babel_tele = babel_tele;
         let status = parts.status.as_u16();
         let tapped = tap_response(
             body,
@@ -1562,6 +1709,390 @@ fn finish_tapped_response(
         sanitize_response_headers(out.headers_mut());
         out
     }
+}
+
+/// Mode B 响应收集 + BT-Decoder 解码 + 原生协议（JSON / SSE）重建。
+/// 绝不把 Decoder 普通文本直接伪装成 SSE，绝不静默泄漏 `#BT` 文本给客户端。
+#[allow(clippy::too_many_arguments)]
+async fn finish_mode_b_response(
+    deps: &Arc<MitmDeps>,
+    config: &Arc<GatewayConfig>,
+    response: http::Response<BoxBody>,
+    connection_id: &str,
+    decision: &qioqio_contract::PolicyDecision,
+    identity: &AppIdentity,
+    origin: &Authority,
+    method: &str,
+    path: &str,
+    original_model: &str,
+    adapter_name: &str,
+    bytes_to_upstream: u64,
+    mut request: RequestCapture,
+    provider: String,
+    model_source: String,
+    request_modified: bool,
+    started: Instant,
+    redact: bool,
+    mut metrics: BabelTeleMetrics,
+    optimizer: Arc<BabelTeleContextOptimizer>,
+    adapter_kind: AdapterKind,
+    effective_model: &str,
+    user_language: UserLanguage,
+    upstream_target: UpstreamDecoderTarget,
+) -> http::Response<BoxBody> {
+    let (mut parts, mut body) = response.into_parts();
+    let status = parts.status.as_u16();
+    let content_type = parts
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let is_sse = content_type
+        .as_deref()
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+    if let Some(dev) = request.dev.as_mut() {
+        dev.response_headers = capture_headers(&parts.headers, redact);
+    }
+
+    let mut raw_buf = Vec::new();
+    let mut ttft: Option<Instant> = None;
+    let mut first_event: Option<Instant> = None;
+    let mut sse_probe = SseDecoder::new(DEFAULT_MAX_EVENT_BYTES);
+
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(frame) => {
+                if let Some(data) = frame.data_ref()
+                    && !data.is_empty()
+                {
+                    let now = Instant::now();
+                    if ttft.is_none() {
+                        ttft = Some(now);
+                    }
+                    if is_sse
+                        && first_event.is_none()
+                        && let Ok(events) = sse_probe.push(data)
+                        && !events.is_empty()
+                    {
+                        first_event = Some(now);
+                    }
+                    if raw_buf.len().saturating_add(data.len()) > MAX_MODE_B_RESPONSE_BYTES {
+                        metrics.effective_mode = "decoder_error".to_string();
+                        metrics.decoder_status = "failed".to_string();
+                        metrics.decoder_reason =
+                            Some("upstream response exceeded Mode B 16 MiB buffer limit".into());
+                        let mut acc = UsageAccumulator::new();
+                        if !is_sse
+                            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw_buf)
+                        {
+                            let _ = adapter_kind.parse_usage_json(&v);
+                        } else if is_sse {
+                            let mut dec = SseDecoder::new(DEFAULT_MAX_EVENT_BYTES);
+                            if let Ok(mut evs) = dec.push(&raw_buf) {
+                                evs.extend(dec.finish());
+                                for ev in &evs {
+                                    adapter_kind.absorb_sse_event(ev, &mut acc);
+                                }
+                            }
+                        }
+                        let err_detail = metrics
+                            .decoder_reason
+                            .clone()
+                            .unwrap_or_else(|| "mode B buffer overflow".into());
+                        emit_mode_b_flow(
+                            deps,
+                            config,
+                            connection_id,
+                            decision,
+                            identity,
+                            origin,
+                            method,
+                            path,
+                            original_model,
+                            adapter_name,
+                            bytes_to_upstream,
+                            &request,
+                            &provider,
+                            &model_source,
+                            request_modified,
+                            status,
+                            is_sse,
+                            ttft,
+                            first_event,
+                            started,
+                            0,
+                            acc.finish(qioqio_contract::UsageQuality::Upstream),
+                            FlowOutcome::UpstreamError,
+                            &err_detail,
+                            None,
+                            content_type.clone(),
+                            metrics,
+                        );
+                        return decoder_failure_response(adapter_kind, &err_detail);
+                    }
+                    raw_buf.extend_from_slice(data);
+                }
+            }
+            Err(err) => {
+                let err_detail = format!("upstream body error during Mode B capture: {err}");
+                metrics.effective_mode = "decoder_error".to_string();
+                metrics.decoder_status = "failed".to_string();
+                metrics.decoder_reason = Some(err_detail.clone());
+                emit_mode_b_flow(
+                    deps,
+                    config,
+                    connection_id,
+                    decision,
+                    identity,
+                    origin,
+                    method,
+                    path,
+                    original_model,
+                    adapter_name,
+                    bytes_to_upstream,
+                    &request,
+                    &provider,
+                    &model_source,
+                    request_modified,
+                    status,
+                    is_sse,
+                    ttft,
+                    first_event,
+                    started,
+                    0,
+                    None,
+                    FlowOutcome::UpstreamError,
+                    &err_detail,
+                    None,
+                    content_type.clone(),
+                    metrics,
+                );
+                return text_response(StatusCode::BAD_GATEWAY, &err_detail, true);
+            }
+        }
+    }
+
+    let compressed_upstream = parts
+        .headers
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|enc| {
+            let trimmed = enc.trim();
+            !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity")
+        });
+
+    let outcome = if compressed_upstream {
+        metrics.effective_mode = "decoder_skipped".to_string();
+        metrics.decoder_executed = false;
+        metrics.decoder_status = "skipped".to_string();
+        metrics.decoder_reason = Some("compressed_upstream_response".to_string());
+        let main_usage = if !is_sse
+            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw_buf)
+        {
+            adapter_kind.parse_usage_json(&v)
+        } else {
+            None
+        };
+        ModeBResponseOutcome::Skipped {
+            body: raw_buf,
+            metrics,
+            main_usage,
+        }
+    } else {
+        optimizer
+            .decode_response(
+                adapter_kind,
+                effective_model,
+                user_language,
+                is_sse,
+                &raw_buf,
+                metrics,
+                None,
+                upstream_target,
+            )
+            .await
+    };
+
+    match outcome {
+        ModeBResponseOutcome::Decoded {
+            body: out_bytes,
+            metrics,
+            main_usage,
+            ..
+        }
+        | ModeBResponseOutcome::Skipped {
+            body: out_bytes,
+            metrics,
+            main_usage,
+        } => {
+            let out_len = out_bytes.len() as u64;
+            let resp_preview = if config.body_capture.enabled {
+                let cap = config.body_capture.max_bytes;
+                let text = String::from_utf8_lossy(&out_bytes);
+                if out_bytes.len() > cap {
+                    let prefix = String::from_utf8_lossy(&out_bytes[..cap]);
+                    Some((format!("{prefix}\n…[truncated at {cap} bytes]"), true))
+                } else if !text.is_empty() {
+                    Some((text.into_owned(), false))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            emit_mode_b_flow(
+                deps,
+                config,
+                connection_id,
+                decision,
+                identity,
+                origin,
+                method,
+                path,
+                original_model,
+                adapter_name,
+                bytes_to_upstream,
+                &request,
+                &provider,
+                &model_source,
+                request_modified,
+                status,
+                is_sse,
+                ttft,
+                first_event,
+                started,
+                out_len,
+                main_usage,
+                FlowOutcome::Completed,
+                &format!("babeltele_mode_b: {}", metrics.decoder_status),
+                resp_preview,
+                content_type.clone(),
+                metrics,
+            );
+            sanitize_response_headers(&mut parts.headers);
+            parts.headers.remove(http::header::CONTENT_LENGTH);
+            if !is_sse
+                && let Ok(val) = HeaderValue::from_str(&out_len.to_string())
+            {
+                parts.headers.insert(http::header::CONTENT_LENGTH, val);
+            }
+            http::Response::from_parts(
+                parts,
+                Full::new(Bytes::from(out_bytes))
+                    .map_err(|err| Box::new(err) as crate::forward::BoxError)
+                    .boxed_unsync(),
+            )
+        }
+        ModeBResponseOutcome::Failed {
+            error,
+            metrics,
+            main_usage,
+        } => {
+            let err_detail = error.to_string();
+            emit_mode_b_flow(
+                deps,
+                config,
+                connection_id,
+                decision,
+                identity,
+                origin,
+                method,
+                path,
+                original_model,
+                adapter_name,
+                bytes_to_upstream,
+                &request,
+                &provider,
+                &model_source,
+                request_modified,
+                StatusCode::BAD_GATEWAY.as_u16(),
+                is_sse,
+                ttft,
+                first_event,
+                started,
+                0,
+                main_usage,
+                FlowOutcome::UpstreamError,
+                &err_detail,
+                None,
+                content_type.clone(),
+                metrics,
+            );
+            decoder_failure_response(adapter_kind, &err_detail)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_mode_b_flow(
+    deps: &Arc<MitmDeps>,
+    _config: &Arc<GatewayConfig>,
+    connection_id: &str,
+    decision: &qioqio_contract::PolicyDecision,
+    identity: &AppIdentity,
+    origin: &Authority,
+    method: &str,
+    path: &str,
+    original_model: &str,
+    adapter_name: &str,
+    bytes_to_upstream: u64,
+    request: &RequestCapture,
+    provider: &str,
+    model_source: &str,
+    request_modified: bool,
+    status: u16,
+    streaming: bool,
+    ttft: Option<Instant>,
+    first_event: Option<Instant>,
+    started: Instant,
+    bytes_to_client: u64,
+    usage: Option<qioqio_contract::Usage>,
+    outcome: FlowOutcome,
+    detail: &str,
+    response_preview: Option<(String, bool)>,
+    response_content_type: Option<String>,
+    babel_tele: BabelTeleMetrics,
+) {
+    let Some(flow) = &deps.flow else {
+        return;
+    };
+    let mut record = base_flow_record(
+        connection_id,
+        decision,
+        identity,
+        origin,
+        method,
+        path,
+        original_model,
+        adapter_name,
+        bytes_to_upstream,
+    );
+    record.provider = provider.to_string();
+    record.model_source = model_source.to_string();
+    record.request_modified = request_modified || decision.request_modified;
+    record.fallback = decision.fallback.clone();
+    record.status = status;
+    record.streaming = streaming;
+    record.ttft_ms = ttft.map(|at| at.duration_since(started).as_millis() as u64);
+    record.first_event_ms = first_event.map(|at| at.duration_since(started).as_millis() as u64);
+    record.duration_ms = started.elapsed().as_millis() as u64;
+    record.bytes_to_client = bytes_to_client;
+    record.usage = usage;
+    record.outcome = outcome;
+    record.detail = detail.to_string();
+    record.request_body = request.body.clone();
+    record.request_content_type = request.content_type.clone();
+    record.request_body_truncated = request.truncated;
+    record.request_binary_omitted = request.binary_omitted;
+    record.dev = request.dev.clone();
+    record.response_content_type = normalized_mime(response_content_type.as_deref());
+    if let Some((resp_body, truncated)) = response_preview {
+        record.response_body = Some(resp_body);
+        record.response_body_truncated = truncated;
+    }
+    record.babel_tele = Some(babel_tele);
+    flow.record(record);
 }
 
 /// 请求侧载荷（body 收集后一次成形）：正文预览（storeBodies/devMode）+

@@ -2040,3 +2040,100 @@ async fn storage_endpoints_and_log_storage_limit_mb_work_end_to_end() {
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }
+
+#[tokio::test]
+async fn experimental_babeltele_defaults_off_persists_and_syncs_runtime() {
+    let running = boot("babeltele").await;
+    let settings_file = running.home.join("settings.json");
+
+    // 1. 默认全部关闭。
+    let get_resp = http_request(
+        running.port(),
+        "GET",
+        "/api/experimental/babeltele",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(get_resp.status, 200, "{}", get_resp.body);
+    let initial = get_resp.json();
+    assert_eq!(initial["agents"], json!({}));
+    assert!(initial["cache"]["capacity"].as_u64().unwrap() > 0);
+    assert!(running.runtime.0.babeltele.agents_map().is_empty());
+
+    // 2. 为单个 Agent 开启 Mode A (direct) 并持久化到 settings.json (0600)。
+    let patch_resp = http_request(
+        running.port(),
+        "PATCH",
+        "/api/experimental/babeltele",
+        Some(running.token()),
+        Some(&json!({"agent": "claude", "mode": "direct"}).to_string()),
+    )
+    .await;
+    assert_eq!(patch_resp.status, 200, "{}", patch_resp.body);
+    assert_eq!(patch_resp.json()["agents"], json!({"claude": "direct"}));
+    assert_eq!(file_mode(&settings_file), 0o600);
+    assert_eq!(
+        running
+            .runtime
+            .0
+            .babeltele
+            .agents_map()
+            .get("claude")
+            .copied(),
+        Some(qioqio_contract::BabelTeleMode::Direct)
+    );
+
+    // 3. /api/settings 回显同一 babelTeleAgents 映射，settings.json 持久化一致。
+    let settings_resp = http_request(
+        running.port(),
+        "GET",
+        "/api/settings",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(settings_resp.status, 200);
+    assert_eq!(
+        settings_resp.json()["babelTeleAgents"],
+        json!({"claude": "direct"})
+    );
+
+    // 4. 设回 off 后从活跃映射移除；PATCH /api/settings 也能同步运行时。
+    let off_resp = http_request(
+        running.port(),
+        "PATCH",
+        "/api/experimental/babeltele",
+        Some(running.token()),
+        Some(&json!({"agent": "claude", "mode": "off"}).to_string()),
+    )
+    .await;
+    assert_eq!(off_resp.status, 200);
+    assert_eq!(off_resp.json()["agents"], json!({}));
+
+    let batch_resp = http_request(
+        running.port(),
+        "PATCH",
+        "/api/settings",
+        Some(running.token()),
+        Some(&json!({"babelTeleAgents": {"claude": "decoder", "codex": "observe"}}).to_string()),
+    )
+    .await;
+    assert_eq!(batch_resp.status, 200, "{}", batch_resp.body);
+    assert_eq!(
+        batch_resp.json()["babelTeleAgents"],
+        json!({"claude": "decoder", "codex": "observe"})
+    );
+    let live = running.runtime.0.babeltele.agents_map();
+    assert_eq!(
+        live.get("claude").copied(),
+        Some(qioqio_contract::BabelTeleMode::Decoder)
+    );
+    assert_eq!(
+        live.get("codex").copied(),
+        Some(qioqio_contract::BabelTeleMode::Observe)
+    );
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}

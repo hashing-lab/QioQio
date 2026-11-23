@@ -5,11 +5,13 @@
 //! 由这里拼装（补 config 的 ports/launchAtLogin 与 ingress 视图）。
 //! 原子 0600 写走 [`crate::paths::write_private_atomic`]。
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use qioqio_contract::{
-    AppSettings, Appearance, CloseBehavior, DEFAULT_LOG_STORAGE_LIMIT_MB, IngressMode,
-    IngressState, PortsConfig,
+    AppSettings, Appearance, BabelTeleMode, CloseBehavior, DEFAULT_LOG_STORAGE_LIMIT_MB,
+    IngressMode, IngressState, PortsConfig,
 };
 
 use crate::error::Result;
@@ -59,6 +61,9 @@ pub struct SettingsDocument {
     pub https_inspection: bool,
     /// 各接入方式用户意图（canonical `IngressState[]`）。
     pub ingress: Vec<IngressState>,
+    /// 实验性 BabelTele 上下文优化按 Agent 配置（默认空 = 全部关闭）。
+    #[serde(default)]
+    pub babel_tele_agents: BTreeMap<String, BabelTeleMode>,
 }
 
 fn default_ingress() -> Vec<IngressState> {
@@ -109,6 +114,7 @@ impl Default for SettingsDocument {
             telemetry: false,
             https_inspection: true,
             ingress: default_ingress(),
+            babel_tele_agents: BTreeMap::new(),
         }
     }
 }
@@ -158,6 +164,7 @@ impl SettingsDocument {
             concurrency: self.concurrency,
             telemetry: self.telemetry,
             https_inspection: self.https_inspection,
+            babel_tele_agents: self.babel_tele_agents.clone(),
         }
     }
 
@@ -187,6 +194,19 @@ impl SettingsDocument {
         set!(concurrency);
         set!(telemetry);
         set!(https_inspection);
+        if let Some(agents) = &patch.babel_tele_agents {
+            let mut normalized = BTreeMap::new();
+            for (k, v) in agents {
+                let trimmed = k.trim();
+                if !trimmed.is_empty() && *v != BabelTeleMode::Off {
+                    normalized.insert(trimmed.to_string(), *v);
+                }
+            }
+            if self.babel_tele_agents != normalized {
+                self.babel_tele_agents = normalized;
+                changed = true;
+            }
+        }
         if let Some(ingress) = &patch.ingress {
             // 只接受合法 mode 词；重复 mode 拒绝（400 由调用方负责，这里保守跳过）。
             if ingress_valid(ingress) && self.ingress != *ingress {

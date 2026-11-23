@@ -1318,6 +1318,7 @@ mod tests {
             request_body_meta: None,
             response_body_meta: None,
             media_refs: vec![],
+            babel_tele: None,
         }
     }
 

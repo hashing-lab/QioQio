@@ -341,6 +341,15 @@ impl InspectedBody {
         }
     }
 
+    /// 内存请求体的只读字节切片（若未溢写磁盘）。
+    #[must_use]
+    pub fn memory_bytes(&self) -> Option<&Bytes> {
+        match self {
+            Self::Memory { bytes, .. } => Some(bytes),
+            Self::Spilled { .. } => None,
+        }
+    }
+
     /// 构造发往上游的流式 / 内存请求体，同时返回 `(body, out_len, model_rewritten)`。
     #[must_use]
     pub fn into_forward_body(self, rewrite_model: Option<&str>) -> (BoxBody, u64, bool) {

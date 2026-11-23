@@ -428,4 +428,15 @@ export const api = {
 
   gatewayTestRequest: (model?: string) =>
     apiRequest<GatewayTestRequestResult>("/api/gateway/test-request", { method: "POST", body: { model }, timeoutMs: 60_000 }),
+
+  /* 实验性 BabelTele 上下文优化（默认 Off） */
+
+  babelTele: (signal?: AbortSignal) =>
+    apiRequest<import("./schema").BabelTeleConfigSnapshot>("/api/experimental/babeltele", { signal }),
+
+  patchBabelTele: (patch: import("./schema").BabelTeleConfigPatch) =>
+    apiRequest<import("./schema").BabelTeleConfigSnapshot>("/api/experimental/babeltele", {
+      method: "PATCH",
+      body: patch,
+    }),
 };

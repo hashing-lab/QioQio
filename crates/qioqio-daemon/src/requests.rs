@@ -908,6 +908,11 @@ pub fn flow_to_request_log(record: &FlowRecord) -> RequestLog {
             })
         },
         media_refs: Vec::new(),
+        babel_tele: if is_tunnel {
+            None
+        } else {
+            record.babel_tele.clone()
+        },
     }
 }
 
