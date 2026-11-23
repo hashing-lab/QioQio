@@ -1113,6 +1113,34 @@ pub struct BabelTeleConfigPatch {
 }
 
 impl RequestLog {
+    /// 判断当前请求是否为模型调用请求（区别于 pre-TLS CONNECT 隧道、MCP、
+    /// 静态资源/遥测等普通非推理 HTTP 流量）。
+    #[must_use]
+    pub fn is_model_invocation(&self) -> bool {
+        if self.status == RequestStatus::Tunnel {
+            return false;
+        }
+        if self
+            .method
+            .as_deref()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("CONNECT"))
+        {
+            return false;
+        }
+        self.endpoint_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+            || self
+                .original_model
+                .as_deref()
+                .is_some_and(|m| !m.trim().is_empty())
+            || self
+                .actual_model
+                .as_deref()
+                .is_some_and(|m| !m.trim().is_empty())
+            || self.usage.is_some()
+    }
+
     /// 列表视图：剥掉重载荷（正文 + 开发模式字段），只留元数据。
     /// 完整记录走 `GET /api/requests/{id}`。
     #[must_use]
@@ -1189,6 +1217,8 @@ pub struct RequestsQuery {
     pub status: Option<RequestStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modified_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q: Option<String>,
 }

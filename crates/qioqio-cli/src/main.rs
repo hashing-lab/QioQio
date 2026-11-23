@@ -322,6 +322,7 @@ fn requests_command(args: &[String], client: &ControlClient) -> Result<(), CliEr
                 index += 1;
             }
             "--modified-only" => query.push("modifiedOnly=true".to_string()),
+            "--model-only" => query.push("modelOnly=true".to_string()),
             other => return Err(CliError::Usage(format!("unknown requests flag {other}"))),
         }
         index += 1;
@@ -535,7 +536,7 @@ fn print_help() {
     println!("          [--ingress-mode mode]");
     println!("观测:");
     println!("  requests [--limit N] [--status S] [--q Q] [--endpoint-id ID]");
-    println!("           [--agent-id ID] [--since-id ID] [--modified-only]");
+    println!("           [--agent-id ID] [--since-id ID] [--modified-only] [--model-only]");
     println!("  requests get <id>         单条完整记录（正文 + 开发模式字段）");
     println!("  usage [--group-by model|agent|endpoint|provider] [--from MS] [--to MS]");
     println!("  providers                 GET /api/providers（无 key）");

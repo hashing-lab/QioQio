@@ -474,6 +474,7 @@ export type RequestsQuery = {
   endpointId?: string;
   status?: ReqStatus;
   modifiedOnly?: boolean;
+  modelOnly?: boolean;
   q?: string;
 };
 

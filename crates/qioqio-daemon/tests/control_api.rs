@@ -1637,6 +1637,19 @@ async fn tunnel_connect_surfaces_in_requests_and_skips_usage() {
     assert_eq!(body["requests"].as_array().unwrap().len(), 1);
     assert_eq!(body["requests"][0]["status"], "tunnel");
 
+    // modelOnly=true 过滤非模型调用流量（CONNECT 隧道不返回）。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/requests?limit=10&modelOnly=true",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["requests"].as_array().unwrap().len(), 0);
+
     // /api/usage：隧道行不产生桶、不计 requests。
     let response = http_request(
         running.port(),

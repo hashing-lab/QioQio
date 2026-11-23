@@ -252,6 +252,7 @@ impl RequestStore {
         endpoint_id: Option<&str>,
         status: Option<RequestStatus>,
         modified_only: bool,
+        model_only: bool,
         q: Option<&str>,
     ) -> (Vec<RequestLog>, Option<String>) {
         let since_seq = since_id.and_then(parse_request_id);
@@ -280,6 +281,9 @@ impl RequestStore {
                 return false;
             }
             if modified_only && !log.request_modified {
+                return false;
+            }
+            if model_only && !log.is_model_invocation() {
                 return false;
             }
             if let Some(needle) = &needle {
@@ -1236,22 +1240,149 @@ mod tests {
             bridge.record(record);
         }
         assert_eq!(store.len(), 5);
-        let (page, next) = store.query(2, None, None, None, None, false, None);
+        let (page, next) = store.query(2, None, None, None, None, false, false, None);
         assert_eq!(page.len(), 2);
         assert!(next.is_some(), "有更旧记录时给出 next_since_id");
         let oldest_in_page = next.as_deref().unwrap();
-        let (older, next2) = store.query(2, Some(oldest_in_page), None, None, None, false, None);
+        let (older, next2) = store.query(
+            2,
+            Some(oldest_in_page),
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+        );
         assert_eq!(older.len(), 2);
         assert!(older[0].ts <= page[1].ts || older[0].id < page[1].id);
         assert!(next2.is_some());
         // q 过滤。
-        let (hits, _) = store.query(10, None, None, None, None, false, Some("host-3"));
+        let (hits, _) = store.query(10, None, None, None, None, false, false, Some("host-3"));
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].host, "host-3.example.com");
         // 单条。
         let by_id = store.get(&page[0].id).unwrap();
         assert_eq!(by_id.id, page[0].id);
         assert!(store.get("req-99999").is_none());
+    }
+
+    #[test]
+    fn is_model_invocation_classifies_traffic() {
+        let model_req = flow_to_request_log(&sample_record());
+        assert!(model_req.is_model_invocation());
+
+        // 失败的模型调用仍属于模型调用（有 endpoint / original_model）。
+        let mut failed_model = flow_to_request_log(&sample_record());
+        failed_model.status = RequestStatus::Error;
+        failed_model.actual_model = None;
+        failed_model.usage = None;
+        assert!(failed_model.is_model_invocation());
+
+        // 仅命中推理端点的模型调用（例如 Gemini passthrough / WebSocket）。
+        let mut endpoint_only = flow_to_request_log(&sample_record());
+        endpoint_only.original_model = None;
+        endpoint_only.actual_model = None;
+        endpoint_only.usage = None;
+        endpoint_only.endpoint_id = Some("gemini-generate".into());
+        assert!(endpoint_only.is_model_invocation());
+
+        // pre-TLS CONNECT 隧道即便是已知 LLM host（带 endpoint_id）也不算模型调用。
+        let mut tunnel = flow_to_request_log(&FlowRecord {
+            connection_id: "conn-tun".into(),
+            listener: "frontend",
+            kind: qioqio_contract::FlowKind::Tunnel,
+            endpoint_id: "anthropic-messages".into(),
+            decision: "passthrough".into(),
+            method: "CONNECT".into(),
+            host: "api.anthropic.com".into(),
+            port: 443,
+            status: 200,
+            duration_ms: 50,
+            outcome: FlowOutcome::Completed,
+            ..FlowRecord::default()
+        });
+        assert!(!tunnel.is_model_invocation());
+        tunnel.status = RequestStatus::Ok;
+        assert!(
+            !tunnel.is_model_invocation(),
+            "CONNECT 方法也不应视为模型调用"
+        );
+
+        // 普通非推理 HTTP 流量（如 MCP 工具请求、遥测等）。
+        let mcp_http = flow_to_request_log(&FlowRecord {
+            connection_id: "conn-mcp".into(),
+            listener: "mitm",
+            kind: qioqio_contract::FlowKind::Http,
+            decision: "passthrough".into(),
+            method: "POST".into(),
+            host: "open.bigmodel.cn".into(),
+            port: 443,
+            path: "/api/mcp/web_reader/mcp".into(),
+            status: 200,
+            duration_ms: 40,
+            outcome: FlowOutcome::Completed,
+            ..FlowRecord::default()
+        });
+        assert!(!mcp_http.is_model_invocation());
+    }
+
+    #[test]
+    fn store_query_model_only_filters_and_paginates() {
+        let store = std::sync::Arc::new(RequestStore::new());
+        let bus = std::sync::Arc::new(crate::events::EventBus::default());
+        let bridge = FlowBridge::new(std::sync::Arc::clone(&store), bus);
+
+        for i in 0..3 {
+            let mut model_rec = sample_record();
+            model_rec.host = format!("model-{i}.example.com");
+            bridge.record(model_rec);
+
+            bridge.record(FlowRecord {
+                connection_id: format!("conn-mcp-{i}"),
+                listener: "mitm",
+                kind: qioqio_contract::FlowKind::Http,
+                decision: "passthrough".into(),
+                method: "POST".into(),
+                host: "open.bigmodel.cn".into(),
+                port: 443,
+                path: "/api/mcp/zread/mcp".into(),
+                status: 200,
+                duration_ms: 10,
+                outcome: FlowOutcome::Completed,
+                ..FlowRecord::default()
+            });
+
+            bridge.record(FlowRecord {
+                connection_id: format!("conn-tun-{i}"),
+                listener: "frontend",
+                kind: qioqio_contract::FlowKind::Tunnel,
+                decision: "passthrough".into(),
+                method: "CONNECT".into(),
+                host: "mcp.figma.com".into(),
+                port: 443,
+                status: 200,
+                duration_ms: 10,
+                outcome: FlowOutcome::Completed,
+                ..FlowRecord::default()
+            });
+        }
+
+        assert_eq!(store.len(), 9);
+        let (all_rows, _) = store.query(20, None, None, None, None, false, false, None);
+        assert_eq!(all_rows.len(), 9);
+
+        // model_only=true 下分页应跳过穿插的非模型流量，精准返回模型调用记录。
+        let (page1, next1) = store.query(2, None, None, None, None, false, true, None);
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].host, "model-2.example.com");
+        assert_eq!(page1[1].host, "model-1.example.com");
+        assert!(next1.is_some());
+
+        let (page2, next2) = store.query(2, next1.as_deref(), None, None, None, false, true, None);
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].host, "model-0.example.com");
+        assert!(next2.is_none());
     }
 
     #[test]

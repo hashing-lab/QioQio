@@ -2660,6 +2660,11 @@ fn requests(
         .find(|(key, _)| key == "modifiedOnly")
         .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(false);
+    let model_only = params
+        .iter()
+        .find(|(key, _)| key == "modelOnly")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(false);
     let q = param_str(&params, "q");
     let (logs, next_since_id) = rt.requests.query(
         limit,
@@ -2668,6 +2673,7 @@ fn requests(
         endpoint_id.as_deref(),
         status,
         modified_only,
+        model_only,
         q.as_deref(),
     );
     // 列表只给元数据：正文与开发模式字段（devMode 下正文不截断）只在

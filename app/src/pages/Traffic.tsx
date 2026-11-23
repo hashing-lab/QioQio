@@ -49,6 +49,15 @@ export function Traffic() {
 
 const col = createColumnHelper<RequestLog>();
 
+/** 判断是否属于模型调用请求（与服务端 RequestLog::is_model_invocation 保持一致）。 */
+function isModelInvocationRequest(r: RequestLog): boolean {
+  if (r.status === "tunnel") return false;
+  if (r.method?.trim().toUpperCase() === "CONNECT") return false;
+  return Boolean(
+    r.endpointId?.trim() || r.originalModel?.trim() || r.actualModel?.trim() || r.usage,
+  );
+}
+
 /**
  * 请求记录（08_STAGE_7 C）：筛选/搜索/仅改写走服务端查询（GET /api/requests），
  * 分页用 sinceId 游标；模型/Provider 过滤为已加载行上的二级过滤（契约查询参数
@@ -72,6 +81,7 @@ function RequestsTab() {
   const [provider, setProvider] = React.useState("all");
   const [status, setStatus] = React.useState("all");
   const [rewrittenOnly, setRewrittenOnly] = React.useState(false);
+  const [showNonModel, setShowNonModel] = React.useState(false);
   const [sorting, setSorting] = React.useState<SortingState>([]);
   const [rows, setRows] = React.useState<RequestLog[]>([]);
   const [nextSinceId, setNextSinceId] = React.useState<string | undefined>();
@@ -108,6 +118,7 @@ function RequestsTab() {
             agentId: app === "all" ? undefined : app,
             status: status === "all" ? undefined : (status as RequestLog["status"]),
             modifiedOnly: rewrittenOnly || undefined,
+            modelOnly: showNonModel ? undefined : true,
             q: queryQ || undefined,
           },
           ac.signal,
@@ -123,14 +134,14 @@ function RequestsTab() {
         setAppending(false);
       }
     },
-    [app, status, rewrittenOnly, queryQ, nextSinceId],
+    [app, status, rewrittenOnly, showNonModel, queryQ, nextSinceId],
   );
 
   // 筛选变化 → 重查；后台有新请求（requestsVersion）且未暂停 → 自动重查。
   React.useEffect(() => {
     void load("reset");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [app, status, rewrittenOnly, queryQ]);
+  }, [app, status, rewrittenOnly, showNonModel, queryQ]);
   React.useEffect(() => {
     if (pausedAt) return; // 「暂停实时」：冻结结果集
     if (!version) return; // 挂载时首个 effect 已做初始加载
@@ -138,20 +149,25 @@ function RequestsTab() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [version]);
 
+  // 隐藏非模型请求时的前端兜底过滤（兼容未支持 modelOnly 参数的旧版 daemon）。
+  const baseRows = React.useMemo(
+    () => (showNonModel ? rows : rows.filter(isModelInvocationRequest)),
+    [rows, showNonModel],
+  );
   // 模型 / Provider 为结果集内二级过滤（服务端查询参数不含这两个维度）。
   const data = React.useMemo(
     () =>
-      rows.filter(
+      baseRows.filter(
         (r) =>
           (model === "all" || r.originalModel === model || r.actualModel === model) &&
           (provider === "all" || r.provider === provider),
       ),
-    [rows, model, provider],
+    [baseRows, model, provider],
   );
   const seenModels = Array.from(
-    new Set(rows.flatMap((r) => [r.originalModel, r.actualModel]).filter(Boolean) as string[]),
+    new Set(baseRows.flatMap((r) => [r.originalModel, r.actualModel]).filter(Boolean) as string[]),
   ).sort();
-  const seenProviders = Array.from(new Set(rows.map((r) => r.provider)));
+  const seenProviders = Array.from(new Set(baseRows.map((r) => r.provider).filter(Boolean)));
   const appIds = Array.from(new Set([...agents.map((a) => a.id), "unknown"]));
 
   const columns = React.useMemo(
@@ -302,6 +318,15 @@ function RequestsTab() {
           />
           仅改写过的
         </label>
+        <label className="flex items-center gap-1.5 text-[12px] text-fg-2">
+          <Switch
+            size="sm"
+            checked={showNonModel}
+            onChange={setShowNonModel}
+            label="显示非模型调用请求"
+          />
+          显示非模型调用请求
+        </label>
         <div className="ml-auto flex items-center gap-2">
           <span className="text-[11.5px] text-fg-3 tabular">
             {data.length} 条
@@ -371,7 +396,11 @@ function RequestsTab() {
           </div>
         )}
         {!loading && !error && data.length === 0 && (
-          <div className="py-12 text-center text-[12px] text-fg-3">没有符合筛选条件的请求</div>
+          <div className="py-12 text-center text-[12px] text-fg-3">
+            {showNonModel
+              ? "没有符合筛选条件的请求"
+              : "没有符合筛选条件的模型调用请求（开启「显示非模型调用请求」可查看其余流量）"}
+          </div>
         )}
         {nextSinceId && data.length > 0 && (
           <div className="flex items-center justify-center gap-2 border-t border-line py-2">
@@ -382,7 +411,7 @@ function RequestsTab() {
         )}
       </div>
       <p className="mt-1.5 text-[11px] text-fg-3">
-        查询由后台服务执行（应用 / 状态 / 仅改写 / 搜索为服务端过滤）；模型与 Provider
+        查询由后台服务执行（应用 / 状态 / 仅改写 / 非模型请求筛选 / 搜索为服务端过滤）；模型与 Provider
         筛选作用于当前已加载的结果集。
       </p>
     </div>
