@@ -378,6 +378,12 @@ export const api = {
   patchModelCatalog: (models: Model[]) =>
     apiRequest<{ models: Model[] }>("/api/models/catalog", { method: "PATCH", body: { models } }),
 
+  upsertModelCatalog: (model: Model) =>
+    apiRequest<{ model: Model }>("/api/models/catalog", { method: "POST", body: model }),
+
+  deleteModelCatalog: (id: string) =>
+    apiRequest<{ ok: true }>(`/api/models/catalog/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
   providers: (signal?: AbortSignal) => apiRequest<{ providers: Provider[] }>("/api/providers", { signal }),
 
   createProvider: (provider: Provider) => apiRequest<Provider>("/api/providers", { method: "POST", body: provider }),
@@ -385,8 +391,11 @@ export const api = {
   patchProvider: (id: string, patch: Partial<Provider>) =>
     apiRequest<Provider>(`/api/providers/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
 
-  deleteProvider: (id: string) =>
-    apiRequest<{ ok: true }>(`/api/providers/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  deleteProvider: (id: string, force?: boolean) =>
+    apiRequest<{ ok: true }>(
+      `/api/providers/${encodeURIComponent(id)}${force ? "?force=true" : ""}`,
+      { method: "DELETE" },
+    ),
 
   /** Key 写入 macOS Keychain；204；不回显、不落盘、不进日志。 */
   putProviderKey: (id: string, key: string) =>
@@ -397,6 +406,70 @@ export const api = {
 
   testProvider: (id: string, model?: string) =>
     apiRequest<ProviderTestResult>(`/api/providers/${encodeURIComponent(id)}/test`, { method: "POST", body: { model }, timeoutMs: 30_000 }),
+
+  discoverProviderModels: (id: string) =>
+    apiRequest<ProviderTestResult>(`/api/providers/${encodeURIComponent(id)}/discover-models`, { method: "POST", body: {}, timeoutMs: 30_000 }),
+
+  /* §3.8.1 Official Subscriptions (OAuth PKCE / Device Auth) */
+
+  subscriptions: (signal?: AbortSignal) =>
+    apiRequest<{ subscriptions: import("./schema").SubscriptionAccount[] }>("/api/subscriptions", { signal }),
+
+  createSubscription: (body: {
+    providerId: string;
+    label: string;
+    authMethod: import("./schema").SubscriptionAuthMethod;
+    oauthAuthorizeUrl?: string;
+    oauthTokenUrl?: string;
+    deviceAuthUrl?: string;
+    clientId?: string;
+    scopes?: string[];
+    availableModels?: string[];
+  }) =>
+    apiRequest<{ subscription: import("./schema").SubscriptionAccount }>("/api/subscriptions", {
+      method: "POST",
+      body,
+    }),
+
+  patchSubscription: (
+    id: string,
+    patch: { label?: string; availableModels?: string[]; planType?: string; accountIdentity?: string },
+  ) =>
+    apiRequest<{ subscription: import("./schema").SubscriptionAccount }>(
+      `/api/subscriptions/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: patch },
+    ),
+
+  deleteSubscription: (id: string) =>
+    apiRequest<{ ok: true }>(`/api/subscriptions/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  startSubscriptionAuth: (id: string) =>
+    apiRequest<import("./schema").DeviceAuthStartResponse>(
+      `/api/subscriptions/${encodeURIComponent(id)}/auth/start`,
+      { method: "POST", body: {}, timeoutMs: 30_000 },
+    ),
+
+  completeSubscriptionAuth: (
+    id: string,
+    body: {
+      state?: string;
+      code?: string;
+      redirectUri?: string;
+      deviceCode?: string;
+      accountIdentity?: string;
+      planType?: string;
+    },
+  ) =>
+    apiRequest<{ subscription: import("./schema").SubscriptionAccount }>(
+      `/api/subscriptions/${encodeURIComponent(id)}/auth/complete`,
+      { method: "POST", body, timeoutMs: 30_000 },
+    ),
+
+  refreshSubscription: (id: string) =>
+    apiRequest<{ subscription: import("./schema").SubscriptionAccount }>(
+      `/api/subscriptions/${encodeURIComponent(id)}/refresh`,
+      { method: "POST", body: {}, timeoutMs: 30_000 },
+    ),
 
   /* §3.9 Requests / Usage */
 

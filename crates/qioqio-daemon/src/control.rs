@@ -382,6 +382,19 @@ fn respond_with(
     builder.body(full_body(bytes)).unwrap()
 }
 
+fn no_content_response(cors: Option<Vec<(&'static str, String)>>) -> Response<BoxBody> {
+    let mut builder = Response::builder().status(StatusCode::NO_CONTENT).header(
+        qioqio_contract::CONTRACT_HEADER,
+        qioqio_contract::CONTRACT_HEADER_VALUE,
+    );
+    if let Some(cors) = cors {
+        for (name, value) in cors {
+            builder = builder.header(name, value);
+        }
+    }
+    builder.body(full_body(Bytes::new())).unwrap()
+}
+
 fn not_implemented(detail: &str, cors: Option<Vec<(&'static str, String)>>) -> Response<BoxBody> {
     error_response(
         StatusCode::NOT_IMPLEMENTED,
@@ -439,20 +452,6 @@ fn known_unimplemented(method: &Method, path: &str) -> Option<&'static str> {
         | (&Method::DELETE, ["rules", _])
         | (&Method::POST, ["rules", "reorder"]) => {
             Some("rule CRUD is planned with the policy registry wiring")
-        }
-        (&Method::GET, ["models"])
-        | (&Method::PUT, ["models"])
-        | (&Method::GET, ["models", "catalog"])
-        | (&Method::PATCH, ["models", "catalog"]) => {
-            Some("model catalog CRUD is planned with the policy registry wiring")
-        }
-        (&Method::POST, ["providers"])
-        | (&Method::PATCH, ["providers", _])
-        | (&Method::DELETE, ["providers", _])
-        | (&Method::PUT, ["providers", _, "key"])
-        | (&Method::DELETE, ["providers", _, "key"])
-        | (&Method::POST, ["providers", _, "test"]) => {
-            Some("provider CRUD / key management is planned with the Keychain wiring")
         }
         (&Method::POST, ["onboarding", "env-check" | "backup" | "provider"])
         | (&Method::POST, ["gateway", "test-request"]) => {
@@ -590,6 +589,48 @@ async fn route(
             json!({"providers": provider_views(rt)}),
             cors,
         ),
+        (&Method::POST, ["providers"]) => create_provider_handler(rt, body, cors),
+        (&Method::PATCH, ["providers", id]) => patch_provider_handler(rt, id, body, cors),
+        (&Method::DELETE, ["providers", id]) => delete_provider_handler(rt, id, query, cors),
+        (&Method::PUT, ["providers", id, "key"]) => put_provider_key_handler(rt, id, body, cors),
+        (&Method::DELETE, ["providers", id, "key"]) => delete_provider_key_handler(rt, id, cors),
+        (&Method::POST, ["providers", id, "test"]) => test_provider_handler(rt, id, cors).await,
+        (&Method::POST, ["providers", id, "discover-models"]) => {
+            test_provider_handler(rt, id, cors).await
+        }
+        (&Method::GET, ["models"]) => json_response(
+            StatusCode::OK,
+            rt.models.selection_snapshot(),
+            cors,
+        ),
+        (&Method::PUT, ["models"]) => put_models_selection_handler(rt, body, cors),
+        (&Method::GET, ["models", "catalog"]) => json_response(
+            StatusCode::OK,
+            json!({ "models": rt.models.list_catalog() }),
+            cors,
+        ),
+        (&Method::PATCH, ["models", "catalog"]) => patch_models_catalog_handler(rt, body, cors),
+        (&Method::POST, ["models", "catalog"]) => upsert_model_catalog_handler(rt, body, cors),
+        (&Method::DELETE, ["models", "catalog", id]) => {
+            delete_model_catalog_handler(rt, id, cors)
+        }
+        (&Method::GET, ["subscriptions"]) => json_response(
+            StatusCode::OK,
+            json!({ "subscriptions": rt.subscriptions.list(unix_seconds()) }),
+            cors,
+        ),
+        (&Method::POST, ["subscriptions"]) => create_subscription_handler(rt, body, cors),
+        (&Method::PATCH, ["subscriptions", id]) => patch_subscription_handler(rt, id, body, cors),
+        (&Method::DELETE, ["subscriptions", id]) => delete_subscription_handler(rt, id, cors),
+        (&Method::POST, ["subscriptions", id, "auth", "start"]) => {
+            start_subscription_auth_handler(rt, id, cors).await
+        }
+        (&Method::POST, ["subscriptions", id, "auth", "complete"]) => {
+            complete_subscription_auth_handler(rt, id, body, cors).await
+        }
+        (&Method::POST, ["subscriptions", id, "refresh"]) => {
+            refresh_subscription_handler(rt, id, cors).await
+        }
         (&Method::GET, ["ingress"]) => json_response(
             StatusCode::OK,
             json!({"ingress": rt.settings.read().await.ingress}),
@@ -3534,6 +3575,633 @@ fn launch_stop(
         serde_json::to_value(session).unwrap_or_default(),
         cors,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Stage 03：Provider / Keychain / Model Catalog / Official Subscriptions
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateProviderReq {
+    id: String,
+    #[serde(default)]
+    name: String,
+    base_url: String,
+    #[serde(default = "default_provider_protocol")]
+    protocol: qioqio_contract::ProviderProtocol,
+    #[serde(default)]
+    hosts: Vec<String>,
+    #[serde(default)]
+    local: bool,
+    #[serde(default = "default_provider_enabled")]
+    enabled: bool,
+    #[serde(default)]
+    price: Option<(f64, f64)>,
+    #[serde(default)]
+    auth_type: Option<String>,
+    #[serde(default)]
+    config_source: Option<String>,
+}
+
+fn default_provider_protocol() -> qioqio_contract::ProviderProtocol {
+    qioqio_contract::ProviderProtocol::OpenaiCompat
+}
+
+fn default_provider_enabled() -> bool {
+    true
+}
+
+fn has_inline_secret_fields(body: &Value) -> bool {
+    ["key", "apiKey", "accessToken", "refreshToken"]
+        .iter()
+        .any(|k| body.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+fn api_family_for_protocol(protocol: qioqio_contract::ProviderProtocol) -> &'static str {
+    match protocol {
+        qioqio_contract::ProviderProtocol::OpenaiCompat
+        | qioqio_contract::ProviderProtocol::OpenaiChat
+        | qioqio_contract::ProviderProtocol::OpenaiResponses => "openai",
+        qioqio_contract::ProviderProtocol::Anthropic => "anthropic",
+        qioqio_contract::ProviderProtocol::Gemini => "gemini",
+    }
+}
+
+fn create_provider_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    if has_inline_secret_fields(&body) {
+        return bad_request(
+            "secret material must not be submitted here; use PUT /api/providers/{id}/key",
+            cors,
+        );
+    }
+    let req: CreateProviderReq = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(err) => return bad_request(&format!("invalid provider payload: {err}"), cors),
+    };
+    let meta = qioqio_policy::providers::ProviderMeta {
+        id: req.id,
+        name: req.name,
+        base_url: req.base_url,
+        protocol: req.protocol,
+        hosts: req.hosts,
+        enabled: req.enabled,
+        local: req.local,
+        price: req.price,
+        auth_type: req.auth_type,
+        config_source: req.config_source,
+        ..qioqio_policy::providers::ProviderMeta::default()
+    };
+    let now_ms = crate::events::now_unix_ms() as f64;
+    match crate::providers::create_provider(
+        meta,
+        &rt.plane,
+        &rt.paths.providers_file(),
+        now_ms,
+    ) {
+        Ok(created) => {
+            let view = rt
+                .plane
+                .providers()
+                .map(|reg| serde_json::to_value(reg.to_contract(&created)).unwrap_or_default())
+                .unwrap_or_default();
+            rt.bus.publish(
+                "provider.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "providerId": created.id, "action": "created" }),
+            );
+            json_response(StatusCode::CREATED, view, cors)
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn patch_provider_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    if has_inline_secret_fields(&body) {
+        return bad_request(
+            "secret material must be updated via PUT /api/providers/{id}/key",
+            cors,
+        );
+    }
+    let patch: crate::providers::ProviderPatchInput = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(err) => return bad_request(&format!("invalid provider patch: {err}"), cors),
+    };
+    let now_ms = crate::events::now_unix_ms() as f64;
+    match crate::providers::patch_provider(
+        &id,
+        patch,
+        &rt.plane,
+        &rt.paths.providers_file(),
+        now_ms,
+    ) {
+        Ok(Some(updated)) => {
+            let view = rt
+                .plane
+                .providers()
+                .map(|reg| serde_json::to_value(reg.to_contract(&updated)).unwrap_or_default())
+                .unwrap_or_default();
+            rt.bus.publish(
+                "provider.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "providerId": id, "action": "updated" }),
+            );
+            json_response(StatusCode::OK, view, cors)
+        }
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("provider '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn delete_provider_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    query: Option<&str>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let params = query_params(query);
+    let force = param_str(&params, "force").is_some_and(|v| v == "true" || v == "1");
+    match crate::providers::delete_provider(
+        &id,
+        force,
+        &rt.plane,
+        &rt.key_store,
+        &rt.paths.providers_file(),
+        &rt.paths.rules_file(),
+    ) {
+        Ok(()) => {
+            rt.bus.publish(
+                "provider.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "providerId": id, "action": "deleted", "force": force }),
+            );
+            json_response(StatusCode::OK, json!({ "ok": true, "id": id }), cors)
+        }
+        Err(crate::providers::ProviderDeleteError::NotFound) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("provider '{id}' not found")),
+            cors,
+        ),
+        Err(crate::providers::ProviderDeleteError::InUse(rule_ids)) => error_response(
+            StatusCode::CONFLICT,
+            &ApiError::new("provider_in_use").with_detail(format!(
+                "provider '{id}' is referenced by routing rules ({}); pass ?force=true to migrate or degrade them",
+                rule_ids.join(", ")
+            )),
+            cors,
+        ),
+        Err(crate::providers::ProviderDeleteError::Storage(detail)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        ),
+    }
+}
+
+fn put_provider_key_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    if !rt
+        .plane
+        .providers()
+        .is_some_and(|reg| reg.get(&id).is_some())
+    {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("provider '{id}' not found")),
+            cors,
+        );
+    }
+    let Some(raw_key) = body
+        .as_ref()
+        .and_then(|v| v.get("key"))
+        .and_then(Value::as_str)
+    else {
+        return bad_request("missing 'key' string in request body", cors);
+    };
+    if let Err(detail) = rt.key_store.set_key(&id, raw_key, unix_seconds()) {
+        return bad_request(&detail, cors);
+    }
+    rt.bus.publish(
+        "provider.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "providerId": id, "keyStored": true }),
+    );
+    no_content_response(cors)
+}
+
+fn delete_provider_key_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    if !rt
+        .plane
+        .providers()
+        .is_some_and(|reg| reg.get(&id).is_some())
+    {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("provider '{id}' not found")),
+            cors,
+        );
+    }
+    if let Err(detail) = rt.key_store.delete_key(&id) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        );
+    }
+    rt.bus.publish(
+        "provider.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "providerId": id, "keyStored": false }),
+    );
+    no_content_response(cors)
+}
+
+async fn test_provider_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let Some(meta) = rt.plane.providers().and_then(|reg| reg.get(&id).cloned()) else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("provider '{id}' not found")),
+            cors,
+        );
+    };
+    match crate::providers::probe_provider(
+        &id,
+        &rt.plane,
+        &rt.key_store,
+        &rt.paths.providers_file(),
+    )
+    .await
+    {
+        Ok(result) => {
+            if let Some(ref discovered) = result.discovered_models
+                && !discovered.is_empty()
+            {
+                rt.models.merge_discovered(
+                    &id,
+                    api_family_for_protocol(meta.protocol),
+                    discovered,
+                );
+            }
+            rt.bus.publish(
+                "provider.tested",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({
+                    "providerId": id,
+                    "ok": result.ok,
+                    "discoveredCount": result.discovered_models.as_ref().map_or(0, Vec::len),
+                }),
+            );
+            json_response(
+                StatusCode::OK,
+                serde_json::to_value(result).unwrap_or_default(),
+                cors,
+            )
+        }
+        Err(detail) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        ),
+    }
+}
+
+fn put_models_selection_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    match rt.models.put_selection(&body, &rt.llm) {
+        Ok(snapshot) => {
+            rt.bus.publish(
+                "models.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "kind": "selection" }),
+            );
+            json_response(StatusCode::OK, snapshot, cors)
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn patch_models_catalog_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let models_val = if body.is_array() {
+        body
+    } else if let Some(arr) = body.get("models") {
+        arr.clone()
+    } else {
+        return bad_request("expected 'models' array in request body", cors);
+    };
+    let parsed: Vec<qioqio_contract::Model> = match serde_json::from_value(models_val) {
+        Ok(list) => list,
+        Err(err) => return bad_request(&format!("invalid model catalog entries: {err}"), cors),
+    };
+    match rt.models.replace_catalog(parsed) {
+        Ok(models) => {
+            rt.bus.publish(
+                "models.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "kind": "catalog", "count": models.len() }),
+            );
+            json_response(StatusCode::OK, json!({ "models": models }), cors)
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn upsert_model_catalog_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let payload = body.get("model").cloned().unwrap_or(body);
+    let model: qioqio_contract::Model = match serde_json::from_value(payload) {
+        Ok(m) => m,
+        Err(err) => return bad_request(&format!("invalid model entry: {err}"), cors),
+    };
+    match rt.models.upsert_model(model) {
+        Ok(saved) => {
+            rt.bus.publish(
+                "models.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "kind": "upsert", "modelId": saved.id }),
+            );
+            json_response(StatusCode::CREATED, json!({ "model": saved }), cors)
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn delete_model_catalog_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    match rt.models.delete_model(&id) {
+        Ok(true) => {
+            rt.bus.publish(
+                "models.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "kind": "delete", "modelId": id }),
+            );
+            json_response(StatusCode::OK, json!({ "ok": true, "id": id }), cors)
+        }
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("model '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        ),
+    }
+}
+
+fn create_subscription_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    if has_inline_secret_fields(&body) {
+        return bad_request(
+            "raw tokens must not be supplied when creating a subscription",
+            cors,
+        );
+    }
+    let input: crate::subscriptions::CreateSubscriptionInput = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(err) => return bad_request(&format!("invalid subscription payload: {err}"), cors),
+    };
+    match rt
+        .subscriptions
+        .create(input, crate::events::now_unix_ms() as f64)
+    {
+        Ok(acc) => {
+            rt.bus.publish(
+                "subscription.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "subscriptionId": acc.id, "action": "created" }),
+            );
+            json_response(StatusCode::CREATED, json!({ "subscription": acc }), cors)
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn patch_subscription_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    if has_inline_secret_fields(&body) {
+        return bad_request("raw tokens cannot be patched", cors);
+    }
+    let patch: crate::subscriptions::PatchSubscriptionInput = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(err) => return bad_request(&format!("invalid subscription patch: {err}"), cors),
+    };
+    match rt
+        .subscriptions
+        .patch(&id, patch, crate::events::now_unix_ms() as f64)
+    {
+        Ok(Some(acc)) => json_response(StatusCode::OK, json!({ "subscription": acc }), cors),
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("subscription '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn delete_subscription_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    match rt.subscriptions.delete(&id) {
+        Ok(true) => {
+            rt.bus.publish(
+                "subscription.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "subscriptionId": id, "action": "deleted" }),
+            );
+            json_response(StatusCode::OK, json!({ "ok": true, "id": id }), cors)
+        }
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("subscription '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        ),
+    }
+}
+
+async fn start_subscription_auth_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    match rt.subscriptions.start_auth(&id, unix_seconds()).await {
+        Ok(resp) => json_response(
+            StatusCode::OK,
+            serde_json::to_value(resp).unwrap_or_default(),
+            cors,
+        ),
+        Err(detail) if detail.contains("not found") => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(detail),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+async fn complete_subscription_auth_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    if let Some(ref val) = body
+        && has_inline_secret_fields(val)
+    {
+        return bad_request(
+            "direct token injection is forbidden; supply OAuth authorization code or deviceCode for official token exchange",
+            cors,
+        );
+    }
+    let input: crate::subscriptions::CompleteAuthInput = match body {
+        Some(val) => match serde_json::from_value(val) {
+            Ok(parsed) => parsed,
+            Err(err) => return bad_request(&format!("invalid auth complete payload: {err}"), cors),
+        },
+        None => crate::subscriptions::CompleteAuthInput::default(),
+    };
+    match rt
+        .subscriptions
+        .complete_auth(&id, input, unix_seconds())
+        .await
+    {
+        Ok(acc) => {
+            rt.bus.publish(
+                "subscription.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "subscriptionId": acc.id, "action": "authenticated" }),
+            );
+            json_response(StatusCode::OK, json!({ "subscription": acc }), cors)
+        }
+        Err(detail) if detail.contains("not found") => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(detail),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+async fn refresh_subscription_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    match rt.subscriptions.refresh(&id, unix_seconds()).await {
+        Ok(acc) => {
+            rt.bus.publish(
+                "subscription.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "subscriptionId": acc.id, "action": "refreshed" }),
+            );
+            json_response(StatusCode::OK, json!({ "subscription": acc }), cors)
+        }
+        Err(detail) if detail.contains("not found") => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(detail),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
 }
 
 // ---------------------------------------------------------------------------

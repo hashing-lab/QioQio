@@ -61,6 +61,7 @@ fn provider_registry(base_url: &str) -> ProviderRegistry {
             enabled: true,
             local: false,
             health: ProviderHealth::Ok,
+            ..ProviderMeta::default()
         })
         .unwrap();
     registry
@@ -820,6 +821,7 @@ async fn spawn_route_eco_with_config(
                 enabled: true,
                 local: false,
                 health: ProviderHealth::Ok,
+                ..ProviderMeta::default()
             })
             .unwrap();
         registry
@@ -1032,6 +1034,7 @@ async fn llm_fallback_resolved_only_before_submission() {
             enabled: true,
             local: false,
             health: ProviderHealth::Down,
+            ..ProviderMeta::default()
         })
         .unwrap();
     providers
@@ -1044,6 +1047,7 @@ async fn llm_fallback_resolved_only_before_submission() {
             enabled: true,
             local: false,
             health: ProviderHealth::Ok,
+            ..ProviderMeta::default()
         })
         .unwrap();
     let mut rules = OrderedRuleStore::new();
@@ -1125,6 +1129,7 @@ async fn llm_unknown_provider_degrades_to_keep() {
             enabled: true,
             local: false,
             health: ProviderHealth::Ok,
+            ..ProviderMeta::default()
         })
         .unwrap();
     // 规则指向未注册 provider → evaluator resolve_route 降级 keep。

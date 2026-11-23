@@ -125,6 +125,36 @@ impl Paths {
         self.policy_dir.join("rules.json")
     }
 
+    /// Provider 注册表持久化文件（`<home>/config/providers.json`，0600，绝无密钥）。
+    #[must_use]
+    pub fn providers_file(&self) -> PathBuf {
+        self.policy_dir.join("providers.json")
+    }
+
+    /// Provider 密钥更新时间元数据（`<home>/config/key-meta.json`，0600，仅时间戳、绝无密钥）。
+    #[must_use]
+    pub fn key_meta_file(&self) -> PathBuf {
+        self.policy_dir.join("key-meta.json")
+    }
+
+    /// 模型选择策略持久化文件（`<home>/config/models.json`，0600）。
+    #[must_use]
+    pub fn models_file(&self) -> PathBuf {
+        self.policy_dir.join("models.json")
+    }
+
+    /// Model Catalog 分离注册表持久化文件（`<home>/config/models-catalog.json`，0600）。
+    #[must_use]
+    pub fn models_catalog_file(&self) -> PathBuf {
+        self.policy_dir.join("models-catalog.json")
+    }
+
+    /// 官方订阅账号元数据文件（`<home>/config/subscriptions.json`，0600，无 Token 明文）。
+    #[must_use]
+    pub fn subscriptions_file(&self) -> PathBuf {
+        self.policy_dir.join("subscriptions.json")
+    }
+
     /// Control API Bearer token 文件（0600）。
     #[must_use]
     pub fn control_token_file(&self) -> PathBuf {

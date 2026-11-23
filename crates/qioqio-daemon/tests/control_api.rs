@@ -592,9 +592,6 @@ async fn unimplemented_contract_routes_return_501_envelope() {
         ("DELETE", "/api/endpoints/ep-1", None),
         ("GET", "/api/rules", None),
         ("POST", "/api/takeover", Some("{}")),
-        ("GET", "/api/models", None),
-        ("POST", "/api/providers/p1/test", Some("{}")),
-        ("PUT", "/api/providers/p1/key", Some(r#"{"key":"sk"}"#)),
         (
             "PATCH",
             "/api/ingress/system_proxy",
@@ -2866,6 +2863,422 @@ async fn stage02_agents_unknown_triage_profiles_and_launch_lifecycle() {
     assert_eq!(stopped.status, 200, "stop launch: {}", stopped.body);
     assert_eq!(stopped.json()["status"], "stopped");
 
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn stage03_provider_model_subscription_end_to_end() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. 起本地 Mock Upstream（/v1/models + /oauth/device/code + /oauth/token）。
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let (status_line, body) = if first_line.starts_with("GET /v1/models") {
+                    if req_str.contains("Bearer sk-stage03-secret-token") {
+                        (
+                            "200 OK",
+                            r#"{"data":[{"id":"gpt-4o"},{"id":"claude-3-7-sonnet"}]}"#,
+                        )
+                    } else {
+                        ("401 Unauthorized", r#"{"error":"invalid api key"}"#)
+                    }
+                } else if first_line.starts_with("POST /oauth/device/code") {
+                    (
+                        "200 OK",
+                        r#"{"device_code":"dev-code-123","user_code":"ABCD-EFGH","verification_uri":"https://auth.example.test/device","expires_in":600}"#,
+                    )
+                } else if first_line.starts_with("POST /oauth/token") {
+                    if req_str.contains("grant_type=refresh_token") {
+                        ("400 Bad Request", r#"{"error":"invalid_grant"}"#)
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"access_token":"tok-access-xyz-999","refresh_token":"tok-refresh-abc-888","expires_in":3600}"#,
+                        )
+                    }
+                } else {
+                    ("404 Not Found", r#"{"error":"not_found"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let running = boot("stage03").await;
+    let home = running.home.clone();
+
+    // 2. Provider 创建拒绝明文 key，Key 通过 Keychain API 独立写入。
+    let bad_create = http_request(
+        running.port(),
+        "POST",
+        "/api/providers",
+        Some(running.token()),
+        Some(r#"{"id":"bad","baseUrl":"http://127.0.0.1:9999","key":"sk-leak"}"#),
+    )
+    .await;
+    assert_eq!(bad_create.status, 400);
+
+    let created = http_request(
+        running.port(),
+        "POST",
+        "/api/providers",
+        Some(running.token()),
+        Some(&format!(
+            r#"{{"id":"mock-openai","name":"Mock OpenAI","baseUrl":"http://127.0.0.1:{mock_port}","protocol":"openai-compat","local":true}}"#
+        )),
+    )
+    .await;
+    assert_eq!(created.status, 201, "create provider: {}", created.body);
+
+    let set_key = http_request(
+        running.port(),
+        "PUT",
+        "/api/providers/mock-openai/key",
+        Some(running.token()),
+        Some(r#"{"key":"sk-stage03-secret-token"}"#),
+    )
+    .await;
+    assert_eq!(set_key.status, 204);
+
+    let list_p = http_request(
+        running.port(),
+        "GET",
+        "/api/providers",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(list_p.status, 200);
+    assert!(!list_p.body.contains("sk-stage03-secret-token"));
+    let mock_p = list_p.json()["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "mock-openai")
+        .cloned()
+        .expect("mock-openai listed");
+    assert_eq!(mock_p["keyStored"], true);
+
+    let providers_disk = std::fs::read_to_string(home.join("config/providers.json")).unwrap();
+    assert!(!providers_disk.contains("sk-stage03-secret-token"));
+    let key_meta_disk = std::fs::read_to_string(home.join("config/key-meta.json")).unwrap();
+    assert!(!key_meta_disk.contains("sk-stage03-secret-token"));
+
+    // 3. 真实探测与模型发现 + Unknown 诚实性（绝不伪造价格/能力）。
+    let tested = http_request(
+        running.port(),
+        "POST",
+        "/api/providers/mock-openai/test",
+        Some(running.token()),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(tested.status, 200, "test provider: {}", tested.body);
+    let tested_j = tested.json();
+    assert_eq!(tested_j["ok"], true);
+    let disc = tested_j["discoveredModels"].as_array().unwrap();
+    assert!(disc.iter().any(|v| v == "gpt-4o"));
+    assert!(disc.iter().any(|v| v == "claude-3-7-sonnet"));
+
+    let catalog = http_request(
+        running.port(),
+        "GET",
+        "/api/models/catalog",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(catalog.status, 200);
+    let gpt4o = catalog.json()["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "gpt-4o")
+        .cloned()
+        .expect("discovered gpt-4o in catalog");
+    assert_eq!(gpt4o["context"], "Unknown");
+    let first_entry = &gpt4o["providerEntries"][0];
+    assert_eq!(first_entry["providerId"], "mock-openai");
+    assert!(
+        first_entry.get("priceInPer1m").is_none_or(Value::is_null),
+        "must not invent price: {first_entry}"
+    );
+    assert!(
+        first_entry.get("capabilities").is_none_or(Value::is_null),
+        "must not invent capabilities: {first_entry}"
+    );
+
+    // 4. 同一模型 ID 挂载多个 Provider + Key 脱敏失败测试。
+    let created_second = http_request(
+        running.port(),
+        "POST",
+        "/api/providers",
+        Some(running.token()),
+        Some(&format!(
+            r#"{{"id":"mock-second","name":"Mock Second","baseUrl":"http://127.0.0.1:{mock_port}","protocol":"openai-chat"}}"#
+        )),
+    )
+    .await;
+    assert_eq!(created_second.status, 201);
+    let bad_key = http_request(
+        running.port(),
+        "PUT",
+        "/api/providers/mock-second/key",
+        Some(running.token()),
+        Some(r#"{"key":"sk-bad-secret-value"}"#),
+    )
+    .await;
+    assert_eq!(bad_key.status, 204);
+    let bad_probe = http_request(
+        running.port(),
+        "POST",
+        "/api/providers/mock-second/test",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(bad_probe.status, 200);
+    assert_eq!(bad_probe.json()["ok"], false);
+    assert!(!bad_probe.body.contains("sk-bad-secret-value"));
+
+    let multi_model = http_request(
+        running.port(),
+        "POST",
+        "/api/models/catalog",
+        Some(running.token()),
+        Some(
+            r#"{"id":"gpt-4o","label":"GPT-4o","context":"128K","providers":["mock-second"],"enabled":true,"providerEntries":[{"providerId":"mock-second","providerModelId":"gpt-4o-2024-11-20","contextWindow":128000,"priceInPer1m":2.5,"priceOutPer1m":10.0,"priceSource":"manual","priceVerified":true,"capabilities":{"streaming":true,"toolCalling":true,"verified":true},"enabled":true}]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(multi_model.status, 201, "upsert multi: {}", multi_model.body);
+    let merged_providers = multi_model.json()["model"]["providerEntries"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(merged_providers, 2, "same model id should hold 2 providers");
+
+    // 5. 悬空引用防护：规则引用 Provider → DELETE 返回 409；?force=true 迁移降级并允许删除。
+    let mut rules_doc = running.runtime.0.plane.rules().to_document();
+    rules_doc.rules.insert(
+        0,
+        qioqio_policy::rules::RoutingRule {
+            id: "r-mock-route".to_string(),
+            name: "Route Mock".to_string(),
+            enabled: true,
+            origin: qioqio_contract::RuleOrigin::Custom,
+            order: 1,
+            match_: qioqio_contract::RuleMatch::default(),
+            action: qioqio_contract::RuleAction::Route {
+                model: "gpt-4o".to_string(),
+                provider: "mock-openai".to_string(),
+                fallback_provider: None,
+            },
+            hits24h: 0,
+            last_hit_at: None,
+            updated_at: None,
+        },
+    );
+    running.runtime.0.plane.update_rules(
+        qioqio_policy::rules::OrderedRuleStore::from_document(&rules_doc).unwrap(),
+    );
+    let del_blocked = http_request(
+        running.port(),
+        "DELETE",
+        "/api/providers/mock-openai",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(del_blocked.status, 409, "dangling delete must fail: {}", del_blocked.body);
+    assert_eq!(del_blocked.json()["error"], "provider_in_use");
+
+    let del_forced = http_request(
+        running.port(),
+        "DELETE",
+        "/api/providers/mock-openai?force=true",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(del_forced.status, 200, "force delete: {}", del_forced.body);
+    let rules_after = running.runtime.0.plane.rules();
+    let migrated_rule = rules_after
+        .ordered_rules()
+        .iter()
+        .find(|r| r.id == "r-mock-route")
+        .unwrap();
+    assert_eq!(migrated_rule.action, qioqio_contract::RuleAction::Keep);
+
+    // 6. PUT /api/models 更新 selection 并落盘。
+    let put_sel = http_request(
+        running.port(),
+        "PUT",
+        "/api/models",
+        Some(running.token()),
+        Some(
+            r#"{"version":1,"default":{"provider":"mock-second","model":"gpt-4o"},"allowed_models":["gpt-4o","claude-3-7-sonnet"]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(put_sel.status, 200, "put models selection: {}", put_sel.body);
+    let get_sel = http_request(
+        running.port(),
+        "GET",
+        "/api/models",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(get_sel.status, 200);
+    assert_eq!(get_sel.json()["default"]["model"], "gpt-4o");
+    assert_eq!(get_sel.json()["allowed_models"][0], "gpt-4o");
+
+    // 7. Subscriptions：禁止注入明文 Token + OAuth PKCE CSRF 防护 + Device Auth + invalid_grant -> reauth_required。
+    let bad_sub = http_request(
+        running.port(),
+        "POST",
+        "/api/subscriptions",
+        Some(running.token()),
+        Some(r#"{"providerId":"openai","label":"Bad","authMethod":"oauth_pkce","accessToken":"raw"}"#),
+    )
+    .await;
+    assert_eq!(bad_sub.status, 400);
+
+    let pkce_sub = http_request(
+        running.port(),
+        "POST",
+        "/api/subscriptions",
+        Some(running.token()),
+        Some(&format!(
+            r#"{{"id":"sub-pkce","providerId":"mock-second","label":"Official Work","authMethod":"oauth_pkce","oauthAuthorizeUrl":"http://127.0.0.1:{mock_port}/oauth/authorize","oauthTokenUrl":"http://127.0.0.1:{mock_port}/oauth/token","clientId":"qio-test","availableModels":["gpt-4o"]}}"#
+        )),
+    )
+    .await;
+    assert_eq!(pkce_sub.status, 201, "create sub: {}", pkce_sub.body);
+
+    let start_pkce = http_request(
+        running.port(),
+        "POST",
+        "/api/subscriptions/sub-pkce/auth/start",
+        Some(running.token()),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(start_pkce.status, 200, "start pkce: {}", start_pkce.body);
+    let expected_state = start_pkce.json()["state"].as_str().unwrap().to_string();
+    assert!(
+        start_pkce.json()["authorizeUrl"]
+            .as_str()
+            .unwrap()
+            .contains("code_challenge_method=S256")
+    );
+
+    let wrong_csrf = http_request(
+        running.port(),
+        "POST",
+        "/api/subscriptions/sub-pkce/auth/complete",
+        Some(running.token()),
+        Some(r#"{"state":"forged-state","code":"auth-code-ok"}"#),
+    )
+    .await;
+    assert_eq!(wrong_csrf.status, 400);
+
+    let done_pkce = http_request(
+        running.port(),
+        "POST",
+        "/api/subscriptions/sub-pkce/auth/complete",
+        Some(running.token()),
+        Some(&format!(
+            r#"{{"state":"{expected_state}","code":"auth-code-ok","accountIdentity":"user@example.test","planType":"Pro"}}"#
+        )),
+    )
+    .await;
+    assert_eq!(done_pkce.status, 200, "complete pkce: {}", done_pkce.body);
+    let sub_acc = &done_pkce.json()["subscription"];
+    assert_eq!(sub_acc["authStatus"], "active");
+    assert_eq!(sub_acc["tokenStored"], true);
+    assert_eq!(sub_acc["quota"]["known"], false);
+    assert!(!done_pkce.body.contains("tok-access-xyz-999"));
+    assert!(!done_pkce.body.contains("tok-refresh-abc-888"));
+
+    let subs_disk = std::fs::read_to_string(home.join("config/subscriptions.json")).unwrap();
+    assert!(!subs_disk.contains("tok-access-xyz-999"));
+    assert!(!subs_disk.contains("tok-refresh-abc-888"));
+
+    // refresh 返回 400 invalid_grant -> 精准转为 reauth_required
+    let refreshed = http_request(
+        running.port(),
+        "POST",
+        "/api/subscriptions/sub-pkce/refresh",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(refreshed.status, 200, "refresh invalid_grant: {}", refreshed.body);
+    assert_eq!(
+        refreshed.json()["subscription"]["authStatus"],
+        "reauth_required"
+    );
+
+    // RFC 8628 Device Auth 全链路
+    let dev_sub = http_request(
+        running.port(),
+        "POST",
+        "/api/subscriptions",
+        Some(running.token()),
+        Some(&format!(
+            r#"{{"id":"sub-device","providerId":"mock-second","label":"CLI Device","authMethod":"device_auth","deviceAuthUrl":"http://127.0.0.1:{mock_port}/oauth/device/code","oauthTokenUrl":"http://127.0.0.1:{mock_port}/oauth/token","clientId":"qio-dev"}}"#
+        )),
+    )
+    .await;
+    assert_eq!(dev_sub.status, 201);
+    let start_dev = http_request(
+        running.port(),
+        "POST",
+        "/api/subscriptions/sub-device/auth/start",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(start_dev.status, 200, "start device auth: {}", start_dev.body);
+    assert_eq!(start_dev.json()["userCode"], "ABCD-EFGH");
+
+    let done_dev = http_request(
+        running.port(),
+        "POST",
+        "/api/subscriptions/sub-device/auth/complete",
+        Some(running.token()),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(done_dev.status, 200, "complete device auth: {}", done_dev.body);
+    assert_eq!(done_dev.json()["subscription"]["authStatus"], "active");
+    assert_eq!(done_dev.json()["subscription"]["tokenStored"], true);
+
+    server_handle.abort();
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }

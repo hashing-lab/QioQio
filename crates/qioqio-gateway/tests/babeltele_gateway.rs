@@ -175,6 +175,7 @@ async fn spawn_eco(
             enabled: true,
             local: false,
             health: ProviderHealth::Ok,
+            ..ProviderMeta::default()
         })
         .unwrap();
 

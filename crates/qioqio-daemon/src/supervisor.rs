@@ -275,6 +275,16 @@ pub struct DaemonRuntime {
     pub agents: Arc<crate::agents::AgentRegistry>,
     /// Console Launch 会话管理器（per-session 独立代理入口 + 子进程监管）。
     pub launch: Arc<crate::launch::LaunchManager>,
+    /// Keychain 后端抽象（测试注入 Fake，生产 SecurityCli）。
+    pub keychain: Arc<dyn qioqio_platform::keychain::KeychainBackend>,
+    /// Provider 密钥存在性与时间戳存储（绝不落盘密钥明文）。
+    pub key_store: Arc<crate::providers::KeychainKeyStore>,
+    /// LLM Gateway 实例（持有热更新的模型选择策略）。
+    pub llm: Arc<LlmGateway>,
+    /// 分离式 Model Catalog 与 Selection 管理存储。
+    pub models: Arc<crate::models::ModelCatalogStore>,
+    /// 官方订阅账号元数据与 OAuth PKCE / Device Auth 状态存储。
+    pub subscriptions: Arc<crate::subscriptions::SubscriptionStore>,
     /// 当前活跃的前端监听端口（供 SocketIdentityResolver 精准匹配连接）。
     pub frontend_listener_port: Arc<AtomicU16>,
     /// 健康快照。
@@ -1172,10 +1182,32 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         } else {
             Arc::new(qioqio_platform::keychain::SecurityCliKeychain::new())
         };
+    let key_store = Arc::new(crate::providers::KeychainKeyStore::load_or_init(
+        Arc::clone(&keychain_backend),
+        Some(paths.key_meta_file()),
+    ));
+    let updated_reg = stores
+        .plane
+        .providers()
+        .map(|reg| (*reg).clone())
+        .unwrap_or_else(ProviderRegistry::with_defaults)
+        .with_keystore(qioqio_policy::providers::KeyStoreHandle::new(
+            Arc::clone(&key_store) as Arc<dyn qioqio_policy::providers::KeyStore>,
+        ));
+    stores.plane.update_providers(updated_reg);
     let llm = Arc::new(
-        LlmGateway::new(KeyResolver::new(keychain_backend))
+        LlmGateway::new(KeyResolver::new(Arc::clone(&keychain_backend)))
             .with_selection(stores.selection.clone()),
     );
+    let models = Arc::new(crate::models::ModelCatalogStore::load_or_init(
+        paths.models_catalog_file(),
+        paths.models_file(),
+        stores.selection.clone(),
+    ));
+    let subscriptions = Arc::new(crate::subscriptions::SubscriptionStore::load_or_init(
+        paths.subscriptions_file(),
+        Arc::clone(&keychain_backend),
+    ));
     let babeltele = Arc::new(
         BabelTeleContextOptimizer::from_agents(settings.babel_tele_agents.clone())
             .with_options(settings.babel_tele_options.clone()),
@@ -1307,6 +1339,11 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         attribution,
         agents,
         launch,
+        keychain: keychain_backend,
+        key_store,
+        llm,
+        models,
+        subscriptions,
         frontend_listener_port,
         health: Mutex::new(health),
         listeners: Mutex::new(listener_set),

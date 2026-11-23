@@ -2,15 +2,26 @@ import * as React from "react";
 import {
   CheckCircle2,
   Cpu,
+  ExternalLink,
   KeyRound,
   Plus,
+  RefreshCw,
   Server,
+  ShieldCheck,
+  Trash2,
   Upload,
   UserCheck,
   XCircle,
   Zap,
 } from "lucide-react";
-import type { Protocol, Provider } from "@/data/types";
+import type {
+  DeviceAuthStartResponse,
+  Model,
+  Protocol,
+  Provider,
+  SubscriptionAccount,
+  SubscriptionAuthMethod,
+} from "@/data/types";
 import { useQio } from "@/store/useQio";
 import { PROTOCOL_LABEL } from "@/lib/routing";
 import { ago, ms } from "@/lib/format";
@@ -31,12 +42,7 @@ import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
 import { Chip, Input, Segmented, Select, Spinner, Switch } from "@/components/ui/controls";
 import { Sheet } from "@/components/ui/dialog";
-import {
-  EmptyState,
-  NotImplementedBanner,
-  SearchInput,
-  SectionCard,
-} from "@/components/ui/Primitives";
+import { EmptyState, SearchInput, SectionCard } from "@/components/ui/Primitives";
 import { StatusIndicator } from "@/components/ui/StatusIndicator";
 
 const healthTone = (p: Provider) =>
@@ -73,7 +79,7 @@ export function Providers() {
           options={[
             { value: "providers", label: `Providers · ${s.providers.length}` },
             { value: "models", label: `Models · ${s.models.length}` },
-            { value: "subscriptions", label: "Subscriptions · 0" },
+            { value: "subscriptions", label: `Subscriptions · ${s.subscriptions.length}` },
           ]}
         />
         <span className="ml-auto text-[11.5px] text-fg-3">
@@ -213,14 +219,22 @@ function ProviderDetail({ p }: { p: Provider }) {
               setTesting(false);
             }}
           >
-            {testing ? <Spinner /> : <Zap className="size-3" />} 测试连通性
+            {testing ? <Spinner /> : <Zap className="size-3" />} 探测与发现模型
           </Button>
           <Button
             size="sm"
             variant="ghost"
             className="text-err"
             onClick={() => {
-              if (window.confirm(`删除 Provider「${p.name}」？使用它的路由规则需要先调整。`)) {
+              if (usedBy.length > 0) {
+                if (
+                  window.confirm(
+                    `Provider「${p.name}」正被 ${usedBy.length} 条路由规则引用。\n点击确定将强制删除并自动迁移/降级这些规则（避免悬空引用）。`,
+                  )
+                ) {
+                  s.removeProvider(p.id, true);
+                }
+              } else if (window.confirm(`删除 Provider「${p.name}」？`)) {
                 s.removeProvider(p.id);
               }
             }}
@@ -331,7 +345,30 @@ function ProviderDetail({ p }: { p: Provider }) {
             </span>
             <span className="text-fg-3">引用规则：{usedBy.length} 条</span>
             <span className="text-fg-3">关联模型：{models.length} 个</span>
+            {p.authType && <Chip>认证：{p.authType}</Chip>}
+            {p.configSource && <Chip>来源：{p.configSource}</Chip>}
           </div>
+          {p.lastError && (
+            <>
+              <span className="text-fg-2">最近错误</span>
+              <span className="rounded bg-err-soft px-2 py-1 font-mono text-[11.5px] text-err">
+                {p.lastError}
+              </span>
+            </>
+          )}
+          {p.discoveredModels && p.discoveredModels.length > 0 && (
+            <>
+              <span className="self-start pt-1 text-fg-2">已发现模型</span>
+              <div className="flex flex-wrap gap-1.5">
+                {p.discoveredModels.slice(0, 12).map((mid) => (
+                  <Chip key={mid}>{mid}</Chip>
+                ))}
+                {p.discoveredModels.length > 12 && (
+                  <Chip>+{p.discoveredModels.length - 12} 更多</Chip>
+                )}
+              </div>
+            </>
+          )}
         </div>
       </div>
     </SectionCard>
@@ -344,6 +381,7 @@ function ModelsTab() {
   const [providerFilter, setProviderFilter] = React.useState("all");
   const [onlyEnabled, setOnlyEnabled] = React.useState(false);
   const [page, setPage] = React.useState(1);
+  const [addingModel, setAddingModel] = React.useState(false);
 
   const filtered = React.useMemo(
     () => filterModels(s.models, s.providers, { search, providerId: providerFilter, onlyEnabled }),
@@ -355,15 +393,21 @@ function ModelsTab() {
     setPage(1);
   }, [search, providerFilter, onlyEnabled]);
 
+  const formatEntryPrice = (
+    entry: import("@/data/types").ProviderModelEntry | undefined,
+    providerFallback?: Provider,
+  ) => {
+    if (entry && entry.priceInPer1m != null && entry.priceOutPer1m != null) {
+      const cache =
+        entry.priceCacheReadPer1m != null ? ` · cache $${entry.priceCacheReadPer1m}` : "";
+      const src = entry.priceSource ? ` (${entry.priceSource})` : "";
+      return `$${entry.priceInPer1m} / $${entry.priceOutPer1m} per 1M${cache}${src}`;
+    }
+    return formatProviderPrice(providerFallback?.price);
+  };
+
   return (
     <div className="flex flex-col gap-4">
-      {s.apiCapabilities.models === "not_implemented" && (
-        <NotImplementedBanner
-          title="模型目录读写接口暂未接线 (501)"
-          detail="当前 Rust daemon 尚未开放 /api/models/catalog（将在阶段 03 落地）；此处如实显示空状态或已有配置，不生成虚假模型价格。"
-        />
-      )}
-
       <div className="flex flex-wrap items-center gap-2.5">
         <SearchInput
           value={search}
@@ -386,62 +430,134 @@ function ModelsTab() {
           仅已启用
         </label>
         <span className="ml-auto text-[11.5px] text-fg-3 tabular">
-          共 {filtered.length} 个模型
+          共 {filtered.length} 个模型 · 支持同 ID 多 Provider 独立维度
         </span>
+        <Button size="sm" variant="primary" onClick={() => setAddingModel(true)}>
+          <Plus className="size-3" /> 添加 / 绑定模型
+        </Button>
       </div>
 
       {sliced.items.length === 0 ? (
         <EmptyState
           icon={<Cpu className="size-5" />}
           title="暂无可展示的模型目录"
-          description={
-            s.apiCapabilities.models === "not_implemented"
-              ? "等待阶段 03 补齐 Provider 模型发现与 /api/models/catalog 持久化。"
-              : "未匹配到符合筛选条件的模型。"
-          }
+          description="请先为 Provider 运行「探测与发现模型」，或点击「添加 / 绑定模型」手工登记。"
         />
       ) : (
         <SectionCard>
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[760px] text-[12.5px]">
+            <table className="w-full min-w-[840px] text-[12.5px]">
               <thead>
                 <tr className="h-8 border-b border-line text-left text-[11px] text-fg-3">
-                  <th className="px-4 font-medium">模型 ID</th>
-                  <th className="px-3 font-medium">名称 / 别名</th>
-                  <th className="px-3 font-medium">所属 Provider</th>
+                  <th className="px-4 font-medium">逻辑模型 ID</th>
+                  <th className="px-3 font-medium">名称 / 协议族</th>
+                  <th className="px-3 font-medium">Provider 绑定（多维度）</th>
                   <th className="px-3 font-medium">上下文</th>
-                  <th className="px-3 font-medium">输入/输出价格</th>
-                  <th className="px-4 text-right font-medium">启用</th>
+                  <th className="px-3 font-medium">价格（未知显示 Unknown）</th>
+                  <th className="px-3 font-medium">已验证能力</th>
+                  <th className="px-4 text-right font-medium">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
                 {sliced.items.map((m) => {
+                  const entries = m.providerEntries ?? [];
+                  const primaryEntry = entries[0];
                   const firstProv = s.providers.find((p) => m.providers.includes(p.id));
+                  const caps = primaryEntry?.capabilities;
+                  const verifiedCaps = caps?.verified
+                    ? ([
+                        caps.streaming && "streaming",
+                        caps.toolCalling && "tools",
+                        caps.reasoning && "reasoning",
+                        caps.vision && "vision",
+                      ].filter(Boolean) as string[])
+                    : [];
+
                   return (
-                    <tr key={m.id} className="h-10 hover:bg-hover">
-                      <td className="px-4 font-mono text-[11.5px]">{m.id}</td>
-                      <td className="px-3">
+                    <tr key={m.id} className="hover:bg-hover">
+                      <td className="px-4 py-2.5 align-top font-mono text-[11.5px]">{m.id}</td>
+                      <td className="px-3 py-2.5 align-top">
                         <div className="font-medium text-fg">{m.label}</div>
-                        {m.alias && (
-                          <div className="font-mono text-[10.5px] text-fg-3">@{m.alias}</div>
+                        <div className="mt-0.5 flex flex-wrap gap-1 font-mono text-[10.5px] text-fg-3">
+                          {m.alias && <span>@{m.alias}</span>}
+                          {m.apiFamily && <Chip>{m.apiFamily}</Chip>}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5 align-top text-[12px] text-fg-2">
+                        {entries.length > 0 ? (
+                          <div className="flex flex-col gap-1">
+                            {entries.map((e) => (
+                              <div
+                                key={`${e.providerId}:${e.providerModelId}`}
+                                className="flex flex-wrap items-center gap-1.5"
+                              >
+                                <Chip>
+                                  {s.providers.find((p) => p.id === e.providerId)?.name ??
+                                    e.providerId}
+                                </Chip>
+                                {e.providerModelId !== m.id && (
+                                  <span className="font-mono text-[11px] text-fg-3">
+                                    → {e.providerModelId}
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          m.providers
+                            .map((pid) => s.providers.find((p) => p.id === pid)?.name ?? pid)
+                            .join("、") || "—"
                         )}
                       </td>
-                      <td className="px-3 text-[12px] text-fg-2">
-                        {m.providers
-                          .map((pid) => s.providers.find((p) => p.id === pid)?.name ?? pid)
-                          .join("、") || "—"}
+                      <td className="px-3 py-2.5 align-top text-fg-2 tabular">
+                        {primaryEntry?.contextWindow
+                          ? `${Math.round(primaryEntry.contextWindow / 1000)}K`
+                          : formatContextLabel(m.context)}
                       </td>
-                      <td className="px-3 text-fg-2 tabular">{formatContextLabel(m.context)}</td>
-                      <td className="px-3 text-fg-3 tabular">
-                        {formatProviderPrice(firstProv?.price)}
+                      <td className="px-3 py-2.5 align-top text-[11.5px] text-fg-3 tabular">
+                        {entries.length > 0 ? (
+                          <div className="flex flex-col gap-1">
+                            {entries.map((e) => (
+                              <div key={`${e.providerId}-price`}>
+                                {formatEntryPrice(
+                                  e,
+                                  s.providers.find((p) => p.id === e.providerId),
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          formatProviderPrice(firstProv?.price)
+                        )}
                       </td>
-                      <td className="px-4 text-right">
-                        <Switch
-                          size="sm"
-                          checked={m.enabled}
-                          onChange={(v) => s.updateModel(m.id, { enabled: v })}
-                          label={`启用 ${m.id}`}
-                        />
+                      <td className="px-3 py-2.5 align-top">
+                        {verifiedCaps.length > 0 ? (
+                          <div className="flex flex-wrap gap-1">
+                            {verifiedCaps.map((c) => (
+                              <Chip key={c}>{c}</Chip>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-fg-3">Unknown</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 align-top text-right">
+                        <div className="inline-flex items-center gap-2">
+                          <Switch
+                            size="sm"
+                            checked={m.enabled}
+                            onChange={(v) => s.updateModel(m.id, { enabled: v })}
+                            label={`启用 ${m.id}`}
+                          />
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            className="text-err"
+                            onClick={() => s.removeModel(m.id)}
+                          >
+                            <Trash2 className="size-3" />
+                          </Button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -470,23 +586,504 @@ function ModelsTab() {
           )}
         </SectionCard>
       )}
+
+      <AddModelSheet open={addingModel} onOpenChange={setAddingModel} />
     </div>
   );
 }
 
+function AddModelSheet({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+}) {
+  const s = useQio();
+  const [modelId, setModelId] = React.useState("");
+  const [label, setLabel] = React.useState("");
+  const [providerId, setProviderId] = React.useState(s.providers[0]?.id ?? "");
+  const [providerModelId, setProviderModelId] = React.useState("");
+  const [contextWindow, setContextWindow] = React.useState("");
+  const [priceIn, setPriceIn] = React.useState("");
+  const [priceOut, setPriceOut] = React.useState("");
+  const [verifiedCaps, setVerifiedCaps] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!providerId && s.providers[0]?.id) {
+      setProviderId(s.providers[0].id);
+    }
+  }, [providerId, s.providers]);
+
+  const submit = async () => {
+    const id = modelId.trim();
+    if (!id || !providerId) return;
+    const ctxNum = Number(contextWindow);
+    const inNum = Number(priceIn);
+    const outNum = Number(priceOut);
+    const hasPrice = priceIn.trim() !== "" && priceOut.trim() !== "" && Number.isFinite(inNum) && Number.isFinite(outNum);
+    const model: Model = {
+      id,
+      label: label.trim() || id,
+      context: Number.isFinite(ctxNum) && ctxNum > 0 ? `${Math.round(ctxNum / 1000)}K` : "Unknown",
+      providers: [providerId],
+      enabled: true,
+      providerEntries: [
+        {
+          providerId,
+          providerModelId: providerModelId.trim() || id,
+          contextWindow: Number.isFinite(ctxNum) && ctxNum > 0 ? ctxNum : undefined,
+          priceInPer1m: hasPrice ? inNum : undefined,
+          priceOutPer1m: hasPrice ? outNum : undefined,
+          priceSource: hasPrice ? "manual" : undefined,
+          priceVerified: hasPrice ? true : undefined,
+          capabilities: verifiedCaps
+            ? { streaming: true, toolCalling: true, verified: true, source: "manual" }
+            : undefined,
+          enabled: true,
+        },
+      ],
+    };
+    const ok = await s.upsertModel(model);
+    if (ok) {
+      setModelId("");
+      setLabel("");
+      setProviderModelId("");
+      setContextWindow("");
+      setPriceIn("");
+      setPriceOut("");
+      setVerifiedCaps(false);
+      onOpenChange(false);
+    }
+  };
+
+  return (
+    <Sheet
+      open={open}
+      onOpenChange={onOpenChange}
+      title="添加 / 绑定模型"
+      description="支持将同一逻辑模型 ID 绑定到多个 Provider；未填写的价格与能力保持 Unknown，绝不伪造。"
+      footer={
+        <>
+          <Button size="md" onClick={() => onOpenChange(false)}>
+            取消
+          </Button>
+          <Button
+            size="md"
+            variant="primary"
+            disabled={!modelId.trim() || !providerId}
+            onClick={() => void submit()}
+          >
+            保存绑定
+          </Button>
+        </>
+      }
+    >
+      <div className="grid grid-cols-[110px_1fr] items-center gap-x-3 gap-y-3 px-5 py-3 text-[12.5px]">
+        <label className="text-right text-fg-2">逻辑模型 ID</label>
+        <Input
+          value={modelId}
+          onChange={(e) => setModelId(e.target.value)}
+          placeholder="gpt-4o / claude-sonnet-4"
+          className="h-7 font-mono"
+        />
+        <label className="text-right text-fg-2">展示名称</label>
+        <Input
+          value={label}
+          onChange={(e) => setLabel(e.target.value)}
+          placeholder="可选，默认同 ID"
+          className="h-7"
+        />
+        <label className="text-right text-fg-2">所属 Provider</label>
+        <Select
+          value={providerId}
+          onChange={setProviderId}
+          options={s.providers.map((p) => ({ value: p.id, label: p.name }))}
+          className="w-[240px]"
+        />
+        <label className="text-right text-fg-2">上游模型 ID</label>
+        <Input
+          value={providerModelId}
+          onChange={(e) => setProviderModelId(e.target.value)}
+          placeholder="可选，默认同逻辑 ID"
+          className="h-7 font-mono"
+        />
+        <label className="text-right text-fg-2">上下文窗口</label>
+        <Input
+          value={contextWindow}
+          onChange={(e) => setContextWindow(e.target.value)}
+          placeholder="如 128000（留空则 Unknown）"
+          className="h-7 font-mono"
+        />
+        <label className="text-right text-fg-2">输入价格 $/1M</label>
+        <Input
+          value={priceIn}
+          onChange={(e) => setPriceIn(e.target.value)}
+          placeholder="留空则 Unknown"
+          className="h-7 font-mono"
+        />
+        <label className="text-right text-fg-2">输出价格 $/1M</label>
+        <Input
+          value={priceOut}
+          onChange={(e) => setPriceOut(e.target.value)}
+          placeholder="留空则 Unknown"
+          className="h-7 font-mono"
+        />
+        <span className="text-right text-fg-2">能力确认</span>
+        <label className="flex items-center gap-2 text-[12px] text-fg-2">
+          <Switch
+            size="sm"
+            checked={verifiedCaps}
+            onChange={setVerifiedCaps}
+            label="人工确认支持 streaming 与 toolCall"
+          />
+          确认支持 streaming + tools
+        </label>
+      </div>
+    </Sheet>
+  );
+}
+
+const subStatusLabel: Record<SubscriptionAccount["authStatus"], string> = {
+  pending: "待授权",
+  active: "已授权",
+  expiring: "即将过期",
+  expired: "已过期",
+  reauth_required: "需重新授权",
+  error: "异常",
+};
+
+const subStatusTone = (
+  st: SubscriptionAccount["authStatus"],
+): "emerald" | "amber" | "red" | "zinc" => {
+  if (st === "active") return "emerald";
+  if (st === "expiring" || st === "pending") return "amber";
+  if (st === "expired" || st === "reauth_required" || st === "error") return "red";
+  return "zinc";
+};
+
 function SubscriptionsTab() {
+  const s = useQio();
+  const [adding, setAdding] = React.useState(false);
+  const [authChallenge, setAuthChallenge] = React.useState<DeviceAuthStartResponse | null>(null);
+  const [authCode, setAuthCode] = React.useState("");
+  const [busyId, setBusyId] = React.useState<string | null>(null);
+
+  const startAuth = async (acc: SubscriptionAccount) => {
+    setBusyId(acc.id);
+    const resp = await s.startSubscriptionAuth(acc.id);
+    setBusyId(null);
+    if (resp) {
+      setAuthChallenge(resp);
+      setAuthCode("");
+    }
+  };
+
+  const completeAuth = async () => {
+    if (!authChallenge) return;
+    setBusyId(authChallenge.accountId);
+    const ok = await s.completeSubscriptionAuth(authChallenge.accountId, {
+      state: authChallenge.state,
+      code: authChallenge.authMethod === "oauth_pkce" ? authCode.trim() : undefined,
+    });
+    setBusyId(null);
+    if (ok) {
+      setAuthChallenge(null);
+      setAuthCode("");
+    }
+  };
+
   return (
     <div className="flex flex-col gap-4">
-      <NotImplementedBanner
-        title="官方订阅账号接入（阶段 03 落地）"
-        detail="只实现官方公开或服务条款允许的 OAuth / Device Auth 登录；在未读取真实授权额度前，状态与额度一律显示 Unknown，绝不估算或伪造。"
-      />
-      <EmptyState
-        icon={<UserCheck className="size-5" />}
-        title="暂无官方订阅账号"
-        description="后续支持 Codex、Claude、OpenCode、Gemini 等官方授权流程绑定，并展示凭据来源、过期刷新与真实可用额度。"
-      />
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface px-4 py-3 text-[12px]">
+        <div className="flex items-start gap-2.5">
+          <ShieldCheck className="mt-0.5 size-4 shrink-0 text-ok" />
+          <div>
+            <div className="font-medium text-fg">
+              仅支持官方 OAuth 2.0 PKCE / RFC 8628 Device Auth 接入
+            </div>
+            <div className="text-fg-3">
+              Token 仅加密存储于 Keychain 独立命名空间 QioQio.SubscriptionTokens；官方接口不返回额度时一律诚实显示 Unknown。
+            </div>
+          </div>
+        </div>
+        <Button size="sm" variant="primary" onClick={() => setAdding(true)}>
+          <Plus className="size-3" /> 添加订阅账号
+        </Button>
+      </div>
+
+      {authChallenge && (
+        <SectionCard
+          title={`完成官方授权 · ${authChallenge.accountId}`}
+          subtitle={
+            authChallenge.authMethod === "oauth_pkce"
+              ? "OAuth 2.0 PKCE 流程（请完成浏览器登录并回填授权码）"
+              : "RFC 8628 Device Authorization 流程"
+          }
+          action={
+            <Button size="xs" onClick={() => setAuthChallenge(null)}>
+              关闭
+            </Button>
+          }
+        >
+          <div className="flex flex-col gap-3 p-4 text-[12.5px]">
+            {authChallenge.authorizeUrl && (
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={authChallenge.authorizeUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg bg-accent-soft px-3 py-1.5 font-medium text-fg hover:underline"
+                >
+                  打开官方授权页 <ExternalLink className="size-3.5" />
+                </a>
+                <span className="font-mono text-[11px] text-fg-3">state: {authChallenge.state}</span>
+              </div>
+            )}
+            {authChallenge.verificationUri && (
+              <div className="flex flex-wrap items-center gap-3 rounded-lg border border-line p-3">
+                <div>
+                  <div className="text-[11px] text-fg-3">验证地址</div>
+                  <a
+                    href={authChallenge.verificationUri}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-mono text-[12px] text-fg underline"
+                  >
+                    {authChallenge.verificationUri}
+                  </a>
+                </div>
+                {authChallenge.userCode && (
+                  <div className="ml-auto rounded bg-hover px-3 py-1 font-mono text-[15px] font-semibold tracking-wider">
+                    {authChallenge.userCode}
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {authChallenge.authMethod === "oauth_pkce" && (
+                <Input
+                  value={authCode}
+                  onChange={(e) => setAuthCode(e.target.value)}
+                  placeholder="粘贴回调授权码 (code)"
+                  className="h-7.5 min-w-[240px] flex-1 font-mono"
+                />
+              )}
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={
+                  busyId === authChallenge.accountId ||
+                  (authChallenge.authMethod === "oauth_pkce" && !authCode.trim())
+                }
+                onClick={() => void completeAuth()}
+              >
+                {busyId === authChallenge.accountId ? <Spinner /> : null} 提交兑换 Token
+              </Button>
+            </div>
+          </div>
+        </SectionCard>
+      )}
+
+      {s.subscriptions.length === 0 ? (
+        <EmptyState
+          icon={<UserCheck className="size-5" />}
+          title="暂无官方订阅账号"
+          description="点击「添加订阅账号」配置官方 OAuth PKCE 或 Device Auth 参数，并在浏览器完成授权绑定。"
+        />
+      ) : (
+        <div className="grid gap-3 md:grid-cols-2">
+          {s.subscriptions.map((acc) => {
+            const quotaLabel =
+              acc.quota?.known && acc.quota.remaining != null && acc.quota.limit != null
+                ? `${acc.quota.remaining} / ${acc.quota.limit} ${acc.quota.unit ?? ""}`
+                : "Unknown";
+            return (
+              <SectionCard
+                key={acc.id}
+                title={acc.label}
+                subtitle={`${acc.providerId} · ${acc.authMethod}${acc.planType ? ` · ${acc.planType}` : ""}`}
+                action={
+                  <StatusIndicator
+                    tone={subStatusTone(acc.authStatus)}
+                    label={subStatusLabel[acc.authStatus]}
+                  />
+                }
+              >
+                <div className="flex flex-col gap-2.5 p-4 text-[12px]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Chip>{acc.tokenStored ? "Keychain 已存 Token" : "未存 Token"}</Chip>
+                    <Chip>额度：{quotaLabel}</Chip>
+                    {acc.quota?.source && <Chip>额度来源：{acc.quota.source}</Chip>}
+                    {acc.accountIdentity && <Chip>{acc.accountIdentity}</Chip>}
+                  </div>
+                  {acc.expiresAt != null && (
+                    <div className="text-fg-3">
+                      过期时间：{new Date(acc.expiresAt * 1000).toLocaleString()}
+                    </div>
+                  )}
+                  {acc.lastError && (
+                    <div className="rounded bg-err-soft px-2 py-1 font-mono text-[11px] text-err">
+                      {acc.lastError}
+                    </div>
+                  )}
+                  <div className="mt-1 flex flex-wrap items-center gap-2">
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      disabled={busyId === acc.id}
+                      onClick={() => void startAuth(acc)}
+                    >
+                      {acc.authStatus === "reauth_required" || acc.authStatus === "expired"
+                        ? "重新官方授权"
+                        : "发起官方授权"}
+                    </Button>
+                    <Button
+                      size="xs"
+                      disabled={busyId === acc.id || !acc.oauthTokenUrl}
+                      onClick={async () => {
+                        setBusyId(acc.id);
+                        await s.refreshSubscription(acc.id);
+                        setBusyId(null);
+                      }}
+                    >
+                      <RefreshCw className="size-3" /> 刷新 Token
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="ml-auto text-err"
+                      onClick={() => s.removeSubscription(acc.id)}
+                    >
+                      <Trash2 className="size-3" /> 删除
+                    </Button>
+                  </div>
+                </div>
+              </SectionCard>
+            );
+          })}
+        </div>
+      )}
+
+      <AddSubscriptionSheet open={adding} onOpenChange={setAdding} />
     </div>
+  );
+}
+
+function AddSubscriptionSheet({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+}) {
+  const s = useQio();
+  const [providerId, setProviderId] = React.useState(s.providers[0]?.id ?? "openai");
+  const [label, setLabel] = React.useState("");
+  const [authMethod, setAuthMethod] = React.useState<SubscriptionAuthMethod>("oauth_pkce");
+  const [authorizeUrl, setAuthorizeUrl] = React.useState("");
+  const [deviceAuthUrl, setDeviceAuthUrl] = React.useState("");
+  const [tokenUrl, setTokenUrl] = React.useState("");
+  const [clientId, setClientId] = React.useState("");
+
+  const submit = async () => {
+    const created = await s.addSubscription({
+      providerId: providerId.trim() || "openai",
+      label: label.trim(),
+      authMethod,
+      oauthAuthorizeUrl: authMethod === "oauth_pkce" ? authorizeUrl.trim() || undefined : undefined,
+      deviceAuthUrl: authMethod === "device_auth" ? deviceAuthUrl.trim() || undefined : undefined,
+      oauthTokenUrl: tokenUrl.trim() || undefined,
+      clientId: clientId.trim() || undefined,
+    });
+    if (created) {
+      setLabel("");
+      setAuthorizeUrl("");
+      setDeviceAuthUrl("");
+      setTokenUrl("");
+      setClientId("");
+      onOpenChange(false);
+    }
+  };
+
+  return (
+    <Sheet
+      open={open}
+      onOpenChange={onOpenChange}
+      title="新增官方订阅账号"
+      description="仅配置官方公开或服务条款允许的 OAuth 2.0 PKCE 或 RFC 8628 Device Auth 端点。"
+      footer={
+        <>
+          <Button size="md" onClick={() => onOpenChange(false)}>
+            取消
+          </Button>
+          <Button size="md" variant="primary" disabled={!label.trim()} onClick={() => void submit()}>
+            创建账号
+          </Button>
+        </>
+      }
+    >
+      <div className="grid grid-cols-[118px_1fr] items-center gap-x-3 gap-y-3 px-5 py-3 text-[12.5px]">
+        <label className="text-right text-fg-2">账号标签</label>
+        <Input
+          value={label}
+          onChange={(e) => setLabel(e.target.value)}
+          placeholder="如 Codex Work / Claude Team"
+          className="h-7"
+        />
+        <label className="text-right text-fg-2">关联 Provider ID</label>
+        <Input
+          value={providerId}
+          onChange={(e) => setProviderId(e.target.value)}
+          className="h-7 font-mono"
+        />
+        <label className="text-right text-fg-2">官方认证模式</label>
+        <Select
+          value={authMethod}
+          onChange={(v) => setAuthMethod(v as SubscriptionAuthMethod)}
+          options={[
+            { value: "oauth_pkce", label: "OAuth 2.0 PKCE" },
+            { value: "device_auth", label: "RFC 8628 Device Auth" },
+          ]}
+          className="w-[220px]"
+        />
+        {authMethod === "oauth_pkce" ? (
+          <>
+            <label className="text-right text-fg-2">Authorize URL</label>
+            <Input
+              value={authorizeUrl}
+              onChange={(e) => setAuthorizeUrl(e.target.value)}
+              placeholder="https://.../oauth/authorize"
+              className="h-7 font-mono"
+            />
+          </>
+        ) : (
+          <>
+            <label className="text-right text-fg-2">Device Auth URL</label>
+            <Input
+              value={deviceAuthUrl}
+              onChange={(e) => setDeviceAuthUrl(e.target.value)}
+              placeholder="https://.../oauth/device/code"
+              className="h-7 font-mono"
+            />
+          </>
+        )}
+        <label className="text-right text-fg-2">Token URL</label>
+        <Input
+          value={tokenUrl}
+          onChange={(e) => setTokenUrl(e.target.value)}
+          placeholder="https://.../oauth/token"
+          className="h-7 font-mono"
+        />
+        <label className="text-right text-fg-2">Client ID</label>
+        <Input
+          value={clientId}
+          onChange={(e) => setClientId(e.target.value)}
+          placeholder="官方应用 Client ID"
+          className="h-7 font-mono"
+        />
+      </div>
+    </Sheet>
   );
 }
 

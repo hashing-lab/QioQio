@@ -738,19 +738,186 @@ pub struct ProviderConfig {
     /// $ per 1M tokens (in/out)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price: Option<(f64, f64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_models: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<f64>,
 }
 
-/// Model 目录条目。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Model 能力声明（只有真实探测或验证后 `verified = true`，绝不伪造）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calling: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<f64>,
+}
+
+/// 同名模型在不同 Provider 下的独立定价、上下文、API Family 与能力维度。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelEntry {
+    pub provider_id: String,
+    pub provider_model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_in_per_1m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_out_per_1m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_cache_read_per_1m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_updated_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ModelCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_route: Option<bool>,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Model 目录条目（支持多 Provider 同一逻辑模型）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Model {
     pub id: String,
+    #[serde(default)]
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    #[serde(default)]
     pub context: String,
+    #[serde(default)]
     pub providers: Vec<String>,
+    #[serde(default = "default_true_bool")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_route: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_entries: Option<Vec<ProviderModelEntry>>,
+}
+
+/// 官方订阅账号授权方式（仅官方 OAuth 2.0 PKCE 或 RFC 8628 Device Auth，绝不做客户端逆向/Cookie 窃取）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionAuthMethod {
+    OauthPkce,
+    DeviceAuth,
+}
+
+/// 订阅账号认证状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionAuthStatus {
+    Active,
+    Expiring,
+    Expired,
+    ReauthRequired,
+    Pending,
+    Error,
+}
+
+/// 订阅账号额度（无法从官方来源获取时 `known = false` 且 `remaining`/`limit` 为 `None`，绝不估算冒充）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionQuota {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<f64>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<f64>,
+    pub known: bool,
+}
+
+/// 官方订阅账号元数据（**无 Token 明文**：Access/Refresh Token 仅存隔离 Keychain）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionAccount {
+    pub id: String,
+    pub provider_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_type: Option<String>,
+    pub auth_method: SubscriptionAuthMethod,
+    pub auth_status: SubscriptionAuthStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<f64>,
+    #[serde(default)]
+    pub available_models: Vec<String>,
+    pub health: ProviderHealth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<SubscriptionQuota>,
+    pub token_stored: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_authorize_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_token_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+/// `POST /api/subscriptions/{id}/auth/start` 响应（PKCE 授权地址或 RFC 8628 User Code）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceAuthStartResponse {
+    pub account_id: String,
+    pub auth_method: SubscriptionAuthMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
+    pub state: String,
+    pub expires_in_secs: u64,
 }
 
 /* ------------------------------------------------------------------ */
@@ -2216,8 +2383,7 @@ impl<'de> Deserialize<'de> for True {
     }
 }
 
-/// `POST /api/providers/{id}/test` 响应（metadata-only：只探测 baseUrl，
-/// 不读取/发送 Provider Key）。
+/// `POST /api/providers/{id}/test` 响应（真实端口探测 + 可选模型列表发现，绝不回显密钥）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderTestResult {
@@ -2228,6 +2394,8 @@ pub struct ProviderTestResult {
     pub error: Option<String>,
     /// RFC3339。
     pub checked_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_models: Option<Vec<String>>,
 }
 
 /// 未知进程（契约 §3.3；UI types.ts 同形）。
@@ -2481,6 +2649,12 @@ mod tests {
             err_rate: None,
             last_check_at: None,
             price: None,
+            auth_type: Some("api_key".into()),
+            config_source: Some("builtin".into()),
+            last_error: None,
+            discovered_models: Some(vec!["mock-fast".into()]),
+            created_at: None,
+            updated_at: None,
         };
         let json = serde_json::to_value(&provider).unwrap();
         assert_eq!(json["baseUrl"], "http://127.0.0.1:8787");
@@ -2491,6 +2665,104 @@ mod tests {
         assert!(
             !text.contains("\"key\""),
             " ProviderConfig 绝不携带密钥字段: {text}"
+        );
+    }
+
+    #[test]
+    fn model_entries_and_subscription_types_roundtrip() {
+        let model = Model {
+            id: "gpt-4o".into(),
+            label: "GPT-4o".into(),
+            alias: Some("4o".into()),
+            context: "128k".into(),
+            providers: vec!["openai".into(), "azure".into()],
+            enabled: true,
+            api_family: Some("openai_responses".into()),
+            default_route: Some(true),
+            provider_entries: Some(vec![
+                ProviderModelEntry {
+                    provider_id: "openai".into(),
+                    provider_model_id: "gpt-4o".into(),
+                    api_family: Some("openai_responses".into()),
+                    context_window: Some(128_000),
+                    price_in_per_1m: Some(2.5),
+                    price_out_per_1m: Some(10.0),
+                    price_cache_read_per_1m: Some(1.25),
+                    price_source: Some("official_pricing".into()),
+                    price_updated_at: Some(1_795_000_000_000.0),
+                    price_verified: Some(true),
+                    capabilities: Some(ModelCapabilities {
+                        streaming: Some(true),
+                        tool_calling: Some(true),
+                        vision: Some(true),
+                        reasoning: Some(false),
+                        verified: true,
+                        source: Some("provider_probe".into()),
+                        updated_at: Some(1_795_000_000_000.0),
+                    }),
+                    default_route: Some(true),
+                    enabled: true,
+                },
+                ProviderModelEntry {
+                    provider_id: "custom-compat".into(),
+                    provider_model_id: "openai/gpt-4o".into(),
+                    api_family: Some("openai_compat".into()),
+                    context_window: None,
+                    price_in_per_1m: None,
+                    price_out_per_1m: None,
+                    price_cache_read_per_1m: None,
+                    price_source: None,
+                    price_updated_at: None,
+                    price_verified: None,
+                    capabilities: None,
+                    default_route: Some(false),
+                    enabled: true,
+                },
+            ]),
+        };
+        let m_json = serde_json::to_value(&model).unwrap();
+        assert_eq!(m_json["providerEntries"][0]["priceInPer1m"], 2.5);
+        assert_eq!(
+            serde_json::from_value::<Model>(m_json).unwrap(),
+            model
+        );
+
+        let sub = SubscriptionAccount {
+            id: "sub-1".into(),
+            provider_id: "openai".into(),
+            label: "Work Codex".into(),
+            account_identity: Some("user@example.com".into()),
+            plan_type: Some("pro".into()),
+            auth_method: SubscriptionAuthMethod::OauthPkce,
+            auth_status: SubscriptionAuthStatus::Active,
+            expires_at: Some(1_800_000_000.0),
+            available_models: vec!["gpt-5".into()],
+            health: ProviderHealth::Ok,
+            quota: Some(SubscriptionQuota {
+                remaining: None,
+                limit: None,
+                unit: None,
+                reset_at: None,
+                source: "unavailable".into(),
+                updated_at: None,
+                known: false,
+            }),
+            token_stored: true,
+            last_error: None,
+            oauth_authorize_url: Some("https://auth.example.com/authorize".into()),
+            oauth_token_url: Some("https://auth.example.com/oauth/token".into()),
+            device_auth_url: None,
+            client_id: Some("cli-client".into()),
+            scopes: Some(vec!["openid".into()]),
+            created_at: 1_795_000_000_000.0,
+            updated_at: 1_795_000_000_000.0,
+        };
+        let s_json = serde_json::to_value(&sub).unwrap();
+        assert_eq!(s_json["authMethod"], "oauth_pkce");
+        assert_eq!(s_json["quota"]["known"], false);
+        assert_eq!(
+            serde_json::from_value::<SubscriptionAccount>(s_json).unwrap(),
+            sub
         );
     }
 

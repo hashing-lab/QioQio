@@ -89,6 +89,11 @@ impl LlmGateway {
         self
     }
 
+    /// 运行期原子更新模型选择配置（PUT /api/models 热生效）。
+    pub fn update_selection(&self, selection: ModelSelectionStrategy) {
+        *self.selection.lock().expect("model selection lock") = selection;
+    }
+
     /// 提交前解析（route-time only）。
     ///
     /// `session_id`：archive 语义 = launch_session_id 或连接 id（会话亲和）。
@@ -232,6 +237,7 @@ mod tests {
                 enabled: true,
                 local: false,
                 health: ProviderHealth::Ok,
+                ..ProviderMeta::default()
             })
             .unwrap();
         PolicyPlane::new(

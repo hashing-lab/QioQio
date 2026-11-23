@@ -289,6 +289,39 @@ export type Provider = {
   lastCheckAt?: number;
   /** $ per 1M tokens (in/out)。 */
   price?: [number, number];
+  authType?: string;
+  configSource?: string;
+  lastError?: string;
+  discoveredModels?: string[];
+  createdAt?: number;
+  updatedAt?: number;
+};
+
+export type ModelCapabilities = {
+  streaming?: boolean;
+  toolCalling?: boolean;
+  vision?: boolean;
+  reasoning?: boolean;
+  /** 仅真实探测或人工确认时为 true；未验证不得标记已支持。 */
+  verified?: boolean;
+  source?: string;
+  updatedAt?: number;
+};
+
+export type ProviderModelEntry = {
+  providerId: string;
+  providerModelId: string;
+  apiFamily?: string;
+  contextWindow?: number;
+  priceInPer1m?: number;
+  priceOutPer1m?: number;
+  priceCacheReadPer1m?: number;
+  priceSource?: string;
+  priceUpdatedAt?: number;
+  priceVerified?: boolean;
+  capabilities?: ModelCapabilities;
+  defaultRoute?: boolean;
+  enabled: boolean;
 };
 
 export type Model = {
@@ -298,6 +331,62 @@ export type Model = {
   context: string;
   providers: string[];
   enabled: boolean;
+  apiFamily?: string;
+  defaultRoute?: boolean;
+  providerEntries?: ProviderModelEntry[];
+};
+
+export type SubscriptionAuthMethod = "oauth_pkce" | "device_auth";
+
+export type SubscriptionAuthStatus =
+  | "pending"
+  | "active"
+  | "expiring"
+  | "expired"
+  | "reauth_required"
+  | "error";
+
+export type SubscriptionQuota = {
+  remaining?: number;
+  limit?: number;
+  unit?: string;
+  resetAt?: number;
+  source: string;
+  updatedAt?: number;
+  known: boolean;
+};
+
+export type SubscriptionAccount = {
+  id: string;
+  providerId: string;
+  label: string;
+  accountIdentity?: string;
+  planType?: string;
+  authMethod: SubscriptionAuthMethod;
+  authStatus: SubscriptionAuthStatus;
+  expiresAt?: number;
+  availableModels: string[];
+  health: ProviderHealth;
+  quota?: SubscriptionQuota;
+  tokenStored: boolean;
+  lastError?: string;
+  oauthAuthorizeUrl?: string;
+  oauthTokenUrl?: string;
+  deviceAuthUrl?: string;
+  clientId?: string;
+  scopes?: string[];
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type DeviceAuthStartResponse = {
+  accountId: string;
+  authMethod: SubscriptionAuthMethod;
+  verificationUri?: string;
+  userCode?: string;
+  authorizeUrl?: string;
+  state: string;
+  expiresInSecs: number;
 };
 
 /* ------------------------------------------------------------------ */
@@ -855,7 +944,13 @@ export type ProxySnapshot = {
 /* §3.8 / §3.10 / §3.13 操作响应                                       */
 /* ------------------------------------------------------------------ */
 
-export type ProviderTestResult = { ok: boolean; latencyMs?: number; error?: string; checkedAt: string };
+export type ProviderTestResult = {
+  ok: boolean;
+  latencyMs?: number;
+  error?: string;
+  checkedAt: string;
+  discoveredModels?: string[];
+};
 
 export type DiagnosticsCheckResult = {
   id: string;

@@ -128,6 +128,51 @@ pub struct ProviderMeta {
     pub local: bool,
     #[serde(default = "default_health")]
     pub health: ProviderHealth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p50: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub err_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_check_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<(f64, f64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_models: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<f64>,
+}
+
+impl Default for ProviderMeta {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            base_url: String::new(),
+            protocol: ProviderProtocol::OpenaiCompat,
+            hosts: Vec::new(),
+            enabled: true,
+            local: false,
+            health: ProviderHealth::Unknown,
+            p50: None,
+            err_rate: None,
+            last_check_at: None,
+            price: None,
+            auth_type: None,
+            config_source: None,
+            last_error: None,
+            discovered_models: None,
+            created_at: None,
+            updated_at: None,
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -281,11 +326,27 @@ impl ProviderRegistry {
             local: Some(provider.local),
             enabled: provider.enabled,
             health: provider.health,
-            p50: None,
-            err_rate: None,
-            last_check_at: None,
-            price: None,
+            p50: provider.p50,
+            err_rate: provider.err_rate,
+            last_check_at: provider.last_check_at,
+            price: provider.price,
+            auth_type: provider.auth_type.clone(),
+            config_source: provider.config_source.clone(),
+            last_error: provider.last_error.clone(),
+            discovered_models: provider.discovered_models.clone(),
+            created_at: provider.created_at,
+            updated_at: provider.updated_at,
         }
+    }
+
+    /// 原地修改既有 Provider 元数据。
+    pub fn patch_in_place<F>(&mut self, provider_id: &str, f: F) -> Option<ProviderMeta>
+    where
+        F: FnOnce(&mut ProviderMeta),
+    {
+        let provider = self.providers.get_mut(provider_id)?;
+        f(provider);
+        Some(provider.clone())
     }
 
     /// 路由期解析（route-time only；ARCH §7）。
@@ -377,6 +438,8 @@ pub fn default_providers() -> Vec<ProviderMeta> {
         enabled: true,
         local: true,
         health: ProviderHealth::Ok,
+        config_source: Some("builtin".to_string()),
+        ..ProviderMeta::default()
     }]
 }
 
@@ -394,6 +457,7 @@ mod tests {
             enabled,
             local: false,
             health,
+            ..ProviderMeta::default()
         }
     }
 

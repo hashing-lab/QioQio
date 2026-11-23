@@ -41,6 +41,13 @@ export type {
   ManualBindingUpsert,
   QuicCaptureCapability,
   FingerprintProfilesSnapshot,
+  ModelCapabilities,
+  ProviderModelEntry,
+  SubscriptionAuthMethod,
+  SubscriptionAuthStatus,
+  SubscriptionQuota,
+  SubscriptionAccount,
+  DeviceAuthStartResponse,
 } from "@/lib/api/schema";
 
 import type {
@@ -141,6 +148,12 @@ export type Provider = {
   lastCheckAt: number;
   /** $ per 1M tokens (in/out), for usage estimates */
   price: [number, number];
+  authType?: string;
+  configSource?: string;
+  lastError?: string;
+  discoveredModels?: string[];
+  createdAt?: number;
+  updatedAt?: number;
 };
 
 export type Model = {
@@ -150,6 +163,9 @@ export type Model = {
   context: string;
   providers: string[];
   enabled: boolean;
+  apiFamily?: string;
+  defaultRoute?: boolean;
+  providerEntries?: import("@/lib/api/schema").ProviderModelEntry[];
 };
 
 export type RequestLog = {

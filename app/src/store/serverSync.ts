@@ -129,6 +129,13 @@ export function refreshModels(): Promise<boolean> {
   });
 }
 
+export function refreshSubscriptions(): Promise<boolean> {
+  return swallow("subscriptions", async () => {
+    const { subscriptions } = await api.subscriptions();
+    useQio.setState({ subscriptions });
+  });
+}
+
 export function refreshEndpoints(): Promise<boolean> {
   return swallow("endpoints", async () => {
     const { endpoints } = await api.endpoints();
@@ -199,6 +206,7 @@ export async function refreshAll(): Promise<void> {
     refreshRules(),
     refreshProviders(),
     refreshModels(),
+    refreshSubscriptions(),
     refreshEndpoints(),
     refreshBypass(),
     refreshRequests(),
@@ -254,6 +262,18 @@ export function connectRuntime(): () => void {
       case "health.changed":
         schedule("status", refreshStatus);
         schedule("providers", refreshProviders);
+        break;
+      case "provider.updated":
+      case "provider.tested":
+        schedule("providers", refreshProviders);
+        schedule("models", refreshModels);
+        schedule("rules", refreshRules);
+        break;
+      case "models.updated":
+        schedule("models", refreshModels);
+        break;
+      case "subscription.updated":
+        schedule("subscriptions", refreshSubscriptions);
         break;
       case "recovery.phase":
         schedule("status", refreshStatus);

@@ -16,6 +16,8 @@ import type {
   Scenario,
   Settings,
   Strategy,
+  SubscriptionAccount,
+  SubscriptionAuthMethod,
   UnknownProcess,
 } from "@/data/types";
 import {
@@ -44,6 +46,7 @@ import type {
   PortsConfig,
   ProxySnapshot,
   RuntimeStatus,
+  DeviceAuthStartResponse,
 } from "@/lib/api/schema";
 import {
   refreshIngress,
@@ -57,6 +60,7 @@ import {
   refreshEvents,
   refreshLaunch,
   refreshModels,
+  refreshSubscriptions,
   refreshSettings,
   refreshStatus,
   refreshUnknown,
@@ -149,6 +153,7 @@ export type Data = {
   rules: Rule[];
   providers: Provider[];
   models: Model[];
+  subscriptions: SubscriptionAccount[];
   endpoints: HostEntry[];
   bypass: HostEntry[];
   requests: RequestLog[];
@@ -216,12 +221,40 @@ type Actions = {
   updateProvider: (id: string, p: Partial<Provider>) => void;
   /** 创建 Provider；resolve(true)=已创建（随后才可保存 Key，避免并发 404）。 */
   addProvider: (p: Provider) => Promise<boolean>;
-  removeProvider: (id: string) => void;
+  removeProvider: (id: string, force?: boolean) => void;
   /** Key 写入 macOS Keychain（PUT /api/providers/{id}/key）；输入后立即提交，UI 不留存。 */
   setProviderKey: (id: string, key: string) => Promise<boolean>;
   removeProviderKey: (id: string) => void;
-  testProvider: (id: string) => Promise<{ ok: boolean; latency: number; detail: string }>;
+  testProvider: (id: string) => Promise<{ ok: boolean; latency: number; detail: string; discoveredModels?: string[] }>;
+  discoverProviderModels: (id: string) => Promise<void>;
   updateModel: (id: string, p: Partial<Model>) => void;
+  upsertModel: (model: Model) => Promise<boolean>;
+  removeModel: (id: string) => void;
+  addSubscription: (body: {
+    providerId: string;
+    label: string;
+    authMethod: SubscriptionAuthMethod;
+    oauthAuthorizeUrl?: string;
+    oauthTokenUrl?: string;
+    deviceAuthUrl?: string;
+    clientId?: string;
+    scopes?: string[];
+    availableModels?: string[];
+  }) => Promise<SubscriptionAccount | null>;
+  removeSubscription: (id: string) => void;
+  startSubscriptionAuth: (id: string) => Promise<DeviceAuthStartResponse | null>;
+  completeSubscriptionAuth: (
+    id: string,
+    body: {
+      state?: string;
+      code?: string;
+      redirectUri?: string;
+      deviceCode?: string;
+      accountIdentity?: string;
+      planType?: string;
+    },
+  ) => Promise<boolean>;
+  refreshSubscription: (id: string) => Promise<void>;
   setHosts: (list: "endpoints" | "bypass", hosts: HostEntry[]) => void;
   /** Console Launch：启动会话（POST /api/launch）与停止（POST /api/launch/{id}/stop）。 */
   launchStart: (body: { executable: string; name?: string }) => void;
@@ -295,6 +328,7 @@ function initialData(): Data {
     rules: [],
     providers: [],
     models: [],
+    subscriptions: [],
     endpoints: [],
     bypass: [],
     requests: [],
@@ -1014,17 +1048,35 @@ export const useQio = create<Store>()(
             return false;
           });
       },
-      removeProvider: (id) => {
+      removeProvider: (id, force) => {
         const demo = demoImpl();
         if (demo) return;
         const name = get().providers.find((p) => p.id === id)?.name ?? id;
         api
-          .deleteProvider(id)
+          .deleteProvider(id, force)
           .then(async () => {
-            await refreshProviders();
-            get().toast({ tone: "ok", title: `已删除 Provider「${name}」` });
+            await Promise.all([refreshProviders(), refreshRules()]);
+            get().toast({
+              tone: "ok",
+              title: `已删除 Provider「${name}」`,
+              detail: force ? "已同步迁移或降级原引用该 Provider 的规则" : undefined,
+            });
           })
-          .catch((e: unknown) => toastApiError(get, e));
+          .catch((e: unknown) => {
+            if (!force && e instanceof ApiError && e.code === "provider_in_use") {
+              get().toast({
+                tone: "warn",
+                title: `「${name}」仍被路由规则引用`,
+                detail: e.userMessage,
+                action: {
+                  label: "强制删除并迁移规则",
+                  run: () => get().removeProvider(id, true),
+                },
+              });
+              return;
+            }
+            toastApiError(get, e);
+          });
       },
       setProviderKey: (id, key) => {
         const demo = demoImpl();
@@ -1064,11 +1116,16 @@ export const useQio = create<Store>()(
         return api
           .testProvider(id)
           .then(async (r) => {
-            await refreshProviders();
+            await Promise.all([refreshProviders(), refreshModels()]);
             return {
               ok: r.ok,
               latency: r.latencyMs ?? 0,
-              detail: r.ok ? "连通性测试通过（后端真实探测）" : (r.error ?? "测试失败"),
+              detail: r.ok
+                ? r.discoveredModels?.length
+                  ? `连通性测试通过 · 发现 ${r.discoveredModels.length} 个模型`
+                  : "连通性测试通过（后端真实探测）"
+                : (r.error ?? "测试失败"),
+              discoveredModels: r.discoveredModels,
             };
           })
           .catch((e: unknown) => ({
@@ -1077,15 +1134,115 @@ export const useQio = create<Store>()(
             detail: e instanceof ApiError ? e.userMessage : String(e),
           }));
       },
+      discoverProviderModels: async (id) => {
+        if (demoImpl()) return;
+        try {
+          const r = await api.discoverProviderModels(id);
+          await Promise.all([refreshProviders(), refreshModels()]);
+          get().toast({
+            tone: r.ok ? "ok" : "warn",
+            title: r.ok
+              ? `发现 ${r.discoveredModels?.length ?? 0} 个模型`
+              : "模型发现失败",
+            detail: r.ok
+              ? "已合并至 Models 目录，未知价格/能力如实标注 Unknown"
+              : r.error,
+          });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        }
+      },
       updateModel: (id, p) => {
         const demo = demoImpl();
         if (demo) return demo.updateModel(id, p);
         const m = get().models.find((x) => x.id === id);
         if (!m) return;
         api
-          .patchModelCatalog([{ ...m, ...p }])
+          .upsertModelCatalog({ ...m, ...p })
           .then(() => refreshModels())
           .catch((e: unknown) => toastApiError(get, e));
+      },
+      upsertModel: async (model) => {
+        if (demoImpl()) return false;
+        try {
+          await api.upsertModelCatalog(model);
+          await refreshModels();
+          get().toast({ tone: "ok", title: `已保存模型「${model.id}」` });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      removeModel: (id) => {
+        if (demoImpl()) return;
+        api
+          .deleteModelCatalog(id)
+          .then(async () => {
+            await refreshModels();
+            get().toast({ tone: "ok", title: `已删除模型「${id}」` });
+          })
+          .catch((e: unknown) => toastApiError(get, e));
+      },
+      addSubscription: async (body) => {
+        if (demoImpl()) return null;
+        try {
+          const { subscription } = await api.createSubscription(body);
+          await refreshSubscriptions();
+          get().toast({ tone: "ok", title: `已创建订阅账号「${subscription.label}」` });
+          return subscription;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return null;
+        }
+      },
+      removeSubscription: (id) => {
+        if (demoImpl()) return;
+        api
+          .deleteSubscription(id)
+          .then(async () => {
+            await refreshSubscriptions();
+            get().toast({ tone: "ok", title: "已移除订阅账号并清理 Keychain 令牌" });
+          })
+          .catch((e: unknown) => toastApiError(get, e));
+      },
+      startSubscriptionAuth: async (id) => {
+        if (demoImpl()) return null;
+        try {
+          return await api.startSubscriptionAuth(id);
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return null;
+        }
+      },
+      completeSubscriptionAuth: async (id, body) => {
+        if (demoImpl()) return false;
+        try {
+          await api.completeSubscriptionAuth(id, body);
+          await refreshSubscriptions();
+          get().toast({ tone: "ok", title: "官方订阅授权完成", detail: "Token 已加密存入 Keychain" });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      refreshSubscription: async (id) => {
+        if (demoImpl()) return;
+        try {
+          const { subscription } = await api.refreshSubscription(id);
+          await refreshSubscriptions();
+          get().toast({
+            tone: subscription.authStatus === "active" ? "ok" : "warn",
+            title:
+              subscription.authStatus === "reauth_required"
+                ? "Refresh Token 已失效，需重新授权"
+                : "订阅令牌刷新完成",
+            detail: subscription.lastError,
+          });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        }
       },
       setHosts: (list, hosts) => {
         const demo = demoImpl();
