@@ -38,7 +38,7 @@ export function CommandPalette() {
       hint: strategyTag(a, s.rules, s.models, s.settings).text,
       icon: <AgentIcon agent={a} size={18} className={a.kind === "unknown" ? "text-fg-2" : ""} />,
       run: () => {
-        s.setPage("home");
+        s.setPage("agents");
         s.selectAgent(a.id, true);
       },
     })),

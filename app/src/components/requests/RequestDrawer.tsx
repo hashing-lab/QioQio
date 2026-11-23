@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Check, CornerDownRight, Lock, X, XCircle } from "lucide-react";
+import { Check, CornerDownRight, Eye, Lock, X, XCircle } from "lucide-react";
 import { useQio } from "@/store/useQio";
 import { api } from "@/lib/api/client";
 import { Drawer, DialogClose, DialogTitle } from "@/components/ui/dialog";
@@ -7,6 +7,7 @@ import { Chip, Input, Segmented } from "@/components/ui/controls";
 import { Button } from "@/components/ui/button";
 import { clock, ms, tokens, bytes } from "@/lib/format";
 import { STRATEGY_META } from "@/lib/routing";
+import { redactHeaderPairs, redactQueryString } from "@/core/redaction";
 import { cn } from "@/lib/cn";
 import type { RequestDetail, RequestLog } from "@/data/types";
 import type { BodyStorageMeta, HeaderPair } from "@/lib/api/schema";
@@ -19,7 +20,7 @@ const BT_MODE_LABEL: Record<string, string> = {
   decoder: "B：Decoder 解码交付",
 };
 
-type Tab = "overview" | "routing" | "usage" | "diag" | "exchange";
+type Tab = "exchange" | "routing" | "overview" | "timing" | "usage" | "headers" | "events";
 
 export function RequestDrawer() {
   const s = useQio();
@@ -28,17 +29,16 @@ export function RequestDrawer() {
   const [tab, setTab] = React.useState<Tab>("overview");
   React.useEffect(() => setTab("overview"), [s.drawerReqId]);
   const prov = r ? s.providers.find((p) => p.id === r.provider) : undefined;
-  // passthrough / tunnel：连接元数据事件；与 Gateway 解析的 LLM 请求分开呈现（08_STAGE_7 C）。
   const isConnectionOnly = r ? r.action === "passthrough" || r.status === "tunnel" : false;
 
   return (
-    <Drawer open={!!r} onOpenChange={(v) => !v && s.openRequest(null)} label="请求详情" width={480}>
+    <Drawer open={!!r} onOpenChange={(v) => !v && s.openRequest(null)} label="请求详情" width={540}>
       {r && (
         <>
           <div className="flex items-start gap-3 border-b border-line px-5 pt-4 pb-3">
             <div className="min-w-0 flex-1">
               <DialogTitle className="flex items-center gap-2 text-[15px] font-semibold">
-                <span className="font-mono text-[13px]">{r.path}</span>
+                <span className="truncate font-mono text-[13px]">{r.path}</span>
                 <StatusCell r={r} />
               </DialogTitle>
               <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-fg-2">
@@ -56,16 +56,18 @@ export function RequestDrawer() {
               <X className="size-4" />
             </DialogClose>
           </div>
-          <div className="border-b border-line px-5 py-2">
+          <div className="no-scrollbar overflow-x-auto border-b border-line px-5 py-2">
             <Segmented
               value={tab}
               onChange={setTab}
               options={[
-                { value: "overview", label: "Overview" },
-                { value: "exchange", label: "Exchange" },
-                { value: "routing", label: "Routing" },
-                { value: "usage", label: "Usage" },
-                { value: "diag", label: "Diagnostics" },
+                { value: "overview", label: "概览" },
+                { value: "exchange", label: "请求/响应" },
+                { value: "routing", label: "路由链" },
+                { value: "timing", label: "耗时" },
+                { value: "usage", label: "用量/费用" },
+                { value: "headers", label: "协议头" },
+                { value: "events", label: "事件流" },
               ]}
             />
           </div>
@@ -91,13 +93,9 @@ export function RequestDrawer() {
                         ["出口状态", <span>{r.code ? `HTTP ${r.code}` : r.status === "tunnel" ? "TCP 隧道" : "—"}</span>],
                       ]}
                     />
-                    <div className="flex gap-2 rounded-[9px] bg-black/[0.03] px-3 py-2.5 text-[12px] text-fg-2 dark:bg-white/[0.04]">
-                      <Lock className="mt-px size-3.5 shrink-0 text-fg-3" />
-                      <span>
-                        该连接按「透传」处理：QioQio 只记录连接元数据（主机、字节、时长），不解析
-                        URL、模型或 Token，也没有请求正文。模型与用量信息不适用于透传连接。
-                      </span>
-                    </div>
+                    <Note>
+                      该连接按「透传」处理：QioQio 只记录连接元数据（主机、字节、时长），不解密也没有请求正文。
+                    </Note>
                   </>
                 ) : (
                   <>
@@ -108,32 +106,33 @@ export function RequestDrawer() {
                         ["命中规则", <span>{r.ruleName}</span>],
                         ["动作", <span>{STRATEGY_META[r.action].label}</span>],
                         ["进程", <span className="font-mono text-[11.5px]">{r.processLabel}</span>],
-                        [
-                          "延迟",
-                          <span className="tabular">
-                            {r.status === "streaming" ? "进行中…" : ms(r.latency)}
-                          </span>,
-                        ],
+                        ["延迟", <span className="tabular">{r.status === "streaming" ? "进行中…" : ms(r.latency)}</span>],
                         [
                           "改写",
-                          <span>
-                            {r.requestModified
-                              ? "请求已被改写（model/Provider）"
-                              : "请求未改写（request_modified=false）"}
-                          </span>,
+                          <span>{r.requestModified ? "请求已被改写（model/Provider）" : "未改写 (request_modified=false)"}</span>,
                         ],
+                        ["错误", r.error ? <span className="text-err">{r.error}</span> : <span className="text-fg-3">无</span>],
                       ]}
                     />
-                    {r.status !== "error" && <Timeline r={r} />}
+                    <TlsAndAttributionCard
+                      ingressTls={detail?.ingressTls ?? r.ingressTls}
+                      attribution={detail?.applicationAttribution ?? r.applicationAttribution}
+                      egressTls={detail?.egressTlsProfile ?? r.egressTlsProfile}
+                      connected={s.connection === "open"}
+                      onRefresh={() => r.id && s.openRequest(r.id)}
+                      onToast={s.toast}
+                    />
                     <Note>{exchangeSummary(detail)}</Note>
                   </>
                 )}
               </div>
             )}
-            {tab === "exchange" && <Exchange r={r} detail={detail} />}
+
+            {tab === "exchange" && <Exchange r={r} detail={detail} redact={s.settings.redact} />}
+
             {tab === "routing" && (
               <div className="flex flex-col gap-3">
-                <p className="text-fg-2">按优先级依次评估，第一条全部条件匹配的规则生效。</p>
+                <p className="text-fg-2">由后端唯一 PolicyEvaluator 按顺序评估，第一条全部条件匹配的规则生效。</p>
                 <ol className="flex flex-col gap-1">
                   {r.trace.map((t, i) => (
                     <li
@@ -162,8 +161,7 @@ export function RequestDrawer() {
                   <div className="flex gap-2 rounded-[9px] bg-warn-soft px-3 py-2 text-[12px]">
                     <CornerDownRight className="mt-px size-3.5 shrink-0 text-warn" />
                     <span>
-                      备用 Provider 已触发：{r.fallback.reason}，请求改发 <b>{r.fallback.to}</b>
-                      （同一模型）。
+                      备用 Provider 已触发：{r.fallback.reason}，请求改发 <b>{r.fallback.to}</b>。
                     </span>
                   </div>
                 )}
@@ -180,6 +178,35 @@ export function RequestDrawer() {
                 </Button>
               </div>
             )}
+
+            {tab === "timing" && (
+              <div className="flex flex-col gap-4">
+                <Timeline r={r} />
+                <KV
+                  rows={[
+                    ["总耗时", <span className="font-mono tabular">{r.status === "streaming" ? "进行中" : ms(r.latency)}</span>],
+                    ["TTFT（首 Token）", <span className="font-mono tabular">{r.ttft > 0 ? ms(r.ttft) : "—"}</span>],
+                    [
+                      "首事件时间",
+                      <span className="font-mono tabular">
+                        {detail?.dev?.firstEventMs !== undefined ? ms(detail.dev.firstEventMs) : "—"}
+                      </span>,
+                    ],
+                    [
+                      "流量字节",
+                      <span className="font-mono tabular">
+                        {detail?.dev
+                          ? `↑ ${bytes(detail.dev.bytesToUpstream)} · ↓ ${bytes(detail.dev.bytesToClient)}`
+                          : r.bytes
+                            ? bytes(r.bytes)
+                            : "—"}
+                      </span>,
+                    ],
+                  ]}
+                />
+              </div>
+            )}
+
             {tab === "usage" && (
               <div className="flex flex-col gap-4">
                 {isConnectionOnly ? (
@@ -195,9 +222,9 @@ export function RequestDrawer() {
                     <div className="flex items-center gap-2">
                       <Chip tone={r.usageQuality === "estimated" ? "warn" : "ok"}>
                         {r.usageQuality === "estimated"
-                          ? "Token 用量为估算值（usage.quality=estimated）"
+                          ? "Token 用量为估算值 (usage.quality=estimated)"
                           : r.usageQuality === "upstream"
-                            ? "Token 用量为上游上报（usage.quality=upstream）"
+                            ? "Token 用量为上游上报 (usage.quality=upstream)"
                             : "无 usage 数据"}
                       </Chip>
                     </div>
@@ -209,11 +236,11 @@ export function RequestDrawer() {
                     <KV
                       rows={[
                         [
-                          "估算成本",
+                          "估算费用",
                           <span className="tabular">
                             {prov && (prov.price[0] > 0 || prov.price[1] > 0)
                               ? `$${(((r.tokensIn - r.cached) * prov.price[0] + r.cached * prov.price[0] * 0.1 + r.tokensOut * prov.price[1]) / 1e6).toFixed(4)}`
-                              : "—（原始上游未配置价格）"}
+                              : "Unknown（未配置模型价格表）"}
                           </span>,
                         ],
                         ["TTFT", <span className="tabular">{ms(r.ttft)}</span>],
@@ -228,208 +255,49 @@ export function RequestDrawer() {
                         <KV
                           rows={[
                             [
-                              "模式 / 引擎 / 实际执行",
+                              "模式 / 引擎",
                               <span>
                                 {BT_MODE_LABEL[r.babelTele.mode] ?? r.babelTele.mode} ·{" "}
                                 <span className="font-mono text-[11px]">
                                   {r.babelTele.compressionBackend ?? "deterministic"}
                                 </span>{" "}
-                                →{" "}
-                                <span className="font-mono text-[11px]">{r.babelTele.effectiveMode}</span>
+                                → <span className="font-mono text-[11px]">{r.babelTele.effectiveMode}</span>
                               </span>,
                             ],
                             [
                               "压缩执行",
                               <span>
-                                {r.babelTele.compressed ? "是" : "否"}（压缩{" "}
-                                {r.babelTele.compressedSegments} 段 · 跳过{" "}
-                                {r.babelTele.skippedSegments} 段
-                                {r.babelTele.skipReasons?.length
-                                  ? ` · ${r.babelTele.skipReasons.join(", ")}`
-                                  : ""}
-                                ）
+                                {r.babelTele.compressed ? "是" : "否"}（压缩 {r.babelTele.compressedSegments} 段 · 跳过{" "}
+                                {r.babelTele.skippedSegments} 段）
                               </span>,
                             ],
                             [
-                              "估算 Token / 净节省",
+                              "净节省",
                               <span className="tabular">
                                 {tokens(r.babelTele.originalEstimatedTokens)} →{" "}
-                                {tokens(r.babelTele.compressedEstimatedTokens)}
-                                {r.babelTele.protocolNoteEstimatedTokens
-                                  ? ` +${tokens(r.babelTele.protocolNoteEstimatedTokens)} note`
-                                  : ""}
-                                {" · 净节省 "}
+                                {tokens(r.babelTele.compressedEstimatedTokens)} · 净节省{" "}
                                 {r.babelTele.netEstimatedSavedTokens ?? 0}（
                                 {(r.babelTele.savedRatio * 100).toFixed(1)}%）
                               </span>,
                             ],
                             [
-                              "编译 / 缓存 / 锚点",
-                              <span className="tabular">
-                                {ms(r.babelTele.compileDurationMs)} · 缓存 {r.babelTele.cacheHits}/
-                                {r.babelTele.cacheHits + r.babelTele.cacheMisses} · 锚点{" "}
-                                {r.babelTele.anchorsPreserved}/{r.babelTele.anchorsTotal}
-                                {r.babelTele.anchorFallbackCount > 0
-                                  ? `（回退 ${r.babelTele.anchorFallbackCount}）`
-                                  : ""}
-                              </span>,
-                            ],
-                            ...(r.babelTele.compressionBackend === "llm" ||
-                            r.babelTele.compressorExecuted ||
-                            (r.babelTele.compressorStatus &&
-                              r.babelTele.compressorStatus !== "not_applicable")
-                              ? ([
-                                  [
-                                    "Compressor 状态",
-                                    <span>
-                                      {r.babelTele.compressorExecuted ? "已执行" : "未执行"}（
-                                      <span className="font-mono text-[11px]">
-                                        {r.babelTele.compressorStatus ?? "—"}
-                                      </span>
-                                      {r.babelTele.compressorCalls
-                                        ? ` · ${r.babelTele.compressorCalls} calls`
-                                        : ""}
-                                      {r.babelTele.compressorReasoningStatus
-                                        ? ` · ${r.babelTele.compressorReasoningStatus}`
-                                        : ""}
-                                      ）
-                                    </span>,
-                                  ],
-                                  ...(r.babelTele.compressorExecuted ||
-                                  r.babelTele.compressorTokensIn !== undefined ||
-                                  r.babelTele.compressorDurationMs !== undefined
-                                    ? ([
-                                        [
-                                          "Compressor 额外用量",
-                                          <span className="tabular">
-                                            {tokens(r.babelTele.compressorTokensIn ?? 0)} in /{" "}
-                                            {tokens(r.babelTele.compressorTokensOut ?? 0)} out
-                                            {r.babelTele.compressorUsageQuality
-                                              ? ` (${r.babelTele.compressorUsageQuality})`
-                                              : ""}
-                                            {r.babelTele.compressorDurationMs !== undefined
-                                              ? ` · ${ms(r.babelTele.compressorDurationMs)}`
-                                              : ""}
-                                            {r.babelTele.compressorCostEstimate !== undefined
-                                              ? ` · $${r.babelTele.compressorCostEstimate.toFixed(6)}`
-                                              : ""}
-                                          </span>,
-                                        ],
-                                      ] as [string, React.ReactNode][])
-                                    : []),
-                                ] as [string, React.ReactNode][])
-                              : []),
-                            [
-                              "Decoder 状态",
+                              "Decoder",
                               <span>
-                                {r.babelTele.decoderExecuted ? "已执行" : "未执行"}（
-                                <span className="font-mono text-[11px]">{r.babelTele.decoderStatus}</span>
-                                {r.babelTele.decoderReason ? ` · ${r.babelTele.decoderReason}` : ""}
-                                {r.babelTele.decoderReasoningStatus
-                                  ? ` · ${r.babelTele.decoderReasoningStatus}`
-                                  : ""}
-                                ）
+                                {r.babelTele.decoderExecuted ? "已执行" : "未执行"} · {r.babelTele.decoderStatus}
                               </span>,
                             ],
-                            ...(r.babelTele.decoderExecuted ||
-                            r.babelTele.decoderTokensIn !== undefined ||
-                            r.babelTele.decoderDurationMs !== undefined
-                              ? ([
-                                  [
-                                    "Decoder 额外用量",
-                                    <span className="tabular">
-                                      {tokens(r.babelTele.decoderTokensIn ?? 0)} in /{" "}
-                                      {tokens(r.babelTele.decoderTokensOut ?? 0)} out
-                                      {r.babelTele.decoderUsageQuality
-                                        ? ` (${r.babelTele.decoderUsageQuality})`
-                                        : ""}
-                                    </span>,
-                                  ],
-                                  [
-                                    "Decoder 耗时 / 成本",
-                                    <span className="tabular">
-                                      {r.babelTele.decoderDurationMs !== undefined
-                                        ? ms(r.babelTele.decoderDurationMs)
-                                        : "—"}
-                                      {" · "}
-                                      {r.babelTele.decoderCostEstimate !== undefined
-                                        ? `$${r.babelTele.decoderCostEstimate.toFixed(6)}`
-                                        : "—"}
-                                    </span>,
-                                  ],
-                                ] as [string, React.ReactNode][])
-                              : []),
                           ]}
                         />
                       </div>
                     )}
-                    <TlsAndAttributionCard
-                      ingressTls={detail?.ingressTls ?? r.ingressTls}
-                      attribution={detail?.applicationAttribution ?? r.applicationAttribution}
-                      egressTls={detail?.egressTlsProfile ?? r.egressTlsProfile}
-                      connected={s.connection === "open"}
-                      onRefresh={() => {
-                        if (r.id) s.openRequest(r.id);
-                      }}
-                      onToast={s.toast}
-                    />
                   </>
                 )}
               </div>
             )}
-            {tab === "diag" && (
-              <div className="flex flex-col gap-3">
-                <KV
-                  rows={[
-                    [
-                      "上游状态",
-                      <span>
-                        {r.status === "streaming"
-                          ? "进行中"
-                          : r.code
-                            ? `HTTP ${r.code}`
-                            : r.status === "tunnel"
-                              ? "TCP 隧道正常关闭"
-                              : "—"}
-                      </span>,
-                    ],
-                    [
-                      "处理阶段",
-                      <span>
-                        {isConnectionOnly
-                          ? "未解密（CONNECT 隧道，pre-TLS 直接转发）"
-                          : s.settings.httpsInspection
-                            ? "已由 Gateway 解析（HTTPS 需信任 QioQio 本地 CA）"
-                            : "已由 Gateway 解析（HTTPS 解析已关闭，仅 HTTP 可解析）"}
-                      </span>,
-                    ],
-                    [
-                      "重试",
-                      <span>
-                        {r.code === 429
-                          ? `上游返回 429 · 设置允许重试 ${s.settings.retries} 次（是否重试由后台策略决定）`
-                          : "—"}
-                      </span>,
-                    ],
-                    [
-                      "错误",
-                      r.error ? (
-                        <span className="text-err">{r.error}</span>
-                      ) : (
-                        <span className="text-fg-3">无</span>
-                      ),
-                    ],
-                  ]}
-                />
-                {r.trace.some((t) => t.ruleId === "-") && (
-                  <Chip tone="violet">非白名单 Endpoint · 安全透传</Chip>
-                )}
-                <p className="text-[11.5px] leading-snug text-fg-3">
-                  被「绕过 Gateway」策略处理的流量不会出现在请求记录中（bypass 完全不进入
-                  QioQio）；这里的每条记录都经过 QioQio 控制链。
-                </p>
-              </div>
-            )}
+
+            {tab === "headers" && <HeadersTab detail={detail} redact={s.settings.redact} />}
+
+            {tab === "events" && <EventsTab r={r} detail={detail} />}
           </div>
         </>
       )}
@@ -437,9 +305,110 @@ export function RequestDrawer() {
   );
 }
 
+function HeadersTab({ detail, redact }: { detail: RequestDetail | null; redact: boolean }) {
+  if (!detail || detail.state === "loading") return <Note>正在加载协议头…</Note>;
+  const dev = detail.dev;
+  if (!dev) {
+    return (
+      <Note>
+        未记录协议头详情（需在「偏好设置」中开启开发模式并重启 daemon，或该连接为未解密透传）。
+      </Note>
+    );
+  }
+  const reqHeaders = redactHeaderPairs(dev.requestHeaders, redact);
+  const upHeaders = redactHeaderPairs(dev.upstreamRequestHeaders, redact);
+  const respHeaders = redactHeaderPairs(dev.responseHeaders, redact);
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-between text-[11.5px] text-fg-3">
+        <span>Authorization / API Key / Cookie 自动脱敏：{redact ? "已开启" : "已关闭"}</span>
+      </div>
+      <HeaderSection title="客户端 → QioQio 请求头" headers={reqHeaders} />
+      <HeaderSection title="QioQio → 上游请求头（改写后）" headers={upHeaders} />
+      <HeaderSection title="上游 → QioQio 响应头" headers={respHeaders} />
+    </div>
+  );
+}
+
+function HeaderSection({ title, headers }: { title: string; headers: HeaderPair[] }) {
+  return (
+    <section className="overflow-hidden rounded-[9px] border border-line">
+      <div className="border-b border-line bg-black/[0.02] px-3 py-2 text-[12px] font-medium dark:bg-white/[0.02]">
+        {title}（{headers.length}）
+      </div>
+      <div className="p-3">
+        {headers.length === 0 ? (
+          <span className="text-[11.5px] text-fg-3">无</span>
+        ) : (
+          <HeaderList headers={headers} />
+        )}
+      </div>
+    </section>
+  );
+}
+
+function EventsTab({ r, detail }: { r: RequestLog; detail: RequestDetail | null }) {
+  const events: Array<{ at: string; label: string; detail: string }> = [
+    {
+      at: clock(r.ts),
+      label: "request.received",
+      detail: `${r.method ?? "REQUEST"} ${r.endpoint}${r.path} · 来源 ${r.processLabel}`,
+    },
+    {
+      at: clock(r.ts),
+      label: "request.routed",
+      detail: `规则「${r.ruleName}」· 动作 ${STRATEGY_META[r.action].label} → ${r.provider}`,
+    },
+  ];
+  if (r.fallback) {
+    events.push({
+      at: clock(r.ts),
+      label: "route.fallback",
+      detail: `${r.fallback.from} → ${r.fallback.to} (${r.fallback.reason})`,
+    });
+  }
+  if (detail?.dev?.firstEventMs !== undefined) {
+    events.push({
+      at: `+${ms(detail.dev.firstEventMs)}`,
+      label: "upstream.first_event",
+      detail: `收到上游首字节 / SSE 首事件`,
+    });
+  }
+  if (r.ttft > 0) {
+    events.push({
+      at: `+${ms(r.ttft)}`,
+      label: "upstream.ttft",
+      detail: `首 Token 到达客户端`,
+    });
+  }
+  events.push({
+    at: r.endAt ? clock(r.endAt) : `+${ms(r.latency)}`,
+    label: r.status === "error" ? "request.failed" : r.status === "streaming" ? "stream.active" : "response.completed",
+    detail: r.error
+      ? r.error
+      : r.code
+        ? `HTTP ${r.code} · 总耗时 ${ms(r.latency)}`
+        : `状态 ${r.status}`,
+  });
+
+  return (
+    <ol className="flex flex-col gap-2">
+      {events.map((ev, i) => (
+        <li key={i} className="flex items-start gap-3 rounded-lg border border-line px-3 py-2">
+          <span className="w-[64px] shrink-0 font-mono text-[11px] text-fg-3 tabular">{ev.at}</span>
+          <div className="min-w-0 flex-1">
+            <div className="font-mono text-[11.5px] font-medium text-fg">{ev.label}</div>
+            <div className="mt-0.5 text-[11.5px] text-fg-2">{ev.detail}</div>
+          </div>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
 function KV({ rows }: { rows: [string, React.ReactNode][] }) {
   return (
-    <dl className="grid grid-cols-[84px_1fr] gap-x-3 gap-y-2">
+    <dl className="grid grid-cols-[90px_1fr] gap-x-3 gap-y-2">
       {rows.map(([k, v]) => (
         <React.Fragment key={k}>
           <dt className="text-fg-3">{k}</dt>
@@ -592,11 +561,11 @@ function TlsAndAttributionCard({
           <Button size="xs" disabled={busy || !bindApp.trim()} onClick={() => void handleBind()}>
             手工绑定 JA4
           </Button>
-          {attribution?.attributionSource === "manual_binding" || attribution?.conflict ? (
+          {(attribution?.attributionSource === "manual_binding" || attribution?.conflict) && (
             <Button size="xs" disabled={busy} onClick={() => void handleRevoke()}>
               撤销绑定
             </Button>
-          ) : null}
+          )}
         </div>
       )}
     </div>
@@ -639,12 +608,7 @@ function Timeline({ r }: { r: { ttft: number; latency: number; status: string } 
   );
 }
 
-/* --------------------------- Exchange：完整请求 / 响应 --------------------------- */
-
-/** 抽屉里直接渲染的正文上限：超过只显示前缀（「复制」仍是全文），避免
- *  开发模式下数 MB 文本拖垮 WebView。 */
 const RENDER_CAP = 200_000;
-/** JSON 正文美化只在体积可控时做。 */
 const PRETTY_JSON_CAP = 1_000_000;
 
 function hasPayload(d: RequestDetail): boolean {
@@ -658,21 +622,19 @@ function hasPayload(d: RequestDetail): boolean {
   );
 }
 
-/** Overview 页签的一句话状态（如实：未加载不假装有/没有）。 */
 function exchangeSummary(detail: RequestDetail | null): string {
-  if (!detail || detail.state === "loading") return "请求与响应正文、头部在「Exchange」页签查看。";
-  if (detail.state === "failed") return "完整记录不可用（daemon 重启后内存里的记录会清空）。";
+  if (!detail || detail.state === "loading") return "请求与响应正文可在「请求/响应」页签按需展开查看。";
+  if (detail.state === "failed") return "完整记录不可用（daemon 重启后未落盘的记录会清空）。";
   if (!hasPayload(detail)) {
     return "这条记录没有捕获正文：只保存了元数据（模型、Token、延迟、状态）。";
   }
-  return "已捕获请求与响应（正文与头部），完整内容在「Exchange」页签。";
+  return "已捕获请求与响应，完整内容可在「请求/响应」页签展开查看。";
 }
 
 function count(n: number): string {
   return n.toLocaleString("zh-CN");
 }
 
-/** JSON 正文缩进美化；SSE / 非 JSON 原样。 */
 function prettyBody(text: string): string {
   if (text.length > PRETTY_JSON_CAP) return text;
   const first = text.trimStart()[0];
@@ -697,9 +659,9 @@ function HeaderList({ headers }: { headers: HeaderPair[] }) {
   return (
     <dl className="flex flex-col gap-1">
       {headers.map((h, i) => (
-        <div key={h.name + i} className="grid grid-cols-[minmax(150px,42%)_1fr] gap-x-2">
-          <dt className="break-all font-mono text-[11px] text-fg-3">{h.name}</dt>
-          <dd className="min-w-0 break-all font-mono text-[11px]">{h.value}</dd>
+        <div key={h.name + i} className="grid grid-cols-[minmax(140px,40%)_1fr] gap-x-2">
+          <dt className="font-mono text-[11px] break-all text-fg-3">{h.name}</dt>
+          <dd className="min-w-0 font-mono text-[11px] break-all">{h.value}</dd>
         </div>
       ))}
     </dl>
@@ -722,6 +684,7 @@ function Payload({
   storageMeta?: BodyStorageMeta;
 }) {
   const [copied, setCopied] = React.useState(false);
+  const [revealed, setRevealed] = React.useState(false);
   const hasBody = body !== undefined;
   const visible =
     body === undefined ? "" : body.length > RENDER_CAP ? body.slice(0, RENDER_CAP) : body;
@@ -732,7 +695,7 @@ function Payload({
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
-      /* 剪贴板不可用：正文仍可选中复制 */
+      /* ignore */
     }
   };
   return (
@@ -740,11 +703,16 @@ function Payload({
       <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2">
         <span className="text-[12px] font-medium">{title}</span>
         <div className="flex items-center gap-1.5">
-          {meta && <span className="text-[11px] tabular text-fg-3">{meta}</span>}
+          {meta && <span className="text-[11px] text-fg-3 tabular">{meta}</span>}
           {hasBody && (
-            <Button size="xs" variant="ghost" onClick={() => void copy()}>
-              {copied ? "已复制" : "复制"}
-            </Button>
+            <>
+              <Button size="xs" variant="ghost" onClick={() => setRevealed((v) => !v)}>
+                <Eye className="size-3" /> {revealed ? "收起" : "查看正文"}
+              </Button>
+              <Button size="xs" variant="ghost" onClick={() => void copy()}>
+                {copied ? "已复制" : "复制"}
+              </Button>
+            </>
           )}
         </div>
       </div>
@@ -752,7 +720,7 @@ function Payload({
         .filter((g) => (g.headers?.length ?? 0) > 0)
         .map((g) => (
           <details key={g.label} className="border-b border-line px-3 py-2">
-            <summary className="cursor-pointer select-none text-[11.5px] text-fg-2">
+            <summary className="cursor-pointer text-[11.5px] text-fg-2 select-none">
               {g.label} · {g.headers?.length}
             </summary>
             <div className="mt-2">
@@ -761,16 +729,29 @@ function Payload({
           </details>
         ))}
       {hasBody ? (
-        <div className="thin-scroll max-h-[440px] overflow-auto px-3 py-2">
-          <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-[1.6]">
-            {prettyBody(visible)}
-          </pre>
-          {body !== undefined && body.length > RENDER_CAP && (
-            <p className="mt-2 text-[11px] text-fg-3">
-              仅显示前 {count(RENDER_CAP)} 个字符（全文 {count(body.length)} 个字符）；「复制」得到全文。
-            </p>
-          )}
-        </div>
+        revealed ? (
+          <div className="thin-scroll max-h-[420px] overflow-auto px-3 py-2">
+            <pre className="font-mono text-[11px] leading-[1.6] break-all whitespace-pre-wrap">
+              {prettyBody(visible)}
+            </pre>
+            {body !== undefined && body.length > RENDER_CAP && (
+              <p className="mt-2 text-[11px] text-fg-3">
+                仅显示前 {count(RENDER_CAP)} 个字符（全文 {count(body.length)} 个字符）；「复制」得到全文。
+              </p>
+            )}
+          </div>
+        ) : (
+          <div className="flex items-center justify-between px-3 py-2 text-[11.5px] text-fg-3">
+            <span>正文已就绪（{count(body.length)} 字符），默认隐藏以保护屏幕隐私。</span>
+            <button
+              type="button"
+              className="font-medium text-accent-fg hover:underline"
+              onClick={() => setRevealed(true)}
+            >
+              展开正文
+            </button>
+          </div>
+        )
       ) : storageMeta?.evicted ? (
         <p className="px-3 py-2 text-[12px] text-fg-3">
           正文已因磁盘空间配额清理，元数据与统计仍保留。
@@ -786,7 +767,15 @@ function Payload({
   );
 }
 
-function Exchange({ r, detail }: { r: RequestLog; detail: RequestDetail | null }) {
+function Exchange({
+  r,
+  detail,
+  redact,
+}: {
+  r: RequestLog;
+  detail: RequestDetail | null;
+  redact: boolean;
+}) {
   if (!detail || detail.state === "loading") return <Note>正在加载完整记录…</Note>;
   if (detail.state === "failed") {
     return <Note>完整记录不可用（daemon 重启后内存里的记录会清空）。</Note>;
@@ -803,41 +792,18 @@ function Exchange({ r, detail }: { r: RequestLog; detail: RequestDetail | null }
   const dev = detail.dev;
   const rows: [string, React.ReactNode][] = [];
   if (dev) {
-    rows.push([
-      "实际发往",
-      <span className="break-all font-mono text-[11.5px]">{dev.upstreamUrl}</span>,
-    ]);
+    rows.push(["实际发往", <span className="font-mono text-[11.5px] break-all">{dev.upstreamUrl}</span>]);
     if (dev.query) {
       rows.push([
         "Query",
-        <span className="break-all font-mono text-[11.5px]">{dev.query}</span>,
+        <span className="font-mono text-[11.5px] break-all">
+          {redactQueryString(dev.query, redact)}
+        </span>,
       ]);
     }
     rows.push(["决策原因", <span>{dev.reason || "—"}</span>]);
-    if (dev.detail) {
-      rows.push([
-        "网关说明",
-        <span className="break-all font-mono text-[11.5px]">{dev.detail}</span>,
-      ]);
-    }
-    rows.push([
-      "收发字节",
-      <span className="tabular">
-        ↑ {bytes(dev.bytesToUpstream)} · ↓ {bytes(dev.bytesToClient)}
-      </span>,
-    ]);
-    if (dev.firstEventMs !== undefined) {
-      rows.push(["首事件", <span className="tabular">{ms(dev.firstEventMs)}</span>]);
-    }
-    rows.push([
-      "连接",
-      <span className="break-all font-mono text-[11.5px]">
-        {dev.connectionId} · {dev.listener} · {dev.adapter}
-      </span>,
-    ]);
   }
-  const chars = (text?: string) =>
-    text === undefined ? "未捕获" : `${count(text.length)} 字符`;
+  const chars = (text?: string) => (text === undefined ? "未捕获" : `${count(text.length)} 字符`);
   return (
     <div className="flex flex-col gap-3">
       {rows.length > 0 && <KV rows={rows} />}
@@ -845,8 +811,11 @@ function Exchange({ r, detail }: { r: RequestLog; detail: RequestDetail | null }
         title="请求"
         meta={`${r.method ?? "—"} · ${chars(detail.requestBody)}`}
         groups={[
-          { label: "请求头（客户端 → QioQio）", headers: dev?.requestHeaders },
-          { label: "实际发往上游的请求头", headers: dev?.upstreamRequestHeaders },
+          { label: "请求头（客户端 → QioQio）", headers: redactHeaderPairs(dev?.requestHeaders, redact) },
+          {
+            label: "实际发往上游的请求头",
+            headers: redactHeaderPairs(dev?.upstreamRequestHeaders, redact),
+          },
         ]}
         body={detail.requestBody}
         storageMeta={detail.requestBodyMeta}
@@ -854,7 +823,7 @@ function Exchange({ r, detail }: { r: RequestLog; detail: RequestDetail | null }
       <Payload
         title="响应"
         meta={`${r.code ? `HTTP ${r.code}` : "—"} · ${chars(detail.responseBody)}`}
-        groups={[{ label: "响应头（上游 → QioQio）", headers: dev?.responseHeaders }]}
+        groups={[{ label: "响应头（上游 → QioQio）", headers: redactHeaderPairs(dev?.responseHeaders, redact) }]}
         body={detail.responseBody}
         storageMeta={detail.responseBodyMeta}
       />

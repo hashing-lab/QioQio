@@ -3,51 +3,129 @@ import {
   AlertTriangle,
   CheckCircle2,
   Circle,
-  Info,
+  Plus,
   RotateCcw,
   ShieldCheck,
   Stethoscope,
+  Trash2,
   Wrench,
   XCircle,
 } from "lucide-react";
-import type { ProxyService } from "@/data/types";
+import type { HostEntry, Protocol, ProxyService } from "@/data/types";
+import type {
+  EgressTlsConfigSnapshot,
+  EgressTlsFallbackMode,
+  FingerprintProfilesSnapshot,
+  IngressMode,
+} from "@/lib/api/schema";
+import { INGRESS_MODE_LABEL } from "@/lib/api/schema";
+import { api } from "@/lib/api/client";
+import { PROTOCOL_LABEL } from "@/lib/routing";
 import { useQio } from "@/store/useQio";
 import { gatewayStatus, networkStatus, proxyStatus } from "@/store/selectors";
 import { ago, clock } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
-import { Card, Chip, Dot, Spinner, type Tone } from "@/components/ui/controls";
+import { Chip, Dot, Input, Segmented, Select, Spinner, Switch, type Tone } from "@/components/ui/controls";
 import { Sheet } from "@/components/ui/dialog";
+import {
+  DisclosureSection,
+  NotImplementedBanner,
+  SectionCard,
+} from "@/components/ui/Primitives";
+import { healthStateMeta, StatusIndicator } from "@/components/ui/StatusIndicator";
 
 export function Diagnostics() {
   const s = useQio();
-  const [confirm, setConfirm] = React.useState(false);
+  const tab = s.networkTab;
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex flex-wrap items-center gap-3 border-b border-line px-5 py-3">
+        <Segmented
+          size="md"
+          value={tab}
+          onChange={(v) => s.setNetworkTab(v)}
+          options={[
+            { value: "overview", label: "接入总览" },
+            { value: "config", label: "接入配置" },
+            { value: "rules", label: "Endpoint 与 Bypass" },
+            { value: "diagnostics", label: "诊断与恢复" },
+          ]}
+        />
+        <span className="ml-auto text-[11.5px] text-fg-3">
+          System Proxy 事务恢复优先 · 不覆盖用户运行期手工修改
+        </span>
+      </div>
+
+      <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-5">
+        <div className="mx-auto max-w-[1360px]">
+          {tab === "overview" && <NetworkOverviewTab />}
+          {tab === "config" && <NetworkConfigTab />}
+          {tab === "rules" && <NetworkRulesTab />}
+          {tab === "diagnostics" && <NetworkDiagnosticsTab />}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function NetworkOverviewTab() {
+  const s = useQio();
   const g = gatewayStatus(s);
   const p = proxyStatus(s);
   const n = networkStatus(s);
   const rt = s.runtime;
-  const conflict = s.proxy.status === "conflict";
-  const incidents = s.events.filter((e) => e.kind === "incident");
-  const repairs = s.events.filter((e) => e.kind === "repair");
-  const healthLabel = (st: "ok" | "degraded" | "down" | "disabled" | undefined) =>
-    st === "ok" ? "正常" : st === "degraded" ? "降级" : st === "down" ? "不可达" : st === "disabled" ? "未启用" : "—";
-  const internetTone: Tone =
-    rt?.internet.state === "down" ? "err" : rt?.internet.state === "degraded" ? "warn" : rt ? "ok" : "neutral";
   const servicesActive = rt?.systemProxy.services.length ?? s.proxy.current.length;
 
+  const healthLabel = (st: "ok" | "degraded" | "down" | "disabled" | undefined) =>
+    st === "ok"
+      ? "正常"
+      : st === "degraded"
+        ? "降级"
+        : st === "down"
+          ? "不可达"
+          : st === "disabled"
+            ? "未启用"
+            : "—";
+  const internetTone: Tone =
+    rt?.internet.state === "down" ? "err" : rt?.internet.state === "degraded" ? "warn" : rt ? "ok" : "neutral";
+
   return (
-    <div className="thin-scroll h-full overflow-y-auto px-5 pt-4 pb-8">
-      <div className="grid gap-4 xl:grid-cols-[1.35fr_1fr]">
-        <div className="flex flex-col gap-4">
-          <Card>
+    <div className="flex flex-col gap-5">
+      {/* 当前链路可视化 */}
+      <SectionCard
+        title="当前流量接管链路"
+        subtitle="QioQio 数据面仅监听 127.0.0.1 loopback，按配置上游或直连出口转发"
+      >
+        <div className="flex flex-wrap items-center gap-2 px-4 py-3 text-[12px]">
+          <Chip tone="neutral">Agents / System Proxy</Chip>
+          <span className="text-fg-3">→</span>
+          <Chip tone={rt?.frontend.state === "ok" ? "ok" : "neutral"}>
+            Frontend 127.0.0.1:{rt?.frontend.port ?? s.settings.ports.frontend}
+          </Chip>
+          <span className="text-fg-3">→</span>
+          <Chip tone={rt?.mitm.state === "ok" ? "ok" : "neutral"}>
+            MITM / Policy 127.0.0.1:{rt?.mitm.port ?? s.settings.ports.mitm}
+          </Chip>
+          <span className="text-fg-3">→</span>
+          <Chip tone={rt?.upstream.state === "down" ? "err" : "info"}>
+            上游: {rt?.upstream.url ?? (s.settings.ports.upstream || "auto")}
+          </Chip>
+        </div>
+      </SectionCard>
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <SectionCard title="核心组件健康">
+          <div>
             <Row
               tone={g.tone}
               title="Gateway"
               value={g.label}
               detail={
                 s.gateway.status === "running"
-                  ? `qioqiod${rt?.gateway.pid ? ` · PID ${rt.gateway.pid}` : ""} · 127.0.0.1:${s.settings.ports.gateway} · HTTP Frontend 127.0.0.1:${s.settings.ports.frontend} · 独立于窗口运行`
-                  : (g.detail ?? "后台服务未连接时不显示推断状态")
+                  ? `qioqiod${rt?.gateway.pid ? ` · PID ${rt.gateway.pid}` : ""} · 127.0.0.1:${s.settings.ports.gateway}`
+                  : (g.detail ?? "后台服务未连接")
               }
             />
             <Row
@@ -59,146 +137,389 @@ export function Diagnostics() {
                   ? servicesActive
                     ? `${servicesActive} 个网络服务指向 QioQio`
                     : "系统代理指向 QioQio"
-                  : conflict
-                    ? (rt?.systemProxy.services.length
-                        ? `被外部修改 · 涉及：${rt.systemProxy.services.join("、")}`
-                        : "系统代理被其他程序修改，等待确认")
-                    : s.proxy.current.length
-                      ? `当前指向 ${s.proxy.current[0]?.https !== "关闭" ? s.proxy.current[0]?.https : "原始配置"}`
-                      : "快照不可用（后端未提供 /api/proxy/current）"
+                  : s.proxy.status === "conflict"
+                    ? "被外部程序修改，等待确认"
+                    : "原始配置（或后端 /api/proxy/current 未接线）"
               }
             />
             <Row
               tone={s.proxy.backupAt ? "ok" : "warn"}
-              title="原始配置备份"
-              value={s.proxy.backupAt ? "完整" : "无备份"}
+              title="原始代理快照"
+              value={s.proxy.backupAt ? "完整" : "暂无备份"}
               detail={
                 s.proxy.backupAt
-                  ? `保存于 ${new Date(s.proxy.backupAt).toLocaleString("zh-CN", { hour12: false })} · 包含 HTTP/HTTPS/SOCKS/PAC/例外列表 · ${s.proxy.backup.length || "—"} 个网络服务`
-                  : "尚未备份或后端未提供 /api/proxy/backup"
-              }
-            />
-            <Row
-              tone={s.settings.httpsInspection ? "ok" : "warn"}
-              title="HTTPS 解析"
-              value={s.settings.httpsInspection ? "已开启" : "已关闭"}
-              detail={
-                s.settings.httpsInspection
-                  ? "需要已信任 QioQio 本地 CA（证书信任以系统钥匙串实际状态为准，QioQio 不代答）"
-                  : "仅能透传，无法解析和改写"
+                  ? `保存于 ${new Date(s.proxy.backupAt).toLocaleString("zh-CN", { hour12: false })}`
+                  : "尚未执行接管或 Recovery Journal 为空"
               }
             />
             <Row
               tone={internetTone}
-              title="Internet 可达"
+              title="Internet 探测"
               value={healthLabel(rt?.internet.state)}
-              detail={
-                rt
-                  ? "恢复配置成功 ≠ 网络恢复；此项由后台真实探测（ARCH §8）"
-                  : "后台服务未连接"
-              }
+              detail="恢复系统代理成功 ≠ 网络已连通；由后台独立探测"
             />
             <Row
               tone={n.tone}
-              title="上游健康"
+              title="上游共存状态"
               value={n.label}
-              detail={
-                [
-                  rt?.upstream.url ? `上游 ${rt.upstream.url}：${healthLabel(rt.upstream.state)}` : `上游：${healthLabel(rt?.upstream.state)}`,
-                  ...s.providers.map((x) => `${x.name} ${x.health === "down" ? "超时" : x.health === "unknown" ? "未测试" : "OK"}`),
-                ]
-                  .filter(Boolean)
-                  .join(" · ") || "—"
-              }
+              detail={rt?.upstream.url ? `上游 ${rt.upstream.url}` : `配置模式 ${s.settings.ports.upstream}`}
               last
             />
-          </Card>
+          </div>
+        </SectionCard>
 
-          <Card className="p-4">
-            <div className="mb-3 flex items-center gap-2">
-              <h3 className="text-[13px] font-semibold">系统代理：当前 vs 原始备份</h3>
-              <span className="ml-auto text-[11px] text-fg-3">
-                来源：/api/proxy/current · /api/proxy/backup
-              </span>
+        <SectionCard title="系统级接管能力边界">
+          <div className="space-y-3 p-4 text-[12px] leading-relaxed text-fg-2">
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-fg">HTTPS MITM 解析</span>
+              <StatusIndicator
+                tone={s.settings.httpsInspection ? "emerald" : "amber"}
+                label={s.settings.httpsInspection ? "已开启" : "已关闭（仅透传）"}
+                compact
+              />
             </div>
-            {s.proxy.current.length === 0 || s.proxy.backup.length === 0 ? (
-              <p className="text-[12px] text-fg-3">
-                {s.connection !== "open"
-                  ? "后台服务未连接，暂不能读取快照。"
-                  : s.proxy.backup.length === 0
-                    ? "尚无原始备份（可先执行接管，或运行 Onboarding 的备份步骤）。"
-                    : "当前系统代理快照不可用（后端可能未实现 /api/proxy/current）。"}
-              </p>
-            ) : (
-              <ProxyDiff current={s.proxy.current} backup={s.proxy.backup} />
-            )}
-          </Card>
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-fg">SOCKS5 Frontend</span>
+              <StatusIndicator
+                tone={healthStateMeta(rt?.socks.state).tone}
+                label={`${healthStateMeta(rt?.socks.state).label} (:${s.settings.ports.socks})`}
+                compact
+              />
+            </div>
+            <ul className="list-disc space-y-1 pl-4 text-[11.5px] text-fg-3">
+              <li>证书固定（TLS Pinning）的应用不会被强行解密，一律安全透传。</li>
+              <li>CA 根证书绝不静默信任，需用户显式授权。</li>
+              <li>已建立的长连接不假设无损迁移到新代理路径。</li>
+            </ul>
+          </div>
+        </SectionCard>
+      </div>
+    </div>
+  );
+}
 
-          <Card className="p-4">
-            <div className="mb-3 flex items-center gap-2">
-              <h3 className="text-[13px] font-semibold">网络检查</h3>
-              {s.checks.at && (
-                <span className="text-[11px] text-fg-3">上次 {clock(s.checks.at)}</span>
+function NetworkConfigTab() {
+  const s = useQio();
+  const st = s.settings;
+  const modes: IngressMode[] = ["system_proxy", "cli_wrapper", "console_launch", "network_extension"];
+  const offline = s.connection !== "open";
+  const stateOf = (m: IngressMode) => s.ingress.find((i) => i.mode === m);
+
+  return (
+    <div className="grid gap-5 lg:grid-cols-2">
+      <SectionCard
+        title="接入模式（可并存）"
+        subtitle="来自 GET /api/ingress · 各模式独立开关，开启不等于运行时已激活"
+      >
+        {s.apiCapabilities.ingress === "not_implemented" && (
+          <div className="p-3 pb-0">
+            <NotImplementedBanner
+              title="接入模式动态开关尚未接线 (501)"
+              detail="PATCH /api/ingress/{mode} 将在后续阶段接线；当前如实展示后端状态。"
+            />
+          </div>
+        )}
+        {s.ingress.length === 0 ? (
+          <p className="p-4 text-[12px] text-fg-3">
+            {offline ? "后台服务未连接，暂不能读取接入状态。" : "后台尚未上报接入状态。"}
+          </p>
+        ) : (
+          <div className="divide-y divide-line">
+            {modes.map((m) => {
+              const row = stateOf(m);
+              const readOnly = m === "network_extension";
+              return (
+                <div key={m} className="flex items-center justify-between gap-3 px-4 py-3 text-[12.5px]">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="font-medium text-fg">{INGRESS_MODE_LABEL[m]}</span>
+                      {row?.active && <Chip tone="ok">已生效</Chip>}
+                      {readOnly && <Chip>只读展示</Chip>}
+                    </div>
+                    {row?.detail && <div className="mt-0.5 text-[11px] text-fg-3">{row.detail}</div>}
+                  </div>
+                  <Switch
+                    size="sm"
+                    checked={!!row?.enabled}
+                    disabled={offline || readOnly || !row}
+                    onChange={(v) => s.setIngressMode(m, v)}
+                    label={`启用 ${INGRESS_MODE_LABEL[m]}`}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </SectionCard>
+
+      <SectionCard
+        title="服务端口与上游代理"
+        subtitle="唯一配置来源为 config.json PortsConfig · 监听恒为 127.0.0.1"
+      >
+        <div className="divide-y divide-line">
+          <PortRow
+            label="HTTP Frontend"
+            desc="系统代理与 CLI 入口"
+            value={st.ports.frontend}
+            onSubmit={(n) => s.setPorts({ frontend: n })}
+          />
+          <PortRow
+            label="Gateway"
+            desc="LLM Gateway 逻辑端口"
+            value={st.ports.gateway}
+            onSubmit={(n) => s.setPorts({ gateway: n })}
+          />
+          <PortRow
+            label="SOCKS5 Frontend"
+            desc="预留端口（socks 关闭时不监听）"
+            value={st.ports.socks}
+            onSubmit={(n) => s.setPorts({ socks: n })}
+          />
+          <div className="flex items-center justify-between gap-3 px-4 py-3">
+            <div>
+              <div className="text-[12.5px] font-medium">Console Launch 端口池</div>
+              <div className="text-[11px] text-fg-3">动态 loopback 分配范围</div>
+            </div>
+            <LaunchPoolInput
+              value={st.ports.launchPool}
+              onSubmit={([lo, hi]) => s.setPorts({ launchPool: [lo, hi] })}
+            />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+            <div>
+              <div className="text-[12.5px] font-medium">上游代理 (Upstream)</div>
+              <div className="text-[11px] text-fg-3">如 http://127.0.0.1:7890 (Clash)，auto 或 none</div>
+            </div>
+            <UpstreamInput value={st.ports.upstream} onSubmit={(v) => s.setPorts({ upstream: v })} />
+          </div>
+          <div className="flex items-center justify-between px-4 py-2.5 text-[12px] text-fg-3">
+            <span>内部 MITM / Control API（只读）</span>
+            <span className="font-mono">
+              :{st.ports.mitm} / :{st.ports.control}
+            </span>
+          </div>
+        </div>
+      </SectionCard>
+    </div>
+  );
+}
+
+function NetworkRulesTab() {
+  const s = useQio();
+  return (
+    <div className="flex flex-col gap-5">
+      {(s.apiCapabilities.endpoints === "not_implemented" ||
+        s.apiCapabilities.bypass === "not_implemented") && (
+        <NotImplementedBanner
+          title="Endpoint 与 Bypass 写接口暂未接线 (501)"
+          detail="当前 Rust daemon 尚未开放 /api/endpoints 与 /api/bypass CRUD（将在阶段 08 补齐）；下方如实展示当前只读快照。"
+        />
+      )}
+      <div className="grid gap-5 lg:grid-cols-2">
+        <HostListSection
+          list="endpoints"
+          title="LLM Endpoint 注册表"
+          desc="Gateway 仅解密与解析已登记的 LLM Endpoint；其余域名 HTTPS 流量一律安全透传。"
+          placeholder="例如 api.mistral.ai"
+          withProtocol
+        />
+        <HostListSection
+          list="bypass"
+          title="Bypass 绕过规则"
+          desc="写入系统代理例外或 pre-TLS 绕过表；证书固定或拒绝代理 CA 的域名应加入绕过。"
+          placeholder="例如 *.example.com 或 10.0.0.0/8"
+        />
+      </div>
+    </div>
+  );
+}
+
+function HostListSection({
+  list,
+  title,
+  desc,
+  placeholder,
+  withProtocol,
+}: {
+  list: "endpoints" | "bypass";
+  title: string;
+  desc: string;
+  placeholder: string;
+  withProtocol?: boolean;
+}) {
+  const s = useQio();
+  const hosts = s[list];
+  const [val, setVal] = React.useState("");
+  const [proto, setProto] = React.useState<Protocol>("openai-compat");
+  const set = (h: HostEntry[]) => s.setHosts(list, h);
+  const add = () => {
+    if (!val.trim()) return;
+    set([
+      ...hosts,
+      {
+        id: "h" + Date.now(),
+        host: val.trim(),
+        enabled: true,
+        protocol: withProtocol ? proto : undefined,
+      },
+    ]);
+    setVal("");
+  };
+  return (
+    <SectionCard title={title} subtitle={desc}>
+      <div className="p-4">
+        <form
+          className="mb-3 flex flex-wrap gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            add();
+          }}
+        >
+          <Input
+            value={val}
+            onChange={(e) => setVal(e.target.value)}
+            placeholder={placeholder}
+            className="h-7.5 min-w-[200px] flex-1 font-mono"
+          />
+          {withProtocol && (
+            <Select
+              value={proto}
+              onChange={(v) => setProto(v as Protocol)}
+              options={Object.entries(PROTOCOL_LABEL).map(([value, label]) => ({ value, label }))}
+              size="md"
+              className="w-[155px]"
+            />
+          )}
+          <Button size="sm" type="submit" disabled={!val.trim()}>
+            <Plus className="size-3" /> 添加
+          </Button>
+        </form>
+        {hosts.length === 0 ? (
+          <p className="py-4 text-center text-[12px] text-fg-3">暂无条目</p>
+        ) : (
+          <div className="divide-y divide-line rounded-lg border border-line">
+            {hosts.map((h) => (
+              <div key={h.id} className="flex h-10 items-center gap-3 px-3">
+                <Switch
+                  size="sm"
+                  checked={h.enabled}
+                  onChange={(v) => set(hosts.map((x) => (x.id === h.id ? { ...x, enabled: v } : x)))}
+                  label={`启用 ${h.host}`}
+                />
+                <span className={cn("flex-1 truncate font-mono text-[12px]", !h.enabled && "text-fg-3")}>
+                  {h.host}
+                </span>
+                {h.protocol && <Chip>{PROTOCOL_LABEL[h.protocol]}</Chip>}
+                {h.builtin ? (
+                  <Chip tone="off">内置</Chip>
+                ) : (
+                  <button
+                    aria-label={`删除 ${h.host}`}
+                    onClick={() => set(hosts.filter((x) => x.id !== h.id))}
+                    className="rounded p-1 text-fg-3 hover:bg-hover hover:text-err"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </SectionCard>
+  );
+}
+
+function NetworkDiagnosticsTab() {
+  const s = useQio();
+  const [confirm, setConfirm] = React.useState(false);
+  const [advancedOpen, setAdvancedOpen] = React.useState(false);
+  const conflict = s.proxy.status === "conflict";
+  const incidents = s.events.filter((e) => e.kind === "incident");
+  const repairs = s.events.filter((e) => e.kind === "repair");
+
+  return (
+    <div className="flex flex-col gap-5">
+      <div className="grid gap-4 xl:grid-cols-[1.3fr_1fr]">
+        <div className="flex flex-col gap-4">
+          <SectionCard
+            title="系统代理：当前 vs 原始备份快照"
+            subtitle="来源：/api/proxy/current · /api/proxy/backup"
+          >
+            <div className="p-4">
+              {s.proxy.current.length === 0 || s.proxy.backup.length === 0 ? (
+                <p className="text-[12px] text-fg-3">
+                  {s.connection !== "open"
+                    ? "后台服务未连接，暂不能读取快照。"
+                    : s.proxy.backup.length === 0
+                      ? "尚无原始备份快照（当前未执行接管或 Recovery Journal 为空）。"
+                      : "当前系统代理快照不可用（生产后端 system_proxy_backend 未接线，返回 501）。"}
+                </p>
+              ) : (
+                <ProxyDiff current={s.proxy.current} backup={s.proxy.backup} />
               )}
+            </div>
+          </SectionCard>
+
+          <SectionCard
+            title="网络健康检查"
+            subtitle={s.checks.at ? `上次执行于 ${clock(s.checks.at)}` : "由后台真实执行检查"}
+            action={
               <Button
                 size="sm"
-                className="ml-auto"
                 onClick={() => s.runChecks()}
                 disabled={s.checks.running || s.connection !== "open"}
               >
                 {s.checks.running ? <Spinner /> : <Stethoscope className="size-3" />} 运行检查
               </Button>
+            }
+          >
+            <div className="p-4">
+              {s.checks.items.length === 0 ? (
+                <p className="text-[12px] text-fg-3">
+                  {s.connection !== "open"
+                    ? "后台服务未连接，无法执行检查。"
+                    : "点击「运行检查」调用 POST /api/diagnostics/checks 检测端口、配置、CA 与上游。"}
+                </p>
+              ) : (
+                <ul className="divide-y divide-line">
+                  {s.checks.items.map((it) => (
+                    <li key={it.id} className="flex items-center gap-2.5 py-2 text-[12.5px]">
+                      {it.state === "pending" ? (
+                        <Circle className="size-4 text-fg-3" />
+                      ) : it.state === "running" ? (
+                        <Spinner className="size-3.5 text-accent" />
+                      ) : it.state === "ok" ? (
+                        <CheckCircle2 className="size-4 text-ok" />
+                      ) : it.state === "warn" ? (
+                        <AlertTriangle className="size-4 text-warn" />
+                      ) : (
+                        <XCircle className="size-4 text-err" />
+                      )}
+                      <span className="flex-1 font-medium">{it.label}</span>
+                      <span className="max-w-[55%] truncate text-right text-[11.5px] text-fg-2">
+                        {it.detail}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
-            {s.checks.items.length === 0 ? (
-              <p className="text-[12px] text-fg-3">
-                {s.connection !== "open"
-                  ? "后台服务未连接，无法执行真实检查。"
-                  : "由后台真实执行：端口冲突、上游可达、系统代理指向、Internet 连通（POST /api/diagnostics/checks）。"}
-              </p>
-            ) : (
-              <ul className="flex flex-col">
-                {s.checks.items.map((it) => (
-                  <li
-                    key={it.id}
-                    className="flex items-center gap-2.5 border-b border-line py-1.5 text-[12.5px] last:border-0"
-                  >
-                    {it.state === "pending" ? (
-                      <Circle className="size-4 text-fg-3" />
-                    ) : it.state === "running" ? (
-                      <Spinner className="size-3.5 text-accent" />
-                    ) : it.state === "ok" ? (
-                      <CheckCircle2 className="size-4 text-ok" />
-                    ) : it.state === "warn" ? (
-                      <AlertTriangle className="size-4 text-warn" />
-                    ) : (
-                      <XCircle className="size-4 text-err" />
-                    )}
-                    <span className={cn("flex-1", it.state === "pending" && "text-fg-3")}>
-                      {it.label}
-                    </span>
-                    <span className="max-w-[55%] truncate text-right text-[11.5px] text-fg-2">
-                      {it.detail}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Card>
+          </SectionCard>
         </div>
 
         <div className="flex flex-col gap-4">
-          <Card className={cn("p-4", conflict && "shadow-[0_0_0_1px_var(--qq-warn)]")}>
-            <div className="mb-1 flex items-center gap-2">
-              <ShieldCheck className="size-4 text-accent" />
-              <h3 className="text-[13px] font-semibold">恢复</h3>
-            </div>
-            {conflict ? (
-              <>
-                <p className="mb-3 text-[12px] leading-relaxed text-fg-2">
-                  检测到运行期间系统代理被其他程序修改。QioQio
-                  不会用旧备份直接覆盖你的新设置，请选择：
-                </p>
+          <SectionCard
+            title="系统代理恢复"
+            subtitle="退出、崩溃或检测到冲突时安全恢复"
+            className={conflict ? "border-warn" : undefined}
+          >
+            <div className="p-4">
+              {conflict ? (
                 <div className="flex flex-col gap-2">
+                  <p className="text-[12px] leading-relaxed text-fg-2">
+                    检测到运行期间系统代理被其他程序修改。QioQio 不会用旧备份覆盖你的新设置：
+                  </p>
                   <Choice
                     title="保留新设置，停止接管系统代理"
                     desc="推荐。另一程序的代理继续生效；Gateway 仍服务 CLI Agent。"
@@ -216,62 +537,61 @@ export function Diagnostics() {
                     onClick={() => s.resolveConflict("restore-backup")}
                   />
                 </div>
-              </>
-            ) : (
-              <>
-                <p className="mb-3 text-[12px] leading-relaxed text-fg-2">
-                  把所有网络服务的代理恢复为接管前保存的完整配置。Gateway 继续运行，CLI Agent
-                  不受影响。
-                </p>
-                <Button
-                  size="md"
-                  variant={s.proxy.status === "inactive" ? "default" : "primary"}
-                  onClick={() => setConfirm(true)}
-                  disabled={s.proxy.status === "inactive"}
-                >
-                  <RotateCcw className="size-3.5" /> 恢复原始代理配置
-                </Button>
-                {s.proxy.status === "inactive" && (
-                  <p className="mt-2 text-[11.5px] text-fg-3">系统代理已是原始配置。</p>
-                )}
-              </>
-            )}
-            <div className="mt-4 rounded-[8px] bg-black/[0.03] px-3 py-2 text-[11.5px] leading-relaxed text-fg-2 dark:bg-white/[0.04]">
-              <b className="text-fg">安全保证</b>：修改前保存完整快照 · Gateway 无响应时自动临时恢复
-              · 退出时恢复 · 菜单栏随时可恢复 · 即使 UI 崩溃，Daemon 也会在退出时恢复。
+              ) : (
+                <>
+                  <p className="mb-3 text-[12px] leading-relaxed text-fg-2">
+                    把所有网络服务的代理恢复为接管前保存的完整快照。Gateway 继续运行，CLI Agent 不受影响。
+                  </p>
+                  <Button
+                    size="md"
+                    variant={s.proxy.status === "inactive" ? "default" : "primary"}
+                    onClick={() => setConfirm(true)}
+                    disabled={s.proxy.status === "inactive"}
+                  >
+                    <RotateCcw className="size-3.5" /> 恢复原始代理配置
+                  </Button>
+                  {s.proxy.status === "inactive" && (
+                    <p className="mt-2 text-[11.5px] text-fg-3">系统代理当前未由 QioQio 接管。</p>
+                  )}
+                </>
+              )}
+              <div className="mt-4 flex items-start gap-2 rounded-lg bg-black/[0.03] px-3 py-2 text-[11.5px] text-fg-2 dark:bg-white/[0.04]">
+                <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-accent-fg" />
+                <span>
+                  修改前写入 Recovery Journal；发生外部变更时采用字段级 CAS 零写入让出。
+                </span>
+              </div>
             </div>
-          </Card>
+          </SectionCard>
 
-          <Card className="p-4">
-            <div className="mb-2 flex items-center gap-2">
-              <Wrench className="size-4 text-fg-2" />
-              <h3 className="text-[13px] font-semibold">自动修复记录</h3>
+          <SectionCard title="最近事件（修复与异常）">
+            <div className="space-y-4 p-4">
+              <div>
+                <div className="mb-1.5 flex items-center gap-1.5 text-[12px] font-semibold">
+                  <Wrench className="size-3.5 text-fg-2" /> 自动修复记录
+                </div>
+                <Timeline events={repairs} />
+              </div>
+              <div className="border-t border-line pt-3">
+                <div className="mb-1.5 flex items-center gap-1.5 text-[12px] font-semibold">
+                  <AlertTriangle className="size-3.5 text-fg-2" /> 最近异常事件
+                </div>
+                <Timeline events={incidents} />
+              </div>
             </div>
-            <Timeline events={repairs} />
-          </Card>
-          <Card className="p-4">
-            <div className="mb-2 flex items-center gap-2">
-              <AlertTriangle className="size-4 text-fg-2" />
-              <h3 className="text-[13px] font-semibold">最近故障</h3>
-            </div>
-            <Timeline events={incidents} />
-          </Card>
-          <Card className="p-4">
-            <div className="mb-2 flex items-center gap-2">
-              <Info className="size-4 text-fg-2" />
-              <h3 className="text-[13px] font-semibold">系统代理接管的局限</h3>
-            </div>
-            <ul className="flex list-disc flex-col gap-1 pl-4 text-[12px] leading-relaxed text-fg-2">
-              <li>证书固定（Certificate Pinning）的应用无法被解密，只能透传或绕过。</li>
-              <li>
-                不遵循系统代理的应用（部分 Electron、Go、Rust 程序）不会经过 QioQio；CLI 可通过
-                Shell 集成的环境变量接入。
-              </li>
-              <li>非 HTTP 协议、私有协议或无法识别的 LLM 请求，一律安全透传，不强制改写。</li>
-            </ul>
-          </Card>
+          </SectionCard>
         </div>
       </div>
+
+      {/* 高级网络诊断（TLS / QUIC / JA4 指纹 / Egress Profile）：按需展开，避免污染日常视图 */}
+      <DisclosureSection
+        title="高级网络诊断：入出站 TLS 指纹、JA4 绑定与 QUIC Initial 观测"
+        summary="默认折叠；用于调试 ClientHello JA3/JA4 归因、Egress TLS 模拟与 QUIC 状态"
+        open={advancedOpen}
+        onToggle={() => setAdvancedOpen((v) => !v)}
+      >
+        <FingerprintAndEgressPanel connected={s.connection === "open"} onToast={s.toast} />
+      </DisclosureSection>
 
       <Sheet
         open={confirm}
@@ -292,7 +612,7 @@ export function Diagnostics() {
                 setConfirm(false);
               }}
             >
-              恢复
+              确认恢复
             </Button>
           </>
         }
@@ -300,8 +620,7 @@ export function Diagnostics() {
         <div className="px-5 pb-4">
           {s.proxy.backup.length === 0 ? (
             <p className="text-[12px] text-warn">
-              没有可用的原始备份快照（/api/proxy/backup 不可用或尚未接管）。此时恢复操作由后台按
-              Recovery Journal 执行。
+              当前未读取到快照表格，确认后将按后台 Recovery Journal 执行恢复。
             </p>
           ) : (
             <ProxyDiff current={s.proxy.current} backup={s.proxy.backup} afterLabel="恢复后" />
@@ -309,6 +628,350 @@ export function Diagnostics() {
         </div>
       </Sheet>
     </div>
+  );
+}
+
+function FingerprintAndEgressPanel({
+  connected,
+  onToast,
+}: {
+  connected: boolean;
+  onToast: (t: { tone: "ok" | "err" | "info"; title: string; detail?: string }) => void;
+}) {
+  const [fpSnap, setFpSnap] = React.useState<FingerprintProfilesSnapshot | null>(null);
+  const [egressSnap, setEgressSnap] = React.useState<EgressTlsConfigSnapshot | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const [target, setTarget] = React.useState("provider:openai");
+  const [preset, setPreset] = React.useState("chrome_131");
+  const [fallbackMode, setFallbackMode] = React.useState<EgressTlsFallbackMode>("strict");
+  const [bindInputs, setBindInputs] = React.useState<Record<string, string>>({});
+
+  const load = React.useCallback(async () => {
+    if (!connected) return;
+    try {
+      const [fp, eg] = await Promise.all([api.fingerprintProfiles(), api.egressTlsConfig()]);
+      setFpSnap(fp);
+      setEgressSnap(eg);
+      if (eg.availablePresets.length > 0 && !eg.availablePresets.includes(preset)) {
+        setPreset(eg.availablePresets[0]);
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [connected, preset]);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  const bindJa4 = async (ja4: string, appName: string) => {
+    const trimmed = appName.trim();
+    if (!trimmed) return;
+    setBusy(true);
+    try {
+      const next = await api.upsertFingerprintBinding({ ja4, appName: trimmed });
+      setFpSnap(next);
+      onToast({ tone: "ok", title: "已保存手工 JA4 绑定", detail: `${ja4} -> ${trimmed}` });
+    } catch (e) {
+      onToast({ tone: "err", title: "保存绑定失败", detail: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revokeJa4 = async (ja4: string) => {
+    setBusy(true);
+    try {
+      const next = await api.deleteFingerprintBinding(ja4);
+      setFpSnap(next);
+      onToast({ tone: "ok", title: "已撤销手工绑定", detail: ja4 });
+    } catch (e) {
+      onToast({ tone: "err", title: "撤销失败", detail: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveEgressBinding = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = target.trim();
+    if (!trimmed) return;
+    setBusy(true);
+    try {
+      const next = await api.patchEgressTlsConfig({
+        target: trimmed,
+        binding: { enabled: true, profile: preset, fallbackMode },
+      });
+      setEgressSnap(next);
+      onToast({ tone: "ok", title: "已更新出站 TLS Profile", detail: `${trimmed} -> ${preset}` });
+    } catch (err) {
+      onToast({ tone: "err", title: "更新失败", detail: String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeEgressBinding = async (tgt: string) => {
+    setBusy(true);
+    try {
+      const next = await api.patchEgressTlsConfig({ removeTarget: tgt });
+      setEgressSnap(next);
+      onToast({ tone: "ok", title: "已恢复默认标准栈", detail: tgt });
+    } catch (err) {
+      onToast({ tone: "err", title: "移除失败", detail: String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const manualByJa4 = new Map((fpSnap?.manualBindings ?? []).map((b) => [b.ja4, b]));
+  const presets = egressSnap?.availablePresets ?? ["chrome_131", "firefox_133", "safari_18", "okhttp_4"];
+  const egressEntries = Object.entries(egressSnap?.profiles ?? {});
+
+  return (
+    <div className="flex flex-col gap-4 text-[12px]">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line px-3 py-2">
+        <div>
+          <div className="font-medium text-fg">QUIC Initial 实时采集状态</div>
+          <div className="text-[11px] text-fg-3">
+            {fpSnap?.quicCapability.reason ??
+              "当前仅监听 TCP 代理端口；解耦版 RFC 9001/9369 QUIC Initial 与 JA4 q 解析器已就绪。"}
+          </div>
+        </div>
+        <Chip tone="neutral">{fpSnap?.quicCapability.status ?? "unobservable"}</Chip>
+      </div>
+
+      <div>
+        <div className="mb-1.5 flex items-center justify-between">
+          <span className="font-medium text-fg">入站 JA4 指纹画像（{fpSnap?.profiles.length ?? 0}）</span>
+          <span className="text-[11px] text-fg-3">
+            手工绑定 {fpSnap?.manualBindings.length ?? 0} 项 · 不影响 PolicyEvaluator 策略键
+          </span>
+        </div>
+        {!fpSnap || fpSnap.profiles.length === 0 ? (
+          <p className="text-fg-3">
+            {connected ? "暂未采集到入站 TLS JA4 样本" : "daemon 未连接"}
+          </p>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {fpSnap.profiles.slice(0, 8).map((prof) => {
+              const bound = manualByJa4.get(prof.ja4);
+              const draft = bindInputs[prof.ja4] ?? bound?.appName ?? prof.suggestedApp ?? "";
+              return (
+                <div
+                  key={prof.ja4}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line px-3 py-2"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-[11px]">{prof.ja4}</span>
+                      <Chip tone={prof.ambiguous ? "warn" : "neutral"}>
+                        {prof.ambiguous ? "共享碰撞" : prof.suggestedApp ?? "未确定"}
+                      </Chip>
+                      {bound && <Chip tone="violet">手工: {bound.appName}</Chip>}
+                    </div>
+                    <div className="text-[11px] text-fg-3">
+                      观测 {prof.totalObservations} 次 · 已知应用：
+                      {prof.observedApps.length > 0 ? prof.observedApps.join(", ") : "暂无强 PID"}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      value={draft}
+                      onChange={(e) =>
+                        setBindInputs((prev) => ({ ...prev, [prof.ja4]: e.target.value }))
+                      }
+                      placeholder="应用名"
+                      className="h-7 w-[110px] text-[11px]"
+                      aria-label={`绑定 ${prof.ja4}`}
+                    />
+                    <Button
+                      size="xs"
+                      disabled={!connected || busy || !draft.trim()}
+                      onClick={() => void bindJa4(prof.ja4, draft)}
+                    >
+                      绑定
+                    </Button>
+                    {bound && (
+                      <Button
+                        size="xs"
+                        disabled={!connected || busy}
+                        onClick={() => void revokeJa4(prof.ja4)}
+                      >
+                        撤销
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <div>
+        <div className="mb-1.5 font-medium text-fg">出站 Egress TLS Profile（仅按显式目标生效）</div>
+        {egressEntries.length > 0 ? (
+          <div className="mb-2 flex flex-col gap-1.5">
+            {egressEntries.map(([tgt, cfg]) => (
+              <div
+                key={tgt}
+                className="flex items-center justify-between gap-2 rounded-lg border border-line px-3 py-1.5 text-[11.5px]"
+              >
+                <span className="font-mono">
+                  {tgt} · {cfg.profile} · {cfg.fallbackMode}
+                  {cfg.enabled ? "" : "（停用）"}
+                </span>
+                <Button
+                  size="xs"
+                  disabled={!connected || busy}
+                  onClick={() => void removeEgressBinding(tgt)}
+                >
+                  移除
+                </Button>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="mb-2 text-[11.5px] text-fg-3">当前全部目标均走标准原生 TLS 栈 (standard)</p>
+        )}
+        <form className="flex flex-wrap items-center gap-1.5" onSubmit={(e) => void saveEgressBinding(e)}>
+          <Input
+            value={target}
+            onChange={(e) => setTarget(e.target.value)}
+            placeholder="provider:openai / host:..."
+            className="h-7.5 w-[180px] font-mono text-[11.5px]"
+            aria-label="Egress 目标"
+          />
+          <Select
+            value={preset}
+            onChange={setPreset}
+            options={presets.map((p) => ({ value: p, label: p }))}
+            className="w-[130px]"
+          />
+          <Select
+            value={fallbackMode}
+            onChange={(v) => setFallbackMode(v as EgressTlsFallbackMode)}
+            options={[
+              { value: "strict", label: "strict" },
+              { value: "compatibility", label: "compatibility" },
+            ]}
+            className="w-[125px]"
+          />
+          <Button size="sm" type="submit" disabled={!connected || busy || !target.trim()}>
+            添加 / 更新
+          </Button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function PortRow({
+  label,
+  desc,
+  value,
+  onSubmit,
+}: {
+  label: string;
+  desc?: string;
+  value: number;
+  onSubmit: (n: number) => void;
+}) {
+  const [v, setV] = React.useState(String(value));
+  React.useEffect(() => setV(String(value)), [value]);
+  const n = Number(v);
+  const valid = Number.isFinite(n) && n >= 1024 && n <= 65535 && n !== value;
+  return (
+    <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+      <div className="min-w-0">
+        <div className="text-[12.5px] font-medium">{label}</div>
+        {desc && <div className="text-[11px] text-fg-3">{desc}</div>}
+      </div>
+      <form
+        className="flex gap-1.5"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (valid) onSubmit(n);
+        }}
+      >
+        <Input
+          value={v}
+          onChange={(e) => setV(e.target.value.replace(/\D/g, ""))}
+          className="w-[80px] text-right font-mono tabular"
+          aria-label={label}
+        />
+        <Button size="sm" type="submit" disabled={!valid}>
+          应用
+        </Button>
+      </form>
+    </div>
+  );
+}
+
+function LaunchPoolInput({
+  value,
+  onSubmit,
+}: {
+  value: [number, number];
+  onSubmit: (range: [number, number]) => void;
+}) {
+  const [v, setV] = React.useState(`${value[0]}-${value[1]}`);
+  React.useEffect(() => setV(`${value[0]}-${value[1]}`), [value[0], value[1]]);
+  const m = v.match(/^(\d+)\s*-\s*(\d+)$/);
+  const lo = m ? Number(m[1]) : NaN;
+  const hi = m ? Number(m[2]) : NaN;
+  const valid =
+    Number.isFinite(lo) &&
+    Number.isFinite(hi) &&
+    lo >= 1024 &&
+    hi <= 65535 &&
+    lo < hi &&
+    (lo !== value[0] || hi !== value[1]);
+  return (
+    <form
+      className="flex gap-1.5"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (valid) onSubmit([lo, hi]);
+      }}
+    >
+      <Input
+        value={v}
+        onChange={(e) => setV(e.target.value)}
+        className="w-[120px] text-right font-mono tabular"
+        aria-label="Launch 端口池"
+      />
+      <Button size="sm" type="submit" disabled={!valid}>
+        应用
+      </Button>
+    </form>
+  );
+}
+
+function UpstreamInput({ value, onSubmit }: { value: string; onSubmit: (v: string) => void }) {
+  const [v, setV] = React.useState(value);
+  React.useEffect(() => setV(value), [value]);
+  const valid =
+    (v === "auto" || v === "none" || /^https?:\/\/.+:\d+$/.test(v.trim())) && v !== value;
+  return (
+    <form
+      className="flex gap-1.5"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (valid) onSubmit(v.trim());
+      }}
+    >
+      <Input
+        value={v}
+        onChange={(e) => setV(e.target.value)}
+        className="w-[200px] font-mono"
+        aria-label="上游"
+      />
+      <Button size="sm" type="submit" disabled={!valid}>
+        应用
+      </Button>
+    </form>
   );
 }
 
@@ -421,10 +1084,10 @@ function Choice({
     <button
       onClick={onClick}
       className={cn(
-        "rounded-[9px] px-3 py-2 text-left transition-colors",
+        "rounded-lg px-3 py-2 text-left transition-colors",
         primary
           ? "bg-accent text-white hover:brightness-105"
-          : "shadow-[0_0_0_0.5px_var(--qq-line-strong)] hover:bg-hover",
+          : "border border-line-strong hover:bg-hover",
       )}
     >
       <div className="text-[12.5px] font-medium">{title}</div>
@@ -441,7 +1104,7 @@ function Timeline({
   const now = useQio((s) => s.now);
   if (!events.length) return <p className="text-[12px] text-fg-3">暂无记录</p>;
   return (
-    <ol className="flex flex-col gap-2.5">
+    <ol className="flex flex-col gap-2">
       {events.slice(0, 6).map((e) => (
         <li key={e.id} className="flex gap-2.5">
           <span
@@ -457,7 +1120,7 @@ function Timeline({
             )}
           />
           <div className="min-w-0 flex-1">
-            <div className="text-[12.5px]">{e.title}</div>
+            <div className="text-[12px] font-medium">{e.title}</div>
             {e.detail && <div className="text-[11.5px] text-fg-2">{e.detail}</div>}
             <div className="text-[11px] text-fg-3">
               {clock(e.at, false)} · {ago(e.at, now)}
@@ -465,7 +1128,6 @@ function Timeline({
           </div>
         </li>
       ))}
-      {events.length > 6 && <Chip>还有 {events.length - 6} 条</Chip>}
     </ol>
   );
 }

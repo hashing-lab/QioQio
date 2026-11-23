@@ -99,8 +99,14 @@ export default function App() {
 
   // Hash sync (works under file://).
   React.useEffect(() => {
+    const HASH_ALIASES: Record<string, Page> = {
+      overview: "home",
+      requests: "traffic",
+      network: "diagnostics",
+    };
     const fromHash = () => {
-      const h = location.hash.replace("#", "") as Page;
+      const raw = location.hash.replace("#", "");
+      const h = (HASH_ALIASES[raw] ?? raw) as Page;
       if (h && h in PAGES) useQio.setState({ page: h });
     };
     fromHash();

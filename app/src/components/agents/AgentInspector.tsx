@@ -199,7 +199,7 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
             agent.nativeModels.find((m) => s.models.some((x) => x.id === m)) ?? s.recentModels[0]
           }
           onBypassAlternative={() => {
-            useQio.setState({ page: "agents", agentsTab: "bypass", inspectorOpen: false });
+            useQio.setState({ page: "diagnostics", networkTab: "rules", inspectorOpen: false });
           }}
         />
 

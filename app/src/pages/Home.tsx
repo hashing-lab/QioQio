@@ -1,34 +1,416 @@
+import * as React from "react";
+import {
+  Activity,
+  ArrowRight,
+  Bot,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+} from "lucide-react";
+import type { RequestLog } from "@/data/types";
 import { useQio } from "@/store/useQio";
-import { AgentDock } from "@/components/agents/AgentDock";
+import {
+  gatewayStatus,
+  networkStatus,
+  proxyStatus,
+  trafficOf,
+} from "@/store/selectors";
+import { refreshAll } from "@/store/serverSync";
+import { strategyTag } from "@/components/agents/strategyTag";
+import { AgentIcon } from "@/components/agents/AgentIcon";
 import { AgentInspector } from "@/components/agents/AgentInspector";
-import { RecentRequests } from "@/components/requests/RecentRequests";
+import { AppCell, ModelFlow, ProviderCell, StatusCell } from "@/components/requests/cells";
 import { Drawer } from "@/components/ui/dialog";
-import { useLayout } from "@/components/shell/layout";
+import { Button } from "@/components/ui/button";
+import { Chip, Select } from "@/components/ui/controls";
+import {
+  EmptyState,
+  NotImplementedBanner,
+  SearchInput,
+  SectionCard,
+  StatPill,
+} from "@/components/ui/Primitives";
+import { healthStateMeta, StatusIndicator } from "@/components/ui/StatusIndicator";
+import { clock, ms, tokens } from "@/lib/format";
+import { cn } from "@/lib/cn";
 
 export function Home() {
   const s = useQio();
-  const { inspector } = useLayout();
+  const g = gatewayStatus(s);
+  const p = proxyStatus(s);
+  const n = networkStatus(s);
+  const rt = s.runtime;
+
+  const [query, setQuery] = React.useState("");
+  const [statusFilter, setStatusFilter] = React.useState<"all" | RequestLog["status"]>("all");
+
+  const startOfDay = React.useMemo(() => {
+    const d = new Date(s.now);
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }, [s.now]);
+
+  const todayRequests = React.useMemo(
+    () => s.requests.filter((r) => r.ts >= startOfDay && r.status !== "tunnel"),
+    [s.requests, startOfDay],
+  );
+  const completedToday = React.useMemo(
+    () => todayRequests.filter((r) => r.status === "ok" || r.status === "error"),
+    [todayRequests],
+  );
+  const successCount = completedToday.filter((r) => r.status === "ok").length;
+  const successRate =
+    completedToday.length > 0 ? `${Math.round((successCount / completedToday.length) * 100)}%` : "—";
+  const avgLatency =
+    completedToday.length > 0
+      ? ms(Math.round(completedToday.reduce((acc, r) => acc + r.latency, 0) / completedToday.length))
+      : "—";
+  const tokensToday = todayRequests.reduce((acc, r) => acc + r.tokensIn + r.tokensOut, 0);
+  const activeAgents = s.agents.filter((a) => a.running).length;
+  const streamingCount = s.requests.filter((r) => r.status === "streaming").length;
+  const failingProviders = s.providers.filter((x) => x.health === "down");
+
+  const recentFiltered = React.useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return s.requests
+      .filter((r) => {
+        if (statusFilter !== "all" && r.status !== statusFilter) return false;
+        if (!q) return true;
+        return (
+          r.app.toLowerCase().includes(q) ||
+          r.endpoint.toLowerCase().includes(q) ||
+          r.path.toLowerCase().includes(q) ||
+          (r.originalModel ?? "").toLowerCase().includes(q) ||
+          (r.actualModel ?? "").toLowerCase().includes(q) ||
+          r.provider.toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 12);
+  }, [s.requests, query, statusFilter]);
+
+  const featuredAgents = React.useMemo(() => {
+    return [...s.agents]
+      .filter((a) => !a.hiddenFromDock)
+      .sort((a, b) => Number(b.running) - Number(a.running) || (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0))
+      .slice(0, 6);
+  }, [s.agents]);
+
+  const offline = s.connection !== "open";
+
   return (
-    <div className="flex h-full min-h-0">
-      <div className="thin-scroll flex min-w-0 flex-1 flex-col gap-6 overflow-y-auto px-5 pt-4 pb-6">
-        <AgentDock />
-        <RecentRequests />
-      </div>
-      {inspector === "fixed" ? (
-        <aside className="w-[340px] shrink-0 border-l border-line bg-black/[0.012] dark:bg-white/[0.012]">
-          <AgentInspector />
-        </aside>
-      ) : (
-        <Drawer
-          open={s.inspectorOpen}
-          onOpenChange={s.setInspectorOpen}
-          label="Agent 策略"
-          width={360}
-          modal={false}
+    <div className="thin-scroll h-full overflow-y-auto px-5 py-5">
+      <div className="mx-auto flex max-w-[1360px] flex-col gap-5">
+        {/* 状态条：真实接管状态 + 上游链路 + 快捷操作 */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-raised px-4 py-3">
+          <div className="flex flex-wrap items-center gap-4">
+            <StatusIndicator
+              tone={g.tone === "ok" ? "emerald" : g.tone === "err" ? "red" : g.tone === "info" ? "blue" : "zinc"}
+              label={`Gateway ${g.label}`}
+            />
+            <span className="h-3.5 w-px bg-line" />
+            <StatusIndicator
+              tone={p.tone === "ok" ? "emerald" : p.tone === "warn" ? "amber" : "zinc"}
+              label={`系统代理: ${p.label}`}
+            />
+            <span className="h-3.5 w-px bg-line" />
+            <StatusIndicator
+              tone={n.tone === "ok" ? "emerald" : n.tone === "warn" ? "amber" : n.tone === "err" ? "red" : "zinc"}
+              label={`上游: ${rt?.upstream.url ?? (s.settings.ports.upstream || "auto")}`}
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {offline ? (
+              <Button size="sm" onClick={() => void refreshAll()}>
+                <RefreshCw className="size-3" /> 重新连接
+              </Button>
+            ) : (
+              <>
+                {(s.proxy.status === "active" || s.proxy.status === "conflict") && (
+                  <Button size="sm" onClick={() => s.restoreProxy()}>
+                    <RotateCcw className="size-3" /> 恢复原始代理
+                  </Button>
+                )}
+                <Button size="sm" onClick={() => s.setPage("diagnostics")}>
+                  <ShieldCheck className="size-3" /> 网络与接入
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* 今日真实摘要（严禁使用硬编码基线伪造数值） */}
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <StatPill
+            label="活跃 Agent"
+            value={s.agents.length > 0 ? `${activeAgents} / ${s.agents.length}` : "0"}
+            hint={
+              s.apiCapabilities.discovery === "not_implemented"
+                ? "Agent 发现接口尚未接线 (501)"
+                : `${s.unknown.filter((u) => !u.ignored).length} 个待确认未知应用`
+            }
+            tone={activeAgents > 0 ? "ok" : "neutral"}
+          />
+          <StatPill
+            label="今日模型请求"
+            value={String(todayRequests.length)}
+            hint={streamingCount > 0 ? `${streamingCount} 条流式进行中` : `已记录总样本 ${s.requests.length} 条`}
+            tone={streamingCount > 0 ? "neutral" : "neutral"}
+          />
+          <StatPill
+            label="成功率 / 平均延迟"
+            value={`${successRate} · ${avgLatency}`}
+            hint={completedToday.length > 0 ? `基于今日 ${completedToday.length} 条已结束请求` : "今日暂无已完成请求"}
+            tone={completedToday.length > 0 && successCount < completedToday.length ? "warn" : "neutral"}
+          />
+          <StatPill
+            label="今日 Token 用量"
+            value={tokensToday > 0 ? tokens(tokensToday) : "0"}
+            hint="费用估算：Unknown（未配置模型价格表）"
+          />
+        </div>
+
+        {failingProviders.length > 0 && (
+          <NotImplementedBanner
+            title={`${failingProviders.length} 个 Provider 健康异常`}
+            detail={`${failingProviders.map((x) => x.name).join("、")} 当前处于不可达状态，请前往「模型供应商」测试连接。`}
+          />
+        )}
+
+        {/* 中部双栏：活跃 Agent 与 系统网络/Provider 健康 */}
+        <div className="grid gap-4 lg:grid-cols-2">
+          <SectionCard
+            title="活跃 Agent"
+            subtitle="按运行状态与最近使用排序"
+            action={
+              <Button size="xs" variant="ghost" onClick={() => s.setPage("agents")}>
+                全部 Agents <ArrowRight className="size-3" />
+              </Button>
+            }
+          >
+            {featuredAgents.length === 0 ? (
+              <div className="p-4">
+                <EmptyState
+                  icon={<Bot className="size-5" />}
+                  title={
+                    offline
+                      ? "后台服务未连接"
+                      : s.apiCapabilities.discovery === "not_implemented"
+                        ? "Agent 自动发现接口尚未接线 (501)"
+                        : "暂无已注册 Agent"
+                  }
+                  description={
+                    offline
+                      ? "连接 qioqio-daemon 后将显示本机已识别与运行中的 Agent。"
+                      : s.apiCapabilities.discovery === "not_implemented"
+                        ? "当前 Rust daemon 尚未开放 /api/discovery，请求中的本地进程仍可通过 Socket-PID 与 JA4 画像在「请求监控」查看。"
+                        : "可通过命令行 wrapper 或系统代理发起 AI 请求以自动发现。"
+                  }
+                  action={
+                    <Button size="sm" onClick={() => s.setPage("agents")}>
+                      前往 Agents 页面
+                    </Button>
+                  }
+                />
+              </div>
+            ) : (
+              <div className="divide-y divide-line">
+                {featuredAgents.map((a) => {
+                  const tag = strategyTag(a, s.rules, s.models, s.settings);
+                  const stat = trafficOf(a.id, s.requests, s.now);
+                  return (
+                    <button
+                      key={a.id}
+                      type="button"
+                      onClick={() => s.selectAgent(a.id, true)}
+                      className="flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover"
+                    >
+                      <AgentIcon agent={a} size={24} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="truncate text-[13px] font-medium text-fg">{a.name}</span>
+                          <StatusIndicator
+                            tone={a.running ? "emerald" : "zinc"}
+                            label={a.running ? "运行中" : "空闲"}
+                            compact
+                          />
+                        </div>
+                        <div className="truncate font-mono text-[11px] text-fg-3">
+                          {stat.lastHour > 0 ? `1h 内 ${stat.lastHour} 次请求` : a.path}
+                        </div>
+                      </div>
+                      <Chip tone={tag.tone === "plain" ? "neutral" : tag.tone}>{tag.text}</Chip>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </SectionCard>
+
+          <SectionCard
+            title="网络组件与 Provider 健康"
+            subtitle="实时映射 RuntimeStatus 与已配置 Provider"
+            action={
+              <Button size="xs" variant="ghost" onClick={() => s.setPage("diagnostics")}>
+                网络诊断 <ArrowRight className="size-3" />
+              </Button>
+            }
+          >
+            <div className="divide-y divide-line">
+              {[
+                {
+                  name: "Gateway & MITM",
+                  addr: `127.0.0.1:${s.settings.ports.gateway} / :${s.settings.ports.mitm}`,
+                  meta: healthStateMeta(rt?.gateway.state),
+                },
+                {
+                  name: "HTTP Proxy Frontend",
+                  addr: `127.0.0.1:${rt?.frontend.port ?? s.settings.ports.frontend}`,
+                  meta: healthStateMeta(rt?.frontend.state),
+                },
+                {
+                  name: "System Proxy 接管",
+                  addr: rt?.systemProxy.services.join(" · ") || "未接管系统网络服务",
+                  meta: healthStateMeta(rt?.systemProxy.state),
+                },
+                {
+                  name: "上游链路 & Internet",
+                  addr: rt?.upstream.url ? `${rt.upstream.url}` : "直连 / auto",
+                  meta: healthStateMeta(rt?.internet.state ?? rt?.upstream.state),
+                },
+              ].map((item) => (
+                <div key={item.name} className="flex items-center justify-between gap-3 px-4 py-2.5">
+                  <div className="min-w-0">
+                    <div className="text-[12.5px] font-medium text-fg">{item.name}</div>
+                    <div className="truncate font-mono text-[11px] text-fg-3">{item.addr}</div>
+                  </div>
+                  <StatusIndicator tone={item.meta.tone} label={item.meta.label} compact />
+                </div>
+              ))}
+              <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium text-fg">
+                    已登记 Provider（{s.providers.length}）
+                  </div>
+                  <div className="truncate text-[11px] text-fg-3">
+                    {s.providers.map((x) => x.name).join(" · ") || "暂无 Provider"}
+                  </div>
+                </div>
+                <Button size="xs" variant="ghost" onClick={() => s.setPage("providers")}>
+                  管理 <ArrowRight className="size-3" />
+                </Button>
+              </div>
+            </div>
+          </SectionCard>
+        </div>
+
+        {/* 最近请求 */}
+        <SectionCard
+          title="最近请求"
+          subtitle="仅展示摘要元数据；点击任意行打开 7-Tab Inspector 查看完整详情"
+          action={
+            <div className="flex flex-wrap items-center gap-2">
+              <SearchInput
+                value={query}
+                onChange={setQuery}
+                placeholder="筛选应用 / 模型 / Host"
+                className="w-[180px]"
+              />
+              <Select
+                ariaLabel="请求状态筛选"
+                value={statusFilter}
+                onChange={(v) => setStatusFilter(v as typeof statusFilter)}
+                options={[
+                  { value: "all", label: "全部状态" },
+                  { value: "ok", label: "成功" },
+                  { value: "error", label: "错误" },
+                  { value: "streaming", label: "流式中" },
+                  { value: "tunnel", label: "透传" },
+                ]}
+                className="w-[100px]"
+              />
+              <Button size="xs" onClick={() => s.setPaused(!s.pausedAt)}>
+                {s.pausedAt ? <Play className="size-3" /> : <Pause className="size-3" />}
+                {s.pausedAt ? "继续" : "暂停"}
+              </Button>
+              <Button size="xs" variant="ghost" onClick={() => s.setPage("traffic")}>
+                全部记录 <ArrowRight className="size-3" />
+              </Button>
+            </div>
+          }
         >
-          <AgentInspector onClose={() => s.setInspectorOpen(false)} />
-        </Drawer>
-      )}
+          {recentFiltered.length === 0 ? (
+            <div className="p-4">
+              <EmptyState
+                icon={<Activity className="size-5" />}
+                title="暂无匹配的请求记录"
+                description={
+                  offline
+                    ? "后台服务未连接。连接 daemon 后将实时显示经过 Gateway 的真实请求。"
+                    : "当支持代理或 CLI wrapper 的应用向 LLM 发送请求时，记录会自动出现在这里。"
+                }
+              />
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[780px] table-fixed border-collapse text-[12px]">
+                <thead>
+                  <tr className="h-7.5 border-b border-line text-left text-[11px] text-fg-3">
+                    <th className="w-[74px] px-3 font-medium">时间</th>
+                    <th className="w-[140px] px-3 font-medium">来源</th>
+                    <th className="w-[170px] px-3 font-medium">Endpoint</th>
+                    <th className="w-[210px] px-3 font-medium">模型</th>
+                    <th className="w-[100px] px-3 font-medium">Provider</th>
+                    <th className="w-[72px] px-3 font-medium">状态</th>
+                    <th className="w-[70px] px-3 text-right font-medium">延迟</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {recentFiltered.map((r) => (
+                    <tr
+                      key={r.id}
+                      onClick={() => s.openRequest(r.id)}
+                      className={cn(
+                        "h-8.5 cursor-default hover:bg-hover",
+                        s.drawerReqId === r.id && "bg-accent-soft",
+                      )}
+                    >
+                      <td className="px-3 font-mono text-[11px] text-fg-2 tabular">{clock(r.ts)}</td>
+                      <td className="overflow-hidden px-3 whitespace-nowrap">
+                        <AppCell r={r} />
+                      </td>
+                      <td className="truncate px-3 font-mono text-[11px] text-fg-2">{r.endpoint}</td>
+                      <td className="overflow-hidden px-3 whitespace-nowrap">
+                        <ModelFlow r={r} />
+                      </td>
+                      <td className="overflow-hidden px-3 whitespace-nowrap">
+                        <ProviderCell r={r} />
+                      </td>
+                      <td className="px-3 whitespace-nowrap">
+                        <StatusCell r={r} />
+                      </td>
+                      <td className="px-3 text-right font-mono text-[11px] text-fg-2 tabular">
+                        {r.status === "streaming" ? "…" : ms(r.latency)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </SectionCard>
+      </div>
+
+      <Drawer
+        open={s.inspectorOpen}
+        onOpenChange={s.setInspectorOpen}
+        label="Agent 策略"
+        width={380}
+        modal={false}
+      >
+        <AgentInspector onClose={() => s.setInspectorOpen(false)} />
+      </Drawer>
     </div>
   );
 }

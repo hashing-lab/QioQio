@@ -35,10 +35,21 @@ const FULL_POLL_MS = 60_000;
 async function swallow(label: string, fn: () => Promise<void>): Promise<boolean> {
   try {
     await fn();
+    if (useQio.getState().apiCapabilities[label] !== "ok") {
+      useQio.setState((prev) => ({
+        apiCapabilities: { ...prev.apiCapabilities, [label]: "ok" },
+      }));
+    }
     return true;
   } catch (e) {
     if (e instanceof ApiError && e.kind === "aborted") return true;
-    // 拉取失败不弹 Toast（避免轮询风暴）；连接状态条已反映 offline。
+    const capState = e instanceof ApiError && e.status === 501 ? "not_implemented" : "error";
+    if (useQio.getState().apiCapabilities[label] !== capState) {
+      useQio.setState((prev) => ({
+        apiCapabilities: { ...prev.apiCapabilities, [label]: capState },
+      }));
+    }
+    // 拉取失败不弹 Toast（避免轮询风暴）；连接状态条与 apiCapabilities 如实反映状态。
     console.warn(`[qioqio] refresh ${label} failed:`, e);
     return false;
   }

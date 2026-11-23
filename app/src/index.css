@@ -35,66 +35,66 @@
 }
 
 :root {
-  --qq-desk: linear-gradient(160deg, #c9d6e8 0%, #e4dfe9 45%, #f0e2d8 100%);
+  --qq-desk: #f5f6f8;
   --qq-win: #ffffff;
-  --qq-bar: rgba(246, 246, 248, 0.92);
-  --qq-side: rgba(239, 239, 242, 0.86);
-  --qq-surface: #ffffff;
+  --qq-bar: rgba(255, 255, 255, 0.88);
+  --qq-side: #f1f3f6;
+  --qq-surface: #f5f6f8;
   --qq-raised: #ffffff;
-  --qq-sunken: #f4f4f6;
-  --qq-hover: rgba(0, 0, 0, 0.045);
-  --qq-line: rgba(0, 0, 0, 0.08);
-  --qq-line-strong: rgba(0, 0, 0, 0.14);
-  --qq-fg: #1d1d1f;
-  --qq-fg-2: #5e5e63;
-  --qq-fg-3: #8e8e93;
-  --qq-accent: #007aff;
-  --qq-accent-soft: rgba(0, 122, 255, 0.1);
-  --qq-accent-fg: #0062cc;
-  --qq-ok: #28a745;
-  --qq-ok-soft: rgba(52, 199, 89, 0.13);
-  --qq-warn: #d67f00;
-  --qq-warn-soft: rgba(255, 149, 0, 0.14);
-  --qq-err: #e0342a;
-  --qq-err-soft: rgba(255, 59, 48, 0.11);
-  --qq-violet: #8944d6;
-  --qq-violet-soft: rgba(175, 82, 222, 0.12);
+  --qq-sunken: #eceef2;
+  --qq-hover: rgba(15, 23, 42, 0.045);
+  --qq-line: rgba(15, 23, 42, 0.08);
+  --qq-line-strong: rgba(15, 23, 42, 0.14);
+  --qq-fg: #111827;
+  --qq-fg-2: #525866;
+  --qq-fg-3: #868c98;
+  --qq-accent: #2f6df0;
+  --qq-accent-soft: rgba(47, 109, 240, 0.1);
+  --qq-accent-fg: #1d5bd6;
+  --qq-ok: #15803d;
+  --qq-ok-soft: rgba(22, 163, 74, 0.12);
+  --qq-warn: #b45309;
+  --qq-warn-soft: rgba(245, 158, 11, 0.14);
+  --qq-err: #dc2626;
+  --qq-err-soft: rgba(239, 68, 68, 0.11);
+  --qq-violet: #7c3aed;
+  --qq-violet-soft: rgba(124, 58, 237, 0.11);
   --qq-shadow-pop:
-    0 0 0 0.5px rgba(0, 0, 0, 0.12), 0 10px 32px -6px rgba(0, 0, 0, 0.22),
-    0 2px 6px rgba(0, 0, 0, 0.06);
+    0 0 0 0.5px rgba(15, 23, 42, 0.1), 0 12px 32px -6px rgba(15, 23, 42, 0.16),
+    0 2px 6px rgba(15, 23, 42, 0.05);
   --qq-shadow-win:
-    0 0 0 0.5px rgba(0, 0, 0, 0.18), 0 24px 70px -12px rgba(30, 40, 70, 0.35),
-    0 8px 20px -8px rgba(0, 0, 0, 0.15);
+    0 0 0 0.5px rgba(15, 23, 42, 0.12), 0 24px 64px -12px rgba(15, 23, 42, 0.22),
+    0 8px 20px -8px rgba(15, 23, 42, 0.1);
   color-scheme: light;
 }
 
 .dark {
-  --qq-desk: linear-gradient(160deg, #0f1626 0%, #1b1730 50%, #26161f 100%);
-  --qq-win: #1e1e20;
-  --qq-bar: rgba(42, 42, 45, 0.92);
-  --qq-side: rgba(36, 36, 39, 0.86);
-  --qq-surface: #1e1e20;
-  --qq-raised: #2a2a2d;
-  --qq-sunken: #262628;
-  --qq-hover: rgba(255, 255, 255, 0.06);
+  --qq-desk: #0e1013;
+  --qq-win: #14171c;
+  --qq-bar: rgba(20, 23, 28, 0.9);
+  --qq-side: #121418;
+  --qq-surface: #0e1013;
+  --qq-raised: #171a21;
+  --qq-sunken: #191d24;
+  --qq-hover: rgba(255, 255, 255, 0.055);
   --qq-line: rgba(255, 255, 255, 0.08);
-  --qq-line-strong: rgba(255, 255, 255, 0.15);
-  --qq-fg: #f2f2f4;
-  --qq-fg-2: #a8a8ae;
-  --qq-fg-3: #76767c;
-  --qq-accent: #0a84ff;
-  --qq-accent-soft: rgba(10, 132, 255, 0.18);
-  --qq-accent-fg: #5eb0ff;
-  --qq-ok: #30d158;
-  --qq-ok-soft: rgba(48, 209, 88, 0.16);
-  --qq-warn: #ff9f0a;
-  --qq-warn-soft: rgba(255, 159, 10, 0.16);
-  --qq-err: #ff453a;
-  --qq-err-soft: rgba(255, 69, 58, 0.16);
-  --qq-violet: #bf5af2;
-  --qq-violet-soft: rgba(191, 90, 242, 0.18);
-  --qq-shadow-pop: 0 0 0 0.5px rgba(255, 255, 255, 0.14), 0 12px 36px -6px rgba(0, 0, 0, 0.6);
-  --qq-shadow-win: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 28px 80px -10px rgba(0, 0, 0, 0.7);
+  --qq-line-strong: rgba(255, 255, 255, 0.14);
+  --qq-fg: #eceef2;
+  --qq-fg-2: #a0a6b2;
+  --qq-fg-3: #6c727f;
+  --qq-accent: #3b82f6;
+  --qq-accent-soft: rgba(59, 130, 246, 0.16);
+  --qq-accent-fg: #60a5fa;
+  --qq-ok: #34d399;
+  --qq-ok-soft: rgba(16, 185, 129, 0.15);
+  --qq-warn: #fbbf24;
+  --qq-warn-soft: rgba(245, 158, 11, 0.16);
+  --qq-err: #f87171;
+  --qq-err-soft: rgba(239, 68, 68, 0.16);
+  --qq-violet: #a78bfa;
+  --qq-violet-soft: rgba(167, 139, 250, 0.16);
+  --qq-shadow-pop: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 12px 36px -6px rgba(0, 0, 0, 0.55);
+  --qq-shadow-win: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 28px 80px -10px rgba(0, 0, 0, 0.65);
   color-scheme: dark;
 }
 
@@ -201,11 +201,39 @@
 .qq-spin {
   animation: qq-spin 0.9s linear infinite;
 }
+@keyframes qio-slide-right {
+  from {
+    opacity: 0;
+    transform: translate3d(18px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes qio-pop-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+.qio-anim-drawer {
+  animation: qio-slide-right 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.qio-anim-pop {
+  animation: qio-pop-in 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
 @media (prefers-reduced-motion: reduce) {
   .qq-pulse,
   .qq-fade-in,
   .qq-row-in,
-  .qq-spin {
+  .qq-spin,
+  .qio-anim-drawer,
+  .qio-anim-pop {
     animation: none !important;
   }
   * {

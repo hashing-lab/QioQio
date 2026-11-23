@@ -1,14 +1,16 @@
 import * as React from "react";
 import {
   Activity,
-  AppWindow,
   BookOpen,
+  Bot,
+  Cpu,
   FlaskConical,
-  House,
-  Route,
-  Server,
+  GitBranch,
+  LayoutDashboard,
+  Network,
+  PanelLeftClose,
+  PanelLeftOpen,
   Settings as Cog,
-  Stethoscope,
 } from "lucide-react";
 import type { Page, Scenario } from "@/data/types";
 import { useQio } from "@/store/useQio";
@@ -20,13 +22,13 @@ import { DropdownMenu } from "@/components/ui/menu";
 import { QioLogo } from "@/components/agents/AgentIcon";
 
 export const NAV: { page: Page; label: string; icon: React.ReactNode; key: string }[] = [
-  { page: "home", label: "控制中心", icon: <House />, key: "1" },
-  { page: "traffic", label: "请求记录", icon: <Activity />, key: "2" },
-  { page: "routing", label: "路由规则", icon: <Route />, key: "3" },
-  { page: "providers", label: "模型与上游", icon: <Server />, key: "4" },
-  { page: "agents", label: "Agent 与接入", icon: <AppWindow />, key: "5" },
-  { page: "diagnostics", label: "网络诊断", icon: <Stethoscope />, key: "6" },
-  { page: "settings", label: "设置", icon: <Cog />, key: "7" },
+  { page: "home", label: "总览", icon: <LayoutDashboard />, key: "1" },
+  { page: "agents", label: "Agents", icon: <Bot />, key: "2" },
+  { page: "traffic", label: "请求监控", icon: <Activity />, key: "3" },
+  { page: "routing", label: "路由规则", icon: <GitBranch />, key: "4" },
+  { page: "providers", label: "模型供应商", icon: <Cpu />, key: "5" },
+  { page: "diagnostics", label: "网络与接入", icon: <Network />, key: "6" },
+  { page: "settings", label: "偏好设置", icon: <Cog />, key: "7" },
 ];
 
 export function Sidebar({ mode, onNavigate }: { mode: "full" | "icons"; onNavigate?: () => void }) {
@@ -34,50 +36,79 @@ export function Sidebar({ mode, onNavigate }: { mode: "full" | "icons"; onNaviga
   const incident = hasIncident(s);
   const g = gatewayStatus(s);
   const streaming = s.requests.filter((r) => r.status === "streaming").length;
-  const full = mode === "full";
+  const activeAgents = s.agents.filter((a) => a.running).length;
+  const pendingUnknown = s.unknown.filter((u) => !u.ignored).length;
+  const providerErrors = s.providers.filter((p) => p.health === "down").length;
+  const full = mode === "full" && !s.sidebarCollapsed;
+  const mainItems = NAV.filter((x) => x.page !== "settings");
+  const settingsItem = NAV.find((x) => x.page === "settings")!;
+
   const go = (p: Page) => {
     s.setPage(p);
     onNavigate?.();
+  };
+
+  const renderBadge = (page: Page) => {
+    if (page === "agents" && (activeAgents > 0 || pendingUnknown > 0)) {
+      return (
+        <span className="font-mono text-[10.5px] text-fg-3 tabular">
+          {pendingUnknown > 0 ? `${activeAgents} · +${pendingUnknown}` : activeAgents}
+        </span>
+      );
+    }
+    if (page === "traffic" && streaming > 0) {
+      return <span className="font-mono text-[10.5px] text-accent-fg tabular">{streaming}</span>;
+    }
+    if (page === "providers" && providerErrors > 0) {
+      return <span className="font-mono text-[10.5px] font-semibold text-warn tabular">{providerErrors}!</span>;
+    }
+    if (page === "diagnostics" && incident) {
+      return <Dot tone="warn" />;
+    }
+    return null;
   };
 
   const item = (
     n: (typeof NAV)[number] | { page: Page; label: string; icon: React.ReactNode; key?: string },
   ) => {
     const active = s.page === n.page;
-    const badge =
-      n.page === "diagnostics" && incident ? (
-        <Dot tone="warn" />
-      ) : n.page === "traffic" && streaming > 0 ? (
-        <span className="text-[11px] text-fg-3 tabular">{streaming}</span>
-      ) : null;
+    const badge = renderBadge(n.page);
     const btn = (
       <button
         onClick={() => go(n.page)}
         aria-current={active ? "page" : undefined}
+        aria-label={n.label}
         className={cn(
-          "relative flex h-[28px] w-full items-center gap-2 rounded-[7px] text-[13px] outline-none",
-          full ? "px-2" : "justify-center",
+          "group relative flex h-8.5 w-full items-center gap-2.5 rounded-lg text-[13px] font-medium transition-colors outline-none",
+          full ? "px-2.5" : "justify-center px-0",
           active
-            ? "bg-black/[0.08] font-medium text-fg dark:bg-white/[0.11]"
-            : "text-fg hover:bg-black/[0.04] dark:hover:bg-white/[0.05]",
+            ? "bg-raised text-fg shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:shadow-none"
+            : "text-fg-2 hover:bg-hover hover:text-fg",
         )}
       >
         <span
           className={cn(
-            "flex size-4 items-center justify-center [&_svg]:size-[15px]",
-            active ? "text-accent" : "text-fg-2",
+            "flex size-4 shrink-0 items-center justify-center [&_svg]:size-[15px]",
+            active ? "text-fg" : "text-fg-2 group-hover:text-fg",
           )}
         >
           {n.icon}
         </span>
         {full && <span className="flex-1 truncate text-left">{n.label}</span>}
-        {full
-          ? badge
-          : badge && (
-              <span className="absolute top-1 right-1.5">
-                {n.page === "diagnostics" ? badge : null}
-              </span>
-            )}
+        {full ? (
+          badge ??
+          (n.key ? (
+            <span className="font-mono text-[10px] text-fg-3 opacity-0 transition-opacity group-hover:opacity-100">
+              ⌘{n.key}
+            </span>
+          ) : null)
+        ) : (
+          badge && (
+            <span className="absolute top-1.5 right-1.5">
+              {n.page === "diagnostics" ? badge : <span className="block size-1.5 rounded-full bg-accent" />}
+            </span>
+          )
+        )}
       </button>
     );
     return full ? (
@@ -93,40 +124,76 @@ export function Sidebar({ mode, onNavigate }: { mode: "full" | "icons"; onNaviga
     <nav
       aria-label="主导航"
       className={cn(
-        "flex h-full shrink-0 flex-col border-r border-line bg-side backdrop-blur-2xl",
-        full ? "w-[212px]" : "w-[60px]",
+        "flex h-full shrink-0 flex-col border-r border-line bg-side transition-[width] duration-150 select-none",
+        full ? "w-[216px]" : "w-[58px]",
       )}
     >
-      <div className={cn("flex h-[52px] shrink-0 items-center", full ? "px-4" : "justify-center")}>
-        
-      </div>
-      <div className={cn("flex items-center gap-2 pb-3", full ? "px-4" : "justify-center")}>
-        <QioLogo size={full ? 22 : 24} />
+      <div
+        className={cn(
+          "flex h-12 shrink-0 items-center border-b border-line",
+          full ? "justify-between px-3.5" : "justify-center",
+        )}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <QioLogo size={20} />
+          {full && (
+            <span className="truncate text-[13.5px] font-semibold tracking-tight text-fg">
+              QioQio
+            </span>
+          )}
+        </div>
         {full && (
-          <div className="min-w-0">
-            <div className="text-[13.5px] leading-tight font-semibold tracking-tight">QioQio</div>
-            <div className="text-[10.5px] leading-tight text-fg-3">AI Traffic Gateway</div>
-          </div>
+          <span className="rounded bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] text-fg-3 dark:bg-white/[0.06]">
+            :{s.settings.ports.frontend}
+          </span>
         )}
       </div>
-      <div className={cn("flex flex-col gap-[2px]", full ? "px-2.5" : "px-2")}>{NAV.map(item)}</div>
-      <div className="flex-1" />
+
+      <div className={cn("thin-scroll flex flex-1 flex-col gap-0.5 overflow-y-auto py-3", full ? "px-2" : "px-1.5")}>
+        {mainItems.map(item)}
+      </div>
+
       {DEMO_MODE && (
-        <div className={cn("flex flex-col gap-[2px] pb-2", full ? "px-2.5" : "px-2")}>
+        <div className={cn("flex flex-col gap-0.5 pb-2", full ? "px-2" : "px-1.5")}>
           {item({ page: "notes", label: "设计说明", icon: <BookOpen /> })}
           <DemoMenu full={full} />
         </div>
       )}
+
+      <div className={cn("flex flex-col gap-0.5 border-t border-line py-2.5", full ? "px-2" : "px-1.5")}>
+        {item(settingsItem)}
+        {mode === "full" && (
+          <button
+            type="button"
+            onClick={() => s.toggleSidebar()}
+            aria-label={s.sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+            className={cn(
+              "flex h-8 w-full items-center gap-2.5 rounded-lg text-[12px] text-fg-3 transition-colors hover:bg-hover hover:text-fg",
+              full ? "px-2.5" : "justify-center",
+            )}
+          >
+            {s.sidebarCollapsed ? (
+              <PanelLeftOpen className="size-4 shrink-0" />
+            ) : (
+              <>
+                <PanelLeftClose className="size-4 shrink-0" />
+                <span className="truncate">收起侧边栏</span>
+              </>
+            )}
+          </button>
+        )}
+      </div>
+
       <div
         className={cn(
-          "flex items-center gap-2 border-t border-line py-2.5 text-[11.5px] text-fg-2",
-          full ? "px-4" : "justify-center",
+          "flex items-center gap-2 border-t border-line py-2 text-[11px] text-fg-3",
+          full ? "px-3.5" : "justify-center",
         )}
       >
         <Dot tone={g.tone} />
         {full && (
-          <span className="truncate">
-            qioqiod {g.label} · :{s.settings.ports.frontend}
+          <span className="truncate tabular">
+            qioqiod {g.label} · {s.connection === "open" ? "已连接" : "未连接"}
           </span>
         )}
       </div>
@@ -163,8 +230,8 @@ function DemoMenu({ full }: { full: boolean }) {
       trigger={
         <button
           className={cn(
-            "flex h-[28px] w-full items-center gap-2 rounded-[7px] text-[13px] text-fg-2 outline-none hover:bg-black/[0.04] data-popup-open:bg-black/[0.06] dark:hover:bg-white/[0.05]",
-            full ? "px-2" : "justify-center",
+            "flex h-8 w-full items-center gap-2 rounded-lg text-[12.5px] text-fg-2 outline-none hover:bg-hover data-popup-open:bg-hover",
+            full ? "px-2.5" : "justify-center",
           )}
           aria-label="原型演示"
         >
@@ -172,7 +239,7 @@ function DemoMenu({ full }: { full: boolean }) {
           {full && (
             <>
               <span className="flex-1 text-left">原型演示</span>
-              <span className="rounded-[4px] border border-dashed border-fg-3/60 px-1 text-[9.5px] leading-[14px] text-fg-3">
+              <span className="rounded border border-dashed border-fg-3/60 px-1 text-[9.5px] leading-[14px] text-fg-3">
                 仅原型
               </span>
             </>

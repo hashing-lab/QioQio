@@ -7,13 +7,13 @@ import { Button } from "@/components/ui/button";
 import { Kbd, Tip } from "@/components/ui/controls";
 
 const SUB: Record<string, string> = {
-  home: "查看 Agent，切换模型策略",
-  traffic: "经过 Gateway 的请求",
-  routing: "首页快捷策略与高级规则共用一套配置",
-  providers: "上游 Provider 与模型目录",
-  agents: "识别、接入与白名单",
-  diagnostics: "系统代理、恢复与健康检查",
-  settings: "",
+  home: "运行状态、活跃 Agent 与最近请求",
+  traffic: "AI 流量审计、路由链追溯与用量统计",
+  routing: "有序匹配规则、默认策略与真实 Dry-Run 验证",
+  providers: "上游 Provider、模型目录与订阅账号",
+  agents: "已识别 Agent、接管开关与未知应用发现",
+  diagnostics: "接入模式、Endpoint / Bypass 与系统代理恢复",
+  settings: "常规、隐私存储与网关参数配置",
   notes: "信息架构、取舍与对比",
 };
 
@@ -22,26 +22,26 @@ export function Toolbar({ onToggleSidebar, dark }: { onToggleSidebar: () => void
   const { sidebar, compactStatus, narrow } = useLayout();
   const title = s.page === "notes" ? "设计说明" : NAV.find((n) => n.page === s.page)?.label;
   return (
-    <header className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line bg-bar px-3 backdrop-blur-xl">
-      {sidebar === "hidden" && (
-        <div className="mr-1 pl-1">
-          
-        </div>
-      )}
+    <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line bg-bar px-4 backdrop-blur-md">
       {sidebar === "hidden" && (
         <Button variant="ghost" size="md" icon onClick={onToggleSidebar} aria-label="显示侧边栏">
           <PanelLeft className="size-4" />
         </Button>
       )}
-      <div className="min-w-0 flex-1 pl-1">
-        <h1 className="truncate text-[13.5px] leading-tight font-semibold">{title}</h1>
+      <div className="flex min-w-0 flex-1 items-baseline gap-2.5">
+        <h1 className="truncate text-[14px] font-semibold tracking-tight text-fg">{title}</h1>
         {!narrow && SUB[s.page] && (
-          <p className="truncate text-[11px] leading-tight text-fg-3">{SUB[s.page]}</p>
+          <>
+            <span className="text-fg-3 select-none" aria-hidden="true">
+              /
+            </span>
+            <p className="truncate text-[12px] text-fg-3">{SUB[s.page]}</p>
+          </>
         )}
       </div>
       <TakeoverSwitch compact={compactStatus} />
       <StatusPills compact={compactStatus} />
-      <div className="mx-0.5 h-5 w-px bg-line-strong" />
+      <div className="mx-0.5 h-4 w-px bg-line-strong" />
       <Tip
         content={
           <span>
@@ -74,7 +74,7 @@ export function Toolbar({ onToggleSidebar, dark }: { onToggleSidebar: () => void
       <Tip
         content={
           <span>
-            设置 <Kbd>⌘,</Kbd>
+            偏好设置 <Kbd>⌘,</Kbd>
           </span>
         }
         side="bottom"
@@ -84,7 +84,7 @@ export function Toolbar({ onToggleSidebar, dark }: { onToggleSidebar: () => void
           size="md"
           icon
           onClick={() => s.setPage("settings")}
-          aria-label="设置"
+          aria-label="偏好设置"
         >
           <Settings className="size-4" />
         </Button>

@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Chip, Input, Select, Spinner, Switch, Tip } from "@/components/ui/controls";
 import { DropdownMenu } from "@/components/ui/menu";
 import { Drawer, DialogClose, DialogTitle } from "@/components/ui/dialog";
+import { NotImplementedBanner, SectionCard } from "@/components/ui/Primitives";
 import { AgentIcon } from "@/components/agents/AgentIcon";
 import { StrategyPicker, modelGroups } from "@/components/agents/StrategyPicker";
 
@@ -49,65 +50,79 @@ export function Routing() {
   });
 
   return (
-    <div className="thin-scroll h-full overflow-y-auto px-5 pt-4 pb-8">
-      <div className="mb-4 flex flex-wrap items-start gap-3">
-        <p className="max-w-[640px] flex-1 text-[12.5px] leading-relaxed text-fg-2">
-          规则从上到下依次匹配，第一条全部条件吻合的规则生效。控制中心里的 Agent 快捷策略就是这里的{" "}
-          <Chip tone="info">Agent 规则</Chip>
-          ，两边修改实时同步。修改对新请求生效，不影响进行中的请求。
-        </p>
-        <Button
-          size="md"
-          variant="primary"
-          className="ml-auto"
-          onClick={() => setEditing(newRule())}
-        >
-          <Plus className="size-3.5" /> 新建规则
-        </Button>
-      </div>
-
-      <div className="overflow-hidden rounded-[12px] shadow-[0_0_0_0.5px_var(--qq-line-strong)]">
-        <div className="grid h-7 grid-cols-[52px_minmax(150px,1.2fr)_minmax(160px,1.4fr)_minmax(150px,1.1fr)_96px_44px_32px] items-center gap-3 border-b border-line bg-black/[0.02] px-3 text-[11px] font-medium text-fg-3 dark:bg-white/[0.02]">
-          <span>优先级</span>
-          <span>名称</span>
-          <span>匹配条件</span>
-          <span>动作</span>
-          <span>24h 命中</span>
-          <span>启用</span>
-          <span />
-        </div>
-        {rules.map((r, i) => (
-          <RuleRow
-            key={r.id}
-            rule={r}
-            index={i}
-            last={i === rules.length - 1}
-            focused={s.focusRuleId === r.id}
-            dragging={dragId === r.id}
-            dropTarget={overIdx === i && dragId !== r.id}
-            onEdit={() => setEditing(r)}
-            onDragStart={() => setDragId(r.id)}
-            onDragOver={() => setOverIdx(i)}
-            onDrop={() => {
-              if (dragId)
-                s.reorderRule(
-                  dragId,
-                  s.rules.findIndex((x) => x.id === r.id),
-                );
-              setDragId(null);
-              setOverIdx(null);
-            }}
-            onDragEnd={() => {
-              setDragId(null);
-              setOverIdx(null);
-            }}
+    <div className="thin-scroll h-full overflow-y-auto px-5 py-5">
+      <div className="mx-auto flex max-w-[1360px] flex-col gap-4">
+        {s.apiCapabilities.rules === "not_implemented" && (
+          <NotImplementedBanner
+            title="路由规则持久化 CRUD 暂未接线 (501)"
+            detail="当前 Rust daemon 的 /api/rules 增删改查返回 501（将在阶段 04 落地）；下方全局默认规则与真实 Dry-Run Evaluator 仍可正常调用后端。"
           />
-        ))}
-        <DefaultRow rule={def} focused={s.focusRuleId === def.id} />
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="max-w-[680px] text-[12.5px] leading-relaxed text-fg-2">
+            规则从上到下依次匹配，第一条全部条件吻合的规则生效。所有策略决策均由后端唯一{" "}
+            <span className="font-mono text-[11.5px] text-fg">PolicyEvaluator</span>{" "}
+            执行；修改仅对新建请求生效，不影响已开始的请求。
+          </p>
+          <div className="flex items-center gap-2">
+            <Button size="sm" onClick={() => setEditing(def)}>
+              <Sparkles className="size-3" /> Dry-Run 验证
+            </Button>
+            <Button size="sm" variant="primary" onClick={() => setEditing(newRule())}>
+              <Plus className="size-3" /> 新建规则
+            </Button>
+          </div>
+        </div>
+
+        <SectionCard>
+          <div className="overflow-x-auto">
+            <div className="min-w-[820px]">
+              <div className="grid h-8 grid-cols-[52px_minmax(150px,1.2fr)_minmax(160px,1.4fr)_minmax(150px,1.1fr)_96px_44px_32px] items-center gap-3 border-b border-line bg-black/[0.02] px-3 text-[11px] font-medium text-fg-3 dark:bg-white/[0.02]">
+                <span>优先级</span>
+                <span>名称</span>
+                <span>匹配条件</span>
+                <span>动作</span>
+                <span>24h 命中</span>
+                <span>启用</span>
+                <span />
+              </div>
+              {rules.map((r, i) => (
+                <RuleRow
+                  key={r.id}
+                  rule={r}
+                  index={i}
+                  last={i === rules.length - 1}
+                  focused={s.focusRuleId === r.id}
+                  dragging={dragId === r.id}
+                  dropTarget={overIdx === i && dragId !== r.id}
+                  onEdit={() => setEditing(r)}
+                  onDragStart={() => setDragId(r.id)}
+                  onDragOver={() => setOverIdx(i)}
+                  onDrop={() => {
+                    if (dragId)
+                      s.reorderRule(
+                        dragId,
+                        s.rules.findIndex((x) => x.id === r.id),
+                      );
+                    setDragId(null);
+                    setOverIdx(null);
+                  }}
+                  onDragEnd={() => {
+                    setDragId(null);
+                    setOverIdx(null);
+                  }}
+                />
+              ))}
+              <DefaultRow rule={def} focused={s.focusRuleId === def.id} />
+            </div>
+          </div>
+        </SectionCard>
+
+        <p className="text-[11.5px] text-fg-3">
+          拖动行或使用上下箭头调整优先级。全局默认规则固定在最后，不可禁用（停止接管请使用工具栏开关）。
+        </p>
       </div>
-      <p className="mt-3 text-[11.5px] text-fg-3">
-        拖动行或使用箭头调整优先级。全局默认规则固定在最后，不能禁用或绕过（停止接管请使用工具栏开关）。
-      </p>
 
       <RuleEditor rule={editing} onClose={() => setEditing(null)} />
     </div>
@@ -161,7 +176,7 @@ function RuleRow({
       onDragEnd={onDragEnd}
       onDoubleClick={onEdit}
       className={cn(
-        "group grid min-h-[44px] grid-cols-[52px_minmax(150px,1.2fr)_minmax(160px,1.4fr)_minmax(150px,1.1fr)_96px_44px_32px] items-center gap-3 border-b border-line px-3 py-1.5 text-[12.5px] transition-colors",
+        "group grid min-h-[44px] grid-cols-[52px_minmax(150px,1.2fr)_minmax(160px,1.4fr)_minmax(150px,1.1fr)_96px_44px_32px] items-center gap-3 border-b border-line px-3 py-1.5 text-[12.5px] transition-colors hover:bg-hover",
         !rule.enabled && "text-fg-3",
         focused && "bg-accent-soft",
         dragging && "opacity-40",
@@ -169,10 +184,7 @@ function RuleRow({
       )}
     >
       <span className="flex items-center gap-0.5 text-fg-3">
-        <GripVertical
-          className="size-3.5 cursor-grab opacity-50 group-hover:opacity-100"
-          aria-hidden
-        />
+        <GripVertical className="size-3.5 cursor-grab opacity-50 group-hover:opacity-100" aria-hidden />
         <span className="w-4 font-mono text-[11px] tabular">{index + 1}</span>
         <span className="flex flex-col opacity-0 group-hover:opacity-100 focus-within:opacity-100">
           <button
@@ -200,7 +212,7 @@ function RuleRow({
         <span className="min-w-0">
           <span className="block truncate font-medium">{rule.name}</span>
           {rule.origin === "agent" && (
-            <span className="block text-[10.5px] text-accent-fg">来自控制中心</span>
+            <span className="block text-[10.5px] text-accent-fg">来自 Agent 快捷策略</span>
           )}
         </span>
       </button>
@@ -310,9 +322,11 @@ function DefaultRow({ rule, focused }: { rule: Rule; focused: boolean }) {
             if (k === "route")
               s.setDefaultAction({
                 kind: "route",
-                model: s.recentModels[0],
+                model: s.recentModels[0] ?? s.models[0]?.id ?? "mock-fast",
                 provider:
-                  s.models.find((m) => m.id === s.recentModels[0])?.providers[0] ?? "anthropic",
+                  s.models.find((m) => m.id === (s.recentModels[0] ?? s.models[0]?.id))?.providers[0] ??
+                  s.providers[0]?.id ??
+                  "mock",
               });
             else s.setDefaultAction({ kind: k as "keep" | "passthrough" });
           }}
@@ -332,7 +346,7 @@ function DefaultRow({ rule, focused }: { rule: Rule; focused: boolean }) {
               s.setDefaultAction({
                 kind: "route",
                 model: mid,
-                provider: s.models.find((m) => m.id === mid)!.providers[0],
+                provider: s.models.find((m) => m.id === mid)?.providers[0] ?? a.provider,
               })
             }
             className="w-[170px]"
@@ -348,7 +362,6 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
   const s = useQio();
   const [draft, setDraft] = React.useState<Rule | null>(rule);
   React.useEffect(() => setDraft(rule), [rule]);
-  // 模拟匹配输入：契约 POST /api/rules/dry-run 的入参（host/port 必填）。
   const [sim, setSim] = React.useState({
     app: "",
     host: "api.anthropic.com",
@@ -362,9 +375,8 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
     setSimRunning(true);
     setSimError(null);
     try {
-      const agent = sim.app && sim.app !== UNKNOWN_ID
-        ? s.agents.find((a) => a.id === sim.app)
-        : undefined;
+      const agent =
+        sim.app && sim.app !== UNKNOWN_ID ? s.agents.find((a) => a.id === sim.app) : undefined;
       const r = await api.dryRun({
         host: sim.host.trim() || "example.com",
         port: Number(sim.port) || 443,
@@ -385,6 +397,7 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
         {null}
       </Drawer>
     );
+  const isDefault = draft.origin === "default";
   const exists = s.rules.some((r) => r.id === draft.id);
   const isAgent = draft.origin === "agent";
   const agentForBypass = draft.match.app
@@ -411,7 +424,7 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
     <Drawer open={!!rule} onOpenChange={(v) => !v && onClose()} label="编辑规则" width={460}>
       <div className="flex items-center gap-2 border-b border-line px-5 py-3.5">
         <DialogTitle className="flex-1 text-[15px] font-semibold">
-          {exists ? "编辑规则" : "新建规则"}
+          {isDefault ? "Dry-Run 规则模拟" : exists ? "编辑规则" : "新建规则"}
         </DialogTitle>
         <DialogClose
           aria-label="关闭"
@@ -421,76 +434,81 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
         </DialogClose>
       </div>
       <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[12.5px]">
-        {isAgent && (
-          <div className="mb-3 rounded-[9px] bg-accent-soft px-3 py-2 text-[12px]">
-            这是 Agent 规则，与控制中心的快捷策略是同一份配置。匹配条件固定为该 Agent。
-          </div>
+        {!isDefault && (
+          <>
+            {isAgent && (
+              <div className="mb-3 rounded-[9px] bg-accent-soft px-3 py-2 text-[12px]">
+                这是 Agent 规则，与 Agents 页快捷策略共用同一份配置。匹配条件固定为该 Agent。
+              </div>
+            )}
+            <div className="grid grid-cols-[72px_1fr] items-center gap-x-3 gap-y-2.5">
+              <label className="text-fg-2">名称</label>
+              <Input
+                value={draft.name}
+                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                className="h-7"
+                disabled={isAgent}
+              />
+              <span className="col-span-2 pt-2 text-[11px] font-semibold text-fg-3">
+                匹配条件（全部满足，支持 * 通配和逗号分隔）
+              </span>
+              <label className="text-fg-2">应用</label>
+              <Select
+                value={draft.match.app ?? ""}
+                onChange={(v) => setMatch("app", v)}
+                options={appOptions}
+                size="md"
+                className="w-full"
+                disabled={isAgent}
+              />
+              <label className="text-fg-2">进程</label>
+              <Input
+                value={draft.match.process ?? ""}
+                onChange={(e) => setMatch("process", e.target.value)}
+                placeholder="例如 python3"
+                className="h-7 font-mono"
+              />
+              <label className="text-fg-2">Endpoint</label>
+              <Input
+                value={draft.match.endpoint ?? ""}
+                onChange={(e) => setMatch("endpoint", e.target.value)}
+                placeholder="例如 api.openai.com"
+                className="h-7 font-mono"
+              />
+              <label className="text-fg-2">原始模型</label>
+              <Input
+                value={draft.match.model ?? ""}
+                onChange={(e) => setMatch("model", e.target.value)}
+                placeholder="例如 claude-opus-*"
+                className="h-7 font-mono"
+              />
+            </div>
+            <div className="mt-5 mb-2 text-[11px] font-semibold text-fg-3">动作</div>
+            <StrategyPicker
+              value={draft.action}
+              onChange={(st: Strategy) => st.kind !== "inherit" && setDraft({ ...draft, action: st })}
+              defaultAction={def}
+              models={s.models}
+              providers={s.providers}
+              allowInherit={false}
+              bypass={bypass}
+              recentModel={s.recentModels[0]}
+            />
+          </>
         )}
-        <div className="grid grid-cols-[72px_1fr] items-center gap-x-3 gap-y-2.5">
-          <label className="text-fg-2">名称</label>
-          <Input
-            value={draft.name}
-            onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-            className="h-7"
-            disabled={isAgent}
-          />
-          <span className="col-span-2 pt-2 text-[11px] font-semibold text-fg-3">
-            匹配条件（全部满足，支持 * 通配和逗号分隔）
-          </span>
-          <label className="text-fg-2">应用</label>
-          <Select
-            value={draft.match.app ?? ""}
-            onChange={(v) => setMatch("app", v)}
-            options={appOptions}
-            size="md"
-            className="w-full"
-            disabled={isAgent}
-          />
-          <label className="text-fg-2">进程</label>
-          <Input
-            value={draft.match.process ?? ""}
-            onChange={(e) => setMatch("process", e.target.value)}
-            placeholder="例如 python3"
-            className="h-7 font-mono"
-          />
-          <label className="text-fg-2">Endpoint</label>
-          <Input
-            value={draft.match.endpoint ?? ""}
-            onChange={(e) => setMatch("endpoint", e.target.value)}
-            placeholder="例如 api.openai.com"
-            className="h-7 font-mono"
-          />
-          <label className="text-fg-2">原始模型</label>
-          <Input
-            value={draft.match.model ?? ""}
-            onChange={(e) => setMatch("model", e.target.value)}
-            placeholder="例如 claude-opus-*"
-            className="h-7 font-mono"
-          />
-        </div>
-        <div className="mt-5 mb-2 text-[11px] font-semibold text-fg-3">动作</div>
-        <StrategyPicker
-          value={draft.action}
-          onChange={(st: Strategy) => st.kind !== "inherit" && setDraft({ ...draft, action: st })}
-          defaultAction={def}
-          models={s.models}
-          providers={s.providers}
-          allowInherit={false}
-          bypass={bypass}
-          recentModel={s.recentModels[0]}
-        />
-        <div className="mt-5 rounded-[10px] bg-black/[0.03] p-3 dark:bg-white/[0.04]">
+
+        <div className={cn("rounded-[10px] bg-black/[0.03] p-3 dark:bg-white/[0.04]", !isDefault && "mt-5")}>
           <div className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold">
             <Sparkles className="size-3.5 text-accent" /> 模拟匹配
             <span className="ml-auto font-normal text-[10.5px] text-fg-3">
-              调用后端 dry-run evaluator（唯一 PolicyEvaluator）
+              调用后端 POST /api/rules/dry-run
             </span>
           </div>
           <div className="grid grid-cols-3 gap-2">
             <Select
               value={sim.app}
               onChange={(v) => setSim({ ...sim, app: v })}
-              options={appOptions.slice(1)}
+              options={appOptions}
               className="w-full"
               ariaLabel="模拟应用"
             />
@@ -543,7 +561,7 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
                 <span className="text-fg-3"> · 阶段 {simResult.phase}</span>
                 {simResult.endpointId && (
                   <span className="text-fg-3"> · Endpoint {simResult.endpointId}</span>
-                  )}
+                )}
               </div>
               <div className="mt-0.5 text-[11.5px] text-fg-2">{simResult.reason}</div>
               <ol className="mt-1.5 flex flex-col gap-0.5 text-[11px] text-fg-3">
@@ -557,13 +575,13 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
           )}
           {!simResult && !simError && (
             <div className="mt-2 text-[11px] text-fg-3">
-              输入一条示例连接（应用 / 主机 / 端口 / 接入入口），由后台评估它会命中哪条规则。
+              输入连接特征，由后台真实 PolicyEvaluator 返回命中规则与解释链。
             </div>
           )}
         </div>
       </div>
       <div className="flex items-center gap-2 border-t border-line bg-sunken/60 px-5 py-3">
-        {exists && (
+        {!isDefault && exists && (
           <Button
             size="md"
             className="text-err"
@@ -577,19 +595,21 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
         )}
         <div className="flex-1" />
         <Button size="md" onClick={onClose}>
-          取消
+          {isDefault ? "关闭" : "取消"}
         </Button>
-        <Button
-          size="md"
-          variant="primary"
-          disabled={!draft.name.trim()}
-          onClick={() => {
-            s.saveRule(draft);
-            onClose();
-          }}
-        >
-          保存
-        </Button>
+        {!isDefault && (
+          <Button
+            size="md"
+            variant="primary"
+            disabled={!draft.name.trim()}
+            onClick={() => {
+              s.saveRule(draft);
+              onClose();
+            }}
+          >
+            保存
+          </Button>
+        )}
       </div>
     </Drawer>
   );

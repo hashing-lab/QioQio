@@ -133,6 +133,10 @@ export type Data = {
   editAgentId: string | null;
   agentsTab: "agents" | "unknown" | "endpoints" | "bypass";
   trafficTab: "requests" | "usage";
+  sidebarCollapsed: boolean;
+  providersTab: "providers" | "models" | "subscriptions";
+  networkTab: "overview" | "config" | "rules" | "diagnostics";
+  apiCapabilities: Record<string, "ok" | "not_implemented" | "error">;
 
   /* ---- serverState 缓存（daemon 权威） ---- */
   connection: ConnectionState;
@@ -232,6 +236,9 @@ type Actions = {
   setMenubar: (v: boolean) => void;
   setAddAgent: (v: boolean) => void;
   setEditAgent: (id: string | null) => void;
+  toggleSidebar: () => void;
+  setProvidersTab: (t: Data["providersTab"]) => void;
+  setNetworkTab: (t: Data["networkTab"]) => void;
   setAgentBabelTele: (agentKey: string, mode: BabelTeleMode) => void;
   setBabelTeleOptions: (opts: Partial<BabelTeleOptions>) => void;
   clearBabelTele: () => void;
@@ -268,6 +275,10 @@ function initialData(): Data {
     editAgentId: null,
     agentsTab: "agents",
     trafficTab: "requests",
+    sidebarCollapsed: false,
+    providersTab: "providers",
+    networkTab: "overview",
+    apiCapabilities: {},
 
     /* serverState：空缓存 + connecting；未连接时页面显示空态，不显示假数据 */
     connection: "connecting",
@@ -415,6 +426,9 @@ export const useQio = create<Store>()(
       setMenubar: (v) => set({ menubarOpen: v }),
       setAddAgent: (v) => set({ addAgentOpen: v }),
       setEditAgent: (id) => set({ editAgentId: id }),
+      toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
+      setProvidersTab: (providersTab) => set({ providersTab }),
+      setNetworkTab: (networkTab) => set({ networkTab }),
       setMaximized: (v) => set({ maximized: v }),
       setPalette: (v) => set({ paletteOpen: v }),
       setOnboarding: (v) => set({ onboardingOpen: v }),
@@ -1133,6 +1147,9 @@ export const useQio = create<Store>()(
         page: s.page,
         agentsTab: s.agentsTab,
         trafficTab: s.trafficTab,
+        sidebarCollapsed: s.sidebarCollapsed,
+        providersTab: s.providersTab,
+        networkTab: s.networkTab,
         onboarded: s.onboarded,
       }),
     },
