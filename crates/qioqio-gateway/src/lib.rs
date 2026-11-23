@@ -49,6 +49,7 @@ pub mod config;
 pub mod egress;
 pub mod error;
 pub mod events;
+pub mod fingerprint;
 pub mod flow;
 pub mod forward;
 pub mod frontend;
@@ -76,6 +77,7 @@ pub use egress::{
 };
 pub use error::{GatewayError, Result};
 pub use events::{EventSink, NoopSink};
+pub use fingerprint::{ClientHelloTapStream, ConnectionFingerprintStore};
 pub use flow::{FlowOutcome, FlowRecord, FlowRecorder, FlowSink, NoopFlowSink};
 pub use frontend::{FrontendDeps, FrontendHandle, FrontendServer};
 pub use identity::{FixedIdentityResolver, IdentityResolver, UnknownIdentityResolver};

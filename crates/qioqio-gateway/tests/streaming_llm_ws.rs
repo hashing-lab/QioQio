@@ -1281,6 +1281,7 @@ async fn llm_unsupported_adapter_identified_but_never_rewritten() {
         flow: Some(Arc::clone(&recorder) as Arc<dyn qioqio_gateway::FlowSink>),
         babeltele: None,
         egress: None,
+        fingerprints: None,
     });
     let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps)
         .await
@@ -1295,6 +1296,7 @@ async fn llm_unsupported_adapter_identified_but_never_rewritten() {
                 test_identity_with_session("sess-gemini"),
             )),
             flow: Some(Arc::clone(&recorder) as Arc<dyn qioqio_gateway::FlowSink>),
+            fingerprints: None,
         }),
     )
     .await

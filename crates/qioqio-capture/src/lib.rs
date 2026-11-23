@@ -14,6 +14,7 @@
 
 pub mod flow;
 pub mod redirector;
+pub mod tls_fingerprint;
 
 #[cfg(feature = "mitmproxy-native")]
 pub mod native;

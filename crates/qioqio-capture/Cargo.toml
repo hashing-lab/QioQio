@@ -19,6 +19,7 @@ mitmproxy-native = ["dep:mitmproxy"]
 qioqio-contract.workspace = true
 serde.workspace = true
 tokio.workspace = true
+ja4.workspace = true
 mitmproxy = { workspace = true, optional = true }
 
 [dev-dependencies]

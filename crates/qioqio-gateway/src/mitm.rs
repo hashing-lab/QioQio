@@ -53,6 +53,7 @@ use crate::{
     egress::{EgressForwardResult, EgressTarget, EgressTransportManager},
     error::{GatewayError, Result},
     events::{EventSink, new_connection_id},
+    fingerprint::ConnectionFingerprintStore,
     flow::{FlowOutcome, FlowRecord, FlowSink},
     forward::{BoxBody, ForwardError, forward_request, full_body},
     headers::{sanitize_request_headers, sanitize_response_headers},
@@ -89,6 +90,8 @@ pub struct MitmDeps {
     pub babeltele: Option<Arc<BabelTeleContextOptimizer>>,
     /// Egress TLS Profile 传输管理器（None = 恒走标准传输）。
     pub egress: Option<Arc<EgressTransportManager>>,
+    /// 入站 TLS ClientHello 被动指纹存储（与 Frontend 共享，按 connection_id 关联 HTTP/2 多路请求）。
+    pub fingerprints: Option<Arc<ConnectionFingerprintStore>>,
 }
 
 /// 已绑定的内部 MITM 监听。
@@ -890,6 +893,11 @@ impl OriginService {
             );
         // relay + flow（101 已交付，upgrade socket 由 hyper 提供）。
         let connection_id = self.connection_id.clone();
+        let ws_ingress_tls = self
+            .deps
+            .fingerprints
+            .as_ref()
+            .and_then(|s| s.get(&connection_id));
         let identity = self.identity.clone();
         let ws_path = path.to_string();
         let ws_method = req.method().as_str().to_string();
@@ -923,6 +931,7 @@ impl OriginService {
                             outcome,
                             detail: format!("ws relay outcome={:?}", result.outcome),
                             dev: dev.clone(),
+                            ingress_tls: ws_ingress_tls.clone(),
                             egress_tls_profile: skipped_egress,
                             ..ws_relay_flow_record(
                                 &connection_id,
@@ -949,6 +958,7 @@ impl OriginService {
                             outcome: FlowOutcome::ClientCancelled,
                             detail: "upgrade socket unavailable".to_string(),
                             dev,
+                            ingress_tls: ws_ingress_tls,
                             egress_tls_profile: skipped_egress,
                             ..ws_relay_flow_record(
                                 &connection_id,
@@ -1010,6 +1020,11 @@ impl OriginService {
             outcome,
             detail: detail.to_string(),
             dev: dev.cloned(),
+            ingress_tls: self
+                .deps
+                .fingerprints
+                .as_ref()
+                .and_then(|s| s.get(&self.connection_id)),
             ..FlowRecord::default()
         });
     }
@@ -1739,6 +1754,10 @@ fn finish_tapped_response(
         base.request_body_truncated = request.truncated;
         base.request_binary_omitted = request.binary_omitted;
         base.dev = request.dev;
+        base.ingress_tls = deps
+            .fingerprints
+            .as_ref()
+            .and_then(|s| s.get(connection_id));
         base.egress_tls_profile = request.egress_tls_profile;
         if let Some(dev) = base.dev.as_mut() {
             // 上游响应头（forward 已剥 hop-by-hop；即回给客户端的端到端头）。
@@ -2151,6 +2170,10 @@ fn emit_mode_b_flow(
         record.response_body_truncated = truncated;
     }
     record.babel_tele = Some(babel_tele);
+    record.ingress_tls = deps
+        .fingerprints
+        .as_ref()
+        .and_then(|s| s.get(connection_id));
     record.egress_tls_profile = request.egress_tls_profile.clone();
     flow.record(record);
 }
@@ -2254,6 +2277,10 @@ fn record_flow(
     record.request_body_truncated = request.truncated;
     record.request_binary_omitted = request.binary_omitted;
     record.dev = request.dev.clone();
+    record.ingress_tls = deps
+        .fingerprints
+        .as_ref()
+        .and_then(|s| s.get(connection_id));
     record.egress_tls_profile = request.egress_tls_profile.clone();
     flow.record(record);
 }

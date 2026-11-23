@@ -60,6 +60,7 @@ fn frontend_deps(sink: Arc<CaptureSink>, policy: Arc<PolicyPlane>) -> Arc<Fronte
         sink,
         resolver: Arc::new(FixedIdentityResolver::new(known_identity())),
         flow: None,
+        fingerprints: None,
     })
 }
 
@@ -1266,6 +1267,7 @@ async fn config_rejects_empty_internal_token() {
             flow: None,
             babeltele: None,
             egress: None,
+            fingerprints: None,
         }),
     )
     .await;

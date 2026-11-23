@@ -2349,6 +2349,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "ja4"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5142a1bf7f9045f692661ed84a9a348732c0b079602a9ef3d842a9a8a38e64a"
+dependencies = [
+ "ring",
+]
+
+[[package]]
 name = "javascriptcore-rs"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3696,6 +3705,7 @@ dependencies = [
 name = "qioqio-capture"
 version = "0.1.0"
 dependencies = [
+ "ja4",
  "mitmproxy",
  "qioqio-contract",
  "serde",
@@ -3772,6 +3782,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "qioqio-capture",
  "qioqio-contract",
  "qioqio-platform",
  "qioqio-policy",

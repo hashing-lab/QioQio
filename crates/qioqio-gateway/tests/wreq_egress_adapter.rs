@@ -1114,6 +1114,7 @@ async fn mitm_websocket_upgrade_keeps_standard_path_and_marks_skipped_websocket(
         flow: Some(Arc::clone(&recorder) as Arc<dyn FlowSink>),
         babeltele: None,
         egress: Some(egress),
+        fingerprints: None,
     });
     let mitm = MitmServer::bind(Arc::new(cfg), mitm_deps).await.unwrap();
 

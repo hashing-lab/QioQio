@@ -35,9 +35,9 @@ use qioqio_gateway::flow::FlowSink;
 use qioqio_gateway::tls::{LeafCertAuthority, UpstreamTls};
 use qioqio_gateway::upstream::UpstreamConnector;
 use qioqio_gateway::{
-    BabelTeleContextOptimizer, EgressTransportManager, FrontendDeps, FrontendHandle,
-    FrontendServer, IdentityResolver, KeyResolver, LlmGateway, MitmDeps, MitmHandle, MitmServer,
-    PolicyPlane, UnknownIdentityResolver,
+    BabelTeleContextOptimizer, ConnectionFingerprintStore, EgressTransportManager, FrontendDeps,
+    FrontendHandle, FrontendServer, IdentityResolver, KeyResolver, LlmGateway, MitmDeps,
+    MitmHandle, MitmServer, PolicyPlane, UnknownIdentityResolver,
 };
 use qioqio_policy::{BypassConfig, EndpointRegistry, OrderedRuleStore, ProviderRegistry};
 use tokio::sync::RwLock as AsyncRwLock;
@@ -268,6 +268,8 @@ pub struct DaemonRuntime {
     pub babeltele: Arc<BabelTeleContextOptimizer>,
     /// Egress TLS Profile 传输管理器（与 MitmDeps 共享；支持动态切换绑定）。
     pub egress: Arc<EgressTransportManager>,
+    /// 入站 TLS ClientHello 被动指纹存储（与 FrontendDeps / MitmDeps 共享）。
+    pub fingerprints: Arc<ConnectionFingerprintStore>,
     /// 健康快照。
     pub health: Mutex<HealthSnapshot>,
     /// 监听句柄 + 重启材料。
@@ -1133,6 +1135,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         EgressTransportManager::new(&[], settings.egress_tls_profiles.clone())
             .map_err(DaemonError::Other)?,
     );
+    let fingerprints = Arc::new(ConnectionFingerprintStore::default());
 
     // System Proxy 只读视图（t-takeover-inject；注入范式同上：显式测试注入
     // > test_keychain 门造内存 Fake > 生产 None）。真实
@@ -1182,6 +1185,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         &llm,
         &babeltele,
         &egress,
+        &fingerprints,
     )
     .await
     {
@@ -1235,6 +1239,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         settings: AsyncRwLock::new(settings),
         babeltele,
         egress,
+        fingerprints,
         health: Mutex::new(health),
         listeners: Mutex::new(listener_set),
         control_listener: Arc::new(control_listener),
@@ -1305,6 +1310,7 @@ async fn bind_gateway(
     llm: &Arc<LlmGateway>,
     babeltele: &Arc<BabelTeleContextOptimizer>,
     egress: &Arc<EgressTransportManager>,
+    fingerprints: &Arc<ConnectionFingerprintStore>,
 ) -> Result<GatewayMaterial> {
     let Some(ca) = ca else {
         return Err(DaemonError::Other(
@@ -1328,6 +1334,7 @@ async fn bind_gateway(
         flow: Some(Arc::clone(&flow_bridge)),
         babeltele: Some(Arc::clone(babeltele)),
         egress: Some(Arc::clone(egress)),
+        fingerprints: Some(Arc::clone(fingerprints)),
     });
     let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps.clone()).await?;
     let mut service_config = config.clone();
@@ -1337,6 +1344,7 @@ async fn bind_gateway(
         sink: Arc::clone(sink) as Arc<dyn EventSink>,
         resolver: Arc::new(UnknownIdentityResolver) as Arc<dyn IdentityResolver>,
         flow: Some(Arc::clone(&flow_bridge)),
+        fingerprints: Some(Arc::clone(fingerprints)),
     });
     let frontend =
         FrontendServer::bind(Arc::new(service_config), Arc::clone(&frontend_deps)).await?;

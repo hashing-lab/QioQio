@@ -273,6 +273,7 @@ impl TestEcosystem {
                     .map(|recorder| recorder as Arc<dyn FlowSink>),
                 babeltele: setup.babeltele,
                 egress: None,
+                fingerprints: None,
             });
             let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps)
                 .await
@@ -295,6 +296,7 @@ impl TestEcosystem {
                 .flow
                 .clone()
                 .map(|recorder| recorder as Arc<dyn FlowSink>),
+            fingerprints: None,
         });
         let frontend = FrontendServer::bind(Arc::new(config.clone()), frontend_deps)
             .await

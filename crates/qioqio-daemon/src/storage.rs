@@ -1332,6 +1332,7 @@ mod tests {
             response_body_meta: None,
             media_refs: vec![],
             babel_tele: None,
+            ingress_tls: None,
             egress_tls_profile: None,
         }
     }

@@ -929,6 +929,7 @@ pub fn flow_to_request_log(record: &FlowRecord) -> RequestLog {
         } else {
             record.babel_tele.clone()
         },
+        ingress_tls: record.ingress_tls.clone(),
         egress_tls_profile: if is_tunnel {
             None
         } else {

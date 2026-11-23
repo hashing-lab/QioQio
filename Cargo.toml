@@ -48,6 +48,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # 不启用 cookies/gzip/brotli/deflate/zstd/system-proxy，保持透明代理语义。
 wreq = { version = "=0.16.4", features = ["stream"] }
 wreq-util = { version = "=0.2.1", default-features = false, features = ["emulation"] }
+# 被动 Ingress JA4 指纹计算（pure-Rust no_std, forbid(unsafe_code), 0BSD OR Apache-2.0, 复用 ring SHA-256）
+ja4 = { version = "=0.3.0", default-features = false, features = ["ring"] }
 # qioqio-capture（feature `mitmproxy-native`，默认关闭）：mitmproxy Rust core v0.12.10。
 # crates.io 上 `mitmproxy = "0.0.1"` 只是占位（cargo search 实测），必须用 git rev 锁定；
 # 该 rev 是规划阶段在 rustc 1.93.1 下实测 cargo check 通过的最近兼容版本（MSRV 1.88）。

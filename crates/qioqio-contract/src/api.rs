@@ -965,9 +965,40 @@ pub struct RequestLog {
     /// 实验性 BabelTele 上下文压缩与解码观测元数据（默认关闭；不含原文或凭据）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub babel_tele: Option<BabelTeleMetrics>,
+    /// 入站客户端 TLS ClientHello 被动指纹采集元数据（不存放原始 ClientHello 字节）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_tls: Option<IngressTlsInfo>,
     /// Egress TLS / HTTP2 Profile 执行情况（默认 standard 可缺席；不与入站 JA4 混淆）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_tls_profile: Option<EgressTlsExecutionInfo>,
+}
+
+/// 入站客户端 TLS ClientHello / QUIC Initial 被动指纹观测（metadata-only，零原始握手字节）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngressTlsInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ja3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ja3_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ja4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni_present: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    /// `"captured"` | `"not_tls"` | `"incomplete"` | `"malformed"` | `"unsupported"` | `"timeout"` | `"not_observed"`
+    pub capture_status: String,
+    /// `"frontend_connect_mitm"` | `"frontend_connect_passthrough"` | `"frontend_http"` | `"quic_initial"` | `"unknown"`
+    pub capture_point: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parser_version: Option<String>,
 }
 
 /// Egress TLS Profile 失败处理策略。

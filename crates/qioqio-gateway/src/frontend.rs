@@ -34,6 +34,7 @@ use crate::{
     config::GatewayConfig,
     error::{GatewayError, Result},
     events::{EventSink, new_connection_id},
+    fingerprint::{ClientHelloTapStream, ConnectionFingerprintStore, record_plain_http_not_tls},
     flow::{FlowKind, FlowOutcome, FlowRecord, FlowSink},
     forward::{BoxBody, ForwardError, box_incoming_limited, forward_request},
     headers::{sanitize_request_headers, sanitize_response_headers},
@@ -64,6 +65,8 @@ pub struct FrontendDeps {
     /// metadata-only Flow 记录出口（pre-TLS raw CONNECT 隧道落 `tunnel` 行；
     /// 与 MITM 共用同一 [`FlowSink`]）。None = 不采集。
     pub flow: Option<Arc<dyn FlowSink>>,
+    /// 入站 ClientHello 被动指纹存储（None = 不采集）。
+    pub fingerprints: Option<Arc<ConnectionFingerprintStore>>,
 }
 
 /// 已绑定的 Frontend 监听。
@@ -399,12 +402,18 @@ impl FrontendService {
             let response = established_response();
             let connection_id = self.connection_id.clone();
             let sink = Arc::clone(&self.deps.sink);
+            let fingerprints = self.deps.fingerprints.clone();
             tokio::spawn(async move {
                 let mut req = req;
                 match hyper::upgrade::on(&mut req).await {
                     Ok(upgraded) => {
-                        let (to_mitm, to_client) =
-                            relay_bidirectional(TokioIo::new(upgraded), mitm_stream).await;
+                        let tap_io = ClientHelloTapStream::new(
+                            TokioIo::new(upgraded),
+                            connection_id.clone(),
+                            "frontend_connect_mitm",
+                            fingerprints,
+                        );
+                        let (to_mitm, to_client) = relay_bidirectional(tap_io, mitm_stream).await;
                         sink.emit(
                             "connection.closed",
                             json!({
@@ -455,15 +464,22 @@ impl FrontendService {
         let connection_id = self.connection_id.clone();
         let sink = Arc::clone(&self.deps.sink);
         let flow = self.deps.flow.clone();
-        // pre-TLS 决策与身份在 spawn 前固化为纯元数据（隧道行不感知 TLS 内部）。
+        let fingerprints = self.deps.fingerprints.clone();
+        // pre-TLS 决策与身份在 spawn 前固化为纯元数据（隧道行保留可观测 ClientHello 元数据，绝不解密 HTTP）。
         let meta = TunnelMeta::new(&decision, &identity, &authority);
         tokio::spawn(async move {
             let mut req = req;
             match hyper::upgrade::on(&mut req).await {
                 Ok(upgraded) => {
                     let started = std::time::Instant::now();
+                    let tap_io = ClientHelloTapStream::new(
+                        TokioIo::new(upgraded),
+                        connection_id.clone(),
+                        "frontend_connect_passthrough",
+                        fingerprints.clone(),
+                    );
                     let (to_upstream, to_client) =
-                        relay_bidirectional(TokioIo::new(upgraded), upstream_stream).await;
+                        relay_bidirectional(tap_io, upstream_stream).await;
                     let duration_ms = started.elapsed().as_millis() as u64;
                     sink.emit(
                         "connection.closed",
@@ -475,7 +491,7 @@ impl FrontendService {
                         }),
                     );
                     if let Some(flow) = flow {
-                        flow.record(meta.flow_record(
+                        let mut record = meta.flow_record(
                             &connection_id,
                             to_upstream,
                             to_client,
@@ -483,7 +499,10 @@ impl FrontendService {
                             200,
                             FlowOutcome::Completed,
                             "",
-                        ));
+                        );
+                        record.ingress_tls =
+                            fingerprints.as_ref().and_then(|s| s.get(&connection_id));
+                        flow.record(record);
                     }
                 }
                 Err(_err) => {
@@ -673,6 +692,7 @@ impl FrontendService {
 
         let path_and_query = uri.path_and_query().cloned();
         if decision.to_gateway() {
+            record_plain_http_not_tls(self.deps.fingerprints.as_ref(), &self.connection_id);
             return self
                 .forward_to_mitm(req, &authority, &identity, &decision, &path_and_query)
                 .await;
