@@ -1,6 +1,7 @@
 import * as React from "react";
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   Bot,
   Pause,
@@ -10,6 +11,9 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import type { RequestLog } from "@/data/types";
+import type { UsageReport } from "@/lib/api/schema";
+import { api } from "@/lib/api/client";
+import { formatCostHonest } from "@/core/requestMonitor";
 import { useQio } from "@/store/useQio";
 import {
   gatewayStatus,
@@ -45,12 +49,25 @@ export function Home() {
 
   const [query, setQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<"all" | RequestLog["status"]>("all");
+  const [todayUsage, setTodayUsage] = React.useState<UsageReport | null>(null);
 
   const startOfDay = React.useMemo(() => {
     const d = new Date(s.now);
     d.setHours(0, 0, 0, 0);
     return d.getTime();
   }, [s.now]);
+
+  React.useEffect(() => {
+    if (s.connection !== "open") return;
+    const ac = new AbortController();
+    api
+      .usage({ from: startOfDay, to: Date.now(), groupBy: "provider" }, ac.signal)
+      .then((res) => setTodayUsage(res))
+      .catch(() => {
+        /* fallback to live request slice */
+      });
+    return () => ac.abort();
+  }, [s.connection, s.requestsVersion, startOfDay]);
 
   const todayRequests = React.useMemo(
     () => s.requests.filter((r) => r.ts >= startOfDay && r.status !== "tunnel"),
@@ -60,17 +77,38 @@ export function Home() {
     () => todayRequests.filter((r) => r.status === "ok" || r.status === "error"),
     [todayRequests],
   );
-  const successCount = completedToday.filter((r) => r.status === "ok").length;
+  const serverTodayReqs = todayUsage
+    ? todayUsage.buckets.reduce((acc, b) => acc + b.requests, 0)
+    : todayRequests.length;
+  const serverTodayErrs = todayUsage
+    ? todayUsage.buckets.reduce((acc, b) => acc + b.errors, 0)
+    : todayRequests.filter((r) => r.status === "error").length;
+  const serverTodayTokens = todayUsage
+    ? todayUsage.buckets.reduce((acc, b) => acc + b.tokensIn + b.tokensOut, 0)
+    : todayRequests.reduce((acc, r) => acc + r.tokensIn + r.tokensOut, 0);
+  const serverHasCost = todayUsage?.buckets.some((b) => b.costEstimate != null) ?? false;
+  const serverCostSum =
+    todayUsage?.buckets.reduce((acc, b) => acc + (b.costEstimate ?? 0), 0) ?? 0;
+
   const successRate =
-    completedToday.length > 0 ? `${Math.round((successCount / completedToday.length) * 100)}%` : "—";
+    serverTodayReqs > 0
+      ? `${Math.round(((serverTodayReqs - serverTodayErrs) / serverTodayReqs) * 100)}%`
+      : "—";
   const avgLatency =
     completedToday.length > 0
       ? ms(Math.round(completedToday.reduce((acc, r) => acc + r.latency, 0) / completedToday.length))
       : "—";
-  const tokensToday = todayRequests.reduce((acc, r) => acc + r.tokensIn + r.tokensOut, 0);
   const activeAgents = s.agents.filter((a) => a.running).length;
   const streamingCount = s.requests.filter((r) => r.status === "streaming").length;
   const failingProviders = s.providers.filter((x) => x.health === "down");
+  const recentErrors = React.useMemo(
+    () => s.requests.filter((r) => r.status === "error").slice(0, 6),
+    [s.requests],
+  );
+  const recentIncidents = React.useMemo(
+    () => s.events.filter((e) => e.kind === "incident").slice(0, 4),
+    [s.events],
+  );
 
   const recentFiltered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -154,20 +192,28 @@ export function Home() {
           />
           <StatPill
             label="今日模型请求"
-            value={String(todayRequests.length)}
-            hint={streamingCount > 0 ? `${streamingCount} 条流式进行中` : `已记录总样本 ${s.requests.length} 条`}
-            tone={streamingCount > 0 ? "neutral" : "neutral"}
+            value={String(serverTodayReqs)}
+            hint={
+              streamingCount > 0
+                ? `${streamingCount} 条流式进行中`
+                : `${serverTodayErrs} 条失败 · 仅统计可观测请求`
+            }
+            tone={serverTodayErrs > 0 ? "warn" : "neutral"}
           />
           <StatPill
             label="成功率 / 平均延迟"
             value={`${successRate} · ${avgLatency}`}
-            hint={completedToday.length > 0 ? `基于今日 ${completedToday.length} 条已结束请求` : "今日暂无已完成请求"}
-            tone={completedToday.length > 0 && successCount < completedToday.length ? "warn" : "neutral"}
+            hint={serverTodayReqs > 0 ? `基于今日 ${serverTodayReqs} 条请求聚合` : "今日暂无已完成请求"}
+            tone={serverTodayErrs > 0 ? "warn" : "neutral"}
           />
           <StatPill
-            label="今日 Token 用量"
-            value={tokensToday > 0 ? tokens(tokensToday) : "0"}
-            hint="费用估算：Unknown（未配置模型价格表）"
+            label="今日 Token / 费用"
+            value={`${serverTodayTokens > 0 ? tokens(serverTodayTokens) : "0"} · ${serverHasCost ? formatCostHonest(serverCostSum) : "Unknown"}`}
+            hint={
+              todayUsage?.coverage
+                ? `实测 ${todayUsage.coverage.observedUsageRequests} 条 · 缺单价 Unknown ${todayUsage.coverage.unpricedRequests} 条`
+                : "费用估算：Unknown（未配置模型价格表）"
+            }
           />
         </div>
 
@@ -288,22 +334,97 @@ export function Home() {
                   <StatusIndicator tone={item.meta.tone} label={item.meta.label} compact />
                 </div>
               ))}
-              <div className="flex items-center justify-between gap-3 px-4 py-2.5">
-                <div className="min-w-0">
+              <div className="flex flex-col gap-1.5 px-4 py-2.5">
+                <div className="flex items-center justify-between gap-3">
                   <div className="text-[12.5px] font-medium text-fg">
-                    已登记 Provider（{s.providers.length}）
+                    Provider 健康状态（{s.providers.length}）
                   </div>
-                  <div className="truncate text-[11px] text-fg-3">
-                    {s.providers.map((x) => x.name).join(" · ") || "暂无 Provider"}
-                  </div>
+                  <Button size="xs" variant="ghost" onClick={() => s.setPage("providers")}>
+                    管理 <ArrowRight className="size-3" />
+                  </Button>
                 </div>
-                <Button size="xs" variant="ghost" onClick={() => s.setPage("providers")}>
-                  管理 <ArrowRight className="size-3" />
-                </Button>
+                {s.providers.length === 0 ? (
+                  <div className="text-[11px] text-fg-3">暂无 Provider</div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {s.providers.slice(0, 8).map((prov) => (
+                      <Chip
+                        key={prov.id}
+                        tone={
+                          prov.health === "down"
+                            ? "err"
+                            : prov.health === "degraded"
+                              ? "warn"
+                              : prov.health === "ok"
+                                ? "ok"
+                                : "neutral"
+                        }
+                      >
+                        {prov.name}
+                      </Chip>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           </SectionCard>
         </div>
+
+        {/* 最近错误（可点击直达详情 Drawer；无错误保持单行简洁） */}
+        <SectionCard
+          title="最近错误与告警"
+          subtitle="汇总最近失败请求与网络/Agent 异常事件（仅展示真实失败，无装饰性图表）"
+          action={
+            recentErrors.length > 0 ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => useQio.setState({ page: "traffic", trafficTab: "requests" })}
+              >
+                查看全部 <ArrowRight className="size-3" />
+              </Button>
+            ) : undefined
+          }
+        >
+          {recentErrors.length === 0 && recentIncidents.length === 0 ? (
+            <div className="px-4 py-3 text-[12px] text-fg-3">
+              近期无失败请求或系统异常告警。
+            </div>
+          ) : (
+            <div className="divide-y divide-line text-[12px]">
+              {recentErrors.map((errReq) => (
+                <button
+                  key={errReq.id}
+                  type="button"
+                  onClick={() => s.openRequest(errReq.id)}
+                  className="flex w-full items-center gap-3 px-4 py-2 text-left hover:bg-hover"
+                >
+                  <AlertTriangle className="size-3.5 shrink-0 text-err" />
+                  <span className="w-[62px] shrink-0 font-mono text-[11px] text-fg-3 tabular">
+                    {clock(errReq.ts)}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
+                    {errReq.provider} · {errReq.actualModel ?? errReq.originalModel ?? errReq.endpoint}
+                  </span>
+                  {errReq.errorCategory && <Chip tone="err">{errReq.errorCategory}</Chip>}
+                  <span className="max-w-[35%] truncate text-[11.5px] text-fg-2">
+                    {errReq.error ?? `HTTP ${errReq.code ?? "error"}`}
+                  </span>
+                </button>
+              ))}
+              {recentIncidents.map((inc) => (
+                <div key={inc.id} className="flex items-center gap-3 px-4 py-2 text-[11.5px]">
+                  <AlertTriangle className="size-3.5 shrink-0 text-warn" />
+                  <span className="w-[62px] shrink-0 font-mono text-[11px] text-fg-3 tabular">
+                    {clock(inc.at)}
+                  </span>
+                  <span className="font-medium text-fg">{inc.title}</span>
+                  {inc.detail && <span className="truncate text-fg-3">{inc.detail}</span>}
+                </div>
+              ))}
+            </div>
+          )}
+        </SectionCard>
 
         {/* 最近请求 */}
         <SectionCard

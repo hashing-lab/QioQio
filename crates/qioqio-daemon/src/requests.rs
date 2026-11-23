@@ -11,16 +11,18 @@
 //! 正文与 `dev` 只在详情（`GET /api/requests/{id}`）——开发模式正文不截断，
 //! 列表带全文会随行数线性膨胀。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 
 use qioqio_contract::{
     BodyStorageMeta, FlowKind, RequestLog, RequestLogDev, RequestStatus, RequestStrategy,
-    StorageClearResult, StorageStats, UsageGroupBy,
+    RequestTimelineEvent, SessionDetail, SessionKeySource, SessionSummary, SessionsPage,
+    StorageClearResult, StorageStats, UsageBucket, UsageCoverageSummary, UsageGroupBy, UsageReport,
 };
 use qioqio_gateway::flow::{FlowOutcome, FlowRecord, FlowSink};
 
+use crate::models::ModelCatalogStore;
 use crate::paths::Paths;
 use crate::storage::{DiskLogStore, RecordBodyFlags};
 
@@ -237,6 +239,132 @@ impl RequestStore {
             let _ = ack_rx.recv();
         }
     }
+}
+
+/// `GET /api/requests` 完整过滤与排序条件（Stage 09）。
+#[derive(Debug, Clone, Default)]
+pub struct RequestFilter {
+    pub limit: u32,
+    pub since_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub endpoint_id: Option<String>,
+    pub status: Option<RequestStatus>,
+    pub modified_only: bool,
+    pub model_only: bool,
+    pub q: Option<String>,
+    pub from: Option<u64>,
+    pub to: Option<u64>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub protocol: Option<String>,
+    pub sort: Option<String>,
+}
+
+impl RequestStore {
+    fn collect_all_metadata(&self) -> Vec<(u64, RequestLog)> {
+        if let Some(backend) = &self.disk {
+            let disk = backend
+                .disk
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let disk_max_seq = disk
+                .iter_metadata()
+                .next_back()
+                .map(|(s, _)| s)
+                .unwrap_or(0);
+            let mut out: Vec<(u64, RequestLog)> = disk
+                .iter_metadata()
+                .map(|(s, log)| (s, log.clone()))
+                .collect();
+            for (seq, log) in &state.pending {
+                if *seq > disk_max_seq {
+                    out.push((*seq, log.clone()));
+                }
+            }
+            return out;
+        }
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.items.iter().cloned().collect()
+    }
+
+    /// 按 Stage 09 扩展过滤/排序分页查询请求元数据；返回 `(page_items, next_since_id, total_matched)`。
+    #[must_use]
+    pub fn query_filtered(
+        &self,
+        filter: &RequestFilter,
+    ) -> (Vec<RequestLog>, Option<String>, u64) {
+        let take = usize::try_from(filter.limit.max(1)).unwrap_or(50).min(500);
+        let needle = filter
+            .q
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let sort_key = filter.sort.as_deref().unwrap_or("ts_desc");
+
+        let all = self.collect_all_metadata();
+        let mut matched: Vec<(u64, RequestLog)> = all
+            .into_iter()
+            .filter(|(_, log)| matches_filter(log, filter, needle.as_deref()))
+            .collect();
+
+        let total_matched = matched.len() as u64;
+        match sort_key {
+            "ts_asc" => matched.sort_by(|(sa, a), (sb, b)| a.ts.cmp(&b.ts).then_with(|| sa.cmp(sb))),
+            "latency_desc" => matched.sort_by(|(sa, a), (sb, b)| {
+                b.latency
+                    .unwrap_or(-1.0)
+                    .total_cmp(&a.latency.unwrap_or(-1.0))
+                    .then_with(|| sb.cmp(sa))
+            }),
+            "tokens_desc" => matched.sort_by(|(sa, a), (sb, b)| {
+                let ta = a.usage.as_ref().map_or(0, |u| u.tokens_in + u.tokens_out);
+                let tb = b.usage.as_ref().map_or(0, |u| u.tokens_in + u.tokens_out);
+                tb.cmp(&ta).then_with(|| sb.cmp(sa))
+            }),
+            // 默认按最新序号倒序（与历史 sinceId < seq 语义严格兼容）。
+            _ => matched.sort_by(|(sa, _), (sb, _)| sb.cmp(sa)),
+        }
+
+        let start_idx = if let Some(since_id) = filter.since_id.as_deref() {
+            if matches!(sort_key, "ts_desc" | "") {
+                if let Some(floor) = parse_request_id(since_id) {
+                    matched
+                        .iter()
+                        .position(|(seq, _)| *seq < floor)
+                        .unwrap_or(matched.len())
+                } else {
+                    0
+                }
+            } else if let Some(pos) = matched.iter().position(|(_, log)| log.id == since_id) {
+                pos + 1
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let slice = &matched[start_idx..];
+        let has_more = slice.len() > take;
+        let page: Vec<RequestLog> = slice
+            .iter()
+            .take(take)
+            .map(|(_, log)| log.clone())
+            .collect();
+        let next_since_id = if has_more {
+            page.last().map(|log| log.id.clone())
+        } else {
+            None
+        };
+        (page, next_since_id, total_matched)
+    }
 
     /// 最新在前查询。
     ///
@@ -255,116 +383,19 @@ impl RequestStore {
         model_only: bool,
         q: Option<&str>,
     ) -> (Vec<RequestLog>, Option<String>) {
-        let since_seq = since_id.and_then(parse_request_id);
-        let needle = q.map(|s| s.to_ascii_lowercase());
-        let take = usize::try_from(limit.max(1)).unwrap_or(50).min(500);
-
-        let matches = |seq: u64, log: &RequestLog| -> bool {
-            if let Some(floor) = since_seq
-                && seq >= floor
-            {
-                return false;
-            }
-            if let Some(agent) = agent_id
-                && !matches_agent_filter(log, agent)
-            {
-                return false;
-            }
-            if let Some(endpoint) = endpoint_id
-                && log.endpoint_id.as_deref() != Some(endpoint)
-            {
-                return false;
-            }
-            if let Some(want) = status
-                && log.status != want
-            {
-                return false;
-            }
-            if modified_only && !log.request_modified {
-                return false;
-            }
-            if model_only && !log.is_model_invocation() {
-                return false;
-            }
-            if let Some(needle) = &needle {
-                let haystack = format!(
-                    "{} {} {} {} {}",
-                    log.host,
-                    log.path,
-                    log.endpoint_id.as_deref().unwrap_or(""),
-                    log.agent_label,
-                    log.provider
-                )
-                .to_ascii_lowercase();
-                if !haystack.contains(needle.as_str()) {
-                    return false;
-                }
-            }
-            true
+        let filter = RequestFilter {
+            limit,
+            since_id: since_id.map(ToOwned::to_owned),
+            agent_id: agent_id.map(ToOwned::to_owned),
+            endpoint_id: endpoint_id.map(ToOwned::to_owned),
+            status,
+            modified_only,
+            model_only,
+            q: q.map(ToOwned::to_owned),
+            ..RequestFilter::default()
         };
-
-        let mut results: Vec<RequestLog> = Vec::with_capacity(take.min(128));
-        let mut has_more = false;
-
-        if let Some(backend) = &self.disk {
-            let disk = backend
-                .disk
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let disk_max_seq = disk
-                .iter_metadata()
-                .next_back()
-                .map(|(s, _)| s)
-                .unwrap_or(0);
-            for (seq, log) in state.pending.iter().rev() {
-                if *seq <= disk_max_seq {
-                    continue;
-                }
-                if matches(*seq, log) {
-                    if results.len() == take {
-                        has_more = true;
-                        break;
-                    }
-                    results.push(log.clone());
-                }
-            }
-            if !has_more {
-                for (seq, log) in disk.iter_metadata().rev() {
-                    if matches(seq, log) {
-                        if results.len() == take {
-                            has_more = true;
-                            break;
-                        }
-                        results.push(log.clone());
-                    }
-                }
-            }
-        } else {
-            let guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (seq, log) in guard.items.iter().rev() {
-                if matches(*seq, log) {
-                    if results.len() == take {
-                        has_more = true;
-                        break;
-                    }
-                    results.push(log.clone());
-                }
-            }
-        }
-
-        let next_since_id = if has_more {
-            results.last().map(|log| log.id.clone())
-        } else {
-            None
-        };
-        (results, next_since_id)
+        let (rows, next_since_id, _) = self.query_filtered(&filter);
+        (rows, next_since_id)
     }
 
     /// 按 id 取单条（`GET /api/requests/{id}`）。
@@ -408,68 +439,407 @@ impl RequestStore {
         group_by: UsageGroupBy,
     ) -> Vec<UsageBucketAcc> {
         let mut buckets: BTreeMap<String, UsageBucketAcc> = BTreeMap::new();
-        let mut absorb = |log: &RequestLog| {
+        let hourly = match (from, to) {
+            (Some(f), Some(t)) => t.saturating_sub(f) <= 48 * 3_600_000,
+            _ => false,
+        };
+        for (_, log) in self.collect_all_metadata() {
             if let Some(from) = from
                 && log.ts < from
             {
-                return;
+                continue;
             }
             if let Some(to) = to
                 && log.ts > to
             {
-                return;
+                continue;
             }
             if log.status == RequestStatus::Tunnel {
                 // CONNECT 隧道行无 token 语义，也不计入 requests（契约 §1.10：
                 // tunnel 行只是连接留痕，不进 usage 聚合）。
-                return;
+                continue;
             }
-            let key = group_key(log, group_by);
+            let key = group_key(&log, group_by, hourly);
             let entry = buckets.entry(key.clone()).or_default();
             if entry.key.is_empty() {
                 entry.key = key;
             }
-            entry.tokens_in += log.usage.as_ref().map(|u| u.tokens_in).unwrap_or(0);
-            entry.tokens_out += log.usage.as_ref().map(|u| u.tokens_out).unwrap_or(0);
-            entry.cached += log.usage.as_ref().map(|u| u.cached).unwrap_or(0);
+            entry.tokens_in += log.usage.as_ref().map_or(0, |u| u.tokens_in);
+            entry.tokens_out += log.usage.as_ref().map_or(0, |u| u.tokens_out);
+            entry.cached += log.usage.as_ref().map_or(0, |u| u.cached);
             entry.requests += 1;
             if log.status == RequestStatus::Error {
                 entry.errors += 1;
             }
-        };
-
-        if let Some(backend) = &self.disk {
-            let disk = backend
-                .disk
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let disk_max_seq = disk
-                .iter_metadata()
-                .next_back()
-                .map(|(s, _)| s)
-                .unwrap_or(0);
-            for (_, log) in disk.iter_metadata() {
-                absorb(log);
-            }
-            for (seq, log) in &state.pending {
-                if *seq > disk_max_seq {
-                    absorb(log);
-                }
-            }
-        } else {
-            let guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (_, log) in &guard.items {
-                absorb(log);
-            }
         }
         buckets.into_values().collect()
+    }
+
+    /// Stage 09：带诚实价格计算与覆盖度/缺失说明的用量汇总。
+    #[must_use]
+    pub fn usage_with_pricing(
+        &self,
+        from: Option<u64>,
+        to: Option<u64>,
+        group_by: UsageGroupBy,
+        models: &ModelCatalogStore,
+    ) -> UsageReport {
+        #[derive(Default)]
+        struct BucketState {
+            key: String,
+            tokens_in: u64,
+            tokens_out: u64,
+            cached: u64,
+            requests: u64,
+            errors: u64,
+            cost_sum: f64,
+            priced_requests: u64,
+            unpriced_requests: u64,
+            missing_usage_requests: u64,
+        }
+
+        let hourly = match (from, to) {
+            (Some(f), Some(t)) => t.saturating_sub(f) <= 48 * 3_600_000,
+            _ => false,
+        };
+        let mut buckets: BTreeMap<String, BucketState> = BTreeMap::new();
+        let mut coverage = UsageCoverageSummary::default();
+
+        for (_, log) in self.collect_all_metadata() {
+            if let Some(f) = from
+                && log.ts < f
+            {
+                continue;
+            }
+            if let Some(t) = to
+                && log.ts > t
+            {
+                continue;
+            }
+            coverage.total_requests += 1;
+            if log.status == RequestStatus::Tunnel || log.strategy == RequestStrategy::Passthrough {
+                coverage.unparsed_or_passthrough_requests += 1;
+                continue;
+            }
+
+            let key = group_key(&log, group_by, hourly);
+            let bucket = buckets.entry(key.clone()).or_default();
+            if bucket.key.is_empty() {
+                bucket.key = key;
+            }
+            bucket.requests += 1;
+            if log.status == RequestStatus::Error {
+                bucket.errors += 1;
+            }
+            if let Some(u) = &log.usage {
+                coverage.observed_usage_requests += 1;
+                bucket.tokens_in += u.tokens_in;
+                bucket.tokens_out += u.tokens_out;
+                bucket.cached += u.cached;
+            } else {
+                coverage.missing_usage_requests += 1;
+                bucket.missing_usage_requests += 1;
+            }
+            if let Some(cost) = compute_request_cost(&log, models) {
+                coverage.priced_requests += 1;
+                bucket.priced_requests += 1;
+                bucket.cost_sum += cost;
+            } else {
+                coverage.unpriced_requests += 1;
+                bucket.unpriced_requests += 1;
+            }
+        }
+
+        coverage.note = format!(
+            "总计 {} 条请求：已观测 Token 用量 {} 条，未上报用量 {} 条，未解密透传跳过 {} 条；可核算费用 {} 条，缺少真实单价记为 Unknown {} 条。",
+            coverage.total_requests,
+            coverage.observed_usage_requests,
+            coverage.missing_usage_requests,
+            coverage.unparsed_or_passthrough_requests,
+            coverage.priced_requests,
+            coverage.unpriced_requests,
+        );
+
+        let out_buckets = buckets
+            .into_values()
+            .map(|b| UsageBucket {
+                key: b.key,
+                tokens_in: b.tokens_in,
+                tokens_out: b.tokens_out,
+                cached: b.cached,
+                requests: b.requests,
+                errors: b.errors,
+                cost_estimate: if b.priced_requests > 0 {
+                    Some(b.cost_sum)
+                } else {
+                    None
+                },
+                priced_requests: b.priced_requests,
+                unpriced_requests: b.unpriced_requests,
+                missing_usage_requests: b.missing_usage_requests,
+            })
+            .collect();
+
+        UsageReport {
+            buckets: out_buckets,
+            coverage: Some(coverage),
+        }
+    }
+
+    /// Stage 09：列出可追溯会话聚合列表（按最后活跃时间倒序）。
+    #[must_use]
+    pub fn list_sessions(
+        &self,
+        from: Option<u64>,
+        to: Option<u64>,
+        agent_id: Option<&str>,
+        q: Option<&str>,
+        limit: u32,
+        models: &ModelCatalogStore,
+    ) -> SessionsPage {
+        #[derive(Default)]
+        struct Acc {
+            session_id: String,
+            session_source: String,
+            session_source_note: Option<String>,
+            agent_id: Option<String>,
+            agent_label: String,
+            providers: BTreeSet<String>,
+            models: BTreeSet<String>,
+            request_count: u64,
+            error_count: u64,
+            tokens_in: u64,
+            tokens_out: u64,
+            cached: u64,
+            cost_sum: f64,
+            priced_requests: u64,
+            unpriced_requests: u64,
+            started_at: u64,
+            last_activity_at: u64,
+        }
+
+        let needle = q
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let mut by_session: BTreeMap<String, Acc> = BTreeMap::new();
+
+        for (_, log) in self.collect_all_metadata() {
+            if let Some(f) = from
+                && log.ts < f
+            {
+                continue;
+            }
+            if let Some(t) = to
+                && log.ts > t
+            {
+                continue;
+            }
+            if log.status == RequestStatus::Tunnel {
+                continue;
+            }
+            if let Some(aid) = agent_id
+                && !matches_agent_filter(&log, aid)
+            {
+                continue;
+            }
+            let (sid, src, note) = resolve_session_identity(&log);
+            let acc = by_session.entry(sid.clone()).or_default();
+            if acc.session_id.is_empty() {
+                acc.session_id = sid;
+                acc.session_source = src;
+                acc.session_source_note = note;
+                acc.agent_id = log.agent_id.clone();
+                acc.agent_label = effective_agent_display(&log);
+                acc.started_at = log.ts;
+                acc.last_activity_at = log.ts;
+            } else {
+                acc.started_at = acc.started_at.min(log.ts);
+                acc.last_activity_at = acc.last_activity_at.max(log.end_at.unwrap_or(log.ts));
+                if acc.agent_id.is_none() && log.agent_id.is_some() {
+                    acc.agent_id = log.agent_id.clone();
+                }
+            }
+            if !log.provider.is_empty() {
+                acc.providers.insert(log.provider.clone());
+            }
+            if let Some(m) = log.actual_model.as_deref().or(log.original_model.as_deref())
+                && !m.is_empty()
+            {
+                acc.models.insert(m.to_string());
+            }
+            acc.request_count += 1;
+            if log.status == RequestStatus::Error {
+                acc.error_count += 1;
+            }
+            if let Some(u) = &log.usage {
+                acc.tokens_in += u.tokens_in;
+                acc.tokens_out += u.tokens_out;
+                acc.cached += u.cached;
+            }
+            if let Some(c) = compute_request_cost(&log, models) {
+                acc.priced_requests += 1;
+                acc.cost_sum += c;
+            } else {
+                acc.unpriced_requests += 1;
+            }
+        }
+
+        let mut sessions: Vec<SessionSummary> = by_session
+            .into_values()
+            .map(|a| SessionSummary {
+                session_id: a.session_id,
+                session_source: a.session_source,
+                session_source_note: a.session_source_note,
+                agent_id: a.agent_id,
+                agent_label: a.agent_label,
+                providers: a.providers.into_iter().collect(),
+                models: a.models.into_iter().collect(),
+                request_count: a.request_count,
+                error_count: a.error_count,
+                tokens_in: a.tokens_in,
+                tokens_out: a.tokens_out,
+                cached: a.cached,
+                cost_estimate: if a.priced_requests > 0 {
+                    Some(a.cost_sum)
+                } else {
+                    None
+                },
+                unpriced_requests: a.unpriced_requests,
+                started_at: a.started_at,
+                last_activity_at: a.last_activity_at,
+            })
+            .filter(|s| {
+                let Some(needle) = needle.as_deref() else {
+                    return true;
+                };
+                format!(
+                    "{} {} {} {} {}",
+                    s.session_id,
+                    s.session_source,
+                    s.agent_label,
+                    s.providers.join(" "),
+                    s.models.join(" ")
+                )
+                .to_ascii_lowercase()
+                .contains(needle)
+            })
+            .collect();
+
+        sessions.sort_by(|a, b| {
+            b.last_activity_at
+                .cmp(&a.last_activity_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        let total = sessions.len() as u64;
+        let take = usize::try_from(limit.max(1)).unwrap_or(50).min(500);
+        sessions.truncate(take);
+        SessionsPage { sessions, total }
+    }
+
+    /// Stage 09：读取单个会话关联的完整元数据请求时间线（按时间正序，剥离正文）。
+    #[must_use]
+    pub fn get_session(
+        &self,
+        session_id: &str,
+        models: &ModelCatalogStore,
+    ) -> Option<SessionDetail> {
+        let mut matched: Vec<(u64, RequestLog, String, Option<String>)> = self
+            .collect_all_metadata()
+            .into_iter()
+            .filter_map(|(seq, mut log)| {
+                if log.status == RequestStatus::Tunnel {
+                    return None;
+                }
+                let (sid, src, note) = resolve_session_identity(&log);
+                if sid != session_id {
+                    return None;
+                }
+                enrich_request_log(&mut log, models);
+                Some((seq, log.without_payload(), src, note))
+            })
+            .collect();
+
+        if matched.is_empty() {
+            return None;
+        }
+        matched.sort_by(|a, b| a.1.ts.cmp(&b.1.ts).then_with(|| a.0.cmp(&b.0)));
+
+        let mut providers = BTreeSet::new();
+        let mut model_names = BTreeSet::new();
+        let mut error_count = 0u64;
+        let mut tokens_in = 0u64;
+        let mut tokens_out = 0u64;
+        let mut cached = 0u64;
+        let mut cost_sum = 0.0f64;
+        let mut priced_requests = 0u64;
+        let mut unpriced_requests = 0u64;
+        let mut started_at = u64::MAX;
+        let mut last_activity_at = 0u64;
+        let mut session_source = String::new();
+        let mut session_source_note = None;
+        let mut agent_id = None;
+        let mut agent_label = "unknown".to_string();
+
+        for (_, log, src, note) in &matched {
+            if session_source.is_empty() {
+                session_source = src.clone();
+                session_source_note = note.clone();
+                agent_id = log.agent_id.clone();
+                agent_label = effective_agent_display(log);
+            }
+            if !log.provider.is_empty() {
+                providers.insert(log.provider.clone());
+            }
+            if let Some(m) = log.actual_model.as_deref().or(log.original_model.as_deref())
+                && !m.is_empty()
+            {
+                model_names.insert(m.to_string());
+            }
+            if log.status == RequestStatus::Error {
+                error_count += 1;
+            }
+            if let Some(u) = &log.usage {
+                tokens_in += u.tokens_in;
+                tokens_out += u.tokens_out;
+                cached += u.cached;
+            }
+            if let Some(c) = log.cost_estimate {
+                priced_requests += 1;
+                cost_sum += c;
+            } else {
+                unpriced_requests += 1;
+            }
+            started_at = started_at.min(log.ts);
+            last_activity_at = last_activity_at.max(log.end_at.unwrap_or(log.ts));
+        }
+
+        let summary = SessionSummary {
+            session_id: session_id.to_string(),
+            session_source,
+            session_source_note,
+            agent_id,
+            agent_label,
+            providers: providers.into_iter().collect(),
+            models: model_names.into_iter().collect(),
+            request_count: matched.len() as u64,
+            error_count,
+            tokens_in,
+            tokens_out,
+            cached,
+            cost_estimate: if priced_requests > 0 {
+                Some(cost_sum)
+            } else {
+                None
+            },
+            unpriced_requests,
+            started_at,
+            last_activity_at,
+        };
+        let requests = matched.into_iter().map(|(_, log, _, _)| log).collect();
+        Some(SessionDetail {
+            session: summary,
+            requests,
+        })
     }
 
     /// 磁盘与内存存储统计（`GET /api/storage`）。
@@ -683,7 +1053,246 @@ pub struct UsageBucketAcc {
     pub errors: u64,
 }
 
-fn group_key(log: &RequestLog, group_by: UsageGroupBy) -> String {
+fn effective_agent_display(log: &RequestLog) -> String {
+    if let Some(attr) = &log.application_attribution
+        && !attr.app_name.is_empty()
+        && attr.app_name != "unknown"
+    {
+        return attr.app_name.clone();
+    }
+    if log.agent_label.is_empty() {
+        log.agent_id
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string())
+    } else {
+        log.agent_label.clone()
+    }
+}
+
+fn effective_protocol(log: &RequestLog) -> &str {
+    if let Some(proto) = log.protocol.as_deref() {
+        return proto;
+    }
+    if log.status == RequestStatus::Tunnel {
+        return "tunnel";
+    }
+    if log.method.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("GET"))
+        && log.path.contains("realtime")
+    {
+        return "ws";
+    }
+    if log.streaming == Some(true) || log.dev.as_ref().is_some_and(|d| d.streaming) {
+        return "sse";
+    }
+    "http"
+}
+
+fn matches_filter(log: &RequestLog, filter: &RequestFilter, needle: Option<&str>) -> bool {
+    if let Some(from) = filter.from
+        && log.ts < from
+    {
+        return false;
+    }
+    if let Some(to) = filter.to
+        && log.ts > to
+    {
+        return false;
+    }
+    if let Some(agent) = filter.agent_id.as_deref()
+        && !matches_agent_filter(log, agent)
+    {
+        return false;
+    }
+    if let Some(endpoint) = filter.endpoint_id.as_deref()
+        && log.endpoint_id.as_deref() != Some(endpoint)
+    {
+        return false;
+    }
+    if let Some(want) = filter.status
+        && log.status != want
+    {
+        return false;
+    }
+    if filter.modified_only && !log.request_modified {
+        return false;
+    }
+    if filter.model_only && !log.is_model_invocation() {
+        return false;
+    }
+    if let Some(provider) = filter.provider.as_deref()
+        && log.provider != provider
+    {
+        return false;
+    }
+    if let Some(model) = filter.model.as_deref()
+        && log.actual_model.as_deref() != Some(model)
+        && log.original_model.as_deref() != Some(model)
+    {
+        return false;
+    }
+    if let Some(proto) = filter.protocol.as_deref()
+        && !effective_protocol(log).eq_ignore_ascii_case(proto)
+    {
+        return false;
+    }
+    if let Some(needle) = needle {
+        let haystack = format!(
+            "{} {} {} {} {} {} {} {} {} {} {}",
+            log.id,
+            log.host,
+            log.path,
+            log.endpoint_id.as_deref().unwrap_or(""),
+            log.agent_label,
+            log.provider,
+            log.original_model.as_deref().unwrap_or(""),
+            log.actual_model.as_deref().unwrap_or(""),
+            log.rule_name.as_deref().unwrap_or(""),
+            log.error.as_deref().unwrap_or(""),
+            log.session_id.as_deref().unwrap_or(""),
+        )
+        .to_ascii_lowercase();
+        if !haystack.contains(needle) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 根据真实价格表和真实观测 token 计算单条请求费用；任一缺失返回 `None`（UI 展示 Unknown）。
+#[must_use]
+pub fn compute_request_cost(log: &RequestLog, models: &ModelCatalogStore) -> Option<f64> {
+    if log.status == RequestStatus::Tunnel || log.strategy == RequestStrategy::Passthrough {
+        return None;
+    }
+    let usage = log.usage.as_ref()?;
+    let model_id = log
+        .actual_model
+        .as_deref()
+        .or(log.original_model.as_deref())
+        .filter(|s| !s.is_empty())?;
+    let (in_1m, out_1m, cache_1m) = models.lookup_price(&log.provider, model_id)?;
+    let uncached_in = usage.tokens_in.saturating_sub(usage.cached) as f64;
+    let cached_in = usage.cached as f64;
+    let out_toks = usage.tokens_out as f64;
+    let cost = (uncached_in * in_1m + cached_in * cache_1m.unwrap_or(in_1m) + out_toks * out_1m)
+        / 1_000_000.0;
+    Some(cost)
+}
+
+/// 为返回给 Control API 的 `RequestLog` 补充价格费用与可追溯会话来源（不伪造缺失数据）。
+pub fn enrich_request_log(log: &mut RequestLog, models: &ModelCatalogStore) {
+    if log.protocol.is_none() {
+        log.protocol = Some(effective_protocol(log).to_string());
+    }
+    if log.cost_estimate.is_none() {
+        log.cost_estimate = compute_request_cost(log, models);
+    }
+    if log.session_id.is_none() || log.session_source.is_none() {
+        let (sid, src, _) = resolve_session_identity(log);
+        log.session_id = Some(sid);
+        log.session_source = Some(src);
+    }
+}
+
+/// 解析请求所属的可追溯会话 ID 与来源（无法确定时清晰标注 `local_inferred`）。
+#[must_use]
+pub fn resolve_session_identity(log: &RequestLog) -> (String, String, Option<String>) {
+    if let Some(affinity) = &log.affinity_info
+        && affinity.session_key_source != SessionKeySource::None
+    {
+        let src = match affinity.session_key_source {
+            SessionKeySource::ExplicitHeader => "explicit_header",
+            SessionKeySource::ExplicitBody => "explicit_body",
+            SessionKeySource::LaunchSession => "launch_session",
+            SessionKeySource::LocalDerived | SessionKeySource::None => "local_inferred",
+        };
+        let sid = log
+            .session_id
+            .clone()
+            .or_else(|| log.launch_session_id.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("affinity::{}", effective_agent_display(log)));
+        return (
+            sid,
+            src.to_string(),
+            affinity
+                .session_key_limitation
+                .clone()
+                .or_else(|| Some("来自 Session Affinity 键归属".to_string())),
+        );
+    }
+    if let Some(sid) = log.launch_session_id.as_deref().filter(|s| !s.is_empty()) {
+        return (
+            sid.to_string(),
+            "launch_session".to_string(),
+            Some("来自 QioQio Console Launch 受控启动会话".to_string()),
+        );
+    }
+    if let (Some(sid), Some(src)) = (log.session_id.as_deref(), log.session_source.as_deref())
+        && !sid.is_empty()
+        && !src.is_empty()
+    {
+        let note = match src {
+            "explicit_header" => "来自请求显式 Session Header",
+            "protocol_session_id" => "来自协议层会话字段",
+            "launch_session" => "来自 QioQio Console Launch 受控启动会话",
+            _ => "无法从协议头或启动会话确定，已按本地规则推断",
+        };
+        return (sid.to_string(), src.to_string(), Some(note.to_string()));
+    }
+    let window = log.ts / 1_800_000;
+    let agent = log
+        .agent_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            log.application_attribution
+                .as_ref()
+                .map(|a| a.app_name.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(if log.agent_label.is_empty() {
+            "unknown"
+        } else {
+            log.agent_label.as_str()
+        });
+    let model = log
+        .actual_model
+        .as_deref()
+        .or(log.original_model.as_deref())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    (
+        format!("local-inferred::{agent}::{}::{model}::{window}", log.host),
+        "local_inferred".to_string(),
+        Some(
+            "无法从协议头或启动会话确定，已按 Agent + Host + Model + 30 分钟时间窗口本地推断"
+                .to_string(),
+        ),
+    )
+}
+
+fn format_utc_bucket(ts_ms: u64, hourly: bool) -> String {
+    let secs = ts_ms / 1000;
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    if hourly {
+        let hour = (secs % 86_400) / 3_600;
+        format!("{year:04}-{m:02}-{d:02} {hour:02}:00")
+    } else {
+        format!("{year:04}-{m:02}-{d:02}")
+    }
+}
+
+fn group_key(log: &RequestLog, group_by: UsageGroupBy, hourly: bool) -> String {
     match group_by {
         UsageGroupBy::Agent => log.agent_label.clone(),
         UsageGroupBy::Endpoint => log
@@ -703,6 +1312,7 @@ fn group_key(log: &RequestLog, group_by: UsageGroupBy) -> String {
             .or_else(|| log.original_model.clone())
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| "unknown".to_string()),
+        UsageGroupBy::Time => format_utc_bucket(log.ts, hourly),
     }
 }
 
@@ -888,11 +1498,32 @@ pub fn flow_to_request_log_with_attribution(
             capture,
         })
     };
+    let end_ms = crate::events::now_unix_ms();
+    let start_ms = end_ms.saturating_sub(record.duration_ms);
+    let protocol = if is_tunnel {
+        "tunnel".to_string()
+    } else if record.adapter.contains("ws")
+        || (record.method.eq_ignore_ascii_case("GET") && record.path.contains("realtime"))
+    {
+        "ws".to_string()
+    } else if record.streaming {
+        "sse".to_string()
+    } else {
+        "http".to_string()
+    };
+    let error_category = classify_error_category(record);
+    let (session_id, session_source) = if record.session_id.is_empty() {
+        (None, None)
+    } else {
+        (Some(record.session_id.clone()), Some("launch_session".to_string()))
+    };
+    let events = build_flow_events(record, is_tunnel, &protocol);
+
     RequestLog {
         // id 由 store push 时按序号编号（`req-<n>`）。
         id: String::new(),
-        ts: crate::events::now_unix_ms(),
-        end_at: Some(crate::events::now_unix_ms()),
+        ts: start_ms,
+        end_at: Some(end_ms),
         agent_id: None,
         agent_label: if record.app.is_empty() {
             "unknown".to_string()
@@ -1022,7 +1653,122 @@ pub fn flow_to_request_log_with_attribution(
         },
         upstream_path: record.upstream_path.clone(),
         upstream_epoch: record.upstream_epoch,
+        protocol: Some(protocol),
+        streaming: if is_tunnel { None } else { Some(record.streaming) },
+        error_category,
+        cost_estimate: None,
+        session_id,
+        session_source,
+        routing_explanation: None,
+        events,
     }
+}
+
+fn classify_error_category(record: &FlowRecord) -> Option<String> {
+    if record.outcome == FlowOutcome::Completed && (record.status == 0 || record.status < 400) {
+        return None;
+    }
+    let reason_l = record.reason.to_ascii_lowercase();
+    let detail_l = record.detail.to_ascii_lowercase();
+    let cat = match record.outcome {
+        FlowOutcome::ClientCancelled => "client_cancelled",
+        FlowOutcome::Rejected => "policy_rejected",
+        FlowOutcome::UpstreamError | FlowOutcome::Completed => match record.status {
+            401 | 403 => "auth_failed",
+            429 => "rate_limited",
+            400..=499 => "upstream_http_4xx",
+            500..=599 => "upstream_http_5xx",
+            _ if reason_l.contains("timeout") || detail_l.contains("timeout") => "timeout",
+            _ if reason_l.contains("tls") || detail_l.contains("tls") => "tls_error",
+            _ if reason_l.contains("dns") || detail_l.contains("dns") => "dns_error",
+            _ => "upstream_error",
+        },
+    };
+    Some(cat.to_string())
+}
+
+fn build_flow_events(
+    record: &FlowRecord,
+    is_tunnel: bool,
+    protocol: &str,
+) -> Vec<RequestTimelineEvent> {
+    let mut events = vec![
+        RequestTimelineEvent {
+            offset_ms: 0,
+            kind: "request.received".to_string(),
+            detail: format!(
+                "{} {}{} ({protocol})",
+                if record.method.is_empty() {
+                    "REQUEST"
+                } else {
+                    record.method.as_str()
+                },
+                record.host,
+                record.path
+            ),
+        },
+        RequestTimelineEvent {
+            offset_ms: 0,
+            kind: "route.decided".to_string(),
+            detail: format!(
+                "decision={} provider={}",
+                if record.decision.is_empty() {
+                    "passthrough"
+                } else {
+                    record.decision.as_str()
+                },
+                if record.provider.is_empty() {
+                    "direct"
+                } else {
+                    record.provider.as_str()
+                }
+            ),
+        },
+    ];
+    if let Some(fb) = &record.fallback {
+        events.push(RequestTimelineEvent {
+            offset_ms: 0,
+            kind: "route.fallback".to_string(),
+            detail: format!("{} -> {} ({})", fb.from, fb.to, fb.reason),
+        });
+    }
+    for mw in &record.middleware_trace {
+        events.push(RequestTimelineEvent {
+            offset_ms: 0,
+            kind: "middleware.executed".to_string(),
+            detail: format!("{} ({:?}) {}us", mw.id, mw.status, mw.duration_us),
+        });
+    }
+    if !is_tunnel {
+        if let Some(first_ev) = record.first_event_ms {
+            events.push(RequestTimelineEvent {
+                offset_ms: first_ev,
+                kind: "upstream.first_event".to_string(),
+                detail: "first SSE event received".to_string(),
+            });
+        }
+        if let Some(ttft) = record.ttft_ms {
+            events.push(RequestTimelineEvent {
+                offset_ms: ttft,
+                kind: "upstream.ttft".to_string(),
+                detail: "first token emitted".to_string(),
+            });
+        }
+    }
+    let final_kind = if is_tunnel {
+        "tunnel.closed"
+    } else if record.outcome != FlowOutcome::Completed || record.status >= 400 {
+        "request.failed"
+    } else {
+        "response.completed"
+    };
+    events.push(RequestTimelineEvent {
+        offset_ms: record.duration_ms,
+        kind: final_kind.to_string(),
+        detail: format!("status={} duration={}ms", record.status, record.duration_ms),
+    });
+    events.sort_by_key(|ev| ev.offset_ms);
+    events
 }
 
 fn non_empty(value: String) -> Option<String> {
@@ -1591,5 +2337,105 @@ mod tests {
         assert_eq!(after.response_body.as_deref(), Some("{\"ok\":true}"));
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn stage09_cost_honesty_usage_coverage_and_session_traceability() {
+        let store = std::sync::Arc::new(RequestStore::new());
+        let bus = std::sync::Arc::new(crate::events::EventBus::default());
+        let bridge = FlowBridge::new(std::sync::Arc::clone(&store), bus);
+
+        let models = ModelCatalogStore::in_memory(qioqio_policy::ModelSelectionStrategy::builtin());
+        models
+            .upsert_model(qioqio_contract::Model {
+                id: "claude-sonnet-4".into(),
+                label: "Claude Sonnet 4".into(),
+                alias: None,
+                context: "200k".into(),
+                providers: vec!["anthropic".into()],
+                enabled: true,
+                api_family: None,
+                default_route: None,
+                provider_entries: Some(vec![qioqio_contract::ProviderModelEntry {
+                    provider_id: "anthropic".into(),
+                    provider_model_id: "claude-sonnet-4".into(),
+                    api_family: None,
+                    context_window: Some(200_000),
+                    capabilities: None,
+                    default_route: None,
+                    enabled: true,
+                    price_in_per_1m: Some(3.0),
+                    price_out_per_1m: Some(15.0),
+                    price_cache_read_per_1m: Some(0.3),
+                    price_source: Some("official_pricing".into()),
+                    price_updated_at: Some(1000.0),
+                    price_verified: Some(true),
+                }]),
+            })
+            .unwrap();
+
+        // 1. 有价格表 + 有真实 usage（带 launch_session）
+        let mut r_priced = sample_record();
+        r_priced.session_id = "launch-sess-42".into();
+        r_priced.provider = "anthropic".into();
+        r_priced.actual_model = "claude-sonnet-4".into();
+        r_priced.usage = Some(Usage::counts(1_000_000, 100_000, 200_000, UsageQuality::Upstream));
+        bridge.record(r_priced);
+
+        // 2. 缺失价格表（openrouter 未设价格；session 为空应标为 local_inferred）
+        let mut r_unpriced = sample_record();
+        r_unpriced.session_id = String::new();
+        r_unpriced.provider = "openrouter".into();
+        r_unpriced.actual_model = "unlisted-model".into();
+        r_unpriced.usage = Some(Usage::counts(500, 100, 0, UsageQuality::Estimated));
+        bridge.record(r_unpriced);
+
+        // 3. 隧道透传：不计入用量桶但计入 coverage.unparsed_or_passthrough_requests
+        bridge.record(FlowRecord {
+            connection_id: "conn-tun".into(),
+            listener: "frontend",
+            kind: FlowKind::Tunnel,
+            decision: "passthrough".into(),
+            host: "pinned.example.com".into(),
+            port: 443,
+            method: "CONNECT".into(),
+            ..FlowRecord::default()
+        });
+
+        let report = store.usage_with_pricing(None, None, UsageGroupBy::Provider, &models);
+        let cov = report.coverage.as_ref().unwrap();
+        assert_eq!(cov.total_requests, 3);
+        assert_eq!(cov.observed_usage_requests, 2);
+        assert_eq!(cov.unparsed_or_passthrough_requests, 1);
+        assert_eq!(cov.priced_requests, 1);
+        assert_eq!(cov.unpriced_requests, 1);
+
+        let ant = report.buckets.iter().find(|b| b.key == "anthropic").unwrap();
+        // (800_000 * 3 + 200_000 * 0.3 + 100_000 * 15) / 1e6 = 2.4 + 0.06 + 1.5 = 3.96
+        assert!((ant.cost_estimate.unwrap() - 3.96).abs() < 1e-6);
+        let or_b = report.buckets.iter().find(|b| b.key == "openrouter").unwrap();
+        assert!(
+            or_b.cost_estimate.is_none(),
+            "missing price must stay None -> Unknown"
+        );
+
+        let sessions = store.list_sessions(None, None, None, None, 20, &models);
+        assert_eq!(sessions.total, 2);
+        let launch_sess = sessions
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "launch-sess-42")
+            .unwrap();
+        assert_eq!(launch_sess.session_source, "launch_session");
+        let inferred_sess = sessions
+            .sessions
+            .iter()
+            .find(|s| s.session_source == "local_inferred")
+            .unwrap();
+        assert!(inferred_sess.cost_estimate.is_none());
+
+        let detail = store.get_session(&inferred_sess.session_id, &models).unwrap();
+        assert_eq!(detail.requests.len(), 1);
+        assert!(detail.requests[0].request_body.is_none());
     }
 }

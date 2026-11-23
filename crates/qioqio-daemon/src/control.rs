@@ -34,10 +34,10 @@ use qioqio_contract::{
     LegacyHealth, LegacyHealthStatus, MAX_LOG_STORAGE_LIMIT_MB, MIN_LOG_STORAGE_LIMIT_MB,
     ManualBindingUpsert, NetworkCompatibilitySnapshot, PortConflict, PortViolation, PortsConfig,
     ProxyRestoreResult, QuicInspectRequest, RecoveryEvent, RecoverySnapshot, RequestLog,
-    RequestStatus, RequestsPage, RuntimePhase, RuntimeStatus, SettingsPatch, ShutdownResponse,
-    ShutdownStatus, Strategy, SystemProxyHealth, TakeoverResult, TlsCompatibilitySnapshot, True,
-    UpstreamCoexistenceStatus, UpstreamHealth, UpstreamSpec, UsageBucket, UsageGroupBy,
-    UsageReport, WatchdogHealth, codes,
+    RequestStatus, RequestStrategy, RequestsPage, RuntimePhase, RuntimeStatus, SettingsPatch,
+    ShutdownResponse, ShutdownStatus, Strategy, SystemProxyHealth, TakeoverResult,
+    TlsCompatibilitySnapshot, True, UpstreamCoexistenceStatus, UpstreamHealth, UpstreamSpec,
+    UsageGroupBy, WatchdogHealth, codes,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -48,7 +48,7 @@ use qioqio_platform::{
 
 use crate::events::StoredEvent;
 use crate::health::HealthSnapshot;
-use crate::requests::UsageBucketAcc;
+use crate::requests::{RequestFilter, enrich_request_log};
 use crate::sse::{SseBody, frame, heartbeat};
 use crate::supervisor::{DaemonRuntime, ResolvedPorts};
 use crate::token::constant_time_eq;
@@ -524,15 +524,10 @@ async fn route(
             cors,
         ),
         (&Method::GET, ["requests"]) => requests(rt, query, cors),
-        (&Method::GET, ["requests", id]) => match rt.requests.get(id) {
-            Some(log) => json_response(
-                StatusCode::OK,
-                serde_json::to_value(log).unwrap_or_default(),
-                cors,
-            ),
-            None => not_found(cors),
-        },
+        (&Method::GET, ["requests", id]) => request_detail(rt, id, cors),
         (&Method::GET, ["usage"]) => usage(rt, query, cors),
+        (&Method::GET, ["sessions"]) => sessions_list(rt, query, cors),
+        (&Method::GET, ["sessions", id]) => session_detail(rt, id, cors),
         (&Method::GET, ["storage"]) => json_response(
             StatusCode::OK,
             serde_json::to_value(rt.requests.storage_stats()).unwrap_or_default(),
@@ -3249,46 +3244,86 @@ fn requests(
     cors: Option<Vec<(&'static str, String)>>,
 ) -> Response<BoxBody> {
     let params = query_params(query);
+    let parse_u64 = |name: &str| {
+        params
+            .iter()
+            .find(|(key, _)| key == name)
+            .and_then(|(_, v)| v.parse::<u64>().ok())
+    };
     let limit = params
         .iter()
         .find(|(key, _)| key == "limit")
         .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(50);
-    let since_id = param_str(&params, "sinceId");
-    let agent_id = param_str(&params, "agentId");
-    let endpoint_id = param_str(&params, "endpointId");
-    let status = param_str(&params, "status")
-        .and_then(|raw| serde_json::from_value::<RequestStatus>(Value::String(raw)).ok());
-    let modified_only = params
-        .iter()
-        .find(|(key, _)| key == "modifiedOnly")
-        .and_then(|(_, v)| v.parse().ok())
-        .unwrap_or(false);
-    let model_only = params
-        .iter()
-        .find(|(key, _)| key == "modelOnly")
-        .and_then(|(_, v)| v.parse().ok())
-        .unwrap_or(false);
-    let q = param_str(&params, "q");
-    let (logs, next_since_id) = rt.requests.query(
+    let filter = RequestFilter {
         limit,
-        since_id.as_deref(),
-        agent_id.as_deref(),
-        endpoint_id.as_deref(),
-        status,
-        modified_only,
-        model_only,
-        q.as_deref(),
-    );
+        since_id: param_str(&params, "sinceId"),
+        agent_id: param_str(&params, "agentId"),
+        endpoint_id: param_str(&params, "endpointId"),
+        status: param_str(&params, "status")
+            .and_then(|raw| serde_json::from_value::<RequestStatus>(Value::String(raw)).ok()),
+        modified_only: params
+            .iter()
+            .find(|(key, _)| key == "modifiedOnly")
+            .and_then(|(_, v)| v.parse().ok())
+            .unwrap_or(false),
+        model_only: params
+            .iter()
+            .find(|(key, _)| key == "modelOnly")
+            .and_then(|(_, v)| v.parse().ok())
+            .unwrap_or(false),
+        q: param_str(&params, "q"),
+        from: parse_u64("from"),
+        to: parse_u64("to"),
+        provider: param_str(&params, "provider"),
+        model: param_str(&params, "model"),
+        protocol: param_str(&params, "protocol"),
+        sort: param_str(&params, "sort"),
+    };
+    let (logs, next_since_id, total_matched) = rt.requests.query_filtered(&filter);
     // 列表只给元数据：正文与开发模式字段（devMode 下正文不截断）只在
     // `GET /api/requests/{id}`，避免列表载荷随行数线性膨胀。
+    let enriched_meta: Vec<RequestLog> = logs
+        .into_iter()
+        .map(|mut log| {
+            enrich_request_log(&mut log, &rt.models);
+            log.without_payload()
+        })
+        .collect();
     let page = RequestsPage {
-        requests: logs.into_iter().map(RequestLog::without_payload).collect(),
+        requests: enriched_meta,
         next_since_id,
+        total_matched: Some(total_matched),
     };
     json_response(
         StatusCode::OK,
         serde_json::to_value(page).unwrap_or_default(),
+        cors,
+    )
+}
+
+/// `GET /api/requests/{id}`：读取单条完整详情（按真实价格与会话补充元信息，透传连接不伪造正文）。
+fn request_detail(
+    rt: &Arc<DaemonRuntime>,
+    id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(mut log) = rt.requests.get(id) else {
+        return not_found(cors);
+    };
+    enrich_request_log(&mut log, &rt.models);
+    if log.status == RequestStatus::Tunnel
+        || matches!(
+            log.strategy,
+            RequestStrategy::Passthrough | RequestStrategy::Bypass
+        )
+    {
+        log.request_body = None;
+        log.response_body = None;
+    }
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(log).unwrap_or_default(),
         cors,
     )
 }
@@ -3313,16 +3348,60 @@ fn usage(
         .find(|(key, _)| key == "groupBy")
         .and_then(|(_, v)| serde_json::from_value::<UsageGroupBy>(Value::String(v.clone())).ok())
         .unwrap_or_default();
-    let buckets: Vec<UsageBucket> = rt
+    let report = rt
         .requests
-        .usage(from, to, group_by)
-        .into_iter()
-        .map(bucket_to_contract)
-        .collect();
-    let report = UsageReport { buckets };
+        .usage_with_pricing(from, to, group_by, &rt.models);
     json_response(
         StatusCode::OK,
         serde_json::to_value(report).unwrap_or_default(),
+        cors,
+    )
+}
+
+/// `GET /api/sessions`：列出可追溯会话列表及用量统计。
+fn sessions_list(
+    rt: &Arc<DaemonRuntime>,
+    query: Option<&str>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let params = query_params(query);
+    let from = params
+        .iter()
+        .find(|(key, _)| key == "from")
+        .and_then(|(_, v)| v.parse().ok());
+    let to = params
+        .iter()
+        .find(|(key, _)| key == "to")
+        .and_then(|(_, v)| v.parse().ok());
+    let agent_id = param_str(&params, "agentId");
+    let q = param_str(&params, "q");
+    let limit = params
+        .iter()
+        .find(|(key, _)| key == "limit")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(50);
+    let page = rt
+        .requests
+        .list_sessions(from, to, agent_id.as_deref(), q.as_deref(), limit, &rt.models);
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(page).unwrap_or_default(),
+        cors,
+    )
+}
+
+/// `GET /api/sessions/{id}`：读取单会话关联请求时间线。
+fn session_detail(
+    rt: &Arc<DaemonRuntime>,
+    id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(detail) = rt.requests.get_session(id, &rt.models) else {
+        return not_found(cors);
+    };
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(detail).unwrap_or_default(),
         cors,
     )
 }
@@ -3356,19 +3435,6 @@ fn storage_media(
         }
     }
     builder.body(full_body(Bytes::from(bytes))).unwrap()
-}
-
-fn bucket_to_contract(bucket: UsageBucketAcc) -> UsageBucket {
-    UsageBucket {
-        key: bucket.key,
-        tokens_in: bucket.tokens_in,
-        tokens_out: bucket.tokens_out,
-        cached: bucket.cached,
-        requests: bucket.requests,
-        errors: bucket.errors,
-        // 无可靠价格数据 → costEstimate 如实缺席（诚实性：不编造 cost）。
-        cost_estimate: None,
-    }
 }
 
 /// `GET /api/policy`：evaluator 输入快照（与数据面共享 PolicyPlane 唯一快照）。

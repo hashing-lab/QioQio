@@ -155,6 +155,10 @@ export function requestFromCanonical(r: CanonicalRequestLog): RequestLog {
       : { status: r.status, code: r.code, error: r.error },
     // canonical 透传。
     usage: r.usage,
+    usageQuality: r.usage?.quality,
+    hasUsage: r.usage != null,
+    latencyMeasured: r.latency != null && r.latency > 0,
+    ttftMeasured: r.ttft != null && r.ttft > 0,
     requestModified: r.requestModified,
     launchSessionId: r.launchSessionId,
     method: r.method,
@@ -168,6 +172,14 @@ export function requestFromCanonical(r: CanonicalRequestLog): RequestLog {
     middlewareTrace: r.middlewareTrace,
     upstreamPath: r.upstreamPath,
     upstreamEpoch: r.upstreamEpoch,
+    protocol: r.protocol,
+    streaming: r.streaming,
+    errorCategory: r.errorCategory,
+    costEstimate: r.costEstimate,
+    sessionId: r.sessionId,
+    sessionSource: r.sessionSource,
+    routingExplanation: r.routingExplanation,
+    events: r.events,
   };
 }
 

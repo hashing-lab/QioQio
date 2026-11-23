@@ -409,6 +409,12 @@ export type Usage = {
 
 export type RequestStrategy = Exclude<StrategyKind, "inherit">;
 
+export type RequestTimelineEvent = {
+  offsetMs: number;
+  kind: string;
+  detail: string;
+};
+
 export type RequestLog = {
   id: string;
   ts: number;
@@ -456,6 +462,14 @@ export type RequestLog = {
   middlewareTrace?: MiddlewareTraceEntry[];
   upstreamPath?: string;
   upstreamEpoch?: number;
+  protocol?: string;
+  streaming?: boolean;
+  errorCategory?: string;
+  costEstimate?: number;
+  sessionId?: string;
+  sessionSource?: string;
+  routingExplanation?: RoutingExplanation;
+  events?: RequestTimelineEvent[];
 };
 
 export type IngressTlsInfo = {
@@ -720,9 +734,21 @@ export type RequestsQuery = {
   modifiedOnly?: boolean;
   modelOnly?: boolean;
   q?: string;
+  from?: number;
+  to?: number;
+  provider?: string;
+  model?: string;
+  protocol?: string;
+  sort?: "ts_desc" | "ts_asc" | "latency_desc" | "tokens_desc";
 };
 
-export type RequestsPage = { requests: RequestLog[]; nextSinceId?: string };
+export type RequestsPage = {
+  requests: RequestLog[];
+  nextSinceId?: string;
+  totalMatched?: number;
+};
+
+export type UsageGroupBy = "agent" | "endpoint" | "provider" | "model" | "time";
 
 export type UsageBucket = {
   key: string;
@@ -732,11 +758,56 @@ export type UsageBucket = {
   requests: number;
   errors: number;
   costEstimate?: number;
+  pricedRequests?: number;
+  unpricedRequests?: number;
+  missingUsageRequests?: number;
 };
 
-export type UsageQuery = { from?: number; to?: number; groupBy?: "agent" | "endpoint" | "provider" | "model" };
+export type UsageQuery = { from?: number; to?: number; groupBy?: UsageGroupBy };
 
-export type UsageReport = { buckets: UsageBucket[] };
+export type UsageCoverageSummary = {
+  totalRequests: number;
+  observedUsageRequests: number;
+  missingUsageRequests: number;
+  unparsedOrPassthroughRequests: number;
+  pricedRequests: number;
+  unpricedRequests: number;
+  note: string;
+};
+
+export type UsageReport = {
+  buckets: UsageBucket[];
+  coverage?: UsageCoverageSummary;
+};
+
+export type SessionSummary = {
+  sessionId: string;
+  sessionSource: string;
+  sessionSourceNote?: string;
+  agentId?: string;
+  agentLabel: string;
+  providers: string[];
+  models: string[];
+  requestCount: number;
+  errorCount: number;
+  tokensIn: number;
+  tokensOut: number;
+  cached: number;
+  costEstimate?: number;
+  unpricedRequests: number;
+  startedAt: number;
+  lastActivityAt: number;
+};
+
+export type SessionsPage = {
+  sessions: SessionSummary[];
+  total: number;
+};
+
+export type SessionDetail = {
+  session: SessionSummary;
+  requests: RequestLog[];
+};
 
 /* ------------------------------------------------------------------ */
 /* 1.11 DiagnosticEvent / RecoveryEvent                                */

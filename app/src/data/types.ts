@@ -52,6 +52,14 @@ export type {
   WatchdogStatusSnapshot,
   PlatformNetworkCapability,
   NetworkCompatibilitySnapshot,
+  RequestTimelineEvent,
+  UsageCoverageSummary,
+  UsageGroupBy,
+  UsageBucket,
+  UsageReport,
+  SessionSummary,
+  SessionsPage,
+  SessionDetail,
   FingerprintProfilesSnapshot,
   ModelCapabilities,
   ProviderModelEntry,
@@ -270,6 +278,17 @@ export type RequestLog = {
   middlewareTrace?: MiddlewareTraceEntry[];
   upstreamPath?: string;
   upstreamEpoch?: number;
+  protocol?: string;
+  streaming?: boolean;
+  errorCategory?: string;
+  costEstimate?: number;
+  sessionId?: string;
+  sessionSource?: string;
+  routingExplanation?: import("@/lib/api/schema").RoutingExplanation;
+  events?: import("@/lib/api/schema").RequestTimelineEvent[];
+  hasUsage?: boolean;
+  latencyMeasured?: boolean;
+  ttftMeasured?: boolean;
 };
 
 /**
@@ -279,6 +298,7 @@ export type RequestLog = {
 export type RequestDetail = {
   id: string;
   state: "loading" | "loaded" | "failed";
+  log?: RequestLog;
   requestBody?: string;
   responseBody?: string;
   dev?: import("@/lib/api/schema").RequestLogDev;

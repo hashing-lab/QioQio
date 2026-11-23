@@ -156,7 +156,7 @@ export type Data = {
   addAgentOpen: boolean;
   editAgentId: string | null;
   agentsTab: "agents" | "unknown" | "endpoints" | "bypass";
-  trafficTab: "requests" | "usage";
+  trafficTab: "requests" | "usage" | "sessions";
   sidebarCollapsed: boolean;
   providersTab: "providers" | "models" | "subscriptions";
   networkTab: "overview" | "config" | "rules" | "diagnostics";
@@ -532,6 +532,7 @@ export const useQio = create<Store>()(
                     ? {
                         id,
                         state: "loaded",
+                        log: detail,
                         requestBody: r.requestBody,
                         responseBody: r.responseBody,
                         dev: r.dev,

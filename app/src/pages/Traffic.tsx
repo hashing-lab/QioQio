@@ -7,13 +7,31 @@ import {
   useReactTable,
   type SortingState,
 } from "@tanstack/react-table";
-import { ArrowDown, ArrowUp, Lock, Pause, Play, RefreshCw, Search } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Clock,
+  Download,
+  Lock,
+  Pause,
+  Play,
+  RefreshCw,
+  Search,
+} from "lucide-react";
 import type { RequestLog } from "@/data/types";
 import { useQio } from "@/store/useQio";
 import { UNKNOWN_AGENT } from "@/store/selectors";
 import { ApiError, api } from "@/lib/api/client";
 import { requestFromCanonical } from "@/lib/api/adapters";
-import type { UsageBucket } from "@/lib/api/schema";
+import type {
+  SessionDetail,
+  SessionSummary,
+  UsageBucket,
+  UsageCoverageSummary,
+  UsageGroupBy,
+} from "@/lib/api/schema";
+import { formatRedactedExportJsonl } from "@/core/redaction";
+import { formatCostHonest, formatSessionSourceLabel } from "@/core/requestMonitor";
 import { clock, ms, tokens } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
@@ -35,14 +53,15 @@ export function Traffic() {
           options={[
             { value: "requests", label: "请求监控" },
             { value: "usage", label: "用量分析" },
+            { value: "sessions", label: "会话追踪" },
           ]}
         />
         <span className="ml-auto flex items-center gap-1.5 text-[11.5px] text-fg-3">
           <Lock className="size-3" />
-          列表仅显示元数据 · 正文在详情「请求 / 响应」中按需查看
+          列表仅显示元数据 · 正文在详情「请求/响应」中按需查看
         </span>
       </div>
-      {tab === "requests" ? <RequestsTab /> : <UsageTab />}
+      {tab === "requests" ? <RequestsTab /> : tab === "usage" ? <UsageTab /> : <SessionsTab />}
     </div>
   );
 }
@@ -82,6 +101,7 @@ function RequestsTab() {
   const [sorting, setSorting] = React.useState<SortingState>([]);
   const [rows, setRows] = React.useState<RequestLog[]>([]);
   const [nextSinceId, setNextSinceId] = React.useState<string | undefined>();
+  const [totalMatched, setTotalMatched] = React.useState<number | undefined>();
   const [loading, setLoading] = React.useState(true);
   const [appending, setAppending] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -96,6 +116,15 @@ function RequestsTab() {
     id === "unknown" ? "未知来源" : (agents.find((a) => a.id === id)?.name ?? id);
   const providerName = (id: string) => providers.find((p) => p.id === id)?.name ?? id;
 
+  const rangeMs =
+    timeRange === "15m"
+      ? 15 * 60_000
+      : timeRange === "1h"
+        ? 3_600_000
+        : timeRange === "24h"
+          ? 86_400_000
+          : null;
+
   const abortRef = React.useRef<AbortController | null>(null);
   const load = React.useCallback(
     async (mode: "reset" | "more") => {
@@ -107,6 +136,7 @@ function RequestsTab() {
       setError(null);
       try {
         const sinceId = mode === "more" ? nextSinceId : undefined;
+        const fromTs = rangeMs !== null ? Date.now() - rangeMs : undefined;
         const page = await api.requests(
           {
             limit: PAGE_LIMIT,
@@ -116,12 +146,17 @@ function RequestsTab() {
             modifiedOnly: rewrittenOnly || undefined,
             modelOnly: showNonModel ? undefined : true,
             q: queryQ || undefined,
+            from: fromTs,
+            provider: provider === "all" ? undefined : provider,
+            model: model === "all" ? undefined : model,
+            protocol: protocolFilter === "all" ? undefined : protocolFilter,
           },
           ac.signal,
         );
         const mapped = page.requests.map(requestFromCanonical);
         setRows((prev) => (mode === "more" ? [...prev, ...mapped] : mapped));
         setNextSinceId(page.nextSinceId);
+        setTotalMatched(page.totalMatched);
       } catch (e) {
         if (e instanceof ApiError && e.kind === "aborted") return;
         setError(e instanceof ApiError ? e.userMessage : String(e));
@@ -130,13 +165,13 @@ function RequestsTab() {
         setAppending(false);
       }
     },
-    [app, status, rewrittenOnly, showNonModel, queryQ, nextSinceId],
+    [app, status, rewrittenOnly, showNonModel, queryQ, nextSinceId, rangeMs, provider, model, protocolFilter],
   );
 
   React.useEffect(() => {
     void load("reset");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [app, status, rewrittenOnly, showNonModel, queryQ]);
+  }, [app, status, rewrittenOnly, showNonModel, queryQ, timeRange, provider, model, protocolFilter]);
   React.useEffect(() => {
     if (pausedAt) return;
     if (!version) return;
@@ -149,28 +184,19 @@ function RequestsTab() {
     [rows, showNonModel],
   );
 
-  const rangeMs =
-    timeRange === "15m"
-      ? 15 * 60_000
-      : timeRange === "1h"
-        ? 3_600_000
-        : timeRange === "24h"
-          ? 86_400_000
-          : null;
-
   const data = React.useMemo(
     () =>
       baseRows.filter((r) => {
         if (rangeMs !== null && now - r.ts > rangeMs) return false;
         if (model !== "all" && r.originalModel !== model && r.actualModel !== model) return false;
         if (provider !== "all" && r.provider !== provider) return false;
-        if (protocolFilter === "tunnel" && r.status !== "tunnel" && r.action !== "passthrough") {
+        if (protocolFilter === "tunnel" && r.status !== "tunnel" && r.action !== "passthrough" && r.protocol !== "tunnel") {
           return false;
         }
-        if (protocolFilter === "ws" && r.method?.toUpperCase() !== "GET" && !r.path.includes("realtime")) {
+        if (protocolFilter === "ws" && r.protocol !== "ws" && r.method?.toUpperCase() !== "GET" && !r.path.includes("realtime")) {
           return false;
         }
-        if (protocolFilter === "http" && r.status === "tunnel") return false;
+        if (protocolFilter === "http" && (r.status === "tunnel" || r.protocol === "tunnel")) return false;
         return true;
       }),
     [baseRows, rangeMs, now, model, provider, protocolFilter],
@@ -251,21 +277,35 @@ function RequestsTab() {
         cell: (c) => <ProviderCell r={c.row.original} />,
         size: 105,
       }),
+      col.accessor((r) => r.protocol ?? (r.status === "tunnel" ? "tunnel" : "http"), {
+        id: "protocol",
+        header: "协议",
+        cell: (c) => (
+          <Chip mono tone={c.getValue() === "sse" ? "info" : c.getValue() === "tunnel" ? "violet" : "neutral"}>
+            {String(c.getValue()).toUpperCase()}
+          </Chip>
+        ),
+        size: 74,
+      }),
       col.accessor("ruleName", {
         header: "命中规则",
         cell: (c) => <span className="truncate text-fg-2">{c.getValue()}</span>,
-        size: 145,
+        size: 135,
       }),
       col.accessor("status", {
         header: "状态",
         cell: (c) => <StatusCell r={c.row.original} />,
-        size: 74,
+        size: 80,
       }),
       col.accessor("latency", {
         header: "延迟",
         cell: (c) => (
           <span className="font-mono text-[11px] tabular">
-            {c.row.original.status === "streaming" ? "…" : ms(c.getValue())}
+            {c.row.original.status === "streaming"
+              ? "…"
+              : c.row.original.latencyMeasured
+                ? ms(c.getValue())
+                : "—"}
           </span>
         ),
         size: 68,
@@ -273,7 +313,9 @@ function RequestsTab() {
       col.accessor("ttft", {
         header: "TTFT",
         cell: (c) => (
-          <span className="font-mono text-[11px] text-fg-2 tabular">{ms(c.getValue())}</span>
+          <span className="font-mono text-[11px] text-fg-2 tabular">
+            {c.row.original.ttftMeasured ? ms(c.getValue()) : "—"}
+          </span>
         ),
         size: 68,
       }),
@@ -281,18 +323,44 @@ function RequestsTab() {
         id: "tokens",
         header: "Token 入/出",
         cell: (c) =>
-          c.row.original.action === "passthrough" ? (
+          c.row.original.action === "passthrough" || !c.row.original.hasUsage ? (
             <span className="text-fg-3">—</span>
           ) : (
             <span className="font-mono text-[11px] tabular">
               {tokens(c.row.original.tokensIn)} / {tokens(c.row.original.tokensOut)}
             </span>
           ),
-        size: 100,
+        size: 105,
+      }),
+      col.accessor((r) => r.costEstimate ?? -1, {
+        id: "cost",
+        header: "费用",
+        cell: (c) => (
+          <span
+            className={cn(
+              "font-mono text-[11px] tabular",
+              c.row.original.costEstimate == null ? "text-fg-3" : "text-fg",
+            )}
+          >
+            {formatCostHonest(c.row.original.costEstimate)}
+          </span>
+        ),
+        size: 82,
       }),
     ],
     [],
   );
+
+  const exportRedacted = () => {
+    const content = formatRedactedExportJsonl(data);
+    const blob = new Blob([content], { type: "application/x-ndjson;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `qioqio-requests-redacted-${Date.now()}.jsonl`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
   const table = useReactTable({
     data,
     columns,
@@ -402,8 +470,13 @@ function RequestsTab() {
         </label>
         <div className="ml-auto flex items-center gap-2">
           <span className="text-[11.5px] text-fg-3 tabular">
-            {data.length} 条{nextSinceId ? "+" : ""}
+            {data.length}
+            {totalMatched != null && totalMatched > data.length ? ` / ${totalMatched}` : ""} 条
+            {nextSinceId ? "+" : ""}
           </span>
+          <Button size="sm" onClick={exportRedacted} disabled={data.length === 0} title="仅导出脱敏元数据，不含正文或明文凭据">
+            <Download className="size-3" /> 导出脱敏日志
+          </Button>
           <Button size="sm" onClick={() => void load("reset")} aria-label="刷新列表">
             <RefreshCw className="size-3" />
           </Button>
@@ -415,7 +488,7 @@ function RequestsTab() {
       </div>
 
       <div className="thin-scroll min-h-0 flex-1 overflow-auto rounded-xl border border-line bg-raised">
-        <table className="w-full min-w-[1080px] table-fixed border-collapse text-[12px]">
+        <table className="w-full min-w-[1220px] table-fixed border-collapse text-[12px]">
           <thead className="sticky top-0 z-10 bg-raised/95 backdrop-blur">
             {table.getHeaderGroups().map((hg) => (
               <tr key={hg.id} className="h-8 border-b border-line text-left text-[11px] text-fg-3">
@@ -498,7 +571,10 @@ const PALETTE = ["#d97757", "#2f6df0", "#8b6cf0", "#22a855", "#e0a63f", "#5bb8d4
 function UsageTab() {
   const s = useQio();
   const [range, setRange] = React.useState<"today" | "7d" | "30d">("7d");
+  const [groupBy, setGroupBy] = React.useState<UsageGroupBy>("model");
   const [totals, setTotals] = React.useState<UsageBucket[] | null>(null);
+  const [coverage, setCoverage] = React.useState<UsageCoverageSummary | null>(null);
+  const [timeBucketsServer, setTimeBucketsServer] = React.useState<UsageBucket[] | null>(null);
   const [usageErr, setUsageErr] = React.useState<string | null>(null);
   const [loadingUsage, setLoadingUsage] = React.useState(true);
 
@@ -510,98 +586,64 @@ function UsageTab() {
     const ac = new AbortController();
     setLoadingUsage(true);
     setUsageErr(null);
-    api
-      .usage({ from, to: Date.now(), groupBy: "agent" }, ac.signal)
-      .then((r) => setTotals(r.buckets))
+    const to = Date.now();
+    Promise.all([
+      api.usage({ from, to, groupBy }, ac.signal),
+      api.usage({ from, to, groupBy: "time" }, ac.signal),
+    ])
+      .then(([mainRes, timeRes]) => {
+        setTotals(mainRes.buckets);
+        setCoverage(mainRes.coverage ?? null);
+        setTimeBucketsServer(timeRes.buckets);
+      })
       .catch((e) => {
         if (e instanceof ApiError && e.kind === "aborted") return;
         setUsageErr(e instanceof ApiError ? e.userMessage : String(e));
         setTotals(null);
+        setCoverage(null);
+        setTimeBucketsServer(null);
       })
       .finally(() => setLoadingUsage(false));
     return () => ac.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [range]);
+  }, [range, groupBy]);
 
-  const inRange = s.requests.filter((r) => r.ts >= from && r.action !== "passthrough");
-  const perAgent = new Map<string, number>();
-  for (const r of inRange) {
-    perAgent.set(r.app, (perAgent.get(r.app) ?? 0) + r.tokensIn + r.tokensOut);
-  }
-  const topIds = [...perAgent.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 7)
-    .map(([id]) => id);
-  const ids = [...topIds, "__rest__"];
-  const colorOf = (id: string) => PALETTE[Math.max(0, ids.indexOf(id)) % PALETTE.length];
-  const agentLabel = (id: string) =>
-    id === "__rest__"
-      ? "其他"
-      : id === "unknown"
-        ? "未知来源"
-        : (s.agents.find((a) => a.id === id)?.name ?? id);
-
-  const buckets = Array.from({ length: n }, (_, b) => {
-    const lo = from + b * spanMs;
-    const hi = lo + spanMs;
-    const vals = ids.map((id) => {
-      let v = 0;
-      for (const r of inRange) {
-        if (r.ts < lo || r.ts >= hi) continue;
-        const hit = topIds.includes(r.app) ? r.app : "__rest__";
-        if (hit === id) v += r.tokensIn + r.tokensOut;
-      }
-      return v;
-    });
-    return { b, vals, total: vals.reduce((a, v) => a + v, 0) };
-  });
-  const max = Math.max(...buckets.map((x) => x.total), 1);
-  const label = (b: number) => {
-    if (range === "today") return `${String(b * 2).padStart(2, "0")}时`;
-    const d = new Date(from + (b + 1) * spanMs - 1);
-    return `${d.getMonth() + 1}/${d.getDate()}`;
+  const bucketLabel = (key: string) => {
+    if (groupBy === "agent") {
+      return key === "unknown" ? "未知来源" : (s.agents.find((a) => a.id === key)?.name ?? key);
+    }
+    if (groupBy === "provider") {
+      return s.providers.find((p) => p.id === key)?.name ?? key;
+    }
+    return key;
   };
-  const fallbackTotals = ids.map((id) => ({
-    id,
-    total:
-      ids.indexOf(id) === ids.length - 1 && id === "__rest__"
-        ? inRange
-            .filter((r) => !topIds.includes(r.app))
-            .reduce((a, r) => a + r.tokensIn + r.tokensOut, 0)
-        : (perAgent.get(id) ?? 0),
-  }));
-  const serverSum = (totals ?? []).reduce((a, t) => a + t.tokensIn + t.tokensOut, 0);
-  const localSum = buckets.reduce((a, x) => a + x.total, 0);
-  const totalsRows: { id: string; total: number }[] = totals
-    ? [...totals]
-        .sort((a, b) => b.tokensIn + b.tokensOut - (a.tokensIn + a.tokensOut))
-        .map((t) => ({ id: t.key, total: t.tokensIn + t.tokensOut }))
-    : fallbackTotals.filter((t) => t.total > 0);
-  const sum = totals ? serverSum : localSum;
 
-  const byModel = new Map<
-    string,
-    { app: string; model: string; reqs: number; tin: number; tout: number }
-  >();
-  for (const r of inRange) {
-    if (!r.actualModel) continue;
-    const k = `${r.app}::${r.actualModel}`;
-    const cur = byModel.get(k) ?? { app: r.app, model: r.actualModel, reqs: 0, tin: 0, tout: 0 };
-    cur.reqs += 1;
-    cur.tin += r.tokensIn;
-    cur.tout += r.tokensOut;
-    byModel.set(k, cur);
-  }
-  const rows = [...byModel.values()].sort((a, b) => b.tin + b.tout - (a.tin + a.tout));
+  const sortedBuckets = React.useMemo(
+    () =>
+      [...(totals ?? [])].sort((a, b) =>
+        groupBy === "time"
+          ? a.key.localeCompare(b.key)
+          : b.tokensIn + b.tokensOut - (a.tokensIn + a.tokensOut),
+      ),
+    [totals, groupBy],
+  );
+  const totalTokens = sortedBuckets.reduce((acc, b) => acc + b.tokensIn + b.tokensOut, 0);
+  const totalRequests = sortedBuckets.reduce((acc, b) => acc + b.requests, 0);
+  const totalErrors = sortedBuckets.reduce((acc, b) => acc + b.errors, 0);
+  const pricedSum = sortedBuckets.reduce((acc, b) => acc + (b.costEstimate ?? 0), 0);
+  const hasAnyPriced = sortedBuckets.some((b) => b.costEstimate != null);
+
+  const chartBuckets = [...(timeBucketsServer ?? [])].sort((a, b) => a.key.localeCompare(b.key));
+  const chartMax = Math.max(...chartBuckets.map((x) => x.tokensIn + x.tokensOut), 1);
+
   const analyticsPlugin = s.plugins.find(
     (p) =>
       p.manifest.pluginId === "qioqio.builtin.analytics-slot" && p.state === "enabled",
   );
-  const mwHitCount = inRange.filter((r) => (r.middlewareTrace?.length ?? 0) > 0).length;
 
   return (
     <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 pb-6">
-      <div className="mb-4 flex items-center gap-3">
+      <div className="mb-4 flex flex-wrap items-center gap-3">
         <Segmented
           value={range}
           onChange={setRange}
@@ -611,76 +653,121 @@ function UsageTab() {
             { value: "30d", label: "30 天" },
           ]}
         />
+        <Segmented
+          value={groupBy}
+          onChange={setGroupBy}
+          options={[
+            { value: "agent", label: "按 Agent" },
+            { value: "provider", label: "按 Provider" },
+            { value: "model", label: "按模型" },
+            { value: "time", label: "按时间" },
+          ]}
+        />
         <span className="ml-auto text-[12px] text-fg-2 tabular">
-          {loadingUsage ? "正在拉取后端用量…" : `共 ${tokens(sum)} tokens`}
-          {usageErr && <span className="ml-2 text-warn">（后端聚合不可用，以下为已加载请求汇总）</span>}
+          {loadingUsage
+            ? "正在拉取后端用量…"
+            : `${totalRequests} 次请求 · ${tokens(totalTokens)} tokens · 错误率 ${totalRequests > 0 ? ((totalErrors / totalRequests) * 100).toFixed(1) : "0.0"}% · 费用 ${hasAnyPriced ? formatCostHonest(pricedSum) : "Unknown"}`}
+          {usageErr && <span className="ml-2 text-warn">（后端聚合不可用：{usageErr}）</span>}
         </span>
       </div>
+
+      {/* 采样、缺失与未知费用诚实说明 */}
+      {coverage && (
+        <div className="mb-4 rounded-xl border border-line bg-raised p-3 text-[11.5px]">
+          <div className="mb-1 flex flex-wrap items-center gap-2 font-medium text-fg">
+            <span>统计覆盖与诚实性说明</span>
+            <Chip tone={coverage.missingUsageRequests > 0 ? "warn" : "ok"}>
+              实测 Usage {coverage.observedUsageRequests} / 缺失 {coverage.missingUsageRequests}
+            </Chip>
+            <Chip tone={coverage.unpricedRequests > 0 ? "neutral" : "ok"}>
+              可定价 {coverage.pricedRequests} / Unknown {coverage.unpricedRequests}
+            </Chip>
+            {coverage.unparsedOrPassthroughRequests > 0 && (
+              <Chip tone="violet">未解密透传跳过 {coverage.unparsedOrPassthroughRequests}</Chip>
+            )}
+          </div>
+          <p className="text-fg-3">{coverage.note}</p>
+        </div>
+      )}
+
+      {/* 时间分布条（直接源自 /api/usage?groupBy=time，不编造基线） */}
       <div className="rounded-xl border border-line bg-raised p-4">
-        <div className="mb-3 flex flex-wrap gap-3 text-[11.5px]">
-          {totalsRows.map((x) => (
-            <span key={x.id} className="flex items-center gap-1.5">
-              <span className="size-2 rounded-[2px]" style={{ background: colorOf(x.id) }} />
-              {agentLabel(x.id)}
-              <span className="text-fg-3 tabular">{tokens(x.total)}</span>
-            </span>
-          ))}
+        <div className="mb-2 flex items-center justify-between text-[11.5px] text-fg-2">
+          <span className="font-medium text-fg">时间分布（后端 `/api/usage?groupBy=time` 实时聚合）</span>
+          <span>费用缺失单价时一律展示 Unknown，绝不估算猜测价格</span>
         </div>
-        <div className="flex h-[180px] items-end gap-1.5">
-          {buckets.map((x) => (
-            <div key={x.b} className="flex h-full flex-1 flex-col items-center gap-1">
-              <div className="flex w-full flex-1 flex-col justify-end overflow-hidden rounded-t-[4px]">
-                {x.vals.map((v, i) => (
-                  <div
-                    key={ids[i]}
-                    style={{
-                      height: `${(v / max) * 100}%`,
-                      background: colorOf(ids[i]),
-                    }}
-                  />
-                ))}
-              </div>
-              {(range !== "30d" || x.b % 5 === 0) && (
-                <span className="text-[10px] text-fg-3 tabular">{label(x.b)}</span>
-              )}
-            </div>
-          ))}
-        </div>
+        {chartBuckets.length === 0 ? (
+          <div className="py-10 text-center text-[12px] text-fg-3">所选时间范围内暂无可用模型用量样本</div>
+        ) : (
+          <div className="flex h-[150px] items-end gap-2">
+            {chartBuckets.map((b, idx) => {
+              const tot = b.tokensIn + b.tokensOut;
+              return (
+                <div key={b.key} className="flex h-full min-w-[28px] flex-1 flex-col items-center gap-1">
+                  <div className="flex w-full flex-1 flex-col justify-end overflow-hidden rounded-t-[4px] bg-black/[0.03] dark:bg-white/[0.03]">
+                    <div
+                      style={{
+                        height: `${Math.max(4, (tot / chartMax) * 100)}%`,
+                        background: PALETTE[idx % PALETTE.length],
+                      }}
+                      title={`${b.key}: ${tokens(tot)} tokens (${b.requests} reqs)`}
+                    />
+                  </div>
+                  <span className="truncate text-[10px] text-fg-3 tabular">{b.key}</span>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
-      <h3 className="mt-5 mb-2 text-[13px] font-semibold">各 Agent 与模型用量</h3>
+      <h3 className="mt-5 mb-2 text-[13px] font-semibold">分组明细（{groupBy}）</h3>
       <div className="overflow-hidden rounded-xl border border-line bg-raised">
         <table className="w-full text-[12px]">
           <thead>
             <tr className="h-7.5 border-b border-line text-left text-[11px] text-fg-3">
-              <th className="px-3 font-medium">Agent</th>
-              <th className="px-3 font-medium">模型</th>
+              <th className="px-3 font-medium">维度</th>
               <th className="px-3 text-right font-medium">请求</th>
+              <th className="px-3 text-right font-medium">错误率</th>
               <th className="px-3 text-right font-medium">输入</th>
+              <th className="px-3 text-right font-medium">缓存</th>
               <th className="px-3 text-right font-medium">输出</th>
               <th className="px-3 text-right font-medium">费用</th>
             </tr>
           </thead>
           <tbody>
-            {rows.map((r) => {
-              const a = r.app === "unknown" ? UNKNOWN_AGENT : s.agents.find((x) => x.id === r.app);
+            {sortedBuckets.map((b) => {
+              const errRate = b.requests > 0 ? `${((b.errors / b.requests) * 100).toFixed(1)}%` : "0.0%";
+              const partialUnpriced = b.costEstimate != null && (b.unpricedRequests ?? 0) > 0;
+              const agentObj =
+                groupBy === "agent"
+                  ? b.key === "unknown"
+                    ? UNKNOWN_AGENT
+                    : s.agents.find((x) => x.id === b.key || x.name === b.key)
+                  : undefined;
               return (
-                <tr key={r.app + r.model} className="h-8.5 border-b border-line last:border-0">
-                  <td className="flex h-8.5 items-center gap-2 px-3">
-                    {a && <AgentIcon agent={a} size={16} />}
-                    <span>{a?.name ?? r.app}</span>
+                <tr key={b.key} className="h-8.5 border-b border-line last:border-0">
+                  <td className="flex h-8.5 items-center gap-2 px-3 font-mono text-[11.5px]">
+                    {agentObj && <AgentIcon agent={agentObj} size={15} />}
+                    <span className="truncate">{bucketLabel(b.key)}</span>
                   </td>
-                  <td className="px-3 font-mono text-[11.5px]">{r.model}</td>
-                  <td className="px-3 text-right tabular">{r.reqs}</td>
-                  <td className="px-3 text-right tabular">{tokens(r.tin)}</td>
-                  <td className="px-3 text-right tabular">{tokens(r.tout)}</td>
-                  <td className="px-3 text-right text-fg-3">Unknown</td>
+                  <td className="px-3 text-right tabular">{b.requests}</td>
+                  <td className={cn("px-3 text-right tabular", b.errors > 0 ? "text-err" : "text-fg-3")}>
+                    {errRate}
+                  </td>
+                  <td className="px-3 text-right tabular">{tokens(b.tokensIn)}</td>
+                  <td className="px-3 text-right tabular">{tokens(b.cached)}</td>
+                  <td className="px-3 text-right tabular">{tokens(b.tokensOut)}</td>
+                  <td className={cn("px-3 text-right font-mono text-[11.5px] tabular", b.costEstimate == null ? "text-fg-3" : "text-fg")}>
+                    {formatCostHonest(b.costEstimate)}
+                    {partialUnpriced ? ` (+${b.unpricedRequests} Unknown)` : ""}
+                  </td>
                 </tr>
               );
             })}
-            {rows.length === 0 && (
+            {sortedBuckets.length === 0 && (
               <tr>
-                <td colSpan={6} className="px-3 py-8 text-center text-[12px] text-fg-3">
+                <td colSpan={7} className="px-3 py-8 text-center text-[12px] text-fg-3">
                   所选时间范围内无模型用量记录
                 </td>
               </tr>
@@ -696,11 +783,216 @@ function UsageTab() {
             <span>{analyticsPlugin.manifest.name} (v{analyticsPlugin.manifest.version})</span>
           </div>
           <div className="text-fg-2">
-            时间范围请求数 {inRange.length} 条 · Token 合计 {tokens(sum)} · Middleware 命中请求{" "}
-            {mwHitCount} 条 · 该扩展仅读取聚合摘要，不访问密钥或核心代理控制。
+            时间范围请求数 {totalRequests} 条 · Token 合计 {tokens(totalTokens)} · 该扩展仅读取聚合摘要，不访问密钥或核心代理控制。
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+function SessionsTab() {
+  const s = useQio();
+  const [range, setRange] = React.useState<"today" | "7d" | "30d" | "all">("7d");
+  const [agentId, setAgentId] = React.useState("all");
+  const [q, setQ] = React.useState("");
+  const [sessions, setSessions] = React.useState<SessionSummary[]>([]);
+  const [total, setTotal] = React.useState(0);
+  const [selectedId, setSelectedId] = React.useState<string | null>(null);
+  const [detail, setDetail] = React.useState<SessionDetail | null>(null);
+  const [loading, setLoading] = React.useState(true);
+  const [detailLoading, setDetailLoading] = React.useState(false);
+
+  const loadList = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      const from =
+        range === "all"
+          ? undefined
+          : Date.now() - (range === "today" ? 86_400_000 : range === "7d" ? 7 * 86_400_000 : 30 * 86_400_000);
+      const res = await api.sessions({
+        from,
+        agentId: agentId === "all" ? undefined : agentId,
+        q: q.trim() || undefined,
+        limit: 100,
+      });
+      setSessions(res.sessions);
+      setTotal(res.total);
+      if (res.sessions.length > 0 && !res.sessions.some((x) => x.sessionId === selectedId)) {
+        setSelectedId(res.sessions[0].sessionId);
+      }
+    } catch {
+      setSessions([]);
+      setTotal(0);
+    } finally {
+      setLoading(false);
+    }
+  }, [range, agentId, q, selectedId]);
+
+  React.useEffect(() => {
+    void loadList();
+  }, [loadList]);
+
+  React.useEffect(() => {
+    if (!selectedId) {
+      setDetail(null);
+      return;
+    }
+    const ac = new AbortController();
+    setDetailLoading(true);
+    api
+      .session(selectedId, ac.signal)
+      .then((res) => setDetail(res))
+      .catch((e) => {
+        if (!(e instanceof ApiError && e.kind === "aborted")) {
+          setDetail(null);
+        }
+      })
+      .finally(() => setDetailLoading(false));
+    return () => ac.abort();
+  }, [selectedId]);
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col px-5 pb-5">
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <Input
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          placeholder="搜索会话 ID / Agent / 模型"
+          className="w-[210px]"
+          aria-label="搜索会话"
+        />
+        <Segmented
+          value={range}
+          onChange={setRange}
+          options={[
+            { value: "today", label: "24h" },
+            { value: "7d", label: "7 天" },
+            { value: "30d", label: "30 天" },
+            { value: "all", label: "全部" },
+          ]}
+        />
+        <Select
+          ariaLabel="筛选会话 Agent"
+          value={agentId}
+          onChange={setAgentId}
+          options={[
+            { value: "all", label: "全部应用" },
+            ...s.agents.map((a) => ({ value: a.id, label: a.name })),
+            { value: "unknown", label: "未知来源" },
+          ]}
+          className="w-[140px]"
+        />
+        <span className="ml-auto text-[11.5px] text-fg-3 tabular">共 {total} 个会话</span>
+        <Button size="sm" onClick={() => void loadList()}>
+          <RefreshCw className="size-3" /> 刷新
+        </Button>
+      </div>
+
+      <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[1.05fr_1.25fr]">
+        {/* 会话列表 */}
+        <div className="thin-scroll overflow-y-auto rounded-xl border border-line bg-raised">
+          {loading ? (
+            <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-fg-3">
+              <Spinner className="size-3.5" /> 正在聚合会话…
+            </div>
+          ) : sessions.length === 0 ? (
+            <div className="py-12 text-center text-[12px] text-fg-3">当前范围内暂无会话记录</div>
+          ) : (
+            <div className="divide-y divide-line">
+              {sessions.map((sess) => {
+                const src = formatSessionSourceLabel(sess.sessionSource);
+                const selected = sess.sessionId === selectedId;
+                return (
+                  <button
+                    key={sess.sessionId}
+                    type="button"
+                    onClick={() => setSelectedId(sess.sessionId)}
+                    className={cn(
+                      "flex w-full flex-col gap-1 px-3.5 py-2.5 text-left transition-colors hover:bg-hover",
+                      selected && "bg-accent-soft/60",
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-medium text-fg">{sess.agentLabel}</span>
+                      <Chip tone={src.tone}>{src.label}</Chip>
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-fg-3">{sess.sessionId}</div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-fg-2 tabular">
+                      <span>{sess.requestCount} 次请求</span>
+                      <span>{tokens(sess.tokensIn + sess.tokensOut)} tokens</span>
+                      <span>费用 {formatCostHonest(sess.costEstimate)}</span>
+                      {sess.errorCount > 0 && <span className="text-err">{sess.errorCount} 错误</span>}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* 单会话关联时间线 */}
+        <div className="thin-scroll overflow-y-auto rounded-xl border border-line bg-raised p-4">
+          {!selectedId ? (
+            <div className="py-12 text-center text-[12px] text-fg-3">选择左侧会话查看时间线</div>
+          ) : detailLoading || !detail ? (
+            <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-fg-3">
+              <Spinner className="size-3.5" /> 加载会话时间线…
+            </div>
+          ) : (
+            <div className="flex flex-col gap-3 text-[12px]">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2.5">
+                <div>
+                  <div className="flex items-center gap-2 font-semibold text-fg">
+                    <span>{detail.session.agentLabel}</span>
+                    <Chip tone={formatSessionSourceLabel(detail.session.sessionSource).tone}>
+                      {formatSessionSourceLabel(detail.session.sessionSource).label}
+                    </Chip>
+                  </div>
+                  <div className="mt-0.5 font-mono text-[11px] text-fg-3 break-all">
+                    {detail.session.sessionId}
+                  </div>
+                </div>
+                <div className="text-right font-mono text-[11px] text-fg-2 tabular">
+                  <div>{detail.session.requestCount} 次请求 · 费用 {formatCostHonest(detail.session.costEstimate)}</div>
+                  <div>{tokens(detail.session.tokensIn + detail.session.tokensOut)} tokens</div>
+                </div>
+              </div>
+              {detail.session.sessionSourceNote && (
+                <div className="rounded-lg bg-black/[0.03] px-3 py-2 text-[11.5px] text-fg-2 dark:bg-white/[0.04]">
+                  来源说明：{detail.session.sessionSourceNote}
+                </div>
+              )}
+              <ol className="flex flex-col gap-2">
+                {detail.requests.map((cr) => {
+                  const row = requestFromCanonical(cr);
+                  return (
+                    <li key={row.id}>
+                      <button
+                        type="button"
+                        onClick={() => s.openRequest(row.id)}
+                        className="flex w-full items-center gap-2.5 rounded-lg border border-line px-3 py-2 text-left hover:bg-hover"
+                      >
+                        <Clock className="size-3.5 shrink-0 text-fg-3" />
+                        <span className="w-[60px] shrink-0 font-mono text-[11px] text-fg-3 tabular">
+                          {clock(row.ts)}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
+                          {row.actualModel ?? row.originalModel ?? row.endpoint}
+                        </span>
+                        <StatusCell r={row} />
+                        <span className="font-mono text-[11px] text-fg-2 tabular">
+                          {row.latencyMeasured ? ms(row.latency) : "—"}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ol>
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

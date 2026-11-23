@@ -1340,6 +1340,14 @@ mod tests {
             middleware_trace: Vec::new(),
             upstream_path: None,
             upstream_epoch: None,
+            protocol: Some("http".into()),
+            streaming: Some(false),
+            error_category: None,
+            cost_estimate: None,
+            session_id: None,
+            session_source: None,
+            routing_explanation: None,
+            events: Vec::new(),
         }
     }
 

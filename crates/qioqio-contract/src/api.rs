@@ -1537,6 +1537,15 @@ pub struct StorageClearResult {
     pub stats: StorageStats,
 }
 
+/// 单条请求的有序生命周期事件（Stage 09 Event Stream；仅含元数据与时间偏移）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestTimelineEvent {
+    pub offset_ms: u64,
+    pub kind: String,
+    pub detail: String,
+}
+
 /// 请求日志：元数据 + 正文（settings `storeBodies`，默认开、64KiB/侧截断）
 /// 以及开发模式字段（settings `devMode`）。头部/query 里的凭据值按
 /// settings `redact` 掩码（默认开）。
@@ -1632,6 +1641,30 @@ pub struct RequestLog {
     /// Stage 08：连接/请求创建时所属上游配置 Epoch（切换上游后不重写旧连接归属）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_epoch: Option<u64>,
+    /// Stage 09：请求传输协议（sse | http | ws | tunnel）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// Stage 09：是否为流式响应。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<bool>,
+    /// Stage 09：标准化错误分类（如 auth_failed / rate_limited / timeout / upstream_http_5xx）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_category: Option<String>,
+    /// Stage 09：真实价格表 + 真实用量算出的估算费用（缺失价格或缺失用量时恒为 None → Unknown）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_estimate: Option<f64>,
+    /// Stage 09：可追溯会话 ID（来自显式 Header / Launch Session / Affinity / 本地推断）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Stage 09：会话来源分类（explicit_header | protocol_session_id | launch_session | local_inferred）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_source: Option<String>,
+    /// Stage 09：完整路由决策解释（候选列表、过滤原因、排序权重等，缺席时不编造）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_explanation: Option<RoutingExplanation>,
+    /// Stage 09：按时间顺序排列的请求生命周期事件流。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<RequestTimelineEvent>,
 }
 
 /* ------------------------------------------------------------------ */
@@ -2705,6 +2738,18 @@ pub struct RequestsQuery {
     pub model_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
 }
 
 /// `GET /api/requests` 响应。
@@ -2714,6 +2759,8 @@ pub struct RequestsPage {
     pub requests: Vec<RequestLog>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_since_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_matched: Option<u64>,
 }
 
 /// `GET /api/usage` 聚合维度。
@@ -2725,6 +2772,7 @@ pub enum UsageGroupBy {
     Provider,
     #[default]
     Model,
+    Time,
 }
 
 /// `GET /api/usage` 查询。
@@ -2752,12 +2800,82 @@ pub struct UsageBucket {
     /// 无可靠价格数据时如实缺席（诚实性：不编造 cost）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_estimate: Option<f64>,
+    #[serde(default)]
+    pub priced_requests: u64,
+    #[serde(default)]
+    pub unpriced_requests: u64,
+    #[serde(default)]
+    pub missing_usage_requests: u64,
+}
+
+/// Usage 统计采样与缺失诚实声明。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCoverageSummary {
+    pub total_requests: u64,
+    pub observed_usage_requests: u64,
+    pub missing_usage_requests: u64,
+    pub unparsed_or_passthrough_requests: u64,
+    pub priced_requests: u64,
+    pub unpriced_requests: u64,
+    pub note: String,
 }
 
 /// `GET /api/usage` 响应。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UsageReport {
     pub buckets: Vec<UsageBucket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<UsageCoverageSummary>,
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.14 Session Aggregation & Timeline (Stage 09)                     */
+/* ------------------------------------------------------------------ */
+
+/// 会话汇总视图（支持可追溯来源说明，无法确定时明确标为 local_inferred）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub session_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_source_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub agent_label: String,
+    #[serde(default)]
+    pub providers: Vec<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    pub request_count: u64,
+    pub error_count: u64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cached: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_estimate: Option<f64>,
+    #[serde(default)]
+    pub unpriced_requests: u64,
+    pub started_at: u64,
+    pub last_activity_at: u64,
+}
+
+/// `GET /api/sessions` 响应。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionsPage {
+    pub sessions: Vec<SessionSummary>,
+    pub total: u64,
+}
+
+/// `GET /api/sessions/{id}` 响应（按时间正序关联该会话的所有元数据请求）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDetail {
+    pub session: SessionSummary,
+    pub requests: Vec<RequestLog>,
 }
 
 /* ------------------------------------------------------------------ */
@@ -4398,6 +4516,75 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<NetworkCompatibilitySnapshot>(s_j).unwrap(),
             snap
+        );
+    }
+
+    #[test]
+    fn stage09_monitor_usage_sessions_dto_serde_roundtrip() {
+        let ev = RequestTimelineEvent {
+            offset_ms: 42,
+            kind: "upstream.ttft".into(),
+            detail: "first token emitted".into(),
+        };
+        let report = UsageReport {
+            buckets: vec![UsageBucket {
+                key: "2026-11-24".into(),
+                tokens_in: 1200,
+                tokens_out: 300,
+                cached: 200,
+                requests: 2,
+                errors: 0,
+                cost_estimate: Some(0.015),
+                priced_requests: 1,
+                unpriced_requests: 1,
+                missing_usage_requests: 0,
+            }],
+            coverage: Some(UsageCoverageSummary {
+                total_requests: 3,
+                observed_usage_requests: 2,
+                missing_usage_requests: 0,
+                unparsed_or_passthrough_requests: 1,
+                priced_requests: 1,
+                unpriced_requests: 1,
+                note: "1 passthrough excluded; 1 unpriced reported as Unknown".into(),
+            }),
+        };
+        let r_j = serde_json::to_value(&report).unwrap();
+        assert_eq!(serde_json::from_value::<UsageReport>(r_j).unwrap(), report);
+        assert_eq!(
+            serde_json::to_value(UsageGroupBy::Time).unwrap(),
+            serde_json::json!("time")
+        );
+
+        let page = SessionsPage {
+            sessions: vec![SessionSummary {
+                session_id: "sess-launch-1".into(),
+                session_source: "launch_session".into(),
+                session_source_note: Some("QioQio console launch".into()),
+                agent_id: Some("claude".into()),
+                agent_label: "Claude Code".into(),
+                providers: vec!["anthropic".into()],
+                models: vec!["claude-sonnet-4".into()],
+                request_count: 1,
+                error_count: 0,
+                tokens_in: 1200,
+                tokens_out: 300,
+                cached: 200,
+                cost_estimate: None,
+                unpriced_requests: 1,
+                started_at: 1000,
+                last_activity_at: 2000,
+            }],
+            total: 1,
+        };
+        let p_j = serde_json::to_value(&page).unwrap();
+        assert_eq!(serde_json::from_value::<SessionsPage>(p_j).unwrap(), page);
+        assert_eq!(
+            serde_json::from_value::<RequestTimelineEvent>(
+                serde_json::to_value(&ev).unwrap()
+            )
+            .unwrap(),
+            ev
         );
     }
 }

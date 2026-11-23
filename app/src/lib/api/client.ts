@@ -707,6 +707,20 @@ export const api = {
   usage: (query: UsageQuery, signal?: AbortSignal) =>
     apiRequest<UsageReport>("/api/usage", { query: query as Record<string, string | number | boolean | undefined>, signal }),
 
+  sessions: (
+    query?: { from?: number; to?: number; agentId?: string; q?: string; limit?: number },
+    signal?: AbortSignal,
+  ) =>
+    apiRequest<import("./schema").SessionsPage>("/api/sessions", {
+      query: query as Record<string, string | number | boolean | undefined>,
+      signal,
+    }),
+
+  session: (id: string, signal?: AbortSignal) =>
+    apiRequest<import("./schema").SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`, {
+      signal,
+    }),
+
   /* §3.9.1 Storage */
 
   storage: (signal?: AbortSignal) => apiRequest<StorageStats>("/api/storage", { signal }),

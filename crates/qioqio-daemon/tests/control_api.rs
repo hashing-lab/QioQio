@@ -4699,3 +4699,269 @@ async fn stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_e
     assert_eq!(code, 0, "graceful exit");
     cleanup(&home);
 }
+
+#[tokio::test]
+async fn stage09_request_monitor_usage_sessions_privacy_and_cost_honesty() {
+    use qioqio_gateway::flow::{FlowOutcome, FlowRecord, FlowSink};
+
+    let running = boot("stage09-monitor").await;
+
+    // 仅对 claude-sonnet-4 @ anthropic 配置真实单价；故意不给 openrouter / unpriced-model 配价格
+    running
+        .runtime
+        .0
+        .models
+        .upsert_model(qioqio_contract::Model {
+            id: "claude-sonnet-4".into(),
+            label: "Claude Sonnet 4".into(),
+            alias: None,
+            context: "200k".into(),
+            providers: vec!["anthropic".into()],
+            enabled: true,
+            api_family: None,
+            default_route: None,
+            provider_entries: Some(vec![qioqio_contract::ProviderModelEntry {
+                provider_id: "anthropic".into(),
+                provider_model_id: "claude-sonnet-4".into(),
+                api_family: None,
+                context_window: Some(200_000),
+                capabilities: None,
+                default_route: None,
+                enabled: true,
+                price_in_per_1m: Some(3.0),
+                price_out_per_1m: Some(15.0),
+                price_cache_read_per_1m: Some(0.3),
+                price_source: Some("official_pricing".into()),
+                price_updated_at: Some(1000.0),
+                price_verified: Some(true),
+            }]),
+        })
+        .unwrap();
+
+    let bridge = running.runtime.0.flow_bridge();
+    // 1. 有价格表 + 有真实正文（验证列表剥离正文，详情完整返回）
+    bridge.record(FlowRecord {
+        connection_id: "conn-1".into(),
+        listener: "mitm",
+        kind: qioqio_contract::FlowKind::Http,
+        endpoint_id: "anthropic-messages".into(),
+        adapter: "anthropic_messages".into(),
+        decision: "route".into(),
+        reason: "matched".into(),
+        selected_rule_id: "r1".into(),
+        rule_name: "Route Claude".into(),
+        method: "POST".into(),
+        host: "api.anthropic.com".into(),
+        port: 443,
+        path: "/v1/messages".into(),
+        app: "claude-code".into(),
+        session_id: "launch-sess-s9".into(),
+        original_model: "claude-sonnet-4".into(),
+        actual_model: "claude-sonnet-4".into(),
+        provider: "anthropic".into(),
+        status: 200,
+        streaming: true,
+        ttft_ms: Some(120),
+        first_event_ms: Some(80),
+        duration_ms: 950,
+        usage: Some(qioqio_contract::Usage::counts(
+            1_000_000,
+            100_000,
+            0,
+            qioqio_contract::UsageQuality::Upstream,
+        )),
+        outcome: FlowOutcome::Completed,
+        request_body: Some(r#"{"messages":[{"role":"user","content":"hello world"}]}"#.into()),
+        response_body: Some(r#"{"content":[{"type":"text","text":"hi there"}]}"#.into()),
+        ..FlowRecord::default()
+    });
+
+    // 2. 缺失价格表且无 session_id → cost_estimate=None & session_source=local_inferred
+    bridge.record(FlowRecord {
+        connection_id: "conn-2".into(),
+        listener: "mitm",
+        kind: qioqio_contract::FlowKind::Http,
+        endpoint_id: "openai-chat".into(),
+        adapter: "openai_chat".into(),
+        decision: "keep".into(),
+        method: "POST".into(),
+        host: "api.openrouter.ai".into(),
+        port: 443,
+        path: "/api/v1/chat/completions".into(),
+        app: "codex".into(),
+        original_model: "unlisted-model".into(),
+        actual_model: "unlisted-model".into(),
+        provider: "openrouter".into(),
+        status: 429,
+        duration_ms: 420,
+        usage: Some(qioqio_contract::Usage::counts(
+            500,
+            0,
+            0,
+            qioqio_contract::UsageQuality::Estimated,
+        )),
+        outcome: FlowOutcome::UpstreamError,
+        ..FlowRecord::default()
+    });
+
+    // 3. 透传隧道：禁止伪造正文
+    bridge.record(FlowRecord {
+        connection_id: "conn-3".into(),
+        listener: "frontend",
+        kind: qioqio_contract::FlowKind::Tunnel,
+        decision: "passthrough".into(),
+        reason: "unknown_endpoint".into(),
+        method: "CONNECT".into(),
+        host: "pinned.example.com".into(),
+        port: 443,
+        app: "codex".into(),
+        request_body: Some("should-never-appear".into()),
+        ..FlowRecord::default()
+    });
+
+    // 列表查询：过滤 + 禁止携带正文
+    let list_res = http_request(
+        running.port(),
+        "GET",
+        "/api/requests?provider=anthropic&protocol=sse",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(list_res.status, 200, "{}", list_res.body);
+    let lj = list_res.json();
+    assert_eq!(lj["totalMatched"], 1);
+    assert_eq!(lj["requests"].as_array().unwrap().len(), 1);
+    let req1 = &lj["requests"][0];
+    assert!(req1.get("requestBody").is_none());
+    assert!(req1.get("responseBody").is_none());
+    assert_eq!(req1["protocol"], "sse");
+    assert!((req1["costEstimate"].as_f64().unwrap() - 4.5).abs() < 1e-6);
+    let req1_id = req1["id"].as_str().unwrap().to_string();
+
+    // 单条详情：完整正文 + 有序事件流 + 透传不伪造正文
+    let d1 = http_request(
+        running.port(),
+        "GET",
+        &format!("/api/requests/{req1_id}"),
+        Some(running.token()),
+        None,
+    )
+    .await
+    .json();
+    assert!(d1["requestBody"].as_str().unwrap().contains("hello world"));
+    assert_eq!(d1["sessionSource"], "launch_session");
+    let events = d1["events"].as_array().unwrap();
+    assert!(events.len() >= 4);
+    assert_eq!(events[0]["kind"], "request.received");
+    assert_eq!(events.last().unwrap()["kind"], "response.completed");
+
+    let list_all = http_request(
+        running.port(),
+        "GET",
+        "/api/requests?limit=10",
+        Some(running.token()),
+        None,
+    )
+    .await
+    .json();
+    let reqs = list_all["requests"].as_array().unwrap();
+    let err_row = reqs.iter().find(|r| r["provider"] == "openrouter").unwrap();
+    assert_eq!(err_row["errorCategory"], "rate_limited");
+    assert!(err_row.get("costEstimate").is_none());
+    assert_eq!(err_row["sessionSource"], "local_inferred");
+    let tun_id = reqs.iter().find(|r| r["status"] == "tunnel").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tun_detail = http_request(
+        running.port(),
+        "GET",
+        &format!("/api/requests/{tun_id}"),
+        Some(running.token()),
+        None,
+    )
+    .await
+    .json();
+    assert!(tun_detail.get("requestBody").is_none());
+    assert!(tun_detail.get("responseBody").is_none());
+
+    // Usage 按 provider 与 time 聚合 + coverage 诚实声明
+    let u_prov = http_request(
+        running.port(),
+        "GET",
+        "/api/usage?groupBy=provider",
+        Some(running.token()),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(u_prov["coverage"]["totalRequests"], 3);
+    assert_eq!(u_prov["coverage"]["unparsedOrPassthroughRequests"], 1);
+    assert_eq!(u_prov["coverage"]["pricedRequests"], 1);
+    assert_eq!(u_prov["coverage"]["unpricedRequests"], 1);
+    let or_bucket = u_prov["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["key"] == "openrouter")
+        .unwrap();
+    assert!(or_bucket.get("costEstimate").is_none());
+
+    let u_time = http_request(
+        running.port(),
+        "GET",
+        "/api/usage?groupBy=time",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(u_time.status, 200);
+    assert!(!u_time.json()["buckets"].as_array().unwrap().is_empty());
+
+    // Sessions 列表与单会话时间线 + 404
+    let sess_res = http_request(
+        running.port(),
+        "GET",
+        "/api/sessions",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(sess_res.status, 200, "{}", sess_res.body);
+    let sj = sess_res.json();
+    assert_eq!(sj["total"], 2);
+    let inf_id = sj["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sessionSource"] == "local_inferred")
+        .unwrap()["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let s_det = http_request(
+        running.port(),
+        "GET",
+        &format!("/api/sessions/{inf_id}"),
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(s_det.status, 200);
+    assert_eq!(s_det.json()["requests"].as_array().unwrap().len(), 1);
+    assert!(s_det.json()["session"]["costEstimate"].is_null());
+
+    let s_miss = http_request(
+        running.port(),
+        "GET",
+        "/api/sessions/does-not-exist",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(s_miss.status, 404);
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}

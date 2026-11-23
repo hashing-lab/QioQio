@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Check, CornerDownRight, Eye, Lock, X, XCircle } from "lucide-react";
+import { Check, Copy, CornerDownRight, Eye, Lock, X, XCircle } from "lucide-react";
 import { useQio } from "@/store/useQio";
 import { api } from "@/lib/api/client";
 import { Drawer, DialogClose, DialogTitle } from "@/components/ui/dialog";
@@ -7,7 +7,17 @@ import { Chip, Input, Segmented } from "@/components/ui/controls";
 import { Button } from "@/components/ui/button";
 import { clock, ms, tokens, bytes } from "@/lib/format";
 import { STRATEGY_META } from "@/lib/routing";
-import { redactHeaderPairs, redactQueryString } from "@/core/redaction";
+import {
+  buildRedactedRequestExport,
+  redactHeaderPairs,
+  redactQueryString,
+  redactTextSecrets,
+} from "@/core/redaction";
+import {
+  formatCostHonest,
+  formatSessionSourceLabel,
+  parseConversationPayload,
+} from "@/core/requestMonitor";
 import { cn } from "@/lib/cn";
 import type { RequestDetail, RequestLog } from "@/data/types";
 import type { BodyStorageMeta, HeaderPair } from "@/lib/api/schema";
@@ -24,31 +34,57 @@ type Tab = "exchange" | "routing" | "overview" | "timing" | "usage" | "headers" 
 
 export function RequestDrawer() {
   const s = useQio();
-  const r = s.requests.find((x) => x.id === s.drawerReqId);
   const detail = s.requestDetail?.id === s.drawerReqId ? s.requestDetail : null;
-  const [tab, setTab] = React.useState<Tab>("overview");
-  React.useEffect(() => setTab("overview"), [s.drawerReqId]);
-  const prov = r ? s.providers.find((p) => p.id === r.provider) : undefined;
+  const r = s.requests.find((x) => x.id === s.drawerReqId) ?? detail?.log;
   const isConnectionOnly = r ? r.action === "passthrough" || r.status === "tunnel" : false;
+  const [tab, setTab] = React.useState<Tab>("exchange");
+  const [copiedSummary, setCopiedSummary] = React.useState(false);
+
+  React.useEffect(() => {
+    setTab(isConnectionOnly ? "overview" : "exchange");
+    setCopiedSummary(false);
+  }, [s.drawerReqId, isConnectionOnly]);
+
+  const copySummary = async () => {
+    if (!r) return;
+    try {
+      const payload = buildRedactedRequestExport(r, detail, s.settings.redact);
+      await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+      setCopiedSummary(true);
+      window.setTimeout(() => setCopiedSummary(false), 1500);
+    } catch {
+      /* ignore */
+    }
+  };
 
   return (
-    <Drawer open={!!r} onOpenChange={(v) => !v && s.openRequest(null)} label="请求详情" width={540}>
+    <Drawer open={!!r} onOpenChange={(v) => !v && s.openRequest(null)} label="请求详情" width={580}>
       {r && (
         <>
           <div className="flex items-start gap-3 border-b border-line px-5 pt-4 pb-3">
             <div className="min-w-0 flex-1">
-              <DialogTitle className="flex items-center gap-2 text-[15px] font-semibold">
-                <span className="truncate font-mono text-[13px]">{r.path}</span>
+              <DialogTitle className="flex flex-wrap items-center gap-2 text-[15px] font-semibold">
+                <span className="font-mono text-[13px]">{r.id}</span>
                 <StatusCell r={r} />
+                {r.protocol && <Chip mono>{r.protocol.toUpperCase()}</Chip>}
+                <span className="font-mono text-[11.5px] font-normal text-fg-3 tabular">
+                  {r.status === "streaming" ? "进行中…" : r.latencyMeasured ? ms(r.latency) : "—"}
+                </span>
               </DialogTitle>
               <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-fg-2">
                 <AppCell r={r} />
-                <span className="font-mono text-[11px]">{r.endpoint}</span>
+                <span className="truncate font-mono text-[11px]">
+                  {r.endpoint}
+                  {r.path}
+                </span>
                 <span className="font-mono text-[11px] tabular">
                   {new Date(r.ts).toLocaleDateString("zh-CN")} {clock(r.ts)}
                 </span>
               </div>
             </div>
+            <Button size="xs" onClick={() => void copySummary()}>
+              <Copy className="size-3" /> {copiedSummary ? "已复制" : "复制摘要"}
+            </Button>
             <DialogClose
               aria-label="关闭"
               className="flex size-6 items-center justify-center rounded-[6px] text-fg-2 hover:bg-hover hover:text-fg"
@@ -61,9 +97,9 @@ export function RequestDrawer() {
               value={tab}
               onChange={setTab}
               options={[
-                { value: "overview", label: "概览" },
                 { value: "exchange", label: "请求/响应" },
                 { value: "routing", label: "路由链" },
+                { value: "overview", label: "概览" },
                 { value: "timing", label: "耗时" },
                 { value: "usage", label: "用量/费用" },
                 { value: "headers", label: "协议头" },
@@ -87,14 +123,15 @@ export function RequestDrawer() {
                         [
                           "传输",
                           <span className="tabular">
-                            {r.bytes ? bytes(r.bytes) : "—"} · {r.status === "streaming" ? "进行中…" : ms(r.latency)}
+                            {r.bytes ? bytes(r.bytes) : "—"} ·{" "}
+                            {r.status === "streaming" ? "进行中…" : r.latencyMeasured ? ms(r.latency) : "—"}
                           </span>,
                         ],
                         ["出口状态", <span>{r.code ? `HTTP ${r.code}` : r.status === "tunnel" ? "TCP 隧道" : "—"}</span>],
                       ]}
                     />
                     <Note>
-                      该连接按「透传」处理：QioQio 只记录连接元数据（主机、字节、时长），不解密也没有请求正文。
+                      该连接按「透传 / 绕过」处理：QioQio 只记录连接元数据（主机、字节、时长），不解密也不伪造请求正文。
                     </Note>
                   </>
                 ) : (
@@ -107,18 +144,42 @@ export function RequestDrawer() {
                         ["动作", <span>{STRATEGY_META[r.action].label}</span>],
                         ["进程", <span className="font-mono text-[11.5px]">{r.processLabel}</span>],
                         [
+                          "会话追溯",
+                          <span className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                            <Chip tone={formatSessionSourceLabel(r.sessionSource).tone}>
+                              {formatSessionSourceLabel(r.sessionSource).label}
+                            </Chip>
+                            <span>{r.sessionId ?? "—"}</span>
+                          </span>,
+                        ],
+                        [
                           "上游出口 / Epoch",
                           <span className="font-mono text-[11.5px]">
                             {r.upstreamPath ?? "direct"}
                             {r.upstreamEpoch != null ? ` (epoch ${r.upstreamEpoch})` : ""}
                           </span>,
                         ],
-                        ["延迟", <span className="tabular">{r.status === "streaming" ? "进行中…" : ms(r.latency)}</span>],
+                        [
+                          "延迟",
+                          <span className="tabular">
+                            {r.status === "streaming" ? "进行中…" : r.latencyMeasured ? ms(r.latency) : "不可测量"}
+                          </span>,
+                        ],
                         [
                           "改写",
                           <span>{r.requestModified ? "请求已被改写（model/Provider）" : "未改写 (request_modified=false)"}</span>,
                         ],
-                        ["错误", r.error ? <span className="text-err">{r.error}</span> : <span className="text-fg-3">无</span>],
+                        [
+                          "错误",
+                          r.error ? (
+                            <span className="text-err">
+                              {r.errorCategory ? `[${r.errorCategory}] ` : ""}
+                              {r.error}
+                            </span>
+                          ) : (
+                            <span className="text-fg-3">无</span>
+                          ),
+                        ],
                       ]}
                     />
                     <TlsAndAttributionCard
@@ -138,121 +199,38 @@ export function RequestDrawer() {
             {tab === "exchange" && <Exchange r={r} detail={detail} redact={s.settings.redact} />}
 
             {tab === "routing" && (
-              <div className="flex flex-col gap-3">
-                <p className="text-fg-2">由后端唯一 PolicyEvaluator 按顺序评估，第一条全部条件匹配的规则生效。</p>
-                <ol className="flex flex-col gap-1">
-                  {r.trace.map((t, i) => (
-                    <li
-                      key={t.ruleId + i}
-                      className={cn(
-                        "flex items-center gap-2.5 rounded-[8px] px-2.5 py-1.5",
-                        t.matched ? "bg-accent-soft" : "",
-                      )}
-                    >
-                      <span className="w-5 text-right font-mono text-[11px] text-fg-3">
-                        {t.ruleId === "-" ? "→" : i + 1}
-                      </span>
-                      {t.matched ? (
-                        <Check className="size-3.5 text-accent" strokeWidth={2.5} />
-                      ) : (
-                        <XCircle className="size-3.5 text-fg-3" />
-                      )}
-                      <span className={cn("flex-1", t.matched ? "font-medium" : "text-fg-2")}>
-                        {t.name}
-                      </span>
-                      <span className="text-[11.5px] text-fg-3">{t.note}</span>
-                    </li>
-                  ))}
-                </ol>
-                {r.fallback && (
-                  <div className="flex gap-2 rounded-[9px] bg-warn-soft px-3 py-2 text-[12px]">
-                    <CornerDownRight className="mt-px size-3.5 shrink-0 text-warn" />
-                    <span>
-                      备用 Provider 已触发：{r.fallback.reason}，请求改发 <b>{r.fallback.to}</b>。
-                    </span>
-                  </div>
-                )}
-                {r.affinityInfo && (
-                  <div className="rounded-[9px] border border-line px-3 py-2 text-[12px]">
-                    <div className="flex flex-wrap items-center gap-1.5 font-medium">
-                      <Chip>Affinity: {r.affinityInfo.mode}</Chip>
-                      <Chip>{r.affinityInfo.hit ? "会话命中" : "新建绑定/未复用"}</Chip>
-                      <Chip>Key 来源: {r.affinityInfo.sessionKeySource}</Chip>
-                      {r.affinityInfo.pinnedCandidateId && (
-                        <Chip mono>{r.affinityInfo.pinnedCandidateId}</Chip>
-                      )}
-                      {r.affinityInfo.switched && <Chip>已切换</Chip>}
-                    </div>
-                    {r.affinityInfo.sessionKeyLimitation && (
-                      <div className="mt-1 text-[11.5px] text-warn">
-                        派生局限：{r.affinityInfo.sessionKeyLimitation}
-                      </div>
-                    )}
-                    {r.affinityInfo.switchReason && (
-                      <div className="mt-1 font-mono text-[11px] text-fg-2">
-                        切换原因：{r.affinityInfo.switchReason}
-                      </div>
-                    )}
-                  </div>
-                )}
-                {r.retryAttempts && r.retryAttempts.length > 0 && (
-                  <div className="rounded-[9px] border border-line px-3 py-2 text-[12px]">
-                    <div className="mb-1.5 text-[11.5px] font-medium text-fg-2">
-                      Failover / 重试轨迹 ({r.retryAttempts.length} 次尝试)
-                    </div>
-                    <div className="flex flex-col gap-1">
-                      {r.retryAttempts.map((a) => (
-                        <div key={`${a.attempt}-${a.candidateId}`} className="font-mono text-[11px] text-fg-2">
-                          #{a.attempt} {a.providerId} · {a.outcome}
-                          {a.failureKind ? ` [${a.failureKind}]` : ""}
-                          {a.reason ? ` — ${a.reason}` : ""}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {r.middlewareTrace && r.middlewareTrace.length > 0 && (
-                  <div className="rounded-[9px] border border-line px-3 py-2 text-[12px]">
-                    <div className="mb-1.5 text-[11.5px] font-medium text-fg-2">
-                      Gateway Middleware 执行轨迹 ({r.middlewareTrace.length} 项)
-                    </div>
-                    <div className="flex flex-col gap-1">
-                      {r.middlewareTrace.map((m, i) => (
-                        <div key={`${m.id}-${i}`} className="font-mono text-[11px] text-fg-2">
-                          {m.id} ({m.kind} · {m.phase}) · {m.status} · {m.durationUs}µs
-                          {m.modified ? " [modified]" : ""}
-                          {m.promptMutated ? " [promptMutated]" : ""}
-                          {m.note ? ` — ${m.note}` : ""}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                <Button
-                  size="sm"
-                  className="self-start"
-                  onClick={() => {
-                    s.openRequest(null);
-                    s.showRule(r.ruleId);
-                  }}
-                  disabled={r.ruleId === "-"}
-                >
-                  在路由规则中打开
-                </Button>
-              </div>
+              <RouteChainTab
+                r={r}
+                attribution={detail?.applicationAttribution ?? r.applicationAttribution}
+                onOpenRule={() => {
+                  s.openRequest(null);
+                  s.showRule(r.ruleId);
+                }}
+              />
             )}
 
             {tab === "timing" && (
               <div className="flex flex-col gap-4">
-                <Timeline r={r} />
+                <Timeline
+                  r={r}
+                  firstEventMs={detail?.dev?.firstEventMs}
+                />
                 <KV
                   rows={[
-                    ["总耗时", <span className="font-mono tabular">{r.status === "streaming" ? "进行中" : ms(r.latency)}</span>],
-                    ["TTFT（首 Token）", <span className="font-mono tabular">{r.ttft > 0 ? ms(r.ttft) : "—"}</span>],
+                    [
+                      "总耗时",
+                      <span className="font-mono tabular">
+                        {r.status === "streaming" ? "进行中" : r.latencyMeasured ? ms(r.latency) : "不可测量"}
+                      </span>,
+                    ],
+                    [
+                      "TTFT（首 Token）",
+                      <span className="font-mono tabular">{r.ttftMeasured ? ms(r.ttft) : "不可测量"}</span>,
+                    ],
                     [
                       "首事件时间",
                       <span className="font-mono tabular">
-                        {detail?.dev?.firstEventMs !== undefined ? ms(detail.dev.firstEventMs) : "—"}
+                        {detail?.dev?.firstEventMs !== undefined ? ms(detail.dev.firstEventMs) : "不可测量"}
                       </span>,
                     ],
                     [
@@ -262,7 +240,7 @@ export function RequestDrawer() {
                           ? `↑ ${bytes(detail.dev.bytesToUpstream)} · ↓ ${bytes(detail.dev.bytesToClient)}`
                           : r.bytes
                             ? bytes(r.bytes)
-                            : "—"}
+                            : "不可测量"}
                       </span>,
                     ],
                   ]}
@@ -275,38 +253,42 @@ export function RequestDrawer() {
                 {isConnectionOnly ? (
                   <KV
                     rows={[
-                      ["传输", <span className="tabular">{bytes(r.bytes)}</span>],
-                      ["时长", <span className="tabular">{ms(r.latency)}</span>],
+                      ["传输", <span className="tabular">{r.bytes ? bytes(r.bytes) : "—"}</span>],
+                      ["时长", <span className="tabular">{r.latencyMeasured ? ms(r.latency) : "—"}</span>],
                       ["Token", <span className="text-fg-3">透传请求不解密，无法统计</span>],
+                      ["费用", <span className="text-fg-3">Unknown（透传请求不可统计）</span>],
                     ]}
                   />
                 ) : (
                   <>
-                    <div className="flex items-center gap-2">
-                      <Chip tone={r.usageQuality === "estimated" ? "warn" : "ok"}>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Chip tone={r.usageQuality === "estimated" ? "warn" : r.hasUsage ? "ok" : "neutral"}>
                         {r.usageQuality === "estimated"
                           ? "Token 用量为估算值 (usage.quality=estimated)"
                           : r.usageQuality === "upstream"
                             ? "Token 用量为上游上报 (usage.quality=upstream)"
-                            : "无 usage 数据"}
+                            : "未上报 usage 数据"}
+                      </Chip>
+                      <Chip tone={r.costEstimate != null ? "ok" : "neutral"}>
+                        费用：{formatCostHonest(r.costEstimate)}
                       </Chip>
                     </div>
                     <div className="grid grid-cols-3 gap-2">
-                      <Stat k="输入" v={tokens(r.tokensIn)} />
-                      <Stat k="缓存命中" v={tokens(r.cached)} />
-                      <Stat k="输出" v={tokens(r.tokensOut)} />
+                      <Stat k="输入" v={r.hasUsage ? tokens(r.tokensIn) : "—"} />
+                      <Stat k="缓存命中" v={r.hasUsage ? tokens(r.cached) : "—"} />
+                      <Stat k="输出" v={r.hasUsage ? tokens(r.tokensOut) : "—"} />
                     </div>
                     <KV
                       rows={[
                         [
-                          "估算费用",
+                          "真实核算费用",
                           <span className="tabular">
-                            {prov && (prov.price[0] > 0 || prov.price[1] > 0)
-                              ? `$${(((r.tokensIn - r.cached) * prov.price[0] + r.cached * prov.price[0] * 0.1 + r.tokensOut * prov.price[1]) / 1e6).toFixed(4)}`
-                              : "Unknown（未配置模型价格表）"}
+                            {r.costEstimate != null
+                              ? formatCostHonest(r.costEstimate)
+                              : "Unknown（缺失模型价格表或真实用量）"}
                           </span>,
                         ],
-                        ["TTFT", <span className="tabular">{ms(r.ttft)}</span>],
+                        ["TTFT", <span className="tabular">{r.ttftMeasured ? ms(r.ttft) : "不可测量"}</span>],
                       ]}
                     />
                     {r.babelTele && (
@@ -369,6 +351,7 @@ export function RequestDrawer() {
 }
 
 function HeadersTab({ detail, redact }: { detail: RequestDetail | null; redact: boolean }) {
+  const [copied, setCopied] = React.useState(false);
   if (!detail || detail.state === "loading") return <Note>正在加载协议头…</Note>;
   const dev = detail.dev;
   if (!dev) {
@@ -381,10 +364,33 @@ function HeadersTab({ detail, redact }: { detail: RequestDetail | null; redact: 
   const reqHeaders = redactHeaderPairs(dev.requestHeaders, redact);
   const upHeaders = redactHeaderPairs(dev.upstreamRequestHeaders, redact);
   const respHeaders = redactHeaderPairs(dev.responseHeaders, redact);
+  const copyHeaders = async () => {
+    try {
+      await navigator.clipboard.writeText(
+        JSON.stringify(
+          {
+            redacted: redact,
+            requestHeaders: reqHeaders,
+            upstreamRequestHeaders: upHeaders,
+            responseHeaders: respHeaders,
+          },
+          null,
+          2,
+        ),
+      );
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      /* ignore */
+    }
+  };
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-center justify-between text-[11.5px] text-fg-3">
         <span>Authorization / API Key / Cookie 自动脱敏：{redact ? "已开启" : "已关闭"}</span>
+        <Button size="xs" onClick={() => void copyHeaders()}>
+          <Copy className="size-3" /> {copied ? "已复制" : "复制脱敏协议头"}
+        </Button>
       </div>
       <HeaderSection title="客户端 → QioQio 请求头" headers={reqHeaders} />
       <HeaderSection title="QioQio → 上游请求头（改写后）" headers={upHeaders} />
@@ -410,57 +416,281 @@ function HeaderSection({ title, headers }: { title: string; headers: HeaderPair[
   );
 }
 
+function RouteChainTab({
+  r,
+  attribution,
+  onOpenRule,
+}: {
+  r: RequestLog;
+  attribution?: RequestLog["applicationAttribution"];
+  onOpenRule: () => void;
+}) {
+  const tier = attribution?.tier ?? attribution?.attributionSource ?? "unknown";
+  const sessMeta = formatSessionSourceLabel(r.sessionSource);
+  const exp = r.routingExplanation;
+  return (
+    <div className="flex flex-col gap-3">
+      {/* 1 & 2. Agent/Process 身份与原始 Endpoint */}
+      <div className="rounded-[9px] border border-line p-3">
+        <div className="mb-1.5 text-[11.5px] font-semibold text-fg">
+          1. 来源身份与原始 Endpoint
+        </div>
+        <KV
+          rows={[
+            [
+              "来源 Agent / 进程",
+              <span className="flex flex-wrap items-center gap-1.5">
+                <span className="font-mono text-[11.5px]">{r.processLabel}</span>
+                <Chip tone={tier === "verified" ? "ok" : tier === "inferred" ? "info" : "neutral"}>
+                  {String(tier)}
+                </Chip>
+              </span>,
+            ],
+            [
+              "原始 Endpoint",
+              <span className="font-mono text-[11px] break-all">
+                {r.endpoint}
+                {r.path}
+                {r.endpointId ? ` (endpointId=${r.endpointId})` : ""}
+              </span>,
+            ],
+            ["请求模型", <span className="font-mono text-[11px]">{r.originalModel ?? "—"}</span>],
+          ]}
+        />
+      </div>
+
+      {/* 3. 规则决策轨迹 */}
+      <div className="rounded-[9px] border border-line p-3">
+        <div className="mb-1.5 flex items-center justify-between">
+          <span className="text-[11.5px] font-semibold text-fg">2. 命中规则与 PolicyEvaluator Trace</span>
+          <span className="text-[11px] text-fg-3">命中：{r.ruleName}</span>
+        </div>
+        <ol className="flex flex-col gap-1">
+          {r.trace.map((t, i) => (
+            <li
+              key={t.ruleId + i}
+              className={cn(
+                "flex items-center gap-2 rounded-[7px] px-2 py-1 text-[11.5px]",
+                t.matched ? "bg-accent-soft" : "",
+              )}
+            >
+              <span className="w-4 text-right font-mono text-[10.5px] text-fg-3">
+                {t.ruleId === "-" ? "→" : i + 1}
+              </span>
+              {t.matched ? (
+                <Check className="size-3.5 text-accent" strokeWidth={2.5} />
+              ) : (
+                <XCircle className="size-3.5 text-fg-3" />
+              )}
+              <span className={cn("flex-1", t.matched ? "font-medium" : "text-fg-2")}>{t.name}</span>
+              <span className="text-[11px] text-fg-3">{t.note}</span>
+            </li>
+          ))}
+        </ol>
+      </div>
+
+      {/* 4, 5, 6. 候选排序 / 过滤原因 / Strategy & Intent */}
+      {exp && (
+        <div className="rounded-[9px] border border-line p-3">
+          <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+            <span className="text-[11.5px] font-semibold text-fg">
+              3. 候选评分、过滤与 Strategy 排序
+            </span>
+            {exp.strategy && <Chip tone="info">Strategy: {exp.strategy}</Chip>}
+            {exp.intent?.enabled && (
+              <Chip tone="violet">
+                Intent: {exp.intent.matchedIntentId ?? exp.intent.matchedRule ?? "enabled"}
+              </Chip>
+            )}
+          </div>
+          {exp.rankedCandidates.length > 0 && (
+            <div className="mb-2 space-y-1">
+              {exp.rankedCandidates.map((c) => (
+                <div key={c.candidateId} className="font-mono text-[11px] text-fg-2">
+                  #{c.rank} {c.providerId ?? c.candidateId}
+                  {c.modelId ? `:${c.modelId}` : ""} — {c.scoreSummary}
+                </div>
+              ))}
+            </div>
+          )}
+          {exp.excludedCandidates.length > 0 && (
+            <div className="space-y-1 border-t border-line pt-1.5">
+              <div className="text-[11px] text-fg-3">被过滤候选：</div>
+              {exp.excludedCandidates.map((ex) => (
+                <div key={ex.candidateId} className="font-mono text-[11px] text-warn">
+                  ✗ {ex.providerId ?? ex.candidateId}
+                  {ex.modelId ? `:${ex.modelId}` : ""} [{ex.reason}]
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 7. Session Affinity & 来源 */}
+      <div className="rounded-[9px] border border-line p-3">
+        <div className="mb-1.5 text-[11.5px] font-semibold text-fg">4. Session Affinity 与追溯</div>
+        <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+          <Chip tone={sessMeta.tone}>来源: {sessMeta.label}</Chip>
+          <span>{r.sessionId ?? "—"}</span>
+          {r.affinityInfo && (
+            <>
+              <Chip>Affinity: {r.affinityInfo.mode}</Chip>
+              <Chip>{r.affinityInfo.hit ? "会话命中" : "新建/未复用"}</Chip>
+              {r.affinityInfo.pinnedCandidateId && <Chip>{r.affinityInfo.pinnedCandidateId}</Chip>}
+              {r.affinityInfo.switched && <Chip tone="warn">已切换</Chip>}
+            </>
+          )}
+        </div>
+        {r.affinityInfo?.sessionKeyLimitation && (
+          <div className="mt-1 text-[11px] text-warn">
+            局限：{r.affinityInfo.sessionKeyLimitation}
+          </div>
+        )}
+      </div>
+
+      {/* 8. Retry / Failover & Middleware */}
+      {r.fallback && (
+        <div className="flex gap-2 rounded-[9px] bg-warn-soft px-3 py-2 text-[12px]">
+          <CornerDownRight className="mt-px size-3.5 shrink-0 text-warn" />
+          <span>
+            备用 Provider 已触发：{r.fallback.reason}，请求改发 <b>{r.fallback.to}</b>。
+          </span>
+        </div>
+      )}
+      {r.retryAttempts && r.retryAttempts.length > 0 && (
+        <div className="rounded-[9px] border border-line px-3 py-2 text-[12px]">
+          <div className="mb-1.5 text-[11.5px] font-medium text-fg-2">
+            5. Failover / 重试轨迹 ({r.retryAttempts.length} 次尝试)
+          </div>
+          <div className="flex flex-col gap-1">
+            {r.retryAttempts.map((a) => (
+              <div key={`${a.attempt}-${a.candidateId}`} className="font-mono text-[11px] text-fg-2">
+                #{a.attempt} {a.providerId} · {a.outcome}
+                {a.failureKind ? ` [${a.failureKind}]` : ""}
+                {a.reason ? ` — ${a.reason}` : ""}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {r.middlewareTrace && r.middlewareTrace.length > 0 && (
+        <div className="rounded-[9px] border border-line px-3 py-2 text-[12px]">
+          <div className="mb-1.5 text-[11.5px] font-medium text-fg-2">
+            Gateway Middleware 轨迹 ({r.middlewareTrace.length} 项)
+          </div>
+          <div className="flex flex-col gap-1">
+            {r.middlewareTrace.map((m, i) => (
+              <div key={`${m.id}-${i}`} className="font-mono text-[11px] text-fg-2">
+                {m.id} ({m.kind} · {m.phase}) · {m.status} · {m.durationUs}µs
+                {m.modified ? " [modified]" : ""}
+                {m.note ? ` — ${m.note}` : ""}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 9. 最终上游出口与状态 */}
+      <div className="rounded-[9px] border border-line p-3">
+        <div className="mb-1.5 text-[11.5px] font-semibold text-fg">6. 最终上游出口与状态</div>
+        <KV
+          rows={[
+            ["Provider / 模型", <span className="font-mono text-[11px]">{r.provider} → {r.actualModel ?? "—"}</span>],
+            [
+              "上游链路 / Epoch",
+              <span className="font-mono text-[11px]">
+                {r.upstreamPath ?? "direct"}
+                {r.upstreamEpoch != null ? ` (epoch ${r.upstreamEpoch})` : ""}
+              </span>,
+            ],
+            [
+              "状态",
+              <span className="flex items-center gap-1.5">
+                <StatusCell r={r} />
+                {r.errorCategory && <Chip tone="err">{r.errorCategory}</Chip>}
+              </span>,
+            ],
+          ]}
+        />
+      </div>
+
+      <Button size="sm" className="self-start" onClick={onOpenRule} disabled={r.ruleId === "-"}>
+        在路由规则中打开
+      </Button>
+    </div>
+  );
+}
+
 function EventsTab({ r, detail }: { r: RequestLog; detail: RequestDetail | null }) {
-  const events: Array<{ at: string; label: string; detail: string }> = [
-    {
-      at: clock(r.ts),
-      label: "request.received",
-      detail: `${r.method ?? "REQUEST"} ${r.endpoint}${r.path} · 来源 ${r.processLabel}`,
-    },
-    {
-      at: clock(r.ts),
-      label: "request.routed",
-      detail: `规则「${r.ruleName}」· 动作 ${STRATEGY_META[r.action].label} → ${r.provider}`,
-    },
-  ];
-  if (r.fallback) {
-    events.push({
-      at: clock(r.ts),
-      label: "route.fallback",
-      detail: `${r.fallback.from} → ${r.fallback.to} (${r.fallback.reason})`,
-    });
-  }
-  if (detail?.dev?.firstEventMs !== undefined) {
-    events.push({
-      at: `+${ms(detail.dev.firstEventMs)}`,
-      label: "upstream.first_event",
-      detail: `收到上游首字节 / SSE 首事件`,
-    });
-  }
-  if (r.ttft > 0) {
-    events.push({
-      at: `+${ms(r.ttft)}`,
-      label: "upstream.ttft",
-      detail: `首 Token 到达客户端`,
-    });
-  }
-  events.push({
-    at: r.endAt ? clock(r.endAt) : `+${ms(r.latency)}`,
-    label: r.status === "error" ? "request.failed" : r.status === "streaming" ? "stream.active" : "response.completed",
-    detail: r.error
-      ? r.error
-      : r.code
-        ? `HTTP ${r.code} · 总耗时 ${ms(r.latency)}`
-        : `状态 ${r.status}`,
-  });
+  const events: Array<{ at: string; kind: string; detail: string; isError?: boolean }> =
+    r.events && r.events.length > 0
+      ? r.events.map((ev) => ({
+          at: ev.offsetMs === 0 ? "0ms" : `+${ms(ev.offsetMs)}`,
+          kind: ev.kind,
+          detail: ev.detail,
+          isError: ev.kind === "request.failed" || ev.kind.includes("error"),
+        }))
+      : (() => {
+          const fallbackList: Array<{ at: string; kind: string; detail: string; isError?: boolean }> = [
+            {
+              at: "0ms",
+              kind: "request.received",
+              detail: `${r.method ?? "REQUEST"} ${r.endpoint}${r.path} · ${r.processLabel}`,
+            },
+            {
+              at: "0ms",
+              kind: "route.decided",
+              detail: `rule=${r.ruleName} · ${STRATEGY_META[r.action].label} → ${r.provider}`,
+            },
+          ];
+          if (detail?.dev?.firstEventMs !== undefined) {
+            fallbackList.push({
+              at: `+${ms(detail.dev.firstEventMs)}`,
+              kind: "upstream.first_event",
+              detail: "收到上游首字节 / SSE 首事件",
+            });
+          }
+          if (r.ttftMeasured) {
+            fallbackList.push({
+              at: `+${ms(r.ttft)}`,
+              kind: "upstream.ttft",
+              detail: "首 Token 到达客户端",
+            });
+          }
+          fallbackList.push({
+            at: r.latencyMeasured ? `+${ms(r.latency)}` : clock(r.endAt ?? r.ts),
+            kind:
+              r.status === "error"
+                ? "request.failed"
+                : r.status === "streaming"
+                  ? "stream.active"
+                  : "response.completed",
+            detail: r.error
+              ? r.error
+              : r.code
+                ? `HTTP ${r.code}`
+                : `状态 ${r.status}`,
+            isError: r.status === "error",
+          });
+          return fallbackList;
+        })();
 
   return (
     <ol className="flex flex-col gap-2">
       {events.map((ev, i) => (
-        <li key={i} className="flex items-start gap-3 rounded-lg border border-line px-3 py-2">
+        <li
+          key={`${ev.kind}-${i}`}
+          className={cn(
+            "flex items-start gap-3 rounded-lg border px-3 py-2",
+            ev.isError ? "border-err/40 bg-err/5" : "border-line",
+          )}
+        >
           <span className="w-[64px] shrink-0 font-mono text-[11px] text-fg-3 tabular">{ev.at}</span>
           <div className="min-w-0 flex-1">
-            <div className="font-mono text-[11.5px] font-medium text-fg">{ev.label}</div>
+            <div className={cn("font-mono text-[11.5px] font-medium", ev.isError ? "text-err" : "text-fg")}>
+              {ev.kind}
+            </div>
             <div className="mt-0.5 text-[11.5px] text-fg-2">{ev.detail}</div>
           </div>
         </li>
@@ -690,34 +920,52 @@ function TlsAndAttributionCard({
   );
 }
 
-function Timeline({ r }: { r: { ttft: number; latency: number; status: string } }) {
+function Timeline({
+  r,
+  firstEventMs,
+}: {
+  r: { ttft: number; ttftMeasured?: boolean; latency: number; latencyMeasured?: boolean; status: string };
+  firstEventMs?: number;
+}) {
+  if (!r.latencyMeasured && r.status !== "streaming") {
+    return (
+      <div className="rounded-[9px] border border-line px-3 py-2 text-[11.5px] text-fg-3">
+        该请求未采集到可测量的耗时数据（Timeline 不可用，绝不伪造阶段耗时）。
+      </div>
+    );
+  }
   const total = Math.max(r.latency, 1);
-  const steps = [
-    { k: "接收", at: 0 },
-    { k: "路由", at: 3 },
-    { k: "上游连接", at: Math.min(total * 0.12, 180) },
-    { k: "首 Token", at: r.ttft },
-    { k: "完成", at: total },
-  ];
+  const ttftAt = r.ttftMeasured ? r.ttft : 0;
+  const steps: { k: string; at: number }[] = [{ k: "接收", at: 0 }];
+  if (firstEventMs !== undefined && firstEventMs >= 0) {
+    steps.push({ k: "首事件", at: firstEventMs });
+  }
+  if (r.ttftMeasured) {
+    steps.push({ k: "首 Token", at: r.ttft });
+  }
+  steps.push({ k: r.status === "streaming" ? "当前" : "完成", at: total });
+
   return (
     <div>
-      <div className="mb-2 text-[11px] font-medium text-fg-3">时间线</div>
+      <div className="mb-2 text-[11px] font-medium text-fg-3">真实耗时分布（仅展示可测量节点）</div>
       <div className="relative h-1.5 rounded-full bg-black/[0.06] dark:bg-white/10">
-        <div
-          className="absolute inset-y-0 left-0 rounded-full bg-accent/35"
-          style={{ width: `${(r.ttft / total) * 100}%` }}
-        />
+        {ttftAt > 0 && (
+          <div
+            className="absolute inset-y-0 left-0 rounded-full bg-accent/35"
+            style={{ width: `${Math.min(100, (ttftAt / total) * 100)}%` }}
+          />
+        )}
         <div
           className="absolute inset-y-0 rounded-full bg-accent"
-          style={{ left: `${(r.ttft / total) * 100}%`, right: 0 }}
+          style={{ left: `${Math.min(100, (ttftAt / total) * 100)}%`, right: 0 }}
         />
       </div>
       <div className="mt-1.5 flex justify-between text-[10.5px] text-fg-3">
-        {steps.map((s) => (
-          <span key={s.k} className="flex flex-col items-center">
-            <span>{s.k}</span>
+        {steps.map((step) => (
+          <span key={step.k} className="flex flex-col items-center">
+            <span>{step.k}</span>
             <span className="font-mono tabular">
-              {s.at < 10 ? `${Math.round(s.at)}ms` : ms(Math.round(s.at))}
+              {step.at < 10 ? `${Math.round(step.at)}ms` : ms(Math.round(step.at))}
             </span>
           </span>
         ))}
@@ -794,22 +1042,30 @@ function Payload({
   groups,
   body,
   storageMeta,
+  viewMode,
+  redact,
 }: {
   title: string;
   meta?: React.ReactNode;
   groups: HeaderGroup[];
   body?: string;
   storageMeta?: BodyStorageMeta;
+  viewMode: "conversation" | "json";
+  redact: boolean;
 }) {
   const [copied, setCopied] = React.useState(false);
   const [revealed, setRevealed] = React.useState(false);
   const hasBody = body !== undefined;
-  const visible =
-    body === undefined ? "" : body.length > RENDER_CAP ? body.slice(0, RENDER_CAP) : body;
+  const sanitized = body === undefined ? "" : redactTextSecrets(body, redact);
+  const visible = sanitized.length > RENDER_CAP ? sanitized.slice(0, RENDER_CAP) : sanitized;
+  const conversation = React.useMemo(
+    () => (viewMode === "conversation" && hasBody ? parseConversationPayload(visible) : null),
+    [viewMode, hasBody, visible],
+  );
   const copy = async () => {
     if (body === undefined) return;
     try {
-      await navigator.clipboard.writeText(body);
+      await navigator.clipboard.writeText(redactTextSecrets(body, redact));
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
@@ -848,16 +1104,50 @@ function Payload({
         ))}
       {hasBody ? (
         revealed ? (
-          <div className="thin-scroll max-h-[420px] overflow-auto px-3 py-2">
-            <pre className="font-mono text-[11px] leading-[1.6] break-all whitespace-pre-wrap">
-              {prettyBody(visible)}
-            </pre>
-            {body !== undefined && body.length > RENDER_CAP && (
-              <p className="mt-2 text-[11px] text-fg-3">
-                仅显示前 {count(RENDER_CAP)} 个字符（全文 {count(body.length)} 个字符）；「复制」得到全文。
-              </p>
-            )}
-          </div>
+          conversation ? (
+            <div className="thin-scroll flex max-h-[420px] flex-col gap-2 overflow-auto p-3">
+              {conversation.map((blk, i) => (
+                <div
+                  key={i}
+                  className={cn(
+                    "rounded-lg border px-3 py-2 text-[12px]",
+                    blk.role === "system"
+                      ? "border-line bg-black/[0.02] dark:bg-white/[0.02]"
+                      : blk.role === "user"
+                        ? "border-accent/30 bg-accent-soft/50"
+                        : "border-line bg-raised",
+                  )}
+                >
+                  <div className="mb-1 flex items-center justify-between gap-2 text-[11px] font-medium text-fg-3">
+                    <span>
+                      {blk.role === "system"
+                        ? "系统提示 (System)"
+                        : blk.role === "user"
+                          ? "用户输入 (User)"
+                          : blk.role === "assistant"
+                            ? "模型回复 (Assistant)"
+                            : blk.role}
+                    </span>
+                    {blk.meta && <span className="font-mono text-[10.5px]">{blk.meta}</span>}
+                  </div>
+                  <pre className="font-sans text-[12px] leading-relaxed break-words whitespace-pre-wrap text-fg">
+                    {blk.text}
+                  </pre>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="thin-scroll max-h-[420px] overflow-auto px-3 py-2">
+              <pre className="font-mono text-[11px] leading-[1.6] break-all whitespace-pre-wrap">
+                {prettyBody(visible)}
+              </pre>
+              {body !== undefined && body.length > RENDER_CAP && (
+                <p className="mt-2 text-[11px] text-fg-3">
+                  仅显示前 {count(RENDER_CAP)} 个字符（全文 {count(body.length)} 个字符）；「复制」得到全文。
+                </p>
+              )}
+            </div>
+          )
         ) : (
           <div className="flex items-center justify-between px-3 py-2 text-[11.5px] text-fg-3">
             <span>正文已就绪（{count(body.length)} 字符），默认隐藏以保护屏幕隐私。</span>
@@ -894,18 +1184,22 @@ function Exchange({
   detail: RequestDetail | null;
   redact: boolean;
 }) {
+  const [scope, setScope] = React.useState<"all" | "req" | "resp">("all");
+  const [viewMode, setViewMode] = React.useState<"conversation" | "json">("conversation");
+
   if (!detail || detail.state === "loading") return <Note>正在加载完整记录…</Note>;
   if (detail.state === "failed") {
     return <Note>完整记录不可用（daemon 重启后内存里的记录会清空）。</Note>;
   }
-  if (!hasPayload(detail)) {
+  if (r.status === "tunnel" || r.action === "passthrough" || r.action === "bypass") {
     return (
       <Note>
-        {r.status === "tunnel"
-          ? "该连接未解密（CONNECT 隧道直接转发），没有请求/响应正文。"
-          : "这条记录没有捕获正文与头部：只保存了元数据。"}
+        该请求按未解密「透传 / 绕过」处理，QioQio 无法观察请求/响应正文（绝不伪造正文）。
       </Note>
     );
+  }
+  if (!hasPayload(detail)) {
+    return <Note>这条记录没有捕获正文与头部：只保存了元数据。</Note>;
   }
   const dev = detail.dev;
   const rows: [string, React.ReactNode][] = [];
@@ -924,27 +1218,62 @@ function Exchange({
   const chars = (text?: string) => (text === undefined ? "未捕获" : `${count(text.length)} 字符`);
   return (
     <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Segmented
+          size="sm"
+          value={scope}
+          onChange={setScope}
+          options={[
+            { value: "all", label: "全部" },
+            { value: "req", label: "请求正文" },
+            { value: "resp", label: "响应正文" },
+          ]}
+        />
+        <Segmented
+          size="sm"
+          value={viewMode}
+          onChange={setViewMode}
+          options={[
+            { value: "conversation", label: "对话视图" },
+            { value: "json", label: "JSON 源码" },
+          ]}
+        />
+      </div>
+      <div className="flex items-center gap-2 rounded-lg bg-black/[0.03] px-3 py-1.5 text-[11.5px] text-fg-3 dark:bg-white/[0.04]">
+        <Lock className="size-3 shrink-0" />
+        <span>
+          Authorization / API Key / Cookie {redact ? "已默认脱敏" : "当前未启用脱敏"} · 默认折叠正文
+        </span>
+      </div>
       {rows.length > 0 && <KV rows={rows} />}
-      <Payload
-        title="请求"
-        meta={`${r.method ?? "—"} · ${chars(detail.requestBody)}`}
-        groups={[
-          { label: "请求头（客户端 → QioQio）", headers: redactHeaderPairs(dev?.requestHeaders, redact) },
-          {
-            label: "实际发往上游的请求头",
-            headers: redactHeaderPairs(dev?.upstreamRequestHeaders, redact),
-          },
-        ]}
-        body={detail.requestBody}
-        storageMeta={detail.requestBodyMeta}
-      />
-      <Payload
-        title="响应"
-        meta={`${r.code ? `HTTP ${r.code}` : "—"} · ${chars(detail.responseBody)}`}
-        groups={[{ label: "响应头（上游 → QioQio）", headers: redactHeaderPairs(dev?.responseHeaders, redact) }]}
-        body={detail.responseBody}
-        storageMeta={detail.responseBodyMeta}
-      />
+      {(scope === "all" || scope === "req") && (
+        <Payload
+          title="请求正文"
+          meta={`${r.method ?? "—"} · ${chars(detail.requestBody)}`}
+          groups={[
+            { label: "请求头（客户端 → QioQio）", headers: redactHeaderPairs(dev?.requestHeaders, redact) },
+            {
+              label: "实际发往上游的请求头",
+              headers: redactHeaderPairs(dev?.upstreamRequestHeaders, redact),
+            },
+          ]}
+          body={detail.requestBody}
+          storageMeta={detail.requestBodyMeta}
+          viewMode={viewMode}
+          redact={redact}
+        />
+      )}
+      {(scope === "all" || scope === "resp") && (
+        <Payload
+          title="响应正文"
+          meta={`${r.code ? `HTTP ${r.code}` : "—"} · ${chars(detail.responseBody)}`}
+          groups={[{ label: "响应头（上游 → QioQio）", headers: redactHeaderPairs(dev?.responseHeaders, redact) }]}
+          body={detail.responseBody}
+          storageMeta={detail.responseBodyMeta}
+          viewMode={viewMode}
+          redact={redact}
+        />
+      )}
       {detail.mediaRefs && detail.mediaRefs.length > 0 && (
         <section className="overflow-hidden rounded-[9px] border border-line">
           <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2">
