@@ -2126,13 +2126,20 @@ async fn patch_babeltele(
             );
         }
     };
-    if patch.agent.is_none() && patch.agents.is_none() {
+    if patch.agent.is_none() && patch.agents.is_none() && patch.options.is_none() {
         return error_response(
             StatusCode::BAD_REQUEST,
             &ApiError::new(codes::INVALID_CONFIG)
-                .with_detail("provide either 'agent'+'mode' or 'agents' map"),
+                .with_detail("provide at least one of 'agent'+'mode', 'agents', or 'options'"),
             cors,
         );
+    }
+    if let Some(options) = &patch.options {
+        let mut normalized = options.clone();
+        if normalized.llm_min_segment_tokens == 0 {
+            normalized.llm_min_segment_tokens = 2000;
+        }
+        rt.babeltele.set_options(normalized);
     }
     if let Some(agents) = &patch.agents {
         rt.babeltele.replace_agents(agents);
@@ -2161,6 +2168,7 @@ async fn patch_babeltele(
     {
         let mut settings = rt.settings.write().await;
         settings.babel_tele_agents = snapshot.agents.clone();
+        settings.babel_tele_options = snapshot.options.clone();
         if let Err(err) = settings.save(&rt.paths.settings_file()) {
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2174,6 +2182,7 @@ async fn patch_babeltele(
         json!({
             "configuredAgents": snapshot.agents.len(),
             "mode": patch.mode,
+            "backend": snapshot.options.compression_backend,
         }),
     );
     json_response(
@@ -2242,6 +2251,10 @@ async fn patch_settings(
     let (new_limit_mb, new_retention) = (settings.log_storage_limit_mb, settings.log_retention);
     if patch.babel_tele_agents.is_some() {
         rt.babeltele.replace_agents(&settings.babel_tele_agents);
+    }
+    if patch.babel_tele_options.is_some() {
+        rt.babeltele
+            .set_options(settings.babel_tele_options.clone());
     }
     drop(settings);
     if patch.log_storage_limit_mb.is_some() || patch.log_retention.is_some() {
@@ -2723,7 +2736,10 @@ fn storage_media(
             qioqio_contract::CONTRACT_HEADER_VALUE,
         )
         .header(http::header::CONTENT_TYPE, mime.as_str())
-        .header(http::header::CACHE_CONTROL, "public, max-age=31536000, immutable");
+        .header(
+            http::header::CACHE_CONTROL,
+            "public, max-age=31536000, immutable",
+        );
     if let Some(cors) = cors {
         for (name, value) in cors {
             builder = builder.header(name, value);

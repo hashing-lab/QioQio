@@ -13,11 +13,24 @@
 import type { IngressMode, IngressState, PortsConfig } from "@/lib/api/schema";
 
 export type { IngressMode, IngressState, PortsConfig } from "@/lib/api/schema";
-export type { StrategyKind, Strategy, RuleAction, RuleMatch, TraceStep, ReqStatus, UsageQuality, BabelTeleMode, BabelTeleMetrics } from "@/lib/api/schema";
+export type {
+  StrategyKind,
+  Strategy,
+  RuleAction,
+  RuleMatch,
+  TraceStep,
+  ReqStatus,
+  UsageQuality,
+  BabelTeleCompressionBackend,
+  BabelTeleOptions,
+  BabelTeleMode,
+  BabelTeleMetrics,
+} from "@/lib/api/schema";
 
 import type {
   BabelTeleMetrics,
   BabelTeleMode,
+  BabelTeleOptions,
   RequestStrategy,
   ReqStatus,
   RuleAction,
@@ -235,6 +248,8 @@ export type Settings = {
   ingress: IngressState[];
   /** 实验性 BabelTele 按 Agent 模式映射（默认空 = 全部关闭）。 */
   babelTeleAgents?: Record<string, BabelTeleMode>;
+  /** 实验性 BabelTele 全局压缩引擎与阈值选项。 */
+  babelTeleOptions?: BabelTeleOptions;
 };
 
 export type HostEntry = {

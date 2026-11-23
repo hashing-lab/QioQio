@@ -1125,9 +1125,10 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         LlmGateway::new(KeyResolver::new(keychain_backend))
             .with_selection(stores.selection.clone()),
     );
-    let babeltele = Arc::new(BabelTeleContextOptimizer::from_agents(
-        settings.babel_tele_agents.clone(),
-    ));
+    let babeltele = Arc::new(
+        BabelTeleContextOptimizer::from_agents(settings.babel_tele_agents.clone())
+            .with_options(settings.babel_tele_options.clone()),
+    );
 
     // System Proxy 只读视图（t-takeover-inject；注入范式同上：显式测试注入
     // > test_keychain 门造内存 Fake > 生产 None）。真实

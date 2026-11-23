@@ -328,8 +328,18 @@ export type RequestLog = {
 
 export type BabelTeleMode = "off" | "observe" | "direct" | "decoder";
 
+export type BabelTeleCompressionBackend = "deterministic" | "llm";
+
+export type BabelTeleOptions = {
+  compressionBackend: BabelTeleCompressionBackend;
+  llmMinSegmentTokens: number;
+  compressorModel?: string;
+  decoderModel?: string;
+};
+
 export type BabelTeleMetrics = {
   mode: BabelTeleMode;
+  compressionBackend?: BabelTeleCompressionBackend;
   effectiveMode: string;
   compressed: boolean;
   compressedSegments: number;
@@ -337,6 +347,8 @@ export type BabelTeleMetrics = {
   skipReasons?: string[];
   originalEstimatedTokens: number;
   compressedEstimatedTokens: number;
+  protocolNoteEstimatedTokens?: number;
+  netEstimatedSavedTokens?: number;
   savedRatio: number;
   compileDurationMs: number;
   cacheHits: number;
@@ -344,9 +356,19 @@ export type BabelTeleMetrics = {
   anchorsTotal: number;
   anchorsPreserved: number;
   anchorFallbackCount: number;
+  compressorExecuted?: boolean;
+  compressorCalls?: number;
+  compressorStatus?: string;
+  compressorReasoningStatus?: string;
+  compressorTokensIn?: number;
+  compressorTokensOut?: number;
+  compressorUsageQuality?: UsageQuality;
+  compressorDurationMs?: number;
+  compressorCostEstimate?: number;
   decoderExecuted: boolean;
   decoderStatus: string;
   decoderReason?: string;
+  decoderReasoningStatus?: string;
   decoderTokensIn?: number;
   decoderTokensOut?: number;
   decoderUsageQuality?: UsageQuality;
@@ -364,6 +386,7 @@ export type BabelTeleCacheStats = {
 
 export type BabelTeleConfigSnapshot = {
   agents: Record<string, BabelTeleMode>;
+  options?: BabelTeleOptions;
   cache: BabelTeleCacheStats;
 };
 
@@ -371,6 +394,7 @@ export type BabelTeleConfigPatch = {
   agent?: string;
   mode?: BabelTeleMode;
   agents?: Record<string, BabelTeleMode>;
+  options?: Partial<BabelTeleOptions>;
 };
 
 export type MediaRef = {
@@ -635,6 +659,7 @@ export type AppSettings = {
   telemetry: boolean;
   httpsInspection: boolean;
   babelTeleAgents?: Record<string, BabelTeleMode>;
+  babelTeleOptions?: BabelTeleOptions;
 };
 
 export type AppConfig = {

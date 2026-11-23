@@ -31,8 +31,8 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::Service;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use qioqio_contract::{BabelTeleMetrics, BabelTeleMode, DevCapture};
 use qioqio_contract::ports::BIND_HOST;
+use qioqio_contract::{BabelTeleMetrics, BabelTeleMode, DevCapture};
 use qioqio_policy::AppIdentity;
 use serde_json::json;
 use tokio::{
@@ -1382,18 +1382,40 @@ async fn forward_http_request(
             .unwrap_or(&original_model)
             .to_string();
         if let Some(raw_bytes) = inspected.memory_bytes() {
-            let opt = optimizer.optimize_request_with_mode(
-                adapter_kind,
-                bt_mode,
-                raw_bytes,
-                &effective_model,
-                rewrite_model.as_deref(),
-            );
+            // 为 LLM Compressor 与 Mode B Decoder 复用直连上游目标（绝不递归走 Gateway）。
+            let mut llm_target_opt =
+                if matches!(bt_mode, BabelTeleMode::Direct | BabelTeleMode::Decoder) {
+                    let mut helper_headers = headers.clone();
+                    sanitize_request_headers(&mut helper_headers);
+                    Some(UpstreamDecoderTarget {
+                        authority: target.clone(),
+                        use_tls,
+                        path_and_query: path_and_query.clone(),
+                        headers: helper_headers,
+                        upstream: Arc::clone(&deps.upstream),
+                        upstream_tls: Arc::clone(&deps.upstream_tls),
+                        handshake_timeout: config.timeouts.mitm_handshake,
+                        local_service_ports: config.local_service_ports(),
+                        fallback_non_reasoning_model: None,
+                    })
+                } else {
+                    None
+                };
+            let opt = optimizer
+                .optimize_request_with_mode(
+                    adapter_kind,
+                    bt_mode,
+                    raw_bytes,
+                    &effective_model,
+                    rewrite_model.as_deref(),
+                    None,
+                    llm_target_opt.clone(),
+                )
+                .await;
             babel_tele_metrics = Some(opt.metrics);
-            if opt.decoder_eligible {
-                // 为 Mode B 保留直连上游目标（复用本请求已解析 Provider 与凭据，绝不递归走 Gateway）。
-                let mut dec_headers = headers.clone();
-                sanitize_request_headers(&mut dec_headers);
+            if opt.decoder_eligible
+                && let Some(dec_target) = llm_target_opt.take()
+            {
                 // 请求未压缩响应，保证 SSE/JSON 可解析；若上游仍回压缩流，响应侧安全跳过。
                 headers.insert(
                     http::header::ACCEPT_ENCODING,
@@ -1404,16 +1426,7 @@ async fn forward_http_request(
                     adapter_kind,
                     model: effective_model,
                     user_language: opt.user_language,
-                    target: UpstreamDecoderTarget {
-                        authority: target.clone(),
-                        use_tls,
-                        path_and_query: path_and_query.clone(),
-                        headers: dec_headers,
-                        upstream: Arc::clone(&deps.upstream),
-                        upstream_tls: Arc::clone(&deps.upstream_tls),
-                        handshake_timeout: config.timeouts.mitm_handshake,
-                        local_service_ports: config.local_service_ports(),
-                    },
+                    target: dec_target,
                 });
             }
             if let Some(modified_bytes) = opt.modified_body {
@@ -1428,9 +1441,11 @@ async fn forward_http_request(
         } else {
             babel_tele_metrics = Some(BabelTeleMetrics {
                 mode: bt_mode,
+                compression_backend: optimizer.options().compression_backend,
                 effective_mode: "skipped".to_string(),
                 skipped_segments: 1,
                 skip_reasons: vec![SkipReason::SpilledLargePayload.code().to_string()],
+                compressor_status: "not_applicable".to_string(),
                 decoder_status: "not_applicable".to_string(),
                 ..BabelTeleMetrics::default()
             });
@@ -1887,13 +1902,12 @@ async fn finish_mode_b_response(
         metrics.decoder_executed = false;
         metrics.decoder_status = "skipped".to_string();
         metrics.decoder_reason = Some("compressed_upstream_response".to_string());
-        let main_usage = if !is_sse
-            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw_buf)
-        {
-            adapter_kind.parse_usage_json(&v)
-        } else {
-            None
-        };
+        let main_usage =
+            if !is_sse && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw_buf) {
+                adapter_kind.parse_usage_json(&v)
+            } else {
+                None
+            };
         ModeBResponseOutcome::Skipped {
             body: raw_buf,
             metrics,
@@ -1972,9 +1986,7 @@ async fn finish_mode_b_response(
             );
             sanitize_response_headers(&mut parts.headers);
             parts.headers.remove(http::header::CONTENT_LENGTH);
-            if !is_sse
-                && let Ok(val) = HeaderValue::from_str(&out_len.to_string())
-            {
+            if !is_sse && let Ok(val) = HeaderValue::from_str(&out_len.to_string()) {
                 parts.headers.insert(http::header::CONTENT_LENGTH, val);
             }
             http::Response::from_parts(

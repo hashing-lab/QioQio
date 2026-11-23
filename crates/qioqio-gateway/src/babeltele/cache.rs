@@ -29,8 +29,11 @@ pub const DEFAULT_CACHE_CAPACITY: usize = 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheKeyContext<'a> {
     pub compiler_version: &'a str,
+    pub compression_backend: &'a str,
     pub compression_prompt_version: &'a str,
-    pub compressor_model_version: &'a str,
+    pub compressor_model_id: &'a str,
+    pub compressor_config_version: &'a str,
+    pub reasoning_setting: &'a str,
     pub reader_model_compat: &'a str,
     pub policy_version: &'a str,
 }
@@ -40,8 +43,31 @@ impl<'a> CacheKeyContext<'a> {
     pub fn current(reader_model_compat: &'a str) -> Self {
         Self {
             compiler_version: COMPILER_VERSION,
+            compression_backend: "deterministic",
             compression_prompt_version: COMPRESSION_PROMPT_VERSION,
-            compressor_model_version: COMPRESSOR_MODEL_VERSION,
+            compressor_model_id: COMPRESSOR_MODEL_VERSION,
+            compressor_config_version: "cfg-v1",
+            reasoning_setting: "none",
+            reader_model_compat,
+            policy_version: POLICY_VERSION,
+        }
+    }
+
+    #[must_use]
+    pub fn for_llm(
+        compression_prompt_version: &'a str,
+        compressor_model_id: &'a str,
+        compressor_config_version: &'a str,
+        reasoning_setting: &'a str,
+        reader_model_compat: &'a str,
+    ) -> Self {
+        Self {
+            compiler_version: COMPILER_VERSION,
+            compression_backend: "llm",
+            compression_prompt_version,
+            compressor_model_id,
+            compressor_config_version,
+            reasoning_setting,
             reader_model_compat,
             policy_version: POLICY_VERSION,
         }
@@ -68,8 +94,11 @@ pub fn compute_cache_key(content_sha256: &str, ctx: &CacheKeyContext<'_>) -> [u8
     for field in [
         content_sha256,
         ctx.compiler_version,
+        ctx.compression_backend,
         ctx.compression_prompt_version,
-        ctx.compressor_model_version,
+        ctx.compressor_model_id,
+        ctx.compressor_config_version,
+        ctx.reasoning_setting,
         ctx.reader_model_compat,
         ctx.policy_version,
     ] {
@@ -212,31 +241,79 @@ mod tests {
 
         // Changing any dimension must miss (invalidate).
         let mut ctx_comp = ctx_v1.clone();
-        ctx_comp.compiler_version = "bt-rust-v2";
-        assert!(cache.get(&compute_cache_key(&content_hash, &ctx_comp)).is_none());
+        ctx_comp.compiler_version = "bt-rust-v99";
+        assert!(
+            cache
+                .get(&compute_cache_key(&content_hash, &ctx_comp))
+                .is_none()
+        );
 
         let mut ctx_prompt = ctx_v1.clone();
-        ctx_prompt.compression_prompt_version = "bt-rule-v2";
-        assert!(cache.get(&compute_cache_key(&content_hash, &ctx_prompt)).is_none());
+        ctx_prompt.compression_prompt_version = "bt-rule-v99";
+        assert!(
+            cache
+                .get(&compute_cache_key(&content_hash, &ctx_prompt))
+                .is_none()
+        );
 
         let mut ctx_model = ctx_v1.clone();
-        ctx_model.compressor_model_version = "llm-v2";
-        assert!(cache.get(&compute_cache_key(&content_hash, &ctx_model)).is_none());
+        ctx_model.compressor_model_id = "deepseek-v4.1-flash";
+        assert!(
+            cache
+                .get(&compute_cache_key(&content_hash, &ctx_model))
+                .is_none()
+        );
+
+        let mut ctx_backend = ctx_v1.clone();
+        ctx_backend.compression_backend = "llm";
+        assert!(
+            cache
+                .get(&compute_cache_key(&content_hash, &ctx_backend))
+                .is_none()
+        );
+
+        let mut ctx_cfg = ctx_v1.clone();
+        ctx_cfg.compressor_config_version = "cfg-v2";
+        assert!(
+            cache
+                .get(&compute_cache_key(&content_hash, &ctx_cfg))
+                .is_none()
+        );
+
+        let mut ctx_reason = ctx_v1.clone();
+        ctx_reason.reasoning_setting = "disabled_param";
+        assert!(
+            cache
+                .get(&compute_cache_key(&content_hash, &ctx_reason))
+                .is_none()
+        );
 
         let mut ctx_reader = ctx_v1.clone();
         ctx_reader.reader_model_compat = "openai_chat:gpt-5";
-        assert!(cache.get(&compute_cache_key(&content_hash, &ctx_reader)).is_none());
+        assert!(
+            cache
+                .get(&compute_cache_key(&content_hash, &ctx_reader))
+                .is_none()
+        );
 
         let mut ctx_policy = ctx_v1.clone();
-        ctx_policy.policy_version = "bt-policy-v2";
-        assert!(cache.get(&compute_cache_key(&content_hash, &ctx_policy)).is_none());
+        ctx_policy.policy_version = "bt-policy-v3";
+        assert!(
+            cache
+                .get(&compute_cache_key(&content_hash, &ctx_policy))
+                .is_none()
+        );
 
         let other_hash = sha256_hex("另一段不同的内容，退避 1000ms");
-        assert!(cache.get(&compute_cache_key(&other_hash, &ctx_v1)).is_none());
+        assert!(
+            cache
+                .get(&compute_cache_key(&other_hash, &ctx_v1))
+                .is_none()
+        );
 
         let stats = cache.stats();
         assert_eq!(stats.hits, 1);
-        assert_eq!(stats.misses, 7);
+        assert_eq!(stats.misses, 10);
         assert_eq!(stats.entries, 1);
     }
 

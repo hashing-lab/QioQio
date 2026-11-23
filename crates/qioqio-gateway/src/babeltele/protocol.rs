@@ -4,7 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use qioqio_contract::{BabelTeleMetrics, BabelTeleMode, Usage, UsageQuality};
+use qioqio_contract::{
+    BabelTeleCompressionBackend, BabelTeleMetrics, BabelTeleMode, BabelTeleOptions, Usage,
+    UsageQuality,
+};
 use serde_json::Value;
 
 use crate::llm::{AdapterKind, UsageAccumulator};
@@ -13,8 +16,9 @@ use crate::sse::{DEFAULT_MAX_EVENT_BYTES, SseDecoder};
 use super::cache::{BabelTeleCache, CacheKeyContext, compute_cache_key, sha256_hex};
 use super::compiler::{
     CompileOutcome, SkipReason, UserLanguage, compile_segment, detect_user_language,
-    mode_a_instruction, mode_b_instruction,
+    estimate_tokens, mode_a_instruction, mode_b_instruction,
 };
+use super::compressor::{CompressorTransport, LlmSegmentOutcome, llm_compile_segment};
 use super::decoder::{
     DecoderError, DecoderRequest, DecoderTransport, protect_code_blocks, restore_code_blocks,
     should_skip_decode,
@@ -68,6 +72,21 @@ struct StatsAcc {
     anchors_total: u32,
     anchors_preserved: u32,
     anchor_fallback_count: u32,
+    compressed_item_indices: BTreeSet<usize>,
+    compressor_executed: bool,
+    compressor_calls: u32,
+    saw_cmp_executed: bool,
+    saw_cmp_cache_hit: bool,
+    last_cmp_status: Option<&'static str>,
+    compressor_tokens_in: u64,
+    compressor_tokens_out: u64,
+    has_compressor_usage: bool,
+    compressor_usage_quality: Option<UsageQuality>,
+    compressor_duration_ms: u64,
+    has_compressor_duration: bool,
+    compressor_cost_estimate: f64,
+    has_compressor_cost: bool,
+    compressor_reasoning_status: Option<String>,
 }
 
 impl StatsAcc {
@@ -83,6 +102,21 @@ impl StatsAcc {
             anchors_total: 0,
             anchors_preserved: 0,
             anchor_fallback_count: 0,
+            compressed_item_indices: BTreeSet::new(),
+            compressor_executed: false,
+            compressor_calls: 0,
+            saw_cmp_executed: false,
+            saw_cmp_cache_hit: false,
+            last_cmp_status: None,
+            compressor_tokens_in: 0,
+            compressor_tokens_out: 0,
+            has_compressor_usage: false,
+            compressor_usage_quality: None,
+            compressor_duration_ms: 0,
+            has_compressor_duration: false,
+            compressor_cost_estimate: 0.0,
+            has_compressor_cost: false,
+            compressor_reasoning_status: None,
         }
     }
 
@@ -90,9 +124,114 @@ impl StatsAcc {
         self.skipped_segments = self.skipped_segments.saturating_add(1);
         self.skip_reasons.insert(reason.code());
     }
+
+    fn record_llm_outcome(&mut self, outcome: &LlmSegmentOutcome, price: Option<(f64, f64)>) {
+        if outcome.cache_hit {
+            self.cache_hits = self.cache_hits.saturating_add(1);
+            self.saw_cmp_cache_hit = true;
+        } else if outcome.cache_miss {
+            self.cache_misses = self.cache_misses.saturating_add(1);
+        }
+        if outcome.compressor_executed {
+            self.compressor_executed = true;
+            self.compressor_calls = self.compressor_calls.saturating_add(1);
+        }
+        match outcome.compressor_status {
+            "executed" => self.saw_cmp_executed = true,
+            "cache_hit" => self.saw_cmp_cache_hit = true,
+            "skipped" => {}
+            other => self.last_cmp_status = Some(other),
+        }
+        if let Some(ref rs) = outcome.reasoning_status {
+            merge_reasoning_status(&mut self.compressor_reasoning_status, rs);
+        }
+        if let Some(d) = outcome.duration_ms
+            && outcome.compressor_executed
+        {
+            self.has_compressor_duration = true;
+            self.compressor_duration_ms = self.compressor_duration_ms.saturating_add(d);
+        }
+        if let Some(ref u) = outcome.usage {
+            self.has_compressor_usage = true;
+            self.compressor_tokens_in = self.compressor_tokens_in.saturating_add(u.tokens_in);
+            self.compressor_tokens_out = self.compressor_tokens_out.saturating_add(u.tokens_out);
+            self.compressor_usage_quality =
+                Some(match (self.compressor_usage_quality, u.quality) {
+                    (Some(UsageQuality::Upstream), _) | (_, UsageQuality::Upstream) => {
+                        UsageQuality::Upstream
+                    }
+                    (None | Some(UsageQuality::Estimated), UsageQuality::Estimated) => {
+                        UsageQuality::Estimated
+                    }
+                });
+            if let Some(c) = compute_usage_cost(u, price) {
+                self.has_compressor_cost = true;
+                self.compressor_cost_estimate += c;
+            }
+        }
+    }
+
+    fn final_compressor_status(
+        &self,
+        backend: BabelTeleCompressionBackend,
+        mode: BabelTeleMode,
+        compressor_available: bool,
+    ) -> String {
+        if backend == BabelTeleCompressionBackend::Deterministic {
+            return "not_applicable".to_string();
+        }
+        match mode {
+            BabelTeleMode::Off => "not_applicable".to_string(),
+            BabelTeleMode::Observe => "skipped_observe".to_string(),
+            BabelTeleMode::Direct | BabelTeleMode::Decoder => {
+                if !compressor_available && !self.compressor_executed && !self.saw_cmp_cache_hit {
+                    "unsupported".to_string()
+                } else if self.saw_cmp_executed {
+                    "executed".to_string()
+                } else if let Some(st) = self.last_cmp_status {
+                    st.to_string()
+                } else if self.saw_cmp_cache_hit {
+                    "cache_hit".to_string()
+                } else {
+                    "skipped".to_string()
+                }
+            }
+        }
+    }
 }
 
-/// Inspect and (for Mode A / Mode B) transform a cloned JSON request payload.
+fn merge_reasoning_status(slot: &mut Option<String>, candidate: &str) {
+    fn rank(s: &str) -> u8 {
+        match s {
+            "ignored_still_thinking" => 4,
+            "unsupported_fallback_default" => 3,
+            "disabled_param" => 2,
+            "non_reasoning_model" => 1,
+            _ => 0,
+        }
+    }
+    let replace = match slot.as_deref() {
+        None => true,
+        Some(prev) => rank(candidate) >= rank(prev),
+    };
+    if replace && !candidate.is_empty() {
+        *slot = Some(candidate.to_string());
+    }
+}
+
+fn compute_usage_cost(usage: &Usage, price: Option<(f64, f64)>) -> Option<f64> {
+    let (pin, pout) = price?;
+    if pin <= 0.0 && pout <= 0.0 {
+        return None;
+    }
+    let non_cached = usage.tokens_in.saturating_sub(usage.cached) as f64;
+    Some(
+        (non_cached * pin + (usage.cached as f64) * pin * 0.1 + (usage.tokens_out as f64) * pout)
+            / 1_000_000.0,
+    )
+}
+
+/// Deterministic sync entrypoint for request inspection / optimization (defaults to deterministic backend).
 ///
 /// Original `raw_bytes` and local session history are NEVER mutated.
 pub fn optimize_request(
@@ -103,36 +242,227 @@ pub fn optimize_request(
     rewrite_model: Option<&str>,
     cache: &BabelTeleCache,
 ) -> RequestOptimizationResult {
+    let options = BabelTeleOptions::default();
     let started = Instant::now();
     if mode == BabelTeleMode::Off {
-        return RequestOptimizationResult {
-            modified_body: None,
-            metrics: BabelTeleMetrics {
-                mode,
-                effective_mode: "off".to_string(),
-                decoder_status: "not_applicable".to_string(),
-                ..BabelTeleMetrics::default()
-            },
-            user_language: UserLanguage::ZhCn,
-            decoder_eligible: false,
-        };
+        return off_result(mode);
     }
-
-    let Ok(mut root) = serde_json::from_slice::<Value>(raw_bytes) else {
-        return skipped_result(mode, "skipped", SkipReason::CodeOrSource, started);
+    let Some(mut working_root) = parse_object_root(raw_bytes) else {
+        return skipped_result(
+            mode,
+            options.compression_backend,
+            "skipped",
+            SkipReason::CodeOrSource,
+            started,
+        );
     };
-    if !root.is_object() {
-        return skipped_result(mode, "skipped", SkipReason::CodeOrSource, started);
-    }
-
     let mut stats = StatsAcc::new();
-    let structured_output = is_structured_output_requested(adapter, &root);
+    let structured_output = inspect_top_level(adapter, &working_root, &mut stats);
+    let reader_compat = format!("{}:{}", adapter.name(), effective_model);
+    let cache_ctx = CacheKeyContext::current(&reader_compat);
+
+    let apply_mutation = matches!(mode, BabelTeleMode::Direct | BabelTeleMode::Decoder);
+    let (user_language, latest_user_idx, cache_until, system_has_cache) = match adapter {
+        AdapterKind::AnthropicMessages | AdapterKind::OpenAiChat => process_messages_deterministic(
+            &mut working_root,
+            "messages",
+            apply_mutation,
+            &cache_ctx,
+            cache,
+            &mut stats,
+        ),
+        AdapterKind::OpenAiResponses => {
+            if let Some(s) = working_root.get("input").and_then(|v| v.as_str()) {
+                stats.record_skip(SkipReason::LatestUserTurn);
+                (detect_user_language(s), None, None, false)
+            } else {
+                process_messages_deterministic(
+                    &mut working_root,
+                    "input",
+                    apply_mutation,
+                    &cache_ctx,
+                    cache,
+                    &mut stats,
+                )
+            }
+        }
+    };
+
+    finalize_request_optimization(
+        adapter,
+        mode,
+        &options,
+        working_root,
+        stats,
+        user_language,
+        latest_user_idx,
+        cache_until,
+        system_has_cache,
+        structured_output,
+        rewrite_model,
+        true,
+        started,
+    )
+}
+
+/// Async entrypoint supporting both `Deterministic` rules and optional `LLM` BabelTele Compressor.
+///
+/// Original `raw_bytes` and local session history are NEVER mutated.
+#[allow(clippy::too_many_arguments)]
+pub async fn optimize_request_with_options(
+    adapter: AdapterKind,
+    mode: BabelTeleMode,
+    options: &BabelTeleOptions,
+    raw_bytes: &[u8],
+    effective_model: &str,
+    rewrite_model: Option<&str>,
+    price: Option<(f64, f64)>,
+    cache: &BabelTeleCache,
+    compressor: Option<&dyn CompressorTransport>,
+) -> RequestOptimizationResult {
+    let started = Instant::now();
+    if mode == BabelTeleMode::Off {
+        return off_result(mode);
+    }
+    let Some(mut working_root) = parse_object_root(raw_bytes) else {
+        return skipped_result(
+            mode,
+            options.compression_backend,
+            "skipped",
+            SkipReason::CodeOrSource,
+            started,
+        );
+    };
+    let mut stats = StatsAcc::new();
+    let structured_output = inspect_top_level(adapter, &working_root, &mut stats);
+    let reader_compat = format!("{}:{}", adapter.name(), effective_model);
+
+    let use_llm = options.compression_backend == BabelTeleCompressionBackend::Llm
+        && mode != BabelTeleMode::Observe;
+    let apply_mutation = matches!(mode, BabelTeleMode::Direct | BabelTeleMode::Decoder);
+
+    let (user_language, latest_user_idx, cache_until, system_has_cache) = if use_llm {
+        let compressor_model = options
+            .compressor_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| rewrite_model.unwrap_or(effective_model));
+        let min_tokens = options.llm_min_segment_tokens.max(1);
+
+        match adapter {
+            AdapterKind::AnthropicMessages | AdapterKind::OpenAiChat => {
+                process_messages_llm(
+                    adapter,
+                    &mut working_root,
+                    "messages",
+                    apply_mutation,
+                    compressor_model,
+                    &reader_compat,
+                    min_tokens,
+                    price,
+                    cache,
+                    compressor,
+                    &mut stats,
+                )
+                .await
+            }
+            AdapterKind::OpenAiResponses => {
+                if let Some(s) = working_root.get("input").and_then(|v| v.as_str()) {
+                    stats.record_skip(SkipReason::LatestUserTurn);
+                    (detect_user_language(s), None, None, false)
+                } else {
+                    process_messages_llm(
+                        adapter,
+                        &mut working_root,
+                        "input",
+                        apply_mutation,
+                        compressor_model,
+                        &reader_compat,
+                        min_tokens,
+                        price,
+                        cache,
+                        compressor,
+                        &mut stats,
+                    )
+                    .await
+                }
+            }
+        }
+    } else {
+        let cache_ctx = CacheKeyContext::current(&reader_compat);
+        match adapter {
+            AdapterKind::AnthropicMessages | AdapterKind::OpenAiChat => {
+                process_messages_deterministic(
+                    &mut working_root,
+                    "messages",
+                    apply_mutation,
+                    &cache_ctx,
+                    cache,
+                    &mut stats,
+                )
+            }
+            AdapterKind::OpenAiResponses => {
+                if let Some(s) = working_root.get("input").and_then(|v| v.as_str()) {
+                    stats.record_skip(SkipReason::LatestUserTurn);
+                    (detect_user_language(s), None, None, false)
+                } else {
+                    process_messages_deterministic(
+                        &mut working_root,
+                        "input",
+                        apply_mutation,
+                        &cache_ctx,
+                        cache,
+                        &mut stats,
+                    )
+                }
+            }
+        }
+    };
+
+    finalize_request_optimization(
+        adapter,
+        mode,
+        options,
+        working_root,
+        stats,
+        user_language,
+        latest_user_idx,
+        cache_until,
+        system_has_cache,
+        structured_output,
+        rewrite_model,
+        compressor.is_some(),
+        started,
+    )
+}
+
+fn off_result(mode: BabelTeleMode) -> RequestOptimizationResult {
+    RequestOptimizationResult {
+        modified_body: None,
+        metrics: BabelTeleMetrics {
+            mode,
+            effective_mode: "off".to_string(),
+            compressor_status: "not_applicable".to_string(),
+            decoder_status: "not_applicable".to_string(),
+            ..BabelTeleMetrics::default()
+        },
+        user_language: UserLanguage::ZhCn,
+        decoder_eligible: false,
+    }
+}
+
+fn parse_object_root(raw_bytes: &[u8]) -> Option<Value> {
+    let root = serde_json::from_slice::<Value>(raw_bytes).ok()?;
+    root.is_object().then_some(root)
+}
+
+fn inspect_top_level(adapter: AdapterKind, root: &Value, stats: &mut StatsAcc) -> bool {
+    let structured_output = is_structured_output_requested(adapter, root);
     if structured_output {
         stats.record_skip(SkipReason::StructuredOutput);
     }
-
-    // Account for protected top-level fields (system, instructions, tools).
-    if has_protected_top_level_prompt(adapter, &root) {
+    if has_protected_top_level_prompt(adapter, root) {
         stats.record_skip(SkipReason::RoleProtected);
     }
     if root
@@ -145,53 +475,125 @@ pub fn optimize_request(
     if root.get("thinking").is_some() {
         stats.record_skip(SkipReason::ThinkingProtected);
     }
+    structured_output
+}
 
-    let reader_compat = format!("{}:{}", adapter.name(), effective_model);
-    let cache_ctx = CacheKeyContext::current(&reader_compat);
-
-    let (user_language, cache_until, system_has_cache) = match adapter {
-        AdapterKind::AnthropicMessages | AdapterKind::OpenAiChat => {
-            process_messages_array(&mut root, "messages", mode, &cache_ctx, cache, &mut stats)
-        }
-        AdapterKind::OpenAiResponses => {
-            if let Some(s) = root.get("input").and_then(|v| v.as_str()) {
-                stats.record_skip(SkipReason::LatestUserTurn);
-                (detect_user_language(s), None, false)
-            } else {
-                process_messages_array(&mut root, "input", mode, &cache_ctx, cache, &mut stats)
-            }
-        }
-    };
+#[allow(clippy::too_many_arguments)]
+fn finalize_request_optimization(
+    adapter: AdapterKind,
+    mode: BabelTeleMode,
+    options: &BabelTeleOptions,
+    mut working_root: Value,
+    mut stats: StatsAcc,
+    user_language: UserLanguage,
+    latest_user_idx: Option<usize>,
+    cache_until: Option<usize>,
+    system_has_cache: bool,
+    structured_output: bool,
+    rewrite_model: Option<&str>,
+    compressor_available: bool,
+    started: Instant,
+) -> RequestOptimizationResult {
     let has_cache_boundary = cache_until.is_some() || system_has_cache;
 
-    let saved_ratio = if stats.original_tokens > 0 && stats.original_tokens > stats.compressed_tokens {
-        (stats.original_tokens - stats.compressed_tokens) as f64 / stats.original_tokens as f64
+    let (candidate_note, note_tokens) = if stats.compressed_segments > 0 {
+        let note = if mode == BabelTeleMode::Decoder && !structured_output {
+            mode_b_instruction(user_language)
+        } else {
+            mode_a_instruction(user_language)
+        };
+        let n_tok = estimate_tokens(&note);
+        (Some(note), n_tok)
+    } else {
+        (None, 0)
+    };
+
+    let net_saved_tokens: i64 = if stats.compressed_segments > 0 {
+        (stats.original_tokens as i64) - (stats.compressed_tokens as i64) - (note_tokens as i64)
+    } else {
+        0
+    };
+
+    let saved_ratio = if stats.original_tokens > 0 && net_saved_tokens > 0 {
+        net_saved_tokens as f64 / stats.original_tokens as f64
     } else {
         0.0
     };
 
-    let (modified_body, effective_mode, decoder_eligible, decoder_status, decoder_reason) = match mode {
-        BabelTeleMode::Off => (None, "off".to_string(), false, "not_applicable".to_string(), None),
-        BabelTeleMode::Observe => (None, "observe".to_string(), false, "not_applicable".to_string(), None),
+    let (
+        modified_body,
+        effective_mode,
+        applied_compression,
+        decoder_eligible,
+        decoder_status,
+        decoder_reason,
+    ) = match mode {
+        BabelTeleMode::Off => (
+            None,
+            "off".to_string(),
+            false,
+            false,
+            "not_applicable".to_string(),
+            None,
+        ),
+        BabelTeleMode::Observe => (
+            None,
+            "observe".to_string(),
+            false,
+            false,
+            "not_applicable".to_string(),
+            None,
+        ),
         BabelTeleMode::Direct => {
-            if stats.compressed_segments > 0 {
-                let note = mode_a_instruction(user_language);
-                inject_protocol_note(adapter, &mut root, &note, cache_until);
+            if stats.compressed_segments == 0 {
+                (
+                    None,
+                    "skipped".to_string(),
+                    false,
+                    false,
+                    "not_applicable".to_string(),
+                    None,
+                )
+            } else if net_saved_tokens <= 0 {
+                stats.record_skip(SkipReason::InsufficientNetSavings);
+                (
+                    None,
+                    "skipped".to_string(),
+                    false,
+                    false,
+                    "not_applicable".to_string(),
+                    None,
+                )
+            } else if let Some(ref note) = candidate_note
+                && inject_protocol_note(
+                    adapter,
+                    &mut working_root,
+                    note,
+                    cache_until,
+                    system_has_cache,
+                    latest_user_idx,
+                    &stats.compressed_item_indices,
+                )
+            {
                 if let Some(target_model) = rewrite_model {
-                    adapter.rewrite_model(&mut root, target_model);
+                    adapter.rewrite_model(&mut working_root, target_model);
                 }
-                let bytes = serde_json::to_vec(&root).ok();
+                let bytes = serde_json::to_vec(&working_root).ok();
+                let ok = bytes.is_some();
                 (
                     bytes,
-                    "direct".to_string(),
+                    if ok { "direct" } else { "skipped" }.to_string(),
+                    ok,
                     false,
                     "not_applicable".to_string(),
                     None,
                 )
             } else {
+                stats.record_skip(SkipReason::NoSafeNoteSlot);
                 (
                     None,
                     "skipped".to_string(),
+                    false,
                     false,
                     "not_applicable".to_string(),
                     None,
@@ -200,62 +602,126 @@ pub fn optimize_request(
         }
         BabelTeleMode::Decoder => {
             if structured_output {
-                // Do not force #BT output when client requested JSON schema / json_object.
-                // Still apply input compression if eligible!
-                if stats.compressed_segments > 0 {
-                    let note = mode_a_instruction(user_language);
-                    inject_protocol_note(adapter, &mut root, &note, cache_until);
+                if stats.compressed_segments > 0
+                    && net_saved_tokens > 0
+                    && let Some(ref note) = candidate_note
+                    && inject_protocol_note(
+                        adapter,
+                        &mut working_root,
+                        note,
+                        cache_until,
+                        system_has_cache,
+                        latest_user_idx,
+                        &stats.compressed_item_indices,
+                    )
+                {
                     if let Some(target_model) = rewrite_model {
-                        adapter.rewrite_model(&mut root, target_model);
+                        adapter.rewrite_model(&mut working_root, target_model);
                     }
-                    let bytes = serde_json::to_vec(&root).ok();
+                    let bytes = serde_json::to_vec(&working_root).ok();
+                    let ok = bytes.is_some();
                     (
                         bytes,
-                        "direct".to_string(),
+                        if ok { "direct" } else { "skipped" }.to_string(),
+                        ok,
                         false,
                         "skipped".to_string(),
                         Some("structured_output".to_string()),
                     )
                 } else {
+                    if stats.compressed_segments > 0 && net_saved_tokens <= 0 {
+                        stats.record_skip(SkipReason::InsufficientNetSavings);
+                    }
                     (
                         None,
                         "skipped".to_string(),
+                        false,
                         false,
                         "skipped".to_string(),
                         Some("structured_output".to_string()),
                     )
                 }
-            } else if stats.compressed_segments > 0 || !has_cache_boundary {
-                let note = mode_b_instruction(user_language);
-                inject_protocol_note(adapter, &mut root, &note, cache_until);
-                if let Some(target_model) = rewrite_model {
-                    adapter.rewrite_model(&mut root, target_model);
-                }
-                let bytes = serde_json::to_vec(&root).ok();
-                (bytes, "decoder".to_string(), true, "pending".to_string(), None)
-            } else {
-                // Entire prefix is covered by Prompt Cache boundary -> preserve byte-identical prefix.
+            } else if stats.compressed_segments == 0 {
+                let reason = if has_cache_boundary {
+                    "cache_boundary"
+                } else {
+                    "no_effective_compression"
+                };
                 (
                     None,
                     "skipped".to_string(),
                     false,
+                    false,
                     "skipped".to_string(),
-                    Some("cache_boundary".to_string()),
+                    Some(reason.to_string()),
+                )
+            } else if net_saved_tokens <= 0 {
+                stats.record_skip(SkipReason::InsufficientNetSavings);
+                (
+                    None,
+                    "skipped".to_string(),
+                    false,
+                    false,
+                    "skipped".to_string(),
+                    Some("insufficient_net_savings".to_string()),
+                )
+            } else if let Some(ref note) = candidate_note
+                && inject_protocol_note(
+                    adapter,
+                    &mut working_root,
+                    note,
+                    cache_until,
+                    system_has_cache,
+                    latest_user_idx,
+                    &stats.compressed_item_indices,
+                )
+            {
+                if let Some(target_model) = rewrite_model {
+                    adapter.rewrite_model(&mut working_root, target_model);
+                }
+                let bytes = serde_json::to_vec(&working_root).ok();
+                let ok = bytes.is_some();
+                (
+                    bytes,
+                    if ok { "decoder" } else { "skipped" }.to_string(),
+                    ok,
+                    ok,
+                    if ok { "pending" } else { "skipped" }.to_string(),
+                    if ok {
+                        None
+                    } else {
+                        Some("serialize_failed".to_string())
+                    },
+                )
+            } else {
+                stats.record_skip(SkipReason::NoSafeNoteSlot);
+                (
+                    None,
+                    "skipped".to_string(),
+                    false,
+                    false,
+                    "skipped".to_string(),
+                    Some("no_safe_note_slot".to_string()),
                 )
             }
         }
     };
 
     let compile_duration_ms = started.elapsed().as_millis() as u64;
+    let compressor_status =
+        stats.final_compressor_status(options.compression_backend, mode, compressor_available);
     let metrics = BabelTeleMetrics {
         mode,
+        compression_backend: options.compression_backend,
         effective_mode,
-        compressed: stats.compressed_segments > 0 && mode != BabelTeleMode::Observe,
+        compressed: applied_compression,
         compressed_segments: stats.compressed_segments,
         skipped_segments: stats.skipped_segments,
         skip_reasons: stats.skip_reasons.into_iter().map(str::to_string).collect(),
         original_estimated_tokens: stats.original_tokens,
         compressed_estimated_tokens: stats.compressed_tokens,
+        protocol_note_estimated_tokens: note_tokens,
+        net_estimated_saved_tokens: net_saved_tokens,
         saved_ratio,
         compile_duration_ms,
         cache_hits: stats.cache_hits,
@@ -263,9 +729,27 @@ pub fn optimize_request(
         anchors_total: stats.anchors_total,
         anchors_preserved: stats.anchors_preserved,
         anchor_fallback_count: stats.anchor_fallback_count,
+        compressor_executed: stats.compressor_executed,
+        compressor_calls: stats.compressor_calls,
+        compressor_status,
+        compressor_reasoning_status: stats.compressor_reasoning_status,
+        compressor_tokens_in: stats
+            .has_compressor_usage
+            .then_some(stats.compressor_tokens_in),
+        compressor_tokens_out: stats
+            .has_compressor_usage
+            .then_some(stats.compressor_tokens_out),
+        compressor_usage_quality: stats.compressor_usage_quality,
+        compressor_duration_ms: stats
+            .has_compressor_duration
+            .then_some(stats.compressor_duration_ms),
+        compressor_cost_estimate: stats
+            .has_compressor_cost
+            .then_some(stats.compressor_cost_estimate),
         decoder_executed: false,
         decoder_status,
         decoder_reason,
+        decoder_reasoning_status: None,
         decoder_tokens_in: None,
         decoder_tokens_out: None,
         decoder_usage_quality: None,
@@ -283,6 +767,7 @@ pub fn optimize_request(
 
 fn skipped_result(
     mode: BabelTeleMode,
+    compression_backend: BabelTeleCompressionBackend,
     effective_mode: &str,
     reason: SkipReason,
     started: Instant,
@@ -291,10 +776,12 @@ fn skipped_result(
         modified_body: None,
         metrics: BabelTeleMetrics {
             mode,
+            compression_backend,
             effective_mode: effective_mode.to_string(),
             skipped_segments: 1,
             skip_reasons: vec![reason.code().to_string()],
             compile_duration_ms: started.elapsed().as_millis() as u64,
+            compressor_status: "not_applicable".to_string(),
             decoder_status: "not_applicable".to_string(),
             ..BabelTeleMetrics::default()
         },
@@ -367,14 +854,134 @@ fn extract_plain_text_from_message(msg: &Value) -> String {
     }
 }
 
-fn process_messages_array(
+fn item_contains_tool_or_thinking_or_cached(item: &Value) -> bool {
+    if value_has_cache_control(item) {
+        return true;
+    }
+    let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("");
+    let item_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if role == "tool"
+        || matches!(
+            item_type,
+            "function_call" | "function_call_output" | "tool_call" | "tool_result" | "reasoning"
+        )
+        || item
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+        || item.get("function_call").is_some()
+    {
+        return true;
+    }
+    if let Some(arr) = item.get("content").and_then(|v| v.as_array()) {
+        return arr.iter().any(|b| {
+            matches!(
+                b.get("type").and_then(|t| t.as_str()),
+                Some(
+                    "tool_use"
+                        | "server_tool_use"
+                        | "tool_result"
+                        | "thinking"
+                        | "redacted_thinking"
+                )
+            ) || b.get("cache_control").is_some_and(|v| !v.is_null())
+        });
+    }
+    false
+}
+
+fn scan_array_boundaries(
+    root: &Value,
+    items: &[Value],
+) -> (
+    UserLanguage,
+    Option<usize>,
+    Option<usize>,
+    Option<usize>,
+    bool,
+) {
+    let system_has_cache = root
+        .get("system")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|b| b.get("cache_control").is_some_and(|c| !c.is_null()))
+        });
+
+    let latest_role_user_idx = items
+        .iter()
+        .rposition(|item| item.get("role").and_then(|r| r.as_str()) == Some("user"));
+    let latest_plain_user_idx = items.iter().rposition(|item| {
+        item.get("role").and_then(|r| r.as_str()) == Some("user")
+            && !item_contains_tool_or_thinking_or_cached(item)
+            && !extract_plain_text_from_message(item).trim().is_empty()
+    });
+    let latest_user_idx = latest_role_user_idx.or(latest_plain_user_idx);
+
+    let user_language = latest_plain_user_idx
+        .or(latest_role_user_idx)
+        .map(|idx| detect_user_language(&extract_plain_text_from_message(&items[idx])))
+        .unwrap_or(UserLanguage::ZhCn);
+
+    let cache_until = items.iter().rposition(value_has_cache_control);
+
+    (
+        user_language,
+        latest_user_idx,
+        latest_plain_user_idx,
+        cache_until,
+        system_has_cache,
+    )
+}
+
+fn check_pre_segment_skip(
+    idx: usize,
+    item: &Value,
+    latest_role_user_idx: Option<usize>,
+    latest_plain_user_idx: Option<usize>,
+    cache_until: Option<usize>,
+) -> Option<SkipReason> {
+    if Some(idx) == latest_role_user_idx || Some(idx) == latest_plain_user_idx {
+        return Some(SkipReason::LatestUserTurn);
+    }
+    if let Some(bound) = cache_until
+        && idx <= bound
+    {
+        return Some(SkipReason::CacheBoundary);
+    }
+    let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("");
+    let item_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if matches!(role, "system" | "developer") {
+        return Some(SkipReason::RoleProtected);
+    }
+    if role == "tool" || matches!(item_type, "function_call_output") {
+        return Some(SkipReason::ToolResultBlock);
+    }
+    if matches!(item_type, "function_call") {
+        return Some(SkipReason::ToolSchemaOrCall);
+    }
+    if !matches!(role, "user" | "assistant") {
+        return Some(SkipReason::RoleProtected);
+    }
+    if item
+        .get("tool_calls")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+        || item.get("function_call").is_some()
+    {
+        return Some(SkipReason::ToolSchemaOrCall);
+    }
+    None
+}
+
+fn process_messages_deterministic(
     root: &mut Value,
     array_key: &str,
-    mode: BabelTeleMode,
+    apply_mutation: bool,
     cache_ctx: &CacheKeyContext<'_>,
     cache: &BabelTeleCache,
     stats: &mut StatsAcc,
-) -> (UserLanguage, Option<usize>, bool) {
+) -> (UserLanguage, Option<usize>, Option<usize>, bool) {
     let system_has_cache = root
         .get("system")
         .and_then(|v| v.as_array())
@@ -383,74 +990,40 @@ fn process_messages_array(
                 .any(|b| b.get("cache_control").is_some_and(|c| !c.is_null()))
         });
     let Some(items) = root.get_mut(array_key).and_then(|v| v.as_array_mut()) else {
-        return (UserLanguage::ZhCn, None, system_has_cache);
+        return (UserLanguage::ZhCn, None, None, system_has_cache);
     };
 
-    let latest_user_idx = items
-        .iter()
-        .rposition(|item| item.get("role").and_then(|r| r.as_str()) == Some("user"));
+    let (user_language, latest_role_user_idx, latest_plain_user_idx, cache_until, _) = {
+        let ro_root = Value::Null;
+        scan_array_boundaries(&ro_root, items)
+    };
 
-    let user_language = latest_user_idx
-        .map(|idx| detect_user_language(&extract_plain_text_from_message(&items[idx])))
-        .unwrap_or(UserLanguage::ZhCn);
-
-    // Prompt Cache boundary: highest message index carrying `cache_control` (plus system cache_control).
-    let cache_until = items.iter().rposition(value_has_cache_control);
-
-    let apply_mutation = matches!(mode, BabelTeleMode::Direct | BabelTeleMode::Decoder);
     let mut seen_compiled: BTreeSet<String> = BTreeSet::new();
-
     for (idx, item) in items.iter_mut().enumerate() {
-        let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("");
-        let item_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
-
-        if Some(idx) == latest_user_idx {
-            stats.record_skip(SkipReason::LatestUserTurn);
-            continue;
-        }
-        if let Some(bound) = cache_until
-            && idx <= bound
-        {
-            stats.record_skip(SkipReason::CacheBoundary);
-            continue;
-        }
-        if matches!(role, "system" | "developer") {
-            stats.record_skip(SkipReason::RoleProtected);
-            continue;
-        }
-        if role == "tool" || matches!(item_type, "function_call_output") {
-            stats.record_skip(SkipReason::ToolResultBlock);
-            continue;
-        }
-        if matches!(item_type, "function_call") {
-            stats.record_skip(SkipReason::ToolSchemaOrCall);
-            continue;
-        }
-        if !matches!(role, "user" | "assistant") {
-            stats.record_skip(SkipReason::RoleProtected);
-            continue;
-        }
-        if item
-            .get("tool_calls")
-            .and_then(|v| v.as_array())
-            .is_some_and(|a| !a.is_empty())
-            || item.get("function_call").is_some()
-        {
-            stats.record_skip(SkipReason::ToolSchemaOrCall);
+        if let Some(reason) = check_pre_segment_skip(
+            idx,
+            item,
+            latest_role_user_idx,
+            latest_plain_user_idx,
+            cache_until,
+        ) {
+            stats.record_skip(reason);
             continue;
         }
 
-        // Process `content`: string or array of typed blocks.
         match item.get_mut("content") {
             Some(Value::String(text)) => {
                 if let Some(new_text) =
                     compile_with_cache(text, cache_ctx, cache, stats, &mut seen_compiled)
-                    && apply_mutation
                 {
-                    *text = new_text;
+                    stats.compressed_item_indices.insert(idx);
+                    if apply_mutation {
+                        *text = new_text;
+                    }
                 }
             }
             Some(Value::Array(blocks)) => {
+                let mut item_had_compressed = false;
                 for block in blocks.iter_mut() {
                     if block.get("cache_control").is_some_and(|v| !v.is_null()) {
                         stats.record_skip(SkipReason::CacheBoundary);
@@ -467,9 +1040,11 @@ fn process_messages_array(
                                     stats,
                                     &mut seen_compiled,
                                 )
-                                && apply_mutation
                             {
-                                *text = new_text;
+                                item_had_compressed = true;
+                                if apply_mutation {
+                                    *text = new_text;
+                                }
                             }
                         }
                         "tool_use" | "server_tool_use" => {
@@ -486,12 +1061,185 @@ fn process_messages_array(
                         }
                     }
                 }
+                if item_had_compressed {
+                    stats.compressed_item_indices.insert(idx);
+                }
             }
             _ => {}
         }
     }
 
-    (user_language, cache_until, system_has_cache)
+    (
+        user_language,
+        latest_role_user_idx,
+        cache_until,
+        system_has_cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_messages_llm(
+    adapter: AdapterKind,
+    root: &mut Value,
+    array_key: &str,
+    apply_mutation: bool,
+    compressor_model: &str,
+    reader_compat: &str,
+    min_segment_tokens: u64,
+    price: Option<(f64, f64)>,
+    cache: &BabelTeleCache,
+    compressor: Option<&dyn CompressorTransport>,
+    stats: &mut StatsAcc,
+) -> (UserLanguage, Option<usize>, Option<usize>, bool) {
+    let system_has_cache = root
+        .get("system")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|b| b.get("cache_control").is_some_and(|c| !c.is_null()))
+        });
+    let Some(items) = root.get_mut(array_key).and_then(|v| v.as_array_mut()) else {
+        return (UserLanguage::ZhCn, None, None, system_has_cache);
+    };
+
+    let (user_language, latest_role_user_idx, latest_plain_user_idx, cache_until, _) = {
+        let ro_root = Value::Null;
+        scan_array_boundaries(&ro_root, items)
+    };
+
+    let mut seen_compiled: BTreeSet<String> = BTreeSet::new();
+    for (idx, item) in items.iter_mut().enumerate() {
+        if let Some(reason) = check_pre_segment_skip(
+            idx,
+            item,
+            latest_role_user_idx,
+            latest_plain_user_idx,
+            cache_until,
+        ) {
+            stats.record_skip(reason);
+            continue;
+        }
+
+        match item.get_mut("content") {
+            Some(Value::String(text)) => {
+                if let Some(new_text) = compile_with_llm(
+                    text,
+                    adapter,
+                    compressor_model,
+                    reader_compat,
+                    min_segment_tokens,
+                    price,
+                    cache,
+                    compressor,
+                    stats,
+                    &mut seen_compiled,
+                )
+                .await
+                {
+                    stats.compressed_item_indices.insert(idx);
+                    if apply_mutation {
+                        *text = new_text;
+                    }
+                }
+            }
+            Some(Value::Array(blocks)) => {
+                let mut item_had_compressed = false;
+                for block in blocks.iter_mut() {
+                    if block.get("cache_control").is_some_and(|v| !v.is_null()) {
+                        stats.record_skip(SkipReason::CacheBoundary);
+                        continue;
+                    }
+                    let btype = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    match btype {
+                        "text" | "input_text" | "output_text" => {
+                            if let Some(Value::String(text)) = block.get_mut("text")
+                                && let Some(new_text) = compile_with_llm(
+                                    text,
+                                    adapter,
+                                    compressor_model,
+                                    reader_compat,
+                                    min_segment_tokens,
+                                    price,
+                                    cache,
+                                    compressor,
+                                    stats,
+                                    &mut seen_compiled,
+                                )
+                                .await
+                            {
+                                item_had_compressed = true;
+                                if apply_mutation {
+                                    *text = new_text;
+                                }
+                            }
+                        }
+                        "tool_use" | "server_tool_use" => {
+                            stats.record_skip(SkipReason::ToolSchemaOrCall);
+                        }
+                        "tool_result" => {
+                            stats.record_skip(SkipReason::ToolResultBlock);
+                        }
+                        "thinking" | "redacted_thinking" => {
+                            stats.record_skip(SkipReason::ThinkingProtected);
+                        }
+                        _ => {
+                            stats.record_skip(SkipReason::NonTextContent);
+                        }
+                    }
+                }
+                if item_had_compressed {
+                    stats.compressed_item_indices.insert(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (
+        user_language,
+        latest_role_user_idx,
+        cache_until,
+        system_has_cache,
+    )
+}
+
+fn absorb_compile_result(
+    result: super::compiler::CompileResult,
+    stats: &mut StatsAcc,
+    seen_compiled: &mut BTreeSet<String>,
+) -> Option<String> {
+    stats.original_tokens = stats.original_tokens.saturating_add(result.original_tokens);
+    stats.anchors_total = stats
+        .anchors_total
+        .saturating_add(result.audit.total_anchors);
+    stats.anchors_preserved = stats
+        .anchors_preserved
+        .saturating_add(result.audit.preserved_anchors);
+
+    match result.outcome {
+        CompileOutcome::Compressed => {
+            stats.compressed_segments = stats.compressed_segments.saturating_add(1);
+            let final_text = if !seen_compiled.insert(result.text.clone()) {
+                "#BT [dup_prev_ctx]".to_string()
+            } else {
+                result.text
+            };
+            let final_tokens = estimate_tokens(&final_text);
+            stats.compressed_tokens = stats.compressed_tokens.saturating_add(final_tokens);
+            Some(final_text)
+        }
+        CompileOutcome::FallbackHardAnchor => {
+            stats.compressed_tokens = stats.compressed_tokens.saturating_add(result.output_tokens);
+            stats.anchor_fallback_count = stats.anchor_fallback_count.saturating_add(1);
+            stats.record_skip(SkipReason::HardAnchorFailed);
+            None
+        }
+        CompileOutcome::Skipped(reason) => {
+            stats.compressed_tokens = stats.compressed_tokens.saturating_add(result.output_tokens);
+            stats.record_skip(reason);
+            None
+        }
+    }
 }
 
 fn compile_with_cache(
@@ -512,110 +1260,196 @@ fn compile_with_cache(
         compiled
     };
 
-    stats.original_tokens = stats.original_tokens.saturating_add(result.original_tokens);
-    stats.anchors_total = stats.anchors_total.saturating_add(result.audit.total_anchors);
-    stats.anchors_preserved = stats
-        .anchors_preserved
-        .saturating_add(result.audit.preserved_anchors);
+    absorb_compile_result(result, stats, seen_compiled)
+}
 
-    match result.outcome {
-        CompileOutcome::Compressed => {
-            stats.compressed_segments = stats.compressed_segments.saturating_add(1);
-            // If an identical compiled shorthand segment already appeared earlier in this
-            // conversation, fold this duplicate recap turn while saving additional tokens.
-            let final_text = if !seen_compiled.insert(result.text.clone()) {
-                "#BT [dup_prev_ctx]".to_string()
-            } else {
-                result.text
-            };
-            let final_tokens = super::compiler::estimate_tokens(&final_text);
-            stats.compressed_tokens = stats.compressed_tokens.saturating_add(final_tokens);
-            Some(final_text)
+#[allow(clippy::too_many_arguments)]
+async fn compile_with_llm(
+    text: &str,
+    adapter: AdapterKind,
+    compressor_model: &str,
+    reader_compat: &str,
+    min_segment_tokens: u64,
+    price: Option<(f64, f64)>,
+    cache: &BabelTeleCache,
+    compressor: Option<&dyn CompressorTransport>,
+    stats: &mut StatsAcc,
+    seen_compiled: &mut BTreeSet<String>,
+) -> Option<String> {
+    let Some(transport) = compressor else {
+        let orig = estimate_tokens(text);
+        stats.original_tokens = stats.original_tokens.saturating_add(orig);
+        stats.compressed_tokens = stats.compressed_tokens.saturating_add(orig);
+        stats.record_skip(SkipReason::CompressorFailed);
+        return None;
+    };
+
+    let outcome = llm_compile_segment(
+        text,
+        adapter,
+        compressor_model,
+        reader_compat,
+        min_segment_tokens,
+        cache,
+        transport,
+    )
+    .await;
+    stats.record_llm_outcome(&outcome, price);
+    absorb_compile_result(outcome.compile, stats, seen_compiled)
+}
+
+fn prepend_note_into_user_item(item: &mut Value, note: &str) -> bool {
+    match item.get_mut("content") {
+        Some(Value::String(s)) => {
+            *s = format!("{note}\n\n{s}");
+            true
         }
-        CompileOutcome::FallbackHardAnchor => {
-            stats.compressed_tokens = stats.compressed_tokens.saturating_add(result.output_tokens);
-            stats.anchor_fallback_count = stats.anchor_fallback_count.saturating_add(1);
-            stats.record_skip(SkipReason::HardAnchorFailed);
-            None
+        Some(Value::Array(arr)) => {
+            for block in arr.iter_mut() {
+                if block.get("cache_control").is_some_and(|v| !v.is_null()) {
+                    continue;
+                }
+                if matches!(
+                    block.get("type").and_then(|t| t.as_str()),
+                    Some("text" | "input_text")
+                ) && let Some(Value::String(s)) = block.get_mut("text")
+                {
+                    *s = format!("{note}\n\n{s}");
+                    return true;
+                }
+            }
+            false
         }
-        CompileOutcome::Skipped(reason) => {
-            stats.compressed_tokens = stats.compressed_tokens.saturating_add(result.output_tokens);
-            stats.record_skip(reason);
-            None
-        }
+        _ => false,
     }
 }
 
+fn find_openai_safe_note_index(
+    items: &[Value],
+    search_start: usize,
+    is_responses: bool,
+) -> Option<usize> {
+    let mut idx = search_start;
+    while idx < items.len() {
+        let item = &items[idx];
+        let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        let item_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if role == "tool"
+            || matches!(
+                item_type,
+                "function_call"
+                    | "function_call_output"
+                    | "tool_call"
+                    | "tool_result"
+                    | "reasoning"
+            )
+            || matches!(role, "system" | "developer")
+        {
+            idx += 1;
+            continue;
+        }
+        if role == "assistant" {
+            idx += 1;
+            while idx < items.len() {
+                let next = &items[idx];
+                let next_role = next.get("role").and_then(|r| r.as_str()).unwrap_or("");
+                let next_type = next.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                let is_tool_reply = next_role == "tool"
+                    || (is_responses
+                        && matches!(next_type, "function_call" | "function_call_output"));
+                if is_tool_reply {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if role == "user" && !value_has_cache_control(item) {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Insert BabelTele protocol instructions ONLY into a protocol-legal, semantically safe location.
+///
+/// Never modifies `tool` / `tool_result`, `tool_use` args, `thinking` / `signature`, original
+/// `system` / `developer` prompts (arrays stay unedited; standalone note items are inserted in OpenAI),
+/// Prompt Cache prefixes (`system` with `cache_control` or `messages[0..=cache_until]`), `assistant`
+/// turns, or the latest user message's original text. Returns `false` if no safe slot exists.
 fn inject_protocol_note(
     adapter: AdapterKind,
     root: &mut Value,
     note: &str,
     cache_until: Option<usize>,
-) {
-    // When messages[0..=bound] is covered by a Prompt Cache breakpoint, never mutate `system` /
-    // `instructions` ahead of `messages[0..=bound]` — insert the protocol note right after `bound`
-    // so the entire cached prefix (`tools` + `system` + `messages[0..=bound]`) stays byte-identical.
-    if let Some(bound) = cache_until {
-        let key = match adapter {
-            AdapterKind::AnthropicMessages | AdapterKind::OpenAiChat => "messages",
-            AdapterKind::OpenAiResponses => "input",
-        };
-        if let Some(items) = root.get_mut(key).and_then(|v| v.as_array_mut())
-            && bound + 1 < items.len()
-            && let Some(msg) = items.get_mut(bound + 1)
-        {
-            match msg.get_mut("content") {
-                Some(Value::String(s)) => {
-                    *s = format!("{note}\n\n{s}");
-                    return;
-                }
-                Some(Value::Array(arr)) => {
-                    for block in arr.iter_mut() {
-                        if matches!(
-                            block.get("type").and_then(|t| t.as_str()),
-                            Some("text" | "input_text" | "output_text")
-                        ) && let Some(Value::String(s)) = block.get_mut("text")
-                        {
-                            *s = format!("{note}\n\n{s}");
-                            return;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        return;
-    }
+    system_has_cache: bool,
+    latest_user_idx: Option<usize>,
+    compressed_item_indices: &BTreeSet<usize>,
+) -> bool {
+    let has_cache_boundary = cache_until.is_some() || system_has_cache;
 
     match adapter {
         AdapterKind::AnthropicMessages => {
-            let Some(obj) = root.as_object_mut() else {
-                return;
-            };
-            match obj.get_mut("system") {
-                Some(Value::Array(arr)) => {
-                    // Append AFTER existing system blocks so any `cache_control` prefix stays valid.
-                    arr.push(serde_json::json!({
-                        "type": "text",
-                        "text": note
-                    }));
-                }
-                Some(Value::String(s)) => {
-                    if s.is_empty() {
-                        *s = note.to_string();
-                    } else {
-                        s.push_str("\n\n");
-                        s.push_str(note);
+            if !has_cache_boundary {
+                let Some(obj) = root.as_object_mut() else {
+                    return false;
+                };
+                match obj.get_mut("system") {
+                    Some(Value::Array(arr)) => {
+                        arr.push(serde_json::json!({
+                            "type": "text",
+                            "text": note
+                        }));
+                        return true;
                     }
-                }
-                _ => {
-                    obj.insert("system".to_string(), Value::String(note.to_string()));
+                    Some(Value::String(s)) => {
+                        if s.is_empty() {
+                            *s = note.to_string();
+                        } else {
+                            s.push_str("\n\n");
+                            s.push_str(note);
+                        }
+                        return true;
+                    }
+                    None | Some(Value::Null) => {
+                        obj.insert("system".to_string(), Value::String(note.to_string()));
+                        return true;
+                    }
+                    _ => return false,
                 }
             }
+
+            let search_start = cache_until.map_or(0, |b| b + 1);
+            let Some(items) = root.get_mut("messages").and_then(|v| v.as_array_mut()) else {
+                return false;
+            };
+            for (idx, item) in items.iter_mut().enumerate().skip(search_start) {
+                if Some(idx) == latest_user_idx {
+                    continue;
+                }
+                if !compressed_item_indices.contains(&idx) {
+                    continue;
+                }
+                if item.get("role").and_then(|r| r.as_str()) != Some("user") {
+                    continue;
+                }
+                if item_contains_tool_or_thinking_or_cached(item) {
+                    continue;
+                }
+                if prepend_note_into_user_item(item, note) {
+                    return true;
+                }
+            }
+            false
         }
         AdapterKind::OpenAiChat => {
-            if let Some(messages) = root.get_mut("messages").and_then(|v| v.as_array_mut()) {
-                let insert_at = messages
+            let Some(messages) = root.get_mut("messages").and_then(|v| v.as_array_mut()) else {
+                return false;
+            };
+            let insert_at = if !has_cache_boundary {
+                let first_non_sys = messages
                     .iter()
                     .position(|m| {
                         !matches!(
@@ -624,27 +1458,48 @@ fn inject_protocol_note(
                         )
                     })
                     .unwrap_or(messages.len());
-                messages.insert(
-                    insert_at,
-                    serde_json::json!({
-                        "role": "system",
-                        "content": note
-                    }),
-                );
-            }
+                if first_non_sys >= messages.len()
+                    || messages[first_non_sys].get("role").and_then(|r| r.as_str()) == Some("tool")
+                {
+                    return false;
+                }
+                first_non_sys
+            } else {
+                let search_start = cache_until.map_or(0, |b| b + 1);
+                let Some(pos) = find_openai_safe_note_index(messages, search_start, false) else {
+                    return false;
+                };
+                pos
+            };
+            messages.insert(
+                insert_at,
+                serde_json::json!({
+                    "role": "system",
+                    "content": note
+                }),
+            );
+            true
         }
         AdapterKind::OpenAiResponses => {
-            if let Some(obj) = root.as_object_mut() {
-                match obj.get_mut("instructions") {
-                    Some(Value::String(s)) if !s.is_empty() => {
-                        s.push_str("\n\n");
-                        s.push_str(note);
-                    }
-                    _ => {
-                        obj.insert("instructions".to_string(), Value::String(note.to_string()));
-                    }
-                }
-            }
+            let Some(items) = root.get_mut("input").and_then(|v| v.as_array_mut()) else {
+                return false;
+            };
+            let search_start = if has_cache_boundary {
+                cache_until.map_or(0, |b| b + 1)
+            } else {
+                0
+            };
+            let Some(insert_at) = find_openai_safe_note_index(items, search_start, true) else {
+                return false;
+            };
+            items.insert(
+                insert_at,
+                serde_json::json!({
+                    "role": "developer",
+                    "content": note
+                }),
+            );
+            true
         }
     }
 }
@@ -707,7 +1562,13 @@ pub async fn process_mode_b_json_response(
         }
     };
 
-    apply_decoder_success_metrics(&mut metrics, &resp.usage, resp.duration_ms, price);
+    apply_decoder_success_metrics(
+        &mut metrics,
+        &resp.usage,
+        resp.duration_ms,
+        &resp.reasoning_status,
+        price,
+    );
     ModeBResponseOutcome::Decoded {
         body: out_bytes,
         metrics,
@@ -818,25 +1679,21 @@ fn apply_decoder_success_metrics(
     metrics: &mut BabelTeleMetrics,
     decoder_usage: &Option<Usage>,
     duration_ms: u64,
+    reasoning_status: &str,
     price: Option<(f64, f64)>,
 ) {
     metrics.effective_mode = "decoder".to_string();
     metrics.decoder_executed = true;
     metrics.decoder_status = "executed".to_string();
     metrics.decoder_reason = None;
+    metrics.decoder_reasoning_status =
+        (!reasoning_status.is_empty()).then(|| reasoning_status.to_string());
     metrics.decoder_duration_ms = Some(duration_ms);
     if let Some(u) = decoder_usage {
         metrics.decoder_tokens_in = Some(u.tokens_in);
         metrics.decoder_tokens_out = Some(u.tokens_out);
         metrics.decoder_usage_quality = Some(u.quality);
-        if let Some((pin, pout)) = price
-            && (pin > 0.0 || pout > 0.0)
-        {
-            let non_cached = u.tokens_in.saturating_sub(u.cached) as f64;
-            let cost = (non_cached * pin + (u.cached as f64) * pin * 0.1 + (u.tokens_out as f64) * pout)
-                / 1_000_000.0;
-            metrics.decoder_cost_estimate = Some(cost);
-        }
+        metrics.decoder_cost_estimate = compute_usage_cost(u, price);
     }
 }
 
@@ -933,9 +1790,7 @@ fn write_json_assistant_text(adapter: AdapterKind, root: &mut Value, decoded: &s
             let mut updated = false;
             blocks.retain_mut(|b| {
                 if b.get("type").and_then(|v| v.as_str()) == Some("text") {
-                    if !updated
-                        && let Some(obj) = b.as_object_mut()
-                    {
+                    if !updated && let Some(obj) = b.as_object_mut() {
                         obj.insert("text".to_string(), Value::String(decoded.to_string()));
                         updated = true;
                         return true;
@@ -965,7 +1820,10 @@ fn write_json_assistant_text(adapter: AdapterKind, root: &mut Value, decoded: &s
             if let Some(obj) = root.as_object_mut()
                 && obj.contains_key("output_text")
             {
-                obj.insert("output_text".to_string(), Value::String(decoded.to_string()));
+                obj.insert(
+                    "output_text".to_string(),
+                    Value::String(decoded.to_string()),
+                );
                 updated = true;
             }
             if let Some(items) = root.get_mut("output").and_then(|v| v.as_array_mut()) {
@@ -977,10 +1835,7 @@ fn write_json_assistant_text(adapter: AdapterKind, root: &mut Value, decoded: &s
                             if part.get("type").and_then(|v| v.as_str()) == Some("output_text")
                                 && let Some(pobj) = part.as_object_mut()
                             {
-                                pobj.insert(
-                                    "text".to_string(),
-                                    Value::String(decoded.to_string()),
-                                );
+                                pobj.insert("text".to_string(), Value::String(decoded.to_string()));
                                 return true;
                             }
                         }
@@ -1229,7 +2084,13 @@ async fn decode_anthropic_sse(
         r#"{"type":"message_stop"}"#,
     ));
 
-    apply_decoder_success_metrics(&mut metrics, &resp.usage, resp.duration_ms, price);
+    apply_decoder_success_metrics(
+        &mut metrics,
+        &resp.usage,
+        resp.duration_ms,
+        &resp.reasoning_status,
+        price,
+    );
     ModeBResponseOutcome::Decoded {
         body: out.into_bytes(),
         metrics,
@@ -1371,7 +2232,13 @@ async fn decode_openai_chat_sse(
     }
     out.push_str(&format_sse_event(None, "[DONE]"));
 
-    apply_decoder_success_metrics(&mut metrics, &resp.usage, resp.duration_ms, price);
+    apply_decoder_success_metrics(
+        &mut metrics,
+        &resp.usage,
+        resp.duration_ms,
+        &resp.reasoning_status,
+        price,
+    );
     ModeBResponseOutcome::Decoded {
         body: out.into_bytes(),
         metrics,
@@ -1408,7 +2275,12 @@ async fn decode_openai_responses_sse(
                     .and_then(|v| v.as_str())
                     != Some("message")
                 {
-                    return skip_response(raw_bytes, metrics, main_usage, "tool_use_or_complex_sse");
+                    return skip_response(
+                        raw_bytes,
+                        metrics,
+                        main_usage,
+                        "tool_use_or_complex_sse",
+                    );
                 }
             }
             Some("response.output_text.delta") => {
@@ -1553,7 +2425,13 @@ async fn decode_openai_responses_sse(
         &completed.to_string(),
     ));
 
-    apply_decoder_success_metrics(&mut metrics, &resp.usage, resp.duration_ms, price);
+    apply_decoder_success_metrics(
+        &mut metrics,
+        &resp.usage,
+        resp.duration_ms,
+        &resp.reasoning_status,
+        price,
+    );
     ModeBResponseOutcome::Decoded {
         body: out.into_bytes(),
         metrics,
@@ -1565,7 +2443,9 @@ async fn decode_openai_responses_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::babeltele::compressor::MockCompressorTransport;
     use crate::babeltele::decoder::MockDecoderTransport;
+    use qioqio_contract::BabelTeleOptions;
 
     fn sample_anthropic_request(with_cache_control: bool) -> Vec<u8> {
         let mut msg0 = serde_json::json!({
@@ -1633,16 +2513,39 @@ mod tests {
             None,
             &cache,
         );
-        assert!(obs.modified_body.is_none(), "OBSERVE must not mutate request");
+        assert!(
+            obs.modified_body.is_none(),
+            "OBSERVE must not mutate request"
+        );
         assert_eq!(obs.metrics.effective_mode, "observe");
         assert!(!obs.metrics.compressed);
         assert!(obs.metrics.compressed_segments >= 3);
         assert!(obs.metrics.saved_ratio > 0.0);
-        assert!(obs.metrics.skip_reasons.contains(&"latest_user_turn".to_string()));
-        assert!(obs.metrics.skip_reasons.contains(&"role_protected".to_string()));
-        assert!(obs.metrics.skip_reasons.contains(&"tool_schema_or_call".to_string()));
-        assert!(obs.metrics.skip_reasons.contains(&"tool_result_block".to_string()));
-        assert!(obs.metrics.skip_reasons.contains(&"thinking_protected".to_string()));
+        assert!(
+            obs.metrics
+                .skip_reasons
+                .contains(&"latest_user_turn".to_string())
+        );
+        assert!(
+            obs.metrics
+                .skip_reasons
+                .contains(&"role_protected".to_string())
+        );
+        assert!(
+            obs.metrics
+                .skip_reasons
+                .contains(&"tool_schema_or_call".to_string())
+        );
+        assert!(
+            obs.metrics
+                .skip_reasons
+                .contains(&"tool_result_block".to_string())
+        );
+        assert!(
+            obs.metrics
+                .skip_reasons
+                .contains(&"thinking_protected".to_string())
+        );
     }
 
     #[test]
@@ -1672,40 +2575,156 @@ mod tests {
             // Tools untouched.
             assert_eq!(out["tools"], original_json["tools"]);
             // Thinking + signature untouched.
-            assert_eq!(out["messages"][1]["content"][0], original_json["messages"][1]["content"][0]);
+            assert_eq!(
+                out["messages"][1]["content"][0],
+                original_json["messages"][1]["content"][0]
+            );
             // Tool use + tool result untouched.
-            assert_eq!(out["messages"][1]["content"][2], original_json["messages"][1]["content"][2]);
-            assert_eq!(out["messages"][2]["content"][0], original_json["messages"][2]["content"][0]);
+            assert_eq!(
+                out["messages"][1]["content"][2],
+                original_json["messages"][1]["content"][2]
+            );
+            assert_eq!(
+                out["messages"][2]["content"][0],
+                original_json["messages"][2]["content"][0]
+            );
             // Latest user message untouched.
             assert_eq!(out["messages"][3], original_json["messages"][3]);
             // Historical prose compressed with #BT.
-            assert!(out["messages"][0]["content"].as_str().unwrap().starts_with("#BT "));
-            assert!(out["messages"][1]["content"][1]["text"].as_str().unwrap().starts_with("#BT "));
-            assert!(out["messages"][2]["content"][1]["text"].as_str().unwrap().starts_with("#BT "));
+            assert!(
+                out["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("#BT ")
+            );
+            assert!(
+                out["messages"][1]["content"][1]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("#BT ")
+            );
+            assert!(
+                out["messages"][2]["content"][1]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("#BT ")
+            );
         }
     }
 
     #[test]
     fn prompt_cache_boundary_protects_prefix_verbatim() {
         let cache = BabelTeleCache::default();
-        let raw = sample_anthropic_request(true);
-        let original: Value = serde_json::from_slice(&raw).unwrap();
-
-        let res = optimize_request(
+        // Part A: When cache_control is followed ONLY by assistant(thinking+tool_use) + user(tool_result) + latest_user
+        // (even with ample prose to compress), there is NO protocol-safe slot after the cache boundary -> MUST roll back.
+        let unsafe_raw = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-4",
+            "max_tokens": 1024,
+            "system": "System instructions stay intact.",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "cached turn",
+                    "cache_control": {"type": "ephemeral"}
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "private cot", "signature": "sig-1"},
+                        {"type": "text", "text": "你好，麻烦帮我确认一下：我们前面讨论并确认了 HTTP 重试策略，只有 GET、HEAD、OPTIONS 可以重试，POST、PUT、PATCH、DELETE 不允许重试。默认指数退避从 500ms 开始，最大退避时间为 30 秒，绝对不要引入任何第三方依赖库，非常感谢！"},
+                        {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "Cargo.toml"}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "status=429"}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": "请实现 should_retry 与 retry_delay_ms。"
+                }
+            ]
+        }))
+        .unwrap();
+        let skipped = optimize_request(
             AdapterKind::AnthropicMessages,
             BabelTeleMode::Direct,
-            &raw,
+            &unsafe_raw,
             "claude-sonnet-4",
             None,
             &cache,
         );
+        assert!(
+            skipped.modified_body.is_none(),
+            "must skip instead of injecting note into assistant or tool_result turn"
+        );
+        assert!(!skipped.metrics.compressed);
+        assert_eq!(skipped.metrics.effective_mode, "skipped");
+        assert!(
+            skipped
+                .metrics
+                .skip_reasons
+                .contains(&"no_safe_note_slot".to_string()),
+            "{:?}",
+            skipped.metrics
+        );
+
+        // Part B: When cache_control is followed by a clean compressible historical user turn before latest_user
+        // with net savings > 0, system + messages[0..=bound] stay byte-identical and only post-cache user compresses.
+        let safe_raw = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-4",
+            "max_tokens": 1024,
+            "system": [
+                {"type": "text", "text": "Immutable system rule.", "cache_control": {"type": "ephemeral"}}
+            ],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "你好请问一下，这条历史在缓存断点之前，请保持完全一致。"
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "缓存断点消息，请保持字节完全一致。", "cache_control": {"type": "ephemeral"}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": "你好，麻烦帮我确认一下：我们前面讨论并确认了在缓存断点之后的这条历史消息允许压缩；只有 GET、HEAD、OPTIONS 可以重试，POST、PUT、PATCH、DELETE 不允许重试，默认指数退避从 500ms 开始，最大退避时间为 30 秒，绝对不要引入任何第三方依赖库，非常感谢！"
+                },
+                {
+                    "role": "user",
+                    "content": "请总结下一步。"
+                }
+            ]
+        }))
+        .unwrap();
+        let original: Value = serde_json::from_slice(&safe_raw).unwrap();
+
+        let res = optimize_request(
+            AdapterKind::AnthropicMessages,
+            BabelTeleMode::Direct,
+            &safe_raw,
+            "claude-sonnet-4",
+            None,
+            &cache,
+        );
+        assert!(res.metrics.compressed, "{:?}", res.metrics);
         let out: Value = serde_json::from_slice(&res.modified_body.unwrap()).unwrap();
-        // System & Message 0 (at cache_control boundary) -> MUST remain byte-identical!
         assert_eq!(out["system"], original["system"]);
         assert_eq!(out["messages"][0], original["messages"][0]);
-        assert!(res.metrics.skip_reasons.contains(&"cache_boundary".to_string()));
-        // Later messages after cache boundary are still compressed.
-        assert!(out["messages"][1]["content"][1]["text"].as_str().unwrap().contains("#BT "));
+        assert_eq!(out["messages"][1], original["messages"][1]);
+        assert_eq!(out["messages"][3], original["messages"][3]);
+        assert!(
+            res.metrics
+                .skip_reasons
+                .contains(&"cache_boundary".to_string())
+        );
+        let after_bound = out["messages"][2]["content"].as_str().unwrap();
+        assert!(after_bound.contains("#BT "));
+        assert!(after_bound.contains("@out=zh-CN"));
     }
 
     #[tokio::test]
@@ -1765,6 +2784,10 @@ mod tests {
         assert!(metrics.decoder_executed);
         assert_eq!(metrics.decoder_tokens_in, Some(50));
         assert_eq!(metrics.decoder_tokens_out, Some(25));
+        assert_eq!(
+            metrics.decoder_reasoning_status.as_deref(),
+            Some("disabled_param")
+        );
 
         // 2. Tool use response must skip Decoder completely.
         let tool_resp = serde_json::to_vec(&serde_json::json!({
@@ -1882,5 +2905,442 @@ mod tests {
         )
         .await;
         assert!(matches!(failed, ModeBResponseOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn mode_b_skips_cleanly_when_zero_input_compression_even_without_cache_boundary() {
+        let cache = BabelTeleCache::default();
+        // Single-turn request (only latest user turn, NO cache_control, 0 compressible historical turns).
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-4",
+            "max_tokens": 512,
+            "stream": true,
+            "system": "Original system instruction.",
+            "messages": [
+                {"role": "user", "content": "请实现一个 Rust HTTP 重试策略函数。"}
+            ]
+        }))
+        .unwrap();
+
+        let res = optimize_request(
+            AdapterKind::AnthropicMessages,
+            BabelTeleMode::Decoder,
+            &raw,
+            "claude-sonnet-4",
+            None,
+            &cache,
+        );
+        assert!(
+            res.modified_body.is_none(),
+            "Mode B must NOT inject instructions or mutate request when no compression happened"
+        );
+        assert!(
+            !res.decoder_eligible,
+            "Mode B must NOT buffer SSE when 0 segments compressed"
+        );
+        assert!(!res.metrics.compressed);
+        assert_eq!(res.metrics.effective_mode, "skipped");
+        assert_eq!(res.metrics.decoder_status, "skipped");
+        assert_eq!(
+            res.metrics.decoder_reason.as_deref(),
+            Some("no_effective_compression")
+        );
+    }
+
+    #[test]
+    fn mode_a_and_b_skip_when_protocol_note_exceeds_raw_savings() {
+        let cache = BabelTeleCache::default();
+        // Short historical turn saves ~15 tokens < ~40 token protocol note -> net_saved <= 0.
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-4",
+            "max_tokens": 256,
+            "system": "Original.",
+            "messages": [
+                {"role": "user", "content": "你好请问一下，绝对不要引入第三方依赖。谢谢！"},
+                {"role": "user", "content": "继续下一步。"}
+            ]
+        }))
+        .unwrap();
+
+        for mode in [BabelTeleMode::Direct, BabelTeleMode::Decoder] {
+            let res = optimize_request(
+                AdapterKind::AnthropicMessages,
+                mode,
+                &raw,
+                "claude-sonnet-4",
+                None,
+                &cache,
+            );
+            assert!(
+                res.modified_body.is_none(),
+                "must roll back edits when note costs more than raw compression saved: {:?}",
+                res.metrics
+            );
+            assert!(!res.decoder_eligible);
+            assert!(!res.metrics.compressed);
+            assert!(res.metrics.net_estimated_saved_tokens <= 0);
+            assert!(
+                res.metrics
+                    .skip_reasons
+                    .contains(&"insufficient_net_savings".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn post_cache_injection_respects_assistant_tool_and_user_across_all_three_adapters() {
+        let cache = BabelTeleCache::default();
+        let verbose_hist = "你好，麻烦帮我确认一下：我们前面讨论并确认了 HTTP 重试策略，只有 GET、HEAD、OPTIONS 可以重试，POST、PUT、PATCH、DELETE 不允许重试，默认指数退避从 500ms 开始，最大退避时间为 30 秒，绝对不要引入任何第三方依赖库，非常感谢！";
+
+        // 1. Anthropic: cache boundary followed ONLY by assistant + latest user -> skips (NoSafeNoteSlot)
+        let anth_asst_only = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-4",
+            "system": [{"type": "text", "text": "Orig sys", "cache_control": {"type": "ephemeral"}}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "cached", "cache_control": {"type": "ephemeral"}}]},
+                {"role": "assistant", "content": verbose_hist},
+                {"role": "user", "content": "请总结"}
+            ]
+        }))
+        .unwrap();
+        let res = optimize_request(
+            AdapterKind::AnthropicMessages,
+            BabelTeleMode::Direct,
+            &anth_asst_only,
+            "claude-sonnet-4",
+            None,
+            &cache,
+        );
+        assert!(res.modified_body.is_none());
+        assert!(
+            res.metrics
+                .skip_reasons
+                .contains(&"no_safe_note_slot".to_string())
+        );
+
+        // 2. Anthropic: cache boundary followed by tool_result + latest user -> skips without mutating tool_result
+        let anth_tool_only = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-4",
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {"p": "a"}, "cache_control": {"type": "ephemeral"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": verbose_hist}]},
+                {"role": "user", "content": "继续"}
+            ]
+        }))
+        .unwrap();
+        let res_tool = optimize_request(
+            AdapterKind::AnthropicMessages,
+            BabelTeleMode::Direct,
+            &anth_tool_only,
+            "claude-sonnet-4",
+            None,
+            &cache,
+        );
+        assert!(res_tool.modified_body.is_none());
+
+        // 3. OpenAI Chat: cache boundary followed by tool + compressed user + latest user ->
+        // inserts standalone system item AFTER tool and BEFORE user, keeping tool & orig system intact!
+        let oai_chat_tool = serde_json::to_vec(&serde_json::json!({
+            "model": "gpt-4.1",
+            "messages": [
+                {"role": "system", "content": "Original system stays untouched."},
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}], "cache_control": {"type": "ephemeral"}},
+                {"role": "tool", "tool_call_id": "c1", "content": "status=429"},
+                {"role": "user", "content": verbose_hist},
+                {"role": "user", "content": "请继续实现。"}
+            ]
+        }))
+        .unwrap();
+        let orig_chat: Value = serde_json::from_slice(&oai_chat_tool).unwrap();
+        let res_chat = optimize_request(
+            AdapterKind::OpenAiChat,
+            BabelTeleMode::Direct,
+            &oai_chat_tool,
+            "gpt-4.1",
+            None,
+            &cache,
+        );
+        let out_chat: Value = serde_json::from_slice(&res_chat.modified_body.unwrap()).unwrap();
+        assert_eq!(out_chat["messages"][0], orig_chat["messages"][0]);
+        assert_eq!(out_chat["messages"][1], orig_chat["messages"][1]);
+        assert_eq!(out_chat["messages"][2], orig_chat["messages"][2]);
+        assert_eq!(out_chat["messages"][3]["role"], "system");
+        assert!(
+            out_chat["messages"][3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("@out=zh-CN")
+        );
+        assert!(
+            out_chat["messages"][4]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("#BT ")
+        );
+        assert_eq!(out_chat["messages"][5], orig_chat["messages"][4]);
+
+        // 4. OpenAI Chat: cache boundary followed by assistant -> standalone system placed AFTER assistant
+        let oai_chat_asst = serde_json::to_vec(&serde_json::json!({
+            "model": "gpt-4.1",
+            "messages": [
+                {"role": "user", "content": "cached turn", "cache_control": {"type": "ephemeral"}},
+                {"role": "assistant", "content": verbose_hist},
+                {"role": "user", "content": "请总结"}
+            ]
+        }))
+        .unwrap();
+        let res_chat_asst = optimize_request(
+            AdapterKind::OpenAiChat,
+            BabelTeleMode::Direct,
+            &oai_chat_asst,
+            "gpt-4.1",
+            None,
+            &cache,
+        );
+        let out_chat_asst: Value =
+            serde_json::from_slice(&res_chat_asst.modified_body.unwrap()).unwrap();
+        assert_eq!(out_chat_asst["messages"][1]["role"], "assistant");
+        assert!(
+            !out_chat_asst["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("@out=")
+        );
+        assert_eq!(out_chat_asst["messages"][2]["role"], "system");
+        assert_eq!(out_chat_asst["messages"][3]["content"], "请总结");
+
+        // 5. OpenAI Responses: instructions untouched, standalone `developer` item placed after function_call_output
+        let oai_resp = serde_json::to_vec(&serde_json::json!({
+            "model": "gpt-4.1",
+            "instructions": "Keep original developer instructions intact.",
+            "input": [
+                {"type": "function_call", "call_id": "fc1", "name": "read", "arguments": "{}", "cache_control": {"type": "ephemeral"}},
+                {"type": "function_call_output", "call_id": "fc1", "output": "ok"},
+                {"role": "user", "content": verbose_hist},
+                {"role": "user", "content": "给出实现建议"}
+            ]
+        }))
+        .unwrap();
+        let orig_resp: Value = serde_json::from_slice(&oai_resp).unwrap();
+        let res_resp = optimize_request(
+            AdapterKind::OpenAiResponses,
+            BabelTeleMode::Direct,
+            &oai_resp,
+            "gpt-4.1",
+            None,
+            &cache,
+        );
+        let out_resp: Value = serde_json::from_slice(&res_resp.modified_body.unwrap()).unwrap();
+        assert_eq!(out_resp["instructions"], orig_resp["instructions"]);
+        assert_eq!(out_resp["input"][0], orig_resp["input"][0]);
+        assert_eq!(out_resp["input"][1], orig_resp["input"][1]);
+        assert_eq!(out_resp["input"][2]["role"], "developer");
+        assert!(
+            out_resp["input"][2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("@out=zh-CN")
+        );
+        assert!(
+            out_resp["input"][3]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("#BT ")
+        );
+        assert_eq!(out_resp["input"][4], orig_resp["input"][3]);
+    }
+
+    #[tokio::test]
+    async fn llm_compressor_pipeline_caches_handles_fallbacks_and_skips_paid_calls_in_observe() {
+        let cache = BabelTeleCache::default();
+        let opts = BabelTeleOptions {
+            compression_backend: BabelTeleCompressionBackend::Llm,
+            llm_min_segment_tokens: 40,
+            compressor_model: Some("deepseek-v4.1-flash".to_string()),
+            decoder_model: None,
+        };
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-4",
+            "max_tokens": 512,
+            "system": "System instructions stay intact.",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "你好，麻烦帮我确认一下：我们前面讨论并确认了在当前工作区下，只有 GET、HEAD、OPTIONS 可以重试，POST、PUT、PATCH、DELETE 不允许重试。默认指数退避从 500ms 开始，最大退避时间为 30 秒，绝对不要引入任何第三方依赖库。非常感谢！"
+                },
+                {
+                    "role": "user",
+                    "content": "请实现重试策略。"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let mock = MockCompressorTransport::ok(
+            "#BT only:GET|HEAD|OPTIONS=>retry | !ban:POST|PUT|PATCH|DELETE|3rd_party_deps | exp_backoff=500ms<=30s",
+            160,
+            26,
+            95,
+        );
+
+        // 1. OBSERVE must NEVER make paid LLM compressor calls.
+        let obs = optimize_request_with_options(
+            AdapterKind::AnthropicMessages,
+            BabelTeleMode::Observe,
+            &opts,
+            &raw,
+            "claude-sonnet-4",
+            None,
+            Some((1.0, 2.0)),
+            &cache,
+            Some(&mock),
+        )
+        .await;
+        assert_eq!(mock.call_count(), 0);
+        assert!(obs.modified_body.is_none());
+        assert_eq!(obs.metrics.compressor_status, "skipped_observe");
+
+        // 2. Mode A2 (Direct + LLM Compressor): cold call executes once, saves net tokens.
+        let first = optimize_request_with_options(
+            AdapterKind::AnthropicMessages,
+            BabelTeleMode::Direct,
+            &opts,
+            &raw,
+            "claude-sonnet-4",
+            None,
+            Some((1.0, 2.0)),
+            &cache,
+            Some(&mock),
+        )
+        .await;
+        assert_eq!(mock.call_count(), 1);
+        assert!(first.metrics.compressed);
+        assert_eq!(
+            first.metrics.compression_backend,
+            BabelTeleCompressionBackend::Llm
+        );
+        assert!(first.metrics.compressor_executed);
+        assert_eq!(first.metrics.compressor_calls, 1);
+        assert_eq!(first.metrics.compressor_status, "executed");
+        assert_eq!(
+            first.metrics.compressor_reasoning_status.as_deref(),
+            Some("disabled_param")
+        );
+        assert_eq!(first.metrics.compressor_tokens_in, Some(160));
+        assert_eq!(first.metrics.compressor_tokens_out, Some(26));
+        assert!(first.metrics.net_estimated_saved_tokens > 0);
+        assert!(first.metrics.compressor_cost_estimate.unwrap() > 0.0);
+
+        // 3. Repeat identical request hits LRU cache (zero extra compressor calls).
+        let second = optimize_request_with_options(
+            AdapterKind::AnthropicMessages,
+            BabelTeleMode::Direct,
+            &opts,
+            &raw,
+            "claude-sonnet-4",
+            None,
+            Some((1.0, 2.0)),
+            &cache,
+            Some(&mock),
+        )
+        .await;
+        assert_eq!(
+            mock.call_count(),
+            1,
+            "cache hit must avoid duplicate LLM compressor call"
+        );
+        assert!(second.metrics.compressed);
+        assert!(!second.metrics.compressor_executed);
+        assert_eq!(second.metrics.compressor_status, "cache_hit");
+        assert_eq!(second.metrics.cache_hits, 1);
+
+        // 4. Timeout & error fallbacks keep original request untouched.
+        let fresh_cache = BabelTeleCache::default();
+        let timeout_mock = MockCompressorTransport::timeout();
+        let timed_out = optimize_request_with_options(
+            AdapterKind::AnthropicMessages,
+            BabelTeleMode::Decoder,
+            &opts,
+            &raw,
+            "claude-sonnet-4",
+            None,
+            None,
+            &fresh_cache,
+            Some(&timeout_mock),
+        )
+        .await;
+        assert!(timed_out.modified_body.is_none());
+        assert!(!timed_out.decoder_eligible);
+        assert_eq!(timed_out.metrics.compressor_status, "timeout_fallback");
+        assert!(
+            timed_out
+                .metrics
+                .skip_reasons
+                .contains(&"compressor_timeout".to_string())
+        );
+
+        // 5. Hard Anchor fallback (drops 500ms/30s) -> fails closed and keeps original request.
+        let lossy_cache = BabelTeleCache::default();
+        let lossy_mock = MockCompressorTransport::ok("#BT GET retry only", 140, 10, 40);
+        let lossy = optimize_request_with_options(
+            AdapterKind::AnthropicMessages,
+            BabelTeleMode::Direct,
+            &opts,
+            &raw,
+            "claude-sonnet-4",
+            None,
+            None,
+            &lossy_cache,
+            Some(&lossy_mock),
+        )
+        .await;
+        assert!(lossy.modified_body.is_none());
+        assert_eq!(lossy.metrics.compressor_status, "anchor_fallback");
+        assert_eq!(lossy.metrics.anchor_fallback_count, 1);
+    }
+
+    #[tokio::test]
+    async fn mode_b_propagates_honest_decoder_reasoning_status() {
+        let mock = MockDecoderTransport::ok_with_reasoning(
+            "仅允许 GET 重试。",
+            40,
+            12,
+            18,
+            "ignored_still_thinking",
+        );
+        let base_metrics = BabelTeleMetrics {
+            mode: BabelTeleMode::Decoder,
+            effective_mode: "decoder".into(),
+            decoder_status: "pending".into(),
+            ..BabelTeleMetrics::default()
+        };
+        let resp = serde_json::to_vec(&serde_json::json!({
+            "id": "msg_rs",
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "#BT[@out=zh-CN] only:GET=>retry"}],
+            "usage": {"input_tokens": 50, "output_tokens": 10}
+        }))
+        .unwrap();
+
+        let ModeBResponseOutcome::Decoded { metrics, .. } = process_mode_b_json_response(
+            AdapterKind::AnthropicMessages,
+            "deepseek-v4.1-flash",
+            UserLanguage::ZhCn,
+            &resp,
+            base_metrics,
+            Some((1.0, 2.0)),
+            &mock,
+        )
+        .await
+        else {
+            panic!("expected decoded");
+        };
+        assert_eq!(
+            metrics.decoder_reasoning_status.as_deref(),
+            Some("ignored_still_thinking")
+        );
+        assert!(metrics.decoder_cost_estimate.unwrap() > 0.0);
     }
 }

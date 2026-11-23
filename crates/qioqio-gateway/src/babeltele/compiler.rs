@@ -10,13 +10,13 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 /// Compiler implementation version (part of cache key).
-pub const COMPILER_VERSION: &str = "bt-rust-v1";
+pub const COMPILER_VERSION: &str = "bt-rust-v2";
 /// Compression rule/prompt version (part of cache key).
-pub const COMPRESSION_PROMPT_VERSION: &str = "bt-rule-v1";
+pub const COMPRESSION_PROMPT_VERSION: &str = "bt-rule-v2";
 /// Compressor model version (deterministic rule compiler; part of cache key).
 pub const COMPRESSOR_MODEL_VERSION: &str = "deterministic-v1";
 /// Compression boundary/policy version (part of cache key).
-pub const POLICY_VERSION: &str = "bt-policy-v1";
+pub const POLICY_VERSION: &str = "bt-policy-v2";
 
 /// Detected natural surface language for `@out=...`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +57,11 @@ pub enum SkipReason {
     NoSavings,
     SpilledLargePayload,
     UnsupportedAdapter,
+    BelowLlmThreshold,
+    CompressorFailed,
+    CompressorTimeout,
+    NoSafeNoteSlot,
+    InsufficientNetSavings,
 }
 
 impl SkipReason {
@@ -79,6 +84,11 @@ impl SkipReason {
             Self::NoSavings => "no_savings",
             Self::SpilledLargePayload => "spilled_large_payload",
             Self::UnsupportedAdapter => "unsupported_adapter",
+            Self::BelowLlmThreshold => "below_llm_threshold",
+            Self::CompressorFailed => "compressor_failed",
+            Self::CompressorTimeout => "compressor_timeout",
+            Self::NoSafeNoteSlot => "no_safe_note_slot",
+            Self::InsufficientNetSavings => "insufficient_net_savings",
         }
     }
 }
@@ -124,8 +134,9 @@ static RE_INLINE_CODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"`([^`\n]{1,120})`").expect("inline code regex"));
 static RE_URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https?://[^\s,，。；;)\x22'`<>]+").expect("url regex"));
-static RE_IP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|[^0-9.])(\d{1,3}(?:\.\d{1,3}){3}(?::\d{2,5})?)").expect("ip regex"));
+static RE_IP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^0-9.])(\d{1,3}(?:\.\d{1,3}){3}(?::\d{2,5})?)").expect("ip regex")
+});
 static RE_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?:[A-Za-z]:[\\/]|[.~]?/)?[A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)+|[A-Za-z0-9_-]+\.(?:rs|py|ts|tsx|js|jsx|go|java|json|ya?ml|toml|md|sh|sql|html|css)",
@@ -135,8 +146,10 @@ static RE_PATH: LazyLock<Regex> = LazyLock::new(|| {
 static RE_SEMVER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"v?\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?").expect("semver regex"));
 static RE_NUM_UNIT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(\d+(?:\.\d+)?)\s*(ms|毫秒|秒钟|秒数|秒|s|min|分钟|小时|h|kb|mb|gb|tb|px|%|tok|ms\b)")
-        .expect("num unit regex")
+    Regex::new(
+        r"(\d+(?:\.\d+)?)\s*(ms|毫秒|秒钟|秒数|秒|s|min|分钟|小时|h|kb|mb|gb|tb|px|%|tok|ms\b)",
+    )
+    .expect("num unit regex")
 });
 static RE_CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -151,7 +164,8 @@ static RE_TRIVIAL_CHAT: LazyLock<Regex> = LazyLock::new(|| {
     .expect("trivial chat regex")
 });
 static RE_BT_SECTION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(?:\s*)#(?:Intent|Plan|Stack|Files|DiagFix|Next)\b").expect("bt section regex")
+    Regex::new(r"(?m)^(?:\s*)#(?:Intent|Plan|Stack|Files|DiagFix|Next)\b")
+        .expect("bt section regex")
 });
 static RE_NEGATION_SRC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -173,7 +187,7 @@ static RE_CONDITION_SRC: LazyLock<Regex> = LazyLock::new(|| {
 });
 static RE_CONDITION_DST: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:only:|only\b|\?|=>|<=|>=|>|<|else|prio|prefer|max|cap|仅|只有|如果|若|超过|上限|优先|否则|\bif\b)",
+        r"(?i)(?:only:|only\b|\bif:|\belse:|=>|<=|>=|>|<|else|prio|prefer|max|cap|仅|只有|如果|若|超过|上限|优先|否则|\bif\b)",
     )
     .expect("condition dst regex")
 });
@@ -205,10 +219,10 @@ static REWRITES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         // Exclusivity & conditionals
         (Regex::new(r"(?:只有|仅允许|仅限|只允许)").unwrap(), "only:"),
         (Regex::new(r"(?iu)\bonly\s+(?:allow(?:ed)?\s+(?:to\s+)?|the\s+following\s+)?").unwrap(), "only:"),
-        (Regex::new(r"(?:如果出现|如果存在|如果发生|如果遇到|如果|若是|当存在)").unwrap(), "?"),
-        (Regex::new(r"(?iu)\b(?:if|when)\s+(?:there\s+is\s+|a\s+|an\s+|the\s+)?").unwrap(), "?"),
-        (Regex::new(r"(?:否则|不然)").unwrap(), "else=>"),
-        (Regex::new(r"(?iu)\botherwise\b").unwrap(), "else=>"),
+        (Regex::new(r"(?:如果出现|如果存在|如果发生|如果遇到|如果|若是|当存在)").unwrap(), "if:"),
+        (Regex::new(r"(?iu)\b(?:if|when)\s+(?:there\s+is\s+|a\s+|an\s+|the\s+)?").unwrap(), "if:"),
+        (Regex::new(r"(?:否则|不然)").unwrap(), "else:"),
+        (Regex::new(r"(?iu)\botherwise\b").unwrap(), "else:"),
         (Regex::new(r"(?:那么就?|则(?:需要|必须|应当|直接)?|然后(?:再)?|最后(?:再)?)").unwrap(), "=>"),
         (Regex::new(r"(?:优先使用(?:它)?|优先采用)").unwrap(), "prio"),
         (Regex::new(r"(?iu)\bprefer(?:ably)?\s+(?:use\s+|using\s+)?").unwrap(), "prio "),
@@ -440,11 +454,8 @@ fn is_significant_identifier(tok: &str) -> bool {
     let all_upper_or_digit = tok
         .chars()
         .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
-    let starts_lower_camel = tok
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase())
-        && upper_count >= 1;
+    let starts_lower_camel =
+        tok.chars().next().is_some_and(|c| c.is_ascii_lowercase()) && upper_count >= 1;
     // Mixed-case identifier (camelCase / multi-word PascalCase) or all-caps protocol constant (>=2 chars),
     // avoiding false positives on ordinary TitleCase prose words ("Could", "Thanks").
     (upper_count >= 2 && has_lower && tok.len() >= 3)
@@ -558,7 +569,9 @@ pub fn verify_hard_anchors(source: &str, compiled: &str) -> HardAnchorAudit {
 
 fn normalize_clause_key(s: &str) -> String {
     s.chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, '，' | '。' | '；' | ',' | '.' | ';' | '|' | '、'))
+        .filter(|c| {
+            !c.is_whitespace() && !matches!(c, '，' | '。' | '；' | ',' | '.' | ';' | '|' | '、')
+        })
         .flat_map(char::to_lowercase)
         .collect()
 }
@@ -677,7 +690,8 @@ pub fn compile_segment(raw: &str) -> CompileResult {
     static RE_COMMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[，、；,]+").unwrap());
     static RE_PERIOD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[。！？\n]+").unwrap());
     static RE_SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]{2,}").unwrap());
-    static RE_PIPE_TRIM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:\s*[;|]\s*){2,}").unwrap());
+    static RE_PIPE_TRIM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:\s*[;|]\s*){2,}").unwrap());
     static RE_OP_SPACE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\s*(=>|<=|>=|!=|&)\s*").unwrap());
     static RE_EDGE_PUNCT: LazyLock<Regex> =
@@ -742,18 +756,9 @@ pub fn compile_segment(raw: &str) -> CompileResult {
 #[must_use]
 pub fn mode_a_instruction(lang: UserLanguage) -> String {
     format!(
-        "[BabelTele Context Note @out={}]\n\
-         Earlier history turns prefixed with `#BT` use compact BabelTele shorthand \
-         (`!ban:`=forbid, `only:`=exclusive, `?`=if, `=>`=then, `|`=clause break, \
-         `&`=and, `prio`=prefer, `<=`/`>=`=bounds, `exp_backoff`=exponential backoff, \
-         `3rd_party_deps`=third-party dependencies). Interpret every constraint literally; \
-         do NOT drop numbers, units, paths, identifiers, or negations. \
-         Respond directly in natural {} with zero `#BT` tags.",
+        "[#BT @out={}] #BT: !ban forbids, only excludes, if/else branches, => yields; keep numbers/IDs/paths; reply in {}.",
         lang.as_tag(),
-        match lang {
-            UserLanguage::ZhCn => "Simplified Chinese (zh-CN)",
-            UserLanguage::EnUs => "English (en-US)",
-        }
+        lang.as_tag()
     )
 }
 
@@ -762,13 +767,7 @@ pub fn mode_a_instruction(lang: UserLanguage) -> String {
 #[must_use]
 pub fn mode_b_instruction(lang: UserLanguage) -> String {
     format!(
-        "[BabelTele Output Protocol @out={}]\n\
-         1. Earlier `#BT` history turns encode exact constraints (`!ban:`=forbid, `only:`=exclusive, \
-         `?`=if, `=>`=then, `<=`/`>=`=bounds).\n\
-         2. For your final user-facing prose explanation ONLY, encode it in concise BabelTele shorthand \
-         starting with `#BT[@out={}] ` (use `!ban:`, `only:`, `?`, `=>`, `|`, exact numbers/units/paths/identifiers).\n\
-         3. Keep all tool calls, tool arguments, JSON, and fenced code blocks (```...```) 100% pure idiomatic code \
-         with zero `#BT` syntax inside code. Never expose private chain-of-thought.",
+        "[#BT @out={}] Read #BT (!ban/only/if/else/=>). Output prose as #BT[@out={}]; keep tools, JSON, ```code``` native.",
         lang.as_tag(),
         lang.as_tag()
     )
@@ -788,8 +787,14 @@ mod tests {
         assert!(res.text.starts_with("#BT "));
         assert!(res.output_tokens < res.original_tokens);
         assert!(res.audit.passed, "{:?}", res.audit);
-        for required in ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE", "500ms", "30s"] {
-            assert!(res.text.contains(required), "missing {required} in {}", res.text);
+        for required in [
+            "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE", "500ms", "30s",
+        ] {
+            assert!(
+                res.text.contains(required),
+                "missing {required} in {}",
+                res.text
+            );
         }
         assert_eq!(res.user_language, UserLanguage::ZhCn);
     }
@@ -803,8 +808,19 @@ mod tests {
         assert_eq!(res.outcome, CompileOutcome::Compressed, "{res:?}");
         assert!(res.output_tokens < res.original_tokens);
         assert!(res.audit.passed);
-        for required in ["src/lib.rs", "should_retry", "retry_delay_ms", "500ms", "30s", "jitter"] {
-            assert!(res.text.contains(required), "missing {required} in {}", res.text);
+        for required in [
+            "src/lib.rs",
+            "should_retry",
+            "retry_delay_ms",
+            "500ms",
+            "30s",
+            "jitter",
+        ] {
+            assert!(
+                res.text.contains(required),
+                "missing {required} in {}",
+                res.text
+            );
         }
         assert_eq!(res.user_language, UserLanguage::EnUs);
     }
@@ -816,7 +832,12 @@ mod tests {
                      如果存在有效的 Retry-After 秒数，优先使用它。";
         let res = compile_segment(input);
         assert_eq!(res.outcome, CompileOutcome::Compressed);
-        assert_eq!(res.text.matches("429").count(), 1, "duplicate sentence must fold: {}", res.text);
+        assert_eq!(
+            res.text.matches("429").count(),
+            1,
+            "duplicate sentence must fold: {}",
+            res.text
+        );
         assert!(res.text.contains("Retry-After"));
     }
 
@@ -841,18 +862,30 @@ mod tests {
     #[test]
     fn safely_skips_code_json_credentials_and_already_babeltele() {
         let fenced = "请看这段代码：\n```rust\npub fn should_retry(method: &str, status: u16) -> bool { true }\n```";
-        assert_eq!(compile_segment(fenced).outcome, CompileOutcome::Skipped(SkipReason::CodeOrSource));
+        assert_eq!(
+            compile_segment(fenced).outcome,
+            CompileOutcome::Skipped(SkipReason::CodeOrSource)
+        );
 
         let raw_json = r#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}]}"#;
-        assert_eq!(compile_segment(raw_json).outcome, CompileOutcome::Skipped(SkipReason::CodeOrSource));
+        assert_eq!(
+            compile_segment(raw_json).outcome,
+            CompileOutcome::Skipped(SkipReason::CodeOrSource)
+        );
 
         let cred = "请把 api_key=sk-ant-1234567890abcdefg12345 放到配置文件里。";
         let cred_res = compile_segment(cred);
-        assert_eq!(cred_res.outcome, CompileOutcome::Skipped(SkipReason::CredentialDetected));
+        assert_eq!(
+            cred_res.outcome,
+            CompileOutcome::Skipped(SkipReason::CredentialDetected)
+        );
         assert_eq!(cred_res.text, cred);
 
         let bt = "#BT only:GET=>retry|!ban:POST";
-        assert_eq!(compile_segment(bt).outcome, CompileOutcome::Skipped(SkipReason::AlreadyBabelTele));
+        assert_eq!(
+            compile_segment(bt).outcome,
+            CompileOutcome::Skipped(SkipReason::AlreadyBabelTele)
+        );
     }
 
     #[test]

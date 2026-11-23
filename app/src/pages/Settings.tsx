@@ -1,6 +1,6 @@
 import * as React from "react";
 import { ChevronRight, Download, Upload } from "lucide-react";
-import type { IngressMode } from "@/data/types";
+import type { BabelTeleCompressionBackend, IngressMode } from "@/data/types";
 import { INGRESS_MODE_LABEL } from "@/lib/api/schema";
 import { useQio } from "@/store/useQio";
 import { api } from "@/lib/api/client";
@@ -337,6 +337,24 @@ export function Settings() {
                     </Button>
                   )}
                 </div>
+              </Item>
+              <Item
+                label="BabelTele 压缩引擎"
+                desc={`Deterministic 为本地零成本规则引擎；LLM 为 BT-Core 语义压缩（阈值 ≥ ${st.babelTeleOptions?.llmMinSegmentTokens ?? 2000} tokens，默认关闭思考）。`}
+              >
+                <Select
+                  value={st.babelTeleOptions?.compressionBackend ?? "deterministic"}
+                  onChange={(v) =>
+                    s.setBabelTeleOptions({
+                      compressionBackend: v as BabelTeleCompressionBackend,
+                    })
+                  }
+                  options={[
+                    { value: "deterministic", label: "Deterministic（规则）" },
+                    { value: "llm", label: "LLM（BT-Core）" },
+                  ]}
+                  className="w-[180px]"
+                />
               </Item>
             </div>
           )}

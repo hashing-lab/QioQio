@@ -34,6 +34,7 @@ import { demoImpl } from "@/lib/demo/demoMode";
 import type {
   AppSettings,
   BabelTeleMode,
+  BabelTeleOptions,
   BypassSnapshot,
   Endpoint,
   IngressMode,
@@ -232,6 +233,7 @@ type Actions = {
   setAddAgent: (v: boolean) => void;
   setEditAgent: (id: string | null) => void;
   setAgentBabelTele: (agentKey: string, mode: BabelTeleMode) => void;
+  setBabelTeleOptions: (opts: Partial<BabelTeleOptions>) => void;
   clearBabelTele: () => void;
   /** 手动重连（连接状态条按钮）。 */
   retryConnection: () => void;
@@ -854,6 +856,32 @@ export const useQio = create<Store>()(
             set((st) => ({
               settings: { ...st.settings, babelTeleAgents: snap.agents },
             }));
+            await refreshSettings();
+          })
+          .catch((e: unknown) => toastApiError(get, e));
+      },
+      setBabelTeleOptions: (opts) => {
+        const demo = demoImpl();
+        let nextOpts: BabelTeleOptions = {
+          compressionBackend: "deterministic",
+          llmMinSegmentTokens: 2000,
+        };
+        set((st) => {
+          nextOpts = {
+            ...(st.settings.babelTeleOptions ?? nextOpts),
+            ...opts,
+          };
+          return { settings: { ...st.settings, babelTeleOptions: nextOpts } };
+        });
+        if (demo) return;
+        api
+          .patchBabelTele({ options: nextOpts })
+          .then(async (snap) => {
+            if (snap.options) {
+              set((st) => ({
+                settings: { ...st.settings, babelTeleOptions: snap.options },
+              }));
+            }
             await refreshSettings();
           })
           .catch((e: unknown) => toastApiError(get, e));

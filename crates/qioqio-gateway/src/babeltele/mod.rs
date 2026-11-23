@@ -9,32 +9,57 @@
 
 pub mod cache;
 pub mod compiler;
+pub mod compressor;
 pub mod decoder;
 pub mod protocol;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use qioqio_contract::{BabelTeleConfigSnapshot, BabelTeleMetrics, BabelTeleMode};
+use qioqio_contract::{
+    BabelTeleCompressionBackend, BabelTeleConfigSnapshot, BabelTeleMetrics, BabelTeleMode,
+    BabelTeleOptions,
+};
 use qioqio_policy::AppIdentity;
 
 use crate::llm::AdapterKind;
 
 pub use cache::{BabelTeleCache, DEFAULT_CACHE_CAPACITY};
 pub use compiler::{UserLanguage, compile_segment, detect_user_language, estimate_tokens};
+pub use compressor::{
+    CompressorError, CompressorRequest, CompressorResponse, CompressorTransport,
+    MockCompressorTransport, UpstreamCompressorTransport,
+};
 pub use decoder::{
     DecoderError, DecoderRequest, DecoderResponse, DecoderTransport, MockDecoderTransport,
-    UpstreamDecoderTarget, UpstreamDecoderTransport, decoder_failure_response,
+    UpstreamDecoderTarget, UpstreamDecoderTransport, UpstreamLlmTarget, decoder_failure_response,
 };
 pub use protocol::{
     ModeBResponseOutcome, RequestOptimizationResult, optimize_request,
-    process_mode_b_json_response, process_mode_b_sse_response,
+    optimize_request_with_options, process_mode_b_json_response, process_mode_b_sse_response,
 };
+
+fn normalize_options(mut options: BabelTeleOptions) -> BabelTeleOptions {
+    if options.llm_min_segment_tokens == 0 {
+        options.llm_min_segment_tokens = 2000;
+    }
+    options.compressor_model = options
+        .compressor_model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    options.decoder_model = options
+        .decoder_model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    options
+}
 
 /// Shared runtime BabelTele Context Optimizer held by `MitmDeps` and `DaemonRuntime`.
 pub struct BabelTeleContextOptimizer {
     modes: RwLock<BTreeMap<String, BabelTeleMode>>,
+    options: RwLock<BabelTeleOptions>,
     cache: Arc<BabelTeleCache>,
+    compressor_override: Option<Arc<dyn CompressorTransport>>,
     decoder_override: Option<Arc<dyn DecoderTransport>>,
 }
 
@@ -42,6 +67,7 @@ impl std::fmt::Debug for BabelTeleContextOptimizer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BabelTeleContextOptimizer")
             .field("cache", &self.cache.stats())
+            .field("options", &self.options())
             .finish_non_exhaustive()
     }
 }
@@ -69,9 +95,25 @@ impl BabelTeleContextOptimizer {
         }
         Self {
             modes: RwLock::new(filtered),
+            options: RwLock::new(BabelTeleOptions::default()),
             cache: Arc::new(BabelTeleCache::default()),
+            compressor_override: None,
             decoder_override: None,
         }
+    }
+
+    /// Configure runtime BabelTele options (compression backend, thresholds, helper models).
+    #[must_use]
+    pub fn with_options(self, options: BabelTeleOptions) -> Self {
+        self.set_options(options);
+        self
+    }
+
+    /// Inject a deterministic mock LLM Compressor transport (unit/integration tests only).
+    #[must_use]
+    pub fn with_compressor_override(mut self, compressor: Arc<dyn CompressorTransport>) -> Self {
+        self.compressor_override = Some(compressor);
+        self
     }
 
     /// Inject a deterministic mock Decoder transport (unit/integration tests only).
@@ -79,6 +121,24 @@ impl BabelTeleContextOptimizer {
     pub fn with_decoder_override(mut self, decoder: Arc<dyn DecoderTransport>) -> Self {
         self.decoder_override = Some(decoder);
         self
+    }
+
+    /// Snapshot current global experimental options.
+    #[must_use]
+    pub fn options(&self) -> BabelTeleOptions {
+        self.options
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Update global experimental options atomically for subsequent requests.
+    pub fn set_options(&self, options: BabelTeleOptions) {
+        let mut guard = self
+            .options
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = normalize_options(options);
     }
 
     /// Lookup configured mode for an `AppIdentity`.
@@ -152,33 +212,57 @@ impl BabelTeleContextOptimizer {
             .clone()
     }
 
-    /// Snapshot of current Agent configurations and bounded cache statistics.
+    /// Snapshot of current Agent configurations, global options, and bounded cache statistics.
     #[must_use]
     pub fn snapshot(&self) -> BabelTeleConfigSnapshot {
         BabelTeleConfigSnapshot {
             agents: self.agents_map(),
+            options: self.options(),
             cache: self.cache.stats(),
         }
     }
 
     /// Snapshot-isolated request optimization using an explicit `mode` fixed at request start.
-    #[must_use]
-    pub fn optimize_request_with_mode(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn optimize_request_with_mode(
         &self,
         adapter: AdapterKind,
         mode: BabelTeleMode,
         raw_bytes: &[u8],
         effective_model: &str,
         rewrite_model: Option<&str>,
+        price: Option<(f64, f64)>,
+        upstream_target: Option<UpstreamLlmTarget>,
     ) -> RequestOptimizationResult {
-        optimize_request(
+        let options = self.options();
+        let real_transport: Option<UpstreamCompressorTransport> =
+            if self.compressor_override.is_none()
+                && options.compression_backend == BabelTeleCompressionBackend::Llm
+                && matches!(mode, BabelTeleMode::Direct | BabelTeleMode::Decoder)
+            {
+                upstream_target
+                    .map(|t| UpstreamCompressorTransport::new(t, options.compressor_model.clone()))
+            } else {
+                None
+            };
+        let compressor: Option<&dyn CompressorTransport> = match &self.compressor_override {
+            Some(mock) => Some(mock.as_ref()),
+            None => real_transport
+                .as_ref()
+                .map(|t| t as &dyn CompressorTransport),
+        };
+        optimize_request_with_options(
             adapter,
             mode,
+            &options,
             raw_bytes,
             effective_model,
             rewrite_model,
+            price,
             &self.cache,
+            compressor,
         )
+        .await
     }
 
     /// Decode a buffered Mode B upstream response (JSON or SSE) via `decoder_override` or
@@ -195,6 +279,13 @@ impl BabelTeleContextOptimizer {
         price: Option<(f64, f64)>,
         upstream_target: UpstreamDecoderTarget,
     ) -> ModeBResponseOutcome {
+        let options = self.options();
+        let effective_decoder_model = options
+            .decoder_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(model);
         let real_transport;
         let decoder: &dyn DecoderTransport = match &self.decoder_override {
             Some(mock) => mock.as_ref(),
@@ -206,7 +297,7 @@ impl BabelTeleContextOptimizer {
         if is_sse {
             process_mode_b_sse_response(
                 adapter,
-                model,
+                effective_decoder_model,
                 target_language,
                 raw_bytes,
                 metrics,
@@ -217,7 +308,7 @@ impl BabelTeleContextOptimizer {
         } else {
             process_mode_b_json_response(
                 adapter,
-                model,
+                effective_decoder_model,
                 target_language,
                 raw_bytes,
                 metrics,

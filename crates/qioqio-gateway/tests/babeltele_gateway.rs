@@ -20,10 +20,13 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::Service;
 use hyper_util::rt::TokioIo;
-use qioqio_contract::{BabelTeleMode, ProviderHealth, ProviderProtocol};
+use qioqio_contract::{
+    BabelTeleCompressionBackend, BabelTeleMode, BabelTeleOptions, ProviderHealth, ProviderProtocol,
+};
 use qioqio_gateway::babeltele::{
-    BabelTeleContextOptimizer, DecoderError, DecoderRequest, DecoderTransport,
-    MockDecoderTransport, UpstreamDecoderTarget, UpstreamDecoderTransport, UserLanguage,
+    BabelTeleContextOptimizer, CompressorError, DecoderError, DecoderRequest, DecoderTransport,
+    MockCompressorTransport, MockDecoderTransport, UpstreamDecoderTarget, UpstreamDecoderTransport,
+    UserLanguage,
 };
 use qioqio_gateway::events::CaptureSink;
 use qioqio_gateway::flow::{FlowOutcome, FlowRecorder};
@@ -37,7 +40,9 @@ use qioqio_policy::{BypassConfig, OrderedRuleStore, ProviderMeta, ProviderRegist
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-use support::{LlmTestSetup, TestEcosystem, target_port_of, test_config, test_identity, wait_for_flow};
+use support::{
+    LlmTestSetup, TestEcosystem, target_port_of, test_config, test_identity, wait_for_flow,
+};
 
 #[derive(Clone)]
 struct CapturedUpstreamReq {
@@ -74,8 +79,7 @@ impl MockReply {
     }
 }
 
-type HandlerFn =
-    dyn Fn(&CapturedUpstreamReq) -> MockReply + Send + Sync + 'static;
+type HandlerFn = dyn Fn(&CapturedUpstreamReq) -> MockReply + Send + Sync + 'static;
 
 #[derive(Clone)]
 struct CustomMockService {
@@ -126,9 +130,7 @@ impl Service<http::Request<Incoming>> for CustomMockService {
     }
 }
 
-async fn spawn_custom_upstream<F>(
-    handler: F,
-) -> (u16, Arc<Mutex<Vec<CapturedUpstreamReq>>>)
+async fn spawn_custom_upstream<F>(handler: F) -> (u16, Arc<Mutex<Vec<CapturedUpstreamReq>>>)
 where
     F: Fn(&CapturedUpstreamReq) -> MockReply + Send + Sync + 'static,
 {
@@ -430,7 +432,10 @@ async fn mode_a_direct_compresses_history_protects_boundaries_and_hits_cache() {
 
     // Historical Turn 0 compressed to `#BT` while anchors survive.
     let turn0 = sent["messages"][0]["content"].as_str().unwrap();
-    assert!(turn0.starts_with("#BT "), "expected #BT turn0, got: {turn0}");
+    assert!(
+        turn0.starts_with("#BT "),
+        "expected #BT turn0, got: {turn0}"
+    );
     assert!(turn0.contains("500"));
     assert!(turn0.contains("GET"));
 
@@ -477,7 +482,10 @@ async fn mode_a_direct_compresses_history_protects_boundaries_and_hits_cache() {
     let m2 = flows[1].babel_tele.as_ref().unwrap();
     assert!(m1.compressed);
     assert_eq!(m1.decoder_status, "not_applicable");
-    assert!(m2.cache_hits >= 3, "second request must hit local cache: {m2:?}");
+    assert!(
+        m2.cache_hits >= 3,
+        "second request must hit local cache: {m2:?}"
+    );
     assert_eq!(
         m2.cache_misses, 1,
         "only the secret-bearing segment must bypass caching: {m2:?}"
@@ -525,7 +533,7 @@ async fn mode_a_cache_control_prefix_remains_byte_identical() {
             },
             {
                 "role": "user",
-                "content": "你好请问一下，我们前面讨论并确认了在缓存断点之后的这条历史消息允许压缩，并且绝对不要使用第三方依赖，谢谢。"
+                "content": "你好，麻烦帮我确认一下：我们前面讨论并确认了在缓存断点之后的这条历史消息允许压缩；只有 GET、HEAD、OPTIONS 可以重试，POST、PUT、PATCH、DELETE 不允许重试，默认指数退避从 500ms 开始，最大退避时间为 30 秒，绝对不要引入任何第三方依赖库，非常感谢！"
             },
             {
                 "role": "user",
@@ -567,7 +575,8 @@ async fn mode_a_cache_control_prefix_remains_byte_identical() {
 }
 
 #[tokio::test]
-async fn mode_b_decoder_real_http_decode_and_sse_reconstruction_preserves_thinking_signature_and_code() {
+async fn mode_b_decoder_real_http_decode_and_sse_reconstruction_preserves_thinking_signature_and_code()
+ {
     // NO decoder_override: verifies QioQio MITM invokes UpstreamDecoderTransport directly
     // to mock upstream over HTTP without looping back through Frontend.
     let (upstream_port, seen) = spawn_custom_upstream(|req| {
@@ -818,7 +827,8 @@ async fn mode_b_skips_tool_use_structured_json_non_bt_and_compressed_responses()
     // 4. Structured output request (`output_config.format`) -> request does NOT force Mode B output
     *scenario.lock().unwrap() = "plain";
     let mut struct_req = verbose_multi_turn_anthropic_request(false);
-    struct_req["output_config"] = json!({"format": {"type": "json_schema", "schema": {"type": "object"}}});
+    struct_req["output_config"] =
+        json!({"format": {"type": "json_schema", "schema": {"type": "object"}}});
     let (st4, _, _) = support::https_post(
         eco.frontend_port(),
         eco.known_host(),
@@ -852,19 +862,39 @@ async fn mode_b_skips_tool_use_structured_json_non_bt_and_compressed_responses()
         .collect();
     assert_eq!(flows.len(), 4);
     assert_eq!(
-        flows[0].babel_tele.as_ref().unwrap().decoder_reason.as_deref(),
+        flows[0]
+            .babel_tele
+            .as_ref()
+            .unwrap()
+            .decoder_reason
+            .as_deref(),
         Some("not_babeltele_response")
     );
     assert_eq!(
-        flows[1].babel_tele.as_ref().unwrap().decoder_reason.as_deref(),
+        flows[1]
+            .babel_tele
+            .as_ref()
+            .unwrap()
+            .decoder_reason
+            .as_deref(),
         Some("tool_use_block")
     );
     assert_eq!(
-        flows[2].babel_tele.as_ref().unwrap().decoder_reason.as_deref(),
+        flows[2]
+            .babel_tele
+            .as_ref()
+            .unwrap()
+            .decoder_reason
+            .as_deref(),
         Some("compressed_response_encoding")
     );
     assert_eq!(
-        flows[3].babel_tele.as_ref().unwrap().decoder_reason.as_deref(),
+        flows[3]
+            .babel_tele
+            .as_ref()
+            .unwrap()
+            .decoder_reason
+            .as_deref(),
         Some("structured_output")
     );
 }
@@ -886,10 +916,9 @@ async fn mode_b_decoder_failure_returns_explicit_502_never_leaks_raw_bt() {
     let mut map = BTreeMap::new();
     map.insert("test-agent".to_string(), BabelTeleMode::Decoder);
     let optimizer = Arc::new(
-        BabelTeleContextOptimizer::from_agents(map)
-            .with_decoder_override(Arc::new(MockDecoderTransport::fail(
-                DecoderError::UpstreamStatus(503),
-            ))),
+        BabelTeleContextOptimizer::from_agents(map).with_decoder_override(Arc::new(
+            MockDecoderTransport::fail(DecoderError::UpstreamStatus(503)),
+        )),
     );
     let (eco, recorder) = spawn_eco(optimizer, upstream_port).await;
     let origin_port = target_port_of(&eco, "origin_tls");
@@ -905,7 +934,10 @@ async fn mode_b_decoder_failure_returns_explicit_502_never_leaks_raw_bt() {
         &ca_cert,
     )
     .await;
-    assert_eq!(status, 502, "Decoder failure must surface explicit HTTP 502");
+    assert_eq!(
+        status, 502,
+        "Decoder failure must surface explicit HTTP 502"
+    );
     let body_text = String::from_utf8_lossy(&body_bytes);
     assert!(
         !body_text.contains("raw_leak") && !body_text.contains("#BT"),
@@ -961,6 +993,7 @@ async fn per_agent_runtime_switch_and_loop_guard_verification() {
         upstream_tls: Arc::new(UpstreamTls::new(std::slice::from_ref(&ca_cert)).unwrap()),
         handshake_timeout: Duration::from_secs(2),
         local_service_ports: vec![eco.frontend_port()],
+        fallback_non_reasoning_model: None,
     };
     let transport = UpstreamDecoderTransport::new(target);
     let loop_err = transport
@@ -1024,4 +1057,462 @@ async fn per_agent_runtime_switch_and_loop_guard_verification() {
         captured[1].body["messages"], req_body["messages"],
         "after switching test-agent to Off, new requests pass unmodified"
     );
+}
+
+#[tokio::test]
+async fn mode_b_skips_when_zero_input_compression_no_buffering_or_bt_injection() {
+    let (upstream_port, seen) = spawn_custom_upstream(|_req| {
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_plain_sse\",\"usage\":{\"input_tokens\":22,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"原生直通 SSE 响应。\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":8}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        MockReply::sse(sse)
+    })
+    .await;
+
+    let mut map = BTreeMap::new();
+    map.insert("test-agent".to_string(), BabelTeleMode::Decoder);
+    let optimizer = Arc::new(BabelTeleContextOptimizer::from_agents(map));
+    let (eco, recorder) = spawn_eco(optimizer, upstream_port).await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    // Single-turn request with NO cache_control and zero compressible history.
+    let req_body = json!({
+        "model": "claude-sonnet-4",
+        "max_tokens": 256,
+        "stream": true,
+        "system": "System rule intact.",
+        "messages": [
+            {"role": "user", "content": "请实现一个基础的重试判断函数。"}
+        ]
+    });
+
+    let (status, resp_bytes, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[],
+        &req_body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&resp_bytes).contains("原生直通 SSE 响应。"));
+
+    let captured = seen.lock().unwrap().clone();
+    assert_eq!(
+        captured.len(),
+        1,
+        "must NOT invoke Decoder when zero compression happened"
+    );
+    assert_eq!(captured[0].body["system"], req_body["system"]);
+    assert_eq!(captured[0].body["messages"], req_body["messages"]);
+
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/v1/messages" && r.outcome == FlowOutcome::Completed,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("flow record");
+    let bt = flow.babel_tele.expect("telemetry");
+    assert_eq!(bt.mode, BabelTeleMode::Decoder);
+    assert_eq!(bt.effective_mode, "skipped");
+    assert!(!bt.compressed);
+    assert!(!bt.decoder_executed);
+    assert_eq!(bt.decoder_status, "skipped");
+    assert_eq!(
+        bt.decoder_reason.as_deref(),
+        Some("no_effective_compression")
+    );
+}
+
+#[tokio::test]
+async fn llm_compressor_e2e_runs_direct_upstream_caches_and_handles_fallbacks() {
+    // End-to-end test using real UpstreamCompressorTransport + UpstreamDecoderTransport over loopback HTTP.
+    let compressor_calls = Arc::new(Mutex::new(0usize));
+    let compressor_calls_srv = Arc::clone(&compressor_calls);
+    let (upstream_port, seen) = spawn_custom_upstream(move |req| {
+        let sys = req.body["system"].as_str().unwrap_or("");
+        if sys.contains("BabelTele Semantic Compiler") {
+            *compressor_calls_srv.lock().unwrap() += 1;
+            assert_eq!(req.body["model"], "deepseek-v4.1-flash");
+            assert_eq!(req.body["thinking"]["type"], "disabled");
+            assert_eq!(req.body["temperature"], 0.0);
+            return MockReply::json(json!({
+                "id": "msg_cmp",
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "text",
+                    "text": "#BT HTTP only:GET|HEAD|OPTIONS=>retry | !ban:POST|PUT|PATCH|DELETE|3rd_party_deps | exp_backoff=500ms<=30s"
+                }],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 180, "output_tokens": 28}
+            }));
+        }
+        if sys.contains("BT-Decoder") {
+            assert_eq!(req.body["model"], "deepseek-v4.1-flash");
+            assert_eq!(req.body["thinking"]["type"], "disabled");
+            return MockReply::json(json!({
+                "id": "msg_dec",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "已按照仅 GET/HEAD/OPTIONS 可重试规则完成实现。"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 42, "output_tokens": 18}
+            }));
+        }
+
+        // Main model receives #BT compressed historical turn and returns #BT output.
+        let msg0 = req.body["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(msg0.starts_with("#BT "), "expected LLM compressed turn0: {msg0}");
+        MockReply::json(json!({
+            "id": "msg_main_llm",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "#BT[@out=zh-CN] impl_done | only:GET|HEAD|OPTIONS"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 95, "output_tokens": 24}
+        }))
+    })
+    .await;
+
+    let mut map = BTreeMap::new();
+    map.insert("test-agent".to_string(), BabelTeleMode::Decoder);
+    let opts = BabelTeleOptions {
+        compression_backend: BabelTeleCompressionBackend::Llm,
+        llm_min_segment_tokens: 40,
+        compressor_model: Some("deepseek-v4.1-flash".to_string()),
+        decoder_model: Some("deepseek-v4.1-flash".to_string()),
+    };
+    let optimizer =
+        Arc::new(BabelTeleContextOptimizer::from_agents(map).with_options(opts.clone()));
+    let (eco, recorder) = spawn_eco(Arc::clone(&optimizer), upstream_port).await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    let req_body = json!({
+        "model": "claude-sonnet-4",
+        "max_tokens": 512,
+        "stream": false,
+        "system": "You are a careful Rust engineer.",
+        "messages": [
+            {
+                "role": "user",
+                "content": "你好，麻烦帮我确认一下：我们前面讨论并确认了 HTTP 重试策略，只有 GET、HEAD、OPTIONS 可以重试，POST、PUT、PATCH、DELETE 不允许重试。默认指数退避从 500ms 开始，最大退避时间为 30 秒，绝对不要引入任何第三方依赖库，非常感谢！"
+            },
+            {
+                "role": "user",
+                "content": "请实现 should_retry 函数。"
+            }
+        ]
+    });
+
+    // 1st request: Compressor + Main + Decoder = 3 upstream calls.
+    let (st1, resp1, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[],
+        &req_body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(st1, 200);
+    let resp1_json: Value = serde_json::from_slice(&resp1).unwrap();
+    assert!(
+        resp1_json["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("已完成实现")
+            || resp1_json["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("完成实现")
+    );
+    assert_eq!(*compressor_calls.lock().unwrap(), 1);
+    assert_eq!(seen.lock().unwrap().len(), 3);
+
+    // 2nd identical request: Compressor hits local LRU cache (only Main + Decoder = 2 more calls).
+    let (st2, _, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[],
+        &req_body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(st2, 200);
+    assert_eq!(
+        *compressor_calls.lock().unwrap(),
+        1,
+        "cache hit must skip duplicate Compressor LLM call"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 5);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let count = recorder
+            .snapshot()
+            .into_iter()
+            .filter(|r| r.path == "/v1/messages" && r.outcome == FlowOutcome::Completed)
+            .count();
+        if count >= 2 || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let flows: Vec<_> = recorder
+        .snapshot()
+        .into_iter()
+        .filter(|r| r.path == "/v1/messages" && r.outcome == FlowOutcome::Completed)
+        .collect();
+    let bt1 = flows[0].babel_tele.as_ref().unwrap();
+    assert_eq!(bt1.compression_backend, BabelTeleCompressionBackend::Llm);
+    assert!(bt1.compressor_executed);
+    assert_eq!(bt1.compressor_status, "executed");
+    assert_eq!(
+        bt1.compressor_reasoning_status.as_deref(),
+        Some("disabled_param")
+    );
+    assert_eq!(bt1.compressor_tokens_in, Some(180));
+    assert_eq!(bt1.compressor_tokens_out, Some(28));
+    assert_eq!(
+        bt1.decoder_reasoning_status.as_deref(),
+        Some("disabled_param")
+    );
+
+    let bt2 = flows[1].babel_tele.as_ref().unwrap();
+    assert!(!bt2.compressor_executed);
+    assert_eq!(bt2.compressor_status, "cache_hit");
+    assert!(bt2.cache_hits >= 1);
+
+    // Separate check: timeout / Hard Anchor fallback leaves main request unmodified.
+    let (fb_port, fb_seen) = spawn_custom_upstream(|_req| {
+        MockReply::json(json!({
+            "id": "msg_fb",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 50, "output_tokens": 5}
+        }))
+    })
+    .await;
+    let mut map_fb = BTreeMap::new();
+    map_fb.insert("test-agent".to_string(), BabelTeleMode::Direct);
+    let fb_opt = Arc::new(
+        BabelTeleContextOptimizer::from_agents(map_fb)
+            .with_options(opts)
+            .with_compressor_override(Arc::new(MockCompressorTransport::fail(
+                CompressorError::UpstreamStatus(503),
+            ))),
+    );
+    let (fb_eco, fb_rec) = spawn_eco(fb_opt, fb_port).await;
+    let (st_fb, _, _) = support::https_post(
+        fb_eco.frontend_port(),
+        fb_eco.known_host(),
+        target_port_of(&fb_eco, "origin_tls"),
+        "/v1/messages",
+        &[],
+        &req_body,
+        &fb_eco.ca_cert_der(),
+    )
+    .await;
+    assert_eq!(st_fb, 200);
+    assert_eq!(
+        fb_seen.lock().unwrap()[0].body["messages"],
+        req_body["messages"],
+        "LLM Compressor error fallback must keep original request intact"
+    );
+    let fb_flow = wait_for_flow(
+        fb_rec.as_ref(),
+        |r| r.path == "/v1/messages" && r.outcome == FlowOutcome::Completed,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fb_flow.babel_tele.unwrap().compressor_status,
+        "error_fallback"
+    );
+}
+
+#[tokio::test]
+async fn reasoning_off_compatibility_retry_and_honest_trace_audit_e2e() {
+    let scenario = Arc::new(Mutex::new("reject_thinking"));
+    let scenario_srv = Arc::clone(&scenario);
+    let (upstream_port, seen) = spawn_custom_upstream(move |req| {
+        let mode = *scenario_srv.lock().unwrap();
+        if mode == "reject_thinking" && req.body.get("thinking").is_some() {
+            return MockReply {
+                status: StatusCode::BAD_REQUEST,
+                content_type: "application/json",
+                content_encoding: None,
+                body: br#"{"type":"error","error":{"type":"invalid_request_error","message":"thinking parameter unsupported"}}"#.to_vec(),
+            };
+        }
+        if mode == "ignore_disable" {
+            return MockReply::json(json!({
+                "id": "msg_still_thinking",
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "model ignored disabled parameter"},
+                    {"type": "text", "text": "仅允许 GET 重试。"}
+                ],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 30, "output_tokens": 12}
+            }));
+        }
+        MockReply::json(json!({
+            "id": "msg_ok",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "仅允许 GET 重试。"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 30, "output_tokens": 10}
+        }))
+    })
+    .await;
+
+    let target = UpstreamDecoderTarget {
+        authority: Authority::from_parts("127.0.0.1", upstream_port).unwrap(),
+        use_tls: false,
+        path_and_query: None,
+        headers: HeaderMap::new(),
+        upstream: Arc::new(UpstreamConnector::new(
+            UpstreamRoute::Direct,
+            Duration::from_secs(2),
+        )),
+        upstream_tls: Arc::new(UpstreamTls::new(&[]).unwrap()),
+        handshake_timeout: Duration::from_secs(2),
+        local_service_ports: vec![],
+        fallback_non_reasoning_model: None,
+    };
+    let transport = UpstreamDecoderTransport::new(target);
+
+    // 1. Upstream rejects `thinking` with HTTP 400 -> retries without it and reports `unsupported_fallback_default`.
+    let r1 = transport
+        .decode(DecoderRequest {
+            adapter: qioqio_gateway::llm::AdapterKind::AnthropicMessages,
+            model: "deepseek-v4.1-flash".to_string(),
+            target_language: UserLanguage::ZhCn,
+            masked_babeltele_text: "#BT only:GET=>retry".to_string(),
+        })
+        .await
+        .expect("retry without thinking should succeed");
+    assert_eq!(r1.reasoning_status, "unsupported_fallback_default");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert!(seen.lock().unwrap()[0].body.get("thinking").is_some());
+    assert!(seen.lock().unwrap()[1].body.get("thinking").is_none());
+
+    // 2. Upstream returns `thinking` block despite `thinking: disabled` -> reports `ignored_still_thinking`.
+    *scenario.lock().unwrap() = "ignore_disable";
+    let r2 = transport
+        .decode(DecoderRequest {
+            adapter: qioqio_gateway::llm::AdapterKind::AnthropicMessages,
+            model: "deepseek-v4.1-flash".to_string(),
+            target_language: UserLanguage::ZhCn,
+            masked_babeltele_text: "#BT only:GET=>retry".to_string(),
+        })
+        .await
+        .expect("decode succeeds with honest status");
+    assert_eq!(r2.reasoning_status, "ignored_still_thinking");
+}
+
+#[tokio::test]
+async fn post_cache_assistant_and_tool_result_preservation_e2e() {
+    let (upstream_port, seen) = spawn_custom_upstream(|_req| {
+        MockReply::json(json!({
+            "id": "msg_safe",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 20, "output_tokens": 4}
+        }))
+    })
+    .await;
+
+    let mut map = BTreeMap::new();
+    map.insert("test-agent".to_string(), BabelTeleMode::Decoder);
+    let optimizer = Arc::new(BabelTeleContextOptimizer::from_agents(map));
+    let (eco, recorder) = spawn_eco(optimizer, upstream_port).await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    // Cache boundary followed ONLY by assistant(thinking+tool_use) + user(tool_result) + latest_user:
+    // MUST skip cleanly and keep thinking/signature/tool_use/tool_result/messages byte-identical.
+    let req_body = json!({
+        "model": "claude-sonnet-4",
+        "max_tokens": 512,
+        "stream": false,
+        "system": [{"type": "text", "text": "Keep system", "cache_control": {"type": "ephemeral"}}],
+        "messages": [
+            {
+                "role": "user",
+                "content": "你好，之前规则：只有 GET 可以重试。",
+                "cache_control": {"type": "ephemeral"}
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "keep reasoning", "signature": "sig-keep-01"},
+                    {"type": "text", "text": "你好，收到！请问一下，我们前面讨论并确认了在当前工作区下，只有 GET、HEAD、OPTIONS 可以重试，POST、PUT、PATCH、DELETE 不允许重试。默认指数退避从 500ms 开始，最大退避时间为 30 秒，绝对不要引入任何第三方依赖库，如有需要请随时告诉我，非常感谢！"},
+                    {"type": "tool_use", "id": "tu_safe", "name": "read", "input": {"path": "lib.rs"}}
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_safe", "content": "status=429"}
+                ]
+            },
+            {
+                "role": "user",
+                "content": "请总结下一步。"
+            }
+        ]
+    });
+
+    let (status, _, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[],
+        &req_body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let sent = seen.lock().unwrap()[0].body.clone();
+    assert_eq!(sent["system"], req_body["system"]);
+    assert_eq!(sent["messages"], req_body["messages"]);
+
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/v1/messages" && r.outcome == FlowOutcome::Completed,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let bt = flow.babel_tele.unwrap();
+    assert_eq!(bt.effective_mode, "skipped");
+    assert_eq!(bt.decoder_reason.as_deref(), Some("no_safe_note_slot"));
 }

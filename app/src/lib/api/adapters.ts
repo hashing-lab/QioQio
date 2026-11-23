@@ -348,6 +348,10 @@ export function settingsFromCanonical(s: AppSettings | null): Settings {
     ports,
     ingress,
     babelTeleAgents: s?.babelTeleAgents ?? {},
+    babelTeleOptions: s?.babelTeleOptions ?? {
+      compressionBackend: "deterministic",
+      llmMinSegmentTokens: 2000,
+    },
   };
 }
 

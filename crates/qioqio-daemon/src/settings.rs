@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use qioqio_contract::{
-    AppSettings, Appearance, BabelTeleMode, CloseBehavior, DEFAULT_LOG_STORAGE_LIMIT_MB,
-    IngressMode, IngressState, PortsConfig,
+    AppSettings, Appearance, BabelTeleMode, BabelTeleOptions, CloseBehavior,
+    DEFAULT_LOG_STORAGE_LIMIT_MB, IngressMode, IngressState, PortsConfig,
 };
 
 use crate::error::Result;
@@ -64,6 +64,9 @@ pub struct SettingsDocument {
     /// 实验性 BabelTele 上下文优化按 Agent 配置（默认空 = 全部关闭）。
     #[serde(default)]
     pub babel_tele_agents: BTreeMap<String, BabelTeleMode>,
+    /// 实验性 BabelTele 全局选项（压缩后端 / 阈值 / 可选模型覆写）。
+    #[serde(default)]
+    pub babel_tele_options: BabelTeleOptions,
 }
 
 fn default_ingress() -> Vec<IngressState> {
@@ -115,6 +118,7 @@ impl Default for SettingsDocument {
             https_inspection: true,
             ingress: default_ingress(),
             babel_tele_agents: BTreeMap::new(),
+            babel_tele_options: BabelTeleOptions::default(),
         }
     }
 }
@@ -165,6 +169,7 @@ impl SettingsDocument {
             telemetry: self.telemetry,
             https_inspection: self.https_inspection,
             babel_tele_agents: self.babel_tele_agents.clone(),
+            babel_tele_options: self.babel_tele_options.clone(),
         }
     }
 
@@ -204,6 +209,16 @@ impl SettingsDocument {
             }
             if self.babel_tele_agents != normalized {
                 self.babel_tele_agents = normalized;
+                changed = true;
+            }
+        }
+        if let Some(opts) = &patch.babel_tele_options {
+            let mut normalized = opts.clone();
+            if normalized.llm_min_segment_tokens == 0 {
+                normalized.llm_min_segment_tokens = 2000;
+            }
+            if self.babel_tele_options != normalized {
+                self.babel_tele_options = normalized;
                 changed = true;
             }
         }

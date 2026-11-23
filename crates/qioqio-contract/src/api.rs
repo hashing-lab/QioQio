@@ -959,7 +959,7 @@ pub struct RequestLog {
     /// 响应正文存储元数据。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_body_meta: Option<BodyStorageMeta>,
-/// 已从正文 JSON 剥离的大文件 / Base64 媒体引用（独立目录，可单独清理）。
+    /// 已从正文 JSON 剥离的大文件 / Base64 媒体引用（独立目录，可单独清理）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media_refs: Vec<MediaRef>,
     /// 实验性 BabelTele 上下文压缩与解码观测元数据（默认关闭；不含原文或凭据）。
@@ -978,11 +978,50 @@ pub enum BabelTeleMode {
     Decoder,
 }
 
+/// 实验性 BabelTele 压缩引擎后端（默认 Deterministic）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BabelTeleCompressionBackend {
+    #[default]
+    Deterministic,
+    Llm,
+}
+
+const fn default_llm_min_segment_tokens() -> u64 {
+    2000
+}
+
+/// 实验性 BabelTele 全局运行选项（持久化在 `settings.json`，不改变默认 OFF 策略）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BabelTeleOptions {
+    pub compression_backend: BabelTeleCompressionBackend,
+    #[serde(default = "default_llm_min_segment_tokens")]
+    pub llm_min_segment_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressor_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoder_model: Option<String>,
+}
+
+impl Default for BabelTeleOptions {
+    fn default() -> Self {
+        Self {
+            compression_backend: BabelTeleCompressionBackend::Deterministic,
+            llm_min_segment_tokens: default_llm_min_segment_tokens(),
+            compressor_model: None,
+            decoder_model: None,
+        }
+    }
+}
+
 /// 实验性 BabelTele 请求级元数据（只含统计与状态，不含正文/凭据）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BabelTeleMetrics {
     pub mode: BabelTeleMode,
+    #[serde(default)]
+    pub compression_backend: BabelTeleCompressionBackend,
     pub effective_mode: String,
     pub compressed: bool,
     pub compressed_segments: u32,
@@ -991,6 +1030,10 @@ pub struct BabelTeleMetrics {
     pub skip_reasons: Vec<String>,
     pub original_estimated_tokens: u64,
     pub compressed_estimated_tokens: u64,
+    #[serde(default)]
+    pub protocol_note_estimated_tokens: u64,
+    #[serde(default)]
+    pub net_estimated_saved_tokens: i64,
     pub saved_ratio: f64,
     pub compile_duration_ms: u64,
     pub cache_hits: u32,
@@ -998,10 +1041,30 @@ pub struct BabelTeleMetrics {
     pub anchors_total: u32,
     pub anchors_preserved: u32,
     pub anchor_fallback_count: u32,
+    #[serde(default)]
+    pub compressor_executed: bool,
+    #[serde(default)]
+    pub compressor_calls: u32,
+    #[serde(default)]
+    pub compressor_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressor_reasoning_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressor_tokens_in: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressor_tokens_out: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressor_usage_quality: Option<UsageQuality>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressor_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressor_cost_estimate: Option<f64>,
     pub decoder_executed: bool,
     pub decoder_status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decoder_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoder_reasoning_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decoder_tokens_in: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1031,9 +1094,11 @@ pub struct BabelTeleCacheStats {
 pub struct BabelTeleConfigSnapshot {
     pub agents: BTreeMap<String, BabelTeleMode>,
     pub cache: BabelTeleCacheStats,
+    #[serde(default)]
+    pub options: BabelTeleOptions,
 }
 
-/// `PATCH /api/experimental/babeltele` 请求体（单个 Agent 或批量映射）。
+/// `PATCH /api/experimental/babeltele` 请求体（单个 Agent 或批量映射/选项）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BabelTeleConfigPatch {
@@ -1043,6 +1108,8 @@ pub struct BabelTeleConfigPatch {
     pub mode: Option<BabelTeleMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<BTreeMap<String, BabelTeleMode>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<BabelTeleOptions>,
 }
 
 impl RequestLog {
@@ -1672,6 +1739,9 @@ pub struct AppSettings {
     /// 实验性 BabelTele 按 Agent 模式配置（默认空 = 全部关闭）。
     #[serde(default)]
     pub babel_tele_agents: BTreeMap<String, BabelTeleMode>,
+    /// 实验性 BabelTele 全局选项（压缩后端 / 阈值 / 可选模型覆写）。
+    #[serde(default)]
+    pub babel_tele_options: BabelTeleOptions,
 }
 
 /// `PATCH /api/settings` 请求（全部局部）。
@@ -1712,6 +1782,8 @@ pub struct SettingsPatch {
     pub https_inspection: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub babel_tele_agents: Option<BTreeMap<String, BabelTeleMode>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub babel_tele_options: Option<BabelTeleOptions>,
 }
 
 /* ------------------------------------------------------------------ */
@@ -2197,16 +2269,25 @@ mod tests {
                 misses: 4,
                 evictions: 0,
             },
+            options: BabelTeleOptions {
+                compression_backend: BabelTeleCompressionBackend::Llm,
+                llm_min_segment_tokens: 2048,
+                compressor_model: Some("deepseek-v4.1-flash".into()),
+                decoder_model: Some("deepseek-v4.1-flash".into()),
+            },
         };
         let json = serde_json::to_value(&snap).unwrap();
         assert_eq!(json["agents"]["claude"], "direct");
         assert_eq!(json["agents"]["codex"], "decoder");
         assert_eq!(json["cache"]["entries"], 3);
+        assert_eq!(json["options"]["compressionBackend"], "llm");
+        assert_eq!(json["options"]["llmMinSegmentTokens"], 2048);
         let round: BabelTeleConfigSnapshot = serde_json::from_value(json).unwrap();
         assert_eq!(round, snap);
 
         let metrics = BabelTeleMetrics {
             mode: BabelTeleMode::Decoder,
+            compression_backend: BabelTeleCompressionBackend::Llm,
             effective_mode: "decoder".into(),
             compressed: true,
             compressed_segments: 4,
@@ -2214,6 +2295,8 @@ mod tests {
             skip_reasons: vec!["latest_user_turn".into(), "role_protected".into()],
             original_estimated_tokens: 400,
             compressed_estimated_tokens: 180,
+            protocol_note_estimated_tokens: 45,
+            net_estimated_saved_tokens: 175,
             saved_ratio: 0.55,
             compile_duration_ms: 2,
             cache_hits: 1,
@@ -2221,9 +2304,19 @@ mod tests {
             anchors_total: 12,
             anchors_preserved: 12,
             anchor_fallback_count: 0,
+            compressor_executed: true,
+            compressor_calls: 1,
+            compressor_status: "executed".into(),
+            compressor_reasoning_status: Some("disabled_param".into()),
+            compressor_tokens_in: Some(150),
+            compressor_tokens_out: Some(60),
+            compressor_usage_quality: Some(UsageQuality::Upstream),
+            compressor_duration_ms: Some(120),
+            compressor_cost_estimate: Some(0.0001),
             decoder_executed: true,
             decoder_status: "executed".into(),
             decoder_reason: None,
+            decoder_reasoning_status: Some("disabled_param".into()),
             decoder_tokens_in: Some(80),
             decoder_tokens_out: Some(120),
             decoder_usage_quality: Some(UsageQuality::Upstream),
@@ -2232,6 +2325,8 @@ mod tests {
         };
         let mjson = serde_json::to_value(&metrics).unwrap();
         assert_eq!(mjson["mode"], "decoder");
+        assert_eq!(mjson["compressionBackend"], "llm");
+        assert_eq!(mjson["compressorExecuted"], true);
         assert_eq!(mjson["effectiveMode"], "decoder");
         assert_eq!(mjson["decoderExecuted"], true);
         assert_eq!(mjson["decoderTokensIn"], 80);

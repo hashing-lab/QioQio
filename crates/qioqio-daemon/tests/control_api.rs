@@ -1925,26 +1925,29 @@ async fn storage_endpoints_and_log_storage_limit_mb_work_end_to_end() {
 
     let runtime: &std::sync::Arc<DaemonRuntime> = &running.runtime.0;
     let bridge = runtime.flow_bridge();
-    qioqio_gateway::flow::FlowSink::record(&bridge, qioqio_gateway::flow::FlowRecord {
-        connection_id: "conn-storage-1".into(),
-        listener: "mitm",
-        kind: qioqio_contract::FlowKind::Http,
-        endpoint_id: "ep-anthropic".into(),
-        adapter: "anthropic_messages".into(),
-        decision: "keep".into(),
-        reason: "default".into(),
-        method: "POST".into(),
-        host: "api.anthropic.com".into(),
-        port: 443,
-        path: "/v1/messages".into(),
-        app: "claude".into(),
-        status: 200,
-        bytes_to_upstream: req_json.len() as u64,
-        bytes_to_client: 64,
-        request_body: Some(req_json),
-        response_body: Some("{\"content\":\"已收到图像\"}".into()),
-        ..qioqio_gateway::flow::FlowRecord::default()
-    });
+    qioqio_gateway::flow::FlowSink::record(
+        &bridge,
+        qioqio_gateway::flow::FlowRecord {
+            connection_id: "conn-storage-1".into(),
+            listener: "mitm",
+            kind: qioqio_contract::FlowKind::Http,
+            endpoint_id: "ep-anthropic".into(),
+            adapter: "anthropic_messages".into(),
+            decision: "keep".into(),
+            reason: "default".into(),
+            method: "POST".into(),
+            host: "api.anthropic.com".into(),
+            port: 443,
+            path: "/v1/messages".into(),
+            app: "claude".into(),
+            status: 200,
+            bytes_to_upstream: req_json.len() as u64,
+            bytes_to_client: 64,
+            request_body: Some(req_json),
+            response_body: Some("{\"content\":\"已收到图像\"}".into()),
+            ..qioqio_gateway::flow::FlowRecord::default()
+        },
+    );
 
     // 3. 查询 /api/storage 反映新上限与独立媒体占用。
     let stats_resp = http_request(
@@ -1973,9 +1976,22 @@ async fn storage_endpoints_and_log_storage_limit_mb_work_end_to_end() {
     .await;
     assert_eq!(detail_resp.status, 200);
     let detail = detail_resp.json();
-    assert!(detail["requestBody"].as_str().unwrap().contains("请检查这张图"));
-    assert!(detail["requestBody"].as_str().unwrap().contains("[qioqio:media sha256="));
-    let sha = detail["mediaRefs"][0]["sha256"].as_str().unwrap().to_string();
+    assert!(
+        detail["requestBody"]
+            .as_str()
+            .unwrap()
+            .contains("请检查这张图")
+    );
+    assert!(
+        detail["requestBody"]
+            .as_str()
+            .unwrap()
+            .contains("[qioqio:media sha256=")
+    );
+    let sha = detail["mediaRefs"][0]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let media_resp = http_request(
         running.port(),
@@ -2010,8 +2026,16 @@ async fn storage_endpoints_and_log_storage_limit_mb_work_end_to_end() {
     .await
     .json();
     assert_eq!(after_clear_detail["mediaRefs"][0]["evicted"], true);
-    assert!(after_clear_detail["requestBody"].as_str().unwrap().contains("请检查这张图"));
-    assert_eq!(after_clear_detail["responseBody"], "{\"content\":\"已收到图像\"}");
+    assert!(
+        after_clear_detail["requestBody"]
+            .as_str()
+            .unwrap()
+            .contains("请检查这张图")
+    );
+    assert_eq!(
+        after_clear_detail["responseBody"],
+        "{\"content\":\"已收到图像\"}"
+    );
 
     // 6. 清空全部正文：正文被清但元数据仍在；clear-all 清空元数据。
     let clear_bodies = http_request(
@@ -2132,6 +2156,60 @@ async fn experimental_babeltele_defaults_off_persists_and_syncs_runtime() {
     assert_eq!(
         live.get("codex").copied(),
         Some(qioqio_contract::BabelTeleMode::Observe)
+    );
+
+    // 5. 更新并持久化 Round 2 compressionBackend 与模型选项。
+    let opts_resp = http_request(
+        running.port(),
+        "PATCH",
+        "/api/experimental/babeltele",
+        Some(running.token()),
+        Some(
+            &json!({
+                "options": {
+                    "compressionBackend": "llm",
+                    "llmMinSegmentTokens": 1500,
+                    "compressorModel": "deepseek-v4.1-flash",
+                    "decoderModel": "deepseek-v4.1-flash"
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(opts_resp.status, 200, "{}", opts_resp.body);
+    let opts_json = opts_resp.json();
+    assert_eq!(opts_json["options"]["compressionBackend"], "llm");
+    assert_eq!(opts_json["options"]["llmMinSegmentTokens"], 1500);
+    assert_eq!(
+        opts_json["options"]["compressorModel"],
+        "deepseek-v4.1-flash"
+    );
+    assert_eq!(opts_json["options"]["decoderModel"], "deepseek-v4.1-flash");
+
+    let live_opts = running.runtime.0.babeltele.options();
+    assert_eq!(
+        live_opts.compression_backend,
+        qioqio_contract::BabelTeleCompressionBackend::Llm
+    );
+    assert_eq!(live_opts.llm_min_segment_tokens, 1500);
+    assert_eq!(
+        live_opts.compressor_model.as_deref(),
+        Some("deepseek-v4.1-flash")
+    );
+
+    let settings_after = http_request(
+        running.port(),
+        "GET",
+        "/api/settings",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(settings_after.status, 200);
+    assert_eq!(
+        settings_after.json()["babelTeleOptions"]["compressionBackend"],
+        "llm"
     );
 
     let code = stop(running).await;

@@ -227,9 +227,13 @@ export function RequestDrawer() {
                         <KV
                           rows={[
                             [
-                              "模式 / 实际执行",
+                              "模式 / 引擎 / 实际执行",
                               <span>
-                                {BT_MODE_LABEL[r.babelTele.mode] ?? r.babelTele.mode} →{" "}
+                                {BT_MODE_LABEL[r.babelTele.mode] ?? r.babelTele.mode} ·{" "}
+                                <span className="font-mono text-[11px]">
+                                  {r.babelTele.compressionBackend ?? "deterministic"}
+                                </span>{" "}
+                                →{" "}
                                 <span className="font-mono text-[11px]">{r.babelTele.effectiveMode}</span>
                               </span>,
                             ],
@@ -246,10 +250,15 @@ export function RequestDrawer() {
                               </span>,
                             ],
                             [
-                              "估算上下文 Token",
+                              "估算 Token / 净节省",
                               <span className="tabular">
                                 {tokens(r.babelTele.originalEstimatedTokens)} →{" "}
-                                {tokens(r.babelTele.compressedEstimatedTokens)}（节省{" "}
+                                {tokens(r.babelTele.compressedEstimatedTokens)}
+                                {r.babelTele.protocolNoteEstimatedTokens
+                                  ? ` +${tokens(r.babelTele.protocolNoteEstimatedTokens)} note`
+                                  : ""}
+                                {" · 净节省 "}
+                                {r.babelTele.netEstimatedSavedTokens ?? 0}（
                                 {(r.babelTele.savedRatio * 100).toFixed(1)}%）
                               </span>,
                             ],
@@ -264,12 +273,61 @@ export function RequestDrawer() {
                                   : ""}
                               </span>,
                             ],
+                            ...(r.babelTele.compressionBackend === "llm" ||
+                            r.babelTele.compressorExecuted ||
+                            (r.babelTele.compressorStatus &&
+                              r.babelTele.compressorStatus !== "not_applicable")
+                              ? ([
+                                  [
+                                    "Compressor 状态",
+                                    <span>
+                                      {r.babelTele.compressorExecuted ? "已执行" : "未执行"}（
+                                      <span className="font-mono text-[11px]">
+                                        {r.babelTele.compressorStatus ?? "—"}
+                                      </span>
+                                      {r.babelTele.compressorCalls
+                                        ? ` · ${r.babelTele.compressorCalls} calls`
+                                        : ""}
+                                      {r.babelTele.compressorReasoningStatus
+                                        ? ` · ${r.babelTele.compressorReasoningStatus}`
+                                        : ""}
+                                      ）
+                                    </span>,
+                                  ],
+                                  ...(r.babelTele.compressorExecuted ||
+                                  r.babelTele.compressorTokensIn !== undefined ||
+                                  r.babelTele.compressorDurationMs !== undefined
+                                    ? ([
+                                        [
+                                          "Compressor 额外用量",
+                                          <span className="tabular">
+                                            {tokens(r.babelTele.compressorTokensIn ?? 0)} in /{" "}
+                                            {tokens(r.babelTele.compressorTokensOut ?? 0)} out
+                                            {r.babelTele.compressorUsageQuality
+                                              ? ` (${r.babelTele.compressorUsageQuality})`
+                                              : ""}
+                                            {r.babelTele.compressorDurationMs !== undefined
+                                              ? ` · ${ms(r.babelTele.compressorDurationMs)}`
+                                              : ""}
+                                            {r.babelTele.compressorCostEstimate !== undefined
+                                              ? ` · $${r.babelTele.compressorCostEstimate.toFixed(6)}`
+                                              : ""}
+                                          </span>,
+                                        ],
+                                      ] as [string, React.ReactNode][])
+                                    : []),
+                                ] as [string, React.ReactNode][])
+                              : []),
                             [
                               "Decoder 状态",
                               <span>
                                 {r.babelTele.decoderExecuted ? "已执行" : "未执行"}（
                                 <span className="font-mono text-[11px]">{r.babelTele.decoderStatus}</span>
-                                {r.babelTele.decoderReason ? ` · ${r.babelTele.decoderReason}` : ""}）
+                                {r.babelTele.decoderReason ? ` · ${r.babelTele.decoderReason}` : ""}
+                                {r.babelTele.decoderReasoningStatus
+                                  ? ` · ${r.babelTele.decoderReasoningStatus}`
+                                  : ""}
+                                ）
                               </span>,
                             ],
                             ...(r.babelTele.decoderExecuted ||
