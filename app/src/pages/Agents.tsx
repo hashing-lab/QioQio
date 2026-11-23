@@ -36,6 +36,15 @@ const ATTR_LABEL: Record<"high" | "medium" | "unknown", { label: string; tone: "
   unknown: { label: "未知来源", tone: "zinc" },
 };
 
+const UNKNOWN_VERIFY_LABEL: Record<
+  "authoritative" | "best_effort" | "unknown",
+  { label: string; tone: "emerald" | "amber" | "zinc" }
+> = {
+  authoritative: { label: "已验证进程身份", tone: "emerald" },
+  best_effort: { label: "启发式推断", tone: "amber" },
+  unknown: { label: "无法识别", tone: "zinc" },
+};
+
 const KIND_LABEL: Record<AgentKind, string> = {
   cli: "CLI",
   app: "桌面端",
@@ -133,7 +142,7 @@ export function Agents() {
                   offline
                     ? "启动并连接 qioqio-daemon 后将显示可管理的 CLI 与桌面应用。"
                     : s.apiCapabilities.discovery === "not_implemented"
-                      ? "后端 /api/discovery 尚未实现（将在阶段 02 补齐）；当前仅展示真实接口返回结果，不注入模拟数据。"
+                      ? "后端 /api/discovery 暂不可用 (501)；当前仅展示真实接口返回结果，不注入模拟数据。"
                       : "未匹配到符合筛选条件的 Agent，可调整搜索词或点击「添加 Agent」。"
                 }
               />
@@ -249,48 +258,64 @@ export function Agents() {
             />
           ) : (
             <div className="divide-y divide-line rounded-lg border border-line">
-              {s.unknown.map((u) => (
-                <div
-                  key={u.id}
-                  className={cn(
-                    "flex flex-wrap items-center gap-3 px-3.5 py-2.5",
-                    u.ignored && "opacity-55",
-                  )}
-                >
-                  <AgentIcon
-                    agent={{ id: "unknown", name: "?", kind: "unknown" }}
-                    size={24}
-                    className="text-fg-2"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2 text-[12.5px] font-medium">
-                      <span>{u.process}</span>
-                      <span className="font-mono text-[11px] font-normal text-fg-3">PID {u.pid}</span>
-                      <StatusIndicator tone="amber" label="启发式 / 未知来源" compact />
+              {s.unknown.map((u) => {
+                const verifyMeta = UNKNOWN_VERIFY_LABEL[u.verificationLevel ?? "unknown"];
+                return (
+                  <div
+                    key={u.id}
+                    className={cn(
+                      "flex flex-wrap items-center gap-3 px-3.5 py-2.5",
+                      u.ignored && "opacity-55",
+                    )}
+                  >
+                    <AgentIcon
+                      agent={{ id: "unknown", name: "?", kind: "unknown" }}
+                      size={24}
+                      className="text-fg-2"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-[12.5px] font-medium">
+                        <span>{u.process}</span>
+                        <span className="font-mono text-[11px] font-normal text-fg-3">PID {u.pid}</span>
+                        <StatusIndicator tone={verifyMeta.tone} label={verifyMeta.label} compact />
+                      </div>
+                      <div className="truncate font-mono text-[11px] text-fg-3">{u.path}</div>
+                      {u.evidence && u.evidence.length > 0 && (
+                        <div className="truncate text-[10.5px] text-fg-3">
+                          依据：{u.evidence.slice(0, 4).join(" · ")}
+                        </div>
+                      )}
                     </div>
-                    <div className="truncate font-mono text-[11px] text-fg-3">{u.path}</div>
-                  </div>
-                  <div className="text-right text-[11.5px] text-fg-2">
-                    <div>
-                      {u.requests} 次 → {u.hosts.join(", ")}
+                    <div className="text-right text-[11.5px] text-fg-2">
+                      <div>
+                        {u.requests} 次 → {u.hosts.join(", ")}
+                      </div>
+                      <div className="text-fg-3">最近 {ago(u.lastSeenAt, s.now)}</div>
                     </div>
-                    <div className="text-fg-3">最近 {ago(u.lastSeenAt, s.now)}</div>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant="tinted"
+                        onClick={() => s.createAgentFromUnknown(u.id)}
+                        disabled={u.ignored}
+                      >
+                        <UserPlus className="size-3" /> 添加为 Agent
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => s.bypassUnknown(u.id)}
+                        disabled={u.ignored}
+                      >
+                        设为绕过
+                      </Button>
+                      <Button size="xs" variant="ghost" onClick={() => s.ignoreUnknown(u.id)}>
+                        {u.ignored ? "取消忽略" : "忽略"}
+                      </Button>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <Button
-                      size="xs"
-                      variant="tinted"
-                      onClick={() => s.createAgentFromUnknown(u.id)}
-                      disabled={u.ignored}
-                    >
-                      <UserPlus className="size-3" /> 添加为 Agent
-                    </Button>
-                    <Button size="xs" variant="ghost" onClick={() => s.ignoreUnknown(u.id)}>
-                      {u.ignored ? "取消忽略" : "忽略"}
-                    </Button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </DisclosureSection>
@@ -329,8 +354,8 @@ function LaunchPanel() {
     <div className="flex flex-col gap-3">
       {s.apiCapabilities.launch === "not_implemented" && (
         <NotImplementedBanner
-          title="Console Launch 接口暂未接线 (501)"
-          detail="Rust daemon 尚未开放 /api/launch 端口池启动会话，将在阶段 02 落地。"
+          title="Console Launch 接口暂不可用 (501)"
+          detail="当前 daemon 尚未启用 /api/launch 端口池启动会话。"
         />
       )}
       <form

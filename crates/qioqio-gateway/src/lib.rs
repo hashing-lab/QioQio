@@ -83,7 +83,7 @@ pub use frontend::{FrontendDeps, FrontendHandle, FrontendServer};
 pub use identity::{FixedIdentityResolver, IdentityResolver, UnknownIdentityResolver};
 pub use llm::{KeyResolver, LlmError, LlmGateway, RouteOutcome, RoutePlan};
 pub use mitm::{MitmDeps, MitmHandle, MitmServer};
-pub use policy::{MitmAppPayload, PolicyPlane};
+pub use policy::{MitmAppPayload, PolicyPlane, PolicySnapshot};
 pub use sse::{SseDecodeError, SseDecoder, SseEvent};
 pub use ws::{
     Frame, Opcode, Utf8Validator, WsError, WsHandshakeError, WsRelayOutcome, WsRelayResult,

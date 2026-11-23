@@ -245,12 +245,8 @@ pub struct DaemonRuntime {
     pub rate_limiter: Arc<RateLimiter>,
     /// Control API token。
     pub token: String,
-    /// 策略平面（数据面共享同一 Arc）。
+    /// 策略平面（控制面与数据面共享同一可热更新快照）。
     pub plane: Arc<PolicyPlane>,
-    /// 策略输入源（policy 快照 / dry-run）。
-    pub sources: Arc<PolicySources>,
-    /// provider 注册表（`/api/providers` 视图）。
-    pub providers: Arc<ProviderRegistry>,
     /// System Proxy 只读视图（`GET /api/proxy/current|backup` 数据源；
     /// 测试注入 Fake，生产 backend=None → 端点 501）。
     pub proxy: crate::proxy::SystemProxyView,
@@ -275,6 +271,10 @@ pub struct DaemonRuntime {
     pub fingerprints: Arc<ConnectionFingerprintStore>,
     /// 入站指纹画像与本机归因融合存储（持久化 `<home>/config/fingerprint-profiles.json`）。
     pub attribution: Arc<crate::attribution::FingerprintAttributionStore>,
+    /// Agent 注册表、适配器匹配、进程发现与 Profiles 持久化。
+    pub agents: Arc<crate::agents::AgentRegistry>,
+    /// Console Launch 会话管理器（per-session 独立代理入口 + 子进程监管）。
+    pub launch: Arc<crate::launch::LaunchManager>,
     /// 当前活跃的前端监听端口（供 SocketIdentityResolver 精准匹配连接）。
     pub frontend_listener_port: Arc<AtomicU16>,
     /// 健康快照。
@@ -385,6 +385,7 @@ impl StartedRuntime {
         // 汇流到同一路径），再停监听。restore 失败绝不阻塞退出——journal
         // 留非终态给启动期恢复（t-takeover-restore）。
         shutdown_restore(&runtime).await;
+        runtime.launch.shutdown_all();
         runtime.stop_listeners();
         runtime.requests.flush();
         {
@@ -723,11 +724,61 @@ impl DaemonRuntime {
     /// FlowSink 桥（测试/CLI 注入 FlowRecord 用；与 MITM 同一管线）。
     #[must_use]
     pub fn flow_bridge(&self) -> crate::requests::FlowBridge {
-        crate::requests::FlowBridge::with_attribution(
+        crate::requests::FlowBridge::with_attribution_and_agents(
             Arc::clone(&self.requests),
             self.sink.bus(),
             Arc::clone(&self.attribution),
+            Arc::clone(&self.agents),
+            Arc::clone(&self.system_proxy_context.process),
         )
+    }
+
+    /// 组装 Launch 会话启动依赖（读取当前 gateway 模板、端口池、CA 路径与 Agent 注册表）。
+    pub async fn launch_deps(&self) -> Option<crate::launch::LaunchDeps> {
+        let template = {
+            let listeners = self
+                .listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            listeners.config_template.clone()?
+        };
+        let launch_pool = self.config.read().await.ports.launch_pool;
+        Some(crate::launch::LaunchDeps {
+            gateway_template: template,
+            launch_pool: (launch_pool[0], launch_pool[1]),
+            policy: Arc::clone(&self.plane),
+            sink: Arc::clone(&self.sink) as Arc<dyn EventSink>,
+            flow: Arc::new(self.flow_bridge()) as Arc<dyn FlowSink>,
+            fingerprints: Arc::clone(&self.fingerprints),
+            ca_cert_path: self.paths.ca_store().cert_path(),
+            process_info: Arc::clone(&self.system_proxy_context.process),
+            agents: Arc::clone(&self.agents),
+            bus: Arc::clone(&self.bus),
+        })
+    }
+
+    /// 扫描本机已安装的常见 CLI / Desktop 应用（ephemeral 测试模式默认跳过以保证确定性）。
+    pub fn scan_local_agents(&self) {
+        if self.ephemeral {
+            return;
+        }
+        let path_env = std::env::var("PATH").ok();
+        let shim_dir = std::env::var("QIOQIO_SHIM_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| std::path::PathBuf::from(h).join(".local/share/qioqio/bin"))
+            });
+        let app_dir = std::path::Path::new("/Applications");
+        self.agents.scan_local_installations(
+            path_env.as_deref(),
+            shim_dir.as_deref(),
+            app_dir.exists().then_some(app_dir),
+            crate::events::now_unix_ms() as f64,
+        );
     }
 
     /// 当前解析端口快照。
@@ -748,11 +799,7 @@ impl DaemonRuntime {
 /// 策略存储装载结果。
 struct PolicyStores {
     plane: Arc<PolicyPlane>,
-    providers: Arc<ProviderRegistry>,
     selection: qioqio_policy::ModelSelectionStrategy,
-    bypass: BypassConfig,
-    rules: OrderedRuleStore,
-    endpoints: EndpointRegistry,
 }
 
 /// 读单个策略存储文件：None = 缺失；Some = 文件文本（可能解析失败）。
@@ -858,20 +905,11 @@ fn load_policy_stores(
             }),
     };
 
-    let providers = Arc::new(providers_registry);
     let plane = Arc::new(
-        PolicyPlane::new(bypass.clone(), rules.clone(), endpoints.clone())
-            .with_providers((*providers).clone()),
+        PolicyPlane::new(bypass, rules, endpoints).with_providers(providers_registry),
     );
     note_degraded(logger, diagnostics, &degraded);
-    PolicyStores {
-        plane,
-        providers,
-        selection,
-        bypass,
-        rules,
-        endpoints,
-    }
+    PolicyStores { plane, selection }
 }
 
 /// settings.timeout（秒，默认 30）→ gateway `Timeouts` 派生（t-settings-wire）。
@@ -1179,6 +1217,12 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         .system_proxy_context
         .unwrap_or_else(qioqio_platform::SystemContext::real);
 
+    let agents = Arc::new(crate::agents::AgentRegistry::load_or_init(
+        paths.agents_file(),
+        paths.agent_profiles_file(),
+    ));
+    let launch = Arc::new(crate::launch::LaunchManager::new());
+
     // MITM + Frontend 绑定（任一失败 → control-only 降级 + 诊断，进程存活）。
     let mut health = HealthSnapshot {
         gateway: None,
@@ -1208,6 +1252,8 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         &egress,
         &fingerprints,
         &attribution,
+        &agents,
+        &system_proxy_context.process,
         &socket_process,
         &frontend_listener_port,
     )
@@ -1249,12 +1295,6 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         rate_limiter: Arc::new(RateLimiter::new()),
         token,
         plane: Arc::clone(&stores.plane),
-        sources: Arc::new(PolicySources {
-            bypass: stores.bypass,
-            rules: stores.rules,
-            endpoints: stores.endpoints,
-        }),
-        providers: Arc::clone(&stores.providers),
         proxy,
         proxy_transaction: crate::proxy::TransactionSlot::new(),
         system_proxy_context,
@@ -1265,6 +1305,8 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         egress,
         fingerprints,
         attribution,
+        agents,
+        launch,
         frontend_listener_port,
         health: Mutex::new(health),
         listeners: Mutex::new(listener_set),
@@ -1284,6 +1326,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
     // Control bind（746）之后、ready/对外可观测之前——恢复诊断进 runtime
     // 的事件与诊断 store，Control accept loop 到 run_until_shutdown 才启动，
     // 任何请求都不可能观察到恢复前的状态。
+    runtime.scan_local_agents();
     startup_recover(&runtime, system_proxy_backend).await;
 
     // runtime-ports.json + daemon-state.json（0600）。
@@ -1338,6 +1381,8 @@ async fn bind_gateway(
     egress: &Arc<EgressTransportManager>,
     fingerprints: &Arc<ConnectionFingerprintStore>,
     attribution: &Arc<crate::attribution::FingerprintAttributionStore>,
+    agents: &Arc<crate::agents::AgentRegistry>,
+    process_info: &Arc<dyn qioqio_platform::process::ProcessInfo>,
     socket_process: &Arc<dyn qioqio_platform::SocketProcessResolver>,
     frontend_listener_port: &Arc<AtomicU16>,
 ) -> Result<GatewayMaterial> {
@@ -1347,11 +1392,13 @@ async fn bind_gateway(
         ));
     };
     // 同一个 FlowSink（FlowBridge）注入 MITM 与 Frontend：HTTP 行与 CONNECT
-    // 隧道行（kind=tunnel）都进 /api/requests 的同一 ring，并经归因融合存储标注。
-    let flow_bridge: Arc<dyn FlowSink> = Arc::new(FlowBridge::with_attribution(
+    // 隧道行（kind=tunnel）都进 /api/requests 的同一 ring，并经归因融合与 Agent 注册表标注。
+    let flow_bridge: Arc<dyn FlowSink> = Arc::new(FlowBridge::with_attribution_and_agents(
         Arc::clone(requests),
         sink.bus(),
         Arc::clone(attribution),
+        Arc::clone(agents),
+        Arc::clone(process_info),
     ));
     let mitm_deps = Arc::new(MitmDeps {
         policy: Arc::clone(&stores.plane),

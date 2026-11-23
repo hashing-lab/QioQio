@@ -92,6 +92,35 @@ export type AgentAttributionSource =
   | "manual"
   | "unknown";
 
+export type AgentInstance = {
+  pid: number;
+  processStartTime?: number;
+  parentPid?: number;
+  executable: string;
+  ingress: IngressMode;
+  launchSessionId?: string;
+  alive: boolean;
+  lastSeenAt: number;
+  evidence: string[];
+};
+
+export type ObservedEndpoint = {
+  host: string;
+  endpointId?: string;
+  requests: number;
+  lastSeenAt: number;
+};
+
+export type AgentProfile = {
+  id: string;
+  name: string;
+  agentId?: string;
+  strategy: Strategy;
+  description?: string;
+  createdAt: number;
+  updatedAt: number;
+};
+
 export type CanonicalAgent = {
   /** applicationId："app-" + sha1(stableKey)[:16]。 */
   id: string;
@@ -116,6 +145,12 @@ export type CanonicalAgent = {
   endpoint?: string;
   apiPath?: string;
   nativeModels?: string[];
+  activeProfileId?: string;
+  configSource?: string;
+  configHealth?: string;
+  accessNote?: string;
+  instances?: AgentInstance[];
+  observedEndpoints?: ObservedEndpoint[];
 };
 
 export type LaunchSessionStatus = "running" | "exited" | "stopped";
@@ -786,6 +821,12 @@ export type UnknownProcess = {
   hosts: string[];
   lastSeenAt: number;
   ignored?: boolean;
+  verificationLevel?: AttributionConfidence;
+  attributionSource?: AgentAttributionSource;
+  processStartTime?: number;
+  parentPid?: number;
+  stableKey?: string;
+  evidence?: string[];
 };
 
 /* ------------------------------------------------------------------ */

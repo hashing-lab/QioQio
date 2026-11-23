@@ -592,11 +592,9 @@ async fn unimplemented_contract_routes_return_501_envelope() {
         ("DELETE", "/api/endpoints/ep-1", None),
         ("GET", "/api/rules", None),
         ("POST", "/api/takeover", Some("{}")),
-        ("GET", "/api/discovery", None),
         ("GET", "/api/models", None),
         ("POST", "/api/providers/p1/test", Some("{}")),
         ("PUT", "/api/providers/p1/key", Some(r#"{"key":"sk"}"#)),
-        ("GET", "/api/launch", None),
         (
             "PATCH",
             "/api/ingress/system_proxy",
@@ -2691,6 +2689,182 @@ async fn socket_process_attribution_via_frontend_connect_end_to_end() {
         rec["applicationAttribution"]["attributionSource"],
         "authoritative"
     );
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn stage02_agents_unknown_triage_profiles_and_launch_lifecycle() {
+    use qioqio_gateway::FlowSink;
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = temp_home("stage02-agents");
+    let opts = support::test_options(&home);
+    let running = boot_with(home.clone(), opts).await;
+
+    // 1. 注册手动 Agent 并通过 PATCH 修改策略 -> PolicyPlane dry-run 同步生效
+    let created = http_request(
+        running.port(),
+        "POST",
+        "/api/applications",
+        Some(running.token()),
+        Some(r#"{"name":"Custom Agent","kind":"custom","path":"/usr/local/bin/custom-agent","endpoint":"api.openai.com"}"#),
+    )
+    .await;
+    assert_eq!(created.status, 201, "create app: {}", created.body);
+    let app_id = created.json()["application"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let stable_key = created.json()["application"]["stableKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let patched = http_request(
+        running.port(),
+        "PATCH",
+        &format!("/api/applications/{app_id}"),
+        Some(running.token()),
+        Some(r#"{"pinned":true,"strategy":{"kind":"passthrough"}}"#),
+    )
+    .await;
+    assert_eq!(patched.status, 200, "patch app: {}", patched.body);
+    assert_eq!(
+        patched.json()["application"]["strategyOverride"],
+        "passthrough"
+    );
+
+    let dry = http_request(
+        running.port(),
+        "POST",
+        "/api/rules/dry-run",
+        Some(running.token()),
+        Some(&format!(
+            r#"{{"appStableKey":"{stable_key}","host":"api.openai.com","port":443,"method":"POST","path":"/v1/responses","ingressMode":"system_proxy"}}"#
+        )),
+    )
+    .await;
+    assert_eq!(dry.status, 200, "dry-run failed: {}", dry.body);
+    assert_eq!(dry.json()["decision"], "passthrough");
+
+    // 2. Agent Profiles：保存并应用（仅改变路由策略，不影响凭据或系统代理）
+    let prof = http_request(
+        running.port(),
+        "POST",
+        "/api/agents/profiles",
+        Some(running.token()),
+        Some(r#"{"name":"Keep Default","strategy":{"kind":"keep"}}"#),
+    )
+    .await;
+    assert_eq!(prof.status, 201, "create profile: {}", prof.body);
+    let prof_id = prof.json()["profile"]["id"].as_str().unwrap().to_string();
+
+    let applied = http_request(
+        running.port(),
+        "POST",
+        &format!("/api/applications/{app_id}/profile"),
+        Some(running.token()),
+        Some(&format!(r#"{{"profileId":"{prof_id}"}}"#)),
+    )
+    .await;
+    assert_eq!(applied.status, 200, "apply profile: {}", applied.body);
+    assert_eq!(applied.json()["application"]["strategyOverride"], "keep");
+    assert_eq!(applied.json()["application"]["activeProfileId"], prof_id);
+
+    // 3. 观测一条未知进程流 -> /api/agents/unknown 准确显示启发式等级（绝不标 authoritative）-> 忽略/转正
+    running
+        .runtime
+        .0
+        .flow_bridge()
+        .record(qioqio_gateway::flow::FlowRecord {
+            app: "mystery-tool".into(),
+            identity_key: "exec:/opt/mystery-tool".into(),
+            client_pid: Some(42420),
+            host: "api.anthropic.com".into(),
+            endpoint_id: "anthropic".into(),
+            identity_source: qioqio_contract::AttributionSource::SocketAttribution,
+            identity_confidence: qioqio_contract::AttributionConfidence::Authoritative,
+            ..qioqio_gateway::flow::FlowRecord::default()
+        });
+    let unk = http_request(
+        running.port(),
+        "GET",
+        "/api/agents/unknown",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(unk.status, 200, "unknown list: {}", unk.body);
+    let arr = unk.json().as_array().cloned().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["verificationLevel"], "best_effort");
+    let uid = arr[0]["id"].as_str().unwrap().to_string();
+
+    let ig = http_request(
+        running.port(),
+        "POST",
+        &format!("/api/agents/unknown/{uid}/ignore"),
+        Some(running.token()),
+        Some(r#"{"ignored":true}"#),
+    )
+    .await;
+    assert_eq!(ig.status, 200);
+    let conv = http_request(
+        running.port(),
+        "POST",
+        &format!("/api/agents/unknown/{uid}/convert"),
+        Some(running.token()),
+        Some(r#"{"name":"Mystery CLI","kind":"cli","bypass":true}"#),
+    )
+    .await;
+    assert_eq!(conv.status, 200, "convert unknown: {}", conv.body);
+    assert_eq!(conv.json()["application"]["strategyOverride"], "bypass");
+
+    // 4. Console Launch：权限不足测试（0644 非可执行文件返回 403 且不泄漏会话）
+    let non_exec = home.join("non-exec-script.sh");
+    std::fs::write(&non_exec, "#!/bin/sh\necho hi\n").unwrap();
+    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let denied = http_request(
+        running.port(),
+        "POST",
+        "/api/launch",
+        Some(running.token()),
+        Some(&format!(r#"{{"executable":"{}"}}"#, non_exec.display())),
+    )
+    .await;
+    assert_eq!(
+        denied.status, 403,
+        "non-executable should yield 403: {}",
+        denied.body
+    );
+
+    // 5. Console Launch：真实无害子进程（/bin/sh）+ 脱敏 args + stop 清理
+    let launched = http_request(
+        running.port(),
+        "POST",
+        "/api/launch",
+        Some(running.token()),
+        Some(r#"{"executable":"/bin/sh","args":["-c","sleep 30","--api-key","sk-secret-value-123456"],"name":"Test Shell"}"#),
+    )
+    .await;
+    assert_eq!(launched.status, 201, "launch /bin/sh: {}", launched.body);
+    let sess = launched.json();
+    let sess_id = sess["id"].as_str().unwrap().to_string();
+    assert_eq!(sess["status"], "running");
+    assert_eq!(sess["args"][3], "[REDACTED]");
+
+    let stopped = http_request(
+        running.port(),
+        "POST",
+        &format!("/api/launch/{sess_id}/stop"),
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(stopped.status, 200, "stop launch: {}", stopped.body);
+    assert_eq!(stopped.json()["status"], "stopped");
 
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");

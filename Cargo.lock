@@ -3722,6 +3722,7 @@ dependencies = [
  "qioqio-core",
  "qioqio-platform",
  "rcgen",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]

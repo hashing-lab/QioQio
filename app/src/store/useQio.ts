@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { persist, createJSONStorage, type StateStorage } from "zustand/middleware";
 import type {
   Agent,
+  AgentProfile,
   DiagEvent,
   HostEntry,
   Model,
@@ -52,6 +53,7 @@ import {
   refreshBypass,
   refreshProviders,
   refreshDiscovery,
+  refreshAgentProfiles,
   refreshEvents,
   refreshLaunch,
   refreshModels,
@@ -143,6 +145,7 @@ export type Data = {
   lastSyncAt?: number;
   agents: Agent[];
   unknown: UnknownProcess[];
+  agentProfiles: AgentProfile[];
   rules: Rule[];
   providers: Provider[];
   models: Model[];
@@ -189,7 +192,11 @@ type Actions = {
   updateAgent: (id: string, patch: Partial<Agent>) => void;
   removeAgent: (id: string) => void;
   createAgentFromUnknown: (uid: string) => void;
+  bypassUnknown: (uid: string) => void;
   ignoreUnknown: (uid: string) => void;
+  saveAgentProfile: (body: { name: string; agentId?: string; strategy: Strategy; description?: string }) => void;
+  deleteAgentProfile: (id: string) => void;
+  applyAgentProfile: (agentId: string, profileId: string | null) => void;
   setTakeover: (on: boolean) => void;
   setScenario: (s: Scenario) => void;
   openRequest: (id: string | null) => void;
@@ -284,6 +291,7 @@ function initialData(): Data {
     connection: "connecting",
     agents: [],
     unknown: [],
+    agentProfiles: [],
     rules: [],
     providers: [],
     models: [],
@@ -510,12 +518,18 @@ export const useQio = create<Store>()(
       addAgent: (a) => {
         const demo = demoImpl();
         if (demo) return demo.addAgent(a);
-        // 契约 §3.3 未定义「创建自定义 Agent」端点（仅 unknown convert）。
-        get().toast({
-          tone: "warn",
-          title: "后端暂不支持手动创建 Agent",
-          detail: "契约 §3.3 待扩展；可先在「未知来源」中将进程转正为 Agent",
-        });
+        api
+          .createApplication({
+            name: a.name,
+            kind: a.kind === "unknown" ? "custom" : a.kind,
+            path: a.path,
+          })
+          .then(async ({ application }) => {
+            await refreshDiscovery();
+            set({ addAgentOpen: false, selectedAgentId: application.id, inspectorOpen: true });
+            get().toast({ tone: "ok", title: `已添加 Agent · ${application.name}` });
+          })
+          .catch((e: unknown) => toastApiError(get, e));
       },
       updateAgent: (id, patch) => {
         const demo = demoImpl();
@@ -530,22 +544,39 @@ export const useQio = create<Store>()(
       removeAgent: (id) => {
         const demo = demoImpl();
         if (demo) return demo.removeAgent(id);
-        get().toast({
-          tone: "warn",
-          title: "后端暂不支持移除 Agent",
-          detail: "契约 §3.3 待扩展；可先用「从 Dock 隐藏」",
-        });
+        api
+          .deleteApplication(id)
+          .then(async () => {
+            await refreshDiscovery();
+            if (get().selectedAgentId === id) {
+              set({ selectedAgentId: "", inspectorOpen: false });
+            }
+            get().toast({ tone: "ok", title: "已移除 Agent" });
+          })
+          .catch((e: unknown) => toastApiError(get, e));
       },
       createAgentFromUnknown: (uid) => {
         const demo = demoImpl();
         if (demo) return demo.createAgentFromUnknown(uid);
         const u = get().unknown.find((x) => x.id === uid);
         api
-          .convertUnknown(uid, { name: u ? `${u.process} 脚本` : undefined })
+          .convertUnknown(uid, { name: u ? u.process : undefined })
           .then(async () => {
             await refreshDiscovery();
             await refreshUnknown();
             get().toast({ tone: "ok", title: "已创建 Agent", detail: "默认继承全局策略（keep）" });
+          })
+          .catch((e: unknown) => toastApiError(get, e));
+      },
+      bypassUnknown: (uid) => {
+        const demo = demoImpl();
+        if (demo) return demo.createAgentFromUnknown(uid);
+        const u = get().unknown.find((x) => x.id === uid);
+        api
+          .convertUnknown(uid, { name: u ? u.process : undefined, bypass: true })
+          .then(async () => {
+            await Promise.all([refreshDiscovery(), refreshUnknown(), refreshRules()]);
+            get().toast({ tone: "ok", title: "已设为绕过 (Bypass)", detail: "已加入 Agent 规则，仅环境可控入口可彻底跳过 Gateway" });
           })
           .catch((e: unknown) => toastApiError(get, e));
       },
@@ -562,6 +593,44 @@ export const useQio = create<Store>()(
               tone: "ok",
               title: nextIgnored ? "已忽略该进程" : "已取消忽略",
               detail: nextIgnored ? "忽略的进程不再出现在未知来源列表" : "该进程重新计入未知来源",
+            });
+          })
+          .catch((e: unknown) => toastApiError(get, e));
+      },
+      saveAgentProfile: (body) => {
+        if (demoImpl()) return;
+        api
+          .saveAgentProfile(body)
+          .then(async ({ profile }) => {
+            await refreshAgentProfiles();
+            get().toast({
+              tone: "ok",
+              title: `已保存 Profile · ${profile.name}`,
+              detail: "仅包含模型与路由策略，不会改变 Provider 凭据或系统代理配置",
+            });
+          })
+          .catch((e: unknown) => toastApiError(get, e));
+      },
+      deleteAgentProfile: (id) => {
+        if (demoImpl()) return;
+        api
+          .deleteAgentProfile(id)
+          .then(async () => {
+            await Promise.all([refreshAgentProfiles(), refreshDiscovery()]);
+            get().toast({ tone: "ok", title: "已删除 Agent Profile" });
+          })
+          .catch((e: unknown) => toastApiError(get, e));
+      },
+      applyAgentProfile: (agentId, profileId) => {
+        if (demoImpl()) return;
+        api
+          .applyAgentProfile(agentId, profileId)
+          .then(async () => {
+            await Promise.all([refreshDiscovery(), refreshRules()]);
+            get().toast({
+              tone: "ok",
+              title: profileId ? "已切换 Agent Profile" : "已解除 Profile 绑定",
+              detail: "已更新路由策略；Provider 凭据与系统代理未变动",
             });
           })
           .catch((e: unknown) => toastApiError(get, e));

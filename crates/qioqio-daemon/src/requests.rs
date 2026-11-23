@@ -710,11 +710,18 @@ fn parse_request_id(id: &str) -> Option<u64> {
     id.strip_prefix("req-")?.parse().ok()
 }
 
-/// FlowBridge：`FlowSink` → RequestStore（+ `request.completed` 事件 + 入站指纹归因融合）。
+/// FlowBridge 挂接 Agent 观测器（随每次 FlowRecord 同步更新活跃实例与未知进程发现）。
+pub struct AgentFlowObserver {
+    pub registry: std::sync::Arc<crate::agents::AgentRegistry>,
+    pub process_info: std::sync::Arc<dyn qioqio_platform::process::ProcessInfo>,
+}
+
+/// FlowBridge：`FlowSink` → RequestStore（+ `request.completed` 事件 + 入站指纹归因融合 + Agent 观测）。
 pub struct FlowBridge {
     store: std::sync::Arc<RequestStore>,
     bus: std::sync::Arc<crate::events::EventBus>,
     attribution: Option<std::sync::Arc<crate::attribution::FingerprintAttributionStore>>,
+    agent_observer: Option<AgentFlowObserver>,
 }
 
 impl std::fmt::Debug for FlowBridge {
@@ -734,6 +741,7 @@ impl FlowBridge {
             store,
             bus,
             attribution: None,
+            agent_observer: None,
         }
     }
 
@@ -748,6 +756,27 @@ impl FlowBridge {
             store,
             bus,
             attribution: Some(attribution),
+            agent_observer: None,
+        }
+    }
+
+    /// 构造并同时绑定入站归因融合存储与 [`crate::agents::AgentRegistry`]。
+    #[must_use]
+    pub fn with_attribution_and_agents(
+        store: std::sync::Arc<RequestStore>,
+        bus: std::sync::Arc<crate::events::EventBus>,
+        attribution: std::sync::Arc<crate::attribution::FingerprintAttributionStore>,
+        registry: std::sync::Arc<crate::agents::AgentRegistry>,
+        process_info: std::sync::Arc<dyn qioqio_platform::process::ProcessInfo>,
+    ) -> Self {
+        Self {
+            store,
+            bus,
+            attribution: Some(attribution),
+            agent_observer: Some(AgentFlowObserver {
+                registry,
+                process_info,
+            }),
         }
     }
 
@@ -770,15 +799,32 @@ impl FlowSink for FlowBridge {
             bytes_to_upstream: record.bytes_to_upstream,
             bytes_to_client: record.bytes_to_client,
         };
-        let log = flow_to_request_log_with_attribution(&record, self.attribution.as_deref());
+        let matched_agent_id = self.agent_observer.as_ref().and_then(|observer| {
+            observer.registry.observe_flow(
+                &record,
+                &crate::agents::FlowObservationContext::default(),
+                observer.process_info.as_ref(),
+                crate::events::now_unix_ms() as f64,
+                Some(&self.bus),
+            )
+        });
+        let mut log = flow_to_request_log_with_attribution(&record, self.attribution.as_deref());
+        if log.agent_id.is_none() {
+            log.agent_id.clone_from(&matched_agent_id);
+        }
         let seq = self.store.push_with_flags(log, flags);
-        let summary = serde_json::json!({
+        let mut summary = serde_json::json!({
             "requestId": format!("req-{seq}"),
             "endpointId": record.endpoint_id,
             "host": record.host,
             "provider": record.provider,
             "status": record.status,
         });
+        if let Some(ref agent_id) = matched_agent_id
+            && let Some(obj) = summary.as_object_mut()
+        {
+            obj.insert("agentId".to_string(), serde_json::Value::String(agent_id.clone()));
+        }
         self.bus.publish(
             "request.completed",
             qioqio_contract::RuntimeEventSource::Mitm,

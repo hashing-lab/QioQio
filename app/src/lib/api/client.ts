@@ -9,6 +9,7 @@
 import { buildRequest, getBridge } from "./bridge";
 import {
   CONTRACT_VERSION,
+  type AgentProfile,
   type ApiErrorBody,
   type CanonicalAgent,
   type AppConfig,
@@ -258,6 +259,9 @@ export const api = {
   discovery: (signal?: AbortSignal) =>
     apiRequest<{ applications: CanonicalAgent[] }>("/api/discovery", { signal, retry: 1 }),
 
+  createApplication: (body: { name: string; kind: "app" | "cli" | "custom"; path: string; bundleId?: string; endpoint?: string }) =>
+    apiRequest<{ application: CanonicalAgent }>("/api/applications", { method: "POST", body }),
+
   application: (id: string) => apiRequest<{ application: CanonicalAgent }>(`/api/applications/${encodeURIComponent(id)}`),
 
   /**
@@ -269,6 +273,24 @@ export const api = {
     patch: { strategy?: import("./schema").Strategy; policy?: "inherit" | "bypass_llm" | "bypass_all"; pinned?: boolean; hiddenFromDock?: boolean; name?: string },
     ) => apiRequest<{ application: CanonicalAgent }>(`/api/applications/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
 
+  deleteApplication: (id: string) =>
+    apiRequest<{ deleted: boolean }>(`/api/applications/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  agentProfiles: (signal?: AbortSignal) =>
+    apiRequest<{ profiles: AgentProfile[] }>("/api/agents/profiles", { signal }),
+
+  saveAgentProfile: (body: { id?: string; name: string; agentId?: string; strategy: import("./schema").Strategy; description?: string }) =>
+    apiRequest<{ profile: AgentProfile }>("/api/agents/profiles", { method: "POST", body }),
+
+  deleteAgentProfile: (id: string) =>
+    apiRequest<{ deleted: boolean }>(`/api/agents/profiles/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  applyAgentProfile: (agentId: string, profileId: string | null) =>
+    apiRequest<{ application: CanonicalAgent }>(`/api/applications/${encodeURIComponent(agentId)}/profile`, {
+      method: "POST",
+      body: { profileId },
+    }),
+
   unknownAgents: (signal?: AbortSignal) => apiRequest<UnknownProcess[]>("/api/agents/unknown", { signal }),
 
   /** 默认 ignored=true；{"ignored": false} 为「取消忽略」（control.py 支持双向）。 */
@@ -278,7 +300,7 @@ export const api = {
       body: { ignored },
     }),
 
-  convertUnknown: (id: string, body: { name?: string; kind?: "app" | "cli" | "custom" }) =>
+  convertUnknown: (id: string, body: { name?: string; kind?: "app" | "cli" | "custom"; bypass?: boolean }) =>
     apiRequest<{ application: CanonicalAgent }>(`/api/agents/unknown/${encodeURIComponent(id)}/convert`, { method: "POST", body }),
 
   /* §3.4 Launch Session */

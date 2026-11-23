@@ -371,11 +371,8 @@ impl FrontendService {
         }
 
         let identity = self.deps.resolver.identify(self.peer_port);
-        let endpoint_rule = self
-            .deps
-            .policy
-            .endpoints()
-            .host_match(authority.host(), authority.port());
+        let endpoints = self.deps.policy.endpoints();
+        let endpoint_rule = endpoints.host_match(authority.host(), authority.port());
         let endpoint_id = endpoint_rule
             .map(|rule| rule.id.clone())
             .unwrap_or_default();

@@ -311,6 +311,69 @@ pub struct Agent {
     pub api_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_models: Option<Vec<String>>,
+    /// 当前启用的模型/路由 Profile ID（仅路由策略预设，绝不触及凭据或系统代理）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_id: Option<String>,
+    /// 配置来源（如 builtin_adapter / manual / converted_unknown / cli_shim）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_source: Option<String>,
+    /// 配置健康状态（ok / degraded / unconfigured / unknown）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_health: Option<String>,
+    /// 接入识别粒度与边界披露（例如 Desktop System Proxy 说明）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_note: Option<String>,
+    /// 活跃/近期观测到的进程实例（按 PID + process_start_time 区分，防 PID 复用串号）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<Vec<AgentInstance>>,
+    /// 该 Agent 访问过的 LLM Endpoint 观测汇总。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_endpoints: Option<Vec<ObservedEndpoint>>,
+}
+
+/// Agent 进程实例（Process Identity 级观测，PID + start_time 共同标识）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInstance {
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pid: Option<u32>,
+    pub executable: String,
+    pub ingress: IngressMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_session_id: Option<String>,
+    pub alive: bool,
+    pub last_seen_at: f64,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+/// Agent 观测到的 Endpoint 汇总（host + endpointId + 次数）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservedEndpoint {
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
+    pub requests: u64,
+    pub last_seen_at: f64,
+}
+
+/// Agent 模型/路由配置 Profile（仅覆盖策略，不改动凭据或系统代理）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub strategy: Strategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub created_at: f64,
+    pub updated_at: f64,
 }
 
 /// 归因三元组（契约 §1.3 `attribution`）。
@@ -2168,7 +2231,7 @@ pub struct ProviderTestResult {
 }
 
 /// 未知进程（契约 §3.3；UI types.ts 同形）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnknownProcess {
     pub id: String,
@@ -2181,6 +2244,19 @@ pub struct UnknownProcess {
     pub last_seen_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored: Option<bool>,
+    /// 身份验证等级（authoritative / best_effort / unknown；禁止把启发式误标为 authoritative）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_level: Option<AttributionConfidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution_source: Option<AttributionSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Vec<String>>,
 }
 
 /// onboarding 环境检查结果。
@@ -2641,5 +2717,104 @@ mod tests {
         assert_eq!(json["availablePresets"][1], "chrome_131");
         let parsed: EgressTlsConfigSnapshot = serde_json::from_value(json).unwrap();
         assert_eq!(parsed, snap);
+    }
+
+    #[test]
+    fn agent_instance_profile_and_unknown_roundtrip_camel_case() {
+        let agent = Agent {
+            id: "app-0123456789abcdef".into(),
+            stable_key: "exec:/usr/local/bin/claude".into(),
+            name: "Claude Code".into(),
+            kind: AgentKind::Cli,
+            path: "/usr/local/bin/claude".into(),
+            bundle_id: None,
+            signing_identifier: None,
+            running: true,
+            pids: vec![1234],
+            ingress_sources: vec![IngressMode::CliWrapper],
+            attribution: Attribution {
+                source: AttributionSource::CliWrapper,
+                confidence: AttributionConfidence::Authoritative,
+            },
+            pinned: true,
+            hidden_from_dock: false,
+            last_seen_at: Some(1_795_000_000_000.0),
+            last_used_at: Some(1_795_000_000_000.0),
+            strategy_override: StrategyKind::Inherit,
+            endpoint: Some("api.anthropic.com".into()),
+            api_path: Some("/v1/messages".into()),
+            native_models: Some(vec!["claude-sonnet-4-5".into()]),
+            active_profile_id: Some("prof-1".into()),
+            config_source: Some("builtin_adapter".into()),
+            config_health: Some("ok".into()),
+            access_note: Some("CLI wrapper active".into()),
+            instances: Some(vec![AgentInstance {
+                pid: 1234,
+                process_start_time: Some(1_795_000_000.0),
+                parent_pid: Some(100),
+                executable: "/usr/local/bin/claude".into(),
+                ingress: IngressMode::CliWrapper,
+                launch_session_id: Some("launch-1".into()),
+                alive: true,
+                last_seen_at: 1_795_000_000_000.0,
+                evidence: vec!["cli_wrapper".into()],
+            }]),
+            observed_endpoints: Some(vec![ObservedEndpoint {
+                host: "api.anthropic.com".into(),
+                endpoint_id: Some("anthropic".into()),
+                requests: 5,
+                last_seen_at: 1_795_000_000_000.0,
+            }]),
+        };
+        let a_json = serde_json::to_value(&agent).unwrap();
+        assert_eq!(a_json["activeProfileId"], "prof-1");
+        assert_eq!(a_json["instances"][0]["processStartTime"], 1_795_000_000.0);
+        assert_eq!(
+            serde_json::from_value::<Agent>(a_json).unwrap(),
+            agent
+        );
+
+        let profile = AgentProfile {
+            id: "prof-1".into(),
+            name: "Fast Claude".into(),
+            agent_id: Some(agent.id.clone()),
+            strategy: Strategy::Route {
+                model: "claude-3-5-haiku".into(),
+                provider: "anthropic".into(),
+                fallback_provider: None,
+            },
+            description: Some("Fast tier".into()),
+            created_at: 1_795_000_000_000.0,
+            updated_at: 1_795_000_000_000.0,
+        };
+        let p_json = serde_json::to_value(&profile).unwrap();
+        assert_eq!(p_json["strategy"]["kind"], "route");
+        assert_eq!(
+            serde_json::from_value::<AgentProfile>(p_json).unwrap(),
+            profile
+        );
+
+        let unknown = UnknownProcess {
+            id: "unk-1".into(),
+            process: "mystery-cli".into(),
+            pid: 9999,
+            path: "/tmp/mystery-cli".into(),
+            requests: 2,
+            hosts: vec!["api.openai.com".into()],
+            last_seen_at: 1_795_000_000_000,
+            ignored: Some(false),
+            verification_level: Some(AttributionConfidence::BestEffort),
+            attribution_source: Some(AttributionSource::SocketAttribution),
+            process_start_time: Some(1_795_000_000.0),
+            parent_pid: Some(1),
+            stable_key: Some("exec:/tmp/mystery-cli".into()),
+            evidence: Some(vec!["socket_attribution".into()]),
+        };
+        let u_json = serde_json::to_value(&unknown).unwrap();
+        assert_eq!(u_json["verificationLevel"], "best_effort");
+        assert_eq!(
+            serde_json::from_value::<UnknownProcess>(u_json).unwrap(),
+            unknown
+        );
     }
 }

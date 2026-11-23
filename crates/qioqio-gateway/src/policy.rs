@@ -8,6 +8,8 @@
 //! [`MitmAppPayload`] 是 Frontend→MITM 的 `X-Agent-Router-App` 身份
 //! payload（b64url JSON，键名保持 archive snake_case 以兼容归档形状）。
 
+use std::sync::{Arc, RwLock};
+
 use base64::Engine as _;
 use qioqio_contract::{AttributionConfidence, AttributionSource, IngressMode, PolicyDecision};
 use qioqio_policy::{
@@ -17,41 +19,127 @@ use qioqio_policy::{
 
 use crate::events::now_unix;
 
-/// 策略输入平面（stores 由 daemon 装配；gateway 只消费）。
+/// 策略输入快照（每次请求开始按 `Arc` 原子取出并冻结，控制面写入永不撕裂在途请求）。
+#[derive(Clone)]
+pub struct PolicySnapshot {
+    pub bypass: Arc<BypassConfig>,
+    pub rules: Arc<OrderedRuleStore>,
+    pub endpoints: Arc<EndpointRegistry>,
+    pub providers: Option<Arc<ProviderRegistry>>,
+}
+
+/// 策略输入平面（stores 由 daemon 装配；支持运行期热切换，gateway 只消费不可变快照）。
 #[derive(Clone)]
 pub struct PolicyPlane {
-    bypass: BypassConfig,
-    rules: OrderedRuleStore,
-    endpoints: EndpointRegistry,
-    providers: Option<ProviderRegistry>,
+    inner: Arc<RwLock<Arc<PolicySnapshot>>>,
 }
 
 impl PolicyPlane {
     /// 组装（daemon 在请求开始冻结快照的语义由 [`Self::pre_tls_decision`] /
     /// [`Self::request_decision`] 内部完成）。
     pub fn new(bypass: BypassConfig, rules: OrderedRuleStore, endpoints: EndpointRegistry) -> Self {
-        Self {
-            bypass,
-            rules,
-            endpoints,
+        let snapshot = Arc::new(PolicySnapshot {
+            bypass: Arc::new(bypass),
+            rules: Arc::new(rules),
+            endpoints: Arc::new(endpoints),
             providers: None,
+        });
+        Self {
+            inner: Arc::new(RwLock::new(snapshot)),
         }
     }
 
     /// 附加 provider 解析（契约 §4.2：控制面与数据面一致）。
     #[must_use]
-    pub fn with_providers(mut self, providers: ProviderRegistry) -> Self {
-        self.providers = Some(providers);
+    pub fn with_providers(self, providers: ProviderRegistry) -> Self {
+        self.update_providers(providers);
         self
     }
 
-    pub fn endpoints(&self) -> &EndpointRegistry {
-        &self.endpoints
+    /// 获取当前策略输入快照（per-request 冻结前按单一 Arc 原子读取）。
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<PolicySnapshot> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[must_use]
+    pub fn endpoints(&self) -> Arc<EndpointRegistry> {
+        Arc::clone(&self.snapshot().endpoints)
     }
 
     /// provider 注册表视图（LLM Gateway route 解析用；未装配 → None）。
-    pub fn providers(&self) -> Option<&ProviderRegistry> {
-        self.providers.as_ref()
+    #[must_use]
+    pub fn providers(&self) -> Option<Arc<ProviderRegistry>> {
+        self.snapshot().providers.clone()
+    }
+
+    #[must_use]
+    pub fn bypass(&self) -> Arc<BypassConfig> {
+        Arc::clone(&self.snapshot().bypass)
+    }
+
+    #[must_use]
+    pub fn rules(&self) -> Arc<OrderedRuleStore> {
+        Arc::clone(&self.snapshot().rules)
+    }
+
+    /// 原子替换有序路由规则集（控制面更新 → 立即生效于后续新请求）。
+    pub fn update_rules(&self, rules: OrderedRuleStore) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = (**guard).clone();
+        next.rules = Arc::new(rules);
+        *guard = Arc::new(next);
+    }
+
+    /// 原子替换 bypass 配置（控制面更新 → 立即生效于后续新请求）。
+    pub fn update_bypass(&self, bypass: BypassConfig) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = (**guard).clone();
+        next.bypass = Arc::new(bypass);
+        *guard = Arc::new(next);
+    }
+
+    /// 原子替换 endpoint 注册表（控制面更新 → 立即生效于后续新请求）。
+    pub fn update_endpoints(&self, endpoints: EndpointRegistry) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = (**guard).clone();
+        next.endpoints = Arc::new(endpoints);
+        *guard = Arc::new(next);
+    }
+
+    /// 原子替换 provider 注册表（控制面更新 → 立即生效于后续新请求）。
+    pub fn update_providers(&self, providers: ProviderRegistry) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = (**guard).clone();
+        next.providers = Some(Arc::new(providers));
+        *guard = Arc::new(next);
+    }
+
+    /// 原子更新规则与 bypass（如未知进程转正为 Agent 并设 bypass 时保证两份视图同步）。
+    pub fn update_rules_and_bypass(&self, rules: OrderedRuleStore, bypass: BypassConfig) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = (**guard).clone();
+        next.rules = Arc::new(rules);
+        next.bypass = Arc::new(bypass);
+        *guard = Arc::new(next);
     }
 
     /// pre-TLS（CONNECT）决策：Endpoint-first（unknown → passthrough）。
@@ -62,8 +150,10 @@ impl PolicyPlane {
         port: u16,
         ingress_mode: IngressMode,
     ) -> PolicyDecision {
-        let endpoint_rule = self.endpoints.host_match(host, port);
-        let evaluator = PolicyEvaluator::new(&self.bypass, &self.rules, self.providers.as_ref());
+        let snap = self.snapshot();
+        let endpoint_rule = snap.endpoints.host_match(host, port);
+        let evaluator =
+            PolicyEvaluator::new(&snap.bypass, &snap.rules, snap.providers.as_deref());
         let frozen = evaluator.freeze(now_unix());
         let input = EvaluateInput::connect(app, host, port, endpoint_rule, ingress_mode)
             .with_frozen(&frozen);
@@ -98,10 +188,12 @@ impl PolicyPlane {
         original_model: &str,
         ingress_mode: IngressMode,
     ) -> PolicyDecision {
-        let endpoint_match = self
+        let snap = self.snapshot();
+        let endpoint_match = snap
             .endpoints
             .match_request(host, port, method, path, websocket);
-        let evaluator = PolicyEvaluator::new(&self.bypass, &self.rules, self.providers.as_ref());
+        let evaluator =
+            PolicyEvaluator::new(&snap.bypass, &snap.rules, snap.providers.as_deref());
         let frozen = evaluator.freeze(now_unix());
         let input = EvaluateInput::request(
             app,
@@ -120,9 +212,10 @@ impl PolicyPlane {
 
 impl std::fmt::Debug for PolicyPlane {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let snap = self.snapshot();
         f.debug_struct("PolicyPlane")
-            .field("bypass_hosts", &self.bypass.global_hosts().len())
-            .field("endpoints", &self.endpoints.endpoints().len())
+            .field("bypass_hosts", &snap.bypass.global_hosts().len())
+            .field("endpoints", &snap.endpoints.endpoints().len())
             .finish_non_exhaustive()
     }
 }

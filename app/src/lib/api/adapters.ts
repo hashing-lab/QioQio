@@ -93,6 +93,12 @@ export function agentFromCanonical(a: CanonicalAgent): Agent {
     ingressSources: [...a.ingressSources],
     strategyOverride: a.strategyOverride,
     lastSeenAt: a.lastSeenAt,
+    activeProfileId: a.activeProfileId,
+    configSource: a.configSource,
+    configHealth: a.configHealth,
+    accessNote: a.accessNote,
+    instances: a.instances,
+    observedEndpoints: a.observedEndpoints,
   };
 }
 
@@ -106,6 +112,12 @@ export function unknownFromCanonical(u: UnknownProcess): import("@/data/types").
     hosts: u.hosts,
     lastSeenAt: u.lastSeenAt,
     ignored: u.ignored,
+    verificationLevel: u.verificationLevel,
+    attributionSource: u.attributionSource,
+    processStartTime: u.processStartTime,
+    parentPid: u.parentPid,
+    stableKey: u.stableKey,
+    evidence: u.evidence,
   };
 }
 

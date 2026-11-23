@@ -136,8 +136,9 @@ impl LlmGateway {
                 detail: "route without provider degraded to keep".to_string(),
             };
         };
-        let Some(meta) = plane
-            .providers()
+        let providers = plane.providers();
+        let Some(meta) = providers
+            .as_deref()
             .and_then(|registry| registry.get(provider))
         else {
             return RouteOutcome::DegradeKeep {

@@ -17,6 +17,7 @@
 //! mitmdump、不改真实系统代理；自动化测试只用 `--ephemeral-ports
 //! --insecure-test-keychain` + 隔离 `QIOQIO_HOME`。
 
+pub mod agents;
 pub mod attribution;
 pub mod ca;
 pub mod config;
@@ -25,6 +26,7 @@ pub mod error;
 pub mod events;
 pub mod health;
 pub mod instance;
+pub mod launch;
 pub mod logging;
 pub mod media_strip;
 pub mod paths;

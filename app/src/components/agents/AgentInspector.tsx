@@ -169,6 +169,12 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
           )}
         </div>
 
+        {agent.accessNote && (
+          <Notice tone="info" className="mt-3">
+            {agent.accessNote}
+          </Notice>
+        )}
+
         {access === "none" && (
           <Notice tone="warn" className="mt-3">
             当前为「仅 CLI 环境变量」接入模式，{agent.name} 的流量不经过
@@ -180,6 +186,31 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
               打开设置
             </button>
           </Notice>
+        )}
+
+        {!isUnknown && agent.instances && agent.instances.length > 0 && (
+          <div className="mt-3 rounded-[10px] border border-line px-3 py-2 text-[11.5px]">
+            <div className="mb-1 flex items-center justify-between text-fg-2">
+              <span className="font-medium">进程实例（PID 复用校验）</span>
+              <span className="text-[10.5px] text-fg-3">{agent.instances.length} 个</span>
+            </div>
+            <div className="flex flex-col gap-1">
+              {agent.instances.slice(0, 4).map((inst) => (
+                <div
+                  key={`${inst.pid}-${inst.processStartTime ?? "na"}`}
+                  className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                >
+                  <span className="font-mono text-fg">
+                    PID {inst.pid} · {inst.ingress}
+                  </span>
+                  <span className="text-fg-3">
+                    {inst.alive ? "活跃" : "已退出"}
+                    {inst.evidence.length > 0 ? ` · ${inst.evidence[0]}` : ""}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
         )}
 
         <div className="mt-4 mb-2 flex items-center justify-between px-0.5">
@@ -229,6 +260,47 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
           ruleIndex={ruleIndex}
           inherit={strategy.kind === "inherit"}
         />
+
+        {!isUnknown && (
+          <div className="mt-4 rounded-[10px] bg-black/[0.025] px-3 py-2.5 shadow-[0_0_0_0.5px_var(--qq-line-strong)] dark:bg-white/[0.03]">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[12.5px] font-medium">配置 Profile</div>
+                <div className="text-[10.5px] text-fg-3">
+                  仅切换模型/路由策略，不改动 Provider 凭据或系统代理
+                </div>
+              </div>
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={s.connection !== "open"}
+                onClick={() =>
+                  s.saveAgentProfile({
+                    name: `${agent.name} · ${strategy.kind}`,
+                    agentId: agent.id,
+                    strategy,
+                  })
+                }
+              >
+                保存当前为 Profile
+              </Button>
+            </div>
+            <div className="mt-2 flex items-center gap-2">
+              <Select
+                value={agent.activeProfileId ?? ""}
+                onChange={(v) => s.applyAgentProfile(agent.id, v || null)}
+                options={[
+                  { value: "", label: "未绑定 Profile（手工配置）" },
+                  ...s.agentProfiles.map((p) => ({
+                    value: p.id,
+                    label: `${p.name} (${p.strategy.kind})`,
+                  })),
+                ]}
+                className="flex-1"
+              />
+            </div>
+          </div>
+        )}
 
         {!isUnknown && (
           <div className="mt-4 rounded-[10px] bg-black/[0.025] px-3 py-2.5 shadow-[0_0_0_0.5px_var(--qq-line-strong)] dark:bg-white/[0.03]">

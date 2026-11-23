@@ -28,13 +28,13 @@ use hyper::body::Incoming;
 use hyper::service::Service;
 use hyper_util::rt::TokioIo;
 use qioqio_contract::{
-    ApiError, BabelTeleConfigPatch, ConfigPatch, ConflictAction, DiagnosticLevel,
+    AgentKind, ApiError, BabelTeleConfigPatch, ConfigPatch, ConflictAction, DiagnosticLevel,
     DiagnosticsCheckRequest, DiagnosticsCheckResponse, DiagnosticsCheckResult, DryRunInput,
     EgressTlsConfigPatch, EgressTlsConfigSnapshot, HealthState, HealthSummary, InternetHealth,
     LegacyHealth, LegacyHealthStatus, MAX_LOG_STORAGE_LIMIT_MB, MIN_LOG_STORAGE_LIMIT_MB,
     ManualBindingUpsert, PortConflict, PortViolation, PortsConfig, ProxyRestoreResult,
     RecoveryEvent, RecoverySnapshot, RequestLog, RequestStatus, RequestsPage, RuntimePhase,
-    RuntimeStatus, SettingsPatch, ShutdownResponse, ShutdownStatus, SystemProxyHealth,
+    RuntimeStatus, SettingsPatch, ShutdownResponse, ShutdownStatus, Strategy, SystemProxyHealth,
     TakeoverResult, True, UpstreamHealth, UpstreamSpec, UsageBucket, UsageGroupBy, UsageReport,
     WatchdogHealth, codes,
 };
@@ -419,21 +419,6 @@ fn known_unimplemented(method: &Method, path: &str) -> Option<&'static str> {
         (&Method::PATCH, ["ingress", _mode]) => {
             Some("ingress enable/disable requires the system proxy transaction (stage-5)")
         }
-        (&Method::GET, ["discovery"]) => Some("process discovery is implemented in stage-6"),
-        (&Method::GET, ["applications", _]) | (&Method::PATCH, ["applications", _]) => {
-            Some("application strategy overrides require stage-6 discovery")
-        }
-        (&Method::GET, ["agents", "unknown"])
-        | (&Method::POST, ["agents", "unknown", _, "ignore"])
-        | (&Method::POST, ["agents", "unknown", _, "convert"]) => {
-            Some("unknown-process triage is implemented in stage-6")
-        }
-        (&Method::GET, ["launch"])
-        | (&Method::POST, ["launch"])
-        | (&Method::GET, ["launch", _])
-        | (&Method::POST, ["launch", _, "stop"]) => {
-            Some("console launch sessions are implemented in stage-3")
-        }
         (&Method::GET, ["endpoints"])
         | (&Method::PUT, ["endpoints"])
         | (&Method::POST, ["endpoints"])
@@ -576,6 +561,28 @@ async fn route(
             cors,
         ),
         (&Method::GET, ["storage", "media", sha256]) => storage_media(rt, sha256, cors),
+        (&Method::GET, ["discovery"]) => discovery_list(rt, cors),
+        (&Method::POST, ["applications"]) => create_application(rt, body, cors),
+        (&Method::GET, ["applications", id]) => get_application(rt, id, cors),
+        (&Method::PATCH, ["applications", id]) => patch_application(rt, id, body, cors),
+        (&Method::DELETE, ["applications", id]) => delete_application(rt, id, cors),
+        (&Method::POST, ["applications", id, "profile"]) => {
+            apply_application_profile(rt, id, body, cors)
+        }
+        (&Method::GET, ["agents", "unknown"]) => unknown_agents_list(rt, cors),
+        (&Method::POST, ["agents", "unknown", id, "ignore"]) => {
+            ignore_unknown_agent(rt, id, body, cors)
+        }
+        (&Method::POST, ["agents", "unknown", id, "convert"]) => {
+            convert_unknown_agent(rt, id, body, cors)
+        }
+        (&Method::GET, ["agents", "profiles"]) => list_agent_profiles(rt, cors),
+        (&Method::POST, ["agents", "profiles"]) => upsert_agent_profile(rt, body, cors),
+        (&Method::DELETE, ["agents", "profiles", id]) => delete_agent_profile(rt, id, cors),
+        (&Method::GET, ["launch"]) => launch_list(rt, cors),
+        (&Method::POST, ["launch"]) => launch_start(rt, body, cors).await,
+        (&Method::GET, ["launch", id]) => launch_get(rt, id, cors),
+        (&Method::POST, ["launch", id, "stop"]) => launch_stop(rt, id, cors),
         (&Method::GET, ["policy"]) => policy_snapshot(rt, cors),
         (&Method::POST, ["rules", "dry-run"]) => dry_run(rt, body, cors),
         (&Method::GET, ["providers"]) => json_response(
@@ -2989,14 +2996,14 @@ fn bucket_to_contract(bucket: UsageBucketAcc) -> UsageBucket {
     }
 }
 
-/// `GET /api/policy`：evaluator 输入快照（一致性/调试用）。
+/// `GET /api/policy`：evaluator 输入快照（与数据面共享 PolicyPlane 唯一快照）。
 fn policy_snapshot(
     rt: &Arc<DaemonRuntime>,
     cors: Option<Vec<(&'static str, String)>>,
 ) -> Response<BoxBody> {
-    let sources = &rt.sources;
-    let rules_doc = sources.rules.to_document();
-    let endpoints: Vec<Value> = sources
+    let snap = rt.plane.snapshot();
+    let rules_doc = snap.rules.to_document();
+    let endpoints: Vec<Value> = snap
         .endpoints
         .endpoints()
         .iter()
@@ -3012,7 +3019,7 @@ fn policy_snapshot(
         "rules": serde_json::to_value(rules_doc).unwrap_or_default(),
         "endpoints": {"version": 1, "endpoints": endpoints},
         "providers": {"version": 1, "providers": providers},
-        "bypass": serde_json::to_value(sources.bypass.bypass_snapshot()).unwrap_or_default(),
+        "bypass": serde_json::to_value(snap.bypass.bypass_snapshot()).unwrap_or_default(),
         "models": "(model selection snapshot omitted: stored in the LLM gateway)"
     });
     json_response(StatusCode::OK, snapshot, cors)
@@ -3031,12 +3038,10 @@ fn dry_run(
         Ok(input) => input,
         Err(err) => return bad_request(&format!("invalid dry-run input: {err}"), cors),
     };
-    let evaluator = qioqio_policy::PolicyEvaluator::new(
-        &rt.sources.bypass,
-        &rt.sources.rules,
-        Some(&rt.providers),
-    );
-    let response = evaluator.dry_run(&rt.sources.endpoints, &input, "", false);
+    let snap = rt.plane.snapshot();
+    let evaluator =
+        qioqio_policy::PolicyEvaluator::new(&snap.bypass, &snap.rules, snap.providers.as_deref());
+    let response = evaluator.dry_run(&snap.endpoints, &input, "", false);
     json_response(
         StatusCode::OK,
         serde_json::to_value(response).unwrap_or_default(),
@@ -3046,13 +3051,489 @@ fn dry_run(
 
 /// `GET /api/providers`（无 key：只有 keyStored 布尔）。
 fn provider_views(rt: &Arc<DaemonRuntime>) -> Vec<Value> {
-    rt.providers
+    let Some(providers) = rt.plane.providers() else {
+        return Vec::new();
+    };
+    providers
         .list()
         .iter()
-        .map(|provider| {
-            serde_json::to_value(rt.providers.to_contract(provider)).unwrap_or_default()
-        })
+        .map(|provider| serde_json::to_value(providers.to_contract(provider)).unwrap_or_default())
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Stage 02：Agent 发现 / 应用管理 / 未知进程处置 / Profiles / Console Launch
+// ---------------------------------------------------------------------------
+
+fn discovery_list(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    rt.scan_local_agents();
+    let rules = rt.plane.rules();
+    let apps = rt
+        .agents
+        .list_agents(&rules, rt.system_proxy_context.process.as_ref());
+    json_response(StatusCode::OK, json!({ "applications": apps }), cors)
+}
+
+fn get_application(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let rules = rt.plane.rules();
+    let Some(app) =
+        rt.agents
+            .get_agent(&id, &rules, rt.system_proxy_context.process.as_ref())
+    else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("application '{id}' not found")),
+            cors,
+        );
+    };
+    json_response(StatusCode::OK, json!({ "application": app }), cors)
+}
+
+fn create_application(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let kind = body
+        .get("kind")
+        .and_then(|v| serde_json::from_value::<AgentKind>(v.clone()).ok())
+        .unwrap_or(AgentKind::Custom);
+    let path = body
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let bundle_id = body.get("bundleId").and_then(Value::as_str);
+    let endpoint = body.get("endpoint").and_then(Value::as_str);
+    let rules = rt.plane.rules();
+    match rt.agents.create_manual_agent(
+        &name,
+        kind,
+        &path,
+        bundle_id,
+        endpoint,
+        &rules,
+        rt.system_proxy_context.process.as_ref(),
+        crate::events::now_unix_ms() as f64,
+    ) {
+        Ok(app) => {
+            rt.bus.publish(
+                "agent.seen",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "agentId": app.id }),
+            );
+            json_response(StatusCode::CREATED, json!({ "application": app }), cors)
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn patch_application(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let strategy = if let Some(raw_strategy) = body.get("strategy") {
+        match serde_json::from_value::<Strategy>(raw_strategy.clone()) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => return bad_request(&format!("invalid strategy: {err}"), cors),
+        }
+    } else if let Some(legacy_policy) = body.get("policy").and_then(Value::as_str) {
+        match legacy_policy {
+            "inherit" => Some(Strategy::Inherit),
+            "bypass_llm" | "bypass_all" => Some(Strategy::Bypass),
+            other => {
+                return bad_request(&format!("unsupported legacy policy '{other}'"), cors);
+            }
+        }
+    } else {
+        None
+    };
+
+    let patch = crate::agents::AgentPatchInput {
+        name: body
+            .get("name")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        pinned: body.get("pinned").and_then(Value::as_bool),
+        hidden_from_dock: body.get("hiddenFromDock").and_then(Value::as_bool),
+        strategy,
+    };
+    let rules_path = rt.paths.rules_file();
+    match rt.agents.patch_agent(
+        &id,
+        patch,
+        &rt.plane,
+        &rules_path,
+        rt.system_proxy_context.process.as_ref(),
+        crate::events::now_unix_ms() as f64,
+    ) {
+        Ok(Some(app)) => {
+            rt.bus.publish(
+                "agent.seen",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "agentId": app.id }),
+            );
+            json_response(StatusCode::OK, json!({ "application": app }), cors)
+        }
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("application '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn delete_application(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let rules_path = rt.paths.rules_file();
+    match rt.agents.delete_agent(&id, &rt.plane, &rules_path) {
+        Ok(true) => {
+            rt.bus.publish(
+                "agent.seen",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "deletedAgentId": id }),
+            );
+            json_response(StatusCode::OK, json!({ "deleted": true }), cors)
+        }
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("application '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        ),
+    }
+}
+
+fn apply_application_profile(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let profile_id = body
+        .get("profileId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let rules_path = rt.paths.rules_file();
+    match rt.agents.apply_profile(
+        &id,
+        profile_id,
+        &rt.plane,
+        &rules_path,
+        rt.system_proxy_context.process.as_ref(),
+        crate::events::now_unix_ms() as f64,
+    ) {
+        Ok(Some(app)) => {
+            rt.bus.publish(
+                "agent.seen",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "agentId": app.id, "profileId": app.active_profile_id }),
+            );
+            json_response(StatusCode::OK, json!({ "application": app }), cors)
+        }
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("application '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn unknown_agents_list(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let list = rt.agents.list_unknown();
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(list).unwrap_or_else(|_| Value::Array(Vec::new())),
+        cors,
+    )
+}
+
+fn ignore_unknown_agent(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let ignored = body
+        .as_ref()
+        .and_then(|v| v.get("ignored"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    match rt.agents.set_unknown_ignored(&id, ignored) {
+        Ok(true) => {
+            rt.bus.publish(
+                "agent.seen",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "unknownId": id, "ignored": ignored }),
+            );
+            json_response(StatusCode::OK, json!({ "ok": true }), cors)
+        }
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("unknown process '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        ),
+    }
+}
+
+fn convert_unknown_agent(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let name = body
+        .as_ref()
+        .and_then(|v| v.get("name"))
+        .and_then(Value::as_str);
+    let kind = body
+        .as_ref()
+        .and_then(|v| v.get("kind"))
+        .and_then(|v| serde_json::from_value::<AgentKind>(v.clone()).ok());
+    let set_bypass = body
+        .as_ref()
+        .and_then(|v| v.get("bypass"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let rules_path = rt.paths.rules_file();
+    match rt.agents.convert_unknown(
+        &id,
+        name,
+        kind,
+        set_bypass,
+        &rt.plane,
+        &rules_path,
+        rt.system_proxy_context.process.as_ref(),
+        crate::events::now_unix_ms() as f64,
+    ) {
+        Ok(Some(app)) => {
+            rt.bus.publish(
+                "agent.seen",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "agentId": app.id }),
+            );
+            json_response(StatusCode::OK, json!({ "application": app }), cors)
+        }
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("unknown process '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn list_agent_profiles(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let profiles = rt.agents.list_profiles();
+    json_response(StatusCode::OK, json!({ "profiles": profiles }), cors)
+}
+
+fn upsert_agent_profile(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let id = body.get("id").and_then(Value::as_str);
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let agent_id = body.get("agentId").and_then(Value::as_str);
+    let description = body.get("description").and_then(Value::as_str);
+    let Some(strategy_val) = body.get("strategy") else {
+        return bad_request("profile requires a strategy object", cors);
+    };
+    let strategy: Strategy = match serde_json::from_value(strategy_val.clone()) {
+        Ok(s) => s,
+        Err(err) => return bad_request(&format!("invalid profile strategy: {err}"), cors),
+    };
+    match rt.agents.upsert_profile(
+        id,
+        name,
+        agent_id,
+        strategy,
+        description,
+        crate::events::now_unix_ms() as f64,
+    ) {
+        Ok(profile) => {
+            json_response(StatusCode::CREATED, json!({ "profile": profile }), cors)
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn delete_agent_profile(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    match rt.agents.delete_profile(&id) {
+        Ok(true) => json_response(StatusCode::OK, json!({ "deleted": true }), cors),
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("agent profile '{id}' not found")),
+            cors,
+        ),
+        Err(detail) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        ),
+    }
+}
+
+fn launch_list(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let sessions = rt
+        .launch
+        .list(rt.system_proxy_context.process.as_ref());
+    json_response(StatusCode::OK, json!({ "sessions": sessions }), cors)
+}
+
+fn launch_get(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let Some(session) = rt
+        .launch
+        .get(&id, rt.system_proxy_context.process.as_ref())
+    else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("launch session '{id}' not found")),
+            cors,
+        );
+    };
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(session).unwrap_or_default(),
+        cors,
+    )
+}
+
+async fn launch_start(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let req: crate::launch::LaunchRequest = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(err) => return bad_request(&format!("invalid launch request: {err}"), cors),
+    };
+    let Some(deps) = rt.launch_deps().await else {
+        return error_response(
+            StatusCode::CONFLICT,
+            &ApiError::new("services_not_running")
+                .with_detail("gateway listeners are not bound; cannot allocate launch proxy"),
+            cors,
+        );
+    };
+    match rt.launch.start(req, deps).await {
+        Ok(session) => json_response(
+            StatusCode::CREATED,
+            serde_json::to_value(session).unwrap_or_default(),
+            cors,
+        ),
+        Err(crate::launch::LaunchError::BadRequest(detail)) => bad_request(&detail, cors),
+        Err(crate::launch::LaunchError::PermissionDenied(detail)) => error_response(
+            StatusCode::FORBIDDEN,
+            &ApiError::new("permission_denied").with_detail(detail),
+            cors,
+        ),
+        Err(crate::launch::LaunchError::GatewayUnavailable(detail)) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &ApiError::new("launch_pool_exhausted").with_detail(detail),
+            cors,
+        ),
+        Err(crate::launch::LaunchError::Internal(detail)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        ),
+    }
+}
+
+fn launch_stop(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let Some(session) = rt.launch.stop(&id, &rt.agents, &rt.bus) else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("launch session '{id}' not found")),
+            cors,
+        );
+    };
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(session).unwrap_or_default(),
+        cors,
+    )
 }
 
 // ---------------------------------------------------------------------------

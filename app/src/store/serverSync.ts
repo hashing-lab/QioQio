@@ -101,6 +101,13 @@ export function refreshUnknown(): Promise<boolean> {
   });
 }
 
+export function refreshAgentProfiles(): Promise<boolean> {
+  return swallow("agentProfiles", async () => {
+    const { profiles } = await api.agentProfiles();
+    useQio.setState({ agentProfiles: profiles });
+  });
+}
+
 export function refreshRules(): Promise<boolean> {
   return swallow("rules", async () => {
     const { rules } = await api.rules();
@@ -188,6 +195,7 @@ export async function refreshAll(): Promise<void> {
     refreshStatus(),
     refreshDiscovery(),
     refreshUnknown(),
+    refreshAgentProfiles(),
     refreshRules(),
     refreshProviders(),
     refreshModels(),
@@ -231,6 +239,8 @@ export function connectRuntime(): () => void {
         break;
       case "agent.seen":
         schedule("discovery", refreshDiscovery);
+        schedule("unknown", refreshUnknown);
+        schedule("agentProfiles", refreshAgentProfiles);
         break;
       case "launch.updated":
         schedule("launch", refreshLaunch);

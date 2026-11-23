@@ -14,6 +14,9 @@ import type { IngressMode, IngressState, PortsConfig } from "@/lib/api/schema";
 
 export type { IngressMode, IngressState, PortsConfig } from "@/lib/api/schema";
 export type {
+  AgentInstance,
+  AgentProfile,
+  ObservedEndpoint,
   StrategyKind,
   Strategy,
   RuleAction,
@@ -92,6 +95,12 @@ export type Agent = {
   ingressSources?: IngressMode[];
   strategyOverride?: StrategyKind | "inherit";
   lastSeenAt?: number;
+  activeProfileId?: string;
+  configSource?: string;
+  configHealth?: string;
+  accessNote?: string;
+  instances?: import("@/lib/api/schema").AgentInstance[];
+  observedEndpoints?: import("@/lib/api/schema").ObservedEndpoint[];
 };
 
 export type Rule = {
@@ -212,6 +221,12 @@ export type UnknownProcess = {
   hosts: string[];
   lastSeenAt: number;
   ignored?: boolean;
+  verificationLevel?: import("@/lib/api/schema").AttributionConfidence;
+  attributionSource?: import("@/lib/api/schema").AgentAttributionSource;
+  processStartTime?: number;
+  parentPid?: number;
+  stableKey?: string;
+  evidence?: string[];
 };
 
 export type ProxyService = {

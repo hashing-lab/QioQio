@@ -107,6 +107,24 @@ impl Paths {
         self.policy_dir.join("fingerprint-profiles.json")
     }
 
+    /// Agent 注册表与已知/已忽略未知进程持久化文件（`<home>/config/agents.json`，0600）。
+    #[must_use]
+    pub fn agents_file(&self) -> PathBuf {
+        self.policy_dir.join("agents.json")
+    }
+
+    /// Agent Profile 持久化文件（`<home>/config/agent-profiles.json`，0600）。
+    #[must_use]
+    pub fn agent_profiles_file(&self) -> PathBuf {
+        self.policy_dir.join("agent-profiles.json")
+    }
+
+    /// 路由规则持久化文件（`<home>/config/rules.json`，0600）。
+    #[must_use]
+    pub fn rules_file(&self) -> PathBuf {
+        self.policy_dir.join("rules.json")
+    }
+
     /// Control API Bearer token 文件（0600）。
     #[must_use]
     pub fn control_token_file(&self) -> PathBuf {

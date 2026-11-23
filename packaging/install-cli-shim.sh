@@ -1,33 +1,41 @@
 #!/usr/bin/env bash
-# [RETIRED — Stage 9 Rust 迁移] CLI PATH Shim 安装器。
+# QioQio CLI PATH Shim 安装包装器：转交 Rust CLI `qioqio shim` 执行。
 #
-# 本脚本在 Python MVP 时代复用 router/shim.py 实现（阶段 8 C 节）。Stage 9
-# Python→Rust 迁移后：
-#   - router/shim.py 已随 Python 实现归档至 archive/python-legacy/（红线：
-#     打包脚本不得 import 归档 Python）；
-#   - Rust CLI（crates/qioqio-cli）尚未实现 shim 子命令（现状子命令仅：
-#     health/status/config/settings/requests/usage/providers/policy/ingress/
-#     diagnostics/dry-run/events/shutdown/ca）。
-# 因此本脚本**当前无可用实现**：直接如实退出，绝不假装安装成功，
-# 也绝不写任何文件。qioqio-daemon binary 的安装见 install-daemon.sh
-# （binary 落位于 ~/.local/share/qioqio/bin，与旧 shim 目录约定一致）。
-#
-# 未来 Rust CLI 补齐 `qioqio shim install/uninstall` 后，本脚本恢复为
-# 对应包装器（保留 marker PATH block + 内容级归属判定语义）。
+# 安全约束：
+# - 仅安装/卸载带 `# qioqio cli-integration shim` 标记的 wrapper；
+# - 绝不覆盖既有的非 QioQio 可执行文件；
+# - 绝不静默修改 shell rc 文件（仅在显式传入 `--rc-file` 时修改可逆 marker 块）。
 set -euo pipefail
 
-cat >&2 <<'EOF'
-== install-cli-shim.sh: NOT AVAILABLE（Rust 迁移阶段）==
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-原因：
-  - Python 实现（router/shim.py）已归档至 archive/python-legacy/；
-  - Rust CLI 尚无 shim 子命令（见 crates/qioqio-cli/src/main.rs）。
+find_qioqio_bin() {
+  if [[ -n "${QIOQIO_BIN:-}" && -x "${QIOQIO_BIN}" ]]; then
+    printf '%s\n' "${QIOQIO_BIN}"
+    return 0
+  fi
+  if command -v qioqio >/dev/null 2>&1; then
+    command -v qioqio
+    return 0
+  fi
+  for cand in \
+    "${HOME}/.local/share/qioqio/bin/qioqio" \
+    "${ROOT_DIR}/target/release/qioqio" \
+    "${ROOT_DIR}/target/debug/qioqio"; do
+    if [[ -x "${cand}" ]]; then
+      printf '%s\n' "${cand}"
+      return 0
+    fi
+  done
+  return 1
+}
 
-替代路径：
-  1) 安装 daemon binary：./packaging/install-daemon.sh（dry-run 默认，--apply 生效）
-  2) 若你需要把 `qioqio` CLI 加入 PATH：手动 export PATH="$HOME/.local/share/qioqio/bin:$PATH"
-     （安装器只装 binary，绝不自动改写你的 shell rc 文件）
+if ! BIN="$(find_qioqio_bin)"; then
+  echo "qioqio binary not found; build with 'cargo build --release -p qioqio-cli --offline' or set QIOQIO_BIN" >&2
+  exit 1
+fi
 
-现状记录：docs/implementation/KNOWN-LIMITATIONS.md（CLI shim 缺口）。
-EOF
-exit 1
+if [[ $# -eq 0 ]]; then
+  exec "${BIN}" shim install
+fi
+exec "${BIN}" shim "$@"

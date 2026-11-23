@@ -11,13 +11,13 @@ use std::process::ExitCode;
 
 use qioqio_cli::client::{ControlClient, Response};
 use qioqio_cli::error::CliError;
-use qioqio_cli::{ca, paths};
+use qioqio_cli::{ca, paths, shim};
 use serde_json::{Value, json};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("qioqio: {err}");
             ExitCode::from(err.exit_code())
@@ -89,24 +89,33 @@ impl GlobalOptions {
     }
 }
 
-fn run(args: &[String]) -> Result<(), CliError> {
+fn run(args: &[String]) -> Result<ExitCode, CliError> {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("{} {}", qioqio_core::APP_NAME, qioqio_core::VERSION);
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     let (options, consumed) = GlobalOptions::parse(args)?;
     let rest = &args[consumed..];
     let Some(command) = rest.first().map(String::as_str) else {
         print_help();
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     };
     let command_args = &rest[1..];
     if command == "ca" {
-        return ca_command(command_args, &options);
+        ca_command(command_args, &options)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command == "shim" {
+        shim_command(command_args, &options)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command == "launch" {
+        let code = launch_command(command_args, &options)?;
+        return Ok(ExitCode::from((code & 0xff) as u8));
     }
     let client = options.client();
     match command {
@@ -133,7 +142,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
             )));
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn ca_command(args: &[String], options: &GlobalOptions) -> Result<(), CliError> {
@@ -153,6 +162,133 @@ fn ca_command(args: &[String], options: &GlobalOptions) -> Result<(), CliError> 
         }
         other => Err(CliError::Usage(format!("unknown ca subcommand {other}"))),
     }
+}
+
+fn shim_command(args: &[String], options: &GlobalOptions) -> Result<(), CliError> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let rest = args.get(1..).unwrap_or(&[]);
+    let mut shim_dir_override: Option<std::path::PathBuf> = None;
+    let mut rc_file: Option<std::path::PathBuf> = None;
+    let mut proxy_port_override: Option<u16> = None;
+    let mut tools: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < rest.len() {
+        match rest[index].as_str() {
+            "--dir" => {
+                shim_dir_override = Some(std::path::PathBuf::from(string_arg(rest, index)?));
+                index += 1;
+            }
+            "--rc-file" => {
+                rc_file = Some(std::path::PathBuf::from(string_arg(rest, index)?));
+                index += 1;
+            }
+            "--proxy-port" => {
+                let raw = string_arg(rest, index)?;
+                let port: u16 = raw
+                    .parse()
+                    .map_err(|_| CliError::Usage(format!("invalid --proxy-port {raw}")))?;
+                proxy_port_override = Some(port);
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!("unknown shim flag {other}")));
+            }
+            tool => tools.push(tool.to_string()),
+        }
+        index += 1;
+    }
+
+    let home = options.home();
+    let shim_dir = shim::resolve_shim_dir(shim_dir_override.as_deref());
+    let proxy_port = shim::resolve_frontend_port(&home, proxy_port_override);
+    let ca_cert = qioqio_platform::CaStorePaths::under(home.join("runtime/router/state"))
+        .cert_path();
+
+    match sub {
+        "install" => {
+            let report = shim::install_shims(&shim_dir, &tools, proxy_port, Some(&ca_cert))?;
+            if let Some(ref rc) = rc_file {
+                shim::apply_path_block(rc, &shim_dir)?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report)
+                    .map_err(|e| CliError::Local(e.to_string()))?
+            );
+            Ok(())
+        }
+        "uninstall" => {
+            let removed = shim::uninstall_shims(&shim_dir, &tools)?;
+            if let Some(ref rc) = rc_file {
+                let _ = shim::remove_path_block(rc)?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "shimDir": shim_dir.display().to_string(),
+                    "removed": removed,
+                }))
+                .map_err(|e| CliError::Local(e.to_string()))?
+            );
+            Ok(())
+        }
+        "status" => {
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let report = shim::status_with_path(&shim_dir, &tools, proxy_port, &path_env);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report)
+                    .map_err(|e| CliError::Local(e.to_string()))?
+            );
+            Ok(())
+        }
+        "path-block" => {
+            print!("{}", shim::format_path_block(&shim_dir));
+            Ok(())
+        }
+        other => Err(CliError::Usage(format!("unknown shim subcommand {other}"))),
+    }
+}
+
+fn launch_command(args: &[String], options: &GlobalOptions) -> Result<i32, CliError> {
+    let mut proxy_url_override: Option<String> = None;
+    let mut agent_label: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--" => {
+                index += 1;
+                break;
+            }
+            "--proxy-url" => {
+                proxy_url_override = Some(string_arg(args, index)?);
+                index += 1;
+            }
+            "--agent" => {
+                agent_label = Some(string_arg(args, index)?);
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!("unknown launch flag {other}")));
+            }
+            _ => break,
+        }
+        index += 1;
+    }
+
+    let Some(executable) = args.get(index) else {
+        return Err(CliError::Usage(
+            "usage: qioqio launch [--proxy-url URL] [--] <command> [args...]".into(),
+        ));
+    };
+    let child_args = &args[(index + 1)..];
+    let home = options.home();
+    let proxy_port = shim::resolve_frontend_port(&home, None);
+    let proxy_url = proxy_url_override.unwrap_or_else(|| format!("http://127.0.0.1:{proxy_port}"));
+    let ca_cert = qioqio_platform::CaStorePaths::under(home.join("runtime/router/state"))
+        .cert_path();
+    let ca_opt = ca_cert.exists().then_some(ca_cert.as_path());
+    shim::run_launch_wrapper(executable, child_args, &proxy_url, ca_opt, agent_label.as_deref())
 }
 
 fn config_command(args: &[String], client: &ControlClient) -> Result<(), CliError> {
@@ -543,5 +679,7 @@ fn print_help() {
     println!("  ingress                   GET /api/ingress");
     println!("本地（daemon 停止时可用）:");
     println!("  ca init|info              生成本地 CA 材料（0600；不自动信任）");
+    println!("  shim install|uninstall|status|path-block [--dir DIR] [--rc-file FILE] [TOOLS...]");
+    println!("  launch [--proxy-url URL] [--] <cmd> [args...]");
     println!("  --version                 打印版本");
 }
