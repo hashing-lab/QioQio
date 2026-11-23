@@ -13,6 +13,7 @@
 //! 默认构建完全不引入 mitmproxy 依赖树。
 
 pub mod flow;
+pub mod quic_initial;
 pub mod redirector;
 pub mod tls_fingerprint;
 

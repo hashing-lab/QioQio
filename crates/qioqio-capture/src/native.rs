@@ -55,6 +55,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::flow::{FlowCounters, FlowMetadata, FlowSource};
+use crate::quic_initial::{
+    QuicInitialAssembler, current_runtime_quic_capability, parse_quic_initial_datagram,
+};
+use qioqio_contract::{IngressTlsInfo, QuicCaptureCapability};
 
 /// 桥配置。两个值都必须非零（构造时钳到 ≥1）。
 #[derive(Debug, Clone)]
@@ -244,6 +248,24 @@ pub fn flow_metadata_from_tunnel(tunnel: &TunnelInfo) -> FlowMetadata {
     }
     meta.opened_at_ms = now_ms();
     meta
+}
+
+/// feature `mitmproxy-native` 下可挂接的 QUIC Initial UDP 数据报观测入口（解耦纯解析；当前运行时不虚报已捕获实时 UDP 流）。
+#[must_use]
+pub fn observe_quic_initial_datagram(datagram: &[u8], observed_at: u64) -> IngressTlsInfo {
+    parse_quic_initial_datagram(datagram, observed_at)
+}
+
+/// 为未来原生 UDP 会话预留的有界 CRYPTO 重组器构造入口。
+#[must_use]
+pub fn new_quic_initial_assembler() -> QuicInitialAssembler {
+    QuicInitialAssembler::new()
+}
+
+/// mitmproxy-native 路径下的 QUIC 能力声明（在真正接入 UDP redirector 前恒为 `unobservable`）。
+#[must_use]
+pub fn native_quic_capability() -> QuicCaptureCapability {
+    current_runtime_quic_capability()
 }
 
 fn now_ms() -> Option<u64> {
