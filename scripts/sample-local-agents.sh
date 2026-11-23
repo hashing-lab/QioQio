@@ -106,6 +106,12 @@ api_get_requests() {
     "http://127.0.0.1:$CONTROL_PORT/api/requests?limit=200"
 }
 
+api_get_profiles() {
+  curl -sS --max-time 5 \
+    -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:$CONTROL_PORT/api/fingerprints/profiles"
+}
+
 latest_req_count() {
   api_get_requests | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("requests", [])))'
 }
@@ -236,13 +242,15 @@ WATCHER_PID=""
 
 # 6. 汇总脱敏采样报告 JSON 到 stdout
 FINAL_REQS="$TMP_HOME/final-requests.json"
+FINAL_PROFILES="$TMP_HOME/final-profiles.json"
 api_get_requests > "$FINAL_REQS"
+api_get_profiles > "$FINAL_PROFILES"
 EVENTS_FILE="$TMP_HOME/runtime/router/logs/events.jsonl"
 
-python3 - "$RUN_LOG" "$SOCK_LOG" "$EVENTS_FILE" "$FINAL_REQS" "$CLAUDE_BIN" "$PI_BIN" "$NODE_BIN" "$CURL_BIN" << 'PY'
+python3 - "$RUN_LOG" "$SOCK_LOG" "$EVENTS_FILE" "$FINAL_REQS" "$FINAL_PROFILES" "$CLAUDE_BIN" "$PI_BIN" "$NODE_BIN" "$CURL_BIN" << 'PY'
 import json, sys, pathlib, subprocess
 
-run_log, sock_log, events_file, final_reqs, claude_bin, pi_bin, node_bin, curl_bin = sys.argv[1:]
+run_log, sock_log, events_file, final_reqs, final_profiles, claude_bin, pi_bin, node_bin, curl_bin = sys.argv[1:]
 
 runs = [json.loads(line) for line in pathlib.Path(run_log).read_text().splitlines() if line.strip()]
 sock_rows = []
@@ -284,6 +292,8 @@ for r in runs:
             "method": q.get("method"),
             "status": q.get("status"),
             "code": q.get("code"),
+            "agentLabel": q.get("agentLabel"),
+            "applicationAttribution": q.get("applicationAttribution"),
             "ingressTls": q.get("ingressTls"),
         }
         for q in matched_reqs
@@ -298,6 +308,8 @@ for r in runs:
             if ja4:
                 distinct_agent_ja4.setdefault(ja4, set()).add(r["label"])
 
+profiles_snap = json.loads(pathlib.Path(final_profiles).read_text())
+
 print(json.dumps({
     "versions": {
         "claude": ver(claude_bin),
@@ -309,5 +321,6 @@ print(json.dumps({
     "socketObservationsCount": len(sock_rows),
     "socketUniquePairs": sorted({(s["pid"], s["comm"]) for s in sock_rows}),
     "agentJa4CollisionMap": {k: sorted(list(v)) for k, v in distinct_agent_ja4.items()},
+    "fingerprintProfiles": profiles_snap,
 }, indent=2, ensure_ascii=False))
 PY

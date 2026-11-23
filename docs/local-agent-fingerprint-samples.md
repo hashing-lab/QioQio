@@ -78,7 +78,18 @@
 
 ---
 
-## 5. 可复现采样命令
+## 5. Phase E+F 落地后实机端到端全链路复验（`MacosSocketProcessResolver` + 融合画像）
+
+在 Phase E/F 编译完成后的隔离实机复验（`bash scripts/sample-local-agents.sh`）中：
+- `curl 8.7.1`（PID `43087` / `43215`）：`agentLabel = "curl"`, `applicationAttribution = { appName: "curl", attributionSource: "authoritative", confidence: "best_effort", ambiguous: false }`；
+- `node v26.13.1`（PID `43352` / `43501`）：`agentLabel = "node"`, `applicationAttribution = { appName: "node", attributionSource: "authoritative", ambiguous: false }`（首两次观测）；
+- `claude 2.1.311`（PID `43644` / `43954` / `44080`）：`agentLabel = "claude"`, `applicationAttribution = { appName: "claude", attributionSource: "authoritative", ambiguous: false, ja4: "t13d1713h1_5b57614c22b0_7f527383e249" }`；
+- `pi 1.6.0`（PID `44183` / `44293` / `44409`，`lsof` 短名为 `node`）：`MacosSocketProcessResolver` 从 `ps` 入口参数准确识别 `pi`，`agentLabel = "pi"`, `applicationAttribution = { appName: "pi", attributionSource: "authoritative", ambiguous: true, candidateApps: ["node", "pi"], ja4: "t13d5212h1_b262b3658495_e44827223d20" }`。
+- `/api/fingerprints/profiles` 如实汇总了 3 条画像（其中 `t13d5212h1_b262b3658495_e44827223d20` 标记 `ambiguous: true`, `observedApps: ["node", "pi"]`, `totalObservations: 5`）及 `quicCapability.status == "unobservable"`。
+
+---
+
+## 6. 可复现采样命令
 
 在仓库根目录（已完成 `cargo build --bin qioqio-daemon --offline`）执行：
 
