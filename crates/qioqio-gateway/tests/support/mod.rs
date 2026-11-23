@@ -423,7 +423,7 @@ impl http_body::Body for ChannelBody {
 
 fn box_text(text: String) -> BoxBody {
     Full::new(Bytes::from(text))
-        .map_err(|err| Box::new(err) as BoxError)
+        .map_err(|never| match never {})
         .boxed_unsync()
 }
 
@@ -672,7 +672,7 @@ async fn ws_echo_upgrade(log: &WsLog, req: Request<Incoming>) -> http::Response<
     let response = builder
         .body(
             Full::new(Bytes::new())
-                .map_err(|err| Box::new(err) as BoxError)
+                .map_err(|never| match never {})
                 .boxed_unsync(),
         )
         .unwrap();
@@ -991,7 +991,7 @@ async fn mock_provider_respond(
             .header("x-mock-provider", usage)
             .body(
                 Full::new(Bytes::from(response.to_string()))
-                    .map_err(|err| Box::new(err) as BoxError)
+                    .map_err(|never| match never {})
                     .boxed_unsync(),
             )
             .unwrap();

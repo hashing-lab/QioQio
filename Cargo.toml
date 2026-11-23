@@ -9,9 +9,9 @@ members = [
 version = "0.1.0"
 edition = "2024"
 authors = ["qioqio contributors"]
-# Stage 9 迁移决定：锁定与实测工具链一致的 MSRV（stage-9-rust-migration-plan.md §4.3）。
+# wreq 0.16.4 要求 MSRV >= 1.98（当前以 rust-toolchain.toml 锁定 1.100.0 实测验证）。
 # 各 crate 通过 `rust-version.workspace = true` 显式继承。
-rust-version = "1.93"
+rust-version = "1.98"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -41,6 +41,13 @@ fs2 = "0.4"
 flate2 = "1"
 sha2 = "0.10"
 base64 = "0.23"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# Egress TLS/HTTP2 指纹模拟：锁定正式发布版（Apache-2.0，MSRV 1.98）；
+# btls-sys 0.5.6 的 prefix-symbols 在 macOS 上会跳过 C 库符号重命名却仍改写 bindgen link_name
+# 导致 Arm64 链接失败（macOS 无 OpenSSL 符号冲突，Linux 单独在 gateway manifest 按 target 启用）；
+# 不启用 cookies/gzip/brotli/deflate/zstd/system-proxy，保持透明代理语义。
+wreq = { version = "=0.16.4", features = ["stream"] }
+wreq-util = { version = "=0.2.1", default-features = false, features = ["emulation"] }
 # qioqio-capture（feature `mitmproxy-native`，默认关闭）：mitmproxy Rust core v0.12.10。
 # crates.io 上 `mitmproxy = "0.0.1"` 只是占位（cargo search 实测），必须用 git rev 锁定；
 # 该 rev 是规划阶段在 rustc 1.93.1 下实测 cargo check 通过的最近兼容版本（MSRV 1.88）。

@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
+use http_body_util::BodyExt;
 use http_body_util::combinators::UnsyncBoxBody;
-use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -359,15 +359,11 @@ impl InspectedBody {
                     && let Some(rewritten) = rewrite_model_bytes(&bytes, &scan, target_model)
                 {
                     let len = rewritten.len() as u64;
-                    let body = Full::new(rewritten)
-                        .map_err(|err| Box::new(err) as BoxError)
-                        .boxed_unsync();
+                    let body = crate::forward::full_body(rewritten);
                     return (body, len, true);
                 }
                 let len = bytes.len() as u64;
-                let body = Full::new(bytes)
-                    .map_err(|err| Box::new(err) as BoxError)
-                    .boxed_unsync();
+                let body = crate::forward::full_body(bytes);
                 (body, len, false)
             }
             Self::Spilled {
@@ -477,7 +473,11 @@ async fn send_file_range(
             Ok(0) => break,
             Ok(n) => {
                 remaining -= n as u64;
-                if tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                if tx
+                    .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                    .await
+                    .is_err()
+                {
                     return false;
                 }
             }
@@ -543,7 +543,12 @@ pub async fn collect_or_spill(
             if let Some(cap) = body_capture_cap
                 && !spill_preview_truncated
             {
-                append_preview_bounded(&mut spill_preview_buf, data, cap, &mut spill_preview_truncated);
+                append_preview_bounded(
+                    &mut spill_preview_buf,
+                    data,
+                    cap,
+                    &mut spill_preview_truncated,
+                );
             }
             continue;
         }
@@ -562,9 +567,19 @@ pub async fn collect_or_spill(
                 .map_err(|err| ForwardError::Protocol(Box::new(err)))?;
 
             if let Some(cap) = body_capture_cap {
-                append_preview_bounded(&mut spill_preview_buf, &mem_buf, cap, &mut spill_preview_truncated);
+                append_preview_bounded(
+                    &mut spill_preview_buf,
+                    &mem_buf,
+                    cap,
+                    &mut spill_preview_truncated,
+                );
                 if !spill_preview_truncated {
-                    append_preview_bounded(&mut spill_preview_buf, data, cap, &mut spill_preview_truncated);
+                    append_preview_bounded(
+                        &mut spill_preview_buf,
+                        data,
+                        cap,
+                        &mut spill_preview_truncated,
+                    );
                 }
             }
             mem_buf = Vec::new();
@@ -616,11 +631,7 @@ fn append_preview_bounded(buf: &mut Vec<u8>, data: &[u8], cap: usize, truncated:
     }
 }
 
-fn format_preview_from_slice(
-    buf: &[u8],
-    cap: Option<usize>,
-    truncated: bool,
-) -> Option<String> {
+fn format_preview_from_slice(buf: &[u8], cap: Option<usize>, truncated: bool) -> Option<String> {
     let cap = cap?;
     if buf.is_empty() && !truncated {
         return None;
@@ -688,10 +699,14 @@ mod tests {
 
     #[test]
     fn content_type_classification_handles_text_json_and_binary() {
-        assert!(is_text_like_content_type(Some("application/json; charset=utf-8")));
+        assert!(is_text_like_content_type(Some(
+            "application/json; charset=utf-8"
+        )));
         assert!(is_text_like_content_type(Some("text/event-stream")));
         assert!(is_text_like_content_type(Some("application/problem+json")));
-        assert!(!is_text_like_content_type(Some("multipart/form-data; boundary=abc")));
+        assert!(!is_text_like_content_type(Some(
+            "multipart/form-data; boundary=abc"
+        )));
         assert!(!is_text_like_content_type(Some("application/octet-stream")));
         assert!(!is_text_like_content_type(Some("image/png")));
         assert!(!is_text_like_content_type(Some("video/mp4")));
@@ -699,7 +714,9 @@ mod tests {
 
         assert!(is_json_content_type(Some("application/json")));
         assert!(is_json_content_type(Some("application/vnd.api+json")));
-        assert!(!is_json_content_type(Some("multipart/form-data; boundary=abc")));
+        assert!(!is_json_content_type(Some(
+            "multipart/form-data; boundary=abc"
+        )));
         assert!(!is_json_content_type(Some("application/octet-stream")));
         assert!(is_json_content_type(None));
     }

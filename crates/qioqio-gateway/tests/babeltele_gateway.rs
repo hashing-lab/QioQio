@@ -123,7 +123,7 @@ impl Service<http::Request<Incoming>> for CustomMockService {
                 builder = builder.header(http::header::CONTENT_ENCODING, enc);
             }
             let boxed = Full::new(Bytes::from(reply.body))
-                .map_err(|e| Box::new(e) as support::BoxError)
+                .map_err(|never| match never {})
                 .boxed_unsync();
             Ok(builder.body(boxed).unwrap())
         })

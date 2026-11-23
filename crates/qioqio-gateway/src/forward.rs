@@ -258,3 +258,11 @@ pub fn box_incoming_limited(body: Incoming, max_bytes: u64) -> BoxBody {
         .map_err(|err| Box::new(err) as BoxError)
         .boxed_unsync()
 }
+
+/// 把静态/内存字节装箱为 [`BoxBody`]（零 `Infallible` unreachable 警告）。
+#[must_use]
+pub fn full_body(data: impl Into<Bytes>) -> BoxBody {
+    http_body_util::Full::new(data.into())
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}

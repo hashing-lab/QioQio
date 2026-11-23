@@ -3,6 +3,7 @@ name = "qioqio-gateway"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
+rust-version.workspace = true
 description = "本地代理网关：Frontend/内部 MITM、pre-TLS 策略接线、TLS MITM 与上游转发"
 
 [dependencies]
@@ -36,6 +37,12 @@ base64 = "0.23"
 uuid = { version = "1", features = ["v4"] }
 # leaf 证书有效期（rcgen 依赖 time；0.3.5x 起无 feature 门控，now-1d → +398d）
 time = "0.3"
+futures-util.workspace = true
+wreq.workspace = true
+wreq-util.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wreq = { workspace = true, features = ["prefix-symbols"] }
 
 [dev-dependencies]
 # 回归测试解析 CA/leaf 扩展：2026-11-23 真机 MITM 验证发现缺 CA:TRUE/EKU 的

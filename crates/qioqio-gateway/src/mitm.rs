@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::Service;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -53,7 +53,7 @@ use crate::{
     error::{GatewayError, Result},
     events::{EventSink, new_connection_id},
     flow::{FlowOutcome, FlowRecord, FlowSink},
-    forward::{BoxBody, ForwardError, forward_request},
+    forward::{BoxBody, ForwardError, forward_request, full_body},
     headers::{sanitize_request_headers, sanitize_response_headers},
     llm::{AdapterKind, LlmGateway, RouteOutcome, RoutePlan, UsageAccumulator, adapter_kind_for},
     policy::{MitmAppPayload, PolicyPlane},
@@ -187,19 +187,11 @@ fn text_response(status: StatusCode, message: &str, close: bool) -> http::Respon
         builder = builder.header(http::header::CONNECTION, "close");
     }
     builder
-        .body(
-            Full::new(Bytes::from(format!("qioqio-gateway: {message}\n")))
-                .map_err(|err| Box::new(err) as crate::forward::BoxError)
-                .boxed_unsync(),
-        )
+        .body(full_body(format!("qioqio-gateway: {message}\n")))
         .unwrap_or_else(|_| {
             http::Response::builder()
                 .status(status)
-                .body(
-                    Full::new(Bytes::new())
-                        .map_err(|err| Box::new(err) as crate::forward::BoxError)
-                        .boxed_unsync(),
-                )
+                .body(full_body(Bytes::new()))
                 .expect("static response")
         })
 }
@@ -207,11 +199,7 @@ fn text_response(status: StatusCode, message: &str, close: bool) -> http::Respon
 fn established_response() -> http::Response<BoxBody> {
     http::Response::builder()
         .status(StatusCode::OK)
-        .body(
-            Full::new(Bytes::new())
-                .map_err(|err| Box::new(err) as crate::forward::BoxError)
-                .boxed_unsync(),
-        )
+        .body(full_body(Bytes::new()))
         .expect("static CONNECT 200 response")
 }
 
@@ -869,11 +857,7 @@ impl OriginService {
             builder = builder.header(name, value);
         }
         let response = builder
-            .body(
-                Full::new(Bytes::new())
-                    .map_err(|err| Box::new(err) as crate::forward::BoxError)
-                    .boxed_unsync(),
-            )
+            .body(full_body(Bytes::new()))
             .unwrap_or_else(|_| unreachable_response());
 
         // relay + flow（101 已交付，upgrade socket 由 hyper 提供）。
@@ -1431,9 +1415,7 @@ async fn forward_http_request(
             }
             if let Some(modified_bytes) = opt.modified_body {
                 let len = modified_bytes.len() as u64;
-                let body = Full::new(Bytes::from(modified_bytes))
-                    .map_err(|err| Box::new(err) as crate::forward::BoxError)
-                    .boxed_unsync();
+                let body = full_body(modified_bytes);
                 (body, len, true)
             } else {
                 inspected.into_forward_body(rewrite_model.as_deref())
@@ -1989,12 +1971,7 @@ async fn finish_mode_b_response(
             if !is_sse && let Ok(val) = HeaderValue::from_str(&out_len.to_string()) {
                 parts.headers.insert(http::header::CONTENT_LENGTH, val);
             }
-            http::Response::from_parts(
-                parts,
-                Full::new(Bytes::from(out_bytes))
-                    .map_err(|err| Box::new(err) as crate::forward::BoxError)
-                    .boxed_unsync(),
-            )
+            http::Response::from_parts(parts, full_body(out_bytes))
         }
         ModeBResponseOutcome::Failed {
             error,
@@ -2324,11 +2301,7 @@ fn join_path_and_query(
 fn unreachable_response() -> http::Response<BoxBody> {
     http::Response::builder()
         .status(StatusCode::INTERNAL_SERVER_ERROR)
-        .body(
-            Full::new(Bytes::new())
-                .map_err(|err| Box::new(err) as crate::forward::BoxError)
-                .boxed_unsync(),
-        )
+        .body(full_body(Bytes::new()))
         .expect("static response")
 }
 

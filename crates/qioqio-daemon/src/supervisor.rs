@@ -915,11 +915,9 @@ fn decide_upstream(
             // 接管/恢复窗口内系统代理指向自己 frontend（127.0.0.1:18080）
             // 是真实场景，把「自己」当 upstream 会成环（另见 gateway
             // `upstream_conflict` 对显式配置的同类防线）。
-            Ok(resolved @ UpstreamSpec::Explicit { port, .. }) if service_ports.contains(&port) => {
-                Ok(UpstreamResolution::FallbackDirect(
-                    AutoUpstreamReject::SelfLoop(port),
-                ))
-            }
+            Ok(UpstreamSpec::Explicit { port, .. }) if service_ports.contains(&port) => Ok(
+                UpstreamResolution::FallbackDirect(AutoUpstreamReject::SelfLoop(port)),
+            ),
             Ok(resolved) => {
                 UpstreamRoute::from_resolved(&resolved).map(UpstreamResolution::Resolved)
             }

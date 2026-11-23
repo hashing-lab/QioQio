@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::Service;
 use hyper_util::rt::TokioIo;
@@ -212,19 +212,13 @@ fn text_response(status: StatusCode, message: &str, close: bool) -> http::Respon
         builder = builder.header(http::header::CONNECTION, "close");
     }
     builder
-        .body(
-            Full::new(Bytes::from(format!("qioqio-gateway: {message}\n")))
-                .map_err(|err| Box::new(err) as crate::forward::BoxError)
-                .boxed_unsync(),
-        )
+        .body(crate::forward::full_body(format!(
+            "qioqio-gateway: {message}\n"
+        )))
         .unwrap_or_else(|_| {
             http::Response::builder()
                 .status(status)
-                .body(
-                    Full::new(Bytes::new())
-                        .map_err(|err| Box::new(err) as crate::forward::BoxError)
-                        .boxed_unsync(),
-                )
+                .body(crate::forward::full_body(Bytes::new()))
                 .expect("static response builds")
         })
 }
@@ -790,11 +784,7 @@ impl FrontendService {
             builder = builder.header(name, value);
         }
         let response = builder
-            .body(
-                Full::new(Bytes::new())
-                    .map_err(|err| Box::new(err) as crate::forward::BoxError)
-                    .boxed_unsync(),
-            )
+            .body(crate::forward::full_body(Bytes::new()))
             .unwrap_or_else(|_| unreachable_response());
 
         let connection_id = self.connection_id.clone();
@@ -1063,22 +1053,14 @@ fn established_response() -> http::Response<BoxBody> {
             http::HeaderName::from_static("proxy-agent"),
             "qioqio-gateway-frontend",
         )
-        .body(
-            Full::new(Bytes::new())
-                .map_err(|err| Box::new(err) as crate::forward::BoxError)
-                .boxed_unsync(),
-        )
+        .body(crate::forward::full_body(Bytes::new()))
         .expect("static CONNECT 200 response")
 }
 
 fn unreachable_response() -> http::Response<BoxBody> {
     http::Response::builder()
         .status(StatusCode::INTERNAL_SERVER_ERROR)
-        .body(
-            Full::new(Bytes::new())
-                .map_err(|err| Box::new(err) as crate::forward::BoxError)
-                .boxed_unsync(),
-        )
+        .body(crate::forward::full_body(Bytes::new()))
         .expect("static response")
 }
 

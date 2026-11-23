@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, uri::PathAndQuery};
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use qioqio_contract::Usage;
 
 use crate::authority::{Authority, is_loopback_host};
@@ -444,9 +444,7 @@ async fn post_direct_json(
     if let Ok(val) = HeaderValue::from_str(&body_bytes.len().to_string()) {
         headers.insert(http::header::CONTENT_LENGTH, val);
     }
-    let body = Full::new(body_bytes)
-        .map_err(|err| Box::new(err) as crate::forward::BoxError)
-        .boxed_unsync();
+    let body = crate::forward::full_body(body_bytes);
     let spec = ForwardSpec {
         method: Method::POST,
         path_and_query: target.path_and_query.as_ref(),
@@ -690,11 +688,7 @@ pub fn decoder_failure_response(adapter: AdapterKind, detail: &str) -> http::Res
         .status(StatusCode::BAD_GATEWAY)
         .header(http::header::CONTENT_TYPE, "application/json")
         .header(http::header::CONNECTION, "close")
-        .body(
-            Full::new(bytes)
-                .map_err(|err| Box::new(err) as crate::forward::BoxError)
-                .boxed_unsync(),
-        )
+        .body(crate::forward::full_body(bytes))
         .expect("static error response")
 }
 
