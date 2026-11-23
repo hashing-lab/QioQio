@@ -1,16 +1,17 @@
 //! FlowRecord / FlowSink：供 daemon `/api/requests` 消费的请求级记录。
 //!
 //! 隐私边界（2026-11-23 用户决策修订）：请求/响应**正文**默认捕获
-//! （settings `storeBodies`，64KiB/侧截断）；**凭据**（Authorization、
-//! API Key、Cookie、内部 token）独立于该开关，恒脱敏、恒不落盘。
-//! 关闭 `storeBodies` 时 FlowRecord 回到纯元数据（host/port/path/
+//! （settings `storeBodies`，64KiB/侧截断）；头部与 query 只在开发模式
+//! （settings `devMode`）下经 [`DevCapture`] 入记录，其中凭据值按
+//! settings `redact` 掩码（[`crate::redact`]）。关闭 `storeBodies`
+//! （且未开 `devMode`）时 FlowRecord 回到纯元数据（host/port/path/
 //! decision/provider/model/字节数/时序/usage 计数）。
 
 use std::sync::Mutex;
 
 use serde::Serialize;
 
-use qioqio_contract::{FallbackInfo, TraceStep, Usage};
+use qioqio_contract::{DevCapture, FallbackInfo, TraceStep, Usage};
 
 pub use qioqio_contract::FlowKind;
 
@@ -26,6 +27,10 @@ pub enum FlowOutcome {
     UpstreamError,
     /// 握手/网关显式拒绝（如 unsupported adapter 的 501）。
     Rejected,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// 一次被网关处理的 LLM 请求的元数据记录。
@@ -82,13 +87,34 @@ pub struct FlowRecord {
     /// 仅元数据的说明（绝不包含凭据）。
     pub detail: String,
     /// 请求正文预览（settings `storeBodies` 开启时；超限截断带标记）。
-    /// 2026-11-23 用户决策：正文默认落盘；凭据（Authorization/API Key/
-    /// Cookie/token）独立于本开关，仍恒不落盘。
+    /// 2026-11-23 用户决策：正文默认落盘；`devMode` 下不截断。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_body: Option<String>,
     /// 响应正文预览（累计流式分片；超限截断带标记）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_body: Option<String>,
+    /// 开发模式采集（settings `devMode`）：query / 三组头部 / 实际上游 URL；
+    /// 默认模式 None。隧道行（无 HTTP 语义）恒 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev: Option<DevCapture>,
+    /// 请求体标准化 MIME。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_content_type: Option<String>,
+    /// 响应体标准化 MIME。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_content_type: Option<String>,
+    /// 请求体为二进制/multipart 大文件时已跳过文本捕获。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub request_binary_omitted: bool,
+    /// 响应体为二进制大文件时已跳过文本捕获。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub response_binary_omitted: bool,
+    /// 请求体文本预览是否已达捕获上限被截断。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub request_body_truncated: bool,
+    /// 响应体文本预览是否已达捕获上限被截断。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub response_body_truncated: bool,
 }
 
 impl Default for FlowRecord {
@@ -128,6 +154,13 @@ impl Default for FlowRecord {
             detail: String::new(),
             request_body: None,
             response_body: None,
+            dev: None,
+            request_content_type: None,
+            response_content_type: None,
+            request_binary_omitted: false,
+            response_binary_omitted: false,
+            request_body_truncated: false,
+            response_body_truncated: false,
         }
     }
 }

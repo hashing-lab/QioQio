@@ -150,6 +150,21 @@ export type RequestLog = {
   endpointId?: string;
 };
 
+/**
+ * 抽屉当前请求的单条详情重载荷（正文 + 开发模式字段）。列表
+ * `GET /api/requests` 不带这些字段且会整体刷新，所以单独存放。
+ */
+export type RequestDetail = {
+  id: string;
+  state: "loading" | "loaded" | "failed";
+  requestBody?: string;
+  responseBody?: string;
+  dev?: import("@/lib/api/schema").RequestLogDev;
+  requestBodyMeta?: import("@/lib/api/schema").BodyStorageMeta;
+  responseBodyMeta?: import("@/lib/api/schema").BodyStorageMeta;
+  mediaRefs?: import("@/lib/api/schema").MediaRef[];
+};
+
 export type UnknownProcess = {
   id: string;
   process: string;
@@ -202,7 +217,10 @@ export type Settings = {
   port: number;
   storeBodies: boolean;
   logRetention: number;
+  logStorageLimitMb: number;
   redact: boolean;
+  /** 开发模式（记录保留所有字段；重启 daemon 生效）。 */
+  devMode: boolean;
   timeout: number;
   retries: number;
   concurrency: number;

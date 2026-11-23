@@ -236,7 +236,7 @@
 | UI-API-3 (P1) | `POST /api/agents/unknown/{id}/ignore` 支持 `{"ignored": false}`；UI 按当前状态切换并提示 | tests/test_discovery_identity.py::test_unknown_ignore_endpoint_can_unignore | UI 按钮实操（#25） |
 | UI-API-4 (P1) | 新增 `FrontendLogWatcher`：frontend.jsonl 的 decision/connection.closed 配对为 `status=tunnel, strategy=passthrough` 行；`RequestStore.merge` 增量化 | tests/test_stage7_events.py::test_frontend_log_watcher_surfaces_tunnels | UI 透传筛选/抽屉（#25） |
 | UI-API-5 (P1) | USER-MANUAL 改为 config.json/`PATCH /api/config` 路径；`patchPorts` 类型补 `socksEnabled`（UI 无开关入口，如实标注） | 文档；tsc | — |
-| PRIVACY-2 (P1) | ~~storeBodies 开关与抽屉文案诚实化~~ **已按用户决策（2026-11-23）反转**：正文默认落盘（`storeBodies` 默认 `true`，64KiB/侧截断，`requestBody`/`responseBody` 随 /api/requests 透出）；关闭即回纯元数据。**「正文永不落盘」契约移除**；凭据脱敏（Authorization/API Key/Cookie/token）保持恒不落盘。UI 抽屉渲染未做（UI 冻结边界） | gateway 集成测试 store_bodies_captures_request_and_response_previews / body_capture_disabled_* / body_capture_truncates_*；daemon control_api requestBody 断言 | 验收时确认 UI 抽屉渲染 |
+| PRIVACY-2 (P1) | ~~storeBodies 开关与抽屉文案诚实化~~ **已按用户决策（2026-11-23）反转并扩展**：正文默认保留（`storeBodies` 默认 `true`，64KiB/侧截断）；**开发模式 `devMode`**（同日用户决策「保留所有字段」）下正文不截断（64MiB/侧内存护栏），记录附 `dev`（query / 请求头 / 实际发往上游的请求头 / 响应头 / 实际上游 URL + 默认映射省略的元数据），501/502 失败行同样带完整请求。头部/query 里的凭据值按 `redact`（默认 `true`）指纹化，`redact=false` 时原样保留——**「凭据恒不落盘」不再是硬边界**，改为用户开关。记录只在 daemon 内存 ring（2048 条，重启清空），不写盘。UI：请求详情抽屉新增「Exchange」页签（正文 + 头部，JSON 美化、超 20 万字符只渲染前缀、复制得全文）；列表 `GET /api/requests` 只给元数据，重载荷走 `GET /api/requests/{id}` | gateway 集成测试 dev_mode_keeps_full_bodies_* / dev_mode_with_redact_off_* / dev_mode_route_records_* / upstream_failure_row_carries_full_request / dev_mode_ws_relay_row_*；gateway 单元 redact::tests::*；daemon control_api dev_mode_detail_carries_full_request_response_and_list_stays_light；2026-11-23 真机 claude 请求 req-12 验证（6.5 万字符请求 + 1.1 万字符 SSE 响应无截断、`authorization`/`set-cookie` 掩码、无明文密钥） | 开发模式下正文不截断，长会话（大上下文 × 2048 条 ring）的内存占用未设总量上限；正文不做凭据扫描（对话内容原样） |
 | PRIVACY-3 (P1) | launchAllowlist fail-closed：缺省默认 codex/claude；显式 `[]`=全拒；空表 403 附配置指引 | tests/test_daemon_config.py::test_launch_allowlist_defaults_fail_closed + 既有 403 用例 | — |
 | POLICY-2 (P2) | mock gateway 启发式 decide() 改为 `--route-heuristic` 显式 opt-in；产品路径直连=keep_original；route_mode 记录改 "keep"/"rule" | tests/test_gateway.py 新增 default-keep 用例；fixture 显式 opt-in 保持原断言 | — |
 | POLICY-4 (P2) | strategy 缺省按 route_mode 诚实推导（rule→route，其余 keep），不再一律伪装 canonical keep | tests/test_stage7_events.py::test_request_log_strategy_defaults_honest | — |
@@ -379,10 +379,19 @@
       字段如实标记（metadata-only）。用户改 timeout=45（放宽方向）会看到
       200 成功但 upstream_connect 仍 10s——这是注释/文档明示的 clamp 语义，
       非静默失效。
-    - `retries`/`concurrency`/`logRetention`/`redact`/`telemetry`/
-      `httpsInspection`/`storeBodies` 仍为**保留字段**（接受、持久化、GET 回显，
-      运行时无消费者；方向全部 fail-safe：恒脱敏、不落正文、无遥测出口）。
+    - `retries`/`concurrency`/`logRetention`/`telemetry`/`httpsInspection`
+      仍为**保留字段**（接受、持久化、GET 回显，运行时无消费者；方向全部
+      fail-safe：无遥测出口）。`storeBodies`/`devMode`/`redact` 自 2026-11-23
+      起有真实消费者（正文捕获 / 开发模式全字段 / 头部与 query 凭据掩码），
+      同为启动快照（PATCH 后下次 daemon 启动生效）。
       retries/concurrency 的真实落点拆分至 t-settings-limits。
+    - **UI 状态胶囊形状错配已修复（2026-11-23）**：`GET /api/proxy/backup`
+      恒回信封 `{"backup": …, "journalPhase": …}`（无记录时 `{backup:null}`
+      也是真值对象），UI client 原按快照本体解析 → `proxyRows` 在
+      `.services` 上抛 TypeError → `refreshStatus` 整个失败，`runtime` 写不
+      进 store，胶囊恒「Gateway 已停止」（Tauri app 同样中招）。修复在 UI
+      client 层：解包信封、无值归一 `null`（client.ts proxyCurrent/
+      proxyBackup）+ `proxyRows` 对缺 `services` 的形状防御。
     - telemetry 注释矛盾已消解：原 settings.rs:40 注释「恒 false」与
       apply_patch 接受 true 矛盾；现注释+文档统一为「**接受任意布尔并持久化/
       回显（UI 冻结面有真实开关），daemon 无任何遥测出口，值不影响任何行为**」，

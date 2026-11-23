@@ -114,6 +114,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
         "status" => print_json(client.call("GET", "/api/status", None)?)?,
         "config" => config_command(command_args, &client)?,
         "settings" => settings_command(command_args, &client)?,
+        "storage" => storage_command(command_args, &client)?,
         "requests" => requests_command(command_args, &client)?,
         "usage" => usage_command(command_args, &client)?,
         "providers" => print_json(client.call("GET", "/api/providers", None)?)?,
@@ -223,11 +224,18 @@ fn settings_command(args: &[String], client: &ControlClient) -> Result<(), CliEr
                         patch["logRetention"] = number_arg(args, index)?;
                         index += 1;
                     }
-                    "--redact" | "--telemetry" | "--menubar-icon" | "--https-inspection" => {
+                    "--log-storage-limit-mb" => {
+                        patch["logStorageLimitMb"] = number_arg(args, index)?;
+                        index += 1;
+                    }
+                    "--redact" | "--telemetry" | "--menubar-icon" | "--https-inspection"
+                    | "--store-bodies" | "--dev-mode" => {
                         let key = match args[index].as_str() {
                             "--redact" => "redact",
                             "--telemetry" => "telemetry",
                             "--menubar-icon" => "menubarIcon",
+                            "--store-bodies" => "storeBodies",
+                            "--dev-mode" => "devMode",
                             _ => "httpsInspection",
                         };
                         patch[key] = Value::Bool(bool_arg(args, index)?);
@@ -258,7 +266,33 @@ fn settings_command(args: &[String], client: &ControlClient) -> Result<(), CliEr
     }
 }
 
+fn storage_command(args: &[String], client: &ControlClient) -> Result<(), CliError> {
+    match args.first().map(String::as_str) {
+        Some("status") | None => print_json(client.call("GET", "/api/storage", None)?),
+        Some("clear-media") => print_json(client.call("POST", "/api/storage/clear-media", None)?),
+        Some("clear-bodies") => {
+            print_json(client.call("POST", "/api/storage/clear-bodies", None)?)
+        }
+        Some("clear-all") => print_json(client.call("POST", "/api/storage/clear-all", None)?),
+        Some(other) => Err(CliError::Usage(format!(
+            "unknown storage subcommand {other}"
+        ))),
+    }
+}
+
 fn requests_command(args: &[String], client: &ControlClient) -> Result<(), CliError> {
+    // `requests get <id>`：单条完整记录（正文 + 开发模式字段；列表不带，
+    // 见 daemon `GET /api/requests`）。
+    if args.first().map(String::as_str) == Some("get") {
+        let id = args
+            .get(1)
+            .ok_or_else(|| CliError::Usage("usage: qioqio requests get <requestId>".to_string()))?;
+        return print_json(client.call(
+            "GET",
+            &format!("/api/requests/{}", urlencode(id)),
+            None,
+        )?);
+    }
     let mut query: Vec<String> = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -490,8 +524,11 @@ fn print_help() {
     println!("                            set --launch-at-login true|false | --upstream URL");
     println!("  settings get|set          GET/PATCH /api/settings");
     println!("                            set --timeout N --retries N --concurrency N");
-    println!("                               --log-retention N --redact b --telemetry b");
-    println!("                               --appearance v --close-behavior v ...");
+    println!("                               --log-retention N --log-storage-limit-mb N");
+    println!("                               --redact b --telemetry b --store-bodies b");
+    println!("                               --dev-mode b --appearance v --close-behavior v ...");
+    println!("  storage [status|clear-media|clear-bodies|clear-all]");
+    println!("                            日志磁盘占用统计与清理（clear-media 保留文本正文）");
     println!("策略:");
     println!("  policy                    GET /api/policy（evaluator 输入快照）");
     println!("  dry-run --host H --port P [--path P] [--method M] [--app-key K]");
@@ -499,6 +536,7 @@ fn print_help() {
     println!("观测:");
     println!("  requests [--limit N] [--status S] [--q Q] [--endpoint-id ID]");
     println!("           [--agent-id ID] [--since-id ID] [--modified-only]");
+    println!("  requests get <id>         单条完整记录（正文 + 开发模式字段）");
     println!("  usage [--group-by model|agent|endpoint|provider] [--from MS] [--to MS]");
     println!("  providers                 GET /api/providers（无 key）");
     println!("  ingress                   GET /api/ingress");

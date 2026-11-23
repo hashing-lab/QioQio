@@ -20,7 +20,11 @@
 //! - [`tap`]：响应体透传 tap —— TTFT/字节数/usage 采集，绝不缓冲完整
 //!   响应、不改内容顺序或时序；客户端取消级联取消 upstream。
 //! - [`ws`]：RFC6455 帧编解码/握手/双向 relay（不协商 permessage-deflate）。
-//! - [`flow`]：metadata-only FlowRecord + FlowSink（daemon /api/requests）。
+//! - [`flow`]：FlowRecord + FlowSink（daemon /api/requests）——元数据 +
+//!   正文（settings `storeBodies`，默认开、64KiB/侧截断）+ 开发模式采集
+//!   （settings `devMode`：正文不截断、query/三组头部/上游 URL）。
+//! - [`redact`]：开发模式记录里头部/query 的凭据值掩码（settings
+//!   `redact`，默认开）；转发链路不经过本模块。
 //! - [`upstream`]：显式上游（直连或 HTTP CONNECT 隧道）；上游 TLS 强制校验
 //!   系统 CA + hostname，没有任何关闭校验的开关。
 //! - [`tls`]：CA 私钥从 [`qioqio_platform::ca::CaStorePaths`] 的 0600 路径读取；
@@ -30,9 +34,11 @@
 //! 400/502；内部 token 缺失/错误 → 403；会话凭据错误 → 407；body 超限 → 413；
 //! 不支持的 WS/适配器 → 501。
 //!
-//! 隐私边界：事件/日志/FlowRecord 只记录连接元数据（host、port、decision、
-//! 字节数、usage 计数），不记录 prompt、Authorization、Cookie、内部 token 值
-//! 或任何 body。
+//! 隐私边界（2026-11-23 用户决策修订）：事件/日志只记录连接元数据（host、
+//! port、decision、字节数、usage 计数），不含 prompt 或任何凭据值。
+//! FlowRecord 按设置额外携带正文与开发模式字段——头部/query 里的凭据值
+//! 默认掩码，正文（即对话内容本身）原样保留；内部 MITM token 不属于任何
+//! 记录通道的明文部分。
 //!
 //! 默认端口数字唯一来源是 [`qioqio_contract::ports`]；本 crate 不新造端口字面量。
 
@@ -46,19 +52,22 @@ pub mod forward;
 pub mod frontend;
 pub mod headers;
 pub mod identity;
+pub mod json_model;
 pub mod llm;
 pub mod mitm;
 pub mod policy;
+pub mod redact;
 pub mod relay;
 pub mod secret;
 pub mod sse;
 pub mod tap;
 pub mod tls;
+pub mod upload;
 pub mod upstream;
 pub mod ws;
 
 pub use authority::{Authority, AuthorityError};
-pub use config::{GatewayConfig, Limits, Timeouts, UpstreamRoute};
+pub use config::{GatewayConfig, Limits, Timeouts, UploadConfig, UpstreamRoute};
 pub use error::{GatewayError, Result};
 pub use events::{EventSink, NoopSink};
 pub use flow::{FlowOutcome, FlowRecord, FlowRecorder, FlowSink, NoopFlowSink};

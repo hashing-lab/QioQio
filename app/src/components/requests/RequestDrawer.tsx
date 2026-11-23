@@ -7,13 +7,16 @@ import { Button } from "@/components/ui/button";
 import { clock, ms, tokens, bytes } from "@/lib/format";
 import { STRATEGY_META } from "@/lib/routing";
 import { cn } from "@/lib/cn";
+import type { RequestDetail, RequestLog } from "@/data/types";
+import type { BodyStorageMeta, HeaderPair } from "@/lib/api/schema";
 import { AppCell, ModelFlow, ProviderCell, StatusCell } from "./cells";
 
-type Tab = "overview" | "routing" | "usage" | "diag";
+type Tab = "overview" | "routing" | "usage" | "diag" | "exchange";
 
 export function RequestDrawer() {
   const s = useQio();
   const r = s.requests.find((x) => x.id === s.drawerReqId);
+  const detail = s.requestDetail?.id === s.drawerReqId ? s.requestDetail : null;
   const [tab, setTab] = React.useState<Tab>("overview");
   React.useEffect(() => setTab("overview"), [s.drawerReqId]);
   const prov = r ? s.providers.find((p) => p.id === r.provider) : undefined;
@@ -51,6 +54,7 @@ export function RequestDrawer() {
               onChange={setTab}
               options={[
                 { value: "overview", label: "Overview" },
+                { value: "exchange", label: "Exchange" },
                 { value: "routing", label: "Routing" },
                 { value: "usage", label: "Usage" },
                 { value: "diag", label: "Diagnostics" },
@@ -113,19 +117,12 @@ export function RequestDrawer() {
                       ]}
                     />
                     {r.status !== "error" && <Timeline r={r} />}
-                    <div className="flex gap-2 rounded-[9px] bg-black/[0.03] px-3 py-2.5 text-[12px] text-fg-2 dark:bg-white/[0.04]">
-                      <Lock className="mt-px size-3.5 shrink-0 text-fg-3" />
-                      {/* 后端无正文存储路径（gateway/store.py 白名单只收元数据）：
-                          开关的「已开启」分支在本轮不存在，不得宣称正文落盘。 */}
-                      <span>
-                        请求与响应正文未保存。只记录元数据（模型、Token、延迟、状态）；
-                        正文调试捕获属后续阶段（见 设置 › 隐私与日志）。
-                      </span>
-                    </div>
+                    <Note>{exchangeSummary(detail)}</Note>
                   </>
                 )}
               </div>
             )}
+            {tab === "exchange" && <Exchange r={r} detail={detail} />}
             {tab === "routing" && (
               <div className="flex flex-col gap-3">
                 <p className="text-fg-2">按优先级依次评估，第一条全部条件匹配的规则生效。</p>
@@ -332,6 +329,259 @@ function Timeline({ r }: { r: { ttft: number; latency: number; status: string } 
           </span>
         ))}
       </div>
+    </div>
+  );
+}
+
+/* --------------------------- Exchange：完整请求 / 响应 --------------------------- */
+
+/** 抽屉里直接渲染的正文上限：超过只显示前缀（「复制」仍是全文），避免
+ *  开发模式下数 MB 文本拖垮 WebView。 */
+const RENDER_CAP = 200_000;
+/** JSON 正文美化只在体积可控时做。 */
+const PRETTY_JSON_CAP = 1_000_000;
+
+function hasPayload(d: RequestDetail): boolean {
+  return (
+    d.requestBody !== undefined ||
+    d.responseBody !== undefined ||
+    d.dev !== undefined ||
+    d.requestBodyMeta !== undefined ||
+    d.responseBodyMeta !== undefined ||
+    (d.mediaRefs?.length ?? 0) > 0
+  );
+}
+
+/** Overview 页签的一句话状态（如实：未加载不假装有/没有）。 */
+function exchangeSummary(detail: RequestDetail | null): string {
+  if (!detail || detail.state === "loading") return "请求与响应正文、头部在「Exchange」页签查看。";
+  if (detail.state === "failed") return "完整记录不可用（daemon 重启后内存里的记录会清空）。";
+  if (!hasPayload(detail)) {
+    return "这条记录没有捕获正文：只保存了元数据（模型、Token、延迟、状态）。";
+  }
+  return "已捕获请求与响应（正文与头部），完整内容在「Exchange」页签。";
+}
+
+function count(n: number): string {
+  return n.toLocaleString("zh-CN");
+}
+
+/** JSON 正文缩进美化；SSE / 非 JSON 原样。 */
+function prettyBody(text: string): string {
+  if (text.length > PRETTY_JSON_CAP) return text;
+  const first = text.trimStart()[0];
+  if (first !== "{" && first !== "[") return text;
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    return text;
+  }
+}
+
+function Note({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="flex gap-2 rounded-[9px] bg-black/[0.03] px-3 py-2.5 text-[12px] text-fg-2 dark:bg-white/[0.04]">
+      <Lock className="mt-px size-3.5 shrink-0 text-fg-3" />
+      <span>{children}</span>
+    </div>
+  );
+}
+
+function HeaderList({ headers }: { headers: HeaderPair[] }) {
+  return (
+    <dl className="flex flex-col gap-1">
+      {headers.map((h, i) => (
+        <div key={h.name + i} className="grid grid-cols-[minmax(150px,42%)_1fr] gap-x-2">
+          <dt className="break-all font-mono text-[11px] text-fg-3">{h.name}</dt>
+          <dd className="min-w-0 break-all font-mono text-[11px]">{h.value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+type HeaderGroup = { label: string; headers?: HeaderPair[] };
+
+function Payload({
+  title,
+  meta,
+  groups,
+  body,
+  storageMeta,
+}: {
+  title: string;
+  meta?: React.ReactNode;
+  groups: HeaderGroup[];
+  body?: string;
+  storageMeta?: BodyStorageMeta;
+}) {
+  const [copied, setCopied] = React.useState(false);
+  const hasBody = body !== undefined;
+  const visible =
+    body === undefined ? "" : body.length > RENDER_CAP ? body.slice(0, RENDER_CAP) : body;
+  const copy = async () => {
+    if (body === undefined) return;
+    try {
+      await navigator.clipboard.writeText(body);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      /* 剪贴板不可用：正文仍可选中复制 */
+    }
+  };
+  return (
+    <section className="overflow-hidden rounded-[9px] border border-line">
+      <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2">
+        <span className="text-[12px] font-medium">{title}</span>
+        <div className="flex items-center gap-1.5">
+          {meta && <span className="text-[11px] tabular text-fg-3">{meta}</span>}
+          {hasBody && (
+            <Button size="xs" variant="ghost" onClick={() => void copy()}>
+              {copied ? "已复制" : "复制"}
+            </Button>
+          )}
+        </div>
+      </div>
+      {groups
+        .filter((g) => (g.headers?.length ?? 0) > 0)
+        .map((g) => (
+          <details key={g.label} className="border-b border-line px-3 py-2">
+            <summary className="cursor-pointer select-none text-[11.5px] text-fg-2">
+              {g.label} · {g.headers?.length}
+            </summary>
+            <div className="mt-2">
+              <HeaderList headers={g.headers ?? []} />
+            </div>
+          </details>
+        ))}
+      {hasBody ? (
+        <div className="thin-scroll max-h-[440px] overflow-auto px-3 py-2">
+          <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-[1.6]">
+            {prettyBody(visible)}
+          </pre>
+          {body !== undefined && body.length > RENDER_CAP && (
+            <p className="mt-2 text-[11px] text-fg-3">
+              仅显示前 {count(RENDER_CAP)} 个字符（全文 {count(body.length)} 个字符）；「复制」得到全文。
+            </p>
+          )}
+        </div>
+      ) : storageMeta?.evicted ? (
+        <p className="px-3 py-2 text-[12px] text-fg-3">
+          正文已因磁盘空间配额清理，元数据与统计仍保留。
+        </p>
+      ) : storageMeta?.binaryOmitted ? (
+        <p className="px-3 py-2 text-[12px] text-fg-3">
+          二进制大文件（{storageMeta.contentType ?? "binary"} · {bytes(storageMeta.rawBytes)}）已流式透传，跳过正文捕获。
+        </p>
+      ) : (
+        <p className="px-3 py-2 text-[12px] text-fg-3">未捕获</p>
+      )}
+    </section>
+  );
+}
+
+function Exchange({ r, detail }: { r: RequestLog; detail: RequestDetail | null }) {
+  if (!detail || detail.state === "loading") return <Note>正在加载完整记录…</Note>;
+  if (detail.state === "failed") {
+    return <Note>完整记录不可用（daemon 重启后内存里的记录会清空）。</Note>;
+  }
+  if (!hasPayload(detail)) {
+    return (
+      <Note>
+        {r.status === "tunnel"
+          ? "该连接未解密（CONNECT 隧道直接转发），没有请求/响应正文。"
+          : "这条记录没有捕获正文与头部：只保存了元数据。"}
+      </Note>
+    );
+  }
+  const dev = detail.dev;
+  const rows: [string, React.ReactNode][] = [];
+  if (dev) {
+    rows.push([
+      "实际发往",
+      <span className="break-all font-mono text-[11.5px]">{dev.upstreamUrl}</span>,
+    ]);
+    if (dev.query) {
+      rows.push([
+        "Query",
+        <span className="break-all font-mono text-[11.5px]">{dev.query}</span>,
+      ]);
+    }
+    rows.push(["决策原因", <span>{dev.reason || "—"}</span>]);
+    if (dev.detail) {
+      rows.push([
+        "网关说明",
+        <span className="break-all font-mono text-[11.5px]">{dev.detail}</span>,
+      ]);
+    }
+    rows.push([
+      "收发字节",
+      <span className="tabular">
+        ↑ {bytes(dev.bytesToUpstream)} · ↓ {bytes(dev.bytesToClient)}
+      </span>,
+    ]);
+    if (dev.firstEventMs !== undefined) {
+      rows.push(["首事件", <span className="tabular">{ms(dev.firstEventMs)}</span>]);
+    }
+    rows.push([
+      "连接",
+      <span className="break-all font-mono text-[11.5px]">
+        {dev.connectionId} · {dev.listener} · {dev.adapter}
+      </span>,
+    ]);
+  }
+  const chars = (text?: string) =>
+    text === undefined ? "未捕获" : `${count(text.length)} 字符`;
+  return (
+    <div className="flex flex-col gap-3">
+      {rows.length > 0 && <KV rows={rows} />}
+      <Payload
+        title="请求"
+        meta={`${r.method ?? "—"} · ${chars(detail.requestBody)}`}
+        groups={[
+          { label: "请求头（客户端 → QioQio）", headers: dev?.requestHeaders },
+          { label: "实际发往上游的请求头", headers: dev?.upstreamRequestHeaders },
+        ]}
+        body={detail.requestBody}
+        storageMeta={detail.requestBodyMeta}
+      />
+      <Payload
+        title="响应"
+        meta={`${r.code ? `HTTP ${r.code}` : "—"} · ${chars(detail.responseBody)}`}
+        groups={[{ label: "响应头（上游 → QioQio）", headers: dev?.responseHeaders }]}
+        body={detail.responseBody}
+        storageMeta={detail.responseBodyMeta}
+      />
+      {detail.mediaRefs && detail.mediaRefs.length > 0 && (
+        <section className="overflow-hidden rounded-[9px] border border-line">
+          <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2">
+            <span className="text-[12px] font-medium">
+              已剥离的大文件 / Base64 附件（{detail.mediaRefs.length}）
+            </span>
+            <span className="text-[11px] text-fg-3">独立存储 · 允许优先清理</span>
+          </div>
+          <ul className="divide-y divide-line">
+            {detail.mediaRefs.map((m, idx) => (
+              <li
+                key={`${m.sha256}-${m.side}-${idx}`}
+                className="flex items-center justify-between gap-2 px-3 py-2 text-[11.5px]"
+              >
+                <div className="min-w-0">
+                  <div className="font-mono text-[11px]">
+                    {m.side === "request" ? "请求侧" : "响应侧"} · {m.mime}
+                  </div>
+                  <div className="truncate font-mono text-[10.5px] text-fg-3">
+                    {bytes(m.rawBytes)} · sha256:{m.sha256.slice(0, 12)}
+                  </div>
+                </div>
+                <Chip tone={m.evicted ? "warn" : "ok"}>
+                  {m.evicted ? "已清理（允许丢失）" : "已独立存储"}
+                </Chip>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
     </div>
   );
 }

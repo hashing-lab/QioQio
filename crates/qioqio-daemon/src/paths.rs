@@ -13,7 +13,9 @@
 //! <home>/runtime/router/state/daemon-state.json  # 运行状态（0600）
 //! <home>/runtime/router/state/runtime-ports.json # 解析后真实端口（0600）
 //! <home>/runtime/router/state/ca/                # CA 存储（key 0600）
-//! <home>/runtime/router/logs/events.jsonl        # 连接元数据事件（0600）
+//! <home>/runtime/router/logs/events.jsonl        # 连接元数据事件（0600，按体积轮转）
+//! <home>/runtime/router/store/                   # 持久化请求日志/去重正文/剥离媒体（0700/0600）
+//! <home>/runtime/router/tmp/                     # 大请求流式溢写临时目录（0700/0600）
 //! ```
 //!
 //! `QIOQIO_APP_SUPPORT` 与桌面壳同语义（第二优先级）；`QIOQIO_HOME` 供测试
@@ -136,19 +138,59 @@ impl Paths {
         self.logs_dir.join("events.jsonl")
     }
 
+    /// runtime/router 根目录。
+    #[must_use]
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.home.join("runtime").join("router")
+    }
+
+    /// 日志目录（`<runtime>/logs`）。
+    #[must_use]
+    pub fn logs_dir(&self) -> &Path {
+        &self.logs_dir
+    }
+
+    /// 持久化请求日志与外置正文/媒体存储根目录（`<runtime>/store`）。
+    #[must_use]
+    pub fn store_dir(&self) -> PathBuf {
+        self.runtime_dir().join("store")
+    }
+
+    /// 大文件流式溢写临时目录（`<runtime>/tmp`）。
+    #[must_use]
+    pub fn spool_dir(&self) -> PathBuf {
+        self.runtime_dir().join("tmp")
+    }
+
     /// CA 存储（`<state>/ca`，key 0600；绝不指向应用包）。
     #[must_use]
     pub fn ca_store(&self) -> qioqio_platform::CaStorePaths {
         qioqio_platform::CaStorePaths::under(&self.state_dir)
     }
 
-    /// 创建目录布局（state/logs/policy 目录 0700）。
+    /// 创建目录布局（state/logs/policy/store/tmp 目录 0700）。
     ///
     /// # Errors
     /// mkdir/chmod 失败。
     pub fn ensure_layout(&self) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        for dir in [&self.state_dir, &self.logs_dir, &self.policy_dir] {
+        let store = self.store_dir();
+        let meta = store.join("meta");
+        let bodies = store.join("bodies");
+        let chunks = store.join("chunks");
+        let media = store.join("media");
+        let spool = self.spool_dir();
+        for dir in [
+            &self.state_dir,
+            &self.logs_dir,
+            &self.policy_dir,
+            &store,
+            &meta,
+            &bodies,
+            &chunks,
+            &media,
+            &spool,
+        ] {
             std::fs::create_dir_all(dir)?;
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }

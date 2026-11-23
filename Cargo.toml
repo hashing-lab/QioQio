@@ -37,6 +37,10 @@ sha1 = "0.10"
 regex = "1.13"
 # qioqio-platform：journal 事务文件锁（flock；防 launchd restart / watchdog 并发竞争）
 fs2 = "0.4"
+# 日志正文/分块 gzip 压缩、CAS sha256 与内联 base64 解码（已在 Cargo.lock）
+flate2 = "1"
+sha2 = "0.10"
+base64 = "0.23"
 # qioqio-capture（feature `mitmproxy-native`，默认关闭）：mitmproxy Rust core v0.12.10。
 # crates.io 上 `mitmproxy = "0.0.1"` 只是占位（cargo search 实测），必须用 git rev 锁定；
 # 该 rev 是规划阶段在 rustc 1.93.1 下实测 cargo check 通过的最近兼容版本（MSRV 1.88）。

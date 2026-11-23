@@ -27,7 +27,9 @@ use std::time::{Duration, Instant};
 
 use qioqio_contract::{HealthState, IngressMode, PortViolation, RuntimePhase, UpstreamSpec};
 use qioqio_core::LogLevel;
-use qioqio_gateway::config::{BodyCapture, GatewayConfig, Limits, Timeouts, UpstreamRoute};
+use qioqio_gateway::config::{
+    BodyCapture, DevMode, GatewayConfig, Limits, Timeouts, UploadConfig, UpstreamRoute,
+};
 use qioqio_gateway::events::EventSink;
 use qioqio_gateway::flow::FlowSink;
 use qioqio_gateway::tls::{LeafCertAuthority, UpstreamTls};
@@ -370,6 +372,7 @@ impl StartedRuntime {
         // 留非终态给启动期恢复（t-takeover-restore）。
         shutdown_restore(&runtime).await;
         runtime.stop_listeners();
+        runtime.requests.flush();
         {
             let mut health = runtime
                 .health
@@ -954,6 +957,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         .as_deref()
         .map_or_else(Paths::resolve, Paths::under);
     paths.ensure_layout()?;
+    qioqio_gateway::upload::cleanup_stale_spools(&paths.spool_dir());
 
     // config（迁移式装载：损坏隔离 + 缺省补齐 + 回写）。
     let (config, migrated) = load_migrating(&paths.config_file())?;
@@ -978,6 +982,9 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
     let level = options.log_level.unwrap_or(config.log_level);
     let logger = Arc::new(Logger::new(level, &token));
 
+    // settings（早于 RequestStore，用于读取磁盘配额与保留天数）。
+    let settings = SettingsDocument::load(&paths.settings_file())?;
+
     // 事件/记录/诊断/限流。
     let bus = Arc::new(EventBus::default());
     let sink = Arc::new(BridgeSink::new(
@@ -985,11 +992,12 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         Arc::clone(&logger),
         paths.events_log_file(),
     ));
-    let requests = Arc::new(RequestStore::new());
+    let requests = Arc::new(RequestStore::with_disk(
+        &paths,
+        settings.log_storage_limit_mb,
+        settings.log_retention,
+    ));
     let diagnostics = Arc::new(DiagnosticStore::new());
-
-    // settings。
-    let settings = SettingsDocument::load(&paths.settings_file())?;
 
     // 策略平面。
     let stores = load_policy_stores(&paths, &logger, &diagnostics);
@@ -1085,14 +1093,21 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         session_secret: None,
         ingress_mode: IngressMode::SystemProxy,
         limits: Limits::default(),
+        upload: UploadConfig {
+            spool_dir: Some(paths.spool_dir()),
+            ..UploadConfig::default()
+        },
         // t-settings-wire：settings.timeout 派生 upstream_connect（启动快照；
         // 映射语义见 `derive_timeouts`。默认 30s → 与 Timeouts::default() 一致）。
         // limits 本阶段仍取默认：settings 无对应消费字段（t-settings-limits）。
         timeouts: derive_timeouts(settings.timeout),
-        // storeBodies（2026-11-23 默认 true）：正文捕获开关，64KiB/侧截断。
-        body_capture: BodyCapture {
-            enabled: settings.store_bodies,
-            ..BodyCapture::default()
+        // storeBodies（2026-11-23 默认 true）正文捕获 64KiB/侧截断；devMode
+        // （同日用户决策）恒蕴含捕获且不截断，并采集 query/三组头部——
+        // 两者都是启动快照，PATCH 后下次 daemon 启动生效。
+        body_capture: BodyCapture::from_settings(settings.store_bodies, settings.dev_mode),
+        dev_mode: DevMode {
+            enabled: settings.dev_mode,
+            redact_credentials: settings.redact,
         },
     };
 
@@ -1361,6 +1376,7 @@ pub async fn run_supervision(runtime: Arc<DaemonRuntime>) {
     let interval = runtime.supervision.probe_interval;
     let mut budget = RestartBudget::new(runtime.supervision.clone());
     let mut shutdown_rx = runtime.shutdown_tx.subscribe();
+    let mut last_maintenance = Instant::now();
     loop {
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
@@ -1370,6 +1386,10 @@ pub async fn run_supervision(runtime: Arc<DaemonRuntime>) {
         }
         if runtime.shutting_down.load(Ordering::SeqCst) {
             return;
+        }
+        if last_maintenance.elapsed() >= Duration::from_secs(600) {
+            last_maintenance = Instant::now();
+            let _ = runtime.requests.expire_old();
         }
         let ports = runtime.resolved_ports_snapshot();
         let frontend_alive = probe_port(ports.frontend).await;

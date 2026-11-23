@@ -72,7 +72,7 @@ impl Default for Timeouts {
     }
 }
 
-/// 请求体上限（防无界缓冲；本阶段 body 全程流式，不整段缓存）。
+/// 请求体上限（防无界缓冲；流式透传支持大文件上传）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// 单请求 body 最大字节数；超限显式 413。
@@ -81,9 +81,33 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        // LLM 长上下文请求可达数 MB；64 MiB 是宽松上限，测试会显式调小。
+        // 大文件流式上传上限（2 GiB）；需改写检查的 JSON 另受 UploadConfig 控制。
         Self {
-            max_request_body_bytes: 64 * 1024 * 1024,
+            max_request_body_bytes: 2 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+/// 大文件上传与溢写缓冲配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadConfig {
+    /// 需检查/改写 model 的请求体内存阈值（默认 8 MiB；超过则溢写临时文件）。
+    pub in_memory_inspect_bytes: usize,
+    /// 允许检查/改写 model 的请求体最大字节数（默认 128 MiB；超过则降级流式直通）。
+    pub max_inspect_body_bytes: u64,
+    /// 溢写临时文件目录（None 时落 `std::env::temp_dir()`）。
+    pub spool_dir: Option<std::path::PathBuf>,
+    /// 大文件传输的无进展空闲超时（默认 60s）。
+    pub body_idle_timeout: Duration,
+}
+
+impl Default for UploadConfig {
+    fn default() -> Self {
+        Self {
+            in_memory_inspect_bytes: 8 * 1024 * 1024,
+            max_inspect_body_bytes: 128 * 1024 * 1024,
+            spool_dir: None,
+            body_idle_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -91,15 +115,38 @@ impl Default for Limits {
 /// 正文捕获默认截断上限（每侧；超过即截断并带标记，转发不受影响）。
 pub const DEFAULT_BODY_CAPTURE_BYTES: usize = 64 * 1024;
 
+/// 开发模式正文捕获上限（每侧）：等于请求体上限 [`Limits::default`]——网关
+/// 接受并整段缓冲的请求体全量保留；响应侧同值，只作内存护栏。
+pub const DEV_BODY_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+
 /// 请求/响应正文捕获（settings `storeBodies`；2026-11-23 起默认开启，
 /// 用户决策移除「正文永不落盘」契约）。
 ///
-/// 边界：只捕获 LLM 对话正文；凭据脱敏（Authorization/API Key/Cookie/
-/// 内部 token）独立于本开关，恒不落盘。
+/// 边界：只捕获 LLM 对话正文；头部/query 里的凭据值不进正文通道
+/// （开发模式下由 [`crate::redact`] 掩码）。
 #[derive(Debug, Clone)]
 pub struct BodyCapture {
     pub enabled: bool,
     pub max_bytes: usize,
+}
+
+impl BodyCapture {
+    /// 由 settings 派生：`devMode` 恒蕴含捕获且不截断（护栏
+    /// [`DEV_BODY_CAPTURE_BYTES`]）；否则跟随 `storeBodies`（64KiB/侧）。
+    #[must_use]
+    pub fn from_settings(store_bodies: bool, dev_mode: bool) -> Self {
+        if dev_mode {
+            Self {
+                enabled: true,
+                max_bytes: DEV_BODY_CAPTURE_BYTES,
+            }
+        } else {
+            Self {
+                enabled: store_bodies,
+                max_bytes: DEFAULT_BODY_CAPTURE_BYTES,
+            }
+        }
+    }
 }
 
 impl Default for BodyCapture {
@@ -107,6 +154,25 @@ impl Default for BodyCapture {
         Self {
             enabled: true,
             max_bytes: DEFAULT_BODY_CAPTURE_BYTES,
+        }
+    }
+}
+
+/// 开发模式（settings `devMode`）：记录保留所有字段——正文不截断、
+/// 请求/上游请求/响应头与 query 入记录、FlowRecord→RequestLog 不丢元数据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevMode {
+    pub enabled: bool,
+    /// 头部/query 中凭据值掩码（settings `redact`，默认 true；false = 原样
+    /// 保留——记录只在 daemon 内存 ring，不落盘）。
+    pub redact_credentials: bool,
+}
+
+impl Default for DevMode {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            redact_credentials: true,
         }
     }
 }
@@ -132,10 +198,14 @@ pub struct GatewayConfig {
     pub ingress_mode: IngressMode,
     /// 请求体上限。
     pub limits: Limits,
+    /// 大文件上传与溢写缓冲配置。
+    pub upload: UploadConfig,
     /// 超时窗口。
     pub timeouts: Timeouts,
     /// 正文捕获（settings `storeBodies`；默认开，64KiB/侧截断）。
     pub body_capture: BodyCapture,
+    /// 开发模式（settings `devMode`；默认关）。
+    pub dev_mode: DevMode,
 }
 
 impl GatewayConfig {
@@ -206,8 +276,10 @@ mod tests {
             session_secret: None,
             ingress_mode: IngressMode::SystemProxy,
             limits: Limits::default(),
+            upload: UploadConfig::default(),
             timeouts: Timeouts::default(),
             body_capture: BodyCapture::default(),
+            dev_mode: DevMode::default(),
         }
     }
 
@@ -269,5 +341,26 @@ mod tests {
         cfg.mitm_port = 0;
         cfg.reserved_ports = vec![];
         assert!(cfg.validate().is_ok(), "port 0 = ephemeral test listener");
+    }
+
+    #[test]
+    fn body_capture_follows_settings() {
+        // 默认：storeBodies 开 → 64KiB/侧。
+        let on = BodyCapture::from_settings(true, false);
+        assert!(on.enabled);
+        assert_eq!(on.max_bytes, DEFAULT_BODY_CAPTURE_BYTES);
+        // storeBodies 关 → 纯元数据。
+        assert!(!BodyCapture::from_settings(false, false).enabled);
+        // devMode 恒蕴含捕获且不截断（护栏上限），与 storeBodies 取值无关。
+        for store in [true, false] {
+            let dev = BodyCapture::from_settings(store, true);
+            assert!(dev.enabled, "devMode implies capture (storeBodies={store})");
+            assert_eq!(dev.max_bytes, DEV_BODY_CAPTURE_BYTES);
+            assert_eq!(
+                DEV_BODY_CAPTURE_BYTES,
+                64 * 1024 * 1024,
+                "开发模式正文内存护栏固定 64 MiB"
+            );
+        }
     }
 }

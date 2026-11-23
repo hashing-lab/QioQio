@@ -52,6 +52,7 @@ pub fn test_config() -> GatewayConfig {
         session_secret: None,
         ingress_mode: qioqio_contract::IngressMode::SystemProxy,
         limits: Limits::default(),
+        upload: qioqio_gateway::config::UploadConfig::default(),
         timeouts: Timeouts {
             head: Duration::from_secs(10),
             upstream_connect: Duration::from_secs(5),
@@ -59,6 +60,8 @@ pub fn test_config() -> GatewayConfig {
         },
         // 与生产默认一致（storeBodies=true）；关闭捕获的用例显式覆盖。
         body_capture: BodyCapture::default(),
+        // 生产默认 devMode=off；开发模式用例显式覆盖。
+        dev_mode: qioqio_gateway::config::DevMode::default(),
     }
 }
 

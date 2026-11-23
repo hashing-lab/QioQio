@@ -11,7 +11,8 @@
 //! - **LLM Gateway 接线**：已知 endpoint 的 JSON 请求解析 original_model →
 //!   决策带模型；`route` → 提交前解析 provider（base_url/模型改写/
 //!   Authorization 注入/fallback 一次性）；`keep` → 原样转发；响应侧 tap
-//!   采集 TTFT/字节数/usage 并经 [`FlowSink`] 落 metadata-only FlowRecord；
+//!   采集 TTFT/字节数/usage 并经 [`FlowSink`] 落 FlowRecord（元数据 +
+//!   storeBodies 正文 + devMode 采集）；
 //! - **WebSocket**：adapter 能力表声明 websocket 的 endpoint（Codex 原生
 //!   wss）→ RFC6455 帧级透明 relay（[`ws::relay_ws_frames`]）；不支持的
 //!   adapter 显式 501 + 事件（绝不退化成普通 HTTP）；
@@ -30,6 +31,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::Service;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use qioqio_contract::DevCapture;
 use qioqio_contract::ports::BIND_HOST;
 use qioqio_policy::AppIdentity;
 use serde_json::json;
@@ -42,16 +44,21 @@ use tokio_rustls::client::TlsStream;
 
 use crate::{
     authority::Authority,
+    body::LimitBody,
     config::GatewayConfig,
     error::{GatewayError, Result},
     events::{EventSink, new_connection_id},
     flow::{FlowOutcome, FlowRecord, FlowSink},
-    forward::{BoxBody, ForwardError, collect_bounded, forward_request},
+    forward::{BoxBody, ForwardError, forward_request},
     headers::{sanitize_request_headers, sanitize_response_headers},
-    llm::{LlmGateway, RouteOutcome, adapter_kind_for},
+    llm::{LlmGateway, RouteOutcome, RoutePlan, adapter_kind_for},
     policy::{MitmAppPayload, PolicyPlane},
+    redact::{capture_headers, mask_query},
     tap::{TapConfig, tap_response},
     tls::{ALPN_HTTP2, LeafCertAuthority, UpstreamTls, tls_acceptor},
+    upload::{
+        RequestTapBody, RequestTapState, collect_or_spill, is_json_content_type, normalized_mime,
+    },
     upstream::UpstreamConnector,
     ws,
 };
@@ -69,7 +76,7 @@ pub struct MitmDeps {
     pub upstream_tls: Arc<UpstreamTls>,
     /// LLM Gateway（provider 解析/模型改写/key 注入）；None = 恒 keep。
     pub llm: Option<Arc<LlmGateway>>,
-    /// metadata-only Flow 记录出口（daemon /api/requests）。
+    /// Flow 记录出口（daemon /api/requests；元数据 + 正文 + 开发模式采集）。
     pub flow: Option<Arc<dyn FlowSink>>,
 }
 
@@ -609,6 +616,34 @@ impl OriginService {
             .as_ref()
             .map(|m| m.adapter.clone())
             .unwrap_or_default();
+        // 连接 origin（endpoint https / port 443 → wss）。
+        let use_tls = endpoint_is_https(&self.deps, &self.origin) || self.origin.port() == 443;
+        let path_and_query = req
+            .uri()
+            .path_and_query()
+            .map(|pq| pq.as_str().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        // 开发模式：握手请求行 query + 客户端握手头（凭据值按 redact 掩码）；
+        // 上游握手头 / 上游应答头随握手推进补齐（未发出前保持为空）。
+        let redact = self.config.dev_mode.redact_credentials;
+        let masked_query = req.uri().query().map(|query| mask_query(query, redact));
+        let mut dev = self.config.dev_mode.enabled.then(|| DevCapture {
+            query: masked_query.clone(),
+            // 掩码后的 query；转发仍用上面的原始 path_and_query。
+            upstream_url: format!(
+                "{}://{}{}{}",
+                if use_tls { "wss" } else { "ws" },
+                self.origin.authority_value(),
+                req.uri().path(),
+                masked_query
+                    .as_deref()
+                    .map(|query| format!("?{query}"))
+                    .unwrap_or_default(),
+            ),
+            request_headers: capture_headers(req.headers(), redact),
+            upstream_request_headers: Vec::new(),
+            response_headers: Vec::new(),
+        });
         if !ws_capable {
             self.deps.sink.emit(
                 "websocket_not_supported",
@@ -626,6 +661,7 @@ impl OriginService {
                 path,
                 &endpoint_id,
                 &adapter_name,
+                dev.as_ref(),
                 StatusCode::NOT_IMPLEMENTED.as_u16(),
                 FlowOutcome::Rejected,
                 "websocket_not_supported_by_endpoint_adapter",
@@ -647,6 +683,7 @@ impl OriginService {
                     path,
                     &endpoint_id,
                     &adapter_name,
+                    dev.as_ref(),
                     StatusCode::BAD_REQUEST.as_u16(),
                     FlowOutcome::Rejected,
                     "bad_client_websocket_handshake",
@@ -659,8 +696,7 @@ impl OriginService {
             }
         };
 
-        // 连接 origin（endpoint https / port 443 → wss）。
-        let use_tls = endpoint_is_https(&self.deps, &self.origin) || self.origin.port() == 443;
+        // 连接 origin（TLS 见上 `use_tls`）。
         let stream = match self
             .deps
             .upstream
@@ -675,6 +711,7 @@ impl OriginService {
                     path,
                     &endpoint_id,
                     &adapter_name,
+                    dev.as_ref(),
                     StatusCode::BAD_GATEWAY.as_u16(),
                     FlowOutcome::UpstreamError,
                     "upstream_connect_failed",
@@ -706,6 +743,7 @@ impl OriginService {
                         path,
                         &endpoint_id,
                         &adapter_name,
+                        dev.as_ref(),
                         StatusCode::BAD_GATEWAY.as_u16(),
                         FlowOutcome::UpstreamError,
                         "upstream_tls_handshake_failed",
@@ -724,12 +762,10 @@ impl OriginService {
         // 客户端握手发往 origin（保留 authorization / subprotocol 等）。
         let mut extra = req.headers().clone();
         sanitize_request_headers(&mut extra);
+        if let Some(dev) = dev.as_mut() {
+            dev.upstream_request_headers = capture_headers(&extra, redact);
+        }
         let upstream_key = ws::generate_client_key();
-        let path_and_query = req
-            .uri()
-            .path_and_query()
-            .map(|pq| pq.as_str().to_string())
-            .unwrap_or_else(|| "/".to_string());
         let handshake = ws::client_handshake_with_key(
             &self.origin.authority_value(),
             &path_and_query,
@@ -744,6 +780,7 @@ impl OriginService {
                 path,
                 &endpoint_id,
                 &adapter_name,
+                dev.as_ref(),
                 StatusCode::BAD_GATEWAY.as_u16(),
                 FlowOutcome::UpstreamError,
                 "upstream_handshake_write_failed",
@@ -764,6 +801,7 @@ impl OriginService {
                         path,
                         &endpoint_id,
                         &adapter_name,
+                        dev.as_ref(),
                         StatusCode::BAD_GATEWAY.as_u16(),
                         FlowOutcome::UpstreamError,
                         "upstream_upgrade_read_failed",
@@ -782,6 +820,7 @@ impl OriginService {
                 path,
                 &endpoint_id,
                 &adapter_name,
+                dev.as_ref(),
                 StatusCode::BAD_GATEWAY.as_u16(),
                 FlowOutcome::UpstreamError,
                 "upstream_data_before_upgrade",
@@ -800,6 +839,7 @@ impl OriginService {
                 path,
                 &endpoint_id,
                 &adapter_name,
+                dev.as_ref(),
                 StatusCode::BAD_GATEWAY.as_u16(),
                 FlowOutcome::UpstreamError,
                 "upstream_websocket_refused",
@@ -812,6 +852,10 @@ impl OriginService {
         }
 
         // 向客户端回 101（Accept 按客户端 key 计算；从不协商扩展）。
+        if let Some(dev) = dev.as_mut() {
+            // 上游应答头（101 握手应答，含 subprotocol 等）。
+            dev.response_headers = capture_headers(&response_headers, redact);
+        }
         let mut builder = http::Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
         for (name, value) in ws::server_handshake_headers(&client_key) {
             builder = builder.header(name, value);
@@ -858,6 +902,7 @@ impl OriginService {
                             bytes_to_client: result.upstream_to_client,
                             outcome,
                             detail: format!("ws relay outcome={:?}", result.outcome),
+                            dev: dev.clone(),
                             ..ws_relay_flow_record(
                                 &connection_id,
                                 &endpoint_id,
@@ -882,6 +927,7 @@ impl OriginService {
                         flow.record(FlowRecord {
                             outcome: FlowOutcome::ClientCancelled,
                             detail: "upgrade socket unavailable".to_string(),
+                            dev,
                             ..ws_relay_flow_record(
                                 &connection_id,
                                 &endpoint_id,
@@ -904,7 +950,8 @@ impl OriginService {
 
     /// WS 握手/上游失败早退路径的 Flow 记录：status=本端实际回给客户端的码，
     /// outcome=Rejected（网关显式拒绝）/UpstreamError（上游失败），detail=原因
-    /// 类别（metadata-only：不含 err 原文/上游响应正文/凭据）。
+    /// 类别（metadata-only：不含 err 原文/上游响应正文）。`dev` = 开发模式
+    /// 采集（默认模式 None；失败时点之前已发生的握手头原样带入）。
     #[allow(clippy::too_many_arguments)]
     fn record_ws_handshake_failure(
         &self,
@@ -913,6 +960,7 @@ impl OriginService {
         path: &str,
         endpoint_id: &str,
         adapter: &str,
+        dev: Option<&DevCapture>,
         status: u16,
         outcome: FlowOutcome,
         detail: &str,
@@ -939,17 +987,18 @@ impl OriginService {
             status,
             outcome,
             detail: detail.to_string(),
+            dev: dev.cloned(),
             ..FlowRecord::default()
         });
     }
 }
 
 /// HTTP 请求的共用转发路径（TLS 终止入口与明文入口同一实现）：
-/// 有界收集 body → adapter/original_model 解析 → request 决策（带模型）
-/// → route 计划（提交前一次性完成；unsupported adapter 显式 501）→
-/// 改写/重定向 provider → 提交上游（此后绝不重试）→ 响应 tap
-/// （TTFT/usage 采集，透传保序保时）→ FlowRecord（元数据 + storeBodies
-/// 开启时的正文预览；凭据恒脱敏）。
+/// Pre-body 判定（endpoint + Content-Type）：
+/// - 非 JSON / 非已知 LLM 改写路由 / 超大请求 → Fast-Path 零缓冲流式直通
+///   （支持 GB 级上传、O(1) 内存、仅采集文本预览并跳过二进制）；
+/// - 需改写/提取 model 的 JSON 请求 → 有界内存 / 溢写磁盘（`collect_or_spill`）
+///   + 零 DOM 局部字节替换 `"model"` → 提交上游 → 响应 tap → FlowRecord。
 #[allow(clippy::too_many_arguments)]
 async fn forward_http_request(
     config: &Arc<GatewayConfig>,
@@ -966,24 +1015,38 @@ async fn forward_http_request(
     // 头与 path_and_query 先克隆（body 消费 req）。
     let mut headers = req.headers().clone();
     let mut path_and_query = req.uri().path_and_query().cloned();
+    let content_type = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let request_mime = normalized_mime(content_type.as_deref());
+    let content_length = headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok());
 
-    // 1. 有界收集请求体（route 需要 JSON 解析；超限 413）。
-    let body_bytes =
-        match collect_bounded(req.into_body(), config.limits.max_request_body_bytes).await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                emit_upstream_error(&deps.sink, connection_id, origin, &err);
-                return text_response(err.status(), &err.detail(), true);
-            }
-        };
-    // 1b. 请求正文预览（storeBodies；截断带标记）。
-    let request_body_preview = if config.body_capture.enabled && !body_bytes.is_empty() {
-        Some(body_preview(&body_bytes, config.body_capture.max_bytes))
-    } else {
-        None
-    };
+    if content_length.is_some_and(|len| len > config.limits.max_request_body_bytes) {
+        let err = ForwardError::TooLarge;
+        emit_upstream_error(&deps.sink, connection_id, origin, &err);
+        return text_response(err.status(), &err.detail(), true);
+    }
 
-    // 2. adapter 与 original_model（JSON 解析失败 → 原样转发，不猜）。
+    // 开发模式：客户端原始请求行 query 与请求头（凭据值按 redact 掩码）。
+    let redact = config.dev_mode.redact_credentials;
+    let dev = config.dev_mode.enabled.then(|| {
+        let query = req.uri().query().map(|query| mask_query(query, redact));
+        DevCapture {
+            query: query.clone(),
+            upstream_url: String::new(),
+            request_headers: capture_headers(req.headers(), redact),
+            upstream_request_headers: Vec::new(),
+            response_headers: Vec::new(),
+        }
+    });
+    // upstreamUrl 只用掩码后的 query（与 dev.query 同一份，绝不回退原值）。
+    let dev_query = dev.as_ref().and_then(|dev| dev.query.clone());
+
+    // Pre-body endpoint 匹配：在读取 body 前判断是否为需解析 model 的 LLM JSON 请求。
     let endpoint_match =
         deps.policy
             .endpoints()
@@ -993,17 +1056,224 @@ async fn forward_http_request(
         .map(|m| m.adapter.as_str())
         .unwrap_or("");
     let adapter = adapter_kind_for(adapter_name);
-    let body_json: Option<serde_json::Value> = if !body_bytes.is_empty() && adapter.is_some() {
-        serde_json::from_slice(&body_bytes).ok()
-    } else {
-        None
-    };
-    let original_model = body_json
-        .as_ref()
-        .and_then(|value| adapter.and_then(|kind| kind.extract_request_model(value)))
-        .unwrap_or_default();
 
-    // 3. 决策（带 original_model；规则可按 model 匹配）。
+    let inspect_cap = config
+        .upload
+        .max_inspect_body_bytes
+        .min(config.limits.max_request_body_bytes);
+    let over_inspect_cap = content_length.is_some_and(|len| len > inspect_cap);
+    let needs_body_inspection = adapter.is_some()
+        && is_json_content_type(content_type.as_deref())
+        && matches!(method.as_str(), "POST" | "PUT" | "PATCH")
+        && !over_inspect_cap;
+
+    let session_key = if identity.launch_session_id.is_empty() {
+        connection_id.to_string()
+    } else {
+        identity.launch_session_id.clone()
+    };
+    let body_capture_cap = config
+        .body_capture
+        .enabled
+        .then_some(config.body_capture.max_bytes);
+
+    if !needs_body_inspection {
+        // Fast-Path：零缓冲流式直通（非 JSON / multipart / 大文件上传）。
+        let decision = deps.policy.request_decision_with_model(
+            identity,
+            origin.host(),
+            origin.port(),
+            &method,
+            &path,
+            false,
+            "",
+            config.ingress_mode,
+        );
+        emit_decision(
+            &deps.sink,
+            connection_id,
+            "mitm",
+            identity,
+            &decision,
+            origin,
+            &method,
+            &path,
+            false,
+        );
+        let plan = deps
+            .llm
+            .as_ref()
+            .map(|llm| llm.plan(&deps.policy, &decision, identity, &session_key));
+        if let Some(RouteOutcome::Unsupported { detail }) = &plan {
+            let empty_req = RequestCapture {
+                content_type: request_mime,
+                dev,
+                ..RequestCapture::default()
+            };
+            record_flow(
+                deps,
+                connection_id,
+                &decision,
+                identity,
+                origin,
+                &method,
+                &path,
+                "",
+                adapter_name,
+                0,
+                &empty_req,
+                None,
+                FlowOutcome::Rejected,
+                501,
+                None,
+                None,
+                detail,
+            );
+            return text_response(StatusCode::NOT_IMPLEMENTED, detail, true);
+        }
+
+        let mut target = origin.clone();
+        let mut use_tls = use_tls_origin;
+        let mut provider = String::new();
+        let mut model_source = String::new();
+        if let Some(RouteOutcome::Route(plan)) = &plan {
+            apply_route_plan(
+                plan,
+                &mut target,
+                &mut use_tls,
+                &mut provider,
+                &mut model_source,
+                &mut headers,
+                &mut path_and_query,
+            );
+        }
+        let dev = finalize_dev_upstream(
+            dev,
+            &headers,
+            use_tls,
+            &target,
+            path_and_query.as_ref(),
+            dev_query.as_deref(),
+            redact,
+        );
+
+        let request_tap = RequestTapState::new(body_capture_cap, content_type.as_deref());
+        let limited = LimitBody::new(req.into_body(), config.limits.max_request_body_bytes);
+        let body = RequestTapBody::new(limited, Arc::clone(&request_tap))
+            .map_err(|err| Box::new(err) as crate::forward::BoxError)
+            .boxed_unsync();
+
+        let spec = crate::forward::ForwardSpec {
+            method: req_method(&method),
+            path_and_query: path_and_query.as_ref(),
+            headers,
+            body,
+            authority: &target,
+            use_tls,
+            upstream: &deps.upstream,
+            tls: Some(&deps.upstream_tls),
+            handshake_timeout: config.timeouts.mitm_handshake,
+        };
+        let started = Instant::now();
+        let response = match forward_request(spec).await {
+            Ok(response) => response,
+            Err(err) => {
+                let snap = request_tap.snapshot();
+                let capture = RequestCapture {
+                    body: snap.body,
+                    content_type: request_mime,
+                    truncated: snap.truncated,
+                    binary_omitted: snap.binary_omitted,
+                    dev,
+                };
+                emit_upstream_error(&deps.sink, connection_id, origin, &err);
+                record_flow(
+                    deps,
+                    connection_id,
+                    &decision,
+                    identity,
+                    origin,
+                    &method,
+                    &path,
+                    "",
+                    adapter_name,
+                    snap.bytes_to_upstream,
+                    &capture,
+                    Some(&provider),
+                    FlowOutcome::UpstreamError,
+                    err.status().as_u16(),
+                    None,
+                    None,
+                    &err.detail(),
+                );
+                return text_response(err.status(), &err.detail(), true);
+            }
+        };
+
+        let capture = RequestCapture {
+            content_type: request_mime,
+            dev,
+            ..RequestCapture::default()
+        };
+        return finish_tapped_response(
+            deps,
+            config,
+            response,
+            connection_id,
+            &decision,
+            identity,
+            origin,
+            &method,
+            &path,
+            "",
+            adapter_name,
+            adapter,
+            0,
+            capture,
+            provider,
+            model_source,
+            decision.request_modified,
+            started,
+            redact,
+            Some(request_tap),
+        );
+    }
+
+    // Inspected Path：已知 LLM JSON 端点 —— 有界内存 / 溢写磁盘 + 零 DOM 局部扫描。
+    let spool_dir = config
+        .upload
+        .spool_dir
+        .clone()
+        .unwrap_or_else(std::env::temp_dir);
+    let inspected = match collect_or_spill(
+        req.into_body(),
+        config.upload.in_memory_inspect_bytes,
+        inspect_cap,
+        &spool_dir,
+        body_capture_cap,
+        config.upload.body_idle_timeout,
+    )
+    .await
+    {
+        Ok(inspected) => inspected,
+        Err(err) => {
+            emit_upstream_error(&deps.sink, connection_id, origin, &err);
+            return text_response(err.status(), &err.detail(), true);
+        }
+    };
+
+    let original_model = inspected.original_model().unwrap_or("").to_string();
+    let (request_body_preview, request_body_truncated) = inspected.preview();
+    let orig_len = inspected.len();
+    let mut request = RequestCapture {
+        body: request_body_preview,
+        content_type: request_mime,
+        truncated: request_body_truncated,
+        binary_omitted: false,
+        dev,
+    };
+
+    // 决策（带 original_model；规则可按 model 匹配）。
     let decision = deps.policy.request_decision_with_model(
         identity,
         origin.host(),
@@ -1026,18 +1296,12 @@ async fn forward_http_request(
         false,
     );
 
-    // 4. route 计划（提交上游之前一次性完成，含 fallback）。
-    let session_key = if identity.launch_session_id.is_empty() {
-        connection_id.to_string()
-    } else {
-        identity.launch_session_id.clone()
-    };
+    // route 计划（提交上游之前一次性完成，含 fallback）。
     let plan = deps
         .llm
         .as_ref()
         .map(|llm| llm.plan(&deps.policy, &decision, identity, &session_key));
     if let Some(RouteOutcome::Unsupported { detail }) = &plan {
-        // 只识别不支持的适配器：显式 501，绝不伪装 OpenAI-compatible。
         record_flow(
             deps,
             connection_id,
@@ -1048,7 +1312,8 @@ async fn forward_http_request(
             &path,
             &original_model,
             adapter_name,
-            body_bytes.len() as u64,
+            orig_len,
+            &request,
             None,
             FlowOutcome::Rejected,
             501,
@@ -1059,50 +1324,50 @@ async fn forward_http_request(
         return text_response(StatusCode::NOT_IMPLEMENTED, detail, true);
     }
 
-    // 5. 目标与请求构造（route：改写 model + 重定向 provider + key 注入；
-    //    keep/降级：原样转发 origin）。
     let mut target = origin.clone();
     let mut use_tls = use_tls_origin;
-    let mut out_body = Bytes::copy_from_slice(&body_bytes);
     let mut provider = String::new();
     let mut model_source = String::new();
     let mut request_modified = decision.request_modified;
+    let mut rewrite_model: Option<String> = None;
     if let Some(RouteOutcome::Route(plan)) = &plan {
-        target = plan.authority.clone();
-        use_tls = plan.use_tls;
-        provider = plan.provider.clone();
-        model_source = plan.model_source.clone();
-        if let (Some(kind), Some(value)) = (adapter, body_json.as_ref()) {
-            let mut rewritten = value.clone();
-            if kind.rewrite_model(&mut rewritten, &plan.model)
-                && let Ok(bytes) = serde_json::to_vec(&rewritten)
-            {
-                out_body = Bytes::from(bytes);
-                request_modified = true;
-            }
-        }
-        // Host 换 provider；原 Authorization 一律剥离（绝不能把 origin
-        // 凭据带给其他 host）；provider key 注入（未存密钥 → 无凭据提交，
-        // 宁可上游 401 也不泄 origin 凭据）。
-        if let Ok(host_value) = HeaderValue::from_str(&target.authority_value()) {
-            headers.insert(http::header::HOST, host_value);
-        }
-        headers.remove(http::header::AUTHORIZATION);
-        if let Some(auth) = &plan.authorization
-            && let Ok(value) = HeaderValue::from_str(auth)
-        {
-            headers.insert(http::header::AUTHORIZATION, value);
-        }
-        path_and_query = join_path_and_query(&plan.base_path, path_and_query.as_ref());
+        apply_route_plan(
+            plan,
+            &mut target,
+            &mut use_tls,
+            &mut provider,
+            &mut model_source,
+            &mut headers,
+            &mut path_and_query,
+        );
+        rewrite_model = Some(plan.model.clone());
     }
+
+    let (out_body, out_len, body_rewritten) =
+        inspected.into_forward_body(rewrite_model.as_deref());
+    if body_rewritten {
+        request_modified = true;
+        headers.remove(http::header::TRANSFER_ENCODING);
+        if let Ok(len_value) = HeaderValue::from_str(&out_len.to_string()) {
+            headers.insert(http::header::CONTENT_LENGTH, len_value);
+        }
+    }
+
+    request.dev = finalize_dev_upstream(
+        request.dev,
+        &headers,
+        use_tls,
+        &target,
+        path_and_query.as_ref(),
+        dev_query.as_deref(),
+        redact,
+    );
 
     let spec = crate::forward::ForwardSpec {
         method: req_method(&method),
         path_and_query: path_and_query.as_ref(),
         headers,
-        body: Full::new(out_body.clone())
-            .map_err(|err| Box::new(err) as crate::forward::BoxError)
-            .boxed_unsync(),
+        body: out_body,
         authority: &target,
         use_tls,
         upstream: &deps.upstream,
@@ -1110,7 +1375,7 @@ async fn forward_http_request(
         handshake_timeout: config.timeouts.mitm_handshake,
     };
 
-    // 6. 提交上游（此后绝不重试/换 provider——fallback 只发生在提交前）。
+    // 提交上游（此后绝不重试/换 provider——fallback 只发生在提交前）。
     let started = Instant::now();
     let response = match forward_request(spec).await {
         Ok(response) => response,
@@ -1126,7 +1391,8 @@ async fn forward_http_request(
                 &path,
                 &original_model,
                 adapter_name,
-                out_body.len() as u64,
+                out_len,
+                &request,
                 Some(&provider),
                 FlowOutcome::UpstreamError,
                 err.status().as_u16(),
@@ -1138,7 +1404,107 @@ async fn forward_http_request(
         }
     };
 
-    // 7. 响应 tap（透传保序保时 + TTFT/usage 采集）→ FlowRecord。
+    finish_tapped_response(
+        deps,
+        config,
+        response,
+        connection_id,
+        &decision,
+        identity,
+        origin,
+        &method,
+        &path,
+        &original_model,
+        adapter_name,
+        adapter,
+        out_len,
+        request,
+        provider,
+        model_source,
+        request_modified,
+        started,
+        redact,
+        None,
+    )
+}
+
+fn apply_route_plan(
+    plan: &RoutePlan,
+    target: &mut Authority,
+    use_tls: &mut bool,
+    provider: &mut String,
+    model_source: &mut String,
+    headers: &mut HeaderMap,
+    path_and_query: &mut Option<http::uri::PathAndQuery>,
+) {
+    *target = plan.authority.clone();
+    *use_tls = plan.use_tls;
+    *provider = plan.provider.clone();
+    *model_source = plan.model_source.clone();
+    // Host 换 provider；原 Authorization 一律剥离（绝不能把 origin
+    // 凭据带给其他 host）；provider key 注入（未存密钥 → 无凭据提交，
+    // 宁可上游 401 也不泄 origin 凭据）。
+    if let Ok(host_value) = HeaderValue::from_str(&target.authority_value()) {
+        headers.insert(http::header::HOST, host_value);
+    }
+    headers.remove(http::header::AUTHORIZATION);
+    if let Some(auth) = &plan.authorization
+        && let Ok(value) = HeaderValue::from_str(auth)
+    {
+        headers.insert(http::header::AUTHORIZATION, value);
+    }
+    *path_and_query = join_path_and_query(&plan.base_path, path_and_query.as_ref());
+}
+
+fn finalize_dev_upstream(
+    dev: Option<DevCapture>,
+    headers: &HeaderMap,
+    use_tls: bool,
+    target: &Authority,
+    path_and_query: Option<&http::uri::PathAndQuery>,
+    dev_query: Option<&str>,
+    redact: bool,
+) -> Option<DevCapture> {
+    dev.map(|mut dev| {
+        let mut sent = headers.clone();
+        sanitize_request_headers(&mut sent);
+        dev.upstream_url = format!(
+            "{}://{}{}{}",
+            if use_tls { "https" } else { "http" },
+            target.authority_value(),
+            path_and_query.map(|pq| pq.path()).unwrap_or("/"),
+            dev_query
+                .map(|query| format!("?{query}"))
+                .unwrap_or_default(),
+        );
+        dev.upstream_request_headers = capture_headers(&sent, redact);
+        dev
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_tapped_response(
+    deps: &Arc<MitmDeps>,
+    config: &Arc<GatewayConfig>,
+    response: http::Response<BoxBody>,
+    connection_id: &str,
+    decision: &qioqio_contract::PolicyDecision,
+    identity: &AppIdentity,
+    origin: &Authority,
+    method: &str,
+    path: &str,
+    original_model: &str,
+    adapter_name: &str,
+    adapter: Option<crate::llm::AdapterKind>,
+    bytes_to_upstream: u64,
+    request: RequestCapture,
+    provider: String,
+    model_source: String,
+    request_modified: bool,
+    started: Instant,
+    redact: bool,
+    request_tap: Option<Arc<RequestTapState>>,
+) -> http::Response<BoxBody> {
     let (parts, body) = response.into_parts();
     let content_type = parts
         .headers
@@ -1147,16 +1513,24 @@ async fn forward_http_request(
     if let Some(flow) = &deps.flow {
         let mut base = base_flow_record(
             connection_id,
-            &decision,
+            decision,
             identity,
             origin,
-            &method,
-            &path,
-            &original_model,
+            method,
+            path,
+            original_model,
             adapter_name,
-            out_body.len() as u64,
+            bytes_to_upstream,
         );
-        base.request_body = request_body_preview;
+        base.request_body = request.body;
+        base.request_content_type = request.content_type;
+        base.request_body_truncated = request.truncated;
+        base.request_binary_omitted = request.binary_omitted;
+        base.dev = request.dev;
+        if let Some(dev) = base.dev.as_mut() {
+            // 上游响应头（forward 已剥 hop-by-hop；即回给客户端的端到端头）。
+            dev.response_headers = capture_headers(&parts.headers, redact);
+        }
         base.provider = provider;
         base.model_source = model_source;
         base.request_modified = request_modified || decision.request_modified;
@@ -1173,6 +1547,7 @@ async fn forward_http_request(
                 } else {
                     None
                 },
+                request_tap,
             },
             started,
             status,
@@ -1189,14 +1564,16 @@ async fn forward_http_request(
     }
 }
 
-/// 正文预览（UTF-8 有损转换；超限截断带标记，与 tap 响应侧同格式）。
-fn body_preview(bytes: &[u8], cap: usize) -> String {
-    if bytes.len() <= cap {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-    let mut text = String::from_utf8_lossy(&bytes[..cap]).into_owned();
-    text.push_str(&format!("\n…[truncated at {cap} bytes]"));
-    text
+/// 请求侧载荷（body 收集后一次成形）：正文预览（storeBodies/devMode）+
+/// 开发模式采集（devMode；route 计划之后补齐上游 URL/上游请求头）。成功行
+/// 经 tap `base`、失败行经 [`record_flow`] 落到同一条 FlowRecord。
+#[derive(Debug, Clone, Default)]
+struct RequestCapture {
+    body: Option<String>,
+    content_type: Option<String>,
+    truncated: bool,
+    binary_omitted: bool,
+    dev: Option<DevCapture>,
 }
 
 /// FlowRecord 预填（时序/usage/status 由 tap 补齐）。
@@ -1238,7 +1615,8 @@ fn base_flow_record(
     }
 }
 
-/// 非流式终点的 Flow 记录（错误/拒绝；时序已知）。
+/// 非流式终点的 Flow 记录（错误/拒绝；时序已知）。请求侧载荷
+/// （`request`）与成功行同样落盘——501/502 行也能看到完整请求。
 #[allow(clippy::too_many_arguments)]
 fn record_flow(
     deps: &Arc<MitmDeps>,
@@ -1251,6 +1629,7 @@ fn record_flow(
     original_model: &str,
     adapter_name: &str,
     bytes_to_upstream: u64,
+    request: &RequestCapture,
     provider: Option<&str>,
     outcome: FlowOutcome,
     status: u16,
@@ -1278,6 +1657,11 @@ fn record_flow(
     record.ttft_ms = ttft_ms;
     record.duration_ms = duration_ms.unwrap_or(0);
     record.detail = detail.to_string();
+    record.request_body = request.body.clone();
+    record.request_content_type = request.content_type.clone();
+    record.request_body_truncated = request.truncated;
+    record.request_binary_omitted = request.binary_omitted;
+    record.dev = request.dev.clone();
     flow.record(record);
 }
 

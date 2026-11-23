@@ -1,51 +1,241 @@
 //! RequestLog 存储 + usage 聚合（daemon `/api/requests`、`/api/usage`）。
 //!
-//! 数据来源：gateway MITM 的 metadata-only [`FlowRecord`]（经 `FlowSink`
-//! 注入）。转换处只映射元数据；`trace`/规则身份随 FlowRecord 原样透传
-//!（PolicyEvaluator 输出，note 只含 host/rule/app/model 元数据）。
-//! 绝不记录 prompt/Authorization/Cookie/token/body。
+//! 数据来源：gateway 的 [`FlowRecord`]（经 `FlowSink` 注入）。转换处映射
+//! 元数据 + 正文（storeBodies/devMode）；`trace`/规则身份随 FlowRecord 原样
+//! 透传（PolicyEvaluator 输出，note 只含 host/rule/app/model 元数据）。
+//! 开发模式（devMode）下 FlowRecord.dev 存在 → `RequestLog.dev` 补齐被
+//! 默认映射省略的字段（reason/detail/modelSource/adapter/connectionId/
+//! listener/streaming/firstEventMs/收发字节分项 + query/三组头部/上游 URL）。
+//!
+//! 列表（`GET /api/requests`）只给元数据（[`RequestLog::without_payload`]），
+//! 正文与 `dev` 只在详情（`GET /api/requests/{id}`）——开发模式正文不截断，
+//! 列表带全文会随行数线性膨胀。
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 
-use qioqio_contract::{FlowKind, RequestLog, RequestStatus, RequestStrategy, UsageGroupBy};
+use qioqio_contract::{
+    BodyStorageMeta, FlowKind, RequestLog, RequestLogDev, RequestStatus, RequestStrategy,
+    StorageClearResult, StorageStats, UsageGroupBy,
+};
 use qioqio_gateway::flow::{FlowOutcome, FlowRecord, FlowSink};
 
-/// ring 容量。
+use crate::paths::Paths;
+use crate::storage::{DiskLogStore, RecordBodyFlags};
+
+/// 内存模式 ring 容量。
 pub const REQUEST_RING_CAPACITY: usize = 2048;
+/// 内存热缓存正文字节上限（64 MiB；超限优先释放最旧内存正文，防止 devMode OOM）。
+pub const HOT_BODY_MEMORY_CAP_BYTES: usize = 64 * 1024 * 1024;
+const WRITER_QUEUE_CAPACITY: usize = 256;
 
 #[derive(Debug, Default)]
 struct StoreState {
     seq: u64,
     items: VecDeque<(u64, RequestLog)>,
+    hot_body_bytes: usize,
+    pending: VecDeque<(u64, RequestLog)>,
 }
 
-/// 请求记录存储（有界 ring；按记录顺序）。
-#[derive(Debug, Default)]
+enum WriteCmd {
+    Record {
+        seq: u64,
+        log: Box<RequestLog>,
+        flags: RecordBodyFlags,
+    },
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+struct DiskBackend {
+    disk: Arc<Mutex<DiskLogStore>>,
+    tx: SyncSender<WriteCmd>,
+    _worker: std::thread::JoinHandle<()>,
+}
+
+impl std::fmt::Debug for DiskBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskBackend").finish_non_exhaustive()
+    }
+}
+
+/// 请求记录存储（支持纯内存测试模式与后台异步落盘+5 GiB 配额模式）。
+#[derive(Debug)]
 pub struct RequestStore {
-    state: Mutex<StoreState>,
+    state: Arc<Mutex<StoreState>>,
+    disk: Option<DiskBackend>,
+}
+
+impl Default for RequestStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RequestStore {
-    /// 构造。
+    /// 构造纯内存模式（有界 2048 条 + 64 MiB 热正文内存护栏）。
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            state: Arc::new(Mutex::new(StoreState::default())),
+            disk: None,
+        }
     }
 
-    fn push(&self, mut record: RequestLog) -> u64 {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.seq += 1;
-        let seq = guard.seq;
-        record.id = format!("req-{seq}");
-        if guard.items.len() >= REQUEST_RING_CAPACITY {
-            guard.items.pop_front();
+    /// 构造带持久化磁盘存储与配额治理的 store（daemon 生产/集成路径）。
+    #[must_use]
+    pub fn with_disk(paths: &Paths, limit_mb: u32, retention_days: u32) -> Self {
+        match DiskLogStore::open(
+            paths.store_dir(),
+            paths.logs_dir().to_path_buf(),
+            limit_mb,
+            retention_days,
+        ) {
+            Ok(disk) => Self::with_disk_store(disk),
+            Err(_) => Self::new(),
         }
-        guard.items.push_back((seq, record));
+    }
+
+    /// 以已有 [`DiskLogStore`] 构造（供精准配额/重启测试注入）。
+    #[must_use]
+    pub fn with_disk_store(disk: DiskLogStore) -> Self {
+        let initial_seq = disk.next_seq().saturating_sub(1);
+        let state = Arc::new(Mutex::new(StoreState {
+            seq: initial_seq,
+            ..StoreState::default()
+        }));
+        let disk = Arc::new(Mutex::new(disk));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WriteCmd>(WRITER_QUEUE_CAPACITY);
+        let worker_disk = Arc::clone(&disk);
+        let worker_state = Arc::clone(&state);
+        let worker = std::thread::Builder::new()
+            .name("qioqio-log-writer".to_string())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        WriteCmd::Record { seq, log, flags } => {
+                            {
+                                let mut d = worker_disk
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                d.store_record(seq, *log, flags);
+                            }
+                            let mut st = worker_state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if let Some(pos) = st.pending.iter().position(|(s, _)| *s == seq) {
+                                st.pending.remove(pos);
+                            }
+                        }
+                        WriteCmd::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            })
+            .expect("spawn log writer thread");
+        Self {
+            state,
+            disk: Some(DiskBackend {
+                disk,
+                tx,
+                _worker: worker,
+            }),
+        }
+    }
+
+    fn push_with_flags(&self, mut record: RequestLog, flags: RecordBodyFlags) -> u64 {
+        let seq = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.seq += 1;
+            let seq = guard.seq;
+            record.id = format!("req-{seq}");
+            if self.disk.is_some() {
+                // 磁盘模式：进 pending，等待后台落盘后移除；保证写后立即可查。
+                if guard.pending.len() >= WRITER_QUEUE_CAPACITY {
+                    guard.pending.pop_front();
+                }
+                guard.pending.push_back((seq, record.clone()));
+            } else {
+                // 纯内存模式：条数上限 2048 + 热正文内存护栏 64 MiB。
+                let added_bytes = payload_mem_bytes(&record);
+                guard.hot_body_bytes = guard.hot_body_bytes.saturating_add(added_bytes);
+                if guard.items.len() >= REQUEST_RING_CAPACITY
+                    && let Some((_, removed)) = guard.items.pop_front()
+                {
+                    guard.hot_body_bytes = guard
+                        .hot_body_bytes
+                        .saturating_sub(payload_mem_bytes(&removed));
+                }
+                guard.items.push_back((seq, record.clone()));
+                // 若热正文内存超过 64 MiB，从最旧条目开始剥离内存正文（保留元数据）。
+                for idx in 0..guard.items.len().saturating_sub(1) {
+                    if guard.hot_body_bytes <= HOT_BODY_MEMORY_CAP_BYTES {
+                        break;
+                    }
+                    let item = &mut guard.items[idx].1;
+                    let sz = payload_mem_bytes(item);
+                    if sz > 0 {
+                        *item = item.clone().without_payload();
+                        guard.hot_body_bytes = guard.hot_body_bytes.saturating_sub(sz);
+                    }
+                }
+            }
+            seq
+        };
+
+        if let Some(backend) = &self.disk {
+            let cmd = WriteCmd::Record {
+                seq,
+                log: Box::new(record),
+                flags,
+            };
+            match backend.tx.try_send(cmd) {
+                Ok(()) => {}
+                Err(TrySendError::Full(WriteCmd::Record { seq, log, flags })) => {
+                    // 队列饱和降级：放弃正文持久化、仅尝试阻塞写入元数据或留存元数据，绝不阻塞网关。
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(pos) = st.pending.iter().position(|(s, _)| *s == seq) {
+                        st.pending.remove(pos);
+                    }
+                    drop(st);
+                    let meta_only = (*log).without_payload();
+                    let _ = backend.tx.try_send(WriteCmd::Record {
+                        seq,
+                        log: Box::new(meta_only),
+                        flags: RecordBodyFlags {
+                            request_content_type: flags.request_content_type,
+                            response_content_type: flags.response_content_type,
+                            request_truncated: flags.request_truncated,
+                            response_truncated: flags.response_truncated,
+                            request_binary_omitted: true,
+                            response_binary_omitted: true,
+                            bytes_to_upstream: flags.bytes_to_upstream,
+                            bytes_to_client: flags.bytes_to_client,
+                        },
+                    });
+                }
+                Err(TrySendError::Full(WriteCmd::Flush(_)) | TrySendError::Disconnected(_)) => {}
+            }
+        }
         seq
+    }
+
+    /// 阻塞等待后台落盘队列全部写完（停机收尾与确定性测试用）。
+    pub fn flush(&self) {
+        let Some(backend) = &self.disk else {
+            return;
+        };
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        if backend.tx.send(WriteCmd::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
     }
 
     /// 最新在前查询。
@@ -64,73 +254,132 @@ impl RequestStore {
         modified_only: bool,
         q: Option<&str>,
     ) -> (Vec<RequestLog>, Option<String>) {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let since_seq = since_id.and_then(parse_request_id);
         let needle = q.map(|s| s.to_ascii_lowercase());
-        let mut matched: Vec<&(u64, RequestLog)> = guard
-            .items
-            .iter()
-            .rev()
-            .filter(|(seq, log)| {
-                if let Some(floor) = since_seq
-                    && *seq >= floor
-                {
+        let take = usize::try_from(limit.max(1)).unwrap_or(50).min(500);
+
+        let matches = |seq: u64, log: &RequestLog| -> bool {
+            if let Some(floor) = since_seq
+                && seq >= floor
+            {
+                return false;
+            }
+            if let Some(agent) = agent_id
+                && log.agent_id.as_deref() != Some(agent)
+            {
+                return false;
+            }
+            if let Some(endpoint) = endpoint_id
+                && log.endpoint_id.as_deref() != Some(endpoint)
+            {
+                return false;
+            }
+            if let Some(want) = status
+                && log.status != want
+            {
+                return false;
+            }
+            if modified_only && !log.request_modified {
+                return false;
+            }
+            if let Some(needle) = &needle {
+                let haystack = format!(
+                    "{} {} {} {} {}",
+                    log.host,
+                    log.path,
+                    log.endpoint_id.as_deref().unwrap_or(""),
+                    log.agent_label,
+                    log.provider
+                )
+                .to_ascii_lowercase();
+                if !haystack.contains(needle.as_str()) {
                     return false;
                 }
-                if let Some(agent) = agent_id
-                    && log.agent_id.as_deref() != Some(agent)
-                {
-                    return false;
+            }
+            true
+        };
+
+        let mut results: Vec<RequestLog> = Vec::with_capacity(take.min(128));
+        let mut has_more = false;
+
+        if let Some(backend) = &self.disk {
+            let disk = backend
+                .disk
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let disk_max_seq = disk.iter_metadata().next_back().map(|(s, _)| s).unwrap_or(0);
+            for (seq, log) in state.pending.iter().rev() {
+                if *seq <= disk_max_seq {
+                    continue;
                 }
-                if let Some(endpoint) = endpoint_id
-                    && log.endpoint_id.as_deref() != Some(endpoint)
-                {
-                    return false;
+                if matches(*seq, log) {
+                    if results.len() == take {
+                        has_more = true;
+                        break;
+                    }
+                    results.push(log.clone());
                 }
-                if let Some(want) = status
-                    && log.status != want
-                {
-                    return false;
-                }
-                if modified_only && !log.request_modified {
-                    return false;
-                }
-                if let Some(needle) = &needle {
-                    let haystack = format!(
-                        "{} {} {} {} {}",
-                        log.host,
-                        log.path,
-                        log.endpoint_id.as_deref().unwrap_or(""),
-                        log.agent_label,
-                        log.provider
-                    )
-                    .to_ascii_lowercase();
-                    if !haystack.contains(needle.as_str()) {
-                        return false;
+            }
+            if !has_more {
+                for (seq, log) in disk.iter_metadata().rev() {
+                    if matches(seq, log) {
+                        if results.len() == take {
+                            has_more = true;
+                            break;
+                        }
+                        results.push(log.clone());
                     }
                 }
-                true
-            })
-            .collect();
-        let take = usize::try_from(limit.max(1)).unwrap_or(50).min(500);
-        let has_more = matched.len() > take;
-        matched.truncate(take);
-        let requests: Vec<RequestLog> = matched.into_iter().map(|(_, log)| log.clone()).collect();
+            }
+        } else {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (seq, log) in guard.items.iter().rev() {
+                if matches(*seq, log) {
+                    if results.len() == take {
+                        has_more = true;
+                        break;
+                    }
+                    results.push(log.clone());
+                }
+            }
+        }
+
         let next_since_id = if has_more {
-            requests.last().map(|log| log.id.clone())
+            results.last().map(|log| log.id.clone())
         } else {
             None
         };
-        (requests, next_since_id)
+        (results, next_since_id)
     }
 
     /// 按 id 取单条（`GET /api/requests/{id}`）。
     #[must_use]
     pub fn get(&self, id: &str) -> Option<RequestLog> {
         let want = parse_request_id(id)?;
+        if let Some(backend) = &self.disk {
+            let in_pending = {
+                let guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.pending.iter().any(|(seq, _)| *seq == want)
+            };
+            if in_pending {
+                self.flush();
+            }
+            let disk = backend
+                .disk
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return disk.hydrate_detail(want);
+        }
         let guard = self
             .state
             .lock()
@@ -150,30 +399,28 @@ impl RequestStore {
         to: Option<u64>,
         group_by: UsageGroupBy,
     ) -> Vec<UsageBucketAcc> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut buckets: std::collections::BTreeMap<String, UsageBucketAcc> =
-            std::collections::BTreeMap::new();
-        for (_, log) in &guard.items {
+        let mut buckets: BTreeMap<String, UsageBucketAcc> = BTreeMap::new();
+        let mut absorb = |log: &RequestLog| {
             if let Some(from) = from
                 && log.ts < from
             {
-                continue;
+                return;
             }
             if let Some(to) = to
                 && log.ts > to
             {
-                continue;
+                return;
             }
             if log.status == RequestStatus::Tunnel {
                 // CONNECT 隧道行无 token 语义，也不计入 requests（契约 §1.10：
                 // tunnel 行只是连接留痕，不进 usage 聚合）。
-                continue;
+                return;
             }
             let key = group_key(log, group_by);
-            let entry = buckets.entry(key).or_default();
+            let entry = buckets.entry(key.clone()).or_default();
+            if entry.key.is_empty() {
+                entry.key = key;
+            }
             entry.tokens_in += log.usage.as_ref().map(|u| u.tokens_in).unwrap_or(0);
             entry.tokens_out += log.usage.as_ref().map(|u| u.tokens_out).unwrap_or(0);
             entry.cached += log.usage.as_ref().map(|u| u.cached).unwrap_or(0);
@@ -181,13 +428,207 @@ impl RequestStore {
             if log.status == RequestStatus::Error {
                 entry.errors += 1;
             }
+        };
+
+        if let Some(backend) = &self.disk {
+            let disk = backend
+                .disk
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let disk_max_seq = disk.iter_metadata().next_back().map(|(s, _)| s).unwrap_or(0);
+            for (_, log) in disk.iter_metadata() {
+                absorb(log);
+            }
+            for (seq, log) in &state.pending {
+                if *seq > disk_max_seq {
+                    absorb(log);
+                }
+            }
+        } else {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (_, log) in &guard.items {
+                absorb(log);
+            }
         }
         buckets.into_values().collect()
+    }
+
+    /// 磁盘与内存存储统计（`GET /api/storage`）。
+    #[must_use]
+    pub fn storage_stats(&self) -> StorageStats {
+        if let Some(backend) = &self.disk {
+            self.flush();
+            let disk = backend
+                .disk
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return disk.stats();
+        }
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let text_body_count = guard
+            .items
+            .iter()
+            .filter(|(_, l)| l.request_body.is_some() || l.response_body.is_some())
+            .count() as u64;
+        StorageStats {
+            limit_bytes: DiskLogStore::default_limit_bytes(),
+            total_bytes: guard.hot_body_bytes as u64,
+            meta_bytes: 0,
+            text_bodies_bytes: guard.hot_body_bytes as u64,
+            media_bytes: 0,
+            events_bytes: 0,
+            request_count: guard.items.len() as u64,
+            text_body_count,
+            media_count: 0,
+            evicted_body_count: 0,
+            evicted_media_count: 0,
+        }
+    }
+
+    /// 仅清空剥离的媒体附件（保留全部文本请求/响应与元数据）。
+    #[must_use]
+    pub fn clear_media(&self) -> StorageClearResult {
+        if let Some(backend) = &self.disk {
+            self.flush();
+            let mut disk = backend
+                .disk
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return disk.clear_media();
+        }
+        StorageClearResult {
+            freed_bytes: 0,
+            cleared_items: 0,
+            stats: self.storage_stats(),
+        }
+    }
+
+    /// 清空全部正文与媒体附件（保留元数据与 usage）。
+    #[must_use]
+    pub fn clear_bodies(&self) -> StorageClearResult {
+        if let Some(backend) = &self.disk {
+            self.flush();
+            let mut disk = backend
+                .disk
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return disk.clear_bodies();
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let freed = guard.hot_body_bytes as u64;
+        let mut cleared = 0u64;
+        for (_, item) in &mut guard.items {
+            if item.request_body.is_some() || item.response_body.is_some() || item.dev.is_some() {
+                *item = item.clone().without_payload();
+                cleared += 1;
+            }
+        }
+        guard.hot_body_bytes = 0;
+        drop(guard);
+        StorageClearResult {
+            freed_bytes: freed,
+            cleared_items: cleared,
+            stats: self.storage_stats(),
+        }
+    }
+
+    /// 清空全部请求记录与正文存储。
+    #[must_use]
+    pub fn clear_all(&self) -> StorageClearResult {
+        if let Some(backend) = &self.disk {
+            self.flush();
+            let mut disk = backend
+                .disk
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return disk.clear_all();
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cleared = guard.items.len() as u64;
+        let freed = guard.hot_body_bytes as u64;
+        guard.items.clear();
+        guard.hot_body_bytes = 0;
+        drop(guard);
+        StorageClearResult {
+            freed_bytes: freed,
+            cleared_items: cleared,
+            stats: self.storage_stats(),
+        }
+    }
+
+    /// 实时更新磁盘空间上限与保留天数（立即按 1/5 淘汰超出部分）。
+    pub fn update_limits(&self, limit_mb: u32, retention_days: u32) {
+        if let Some(backend) = &self.disk {
+            self.flush();
+            let mut disk = backend
+                .disk
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            disk.update_limits(limit_mb, retention_days);
+        }
+    }
+
+    /// 定期清理过期日志。
+    pub fn expire_old(&self) -> usize {
+        if let Some(backend) = &self.disk {
+            self.flush();
+            let mut disk = backend
+                .disk
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return disk.expire_old();
+        }
+        0
+    }
+
+    /// 读取独立媒体附件（`GET /api/storage/media/{sha256}`）。
+    #[must_use]
+    pub fn read_media(&self, sha256: &str) -> Option<(String, Vec<u8>)> {
+        let backend = self.disk.as_ref()?;
+        self.flush();
+        let disk = backend
+            .disk
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        disk.read_media(sha256)
     }
 
     /// 记录条数。
     #[must_use]
     pub fn len(&self) -> usize {
+        if let Some(backend) = &self.disk {
+            let disk = backend
+                .disk
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let disk_max_seq = disk.iter_metadata().next_back().map(|(s, _)| s).unwrap_or(0);
+            let pending_extra = state
+                .pending
+                .iter()
+                .filter(|(s, _)| *s > disk_max_seq)
+                .count();
+            return disk.len() + pending_extra;
+        }
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -200,6 +641,13 @@ impl RequestStore {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+fn payload_mem_bytes(log: &RequestLog) -> usize {
+    let req = log.request_body.as_ref().map_or(0, String::len);
+    let resp = log.response_body.as_ref().map_or(0, String::len);
+    let dev = usize::from(log.dev.is_some()) * 1024;
+    req + resp + dev
 }
 
 /// usage 聚合桶（无 costEstimate：无可靠价格数据，诚实缺席）。
@@ -277,8 +725,18 @@ impl FlowBridge {
 
 impl FlowSink for FlowBridge {
     fn record(&self, record: FlowRecord) {
+        let flags = RecordBodyFlags {
+            request_content_type: record.request_content_type.clone(),
+            response_content_type: record.response_content_type.clone(),
+            request_truncated: record.request_body_truncated,
+            response_truncated: record.response_body_truncated,
+            request_binary_omitted: record.request_binary_omitted,
+            response_binary_omitted: record.response_binary_omitted,
+            bytes_to_upstream: record.bytes_to_upstream,
+            bytes_to_client: record.bytes_to_client,
+        };
         let log = flow_to_request_log(&record);
-        let seq = self.store.push(log);
+        let seq = self.store.push_with_flags(log, flags);
         let summary = serde_json::json!({
             "requestId": format!("req-{seq}"),
             "endpointId": record.endpoint_id,
@@ -317,6 +775,25 @@ pub fn flow_to_request_log(record: &FlowRecord) -> RequestLog {
         RequestStatus::Tunnel
     } else {
         status
+    };
+    // 开发模式附加字段：gateway 采集存在才出现（默认模式 JSON 缺席）；
+    // 隧道行无 HTTP 语义，恒缺席。
+    let dev = if is_tunnel {
+        None
+    } else {
+        record.dev.clone().map(|capture| RequestLogDev {
+            reason: record.reason.clone(),
+            detail: record.detail.clone(),
+            model_source: record.model_source.clone(),
+            adapter: record.adapter.clone(),
+            connection_id: record.connection_id.clone(),
+            listener: record.listener.to_string(),
+            streaming: record.streaming,
+            first_event_ms: record.first_event_ms,
+            bytes_to_upstream: record.bytes_to_upstream,
+            bytes_to_client: record.bytes_to_client,
+            capture,
+        })
     };
     RequestLog {
         // id 由 store push 时按序号编号（`req-<n>`）。
@@ -387,6 +864,50 @@ pub fn flow_to_request_log(record: &FlowRecord) -> RequestLog {
         } else {
             record.response_body.clone()
         },
+        dev,
+        request_body_meta: if is_tunnel {
+            None
+        } else if record.request_binary_omitted {
+            Some(BodyStorageMeta {
+                raw_bytes: record.bytes_to_upstream,
+                stored_bytes: 0,
+                content_type: record.request_content_type.clone(),
+                truncated: false,
+                evicted: false,
+                binary_omitted: true,
+            })
+        } else {
+            record.request_body.as_ref().map(|b| BodyStorageMeta {
+                raw_bytes: b.len() as u64,
+                stored_bytes: b.len() as u64,
+                content_type: record.request_content_type.clone(),
+                truncated: record.request_body_truncated,
+                evicted: false,
+                binary_omitted: false,
+            })
+        },
+        response_body_meta: if is_tunnel {
+            None
+        } else if record.response_binary_omitted {
+            Some(BodyStorageMeta {
+                raw_bytes: record.bytes_to_client,
+                stored_bytes: 0,
+                content_type: record.response_content_type.clone(),
+                truncated: false,
+                evicted: false,
+                binary_omitted: true,
+            })
+        } else {
+            record.response_body.as_ref().map(|b| BodyStorageMeta {
+                raw_bytes: b.len() as u64,
+                stored_bytes: b.len() as u64,
+                content_type: record.response_content_type.clone(),
+                truncated: record.response_body_truncated,
+                evicted: false,
+                binary_omitted: false,
+            })
+        },
+        media_refs: Vec::new(),
     }
 }
 
@@ -444,6 +965,8 @@ mod tests {
             detail: String::new(),
             request_body: None,
             response_body: None,
+            dev: None,
+            ..FlowRecord::default()
         }
     }
 
@@ -470,6 +993,125 @@ mod tests {
         let mut empty_model = sample_record();
         empty_model.original_model = String::new();
         assert_eq!(flow_to_request_log(&empty_model).original_model, None);
+    }
+
+    #[test]
+    fn dev_capture_maps_all_fields_and_is_absent_by_default() {
+        // 默认模式：gateway 未采集 → `dev` 缺席，既有映射不变。
+        let json = serde_json::to_value(flow_to_request_log(&sample_record())).unwrap();
+        assert!(json.get("dev").is_none(), "{json}");
+        assert!(json.get("reason").is_none() && json.get("detail").is_none());
+
+        // 开发模式：FlowRecord 里被默认映射省略的字段全部落在 dev 下。
+        let mut record = sample_record();
+        record.reason = "rule:demo".into();
+        record.detail = "route ok".into();
+        record.model_source = "rule".into();
+        record.adapter = "anthropic_messages".into();
+        record.first_event_ms = Some(140);
+        record.dev = Some(qioqio_contract::DevCapture {
+            query: Some("beta=true&api_key=abcd…5678".into()),
+            upstream_url: "https://provider.example/v1/messages?beta=true".into(),
+            request_headers: vec![qioqio_contract::HeaderPair {
+                name: "authorization".into(),
+                value: "Bearer sk-a…7890".into(),
+            }],
+            upstream_request_headers: vec![],
+            response_headers: vec![],
+        });
+        let log = flow_to_request_log(&record);
+        let dev = log.dev.as_ref().expect("dev mapped");
+        assert_eq!(dev.reason, "rule:demo");
+        assert_eq!(dev.detail, "route ok");
+        assert_eq!(dev.model_source, "rule");
+        assert_eq!(dev.adapter, "anthropic_messages");
+        assert_eq!(dev.connection_id, "conn-abc");
+        assert_eq!(dev.listener, "mitm");
+        assert!(dev.streaming);
+        assert_eq!(dev.first_event_ms, Some(140));
+        assert_eq!((dev.bytes_to_upstream, dev.bytes_to_client), (1024, 4096));
+        assert_eq!(
+            dev.capture.upstream_url,
+            "https://provider.example/v1/messages?beta=true"
+        );
+        // JSON：dev 下 camelCase，DevCapture 字段与元数据同层展开。
+        let json = serde_json::to_value(&log).unwrap();
+        let dev = &json["dev"];
+        assert_eq!(dev["modelSource"], "rule");
+        assert_eq!(dev["connectionId"], "conn-abc");
+        assert_eq!(dev["firstEventMs"], serde_json::json!(140));
+        assert_eq!(dev["bytesToClient"], serde_json::json!(4096));
+        assert_eq!(dev["query"], "beta=true&api_key=abcd…5678");
+        assert_eq!(
+            dev["upstreamUrl"],
+            "https://provider.example/v1/messages?beta=true"
+        );
+        assert_eq!(dev["requestHeaders"][0]["name"], "authorization");
+        assert_eq!(dev["requestHeaders"][0]["value"], "Bearer sk-a…7890");
+        assert_eq!(dev["upstreamRequestHeaders"], serde_json::json!([]));
+        assert_eq!(dev["responseHeaders"], serde_json::json!([]));
+        // 序列化形状可原样反序列化（flatten 往返）。
+        let round: RequestLog = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(round, log);
+        // 无 query / 无 firstEventMs：缺席而非 null；空串字段照实保留为 ""。
+        let mut bare = sample_record();
+        bare.reason = String::new();
+        bare.detail = String::new();
+        bare.dev = Some(qioqio_contract::DevCapture {
+            query: None,
+            upstream_url: String::new(),
+            request_headers: vec![],
+            upstream_request_headers: vec![],
+            response_headers: vec![],
+        });
+        let json = serde_json::to_value(flow_to_request_log(&bare)).unwrap();
+        assert!(json["dev"].get("query").is_none());
+        assert!(json["dev"].get("firstEventMs").is_none());
+        assert_eq!(json["dev"]["reason"], "", "空值字段照实保留");
+        assert_eq!(json["dev"]["detail"], "");
+        assert_eq!(json["dev"]["requestHeaders"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn without_payload_strips_bodies_and_dev_only() {
+        let mut log = flow_to_request_log(&sample_record());
+        log.request_body = Some("{\"prompt\":\"hi\"}".into());
+        log.response_body = Some("data: [DONE]\n\n".into());
+        log.dev = Some(qioqio_contract::RequestLogDev {
+            reason: String::new(),
+            detail: String::new(),
+            model_source: String::new(),
+            adapter: String::new(),
+            connection_id: "conn-abc".into(),
+            listener: "mitm".into(),
+            streaming: true,
+            first_event_ms: None,
+            bytes_to_upstream: 1024,
+            bytes_to_client: 4096,
+            capture: qioqio_contract::DevCapture {
+                query: None,
+                upstream_url: String::new(),
+                request_headers: vec![],
+                upstream_request_headers: vec![],
+                response_headers: vec![],
+            },
+        });
+        let summary = log.clone().without_payload();
+        assert!(summary.request_body.is_none());
+        assert!(summary.response_body.is_none());
+        assert!(summary.dev.is_none());
+        // 元数据原样。
+        assert_eq!(summary.id, log.id);
+        assert_eq!(summary.trace, log.trace);
+        assert_eq!(summary.rule_id, log.rule_id);
+        assert_eq!(summary.latency, log.latency);
+        let json = serde_json::to_value(&summary).unwrap();
+        for absent in ["requestBody", "responseBody", "dev"] {
+            assert!(
+                json.get(absent).is_none(),
+                "{absent} must be absent: {json}"
+            );
+        }
     }
 
     #[test]
@@ -626,5 +1268,65 @@ mod tests {
         // 两条记录各带 usage input_tokens=25。
         let tokens_in: u64 = buckets.iter().map(|b| b.tokens_in).sum();
         assert_eq!(tokens_in, 50);
+    }
+
+    #[test]
+    fn disk_backed_store_persists_and_clears_media_independently() {
+        use base64::Engine as _;
+        let home = std::env::temp_dir().join(format!(
+            "qioqio-req-disk-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let paths = Paths::under(&home);
+        paths.ensure_layout().unwrap();
+
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        for i in 0..5000 {
+            png.push(((i * 31 + 7) % 256) as u8);
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let req_json = serde_json::json!({
+            "model": "claude-sonnet-4",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "保留这段文本"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}
+            ]}]
+        })
+        .to_string();
+
+        {
+            let store = std::sync::Arc::new(RequestStore::with_disk(&paths, 5120, 7));
+            let bus = std::sync::Arc::new(crate::events::EventBus::default());
+            let bridge = FlowBridge::new(std::sync::Arc::clone(&store), bus);
+            let mut rec = sample_record();
+            rec.request_body = Some(req_json);
+            rec.response_body = Some("{\"ok\":true}".into());
+            bridge.record(rec);
+            store.flush();
+            assert_eq!(store.len(), 1);
+            let detail = store.get("req-1").unwrap();
+            assert_eq!(detail.media_refs.len(), 1);
+            assert!(detail.request_body.as_deref().unwrap().contains("保留这段文本"));
+            let stats = store.storage_stats();
+            assert_eq!(stats.limit_bytes, 5120 * 1024 * 1024);
+            assert!(stats.media_bytes > 0);
+        }
+
+        // 模拟重启恢复：
+        let reopened = RequestStore::with_disk(&paths, 5120, 7);
+        assert_eq!(reopened.len(), 1);
+        let cleared = reopened.clear_media();
+        assert_eq!(cleared.cleared_items, 1);
+        assert_eq!(cleared.stats.media_bytes, 0);
+        let after = reopened.get("req-1").unwrap();
+        assert!(after.media_refs[0].evicted);
+        assert!(after.request_body.as_deref().unwrap().contains("保留这段文本"));
+        assert_eq!(after.response_body.as_deref(), Some("{\"ok\":true}"));
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

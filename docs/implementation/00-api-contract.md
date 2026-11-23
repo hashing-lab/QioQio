@@ -213,10 +213,32 @@ type RequestLog = {
   bytes?: number; error?: string;
   fallback?: { from: string; to: string; reason: string };
   requestModified: boolean;
+  // —— 以下三个字段 JSON 缺席语义；只在单条详情 GET /api/requests/{id} 出现 ——
+  requestBody?: string;                      // storeBodies（默认开，64KiB 截断）/ devMode（不截断）
+  responseBody?: string;
+  dev?: {                                    // settings.devMode 开启时出现（2026-11-23）
+    reason: string; detail: string;          // 决策原因 / 网关说明
+    modelSource: string; adapter: string;
+    connectionId: string; listener: string;  // "frontend" | "mitm"
+    streaming: boolean; firstEventMs?: number;
+    bytesToUpstream: number; bytesToClient: number;
+    query?: string;                          // 请求行 query（不含 ?；凭据参数值掩码）
+    upstreamUrl: string;                     // 实际发往上游的 URL（route 后指向 provider）
+    requestHeaders: { name: string; value: string }[];          // 客户端 → 网关（原始）
+    upstreamRequestHeaders: { name: string; value: string }[];  // 网关 → 上游（改写/注入/清洗后）
+    responseHeaders: { name: string; value: string }[];         // 上游 → 网关（端到端头）
+  };
 };
 ```
 
-禁止包含 prompt/响应正文/Authorization/Cookie/Token（ARCH §10）。UI `RequestLog`（types.ts:95-122）字段全部可映射；`usage.quality` 为新增（ARCH §10「估算必须标记」）。
+正文边界（2026-11-23 用户决策两次修订）：`storeBodies` 默认 `true`，请求/响应
+正文随记录保留（daemon 内存 ring，重启清空；不写盘）；`devMode` 开启时正文
+不截断并附 `dev`。**头部与 query 里的凭据值**（Authorization / API Key /
+Cookie / token / `api_key=` 等）在 settings `redact`（默认 `true`）下替换为
+可辨认指纹（`Bearer sk-a…7890`）；`redact=false` 时原样保留。正文本身即对话
+内容，不做凭据扫描（用户要看到的就是完整 prompt 与响应）。tunnel 行恒无
+`requestBody`/`responseBody`/`dev`（CONNECT 隧道未解密）。UI `RequestLog`
+镜像见 `app/src/lib/api/schema.ts`。
 
 ### 1.11 DiagnosticEvent / RecoveryEvent
 
@@ -364,8 +386,8 @@ type RuntimeEvent = {
 
 | 方法/路径 | 请求 | 响应 | 版本/状态 |
 |---|---|---|---|
-| GET /api/requests | query：`limit,sinceId,agentId,endpointId,status,modifiedOnly,q` | `{requests: RequestLog[], nextSinceId?}` | 新 |
-| GET /api/requests/{id} | — | RequestLog（含完整 trace/usage/diagnostics 引用） | 新 |
+| GET /api/requests | query：`limit,sinceId,agentId,endpointId,status,modifiedOnly,q` | `{requests: RequestLog[], nextSinceId?}`——**列表只含元数据**（`requestBody`/`responseBody`/`dev` 恒缺席） | 新 |
+| GET /api/requests/{id} | — | RequestLog 完整记录（trace/usage + 正文 + `dev`；UI 抽屉打开时拉取） | 新 |
 | GET /api/usage | query：`from,to,groupBy=agent\|endpoint\|provider\|model` | 后端聚合 `{buckets:[{key,tokensIn,tokensOut,cached,requests,errors,costEstimate?}]}` | 新 |
 
 ### 3.10 Diagnostics
@@ -380,9 +402,20 @@ type RuntimeEvent = {
 
 | 方法/路径 | 请求 | 响应 | 版本/状态 |
 |---|---|---|---|
-| GET /api/settings | — | `{launchAtLogin, closeBehavior, appearance, menubarIcon, ingress: IngressState[], ports: PortsConfig, storeBodies, logRetention, redact, timeout, retries, concurrency, telemetry, httpsInspection}` | 新 |
+| GET /api/settings | — | `{launchAtLogin, closeBehavior, appearance, menubarIcon, ingress: IngressState[], ports: PortsConfig, storeBodies, logRetention, redact, devMode, timeout, retries, concurrency, telemetry, httpsInspection}` | 新 |
 
-> **storeBodies（2026-11-23 用户决策修订）**：`true`（默认）时 `/api/requests`（含单条）的 `RequestLog` 附带 `requestBody`/`responseBody` 正文预览（UTF-8，64KiB/侧，截断带 `…[truncated at N bytes]` 标记；tunnel 行恒缺席）。`false` 回到纯元数据。**凭据脱敏独立于本开关**：Authorization/API Key/Cookie/内部 token 恒不落盘。
+> **storeBodies / devMode / redact（2026-11-23 用户决策修订）**
+> - `storeBodies`（默认 `true`）：记录附带 `requestBody`/`responseBody`
+>   （UTF-8，64KiB/侧，截断带 `…[truncated at N bytes]` 标记）。`false` 回到
+>   纯元数据。
+> - `devMode`（默认 `false`）：**开发模式，保留所有字段**——恒蕴含正文捕获
+>   且不截断（64MiB/侧内存护栏），并附 `dev`（query / 三组头部 / 实际上游
+>   URL + 默认映射省略的元数据，见 §1.10）。501/502 失败行同样带完整请求。
+> - `redact`（默认 `true`）：只作用于 `devMode` 记录里头部/query 的凭据**值**
+>   （指纹化）；`false` 时原样保留。默认模式不采集头部，本开关无作用对象。
+> - 正文与 `dev` 只在 daemon 内存（ring 2048 条，重启清空），不写盘。
+> - 三个开关都是 gateway **启动快照**：PATCH 后下次 daemon 启动生效。
+> - CLI：`qioqio-cli settings set --store-bodies b --dev-mode b --redact b`。
 | PATCH /api/settings | 局部；**无** `accessMode`、**无** 单一 `port` 字段 | Settings | 新 |
 
 运行参数生效语义（t-settings-wire，2026-11-23，daemon 如实实现）：
@@ -390,6 +423,7 @@ type RuntimeEvent = {
 派生：`clamp(1..=10)`，仅收紧方向生效、不放宽；默认 30 → 历史默认 10s，
 `head`/`mitm_handshake` 恒 15s）。gateway config 是**启动快照**——PATCH 的
 timeout 改动只做持久化 + 回显，**下次 daemon 启动才生效（无热重载）**。
+`storeBodies`/`devMode`/`redact` 同为启动快照（见上）。
 `retries`/`concurrency`/`telemetry` 为保留字段（接受并持久化/回显，运行时
 无消费者；telemetry 恒无遥测出口，值不影响行为）。
 

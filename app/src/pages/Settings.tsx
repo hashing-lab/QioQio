@@ -3,6 +3,9 @@ import { ChevronRight, Download, Upload } from "lucide-react";
 import type { IngressMode } from "@/data/types";
 import { INGRESS_MODE_LABEL } from "@/lib/api/schema";
 import { useQio } from "@/store/useQio";
+import { api } from "@/lib/api/client";
+import type { StorageStats } from "@/lib/api/schema";
+import { bytes } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Chip, Input, Segmented, Select, Switch } from "@/components/ui/controls";
 import { cn } from "@/lib/cn";
@@ -211,16 +214,25 @@ export function Settings() {
           </Item>
         </Group>
 
-        <Group title="隐私与日志" footer="请求元数据（模型、Token、延迟、状态）始终保存在本机。">
+        <Group
+          title="隐私与日志"
+          footer="请求正文经 gzip 压缩与内容去重持久化落盘；内联 Base64 大文件自动剥离独立存放，二进制大文件流式透传且跳过正文捕获。超过磁盘上限时自动优先清理独立附件，再清空最旧 1/5 历史记录。"
+        >
           <Item
-            label="保存请求正文（调试捕获 · 本轮未实现）"
-            desc="后端当前没有正文存储路径：Prompt 与响应正文从不落盘，只保存元数据。此开关保留为后续阶段预留位，开启无效果。"
+            label="保存请求正文"
+            desc="保存请求/响应文本正文（默认每侧最多 64KiB，含 Base64 附件时自动剥离并完整保留文本）；在「流量 › 请求详情 › Exchange」查看。"
           >
             <Switch
               checked={st.storeBodies}
               onChange={(v) => up({ storeBodies: v })}
-              label="保存请求正文（未实现）"
+              label="保存请求正文"
             />
+          </Item>
+          <Item
+            label="开发模式（保留所有字段）"
+            desc="正文不再截断，并额外记录请求头、实际发往上游的请求头、响应头与 URL。仅供本机调试；重启 daemon 生效。"
+          >
+            <Switch checked={st.devMode} onChange={(v) => up({ devMode: v })} label="开发模式" />
           </Item>
           <Item label="日志保留">
             <Select
@@ -234,7 +246,33 @@ export function Settings() {
               className="w-[90px]"
             />
           </Item>
-          <Item label="脱敏 Authorization 与 API Key">
+          <Item
+            label="日志磁盘空间上限"
+            desc="超出后自动清空最旧 1/5 的旧历史部分（优先淘汰可丢失的大文件附件，尽量保留文本与统计）"
+          >
+            <Select
+              value={String(st.logStorageLimitMb)}
+              onChange={(v) => up({ logStorageLimitMb: Number(v) })}
+              options={[
+                { value: "1024", label: "1 GB" },
+                { value: "2048", label: "2 GB" },
+                { value: "5120", label: "5 GB（默认）" },
+                { value: "10240", label: "10 GB" },
+                { value: "20480", label: "20 GB" },
+                { value: "51200", label: "50 GB" },
+              ]}
+              className="w-[125px]"
+            />
+          </Item>
+          <StorageQuotaItem
+            limitMb={st.logStorageLimitMb}
+            connected={s.connection === "open"}
+            onToast={s.toast}
+          />
+          <Item
+            label="脱敏 Authorization 与 API Key"
+            desc="开发模式下，请求头与 query 里的凭据值显示为指纹（如 Bearer sk-a…7890）；关闭后保留原值。"
+          >
             <Switch checked={st.redact} onChange={(v) => up({ redact: v })} label="脱敏" />
           </Item>
         </Group>
@@ -426,5 +464,108 @@ function UpstreamInput({
         应用
       </Button>
     </form>
+  );
+}
+
+function StorageQuotaItem({
+  limitMb,
+  connected,
+  onToast,
+}: {
+  limitMb: number;
+  connected: boolean;
+  onToast: (t: { tone: "ok" | "err" | "info"; title: string; detail?: string }) => void;
+}) {
+  const [stats, setStats] = React.useState<StorageStats | null>(null);
+  const [busy, setBusy] = React.useState(false);
+
+  const load = React.useCallback(async () => {
+    if (!connected) return;
+    try {
+      setStats(await api.storage());
+    } catch {
+      /* daemon 不可用时保持空态 */
+    }
+  }, [connected]);
+
+  React.useEffect(() => {
+    void load();
+  }, [load, limitMb]);
+
+  const clearMedia = async () => {
+    setBusy(true);
+    try {
+      const res = await api.clearMedia();
+      setStats(res.stats);
+      onToast({
+        tone: "ok",
+        title: "已清空独立附件",
+        detail: `释放 ${bytes(res.freedBytes)}（文本请求/响应与元数据已完整保留）`,
+      });
+    } catch (e) {
+      onToast({ tone: "err", title: "清理失败", detail: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clearBodies = async () => {
+    setBusy(true);
+    try {
+      const res = await api.clearBodies();
+      setStats(res.stats);
+      onToast({
+        tone: "ok",
+        title: "已清空全部正文",
+        detail: `释放 ${bytes(res.freedBytes)}（元数据与 Token 用量统计已保留）`,
+      });
+    } catch (e) {
+      onToast({ tone: "err", title: "清理失败", detail: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const limitBytes = stats?.limitBytes ?? limitMb * 1024 * 1024;
+  const totalBytes = stats?.totalBytes ?? 0;
+  const ratio = limitBytes > 0 ? Math.min(100, Math.round((totalBytes / limitBytes) * 100)) : 0;
+
+  return (
+    <div className="flex flex-col gap-2 px-3.5 py-2.5">
+      <div className="flex items-center justify-between gap-4">
+        <div className="min-w-0">
+          <div className="text-[13px]">存储占用与清理</div>
+          <div className="text-[11.5px] leading-snug text-fg-3">
+            {stats
+              ? `已用 ${bytes(totalBytes)} / 上限 ${bytes(limitBytes)} · 文本正文 ${bytes(stats.textBodiesBytes)} · 独立附件 ${bytes(stats.mediaBytes)} · 元数据与事件 ${bytes(stats.metaBytes + stats.eventsBytes)}`
+              : connected
+                ? "正在读取磁盘占用…"
+                : "daemon 未连接，仅显示配置上限"}
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button
+            size="xs"
+            disabled={!connected || busy || (stats?.mediaBytes ?? 0) === 0}
+            onClick={() => void clearMedia()}
+          >
+            仅清空附件
+          </Button>
+          <Button
+            size="xs"
+            disabled={!connected || busy || totalBytes === 0}
+            onClick={() => void clearBodies()}
+          >
+            清空全部正文
+          </Button>
+        </div>
+      </div>
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/[0.06] dark:bg-white/10">
+        <div
+          className="h-full rounded-full bg-accent transition-[width]"
+          style={{ width: `${ratio}%` }}
+        />
+      </div>
+    </div>
   );
 }

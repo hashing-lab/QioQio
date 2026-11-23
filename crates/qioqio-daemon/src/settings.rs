@@ -8,7 +8,8 @@
 use serde::{Deserialize, Serialize};
 
 use qioqio_contract::{
-    AppSettings, Appearance, CloseBehavior, IngressMode, IngressState, PortsConfig,
+    AppSettings, Appearance, CloseBehavior, DEFAULT_LOG_STORAGE_LIMIT_MB, IngressMode,
+    IngressState, PortsConfig,
 };
 
 use crate::error::Result;
@@ -25,12 +26,20 @@ pub struct SettingsDocument {
     pub appearance: Appearance,
     /// 菜单栏图标意图。
     pub menubar_icon: bool,
-    /// 是否存储响应体（本阶段恒不存储；字段保留为 UI 兼容）。
+    /// 是否存储响应体（默认 true；64KiB/侧截断。2026-11-23 用户决策移除
+    /// 「正文永不落盘」契约）。
     pub store_bodies: bool,
     /// 日志保留天数。
     pub log_retention: u32,
-    /// 脱敏开关。
+    /// 日志与正文磁盘空间总上限（MiB，默认 5120 = 5 GiB）。
+    pub log_storage_limit_mb: u32,
+    /// 凭据掩码：作用于开发模式记录里头部/query 的凭据值（默认 true）。
     pub redact: bool,
+    /// 开发模式（2026-11-23 用户决策）：记录保留所有字段——正文不截断
+    /// （64MiB/侧内存护栏）、请求/上游请求/响应头与 query 入记录、`dev`
+    /// 下补齐被默认映射省略的元数据；恒蕴含正文捕获。gateway config 是
+    /// 启动快照，PATCH 后**下次 daemon 启动生效**（无热重载）。
+    pub dev_mode: bool,
     /// 上游等待上限（秒，默认 30）。已接线（t-settings-wire）：supervisor
     /// `derive_timeouts` 派生 gateway `upstream_connect`（clamp 1..=10，
     /// 仅收紧方向；默认 30 → 历史默认 10s）。gateway config 是启动快照，
@@ -91,7 +100,9 @@ impl Default for SettingsDocument {
             // 已移除；凭据脱敏不受本开关影响）。
             store_bodies: true,
             log_retention: 7,
+            log_storage_limit_mb: DEFAULT_LOG_STORAGE_LIMIT_MB,
             redact: true,
+            dev_mode: false,
             timeout: 30,
             retries: 2,
             concurrency: 8,
@@ -139,7 +150,9 @@ impl SettingsDocument {
             ports: ports.clone(),
             store_bodies: self.store_bodies,
             log_retention: self.log_retention,
+            log_storage_limit_mb: self.log_storage_limit_mb,
             redact: self.redact,
+            dev_mode: self.dev_mode,
             timeout: self.timeout,
             retries: self.retries,
             concurrency: self.concurrency,
@@ -166,7 +179,9 @@ impl SettingsDocument {
         set!(menubar_icon);
         set!(store_bodies);
         set!(log_retention);
+        set!(log_storage_limit_mb);
         set!(redact);
+        set!(dev_mode);
         set!(timeout);
         set!(retries);
         set!(concurrency);
@@ -271,6 +286,36 @@ mod tests {
             ..Default::default()
         }));
         assert!(!doc.telemetry);
+    }
+
+    #[test]
+    fn dev_mode_defaults_off_and_round_trips() {
+        // 开发模式默认关（默认记录形状不变）；显式开启后落盘 camelCase
+        // `devMode` 并经 GET /api/settings 回显。
+        let mut doc = SettingsDocument::default();
+        assert!(!doc.dev_mode);
+        assert!(!doc.to_app_settings(&PortsConfig::default(), false).dev_mode);
+        assert!(doc.apply_patch(&qioqio_contract::SettingsPatch {
+            dev_mode: Some(true),
+            ..Default::default()
+        }));
+        let file = temp_file("devmode");
+        doc.save(&file).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"devMode\": true"), "{text}");
+        let loaded = SettingsDocument::load(&file).unwrap();
+        assert_eq!(loaded, doc);
+        assert!(
+            loaded
+                .to_app_settings(&PortsConfig::default(), false)
+                .dev_mode
+        );
+        // 旧 settings.json（无 devMode / logStorageLimitMb 键）照常装载为默认。
+        std::fs::write(&file, "{\"storeBodies\":true}").unwrap();
+        let legacy = SettingsDocument::load(&file).unwrap();
+        assert!(!legacy.dev_mode);
+        assert_eq!(legacy.log_storage_limit_mb, DEFAULT_LOG_STORAGE_LIMIT_MB);
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 
     #[test]

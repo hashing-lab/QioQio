@@ -21,6 +21,11 @@ use crate::logging::Logger;
 /// ring 容量（回放窗口）。
 pub const EVENT_RING_CAPACITY: usize = 4096;
 
+/// `events.jsonl` 单文件轮转上限（10 MiB）。
+pub const MAX_EVENT_LOG_BYTES: u64 = 10 * 1024 * 1024;
+/// 最多保留的轮转备份数（`.1`..`.5`）。
+pub const MAX_EVENT_LOG_BACKUPS: usize = 5;
+
 /// 带序号的已发布事件。
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredEvent {
@@ -144,13 +149,20 @@ impl EventBus {
     }
 }
 
+#[derive(Debug)]
+struct EventLogWriter {
+    file: Option<std::fs::File>,
+    written_bytes: u64,
+}
+
 /// gateway `EventSink` 桥：事件词 → `RuntimeEvent`（source 按 `role` 字段
-/// 映射）+ ring/broadcast + events.jsonl（0600 追加，仅元数据）。
+/// 映射）+ ring/broadcast + events.jsonl（0600 追加，按体积轮转）。
 pub struct BridgeSink {
     bus: std::sync::Arc<EventBus>,
     logger: std::sync::Arc<Logger>,
     jsonl_path: std::path::PathBuf,
-    jsonl: Mutex<Option<std::fs::File>>,
+    max_file_bytes: u64,
+    jsonl: Mutex<EventLogWriter>,
 }
 
 impl std::fmt::Debug for BridgeSink {
@@ -169,18 +181,32 @@ impl BridgeSink {
         logger: std::sync::Arc<Logger>,
         jsonl_path: std::path::PathBuf,
     ) -> Self {
-        use std::os::unix::fs::OpenOptionsExt;
-        let jsonl = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&jsonl_path)
-            .ok();
+        Self::with_max_bytes(bus, logger, jsonl_path, MAX_EVENT_LOG_BYTES)
+    }
+
+    /// 构造并指定单文件轮转阈值（测试用）。
+    #[must_use]
+    pub fn with_max_bytes(
+        bus: std::sync::Arc<EventBus>,
+        logger: std::sync::Arc<Logger>,
+        jsonl_path: std::path::PathBuf,
+        max_file_bytes: u64,
+    ) -> Self {
+        let file = open_private_append(&jsonl_path);
+        let written_bytes = file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
         Self {
             bus,
             logger,
             jsonl_path,
-            jsonl: Mutex::new(jsonl),
+            max_file_bytes: max_file_bytes.max(1024),
+            jsonl: Mutex::new(EventLogWriter {
+                file,
+                written_bytes,
+            }),
         }
     }
 
@@ -195,6 +221,78 @@ impl BridgeSink {
     pub fn bus(&self) -> Arc<EventBus> {
         Arc::clone(&self.bus)
     }
+}
+
+fn open_private_append(path: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .ok()
+}
+
+fn rotate_event_logs(path: &std::path::Path) -> Option<std::fs::File> {
+    for idx in (1..=MAX_EVENT_LOG_BACKUPS).rev() {
+        let target = rotated_path(path, idx);
+        if idx == MAX_EVENT_LOG_BACKUPS {
+            let _ = std::fs::remove_file(&target);
+        }
+        let src = if idx == 1 {
+            path.to_path_buf()
+        } else {
+            rotated_path(path, idx - 1)
+        };
+        if src.exists() {
+            let _ = std::fs::rename(&src, &target);
+        }
+    }
+    open_private_append(path)
+}
+
+fn rotated_path(base: &std::path::Path, idx: usize) -> std::path::PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(format!(".{idx}"));
+    std::path::PathBuf::from(os)
+}
+
+/// 统计 `logs_dir` 下 `events.jsonl*` 占据的总磁盘字节数。
+#[must_use]
+pub fn events_disk_bytes(logs_dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(logs_dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == "events.jsonl" || name.starts_with("events.jsonl.") {
+            total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    total
+}
+
+/// 按从旧到新顺序删除已轮转的历史事件文件（保留当前活动的 `events.jsonl`）。
+pub fn prune_rotated_events(logs_dir: &std::path::Path, target_free: u64) -> u64 {
+    if target_free == 0 {
+        return 0;
+    }
+    let base = logs_dir.join("events.jsonl");
+    let mut freed = 0u64;
+    for idx in (1..=MAX_EVENT_LOG_BACKUPS).rev() {
+        if freed >= target_free {
+            break;
+        }
+        let path = rotated_path(&base, idx);
+        if let Ok(meta) = std::fs::metadata(&path)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            freed = freed.saturating_add(meta.len());
+        }
+    }
+    freed
 }
 
 impl qioqio_gateway::events::EventSink for BridgeSink {
@@ -220,11 +318,23 @@ impl qioqio_gateway::events::EventSink for BridgeSink {
             "scope": stored.event.scope,
             "fields": line,
         });
-        if let Ok(mut guard) = self.jsonl.lock()
-            && let Some(file) = guard.as_mut()
-        {
-            use std::io::Write;
-            let _ = writeln!(file, "{record}");
+        let mut encoded = serde_json::to_string(&record).unwrap_or_default();
+        encoded.push('\n');
+        let bytes = encoded.as_bytes();
+        if let Ok(mut guard) = self.jsonl.lock() {
+            if guard.written_bytes > 0
+                && guard.written_bytes.saturating_add(bytes.len() as u64) > self.max_file_bytes
+            {
+                guard.file = None;
+                guard.file = rotate_event_logs(&self.jsonl_path);
+                guard.written_bytes = 0;
+            }
+            if let Some(file) = guard.file.as_mut() {
+                use std::io::Write;
+                if file.write_all(bytes).is_ok() {
+                    guard.written_bytes = guard.written_bytes.saturating_add(bytes.len() as u64);
+                }
+            }
         }
     }
 }
@@ -333,6 +443,38 @@ mod tests {
         let text = std::fs::read_to_string(temp.join("events.jsonl")).unwrap();
         assert!(text.contains("\"decision\""));
         assert!(!text.to_ascii_lowercase().contains("authorization"));
+        std::fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn event_log_rotates_and_prunes_backups() {
+        let temp = std::env::temp_dir().join(format!(
+            "qioqio-daemon-events-rot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let bus = std::sync::Arc::new(EventBus::default());
+        let logger = std::sync::Arc::new(Logger::new(LogLevel::Error, ""));
+        let sink = BridgeSink::with_max_bytes(bus, logger, temp.join("events.jsonl"), 1024);
+        for i in 0..40 {
+            sink.emit(
+                "decision",
+                serde_json::json!({"role": "mitm", "n": i, "pad": "x".repeat(120)}),
+            );
+        }
+        assert!(temp.join("events.jsonl").exists());
+        assert!(temp.join("events.jsonl.1").exists());
+        assert!(!temp.join("events.jsonl.6").exists());
+        let before = events_disk_bytes(&temp);
+        assert!(before > 0);
+        let freed = prune_rotated_events(&temp, before);
+        assert!(freed > 0);
+        assert!(temp.join("events.jsonl").exists(), "active log must stay");
+        assert!(!temp.join("events.jsonl.1").exists());
         std::fs::remove_dir_all(&temp).unwrap();
     }
 }

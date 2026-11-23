@@ -39,7 +39,7 @@ export function Traffic() {
         />
         <span className="ml-auto flex items-center gap-1.5 text-[11.5px] text-fg-3">
           <Lock className="size-3" />
-          默认不保存 Prompt 与响应正文
+          正文仅保存在本机内存，点开请求在「Exchange」查看
         </span>
       </div>
       {tab === "requests" ? <RequestsTab /> : <UsageTab />}

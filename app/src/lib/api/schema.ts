@@ -314,6 +314,85 @@ export type RequestLog = {
   error?: string;
   fallback?: { from: string; to: string; reason: string };
   requestModified: boolean;
+  /** 正文（settings storeBodies / devMode）。只在单条详情
+   *  `GET /api/requests/{id}` 携带，列表 `GET /api/requests` 不带。 */
+  requestBody?: string;
+  responseBody?: string;
+  /** 开发模式附加字段（settings devMode；默认模式缺席）。 */
+  dev?: RequestLogDev;
+  requestBodyMeta?: BodyStorageMeta;
+  responseBodyMeta?: BodyStorageMeta;
+  mediaRefs?: MediaRef[];
+};
+
+export type MediaRef = {
+  sha256: string;
+  side: "request" | "response" | string;
+  mime: string;
+  rawBytes: number;
+  storedBytes: number;
+  evicted?: boolean;
+};
+
+export type BodyStorageMeta = {
+  rawBytes: number;
+  storedBytes: number;
+  contentType?: string;
+  truncated?: boolean;
+  evicted?: boolean;
+  binaryOmitted?: boolean;
+};
+
+export type StorageStats = {
+  limitBytes: number;
+  totalBytes: number;
+  metaBytes: number;
+  textBodiesBytes: number;
+  mediaBytes: number;
+  eventsBytes: number;
+  requestCount: number;
+  textBodyCount: number;
+  mediaCount: number;
+  evictedBodyCount: number;
+  evictedMediaCount: number;
+};
+
+export type StorageClearResult = {
+  freedBytes: number;
+  clearedItems: number;
+  stats: StorageStats;
+};
+
+/** 头部键值对（保序、保留重复头）。 */
+export type HeaderPair = { name: string; value: string };
+
+/** 开发模式（settings devMode）下网关采集的完整请求/响应字段。凭据值按
+ *  settings redact 掩码（`Bearer sk-a…7890`）。 */
+export type RequestLogDev = {
+  /** 决策原因（PolicyEvaluator reason）。 */
+  reason: string;
+  /** 网关内部说明 / 错误形状。 */
+  detail: string;
+  modelSource: string;
+  adapter: string;
+  connectionId: string;
+  /** `frontend` | `mitm`。 */
+  listener: string;
+  streaming: boolean;
+  /** SSE 首个完整事件时延（ms）。 */
+  firstEventMs?: number;
+  bytesToUpstream: number;
+  bytesToClient: number;
+  /** 请求行 query（不含 `?`；无 query = 缺席）。 */
+  query?: string;
+  /** 实际发往上游的 URL（route 后指向 provider）。 */
+  upstreamUrl: string;
+  /** 客户端 → 网关的请求头（原始）。 */
+  requestHeaders: HeaderPair[];
+  /** 网关 → 上游的请求头（route 改写 / 凭据注入 / 清洗之后）。 */
+  upstreamRequestHeaders: HeaderPair[];
+  /** 上游 → 网关的响应头（hop-by-hop 清洗后的端到端头）。 */
+  responseHeaders: HeaderPair[];
 };
 
 export type RequestsQuery = {
@@ -497,7 +576,11 @@ export type AppSettings = {
   ports: PortsConfig;
   storeBodies: boolean;
   logRetention: number;
+  logStorageLimitMb?: number;
   redact: boolean;
+  /** 开发模式：记录保留所有字段（正文不截断、头部/query 入记录）。旧版
+   *  daemon 不回显该字段 → 缺席视为关闭。重启 daemon 生效。 */
+  devMode?: boolean;
   timeout: number;
   retries: number;
   concurrency: number;

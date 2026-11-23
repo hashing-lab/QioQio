@@ -133,7 +133,10 @@ export function RecentRequests() {
           <span className="tabular">
             错误率 {((errs / Math.max(1, s.requests.length)) * 100).toFixed(1)}%
           </span>
-          {showLatency && <span>正文未保存</span>}
+          {/* 正文捕获开关（storeBodies / devMode）决定这条提示，不再硬编码「未保存」。 */}
+          {showLatency && (
+            <span>{s.settings.storeBodies || s.settings.devMode ? "正文已保存" : "正文未保存"}</span>
+          )}
           <button
             className="ml-auto inline-flex items-center gap-0.5 font-medium text-accent-fg hover:underline"
             onClick={() => useQio.setState({ page: "traffic", trafficTab: "usage" })}

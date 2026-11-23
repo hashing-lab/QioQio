@@ -30,8 +30,9 @@ use hyper_util::rt::TokioIo;
 use qioqio_contract::{
     ApiError, ConfigPatch, ConflictAction, DiagnosticLevel, DiagnosticsCheckRequest,
     DiagnosticsCheckResponse, DiagnosticsCheckResult, DryRunInput, HealthState, HealthSummary,
-    InternetHealth, LegacyHealth, LegacyHealthStatus, PortConflict, PortViolation, PortsConfig,
-    ProxyRestoreResult, RecoveryEvent, RecoverySnapshot, RequestStatus, RequestsPage, RuntimePhase,
+    InternetHealth, LegacyHealth, LegacyHealthStatus, MAX_LOG_STORAGE_LIMIT_MB,
+    MIN_LOG_STORAGE_LIMIT_MB, PortConflict, PortViolation, PortsConfig, ProxyRestoreResult,
+    RecoveryEvent, RecoverySnapshot, RequestLog, RequestStatus, RequestsPage, RuntimePhase,
     RuntimeStatus, SettingsPatch, ShutdownResponse, ShutdownStatus, SystemProxyHealth,
     TakeoverResult, True, UpstreamHealth, UpstreamSpec, UsageBucket, UsageGroupBy, UsageReport,
     WatchdogHealth, codes,
@@ -553,6 +554,27 @@ async fn route(
             None => not_found(cors),
         },
         (&Method::GET, ["usage"]) => usage(rt, query, cors),
+        (&Method::GET, ["storage"]) => json_response(
+            StatusCode::OK,
+            serde_json::to_value(rt.requests.storage_stats()).unwrap_or_default(),
+            cors,
+        ),
+        (&Method::POST, ["storage", "clear-media"]) => json_response(
+            StatusCode::OK,
+            serde_json::to_value(rt.requests.clear_media()).unwrap_or_default(),
+            cors,
+        ),
+        (&Method::POST, ["storage", "clear-bodies"]) => json_response(
+            StatusCode::OK,
+            serde_json::to_value(rt.requests.clear_bodies()).unwrap_or_default(),
+            cors,
+        ),
+        (&Method::POST, ["storage", "clear-all"]) => json_response(
+            StatusCode::OK,
+            serde_json::to_value(rt.requests.clear_all()).unwrap_or_default(),
+            cors,
+        ),
+        (&Method::GET, ["storage", "media", sha256]) => storage_media(rt, sha256, cors),
         (&Method::GET, ["policy"]) => policy_snapshot(rt, cors),
         (&Method::POST, ["rules", "dry-run"]) => dry_run(rt, body, cors),
         (&Method::GET, ["providers"]) => json_response(
@@ -2104,6 +2126,17 @@ async fn patch_settings(
             cors,
         );
     }
+    if let Some(limit_mb) = patch.log_storage_limit_mb
+        && !(MIN_LOG_STORAGE_LIMIT_MB..=MAX_LOG_STORAGE_LIMIT_MB).contains(&limit_mb)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            &ApiError::new(codes::INVALID_CONFIG).with_detail(format!(
+                "logStorageLimitMb must be between {MIN_LOG_STORAGE_LIMIT_MB} and {MAX_LOG_STORAGE_LIMIT_MB}"
+            )),
+            cors,
+        );
+    }
     let mut settings = rt.settings.write().await;
     settings.apply_patch(&patch);
     if let Err(err) = settings.save(&rt.paths.settings_file()) {
@@ -2113,10 +2146,18 @@ async fn patch_settings(
             cors,
         );
     }
+    let (new_limit_mb, new_retention) = (settings.log_storage_limit_mb, settings.log_retention);
     drop(settings);
-    // t-settings-wire：timeout 已接线 gateway（启动快照派生），PATCH 后
-    // 下次 daemon 启动生效（无热重载）；披露进日志 metadata。
-    let gateway_applies_on_next_start = patch.timeout.is_some();
+    if patch.log_storage_limit_mb.is_some() || patch.log_retention.is_some() {
+        rt.requests.update_limits(new_limit_mb, new_retention);
+    }
+    // t-settings-wire：gateway 侧参数（timeout / storeBodies / devMode /
+    // redact）都是 supervisor 启动快照，PATCH 后下次 daemon 启动生效
+    // （无热重载）；披露进日志 metadata。
+    let gateway_applies_on_next_start = patch.timeout.is_some()
+        || patch.store_bodies.is_some()
+        || patch.dev_mode.is_some()
+        || patch.redact.is_some();
     let mut restart_required = false;
     if patch.ports.is_some() || patch.launch_at_login.is_some() {
         let mut config = rt.config.write().await;
@@ -2520,8 +2561,10 @@ fn requests(
         modified_only,
         q.as_deref(),
     );
+    // 列表只给元数据：正文与开发模式字段（devMode 下正文不截断）只在
+    // `GET /api/requests/{id}`，避免列表载荷随行数线性膨胀。
     let page = RequestsPage {
-        requests: logs,
+        requests: logs.into_iter().map(RequestLog::without_payload).collect(),
         next_since_id,
     };
     json_response(
@@ -2563,6 +2606,34 @@ fn usage(
         serde_json::to_value(report).unwrap_or_default(),
         cors,
     )
+}
+
+/// `GET /api/storage/media/{sha256}`：读取已剥离的独立媒体附件（原始二进制）。
+fn storage_media(
+    rt: &Arc<DaemonRuntime>,
+    sha256: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    if !crate::storage::is_valid_sha256_hex(sha256) {
+        return bad_request("invalid media sha256", cors);
+    }
+    let Some((mime, bytes)) = rt.requests.read_media(sha256) else {
+        return not_found(cors);
+    };
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            qioqio_contract::CONTRACT_HEADER,
+            qioqio_contract::CONTRACT_HEADER_VALUE,
+        )
+        .header(http::header::CONTENT_TYPE, mime.as_str())
+        .header(http::header::CACHE_CONTROL, "public, max-age=31536000, immutable");
+    if let Some(cors) = cors {
+        for (name, value) in cors {
+            builder = builder.header(name, value);
+        }
+    }
+    builder.body(full_body(Bytes::from(bytes))).unwrap()
 }
 
 fn bucket_to_contract(bucket: UsageBucketAcc) -> UsageBucket {

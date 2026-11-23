@@ -768,7 +768,133 @@ pub struct FallbackInfo {
     pub reason: String,
 }
 
-/// 请求日志（**仅元数据**：绝不包含 prompt/响应正文/Authorization/Cookie/Token）。
+/// 头部键值对（保序、保留重复头；开发模式记录用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeaderPair {
+    pub name: String,
+    pub value: String,
+}
+
+/// 开发模式（settings `devMode`）下由网关采集的完整请求/响应字段。
+///
+/// 凭据值按 settings `redact` 掩码为可辨认指纹（`redact=false` 时原样
+/// 保留）；正文不受本类型影响（[`RequestLog::request_body`] /
+/// [`RequestLog::response_body`] 在开发模式下不截断）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevCapture {
+    /// 请求行 query（不含 `?`；无 query = 缺席）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// 实际发往上游的 URL（route 后指向 provider；keep = origin）。
+    pub upstream_url: String,
+    /// 客户端 → 网关的请求头（原始）。
+    pub request_headers: Vec<HeaderPair>,
+    /// 网关 → 上游的请求头（route 改写 / 凭据注入 / 清洗之后）。
+    pub upstream_request_headers: Vec<HeaderPair>,
+    /// 上游 → 网关的响应头（hop-by-hop 清洗后的端到端头）。
+    pub response_headers: Vec<HeaderPair>,
+}
+
+/// 开发模式附加字段（挂在 [`RequestLog::dev`]；默认模式 JSON 缺席）：
+/// FlowRecord 里未进默认映射的元数据 + [`DevCapture`]（同层展开）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestLogDev {
+    /// 决策原因（PolicyEvaluator reason）。
+    pub reason: String,
+    /// 网关内部说明 / 错误形状（metadata-only）。
+    pub detail: String,
+    /// 模型来源（rule|manual|session|application|endpoint|default|keep）。
+    pub model_source: String,
+    pub adapter: String,
+    pub connection_id: String,
+    /// `frontend` | `mitm`。
+    pub listener: String,
+    /// 响应是 SSE 流。
+    pub streaming: bool,
+    /// SSE 首个完整事件时延（毫秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_event_ms: Option<u64>,
+    /// 转发上游的请求体字节数。
+    pub bytes_to_upstream: u64,
+    /// 回给客户端的响应体字节数。
+    pub bytes_to_client: u64,
+    #[serde(flatten)]
+    pub capture: DevCapture,
+}
+
+/// 默认日志磁盘空间上限（5 GiB = 5120 MiB）。
+pub const DEFAULT_LOG_STORAGE_LIMIT_MB: u32 = 5120;
+/// 最小可配置日志磁盘上限（64 MiB）。
+pub const MIN_LOG_STORAGE_LIMIT_MB: u32 = 64;
+/// 最大可配置日志磁盘上限（1 TiB）。
+pub const MAX_LOG_STORAGE_LIMIT_MB: u32 = 1_048_576;
+
+fn default_log_storage_limit_mb() -> u32 {
+    DEFAULT_LOG_STORAGE_LIMIT_MB
+}
+
+/// 从正文 JSON 中剥离并独立存储的大文件 / Base64 媒体引用（允许在配额淘汰时优先丢失）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaRef {
+    pub sha256: String,
+    /// `"request"` | `"response"`。
+    pub side: String,
+    pub mime: String,
+    pub raw_bytes: u64,
+    pub stored_bytes: u64,
+    #[serde(default)]
+    pub evicted: bool,
+}
+
+/// 请求/响应文本正文存储元数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BodyStorageMeta {
+    pub raw_bytes: u64,
+    pub stored_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub evicted: bool,
+    #[serde(default)]
+    pub binary_omitted: bool,
+}
+
+/// 日志与正文磁盘存储占用统计（`GET /api/storage`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageStats {
+    pub limit_bytes: u64,
+    pub total_bytes: u64,
+    pub meta_bytes: u64,
+    pub text_bodies_bytes: u64,
+    pub media_bytes: u64,
+    pub events_bytes: u64,
+    pub request_count: u64,
+    pub text_body_count: u64,
+    pub media_count: u64,
+    pub evicted_body_count: u64,
+    pub evicted_media_count: u64,
+}
+
+/// 清理结果（`POST /api/storage/clear-*`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageClearResult {
+    pub freed_bytes: u64,
+    pub cleared_items: u64,
+    pub stats: StorageStats,
+}
+
+/// 请求日志：元数据 + 正文（settings `storeBodies`，默认开、64KiB/侧截断）
+/// 以及开发模式字段（settings `devMode`）。头部/query 里的凭据值按
+/// settings `redact` 掩码（默认开）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestLog {
@@ -815,13 +941,40 @@ pub struct RequestLog {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<FallbackInfo>,
     pub request_modified: bool,
-    /// 请求正文预览（settings `storeBodies` 开启时出现；64KiB/侧截断带
-    /// 标记。2026-11-23 用户决策默认开启；凭据仍恒脱敏不落盘）。
+    /// 请求正文（settings `storeBodies` 开启时出现；默认 64KiB 截断带标记，
+    /// `devMode` 下不截断。2026-11-23 用户决策默认开启）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_body: Option<String>,
-    /// 响应正文预览（同上；流式为分片累计）。
+    /// 响应正文（同上；流式为分片累计）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_body: Option<String>,
+    /// 开发模式附加字段（settings `devMode` 开启时出现；默认模式 JSON 缺席）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev: Option<RequestLogDev>,
+    /// 请求正文存储元数据（大小/截断/配额淘汰/二进制省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body_meta: Option<BodyStorageMeta>,
+    /// 响应正文存储元数据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body_meta: Option<BodyStorageMeta>,
+    /// 已从正文 JSON 剥离的大文件 / Base64 媒体引用（独立目录，可单独清理）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_refs: Vec<MediaRef>,
+}
+
+impl RequestLog {
+    /// 列表视图：剥掉重载荷（正文 + 开发模式字段），只留元数据。
+    /// 完整记录走 `GET /api/requests/{id}`。
+    #[must_use]
+    pub fn without_payload(mut self) -> Self {
+        self.request_body = None;
+        self.response_body = None;
+        self.dev = None;
+        self.request_body_meta = None;
+        self.response_body_meta = None;
+        self.media_refs.clear();
+        self
+    }
 }
 
 /// 连接级 flow 记录（元数据：tunnel/raw 透传也如实留痕；契约 §1.12 evidence
@@ -1418,7 +1571,16 @@ pub struct AppSettings {
     pub ports: PortsConfig,
     pub store_bodies: bool,
     pub log_retention: u32,
+    /// 日志与正文磁盘空间总上限（MiB，默认 5120 = 5 GiB）。
+    #[serde(default = "default_log_storage_limit_mb")]
+    pub log_storage_limit_mb: u32,
+    /// 凭据掩码：作用于开发模式记录里头部/query 的凭据**值**（见
+    /// [`RequestLogDev`]）；默认模式不采集头部，本开关无作用对象。
     pub redact: bool,
+    /// 开发模式：记录保留所有字段（正文不截断、请求/上游请求/响应头与
+    /// query 入记录、`dev` 下补齐被默认映射省略的元数据）。恒蕴含正文捕获。
+    /// 启动快照：PATCH 后下次 daemon 启动生效。
+    pub dev_mode: bool,
     pub timeout: u32,
     pub retries: u32,
     pub concurrency: u32,
@@ -1447,7 +1609,11 @@ pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_retention: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_storage_limit_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redact: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

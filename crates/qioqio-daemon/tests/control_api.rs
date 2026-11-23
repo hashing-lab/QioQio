@@ -379,6 +379,7 @@ async fn settings_get_patch_roundtrip() {
         "storeBodies",
         "logRetention",
         "redact",
+        "devMode",
         "timeout",
         "retries",
         "concurrency",
@@ -391,6 +392,8 @@ async fn settings_get_patch_roundtrip() {
             response.body
         );
     }
+    // 开发模式默认关（默认记录形状不变）。
+    assert_eq!(body["devMode"], false);
     let settings_file = running.home.join("settings.json");
 
     let response = http_request(
@@ -398,7 +401,15 @@ async fn settings_get_patch_roundtrip() {
         "PATCH",
         "/api/settings",
         Some(running.token()),
-        Some(&json!({"redact": false, "timeout": 45, "appearance": "dark"}).to_string()),
+        Some(
+            &json!({
+                "redact": false,
+                "devMode": true,
+                "timeout": 45,
+                "appearance": "dark"
+            })
+            .to_string(),
+        ),
     )
     .await;
     assert_eq!(response.status, 200, "{}", response.body);
@@ -406,11 +417,158 @@ async fn settings_get_patch_roundtrip() {
     assert_eq!(file_mode(&settings_file), 0o600, "settings.json 0600");
     let body = response.json();
     assert_eq!(body["redact"], false);
+    assert_eq!(body["devMode"], true);
     assert_eq!(body["timeout"], 45);
     assert_eq!(body["appearance"], "dark");
     let saved: Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
     assert_eq!(saved["redact"], false);
+    assert_eq!(saved["devMode"], true, "devMode 持久化为 camelCase");
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn dev_mode_detail_carries_full_request_response_and_list_stays_light() {
+    // 开发模式（devMode）：gateway 的 FlowRecord.dev + 未截断正文经同一条
+    // FlowSink 管线落到单条详情；列表保持纯元数据（开发模式正文不截断，
+    // 列表带全文会随行数线性膨胀）。
+    let running = boot("devmode").await;
+    let runtime: &std::sync::Arc<DaemonRuntime> = &running.runtime.0;
+    let bridge = runtime.flow_bridge();
+    // 远超默认 64KiB 截断上限的正文，原样保留。
+    let body = "x".repeat(200 * 1024);
+    let record = qioqio_gateway::flow::FlowRecord {
+        connection_id: "conn-dev-1".into(),
+        listener: "mitm",
+        kind: qioqio_contract::FlowKind::Http,
+        endpoint_id: "anthropic-messages-bigmodel".into(),
+        adapter: "anthropic_messages".into(),
+        decision: "keep".into(),
+        reason: "default".into(),
+        selected_rule_id: "default".into(),
+        rule_name: String::new(),
+        trace: vec![],
+        method: "POST".into(),
+        host: "open.bigmodel.cn".into(),
+        port: 443,
+        path: "/api/anthropic/v1/messages".into(),
+        app: "claude".into(),
+        session_id: String::new(),
+        original_model: "glm-5.3".into(),
+        actual_model: String::new(),
+        model_source: "keep".into(),
+        provider: String::new(),
+        fallback: None,
+        request_modified: false,
+        status: 200,
+        streaming: true,
+        ttft_ms: Some(323),
+        first_event_ms: Some(340),
+        duration_ms: 4200,
+        bytes_to_upstream: body.len() as u64,
+        bytes_to_client: 44_850,
+        usage: None,
+        outcome: qioqio_gateway::flow::FlowOutcome::Completed,
+        detail: String::new(),
+        request_body: Some(body.clone()),
+        response_body: Some("event: message_start\ndata: {}\n\n".into()),
+        dev: Some(qioqio_contract::DevCapture {
+            query: Some("beta=1&api_key=abcd…5678".into()),
+            upstream_url: "https://open.bigmodel.cn/api/anthropic/v1/messages?beta=1".into(),
+            request_headers: vec![
+                qioqio_contract::HeaderPair {
+                    name: "authorization".into(),
+                    value: "Bearer sk-a…7890".into(),
+                },
+                qioqio_contract::HeaderPair {
+                    name: "anthropic-beta".into(),
+                    value: "prompt-caching-2024-07-31".into(),
+                },
+            ],
+            upstream_request_headers: vec![qioqio_contract::HeaderPair {
+                name: "host".into(),
+                value: "open.bigmodel.cn".into(),
+            }],
+            response_headers: vec![qioqio_contract::HeaderPair {
+                name: "content-type".into(),
+                value: "text/event-stream".into(),
+            }],
+        }),
+        ..qioqio_gateway::flow::FlowRecord::default()
+    };
+    qioqio_gateway::flow::FlowSink::record(&bridge, record);
+
+    // 列表：轻量。
+    let response = http_request(
+        running.port(),
+        "GET",
+        "/api/requests?limit=10",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    let list = response.json();
+    let row = &list["requests"][0];
+    assert_eq!(row["endpointId"], "anthropic-messages-bigmodel");
+    assert_eq!(row["strategy"], "keep");
+    assert_eq!(row["code"], 200);
+    for absent in ["requestBody", "responseBody", "dev"] {
+        assert!(
+            row.get(absent).is_none(),
+            "{absent} must not ride the list: {row}"
+        );
+    }
+    assert!(
+        response.body.len() < 4 * 1024,
+        "列表不得携带正文：{} bytes",
+        response.body.len()
+    );
+
+    // 单条：完整请求 + 完整响应 + dev 全字段。
+    let request_id = row["id"].as_str().unwrap().to_string();
+    let response = http_request(
+        running.port(),
+        "GET",
+        &format!("/api/requests/{request_id}"),
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    let single = response.json();
+    let request_body = single["requestBody"]
+        .as_str()
+        .expect("requestBody is a string");
+    assert_eq!(request_body.len(), body.len(), "正文不被 64KiB 截断");
+    assert_eq!(single["responseBody"], "event: message_start\ndata: {}\n\n");
+    let dev = &single["dev"];
+    assert_eq!(dev["reason"], "default", "{dev}");
+    assert_eq!(dev["modelSource"], "keep");
+    assert_eq!(dev["adapter"], "anthropic_messages");
+    assert_eq!(dev["connectionId"], "conn-dev-1");
+    assert_eq!(dev["listener"], "mitm");
+    assert_eq!(dev["streaming"], true);
+    assert_eq!(dev["firstEventMs"], 340);
+    assert_eq!(dev["bytesToUpstream"], body.len() as u64);
+    assert_eq!(dev["bytesToClient"], 44_850);
+    assert_eq!(dev["query"], "beta=1&api_key=abcd…5678");
+    assert_eq!(
+        dev["upstreamUrl"],
+        "https://open.bigmodel.cn/api/anthropic/v1/messages?beta=1"
+    );
+    assert_eq!(dev["requestHeaders"][0]["name"], "authorization");
+    assert_eq!(dev["requestHeaders"][0]["value"], "Bearer sk-a…7890");
+    assert_eq!(
+        dev["requestHeaders"][1]["value"],
+        "prompt-caching-2024-07-31"
+    );
+    assert_eq!(
+        dev["upstreamRequestHeaders"][0]["value"],
+        "open.bigmodel.cn"
+    );
+    assert_eq!(dev["responseHeaders"][0]["name"], "content-type");
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }
@@ -1208,6 +1366,8 @@ async fn requests_usage_providers_and_policy_shapes() {
         detail: String::new(),
         request_body: Some("{\"prompt\":\"hi\"}".into()),
         response_body: None,
+        dev: None,
+        ..qioqio_gateway::flow::FlowRecord::default()
     };
     qioqio_gateway::flow::FlowSink::record(&bridge, record);
 
@@ -1237,9 +1397,13 @@ async fn requests_usage_providers_and_policy_shapes() {
     assert_eq!(log["trace"].as_array().unwrap().len(), 1);
     assert_eq!(log["trace"][0]["ruleId"], "rule-it");
     assert_eq!(log["trace"][0]["matched"], true);
-    // storeBodies（2026-11-23 默认开）：正文预览随 /api/requests 透出。
-    assert_eq!(log["requestBody"], "{\"prompt\":\"hi\"}");
-    assert!(log.get("responseBody").is_none(), "未捕获侧缺席而非 null");
+    // 列表只给元数据：正文（与开发模式字段）不随列表，走单条详情。
+    for absent in ["requestBody", "responseBody", "dev"] {
+        assert!(
+            log.get(absent).is_none(),
+            "{absent} must not ride the list: {log}"
+        );
+    }
     let request_id = log["id"].as_str().unwrap().to_string();
     // 单条 + 404。
     let response = http_request(
@@ -1254,6 +1418,16 @@ async fn requests_usage_providers_and_policy_shapes() {
     let single = response.json();
     assert_eq!(single["trace"].as_array().unwrap().len(), 1, "{single}");
     assert_eq!(single["trace"][0]["ruleId"], "rule-it");
+    // storeBodies（2026-11-23 默认开）：正文在单条详情透出；未捕获侧缺席。
+    assert_eq!(single["requestBody"], "{\"prompt\":\"hi\"}");
+    assert!(
+        single.get("responseBody").is_none(),
+        "未捕获侧缺席而非 null"
+    );
+    assert!(
+        single.get("dev").is_none(),
+        "默认模式无开发模式采集：{single}"
+    );
     let response = http_request(
         running.port(),
         "GET",
@@ -1693,4 +1867,176 @@ async fn resolved_ports_written_to_runtime_ports_file() {
 fn resolved_ports_shape_is_public() {
     let ports = ResolvedPorts::default();
     assert_eq!(ports.control, 0);
+}
+
+#[tokio::test]
+async fn storage_endpoints_and_log_storage_limit_mb_work_end_to_end() {
+    use base64::Engine as _;
+
+    let running = boot("storage_e2e").await;
+
+    // 1. 默认 settings.logStorageLimitMb = 5120 (5 GiB)，且校验上下界。
+    let settings_resp = http_request(
+        running.port(),
+        "GET",
+        "/api/settings",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(settings_resp.status, 200);
+    assert_eq!(settings_resp.json()["logStorageLimitMb"], 5120);
+
+    let bad_patch = http_request(
+        running.port(),
+        "PATCH",
+        "/api/settings",
+        Some(running.token()),
+        Some(r#"{"logStorageLimitMb": 10}"#),
+    )
+    .await;
+    assert_eq!(bad_patch.status, 400, "below 64 MiB must return 400");
+
+    let ok_patch = http_request(
+        running.port(),
+        "PATCH",
+        "/api/settings",
+        Some(running.token()),
+        Some(r#"{"logStorageLimitMb": 1024}"#),
+    )
+    .await;
+    assert_eq!(ok_patch.status, 200);
+    assert_eq!(ok_patch.json()["logStorageLimitMb"], 1024);
+
+    // 2. 注入含内联 base64 PNG + 周围文本的请求日志。
+    let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+    for i in 0..5000 {
+        png.push(((i * 41 + 9) % 256) as u8);
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let req_json = serde_json::json!({
+        "model": "claude-sonnet-4",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "请检查这张图"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}
+        ]}]
+    })
+    .to_string();
+
+    let runtime: &std::sync::Arc<DaemonRuntime> = &running.runtime.0;
+    let bridge = runtime.flow_bridge();
+    qioqio_gateway::flow::FlowSink::record(&bridge, qioqio_gateway::flow::FlowRecord {
+        connection_id: "conn-storage-1".into(),
+        listener: "mitm",
+        kind: qioqio_contract::FlowKind::Http,
+        endpoint_id: "ep-anthropic".into(),
+        adapter: "anthropic_messages".into(),
+        decision: "keep".into(),
+        reason: "default".into(),
+        method: "POST".into(),
+        host: "api.anthropic.com".into(),
+        port: 443,
+        path: "/v1/messages".into(),
+        app: "claude".into(),
+        status: 200,
+        bytes_to_upstream: req_json.len() as u64,
+        bytes_to_client: 64,
+        request_body: Some(req_json),
+        response_body: Some("{\"content\":\"已收到图像\"}".into()),
+        ..qioqio_gateway::flow::FlowRecord::default()
+    });
+
+    // 3. 查询 /api/storage 反映新上限与独立媒体占用。
+    let stats_resp = http_request(
+        running.port(),
+        "GET",
+        "/api/storage",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(stats_resp.status, 200);
+    let stats = stats_resp.json();
+    assert_eq!(stats["limitBytes"], 1024u64 * 1024 * 1024);
+    assert_eq!(stats["requestCount"], 1);
+    assert_eq!(stats["mediaCount"], 1);
+    assert!(stats["mediaBytes"].as_u64().unwrap() > 0);
+
+    // 4. 详情含剥离占位符文本与 mediaRefs，且可通过 /api/storage/media/{sha256} 取回原图。
+    let detail_resp = http_request(
+        running.port(),
+        "GET",
+        "/api/requests/req-1",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(detail_resp.status, 200);
+    let detail = detail_resp.json();
+    assert!(detail["requestBody"].as_str().unwrap().contains("请检查这张图"));
+    assert!(detail["requestBody"].as_str().unwrap().contains("[qioqio:media sha256="));
+    let sha = detail["mediaRefs"][0]["sha256"].as_str().unwrap().to_string();
+
+    let media_resp = http_request(
+        running.port(),
+        "GET",
+        &format!("/api/storage/media/{sha}"),
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(media_resp.status, 200);
+
+    // 5. 仅清空媒体：释放媒体空间，完整保留请求/响应文本。
+    let clear_media = http_request(
+        running.port(),
+        "POST",
+        "/api/storage/clear-media",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(clear_media.status, 200);
+    assert_eq!(clear_media.json()["stats"]["mediaBytes"], 0);
+    assert_eq!(clear_media.json()["clearedItems"], 1);
+
+    let after_clear_detail = http_request(
+        running.port(),
+        "GET",
+        "/api/requests/req-1",
+        Some(running.token()),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(after_clear_detail["mediaRefs"][0]["evicted"], true);
+    assert!(after_clear_detail["requestBody"].as_str().unwrap().contains("请检查这张图"));
+    assert_eq!(after_clear_detail["responseBody"], "{\"content\":\"已收到图像\"}");
+
+    // 6. 清空全部正文：正文被清但元数据仍在；clear-all 清空元数据。
+    let clear_bodies = http_request(
+        running.port(),
+        "POST",
+        "/api/storage/clear-bodies",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(clear_bodies.status, 200);
+    assert_eq!(clear_bodies.json()["stats"]["textBodiesBytes"], 0);
+    assert_eq!(clear_bodies.json()["stats"]["requestCount"], 1);
+
+    let clear_all = http_request(
+        running.port(),
+        "POST",
+        "/api/storage/clear-all",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(clear_all.status, 200);
+    assert_eq!(clear_all.json()["stats"]["requestCount"], 0);
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
 }

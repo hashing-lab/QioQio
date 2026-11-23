@@ -36,6 +36,8 @@ import {
   type RequestsQuery,
   type Rule,
   type RuntimeStatus,
+  type StorageClearResult,
+  type StorageStats,
   type TakeoverResult,
   type UnknownProcess,
   type UsageQuery,
@@ -234,11 +236,19 @@ export const api = {
   proxyRetake: () =>
     apiRequest<RuntimeStatus["systemProxy"]>("/api/proxy/retake", { method: "POST", timeoutMs: 30_000 }),
 
-  proxyCurrent: (signal?: AbortSignal) =>
-    apiRequest<ProxySnapshot>("/api/proxy/current", { signal }),
+  // daemon（与归档 control.py `_proxy_current/_proxy_backup` 语义一致）返回
+  // 信封 `{"current": …}` / `{"backup": …, "journalPhase": …}`；无值时归一为
+  // null——直接把信封当快照会让 proxyRows 在 `.services` 上抛 TypeError，
+  // 把整个 refreshStatus 炸掉（runtime 写不进 store，状态胶囊恒「已停止」）。
+  proxyCurrent: async (signal?: AbortSignal): Promise<ProxySnapshot | null> => {
+    const payload = await apiRequest<{ current: ProxySnapshot | null }>("/api/proxy/current", { signal });
+    return payload.current ?? null;
+  },
 
-  proxyBackup: (signal?: AbortSignal) =>
-    apiRequest<ProxySnapshot>("/api/proxy/backup", { signal }),
+  proxyBackup: async (signal?: AbortSignal): Promise<ProxySnapshot | null> => {
+    const payload = await apiRequest<{ backup: ProxySnapshot | null }>("/api/proxy/backup", { signal });
+    return payload.backup ?? null;
+  },
 
   resolveConflict: (action: ConflictAction) =>
     apiRequest<{ ok: boolean }>("/api/proxy/conflict/resolve", { method: "POST", body: { action }, timeoutMs: 30_000 }),
@@ -375,6 +385,16 @@ export const api = {
 
   usage: (query: UsageQuery, signal?: AbortSignal) =>
     apiRequest<UsageReport>("/api/usage", { query: query as Record<string, string | number | boolean | undefined>, signal }),
+
+  /* §3.9.1 Storage */
+
+  storage: (signal?: AbortSignal) => apiRequest<StorageStats>("/api/storage", { signal }),
+
+  clearMedia: () => apiRequest<StorageClearResult>("/api/storage/clear-media", { method: "POST" }),
+
+  clearBodies: () => apiRequest<StorageClearResult>("/api/storage/clear-bodies", { method: "POST" }),
+
+  clearAllStorage: () => apiRequest<StorageClearResult>("/api/storage/clear-all", { method: "POST" }),
 
   /* §3.10 Diagnostics */
 

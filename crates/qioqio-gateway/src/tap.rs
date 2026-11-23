@@ -23,6 +23,9 @@ use qioqio_contract::UsageQuality;
 use crate::flow::{FlowOutcome, FlowRecord, FlowSink};
 use crate::llm::protocol::{AdapterKind, UsageAccumulator};
 use crate::sse::{DEFAULT_MAX_EVENT_BYTES, SseDecodeError, SseDecoder};
+use crate::upload::{
+    RequestTapState, is_text_like_content_type, looks_like_binary, normalized_mime,
+};
 
 /// 非流式 JSON 响应的 usage 扫描累计上限（正文照常透传）。
 pub const MAX_JSON_SCAN_BYTES: usize = 16 * 1024 * 1024;
@@ -36,6 +39,8 @@ pub struct TapConfig {
     pub adapter: Option<AdapterKind>,
     /// 响应正文捕获上限（`Some(cap)` = storeBodies 开启；None = 关闭）。
     pub body_capture: Option<usize>,
+    /// 流式透传路径（Fast-Path）的请求体观测状态（由 tap 终结时回收）。
+    pub request_tap: Option<Arc<RequestTapState>>,
 }
 
 /// 按响应 content-type 选择扫描器（SSE / JSON / 关闭）。
@@ -148,9 +153,11 @@ struct TapMutable {
     first_event: Option<Instant>,
     bytes: u64,
     scanner: Scanner,
-    /// 正文捕获（storeBodies）：Some((buf, truncated))；None = 关闭。
+    /// 正文捕获（storeBodies）：Some((buf, truncated, cap))；None = 关闭。
     /// 有界：到 cap 后停止累计，只置截断标记，转发不受影响。
     capture: Option<(Vec<u8>, bool, usize)>,
+    sniff_binary: bool,
+    request_tap: Option<Arc<RequestTapState>>,
     finished: bool,
 }
 
@@ -186,10 +193,20 @@ impl TapMutable {
                 format!("{}; {detail}", record.detail)
             };
         }
+        if let Some(rtap) = self.request_tap.take() {
+            let snap = rtap.snapshot();
+            record.bytes_to_upstream = snap.bytes_to_upstream;
+            if let Some(body) = snap.body {
+                record.request_body = Some(body);
+            }
+            record.request_body_truncated = snap.truncated;
+            record.request_binary_omitted = snap.binary_omitted;
+        }
         if let Some((buf, truncated, cap)) = &self.capture {
             let mut text = String::from_utf8_lossy(buf).into_owned();
             if *truncated {
                 text.push_str(&format!("\n…[truncated at {cap} bytes]"));
+                record.response_body_truncated = true;
             }
             if !text.is_empty() {
                 record.response_body = Some(text);
@@ -267,7 +284,19 @@ where
                     if first_event {
                         state.first_event = Some(now);
                     }
-                    // 正文捕获：有界累计，超限只置标记（透传不受影响）。
+                    // 正文捕获：按 Content-Type / 魔数过滤二进制后有界累计（透传不受影响）。
+                    if state.sniff_binary {
+                        if state
+                            .capture
+                            .as_ref()
+                            .is_some_and(|(buf, _, _)| buf.is_empty())
+                            && looks_like_binary(data)
+                        {
+                            state.capture = None;
+                            state.base.response_binary_omitted = true;
+                        }
+                        state.sniff_binary = false;
+                    }
                     if let Some((buf, truncated, cap)) = &mut state.capture
                         && !*truncated
                     {
@@ -307,9 +336,17 @@ pub fn tap_response(
     let scanner = Scanner::select(content_type, config.adapter);
     let mut base = config.base;
     base.streaming = streaming;
-    let capture = config
-        .body_capture
-        .map(|cap| (Vec::with_capacity(cap.min(8 * 1024)), false, cap));
+    base.response_content_type = normalized_mime(content_type);
+    let is_text = is_text_like_content_type(content_type);
+    let capture = if config.body_capture.is_some() && !is_text {
+        base.response_binary_omitted = true;
+        None
+    } else {
+        config
+            .body_capture
+            .map(|cap| (Vec::with_capacity(cap.min(8 * 1024)), false, cap))
+    };
+    let sniff_binary = content_type.is_none() && capture.is_some();
     let state = Arc::new(Mutex::new(TapMutable {
         sink: Some(config.sink),
         base,
@@ -320,6 +357,8 @@ pub fn tap_response(
         bytes: 0,
         scanner,
         capture,
+        sniff_binary,
+        request_tap: config.request_tap,
         finished: false,
     }));
     TapBody { inner: body, state }.boxed_unsync()
@@ -424,6 +463,7 @@ mod tests {
                 base: json_flow_record(),
                 adapter: Some(AdapterKind::AnthropicMessages),
                 body_capture: None,
+                request_tap: None,
             },
             Instant::now(),
             200,
@@ -469,6 +509,7 @@ mod tests {
                 base: json_flow_record(),
                 adapter: Some(AdapterKind::AnthropicMessages),
                 body_capture: None,
+                request_tap: None,
             },
             Instant::now(),
             200,
@@ -499,6 +540,7 @@ mod tests {
                 base: json_flow_record(),
                 adapter: Some(AdapterKind::OpenAiChat),
                 body_capture: None,
+                request_tap: None,
             },
             Instant::now(),
             200,
@@ -533,6 +575,7 @@ mod tests {
                 base: json_flow_record(),
                 adapter: Some(AdapterKind::AnthropicMessages),
                 body_capture: None,
+                request_tap: None,
             },
             Instant::now(),
             200,
@@ -568,6 +611,7 @@ mod tests {
                 base: json_flow_record(),
                 adapter: Some(AdapterKind::AnthropicMessages),
                 body_capture: None,
+                request_tap: None,
             },
             Instant::now(),
             200,

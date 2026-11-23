@@ -8,6 +8,7 @@ import type {
   Page,
   Provider,
   ProxyService,
+  RequestDetail,
   RequestLog,
   Rule,
   RuleAction,
@@ -144,6 +145,9 @@ export type Data = {
   requests: RequestLog[];
   /** 每次成功拉取 /api/requests 自增；供页面（请求记录）感知后台更新并重查。 */
   requestsVersion: number;
+  /** 抽屉当前请求的单条详情重载荷（正文 + 开发模式字段）。列表不带这些
+   *  字段且会整体刷新，所以单独存放；只保留当前打开的一条（正文可达数 MB）。 */
+  requestDetail: RequestDetail | null;
   events: DiagEvent[];
   settings: Settings;
   /** RuntimeStatus（00-api-contract.md §1.1）：分项健康，三胶囊/诊断页数据源。 */
@@ -271,6 +275,7 @@ function initialData(): Data {
     bypass: [],
     requests: [],
     requestsVersion: 0,
+    requestDetail: null,
     events: [],
     settings: settingsFromCanonical(null),
     runtime: null,
@@ -349,16 +354,39 @@ export const useQio = create<Store>()(
         if (!v) void refreshRequests();
       },
       openRequest: (id) => {
-        set({ drawerReqId: id });
+        set({ drawerReqId: id, requestDetail: id ? { id, state: "loading" } : null });
         if (id) {
           // 抽屉打开时拉取完整详情（trace/usage），404 等失败保留列表缓存。
-          void api.request(id).then((r) => {
-            // canonical → view-model 后再合并，避免原始形状覆盖 view-model 字段。
-            const detail = requestFromCanonical(r);
-            set({
-              requests: get().requests.map((x) => (x.id === id ? { ...x, ...detail } : x)),
-            });
-          }).catch(() => undefined);
+          void api
+            .request(id)
+            .then((r) => {
+              const detail = requestFromCanonical(r);
+              set((s) => ({
+                // canonical → view-model 后再合并，避免原始形状覆盖 view-model 字段。
+                requests: s.requests.map((x) => (x.id === id ? { ...x, ...detail } : x)),
+                // 正文/开发模式字段只进 requestDetail（合并进行里会被下一次
+                // 列表刷新冲掉）；用户已切到别的请求时不覆盖。
+                requestDetail:
+                  s.requestDetail?.id === id
+                    ? {
+                        id,
+                        state: "loaded",
+                        requestBody: r.requestBody,
+                        responseBody: r.responseBody,
+                        dev: r.dev,
+                        requestBodyMeta: r.requestBodyMeta,
+                        responseBodyMeta: r.responseBodyMeta,
+                        mediaRefs: r.mediaRefs,
+                      }
+                    : s.requestDetail,
+              }));
+            })
+            .catch(() =>
+              set((s) => ({
+                requestDetail:
+                  s.requestDetail?.id === id ? { id, state: "failed" } : s.requestDetail,
+              })),
+            );
         }
       },
       toast: (t) => {

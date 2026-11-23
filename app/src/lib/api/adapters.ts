@@ -307,7 +307,9 @@ export const LEGACY_DEFAULT_SETTINGS: Omit<
   menubarIcon: true,
   storeBodies: false,
   logRetention: 7,
+  logStorageLimitMb: 5120,
   redact: true,
+  devMode: false,
   timeout: 120,
   retries: 1,
   concurrency: 16,
@@ -328,7 +330,10 @@ export function settingsFromCanonical(s: AppSettings | null): Settings {
           menubarIcon: s.menubarIcon,
           storeBodies: s.storeBodies,
           logRetention: s.logRetention,
+          logStorageLimitMb: s.logStorageLimitMb ?? 5120,
           redact: s.redact,
+          // 旧版 daemon 不回显 devMode → 视为关闭。
+          devMode: s.devMode ?? false,
           timeout: s.timeout,
           retries: s.retries,
           concurrency: s.concurrency,
@@ -402,7 +407,8 @@ export function proxyRows(snapshot: { services: { name: string; config: Record<s
       return String(v);
     }
   };
-  return snapshot.services.map((svc) => {
+  // services 缺席（如后端降级形状）按空快照处理，不抛异常。
+  return (snapshot.services ?? []).map((svc) => {
     const cfg = svc.config ?? {};
     const httpEnable = cfg["HTTPEnable"] ?? cfg["httpEnable"];
     const httpsEnable = cfg["HTTPSEnable"] ?? cfg["httpsEnable"];

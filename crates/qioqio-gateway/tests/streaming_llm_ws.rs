@@ -10,7 +10,11 @@
 //!    原 Authorization 剥离）、keep（观察不改写）、fallback 只在提交前、
 //!    会话亲和（model selection）、未知 provider 降级 keep、gemini 识别但
 //!    不改写；
-//! 4. FlowSink：metadata-only FlowRecord（outcome/ttft/usage；无正文/凭据）。
+//! 4. FlowSink：FlowRecord（outcome/ttft/usage）；正文按 storeBodies、
+//!    头部/query 按 devMode 采集，凭据值掩码见 §6–§7。
+//! 5. storeBodies（§6）：正文捕获默认开、64KiB/侧截断。
+//! 6. devMode（§7）：保留所有字段——正文不截断、三组头部/query/上游 URL
+//!    入记录、`redact` 决定凭据值掩码、失败行同样带完整请求。
 
 mod support;
 
@@ -1390,6 +1394,8 @@ async fn store_bodies_captures_request_and_response_previews() {
         String::from_utf8_lossy(&response_bytes),
         "响应预览与客户端收到的正文一致"
     );
+    // 默认模式（devMode 关）：不采集头部/query，dev 缺席。
+    assert!(flow.dev.is_none(), "默认模式不得出现 dev 采集: {flow:?}");
 }
 
 #[tokio::test]
@@ -1482,4 +1488,806 @@ async fn body_capture_truncates_at_cap_with_marker() {
         request_body.contains("\n…[truncated at 16 bytes]"),
         "截断标记: {request_body}"
     );
+}
+
+// =====================================================================
+// 7. devMode（2026-11-23 用户决策：开发模式保留所有字段）
+// =====================================================================
+
+/// 开发模式配置：正文不截断（与 supervisor 的派生同一函数）+ 头部/query
+/// 采集；`redact` 决定凭据值是否掩码。
+fn dev_config(redact: bool) -> qioqio_gateway::config::GatewayConfig {
+    let mut config = test_config();
+    config.body_capture = qioqio_gateway::config::BodyCapture::from_settings(true, true);
+    config.dev_mode = qioqio_gateway::config::DevMode {
+        enabled: true,
+        redact_credentials: redact,
+    };
+    config
+}
+
+fn header<'a>(pairs: &'a [qioqio_contract::HeaderPair], name: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .find(|pair| pair.name == name)
+        .map(|pair| pair.value.as_str())
+}
+
+/// 一个确定没人监听的本机端口（bind 后立即释放）。
+async fn dead_port() -> u16 {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// route 规则指向指定端口的 mock provider（[`spawn_route_eco`] 会把端口
+/// 覆盖成活着的 mock，这里需要自定义目标）。
+async fn spawn_route_to_provider(
+    sink: Arc<CaptureSink>,
+    recorder: Arc<FlowRecorder>,
+    provider_port: u16,
+    session: &str,
+    config: qioqio_gateway::config::GatewayConfig,
+) -> TestEcosystem {
+    TestEcosystem::spawn_with_llm(
+        sink,
+        config,
+        BypassConfig::empty(),
+        LlmTestSetup {
+            llm: Some(gateway_with_key()),
+            flow: Some(recorder),
+            providers: Some(provider_registry(&format!(
+                "http://127.0.0.1:{provider_port}"
+            ))),
+            rules: Some(route_rule()),
+            identity: Some(test_identity_with_session(session)),
+        },
+    )
+    .await
+}
+
+/// keep + devMode + redact：正文不截断；query 与三组头部的凭据值掩码，
+/// 非凭据头原样；记录全文不含任何凭据原文。
+#[tokio::test]
+async fn dev_mode_keeps_full_bodies_headers_and_query_with_credentials_masked() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let providers = provider_registry("http://placeholder.invalid");
+    let (eco, _provider_unused) = spawn_route_eco_with_config(
+        Arc::clone(&sink),
+        Arc::clone(&recorder),
+        providers,
+        OrderedRuleStore::new(),
+        "sess-dev",
+        dev_config(true),
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+    let known_host = eco.known_host();
+
+    // 正文远超默认 64KiB 截断上限；query 与头部各带凭据。hyper 底层连接
+    // API 不自动加 Host，显式带上（真实客户端恒发送）。
+    let body = serde_json::json!({
+        "model": "claude-sonnet-4",
+        "max_tokens": 64,
+        "stream": true,
+        "messages": [{"role": "user", "content": "x".repeat(100 * 1024)}]
+    });
+    let expected_host = format!("{known_host}:{origin_port}");
+    let (status, response_bytes, response_headers) = support::https_post(
+        eco.frontend_port(),
+        known_host,
+        origin_port,
+        "/v1/messages?beta=1&api_key=abcdefgh12345678",
+        &[
+            ("Host", expected_host.as_str()),
+            ("Authorization", "Bearer origin-secret"),
+            ("anthropic-beta", "prompt-caching-2024-07-31"),
+            ("X-Api-Key", "abcdefgh12345678"),
+        ],
+        &body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response_bytes));
+
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/v1/messages",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("dev flow record");
+
+    // 正文不截断：请求侧与发送字节逐字节一致，响应侧与客户端收到的逐字节一致。
+    let expected_request = body.to_string();
+    assert!(
+        expected_request.len() > 64 * 1024,
+        "fixture must exceed the default cap"
+    );
+    let request_body = flow.request_body.as_deref().expect("request body");
+    assert_eq!(request_body, expected_request, "devMode 下正文不截断");
+    let response_text = String::from_utf8_lossy(&response_bytes);
+    assert_eq!(
+        flow.response_body.as_deref(),
+        Some(response_text.as_ref()),
+        "响应全文保留"
+    );
+
+    // query：非凭据参数原样，凭据参数值掩码；upstreamUrl 用同一份掩码 query。
+    let dev = flow.dev.as_ref().expect("dev capture: {flow:?}");
+    assert_eq!(dev.query.as_deref(), Some("beta=1&api_key=abc…678"));
+    assert_eq!(
+        dev.upstream_url,
+        format!("https://{known_host}:{origin_port}/v1/messages?beta=1&api_key=abc…678")
+    );
+
+    // 客户端 → 网关：原始请求头，凭据值掩码、其余原样。
+    let request_headers = &dev.request_headers;
+    assert_eq!(
+        header(request_headers, "authorization"),
+        Some("Bearer or…et")
+    );
+    assert_eq!(header(request_headers, "x-api-key"), Some("abc…678"));
+    assert_eq!(
+        header(request_headers, "anthropic-beta"),
+        Some("prompt-caching-2024-07-31")
+    );
+    assert_eq!(
+        header(request_headers, "host"),
+        Some(expected_host.as_str())
+    );
+    assert_eq!(
+        header(request_headers, "content-type"),
+        Some("application/json")
+    );
+
+    // 网关 → 上游（keep）：清洗后的转发头——hop-by-hop 剥离，凭据同样掩码。
+    let upstream_headers = &dev.upstream_request_headers;
+    assert!(header(upstream_headers, "content-length").is_none());
+    assert_eq!(
+        header(upstream_headers, "authorization"),
+        Some("Bearer or…et")
+    );
+    assert_eq!(
+        header(upstream_headers, "anthropic-beta"),
+        Some("prompt-caching-2024-07-31")
+    );
+
+    // 上游 → 网关：采集到的响应头 = 客户端实际收到的端到端头（逐项一致；
+    // hyper 重新定帧产生的 framing 头不在其列）。
+    const FRAMING: [&str; 4] = [
+        "connection",
+        "transfer-encoding",
+        "content-length",
+        "keep-alive",
+    ];
+    let key_value = |pair: &qioqio_contract::HeaderPair| (pair.name.clone(), pair.value.clone());
+    let captured: std::collections::BTreeSet<(String, String)> =
+        dev.response_headers.iter().map(key_value).collect();
+    let received: std::collections::BTreeSet<(String, String)> = response_headers
+        .iter()
+        .filter(|(name, _)| !FRAMING.contains(&name.as_str()))
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+        .collect();
+    assert_eq!(captured, received, "响应头采集必须与客户端收到的逐项一致");
+    assert!(!captured.is_empty(), "fixture 必须至少带一个端到端响应头");
+    for hop_by_hop in FRAMING {
+        assert!(
+            header(&dev.response_headers, hop_by_hop).is_none(),
+            "{hop_by_hop} must not be captured as an end-to-end header"
+        );
+    }
+
+    // 记录全文不含任何凭据原文（正文里的 "x" 之外没有夹带）。
+    let json = serde_json::to_string(&flow).unwrap();
+    for secret in ["origin-secret", "abcdefgh12345678"] {
+        assert!(!json.contains(secret), "credential leaked: {secret}");
+    }
+}
+
+/// devMode + redact=false：凭据值原样保留（用户显式选择）。
+#[tokio::test]
+async fn dev_mode_with_redact_off_keeps_credential_values_raw() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let providers = provider_registry("http://placeholder.invalid");
+    let (eco, _provider_unused) = spawn_route_eco_with_config(
+        Arc::clone(&sink),
+        Arc::clone(&recorder),
+        providers,
+        OrderedRuleStore::new(),
+        "sess-dev-raw",
+        dev_config(false),
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    let body: serde_json::Value = serde_json::from_str(ANTHROPIC_BODY).unwrap();
+    let (status, _, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages?api_key=abcdefgh12345678",
+        &[("Authorization", "Bearer origin-secret")],
+        &body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.dev.as_ref().is_some_and(|dev| dev.query.is_some()),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("dev flow record with query");
+    let dev = flow.dev.as_ref().expect("dev capture");
+    assert_eq!(
+        dev.query.as_deref(),
+        Some("api_key=abcdefgh12345678"),
+        "redact=false：query 原值"
+    );
+    assert!(dev.upstream_url.ends_with("?api_key=abcdefgh12345678"));
+    assert_eq!(
+        header(&dev.request_headers, "authorization"),
+        Some("Bearer origin-secret")
+    );
+
+    // 无 query 的请求：query 缺席（不是空串），upstreamUrl 不带 `?`。
+    let (status, _, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[("Authorization", "Bearer origin-secret")],
+        &body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.dev.as_ref().is_some_and(|dev| dev.query.is_none()),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("dev flow record without query");
+    let dev = flow.dev.as_ref().expect("dev capture");
+    assert!(dev.query.is_none());
+    assert!(!dev.upstream_url.contains('?'), "{}", dev.upstream_url);
+}
+
+/// route + devMode：记录里的上游请求头是**实际发往 provider** 的那一份
+/// （Host 换 provider、provider key 注入——同样掩码），upstreamUrl 指向
+/// provider；origin 凭据与 provider key 原文都不入记录。
+#[tokio::test]
+async fn dev_mode_route_records_masked_injected_key_and_provider_url() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let providers = provider_registry("http://placeholder.invalid");
+    let (eco, provider) = spawn_route_eco_with_config(
+        Arc::clone(&sink),
+        Arc::clone(&recorder),
+        providers,
+        route_rule(),
+        "sess-dev-route",
+        dev_config(true),
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    let body: serde_json::Value = serde_json::from_str(ANTHROPIC_BODY).unwrap();
+    let (status, response_bytes, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[("Authorization", "Bearer origin-secret")],
+        &body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response_bytes));
+
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.decision == "route",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("route flow record");
+    let dev = flow.dev.as_ref().expect("dev capture: {flow:?}");
+    let provider_authority = format!("127.0.0.1:{}", provider.port);
+    assert_eq!(
+        dev.upstream_url,
+        format!("http://{provider_authority}/v1/messages")
+    );
+    assert_eq!(
+        header(&dev.request_headers, "authorization"),
+        Some("Bearer or…et"),
+        "客户端原始头：origin 凭据掩码"
+    );
+    assert_eq!(
+        header(&dev.upstream_request_headers, "host"),
+        Some(provider_authority.as_str()),
+        "上游请求头是换过 Host 的那一份"
+    );
+    assert_eq!(
+        header(&dev.upstream_request_headers, "authorization"),
+        Some("Bearer sk…et"),
+        "注入的 provider key 掩码"
+    );
+    // 上游（mock provider）的 SSE 响应头。
+    let content_type = header(&dev.response_headers, "content-type").expect("content-type");
+    assert!(content_type.contains("text/event-stream"), "{content_type}");
+    let json = serde_json::to_string(&flow).unwrap();
+    assert!(!json.contains("sk-mock-secret"), "{json}");
+    assert!(!json.contains("origin-secret"), "{json}");
+}
+
+/// 上游连接失败（502）：失败行同样带完整请求——默认模式带正文，开发模式
+/// 另带 query/请求头/本应发出的上游请求头（响应头为空，因为没收到响应）。
+#[tokio::test]
+async fn upstream_failure_row_carries_full_request() {
+    let dead = dead_port().await;
+
+    // 默认模式（storeBodies 开、devMode 关）。
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = spawn_route_to_provider(
+        Arc::clone(&sink),
+        Arc::clone(&recorder),
+        dead,
+        "sess-502",
+        test_config(),
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+    let body: serde_json::Value = serde_json::from_str(ANTHROPIC_BODY).unwrap();
+    // 记录的是客户端发出的原始请求（route 改写后的转发体不入 requestBody）。
+    let sent_body = body.to_string();
+    let (status, _, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[("Authorization", "Bearer origin-secret")],
+        &body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 502);
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/v1/messages" && r.outcome == FlowOutcome::UpstreamError,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("502 flow record");
+    assert_eq!(flow.status, 502);
+    assert_eq!(flow.decision, "route");
+    assert_eq!(
+        flow.request_body.as_deref(),
+        Some(sent_body.as_str()),
+        "失败行带完整请求正文"
+    );
+    assert!(flow.response_body.is_none());
+    assert!(flow.dev.is_none(), "默认模式不采集: {flow:?}");
+
+    // 开发模式。
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = spawn_route_to_provider(
+        Arc::clone(&sink),
+        Arc::clone(&recorder),
+        dead,
+        "sess-502-dev",
+        dev_config(true),
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+    let (status, _, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages?beta=1",
+        &[("Authorization", "Bearer origin-secret")],
+        &body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 502);
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/v1/messages" && r.outcome == FlowOutcome::UpstreamError,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("502 dev flow record");
+    assert_eq!(flow.request_body.as_deref(), Some(sent_body.as_str()));
+    let dev = flow
+        .dev
+        .as_ref()
+        .expect("dev capture on failure row: {flow:?}");
+    assert_eq!(dev.query.as_deref(), Some("beta=1"));
+    assert_eq!(
+        dev.upstream_url,
+        format!("http://127.0.0.1:{dead}/v1/messages?beta=1")
+    );
+    assert_eq!(
+        header(&dev.request_headers, "authorization"),
+        Some("Bearer or…et")
+    );
+    assert_eq!(
+        header(&dev.upstream_request_headers, "authorization"),
+        Some("Bearer sk…et")
+    );
+    assert!(dev.response_headers.is_empty(), "{dev:?}");
+    let json = serde_json::to_string(&flow).unwrap();
+    assert!(!json.contains("sk-mock-secret"), "{json}");
+    assert!(!json.contains("origin-secret"), "{json}");
+}
+
+/// WS relay 行（devMode）：握手 query 与客户端握手头、发给上游的握手头、
+/// 上游 101 应答头入记录；默认模式的 WS 行 dev 缺席。
+#[tokio::test]
+async fn dev_mode_ws_relay_row_carries_handshake_headers_and_query() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        dev_config(true),
+        BypassConfig::empty(),
+        LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..LlmTestSetup::default()
+        },
+    )
+    .await;
+    let ca_cert = eco.ca_cert_der();
+
+    let mut conn = support::ws_connect_via_mitm(
+        eco.frontend_port(),
+        eco.known_host(),
+        eco.ws_tls_port(),
+        "/backend-api/codex/responses?session_id=s-42&access_token=tok_1234567890abc",
+        &ca_cert,
+    )
+    .await;
+    conn.send(&ws::Frame {
+        fin: true,
+        opcode: ws::Opcode::Text,
+        payload: bytes::Bytes::from_static(b"hi"),
+    })
+    .await;
+    let echoed = conn
+        .recv_timeout(Duration::from_secs(5))
+        .await
+        .expect("echo");
+    assert_eq!(echoed.payload.as_ref(), b"hi");
+    conn.send(&ws::Frame::close(ws::CLOSE_NORMAL, "bye")).await;
+    let _ = conn.recv_timeout(Duration::from_secs(5)).await;
+
+    let record = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.status == 101 && r.streaming && r.dev.is_some(),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("ws dev flow record");
+    let dev = record.dev.as_ref().expect("dev capture");
+    // 非凭据参数原样；access_token 值掩码（17 字符 → 首尾各 3）。
+    assert_eq!(
+        dev.query.as_deref(),
+        Some("session_id=s-42&access_token=tok…abc")
+    );
+    assert_eq!(
+        dev.upstream_url,
+        format!(
+            "wss://{}:{}/backend-api/codex/responses?session_id=s-42&access_token=tok…abc",
+            eco.known_host(),
+            eco.ws_tls_port()
+        )
+    );
+    let expected_host = format!("{}:{}", eco.known_host(), eco.ws_tls_port());
+    assert_eq!(
+        header(&dev.request_headers, "host"),
+        Some(expected_host.as_str())
+    );
+    // sec-websocket-key 不是凭据，原样可见。
+    assert_eq!(
+        header(&dev.request_headers, "sec-websocket-key"),
+        Some("dGhlIHNhbXBsZSBub25jZQ==")
+    );
+    assert_eq!(
+        header(&dev.upstream_request_headers, "host"),
+        Some(expected_host.as_str()),
+        "发给上游的握手头"
+    );
+    // 上游 101 应答头。
+    assert!(
+        header(&dev.response_headers, "sec-websocket-accept")
+            .is_some_and(|accept| !accept.is_empty()),
+        "{:?}",
+        dev.response_headers
+    );
+    let json = serde_json::to_string(&record).unwrap();
+    assert!(!json.contains("tok_1234567890abc"), "{json}");
+
+    // 默认模式：同一链路的 WS 行 dev 缺席。
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = TestEcosystem::spawn_with_llm(
+        Arc::clone(&sink),
+        test_config(),
+        BypassConfig::empty(),
+        LlmTestSetup {
+            flow: Some(Arc::clone(&recorder)),
+            ..LlmTestSetup::default()
+        },
+    )
+    .await;
+    let ca_cert = eco.ca_cert_der();
+    let mut conn = support::ws_connect_via_mitm(
+        eco.frontend_port(),
+        eco.known_host(),
+        eco.ws_tls_port(),
+        eco.ws_codex_path(),
+        &ca_cert,
+    )
+    .await;
+    conn.send(&ws::Frame::close(ws::CLOSE_NORMAL, "bye")).await;
+    let _ = conn.recv_timeout(Duration::from_secs(5)).await;
+    let record = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.status == 101 && r.streaming,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("ws flow record");
+    assert!(record.dev.is_none(), "默认模式 WS 行无 dev: {record:?}");
+}
+
+// =====================================================================
+// 8. 大文件上传 Fast-Path、溢写临时文件与二进制响应屏蔽
+// =====================================================================
+
+#[tokio::test]
+async fn fast_path_streams_large_binary_upload_omitting_request_body_while_keeping_response_text() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let mut config = test_config();
+    // 故意把内存检查阈值设得很小，验证 multipart 上传不进内存检查且不受其限制。
+    config.upload.in_memory_inspect_bytes = 1024;
+    config.upload.max_inspect_body_bytes = 2048;
+
+    let providers = provider_registry("http://placeholder.invalid");
+    let (eco, _provider_unused) = spawn_route_eco_with_config(
+        Arc::clone(&sink),
+        Arc::clone(&recorder),
+        providers,
+        OrderedRuleStore::new(),
+        "sess-fastpath",
+        config,
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    let payload = vec![b'F'; 256 * 1024];
+    let tls = tls_connect_via_proxy(eco.frontend_port(), eco.known_host(), origin_port, &ca_cert).await;
+    let io = hyper_util::rt::TokioIo::new(tls);
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let req = hyper::Request::builder()
+        .method(hyper::Method::POST)
+        .uri(format!("https://{}:{origin_port}/v1/files", eco.known_host()))
+        .header(
+            hyper::header::CONTENT_TYPE,
+            "multipart/form-data; boundary=qioqio-boundary",
+        )
+        .body(http_body_util::Full::new(bytes::Bytes::from(payload.clone())))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let resp_bytes = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let resp_text = String::from_utf8_lossy(&resp_bytes);
+    assert!(
+        resp_text.contains(&format!("body_len={}", payload.len())),
+        "origin must receive exact full upload: {resp_text}"
+    );
+
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/v1/files",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("fast-path flow");
+    assert_eq!(flow.bytes_to_upstream, payload.len() as u64);
+    assert!(flow.request_binary_omitted, "multipart 大文件请求应跳过正文捕获");
+    assert!(flow.request_body.is_none());
+    assert!(
+        flow.response_body.as_deref().is_some_and(|s| s.contains("origin-echo")),
+        "大文件上传的文本响应仍应保留: {:?}",
+        flow.response_body
+    );
+}
+
+#[tokio::test]
+async fn spilled_llm_json_rewrites_model_adjusts_content_length_and_cleans_spool() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let spool_dir = std::env::temp_dir().join(format!(
+        "qioqio-gw-spill-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut config = test_config();
+    config.upload.in_memory_inspect_bytes = 4 * 1024;
+    config.upload.spool_dir = Some(spool_dir.clone());
+
+    let providers = provider_registry("http://placeholder.invalid");
+    let (eco, provider) = spawn_route_eco_with_config(
+        Arc::clone(&sink),
+        Arc::clone(&recorder),
+        providers,
+        route_rule(),
+        "sess-spill",
+        config,
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    let big_body = serde_json::json!({
+        "model": "claude-sonnet-4-20250514",
+        "max_tokens": 64,
+        "stream": false,
+        "messages": [{"role": "user", "content": "A".repeat(80 * 1024)}]
+    });
+    let expected_host = format!("{}:{origin_port}", eco.known_host());
+    let (status, resp_bytes, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[("Host", expected_host.as_str())],
+        &big_body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&resp_bytes));
+
+    let seen = provider.requests();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].body["model"], "mock-strong");
+    assert_eq!(
+        seen[0].body["messages"][0]["content"].as_str().unwrap().len(),
+        80 * 1024
+    );
+
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/v1/messages",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("spilled flow");
+    assert_eq!(flow.original_model, "claude-sonnet-4-20250514");
+    assert!(flow.request_modified);
+    assert!(flow.request_body_truncated, "超出默认 64KiB/侧或溢写预览上限时标记截断");
+
+    // 等待异步 feeder task 退出并确认 .spool 已被清理。
+    for _ in 0..20 {
+        let count = std::fs::read_dir(&spool_dir)
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        if count == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let leftover = std::fs::read_dir(&spool_dir)
+        .map(|rd| rd.count())
+        .unwrap_or(0);
+    assert_eq!(leftover, 0, "spool files must be cleaned up");
+    let _ = std::fs::remove_dir_all(&spool_dir);
+}
+
+#[tokio::test]
+async fn binary_download_in_dev_mode_delivers_exact_bytes_and_omits_capture() {
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+
+    let binary_payload = {
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        v.extend(vec![0x42u8; 32 * 1024]);
+        v
+    };
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let bin_port = listener.local_addr().unwrap().port();
+    let payload_for_srv = binary_payload.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let payload = payload_for_srv.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: hyper::Request<hyper::body::Incoming>| {
+                    let payload = payload.clone();
+                    async move {
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .header(hyper::header::CONTENT_TYPE, "application/octet-stream")
+                                .body(
+                                    http_body_util::Full::new(bytes::Bytes::from(payload)),
+                                )
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let eco = spawn_route_to_provider(
+        Arc::clone(&sink),
+        Arc::clone(&recorder),
+        bin_port,
+        "sess-bindl",
+        dev_config(true),
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    let body = serde_json::json!({
+        "model": "claude-sonnet-4",
+        "messages": [{"role": "user", "content": "download"}]
+    });
+    let expected_host = format!("{}:{origin_port}", eco.known_host());
+    let (status, got_bytes, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[("Host", expected_host.as_str())],
+        &body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(got_bytes, binary_payload);
+
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/v1/messages",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("binary download flow");
+    assert!(flow.response_binary_omitted, "devMode 下二进制下载也必须跳过捕获");
+    assert!(flow.response_body.is_none());
+    assert_eq!(flow.bytes_to_client, binary_payload.len() as u64);
 }
