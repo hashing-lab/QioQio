@@ -381,6 +381,8 @@ type RuntimeEvent = {
 | 方法/路径 | 请求 | 响应 | 版本/状态 |
 |---|---|---|---|
 | GET /api/settings | — | `{launchAtLogin, closeBehavior, appearance, menubarIcon, ingress: IngressState[], ports: PortsConfig, storeBodies, logRetention, redact, timeout, retries, concurrency, telemetry, httpsInspection}` | 新 |
+
+> **storeBodies（2026-11-23 用户决策修订）**：`true`（默认）时 `/api/requests`（含单条）的 `RequestLog` 附带 `requestBody`/`responseBody` 正文预览（UTF-8，64KiB/侧，截断带 `…[truncated at N bytes]` 标记；tunnel 行恒缺席）。`false` 回到纯元数据。**凭据脱敏独立于本开关**：Authorization/API Key/Cookie/内部 token 恒不落盘。
 | PATCH /api/settings | 局部；**无** `accessMode`、**无** 单一 `port` 字段 | Settings | 新 |
 
 运行参数生效语义（t-settings-wire，2026-11-23，daemon 如实实现）：

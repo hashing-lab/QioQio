@@ -34,6 +34,8 @@ pub struct TapConfig {
     /// tap 补齐）。
     pub base: FlowRecord,
     pub adapter: Option<AdapterKind>,
+    /// 响应正文捕获上限（`Some(cap)` = storeBodies 开启；None = 关闭）。
+    pub body_capture: Option<usize>,
 }
 
 /// 按响应 content-type 选择扫描器（SSE / JSON / 关闭）。
@@ -146,6 +148,9 @@ struct TapMutable {
     first_event: Option<Instant>,
     bytes: u64,
     scanner: Scanner,
+    /// 正文捕获（storeBodies）：Some((buf, truncated))；None = 关闭。
+    /// 有界：到 cap 后停止累计，只置截断标记，转发不受影响。
+    capture: Option<(Vec<u8>, bool, usize)>,
     finished: bool,
 }
 
@@ -180,6 +185,15 @@ impl TapMutable {
             } else {
                 format!("{}; {detail}", record.detail)
             };
+        }
+        if let Some((buf, truncated, cap)) = &self.capture {
+            let mut text = String::from_utf8_lossy(buf).into_owned();
+            if *truncated {
+                text.push_str(&format!("\n…[truncated at {cap} bytes]"));
+            }
+            if !text.is_empty() {
+                record.response_body = Some(text);
+            }
         }
         if let Some(sink) = self.sink.take() {
             sink.record(record);
@@ -253,6 +267,21 @@ where
                     if first_event {
                         state.first_event = Some(now);
                     }
+                    // 正文捕获：有界累计，超限只置标记（透传不受影响）。
+                    if let Some((buf, truncated, cap)) = &mut state.capture
+                        && !*truncated
+                    {
+                        let remaining = cap.saturating_sub(buf.len());
+                        if remaining == 0 {
+                            *truncated = true;
+                        } else {
+                            let take = remaining.min(data.len());
+                            buf.extend_from_slice(&data[..take]);
+                            if take < data.len() {
+                                *truncated = true;
+                            }
+                        }
+                    }
                 }
                 // 原帧原样透传（顺序与时序不变）。
                 std::task::Poll::Ready(Some(Ok(frame)))
@@ -278,6 +307,9 @@ pub fn tap_response(
     let scanner = Scanner::select(content_type, config.adapter);
     let mut base = config.base;
     base.streaming = streaming;
+    let capture = config
+        .body_capture
+        .map(|cap| (Vec::with_capacity(cap.min(8 * 1024)), false, cap));
     let state = Arc::new(Mutex::new(TapMutable {
         sink: Some(config.sink),
         base,
@@ -287,6 +319,7 @@ pub fn tap_response(
         first_event: None,
         bytes: 0,
         scanner,
+        capture,
         finished: false,
     }));
     TapBody { inner: body, state }.boxed_unsync()
@@ -390,6 +423,7 @@ mod tests {
                 sink: Arc::clone(&recorder) as Arc<dyn FlowSink>,
                 base: json_flow_record(),
                 adapter: Some(AdapterKind::AnthropicMessages),
+                body_capture: None,
             },
             Instant::now(),
             200,
@@ -434,6 +468,7 @@ mod tests {
                 sink: Arc::clone(&recorder) as Arc<dyn FlowSink>,
                 base: json_flow_record(),
                 adapter: Some(AdapterKind::AnthropicMessages),
+                body_capture: None,
             },
             Instant::now(),
             200,
@@ -463,6 +498,7 @@ mod tests {
                 sink: Arc::clone(&recorder) as Arc<dyn FlowSink>,
                 base: json_flow_record(),
                 adapter: Some(AdapterKind::OpenAiChat),
+                body_capture: None,
             },
             Instant::now(),
             200,
@@ -496,6 +532,7 @@ mod tests {
                 sink: Arc::clone(&recorder) as Arc<dyn FlowSink>,
                 base: json_flow_record(),
                 adapter: Some(AdapterKind::AnthropicMessages),
+                body_capture: None,
             },
             Instant::now(),
             200,
@@ -530,6 +567,7 @@ mod tests {
                 sink: Arc::clone(&recorder) as Arc<dyn FlowSink>,
                 base: json_flow_record(),
                 adapter: Some(AdapterKind::AnthropicMessages),
+                body_capture: None,
             },
             Instant::now(),
             200,

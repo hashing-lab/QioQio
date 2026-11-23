@@ -236,7 +236,7 @@
 | UI-API-3 (P1) | `POST /api/agents/unknown/{id}/ignore` 支持 `{"ignored": false}`；UI 按当前状态切换并提示 | tests/test_discovery_identity.py::test_unknown_ignore_endpoint_can_unignore | UI 按钮实操（#25） |
 | UI-API-4 (P1) | 新增 `FrontendLogWatcher`：frontend.jsonl 的 decision/connection.closed 配对为 `status=tunnel, strategy=passthrough` 行；`RequestStore.merge` 增量化 | tests/test_stage7_events.py::test_frontend_log_watcher_surfaces_tunnels | UI 透传筛选/抽屉（#25） |
 | UI-API-5 (P1) | USER-MANUAL 改为 config.json/`PATCH /api/config` 路径；`patchPorts` 类型补 `socksEnabled`（UI 无开关入口，如实标注） | 文档；tsc | — |
-| PRIVACY-2 (P1) | storeBodies 开关与抽屉文案诚实化：正文从不落盘，调试捕获标注「本轮未实现」 | （UI 文案项） | 验收时确认文案 |
+| PRIVACY-2 (P1) | ~~storeBodies 开关与抽屉文案诚实化~~ **已按用户决策（2026-11-23）反转**：正文默认落盘（`storeBodies` 默认 `true`，64KiB/侧截断，`requestBody`/`responseBody` 随 /api/requests 透出）；关闭即回纯元数据。**「正文永不落盘」契约移除**；凭据脱敏（Authorization/API Key/Cookie/token）保持恒不落盘。UI 抽屉渲染未做（UI 冻结边界） | gateway 集成测试 store_bodies_captures_request_and_response_previews / body_capture_disabled_* / body_capture_truncates_*；daemon control_api requestBody 断言 | 验收时确认 UI 抽屉渲染 |
 | PRIVACY-3 (P1) | launchAllowlist fail-closed：缺省默认 codex/claude；显式 `[]`=全拒；空表 403 附配置指引 | tests/test_daemon_config.py::test_launch_allowlist_defaults_fail_closed + 既有 403 用例 | — |
 | POLICY-2 (P2) | mock gateway 启发式 decide() 改为 `--route-heuristic` 显式 opt-in；产品路径直连=keep_original；route_mode 记录改 "keep"/"rule" | tests/test_gateway.py 新增 default-keep 用例；fixture 显式 opt-in 保持原断言 | — |
 | POLICY-4 (P2) | strategy 缺省按 route_mode 诚实推导（rule→route，其余 keep），不再一律伪装 canonical keep | tests/test_stage7_events.py::test_request_log_strategy_defaults_honest | — |

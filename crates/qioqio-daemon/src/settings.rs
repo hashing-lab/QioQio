@@ -87,7 +87,9 @@ impl Default for SettingsDocument {
             close_behavior: CloseBehavior::Hide,
             appearance: Appearance::System,
             menubar_icon: true,
-            store_bodies: false,
+            // 2026-11-23 用户决策：正文默认落盘（原 false = metadata-only 契约
+            // 已移除；凭据脱敏不受本开关影响）。
+            store_bodies: true,
             log_retention: 7,
             redact: true,
             timeout: 30,

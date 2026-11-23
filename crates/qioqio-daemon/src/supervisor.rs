@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use qioqio_contract::{HealthState, IngressMode, PortViolation, RuntimePhase, UpstreamSpec};
 use qioqio_core::LogLevel;
-use qioqio_gateway::config::{GatewayConfig, Limits, Timeouts, UpstreamRoute};
+use qioqio_gateway::config::{BodyCapture, GatewayConfig, Limits, Timeouts, UpstreamRoute};
 use qioqio_gateway::events::EventSink;
 use qioqio_gateway::flow::FlowSink;
 use qioqio_gateway::tls::{LeafCertAuthority, UpstreamTls};
@@ -1089,6 +1089,11 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         // 映射语义见 `derive_timeouts`。默认 30s → 与 Timeouts::default() 一致）。
         // limits 本阶段仍取默认：settings 无对应消费字段（t-settings-limits）。
         timeouts: derive_timeouts(settings.timeout),
+        // storeBodies（2026-11-23 默认 true）：正文捕获开关，64KiB/侧截断。
+        body_capture: BodyCapture {
+            enabled: settings.store_bodies,
+            ..BodyCapture::default()
+        },
     };
 
     // LLM Gateway（provider key 解析经 Keychain 抽象；测试注入 fake）。

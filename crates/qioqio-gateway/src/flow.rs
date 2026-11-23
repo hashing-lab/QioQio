@@ -1,9 +1,10 @@
-//! FlowRecord / FlowSink：供 daemon `/api/requests` 消费的请求级元数据记录。
+//! FlowRecord / FlowSink：供 daemon `/api/requests` 消费的请求级记录。
 //!
-//! 隐私边界（ARCH §10）：FlowRecord 只有连接与决策元数据（host/port/path/
-//! decision/provider/model/字节数/时序/usage 计数）——**没有**任何字段能
-//! 携带 prompt、响应正文、Authorization、Cookie、API Key 或内部 token。
-//! 日志与事件同样只写元数据。
+//! 隐私边界（2026-11-23 用户决策修订）：请求/响应**正文**默认捕获
+//! （settings `storeBodies`，64KiB/侧截断）；**凭据**（Authorization、
+//! API Key、Cookie、内部 token）独立于该开关，恒脱敏、恒不落盘。
+//! 关闭 `storeBodies` 时 FlowRecord 回到纯元数据（host/port/path/
+//! decision/provider/model/字节数/时序/usage 计数）。
 
 use std::sync::Mutex;
 
@@ -78,8 +79,16 @@ pub struct FlowRecord {
     /// token 用量（仅计数；来自真实 upstream 解析，缺席不编造）。
     pub usage: Option<Usage>,
     pub outcome: FlowOutcome,
-    /// 仅元数据的说明（绝不包含请求/响应内容或凭据）。
+    /// 仅元数据的说明（绝不包含凭据）。
     pub detail: String,
+    /// 请求正文预览（settings `storeBodies` 开启时；超限截断带标记）。
+    /// 2026-11-23 用户决策：正文默认落盘；凭据（Authorization/API Key/
+    /// Cookie/token）独立于本开关，仍恒不落盘。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<String>,
+    /// 响应正文预览（累计流式分片；超限截断带标记）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body: Option<String>,
 }
 
 impl Default for FlowRecord {
@@ -117,6 +126,8 @@ impl Default for FlowRecord {
             usage: None,
             outcome: FlowOutcome::Completed,
             detail: String::new(),
+            request_body: None,
+            response_body: None,
         }
     }
 }

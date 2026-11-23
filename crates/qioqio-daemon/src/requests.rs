@@ -376,6 +376,17 @@ pub fn flow_to_request_log(record: &FlowRecord) -> RequestLog {
         error,
         fallback: record.fallback.clone(),
         request_modified: record.request_modified,
+        // 正文预览（storeBodies）：tunnel 行无 HTTP 语义，恒缺席。
+        request_body: if is_tunnel {
+            None
+        } else {
+            record.request_body.clone()
+        },
+        response_body: if is_tunnel {
+            None
+        } else {
+            record.response_body.clone()
+        },
     }
 }
 
@@ -431,6 +442,8 @@ mod tests {
             usage: Some(Usage::counts(25, 17, 10, UsageQuality::Upstream)),
             outcome: FlowOutcome::Completed,
             detail: String::new(),
+            request_body: None,
+            response_body: None,
         }
     }
 

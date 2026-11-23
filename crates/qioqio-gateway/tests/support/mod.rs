@@ -24,6 +24,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
 
+use qioqio_gateway::config::BodyCapture;
 use qioqio_gateway::events::CaptureSink;
 use qioqio_gateway::flow::{FlowRecorder, FlowSink};
 use qioqio_gateway::tls::{LeafCertAuthority, UpstreamTls};
@@ -56,6 +57,8 @@ pub fn test_config() -> GatewayConfig {
             upstream_connect: Duration::from_secs(5),
             mitm_handshake: Duration::from_secs(10),
         },
+        // 与生产默认一致（storeBodies=true）；关闭捕获的用例显式覆盖。
+        body_capture: BodyCapture::default(),
     }
 }
 

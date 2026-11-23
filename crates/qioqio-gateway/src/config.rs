@@ -88,6 +88,29 @@ impl Default for Limits {
     }
 }
 
+/// 正文捕获默认截断上限（每侧；超过即截断并带标记，转发不受影响）。
+pub const DEFAULT_BODY_CAPTURE_BYTES: usize = 64 * 1024;
+
+/// 请求/响应正文捕获（settings `storeBodies`；2026-11-23 起默认开启，
+/// 用户决策移除「正文永不落盘」契约）。
+///
+/// 边界：只捕获 LLM 对话正文；凭据脱敏（Authorization/API Key/Cookie/
+/// 内部 token）独立于本开关，恒不落盘。
+#[derive(Debug, Clone)]
+pub struct BodyCapture {
+    pub enabled: bool,
+    pub max_bytes: usize,
+}
+
+impl Default for BodyCapture {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_bytes: DEFAULT_BODY_CAPTURE_BYTES,
+        }
+    }
+}
+
 /// 网关配置（Frontend + 内部 MITM 共享一份）。
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
@@ -111,6 +134,8 @@ pub struct GatewayConfig {
     pub limits: Limits,
     /// 超时窗口。
     pub timeouts: Timeouts,
+    /// 正文捕获（settings `storeBodies`；默认开，64KiB/侧截断）。
+    pub body_capture: BodyCapture,
 }
 
 impl GatewayConfig {
@@ -182,6 +207,7 @@ mod tests {
             ingress_mode: IngressMode::SystemProxy,
             limits: Limits::default(),
             timeouts: Timeouts::default(),
+            body_capture: BodyCapture::default(),
         }
     }
 

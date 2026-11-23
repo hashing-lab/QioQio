@@ -789,6 +789,19 @@ async fn spawn_route_eco(
     rules: OrderedRuleStore,
     session: &str,
 ) -> (TestEcosystem, support::MockProvider) {
+    spawn_route_eco_with_config(sink, recorder, providers, rules, session, test_config()).await
+}
+
+/// 同 [`spawn_route_eco`]，但允许自定义 GatewayConfig（body_capture 用例）。
+#[allow(clippy::too_many_arguments)]
+async fn spawn_route_eco_with_config(
+    sink: Arc<CaptureSink>,
+    recorder: Arc<FlowRecorder>,
+    providers: ProviderRegistry,
+    rules: OrderedRuleStore,
+    session: &str,
+    config: qioqio_gateway::config::GatewayConfig,
+) -> (TestEcosystem, support::MockProvider) {
     let provider = support::spawn_mock_provider().await;
     let providers = {
         // 把 mock provider 的 base_url 指到本机 mock origin。
@@ -809,7 +822,7 @@ async fn spawn_route_eco(
     };
     let eco = TestEcosystem::spawn_with_llm(
         sink,
-        test_config(),
+        config,
         BypassConfig::empty(),
         LlmTestSetup {
             llm: Some(gateway_with_key()),
@@ -1320,4 +1333,153 @@ async fn llm_unsupported_adapter_identified_but_never_rewritten() {
     let err = adapter_kind_or_error("gemini").unwrap_err();
     assert!(err.to_string().contains("no gateway adapter"));
     let _ = RuleAction::Keep;
+}
+
+// =====================================================================
+// 6. storeBodies 正文捕获（2026-11-23 用户决策：默认开启；凭据仍恒脱敏）
+// =====================================================================
+
+#[tokio::test]
+async fn store_bodies_captures_request_and_response_previews() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let providers = provider_registry("http://placeholder.invalid");
+    let (eco, _provider_unused) = spawn_route_eco(
+        Arc::clone(&sink),
+        Arc::clone(&recorder),
+        providers,
+        OrderedRuleStore::new(),
+        "sess-bodies",
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    let body: serde_json::Value = serde_json::from_str(ANTHROPIC_BODY).unwrap();
+    let (status, response_bytes, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[("Authorization", "Bearer origin-secret")],
+        &body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response_bytes));
+
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/v1/messages",
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("keep flow record");
+    let request_body = flow.request_body.as_deref().expect("request body captured");
+    assert!(
+        request_body.contains("claude-sonnet-4"),
+        "prompt 正文可见: {request_body}"
+    );
+    assert!(request_body.contains("\"hi\""));
+    let response_body = flow
+        .response_body
+        .as_deref()
+        .expect("response body captured");
+    assert_eq!(
+        response_body,
+        String::from_utf8_lossy(&response_bytes),
+        "响应预览与客户端收到的正文一致"
+    );
+}
+
+#[tokio::test]
+async fn body_capture_disabled_keeps_records_metadata_only() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let providers = provider_registry("http://placeholder.invalid");
+    let mut config = test_config();
+    config.body_capture.enabled = false;
+    let (eco, _provider_unused) = spawn_route_eco_with_config(
+        Arc::clone(&sink),
+        Arc::clone(&recorder),
+        providers,
+        OrderedRuleStore::new(),
+        "sess-nobody",
+        config,
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    let body: serde_json::Value = serde_json::from_str(ANTHROPIC_BODY).unwrap();
+    let (status, _, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[("Authorization", "Bearer origin-secret")],
+        &body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/v1/messages",
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("keep flow record");
+    assert!(flow.request_body.is_none(), "关闭捕获不得出现请求正文");
+    assert!(flow.response_body.is_none(), "关闭捕获不得出现响应正文");
+}
+
+#[tokio::test]
+async fn body_capture_truncates_at_cap_with_marker() {
+    let sink = Arc::new(CaptureSink::default());
+    let recorder = Arc::new(FlowRecorder::new());
+    let providers = provider_registry("http://placeholder.invalid");
+    let mut config = test_config();
+    config.body_capture.max_bytes = 16;
+    let (eco, _provider_unused) = spawn_route_eco_with_config(
+        Arc::clone(&sink),
+        Arc::clone(&recorder),
+        providers,
+        OrderedRuleStore::new(),
+        "sess-trunc",
+        config,
+    )
+    .await;
+    let origin_port = target_port_of(&eco, "origin_tls");
+    let ca_cert = eco.ca_cert_der();
+
+    let body: serde_json::Value = serde_json::from_str(ANTHROPIC_BODY).unwrap();
+    let (status, _, _) = support::https_post(
+        eco.frontend_port(),
+        eco.known_host(),
+        origin_port,
+        "/v1/messages",
+        &[("Authorization", "Bearer origin-secret")],
+        &body,
+        &ca_cert,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let flow = wait_for_flow(
+        recorder.as_ref(),
+        |r| r.path == "/v1/messages",
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("keep flow record");
+    let request_body = flow
+        .request_body
+        .as_deref()
+        .expect("truncated preview present");
+    assert!(
+        request_body.contains("\n…[truncated at 16 bytes]"),
+        "截断标记: {request_body}"
+    );
 }

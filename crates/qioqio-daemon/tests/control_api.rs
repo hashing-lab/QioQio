@@ -1206,6 +1206,8 @@ async fn requests_usage_providers_and_policy_shapes() {
         )),
         outcome: qioqio_gateway::flow::FlowOutcome::Completed,
         detail: String::new(),
+        request_body: Some("{\"prompt\":\"hi\"}".into()),
+        response_body: None,
     };
     qioqio_gateway::flow::FlowSink::record(&bridge, record);
 
@@ -1235,6 +1237,9 @@ async fn requests_usage_providers_and_policy_shapes() {
     assert_eq!(log["trace"].as_array().unwrap().len(), 1);
     assert_eq!(log["trace"][0]["ruleId"], "rule-it");
     assert_eq!(log["trace"][0]["matched"], true);
+    // storeBodies（2026-11-23 默认开）：正文预览随 /api/requests 透出。
+    assert_eq!(log["requestBody"], "{\"prompt\":\"hi\"}");
+    assert!(log.get("responseBody").is_none(), "未捕获侧缺席而非 null");
     let request_id = log["id"].as_str().unwrap().to_string();
     // 单条 + 404。
     let response = http_request(

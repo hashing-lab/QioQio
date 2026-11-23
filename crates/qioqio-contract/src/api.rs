@@ -815,10 +815,18 @@ pub struct RequestLog {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<FallbackInfo>,
     pub request_modified: bool,
+    /// 请求正文预览（settings `storeBodies` 开启时出现；64KiB/侧截断带
+    /// 标记。2026-11-23 用户决策默认开启；凭据仍恒脱敏不落盘）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<String>,
+    /// 响应正文预览（同上；流式为分片累计）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body: Option<String>,
 }
 
-/// 连接级 flow 记录（仅元数据：tunnel/raw 透传也如实留痕；契约 §1.12 evidence
-/// 的 "flow id" 指向这类记录）。不含任何请求/响应正文。
+/// 连接级 flow 记录（元数据：tunnel/raw 透传也如实留痕；契约 §1.12 evidence
+/// 的 "flow id" 指向这类记录）。请求/响应正文只在 storeBodies 开启时出现在
+/// RequestLog（本类型不含正文）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlowRecord {

@@ -948,7 +948,8 @@ impl OriginService {
 /// 有界收集 body → adapter/original_model 解析 → request 决策（带模型）
 /// → route 计划（提交前一次性完成；unsupported adapter 显式 501）→
 /// 改写/重定向 provider → 提交上游（此后绝不重试）→ 响应 tap
-/// （TTFT/usage 采集，透传保序保时）→ FlowRecord（metadata-only）。
+/// （TTFT/usage 采集，透传保序保时）→ FlowRecord（元数据 + storeBodies
+/// 开启时的正文预览；凭据恒脱敏）。
 #[allow(clippy::too_many_arguments)]
 async fn forward_http_request(
     config: &Arc<GatewayConfig>,
@@ -975,6 +976,12 @@ async fn forward_http_request(
                 return text_response(err.status(), &err.detail(), true);
             }
         };
+    // 1b. 请求正文预览（storeBodies；截断带标记）。
+    let request_body_preview = if config.body_capture.enabled && !body_bytes.is_empty() {
+        Some(body_preview(&body_bytes, config.body_capture.max_bytes))
+    } else {
+        None
+    };
 
     // 2. adapter 与 original_model（JSON 解析失败 → 原样转发，不猜）。
     let endpoint_match =
@@ -1149,6 +1156,7 @@ async fn forward_http_request(
             adapter_name,
             out_body.len() as u64,
         );
+        base.request_body = request_body_preview;
         base.provider = provider;
         base.model_source = model_source;
         base.request_modified = request_modified || decision.request_modified;
@@ -1160,6 +1168,11 @@ async fn forward_http_request(
                 sink: Arc::clone(flow),
                 base,
                 adapter,
+                body_capture: if config.body_capture.enabled {
+                    Some(config.body_capture.max_bytes)
+                } else {
+                    None
+                },
             },
             started,
             status,
@@ -1174,6 +1187,16 @@ async fn forward_http_request(
         sanitize_response_headers(out.headers_mut());
         out
     }
+}
+
+/// 正文预览（UTF-8 有损转换；超限截断带标记，与 tap 响应侧同格式）。
+fn body_preview(bytes: &[u8], cap: usize) -> String {
+    if bytes.len() <= cap {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut text = String::from_utf8_lossy(&bytes[..cap]).into_owned();
+    text.push_str(&format!("\n…[truncated at {cap} bytes]"));
+    text
 }
 
 /// FlowRecord 预填（时序/usage/status 由 tap 补齐）。
