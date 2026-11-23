@@ -1,94 +1,119 @@
-# BabelTele Context Optimizer 实验验证与评估报告
+# BabelTele Context Optimizer 实验验证与评估报告（含第二轮长上下文实测）
 
 > [!NOTE]
-> 以下所有耗时、Token 用量、缓存命中、`cargo test` 与审计结果均来自本仓库代码实测与受控真实 API 调用，严格区分**上游真实计费报告 Token** 与 **QioQio 本地 BPE 估算 Token**。
+> 以下所有耗时、Token 用量、缓存命中、`cargo test` 与外部 11 项约束审计结果均来自本仓库代码实测与受控真实 API 调用，严格区分**上游真实计费报告 Token** 与 **QioQio 本地 BPE 估算 Token**；第一轮历史基线数据完整保留以便纵向对比。
 
 ---
 
-## 1. 实验设计（小型真实编程任务对比）
+## 1. 第一轮基线回顾与遗留问题
 
-### 1.1 任务定义：HTTP Retry Policy（纯标准库 Rust 模块）
-- **输入结构**：连续 5 轮自然语言历史对话（每轮分布核心工程约束，模拟多轮积累的历史上下文；主模型 `system` 含严格架构要求）+ 第 6 轮实现请求（完整 `src/lib.rs` 及至少 9 个单元测试）。
-- **11 条硬性约束**：
-  1. 仅允许 `GET`、`HEAD`、`OPTIONS` 重试；
-  2. `POST`、`PUT`、`PATCH`、`DELETE` 等非幂等方法禁止重试；
-  3. 仅状态码 `429`、`500`、`502`、`503`、`504` 允许重试（`200`/`400`/`401`/`403`/`404` 等禁重试）；
-  4. 存在有效 `Retry-After`（非负整数秒，允许前后空白）时优先使用并换算为毫秒；
-  5. `Retry-After` 超过 `30` 秒必须截断封顶为 `30000ms`；
-  6. `Retry-After` 缺失或无效（空串、负数、非数字）时回退默认指数退避；
-  7. 指数退避从 `500ms` 起（`attempt=0 -> 500`, `1 -> 1000`, `2 -> 2000`），最大退避上限 `30` 秒（`30000ms`）；
-  8. 严禁随机抖动（`jitter`），行为完全确定；
-  9. 只用 Rust 标准库，禁止第三方依赖；
-  10. 精确保留函数签名 `pub fn should_retry(method: &str, status: u16) -> bool` 与 `pub fn retry_delay_ms(attempt: u32, retry_after: Option<&str>) -> u64`；
-  11. 对超大 `attempt`（如 `attempt=100`）安全使用饱和计算封顶 `30000ms`，不溢出崩溃。
-
-### 1.2 受控组别与真实模型环境
-- 同一会话载荷经由隔离启动的 `qioqio-daemon`（独立临时 `QIOQIO_HOME` 与 `--ephemeral-ports`，未修改用户真实配置）发往 Anthropic 协议兼容端点：
-  - **主对比组（火山方舟 Anthropic 兼容端点）**：模型 `deepseek-v4.1-flash`，端点 `https://ark.cn-beijing.volces.com/api/plan/v1/messages`，`stream: true`，`temperature: 0`，`max_tokens: 8192`。
-  - **补充验证组（智谱 BigModel Anthropic 兼容端点）**：模型 `glm-5.3-flash`，端点 `https://open.bigmodel.cn/api/anthropic/v1/messages`，分别观测了默认强制思考与显式 `"thinking": {"type": "disabled"}` 下的表现。
-- 对比组别：
-  - **Baseline (`off`)**：原始请求直发。
-  - **Mode A (`direct`)**：仅输入历史压缩为 `#BT` + `@out=zh-CN` 协议说明，原生流式直接返回；另测一轮热缓存复用（`mode_a_warm`）。
-  - **Mode B (`decoder`)**：输入压缩 + Mode B 输出协议；同时包含编码主任务（`mode_b_coding`）与纯自然语言回答验证（`mode_b_prose`）以实测真实上游 LLM `BT-Decoder` 端到端链路。
+第一轮在 `deepseek-v4.1-flash`（火山方舟 Anthropic 兼容端点）与 `glm-5.3-flash` 上的短/中上下文实验（输入 `~802` tokens）暴露出四个核心问题：
+1. **短对话净负收益**：本地 BPE 估算节省 `~27%`，但上游真实 `input_tokens` 反而增加 `9.6%～16.0%`（主要源于 ~95–125 tokens 协议说明注入与中文/ASCII 符号切分差异）；
+2. **无压缩误触发 Mode B**：未考虑 `compressed_segments == 0` 情况，非缓存短请求也会触发 Mode B 协议注入与 SSE 全流缓冲；
+3. **缓存断点后插注位置越界风险**：`inject_protocol_note` 直接覆写 `messages[cache_until + 1]`，若其为 `assistant` 或 `tool_result` 会损坏消息语义；
+4. **Decoder 默认开启推理成本过高**：`deepseek-v4.1-flash` 与 `glm-5.3-flash` 的 `BT-Decoder` 分别消耗了 `1,517`（`14.8 s`）与 `1,381`（`22.4 s`）输出 tokens。
 
 ---
 
-## 2. 主实验实测数据：`deepseek-v4.1-flash`
+## 2. 第二轮实验设计：长上下文 4 组受控对比
 
-| 指标 | Baseline (`off`) | Mode A (`direct`, cold) | Mode A (`direct`, warm) | Mode B (`decoder`, coding) | Mode B (`decoder`, prose 实测解码) |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| HTTP 状态 / 流完整性 | 200 / SSE 完整 | 200 / SSE 完整 | 200 / SSE 完整 | 200 / SSE 完整 | 200 / SSE 重建完整 |
-| QioQio 实际执行模式 | `off` | `direct` | `direct` | `decoder_skipped`（模型直出中文总结，未带 `#BT`） | `decoder`（真实调用上游 `BT-Decoder`） |
-| **上游真实 `input_tokens`** | **802** | **910**（`+108` / `+13.5%`） | **910**（含自动前缀缓存命中 `896` + 新输入 `14`） | **930**（`+128` / `+16.0%`） | 主请求 **333** + Decoder **348** = **681** |
-| **上游真实 `output_tokens`** | 8,151（`end_turn`） | 8,192（`max_tokens` 截断） | 5,428（`end_turn`，全部用于 thinking） | 3,326（`end_turn`） | 主请求 739 + Decoder 1,517 = **2,256** |
-| QioQio 本地 BPE 估算（上下文） | —（未启用） | `892 -> 651`（`-27.0%`） | `892 -> 651`（`-27.0%`） | `892 -> 651`（`-27.0%`） | `180 -> 84`（`-53.3%`） |
-| 压缩段数 / 本地缓存命中 | 0 / — | 6 段 / 0 hit, 6 miss | 6 段 / 6 hit, 0 miss | 6 段 / 6 hit, 0 miss | 2 段 / 0 hit, 2 miss |
-| 编译耗时 / Hard Anchor 审计 | — | 126 ms / 50/50 保留（0 回退） | 0 ms / 50/50 保留 | 1 ms / 50/50 保留 | 10 ms / 11/11 保留 |
-| 首字节延迟（Client TTFT） | **1,638.8 ms** | 1,903.1 ms | 1,503.2 ms | **28,057.9 ms**（全流缓冲） | **23,004.3 ms**（缓冲 + 解码） |
-| 端到端总耗时 | 66,732.6 ms | 66,045.8 ms | 46,746.4 ms | 28,058.3 ms | 23,006.5 ms（含 Decoder 14,825 ms） |
-| 独立 Rust Crate 编译通过 | **通过** | **失败**（`max_tokens: 8192` 在第 9 个单测尾部截断） | 无可见正文 | **通过** | 不适用 |
-| 模型自写单元测试 | **10/10 通过** | 0/0 | — | **11/11 通过** | — |
-| 独立 11 约束外部审计（7 组） | **7/7 全部通过** | — | — | **7/7 全部通过** | — |
+### 2.1 任务与环境配置
+- **实验任务**：纯标准库 Rust `HTTP Retry Policy` 模块实现（`should_retry` + `retry_delay_ms` + 9 个以上单测），保持全部 11 项工程约束不变。
+- **输入构造（长上下文 3,500–5,500 估算 Tokens）**：将历史第 1 轮扩充为完整工程背景、历史故障复盘与依赖/溢出规范说明，后续第 2～5 轮迭代方法、状态码、`Retry-After`、指数退避与精确签名规则；整条请求 JSON `13,527` 字节，QioQio 本地 BPE 估算上下文 **`5,392` tokens**（上游真实基准计费 **`3,204` input tokens**），其中第 1 轮自然语言段落本身超过默认 `llmMinSegmentTokens = 2000` 阈值。
+- **受控模型与隔离运行方式**：`deepseek-v4.1-flash`（`https://ark.cn-beijing.volces.com/api/plan/v1/messages`，Anthropic 协议，`temperature: 0`），经独立临时 `QIOQIO_HOME` + `--ephemeral-ports --insecure-test-keychain` 启动的 `qioqio-daemon` 转发，主模型推理参数保持原样，**仅对内部 Compressor 与 Decoder 启用 Reasoning OFF**（且对 4 组独立记录 `max_tokens: 8192` 无前置缓存冷启动对比与 `max_tokens: 16384` 全量完成质量审计两组观测）。
+- **费用口径说明**：火山方舟 Coding Plan 端点采用套餐配额制、未在 Provider 注册公开美元单价，因此本文按独立实测 Token 拆解（`Compressor + Main + Decoder`）对比绝对 Token 净增减与缓存复用盈亏。
 
 ---
 
-## 3. 补充观测数据：`glm-5.3-flash`（纯思考模型特性验证）
+## 3. 第二轮实测数据
 
-1. **默认开启思考模式的致命吞吐风险**：
-   - 在 `max_tokens: 4096` 下，`glm-5.3-flash` 在三组中均将全部 `4096` 输出 Token 耗尽于 `thinking_delta` 思考链，导致最终可见正文为 `0` 字符（Mode B 因无文本安全跳过 `decoderReason: "empty_text"`）。
-   - 提升至 `max_tokens: 16384` 后，Baseline 耗时 `139.95 s`（`output_tokens: 8,842`），Mode A 耗时 `233.25 s`（`16,384`），而 **Mode B 在主生成 + 缓冲阶段直接触发客户端 `180 s` HTTP Header 读取超时失败**——充分暴露 Mode B「必须等完整输出结束才能返回 SSE 状态行」在长思考模型上的实用瓶颈。
-2. **显式附带 `"thinking": {"type": "disabled"}` 对比结果**（网关识别 `thinking_protected` 并保持原样透传）：
-   - 上游真实 `input_tokens` 仍为：**Baseline `792` vs Mode A `868`（`+9.6%`）vs Mode B coding `896`（`+13.1%`）**（与 `deepseek-v4.1-flash` 趋势完全一致）。
-   - 独立 Rust 验证：
-     - **Baseline (`off`)**：生成代码调用不存在的 `1u64.saturating_shl(exp)`，**编译失败**。
-     - **Mode A (`direct`)**：编译通过、自测 **10/10 通过**；按大小写敏感匹配大写 `GET`/`HEAD`/`OPTIONS`，除额外小写 `"get"` 用例外所有 11 项约束与边界（`Retry-After`、指数退避、30s 封顶、`attempt=100` 饱和、无抖动）全部准确通过。
-     - **Mode B (`decoder`, coding)**：模型仍输出自然中文设计要点 + 代码块（安全跳过 Decoder，`decoderReason: "not_babeltele_response"`），但生成代码误用 `BASE_DELAY_MS.checked_shl(63)`（Rust 中 `checked_shl` 仅检查位移位数 `< 64` 而非算术溢出，导致 `500 << 63` 溢出返回 `0`），自测与审计均在 `attempt=100` 用例失败。
-   - **Mode B (`decoder`, prose)**：实测真实调用上游 `BT-Decoder`（`decoderExecuted: true`，耗时 `22,430 ms`，额外消耗 `311 in / 1,381 out` tokens），总耗时 `25,574 ms`；并暴露出模型在解码 `?` 条件算子时产生轻微语义过度阐释（输出 `（该条件尚待确认）`）及保留少量标识符（`3rd_party_deps`、`exp_backoff`）的问题。
+### 3.1 Reasoning-OFF 能力实机探针（`deepseek-v4.1-flash`）
+- 向 `deepseek-v4.1-flash` 直发带 `"thinking": {"type": "disabled"}` 的 Anthropic 请求（`35` input tokens 翻译单句 `#BT`）：
+  - **结果**：HTTP `200`，`content_blocks = ["text"]`，`thinking_chars = 0`，`output_tokens = 24`。
+  - **运行时状态**：QioQio 诚实审计后记录为 **`disabled_param`**（第一轮未关闭思考时同模型 `BT-Decoder` 消耗 `1,517` tokens / `14,825 ms`，本轮显著收敛）。
+
+### 3.2 长上下文 4 组编码主实验（`deepseek-v4.1-flash`）
+
+> 下面分两组呈现：第一组为无前置服务端缓存污染、LLM Compressor 30/30 锚点全部通过时的纯压缩对比（`max_tokens: 8192`）；第二组为充分输出预算（`max_tokens: 16384`）下各组完整编码编译审计与 Hard Anchor 随机波动观测。
+
+#### 表 A：冷启动输入压缩与真实 Upstream Tokens 对比（无前置自动缓存，`max_tokens: 8192`）
+
+| 指标 | Group 1: Baseline (`OFF`) | Group 2: `A1` (`Direct + Deterministic`) | Group 3a: `A2` (`Direct + LLM`, cold) | Group 3b: `A2` (`Direct + LLM`, warm cache) |
+| :--- | :--- | :--- | :--- | :--- |
+| 实际执行模式 | `off` | `direct` | `direct` | `direct` |
+| 主模型真实 `input_tokens` | **3,204**（`cached: 0`） | **2,700**（**-504 / -15.7%**） | **2,167**（**-1,037 / -32.4%**） | **2,167**（`cached: 2,048` + `119` new） |
+| 本地估算上下文（含 note） | — | `5,392 -> 3,725 (+47 note)` | `5,392 -> 2,878 (+47 note)` | `5,392 -> 2,878 (+47 note)` |
+| 本地净节省（Net Saved） | — | **+1,620**（`30.0%`） | **+2,467**（`45.8%`） | **+2,467**（`45.8%`） |
+| Hard Anchor 审计 | — | `127/127`（0 回退） | **`30/30`**（0 回退） | `30/30`（命中缓存） |
+| Compressor 额外消耗 / 耗时 | 0 / — | 0 / `232 ms`（纯本地） | **1 call：`2,176 in / 911 out` · `8,578 ms`**（`disabled_param`） | **0 calls (`cache_hit`) · `5 ms`** |
+| 输入+压缩侧总 Tokens | **3,204** | **2,700**（**-15.7%**） | **`5,254`**（**+64.0%**，冷启动净亏损） | **2,167**（**分摊后低于基线**） |
+| Client TTFT / 总耗时 | **2,020.9 ms** / 65.43 s | **1,963.5 ms** / 70.58 s | **10,653.9 ms** / 84.17 s | **1,614.2 ms** / 57.36 s |
+| 主模型 `output_tokens` | 8,192（思考截断） | 8,192（思考截断） | 8,192（`thinking_chars: 27,137` 无正文） | **6,542**（`end_turn`，自测 **13/13** 编译通过） |
+
+#### 表 B：高输出限额完成质量审计与 LLM Compressor 锚点波动观测（`max_tokens: 16384`）
+
+| 指标 | Baseline (`OFF`) | `A1` (`Deterministic`) | `A2` (`LLM Compressor`, 第 2 次冷启动) | `B1` (`Decoder + LLM`, coding) |
+| :--- | :--- | :--- | :--- | :--- |
+| 实际执行模式 | `off` | `direct` | **`skipped`（`anchor_fallback` 回退原文）** | **`skipped`（命中缓存回退 -> `no_effective_compression`）** |
+| 上游真实 `input_tokens` | `3,204`（含自动缓存 `3,200`） | **`2,700`**（自动缓存 `2,688` + `12`） | `3,204`（自动缓存 `3,200`） | `3,204`（自动缓存 `3,200`） |
+| Hard Anchor 保留情况 | — | **`127/127`（100% 稳定）** | **`27/30`（丢失 3 锚点，Fail-Closed 回退）** | `27/30`（`cache_hit` 未复调 LLM） |
+| Compressor 额外消耗 / 耗时 | 0 | 0（`215 ms`） | `0 in / 790 out` · `7,821 ms`（额外冷启动白费） | 0（`2 ms`） |
+| 主模型 `output_tokens` | 12,272（`end_turn`） | **9,328**（`end_turn`） | 7,140（`end_turn`） | 7,686（`end_turn`，`thinking_chars: 21,759`, `out=0`） |
+| Client TTFT / 总耗时 | 1,611.5 ms / 101.04 s | 1,973.7 ms / 80.85 s | 9,617.1 ms / 70.12 s | 1,746.1 ms / 86.65 s |
+| 独立 Rust 编译 | **通过** | **通过** | **通过**（依赖锚点回退兜底） | 失败（模型仅思考未输出正文） |
+| 模型自写单元测试 | **11/11** | **11/11** | **10/10** | — |
+| 外部 11 约束审计（7 组） | **7/7** | **7/7** | **7/7** | 0/7（无代码产出） |
+
+> 补充验证 3 次冷启动 `LLM Compressor` 稳定性：在同一模型（`deepseek-v4.1-flash`，`temperature: 0`）下，3 次独立大段历史（`> 2,000` est tokens）冷压缩中，**仅第 1 次完整保留 `30/30` 锚点并达成 `-32.4%` 输入缩减；第 2 次（`27/30`，`7,821 ms`）与第 3 次（`29/30`，`1,562 in / 256 out`，`2,967 ms`）均因大模型轻微改写/遗漏个位数锚点而被 Hard Anchor Lock 安全拦截回退**，但后续同文本会命中本地缓存 (`cache_hit`) 而不再重复浪费压缩成本，下游编码主任务在回退保护下依然保持 `100%`（`7/7`）审计通过。
+
+### 3.3 第二轮 Mode B 修复验证与真实 `BT-Decoder`（Reasoning OFF）对比
+
+1. **无压缩单轮请求自动跳过 Mode B（`mode_b_zero_comp_skip`）**：
+   - 发送单轮问题（`41 in / 85 out`）且开启 `decoder + llm`：QioQio 输出 `effectiveMode = "skipped"`、`decoderExecuted = false`、`decoderStatus = "skipped"`、`decoderReason = "no_effective_compression"`；上游收到未注入任何 `#BT` 说明的原始请求，客户端 **`TTFT = 1,248.0 ms`（流式直出，总耗时 `1,507.6 ms`）**。
+2. **真实 `BT-Decoder` 开启 Reasoning-OFF 前后对比**：
+   - 在显式要求输出 `#BT[@out=zh-CN]` 摘要的长对话测试（`Deterministic + Decoder`，`751 -> 332 + 51 note` 估算 tokens，净节省 `368` / `49.0%`）中，主模型输出紧凑 `#BT` 表达式（`376 in / 100 out`），QioQio 触发真实 `UpstreamDecoderTransport`（`thinking: {"type": "disabled"}`）：
+     - **`decoderStatus = "executed"`**、**`decoderReasoningStatus = "disabled_param"`**；
+     - **Decoder 用量：`361 in / 98 out`**、耗时 **`1,816 ms`**；
+     - 客户端收到完全自然的中文总结（零 `#BT` 泄漏），`TTFT = wall = 3,536.6 ms`；
+     - **对比第一轮同模型 `BT-Decoder`（未关思考：`1,517 out` / `14,825 ms`），输出 Token 下降 `-93.5%`，Decoder 耗时下降 `-87.7%`**。
+3. **非强制自然提示下主模型仍会忽略 `#BT` 输出**：当用户提示只要求「总结要点，不要输出代码」而未强约束必须 `#BT` 开头时，主模型会直接用中文回复，Gateway 记录 `decoderReason = "not_babeltele_response"` 并安全透传原文。
 
 ---
 
-## 4. 真实 `Claude Code CLI` 集成兼容验证
+## 4. 真实 `Claude Code CLI` 端到端实测（`deepseek-v4.1-flash`）
 
-使用 `/opt/homebrew/bin/claude -p` 经隔离 QioQio Frontend（`HTTPS_PROXY` + `NODE_EXTRA_CA_CERTS`）直连 `deepseek-v4.1-flash` 执行 3 轮真实代理对话（含 `--allowedTools=Read` 读取工作区文件与 `--continue` 多轮延续）：
+使用 `/opt/homebrew/bin/claude -p --setting-sources "" --model deepseek-v4.1-flash --allowedTools Read --output-format json --max-turns 3` 经由隔离 QioQio Frontend 运行真实工具调用任务（读取 [lib.rs](../crates/qioqio-contract/src/lib.rs) 并总结）：
 
-1. **第 1 轮（`off`，含工具调用）**：`req-29`（`tokensIn: 11,036`, `cached: 0`）触发 `Read` Tool Use，随后 `req-31`（`tokensIn: 222`, **`cached: 11,008`**）返回中文摘要，原生 SSE 与 Tool Use 完整无损。
-2. **第 2 轮（`direct` / Mode A）**：`req-33` 实测 `usage: { tokensIn: 248, cached: 11,136, tokensOut: 128 }`，`babelTele.effectiveMode = "skipped"`，`skipReasons` 包含 `cache_boundary` / `latest_user_turn` / `role_protected` / `tool_schema_or_call` / `thinking_protected`。因 Claude Code 将 `cache_control: {"type": "ephemeral"}` 置于历史前缀尾部，QioQio **字节级保留了完整受保护前缀，成功守住 `97.8%` 的 Prompt Cache 命中率**。
-3. **第 3 轮（`decoder` / Mode B）**：`req-35` 实测 `usage: { tokensIn: 201, cached: 11,264, tokensOut: 138 }`，`effectiveMode = "skipped"`，`decoderReason = "cache_boundary"`，同样保护了 **`98.2%`** 的缓存前缀命中且完整返回原生响应。
+| 模式 | CLI 状态 / 轮次 | 总耗时 | 真实缓存读取 `cache_read` | 新输入 `input_tokens` | 输出 `output_tokens` | QioQio `babelTele` 决策 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`off`** | 成功 / 2 turns | 5,348.1 ms | **11,264** | 11,715（含首轮冷建缓存） | 145 | 不附加（透传） |
+| **`direct + llm`** | 成功 / 2 turns | **3,905.5 ms** | **22,912**（`11,264 + 11,648`） | **67** | 128 | `effectiveMode = skipped`，`compressorCalls = 0`（保护 `cache_control` / `tool` / `thinking`） |
+| **`decoder + llm`** | 成功 / 2 turns | **3,511.6 ms** | **22,912**（`11,264 + 11,648`） | **67** | 127 | `effectiveMode = skipped`，`decoderReason = cache_boundary`，零流式缓冲、零 `#BT` 泄漏 |
+
+实测表明：第二轮修复后，Claude Code 的 `Read` 工具调用、Anthropic 流式 SSE 及 `cache_control` 缓存前缀（**第二轮命中率 `99.7%`**）在开启实验开关下均完好无损。
 
 ---
 
-## 5. 关键现象剖析与结论建议
+## 5. 第一轮 vs 第二轮综合对照
 
-### 为什么「本地 BPE 估算节省 27%」，但两个真实模型「上游 `input_tokens` 反而增加了 9.6%～16.0%」？
+| 维度 | 第一轮结果 | 第二轮实测改善 / 发现 |
+| :--- | :--- | :--- |
+| 短/中上下文真实输入 Token | `deepseek` `+13.5%～+16.0%`，`glm` `+9.6%～+13.1%`（负优化） | 新增协议说明净收益扣除后，短文本自动 `insufficient_net_savings` 跳过，消除负优化 |
+| 长上下文真实输入 Token（`3,204` 基线） | 未测长上下文 | **`A1 Deterministic` 稳定降 `-15.7%`（`3,204 -> 2,700`）**；`A2 LLM` 通过锚点校验时主模型降 **`-32.4%`（`2,167`）** |
+| Prompt Cache 边界保护 | 无条件改写 `messages[cache_until + 1]`，存在污染 `assistant` / `tool_result` 风险 | 三协议安全插槽检查；不安全则记录 `no_safe_note_slot` 回滚；Claude Code `22,912` cache tokens 零破坏 |
+| Mode B 无压缩误触发 | `!has_cache_boundary` 时必缓冲全流 | 单轮/无压缩请求明确 `no_effective_compression` 跳过，保留原生 `1,248 ms` TTFT |
+| Decoder 额外成本（同模型 `deepseek-v4.1-flash`） | `348 in / 1,517 out` · `14,825 ms` | 开启 `thinking: disabled` 后降至 **`361 in / 98 out` · `1,816 ms`（`-93.5%` 输出）** |
+| LLM Compressor 冷启动性价比 | 未实现 | 冷调用需 `~3.0s～8.6s` 与 `1.8k～3.1k` 总压缩 Token，且通用模型 3 轮中有 2 轮丢少数锚点回退 |
 
-1. **协议注入固定开销**：Mode A 每次必须向 `system`（或缓存断点后消息）注入约 `~95` Tokens 的 `[BabelTele Context Note @out=...]` 解释说明；Mode B 则需要 `~125` Tokens。
-2. **中文 Tokenizer 编码密度 vs ASCII 缩写符号反膨胀**：在 GLM 与 DeepSeek 等现代中文友好的 BPE Tokenizer 中，`第三方依赖`、`只用标准库`、`指数退避` 等紧凑汉字通常只需 `2~3` 个 Token；一旦被确定性规则改写为 `!ban:3rd_party_deps`、`+stdlib_only`、`exp_backoff`、`max_backoff=<=` 等多段 ASCII + 下划线 + 标点组合，反而会被切分为 **更多 subword tokens**，抵消了去礼貌词带来的有限缩减。
-3. **与 Prompt Cache 的经济性矛盾**：在火山方舟（以及 Claude Code 真实工作负载）中，自动前缀缓存或 `cache_control` 带来的是 **`97%~98%` 的输入 Token 缓存命中折扣**。一旦对早期轮次做任意文本重写，即使上下文压缩 20%，也远不如**保持前序字节完全不变以换取 90% 缓存折扣**划算；这解释了为何 Claude Code 下保留缓存边界会使 BabelTele 在短/中对话中几乎无段可改写。
-4. **Mode B（Decoder）的双向代价过高**：即使在纯文本短问场景，`glm-5.3-flash` 与 `deepseek-v4.1-flash` 的真实 LLM Decoder 仍带来了 **+14.8 s ～ +22.4 s 延迟**、**2～4 倍额外输出 Token 消耗**（尤其当上游 Decoder 模型开启推理/思考时，解码几句话仍产生 `1,381～1,517` 输出 tokens），并伴随 **SSE 首字流式消失（TTFT 等于整段生成耗时）** 与符号歧义 risk。
+---
 
-### 最终建议：**仅保留为默认关闭的实验模式 / `observe` 分析能力，暂不向生产主力路径继续重投入**
+## 6. 最终评估结论：**B（严格限定作用域：仅保留为默认 OFF 的受限实验特性 / `Direct + Deterministic` 面向无缓存超长自然语言，停止向 Mode B 与通用 LLM 实时压缩重投入）**
 
-- **不建议将确定性规则版 Mode A / Mode B 作为默认开启或核心产品路线**：
-  - **Mode B** 在现有推理模型与流式交互架构下弊远大于利（延迟翻倍、成本翻倍、破坏 TTFT、极易触发流式超时），仅适合作为离线研究原型保留在实验开关后。
-  - **Mode A** 在短/中规模中文历史上下文（< ~2,000 tokens）以及已有 `cache_control` / 自动前缀缓存的主流 Agent（如 Claude Code）中均未能实现真实上游 Token 净节省。
-- **若未来仍考虑局部延续（低投入方向）**：只建议利用现有的 **`observe` 模式** 识别**未命中 Prompt Cache 的超长纯文本工具输出/检索回灌上下文**（例如单段 > 2,000 tokens 的冗余英文/日志检索片段），或在**离线/非缓存批次总结场景**中使用语言感知、基于真实模型 Tokenizer 校验增益后才放行的重压缩策略——且必须继续严格遵守 Prompt Cache 前缀不破坏原则。
+### 决策依据（A 放弃 / B 限定使用场景 / C 推进产品化）
+1. **为什么不选 C（继续重投入产品化）**：
+   - **Prompt Cache 的经济性压倒前缀改写**：在 Claude Code 及支持自动前缀缓存的上游中，历史对话缓存命中率可达 **`96%～99.7%`**（读取折扣通常 ~90%）。任意改写缓存前缀都会破坏命中，而严格保护缓存后大多数交互式多轮会话又没有足够长的新增非缓存历史段（实测 Claude Code 全部 `skipped`）。
+   - **LLM Compressor 冷启动延迟与稳定性收益不对称**：在单次会话或变化多端的代码上下文中，调用一次 LLM Compressor 就要付出 `3～8.6 秒` 延迟与 `~1.8k～3.1k` Tokens 成本（冷请求总开销高于 Baseline `64%`），且通用模型在 `temperature=0` 下仍会偶发遗漏 Hard Anchor（3 次实测 2 次触发回退），必须高复用率热缓存才能回本。
+   - **Mode B（Decoder）仍非通用交互答案**：即便关闭思考将解码降到 `1.8s / 98 tokens`，流式 TTFT 仍被迫退化为全段等待，且主模型在编程任务下普遍抗拒仅用 `#BT` 输出。
+2. **为什么选 B（而非完全删除代码选 A）**：
+   - 本轮重构后的 `A1`（`Direct + Deterministic`）已具备工业级安全边界（净节省门控、三协议缓存边界不越界、Hard Anchor Fail-Closed 回退、零额外费用与 `~215 ms` 本地编译开销），并在**无前缀缓存的超长自然语言历史（3,200+ tokens）**上真实减少了 `-15.7%` 主模型输入 Token 且 `7/7` 外部编译与约束审计 `100%` 保持质量；
+   - `Observe` 模式与清晰的模块契约/遥测已经稳定落盘并有完善单测与回归守卫，适合作为默认 **OFF** 的实验性研究工具保留，用于识别和试验**无 Prompt Cache 的超长自然语言回灌 / 批量离线长文场景**，而无需再投入研发人力把 `Mode B Decoder` 或实时 `LLM Compressor` 推进为主力默认路径。
