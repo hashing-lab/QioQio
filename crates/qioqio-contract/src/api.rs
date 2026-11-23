@@ -965,6 +965,122 @@ pub struct RequestLog {
     /// 实验性 BabelTele 上下文压缩与解码观测元数据（默认关闭；不含原文或凭据）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub babel_tele: Option<BabelTeleMetrics>,
+    /// Egress TLS / HTTP2 Profile 执行情况（默认 standard 可缺席；不与入站 JA4 混淆）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_tls_profile: Option<EgressTlsExecutionInfo>,
+}
+
+/// Egress TLS Profile 失败处理策略。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressTlsFallbackMode {
+    /// 所选指纹无法构造、证书校验不通过或握手失败时明确报错，不回退。
+    #[default]
+    Strict,
+    /// 仅在**尚未向任何上游提交请求字节**时允许退回标准传输并完整记录原因；
+    /// 已发送请求（尤其计费 POST）后绝不自动重发。
+    Compatibility,
+}
+
+/// 自定义 Egress TLS / HTTP2 Profile 参数（无 HTTP 头覆盖）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EgressTlsCustomConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alpn: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_tls_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tls_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cipher_list: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curves_list: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigalgs_list: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grease: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permute_extensions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2_initial_window_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2_max_frame_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2_enable_push: Option<bool>,
+}
+
+const fn default_binding_enabled() -> bool {
+    true
+}
+
+fn default_standard_profile() -> String {
+    "standard".to_string()
+}
+
+/// 绑定在具体 Egress Provider / Endpoint / Host 上的 TLS Profile（独立于 Ingress 指纹）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EgressTlsProfileBinding {
+    #[serde(default = "default_binding_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_standard_profile")]
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<EgressTlsCustomConfig>,
+    #[serde(default)]
+    pub fallback_mode: EgressTlsFallbackMode,
+}
+
+impl Default for EgressTlsProfileBinding {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            profile: default_standard_profile(),
+            custom: None,
+            fallback_mode: EgressTlsFallbackMode::Strict,
+        }
+    }
+}
+
+/// 单次请求的 Egress TLS Profile 实际执行观测字段（metadata-only）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressTlsExecutionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_key: Option<String>,
+    pub configured_profile: String,
+    pub actual_transport: String,
+    pub actual_profile: String,
+    pub fallback_mode: EgressTlsFallbackMode,
+    pub fallback_triggered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negotiated_alpn: Option<String>,
+    pub status: String,
+}
+
+/// `GET /api/fingerprints/egress` 快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressTlsConfigSnapshot {
+    pub profiles: BTreeMap<String, EgressTlsProfileBinding>,
+    pub available_presets: Vec<String>,
+}
+
+/// `PATCH /api/fingerprints/egress` 请求体。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressTlsConfigPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<EgressTlsProfileBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<BTreeMap<String, EgressTlsProfileBinding>>,
 }
 
 /// 实验性 BabelTele 上下文优化模式（默认 Off）。
@@ -1772,6 +1888,9 @@ pub struct AppSettings {
     /// 实验性 BabelTele 全局选项（压缩后端 / 阈值 / 可选模型覆写）。
     #[serde(default)]
     pub babel_tele_options: BabelTeleOptions,
+    /// 按 Egress Provider / Endpoint / Host 显式配置的出站 TLS Profile 绑定（默认空 = standard）。
+    #[serde(default)]
+    pub egress_tls_profiles: BTreeMap<String, EgressTlsProfileBinding>,
 }
 
 /// `PATCH /api/settings` 请求（全部局部）。
@@ -1814,6 +1933,8 @@ pub struct SettingsPatch {
     pub babel_tele_agents: Option<BTreeMap<String, BabelTeleMode>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub babel_tele_options: Option<BabelTeleOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_tls_profiles: Option<BTreeMap<String, EgressTlsProfileBinding>>,
 }
 
 /* ------------------------------------------------------------------ */
@@ -2362,5 +2483,31 @@ mod tests {
         assert_eq!(mjson["decoderTokensIn"], 80);
         let mround: BabelTeleMetrics = serde_json::from_value(mjson).unwrap();
         assert_eq!(mround, metrics);
+    }
+
+    #[test]
+    fn egress_tls_contract_types_roundtrip_camel_case() {
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "provider:openai".to_string(),
+            EgressTlsProfileBinding {
+                enabled: true,
+                profile: "chrome_131".to_string(),
+                custom: None,
+                fallback_mode: EgressTlsFallbackMode::Compatibility,
+            },
+        );
+        let snap = EgressTlsConfigSnapshot {
+            profiles,
+            available_presets: vec!["standard".into(), "chrome_131".into()],
+        };
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(
+            json["profiles"]["provider:openai"]["fallbackMode"],
+            "compatibility"
+        );
+        assert_eq!(json["availablePresets"][1], "chrome_131");
+        let parsed: EgressTlsConfigSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed, snap);
     }
 }

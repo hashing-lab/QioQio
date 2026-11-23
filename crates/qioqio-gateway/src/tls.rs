@@ -219,6 +219,7 @@ impl ResolvesServerCert for LeafResolver {
 /// 上游 TLS 客户端（系统 CA + 额外注入根；永不关闭校验）。
 pub struct UpstreamTls {
     connector: TlsConnector,
+    extra_roots: Vec<CertificateDer<'static>>,
 }
 
 impl UpstreamTls {
@@ -251,7 +252,14 @@ impl UpstreamTls {
         config.alpn_protocols = vec![ALPN_HTTP_1_1.to_vec()];
         Ok(Self {
             connector: TlsConnector::from(Arc::new(config)),
+            extra_roots: extra_roots.to_vec(),
         })
+    }
+
+    /// 额外注入的可信根证书（供 wreq Egress 复用同一信任边界）。
+    #[must_use]
+    pub fn extra_roots(&self) -> &[CertificateDer<'static>] {
+        &self.extra_roots
     }
 
     /// 在已有 TCP 隧道上完成 TLS 握手（SNI/hostname 校验强制开启）。

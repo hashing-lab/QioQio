@@ -30,12 +30,12 @@ use hyper_util::rt::TokioIo;
 use qioqio_contract::{
     ApiError, BabelTeleConfigPatch, ConfigPatch, ConflictAction, DiagnosticLevel,
     DiagnosticsCheckRequest, DiagnosticsCheckResponse, DiagnosticsCheckResult, DryRunInput,
-    HealthState, HealthSummary, InternetHealth, LegacyHealth, LegacyHealthStatus,
-    MAX_LOG_STORAGE_LIMIT_MB, MIN_LOG_STORAGE_LIMIT_MB, PortConflict, PortViolation, PortsConfig,
-    ProxyRestoreResult, RecoveryEvent, RecoverySnapshot, RequestLog, RequestStatus, RequestsPage,
-    RuntimePhase, RuntimeStatus, SettingsPatch, ShutdownResponse, ShutdownStatus,
-    SystemProxyHealth, TakeoverResult, True, UpstreamHealth, UpstreamSpec, UsageBucket,
-    UsageGroupBy, UsageReport, WatchdogHealth, codes,
+    EgressTlsConfigPatch, EgressTlsConfigSnapshot, HealthState, HealthSummary, InternetHealth,
+    LegacyHealth, LegacyHealthStatus, MAX_LOG_STORAGE_LIMIT_MB, MIN_LOG_STORAGE_LIMIT_MB,
+    PortConflict, PortViolation, PortsConfig, ProxyRestoreResult, RecoveryEvent, RecoverySnapshot,
+    RequestLog, RequestStatus, RequestsPage, RuntimePhase, RuntimeStatus, SettingsPatch,
+    ShutdownResponse, ShutdownStatus, SystemProxyHealth, TakeoverResult, True, UpstreamHealth,
+    UpstreamSpec, UsageBucket, UsageGroupBy, UsageReport, WatchdogHealth, codes,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -598,6 +598,8 @@ async fn route(
         (&Method::GET, ["recovery"]) => recovery_snapshot(rt, cors),
         (&Method::GET, ["experimental", "babeltele"]) => get_babeltele(rt, cors),
         (&Method::PATCH, ["experimental", "babeltele"]) => patch_babeltele(rt, body, cors).await,
+        (&Method::GET, ["fingerprints", "egress"]) => get_egress_tls(rt, cors),
+        (&Method::PATCH, ["fingerprints", "egress"]) => patch_egress_tls(rt, body, cors).await,
         (method, _) => {
             if let Some(detail) = known_unimplemented(method, path) {
                 not_implemented(detail, cors)
@@ -2192,6 +2194,139 @@ async fn patch_babeltele(
     )
 }
 
+/// `GET /api/fingerprints/egress`：读取 Egress TLS Profile 按目标配置与可用内置预设列表。
+fn get_egress_tls(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let snap = EgressTlsConfigSnapshot {
+        profiles: rt.egress.snapshot(),
+        available_presets: qioqio_gateway::AVAILABLE_EGRESS_PRESETS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    };
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(snap).unwrap_or_default(),
+        cors,
+    )
+}
+
+/// `PATCH /api/fingerprints/egress`：更新、替换或删除 Egress TLS Profile 绑定并原子落盘 `settings.json`。
+async fn patch_egress_tls(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let patch: EgressTlsConfigPatch = match serde_json::from_value(body) {
+        Ok(patch) => patch,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &ApiError::new(codes::INVALID_CONFIG).with_detail(format!("invalid patch: {err}")),
+                cors,
+            );
+        }
+    };
+    if patch.target.is_none() && patch.remove_target.is_none() && patch.profiles.is_none() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            &ApiError::new(codes::INVALID_CONFIG).with_detail(
+                "provide at least one of 'target'+'binding', 'removeTarget', or 'profiles'",
+            ),
+            cors,
+        );
+    }
+
+    if let Some(profiles) = &patch.profiles {
+        for (target, binding) in profiles {
+            if target.trim().is_empty() {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &ApiError::new(codes::INVALID_CONFIG)
+                        .with_detail("egress target key must not be empty"),
+                    cors,
+                );
+            }
+            if let Err(reason) = qioqio_gateway::EgressTransportManager::validate_binding(binding) {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &ApiError::new(codes::INVALID_CONFIG).with_detail(reason),
+                    cors,
+                );
+            }
+        }
+    }
+    if let Some(target) = &patch.target {
+        if target.trim().is_empty() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &ApiError::new(codes::INVALID_CONFIG).with_detail("target must not be empty"),
+                cors,
+            );
+        }
+        let Some(binding) = &patch.binding else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &ApiError::new(codes::INVALID_CONFIG)
+                    .with_detail("'binding' is required when 'target' is specified"),
+                cors,
+            );
+        };
+        if let Err(reason) = qioqio_gateway::EgressTransportManager::validate_binding(binding) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &ApiError::new(codes::INVALID_CONFIG).with_detail(reason),
+                cors,
+            );
+        }
+    }
+
+    if let Some(profiles) = &patch.profiles {
+        rt.egress.replace_bindings(profiles);
+    }
+    if let Some(remove) = &patch.remove_target {
+        rt.egress.remove_binding(remove);
+    }
+    if let (Some(target), Some(binding)) = (&patch.target, &patch.binding) {
+        rt.egress.set_binding(target, binding.clone());
+    }
+
+    let snapshot = EgressTlsConfigSnapshot {
+        profiles: rt.egress.snapshot(),
+        available_presets: qioqio_gateway::AVAILABLE_EGRESS_PRESETS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    };
+    {
+        let mut settings = rt.settings.write().await;
+        settings.egress_tls_profiles = snapshot.profiles.clone();
+        if let Err(err) = settings.save(&rt.paths.settings_file()) {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &ApiError::new(codes::INTERNAL).with_detail(err.to_string()),
+                cors,
+            );
+        }
+    }
+    rt.logger.info(
+        "egress_tls_profiles_updated",
+        json!({
+            "configuredTargets": snapshot.profiles.len(),
+        }),
+    );
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(snapshot).unwrap_or_default(),
+        cors,
+    )
+}
+
 /// `GET /api/settings` / `PATCH /api/settings` 文档：
 /// `PATCH /api/settings`。
 ///
@@ -2255,6 +2390,9 @@ async fn patch_settings(
     if patch.babel_tele_options.is_some() {
         rt.babeltele
             .set_options(settings.babel_tele_options.clone());
+    }
+    if patch.egress_tls_profiles.is_some() {
+        rt.egress.replace_bindings(&settings.egress_tls_profiles);
     }
     drop(settings);
     if patch.log_storage_limit_mb.is_some() || patch.log_retention.is_some() {

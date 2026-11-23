@@ -34,6 +34,10 @@ impl UpstreamConnector {
         &self.route
     }
 
+    pub fn connect_timeout(&self) -> std::time::Duration {
+        self.connect_timeout
+    }
+
     /// 建立到 `host:port` 的 TCP 隧道（直连或经代理 CONNECT）。
     ///
     /// # Errors

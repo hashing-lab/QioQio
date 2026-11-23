@@ -218,12 +218,7 @@ impl DiskLogStore {
     }
 
     /// 写入一条完整请求日志（剥离 Base64 媒体 + 分块去重 + gzip 落盘 + 配额检查）。
-    pub fn store_record(
-        &mut self,
-        seq: u64,
-        mut full_log: RequestLog,
-        flags: RecordBodyFlags,
-    ) {
+    pub fn store_record(&mut self, seq: u64, mut full_log: RequestLog, flags: RecordBodyFlags) {
         self.next_seq = self.next_seq.max(seq.saturating_add(1));
         if full_log.id.is_empty() {
             full_log.id = format!("req-{seq}");
@@ -445,7 +440,11 @@ impl DiskLogStore {
         let freed_bytes = self.text_bodies_bytes.saturating_add(self.media_bytes);
         let mut cleared_items = 0u64;
         for entry in &mut self.entries {
-            for blob_opt in [&mut entry.req_blob, &mut entry.resp_blob, &mut entry.dev_blob] {
+            for blob_opt in [
+                &mut entry.req_blob,
+                &mut entry.resp_blob,
+                &mut entry.dev_blob,
+            ] {
                 if let Some(blob) = blob_opt
                     && blob.is_live()
                 {
@@ -947,7 +946,11 @@ impl DiskLogStore {
 
     fn reconcile_entry_files(&self, entry: &mut PersistedEntry) -> bool {
         let mut changed = false;
-        for blob_opt in [&mut entry.req_blob, &mut entry.resp_blob, &mut entry.dev_blob] {
+        for blob_opt in [
+            &mut entry.req_blob,
+            &mut entry.resp_blob,
+            &mut entry.dev_blob,
+        ] {
             if let Some(b) = blob_opt
                 && b.is_live()
             {
@@ -1031,7 +1034,12 @@ impl DiskLogStore {
                     .join("chunks")
                     .join(&ch[..2])
                     .join(format!("{ch}.gz"));
-                register_cas_ref(&mut self.chunk_refs, &mut self.text_bodies_bytes, ch, &ch_path);
+                register_cas_ref(
+                    &mut self.chunk_refs,
+                    &mut self.text_bodies_bytes,
+                    ch,
+                    &ch_path,
+                );
             }
         }
         for m in &entry.media_refs {
@@ -1284,7 +1292,12 @@ mod tests {
         (root, store_dir, logs_dir)
     }
 
-    fn base_log(seq: u64, ts: u64, req_body: Option<String>, resp_body: Option<String>) -> RequestLog {
+    fn base_log(
+        seq: u64,
+        ts: u64,
+        req_body: Option<String>,
+        resp_body: Option<String>,
+    ) -> RequestLog {
         RequestLog {
             id: format!("req-{seq}"),
             ts,
@@ -1319,6 +1332,7 @@ mod tests {
             response_body_meta: None,
             media_refs: vec![],
             babel_tele: None,
+            egress_tls_profile: None,
         }
     }
 
@@ -1346,9 +1360,13 @@ mod tests {
         .to_string();
 
         {
-            let mut store =
-                DiskLogStore::open_with_limit_bytes(store_dir.clone(), logs_dir.clone(), 64 * 1024 * 1024, 7)
-                    .unwrap();
+            let mut store = DiskLogStore::open_with_limit_bytes(
+                store_dir.clone(),
+                logs_dir.clone(),
+                64 * 1024 * 1024,
+                7,
+            )
+            .unwrap();
             let now = now_unix_ms();
             store.store_record(
                 1,
@@ -1359,8 +1377,20 @@ mod tests {
             assert_eq!(detail.media_refs.len(), 1);
             assert!(!detail.media_refs[0].evicted);
             assert_eq!(detail.media_refs[0].mime, "image/png");
-            assert!(detail.request_body.as_deref().unwrap().contains("修复这个布局问题"));
-            assert!(detail.request_body.as_deref().unwrap().contains("[qioqio:media sha256="));
+            assert!(
+                detail
+                    .request_body
+                    .as_deref()
+                    .unwrap()
+                    .contains("修复这个布局问题")
+            );
+            assert!(
+                detail
+                    .request_body
+                    .as_deref()
+                    .unwrap()
+                    .contains("[qioqio:media sha256=")
+            );
 
             let (mime, loaded_png) = store.read_media(&detail.media_refs[0].sha256).unwrap();
             assert_eq!(mime, "image/png");
@@ -1368,13 +1398,23 @@ mod tests {
         }
 
         // 重启重新装载：数据与媒体均保留，且仅清理媒体时保留文本。
-        let mut reopened =
-            DiskLogStore::open_with_limit_bytes(store_dir.clone(), logs_dir.clone(), 64 * 1024 * 1024, 7)
-                .unwrap();
+        let mut reopened = DiskLogStore::open_with_limit_bytes(
+            store_dir.clone(),
+            logs_dir.clone(),
+            64 * 1024 * 1024,
+            7,
+        )
+        .unwrap();
         assert_eq!(reopened.len(), 1);
         assert_eq!(reopened.next_seq(), 2);
         let detail = reopened.hydrate_detail(1).unwrap();
-        assert!(detail.request_body.as_deref().unwrap().contains("修复这个布局问题"));
+        assert!(
+            detail
+                .request_body
+                .as_deref()
+                .unwrap()
+                .contains("修复这个布局问题")
+        );
         assert_eq!(detail.response_body.as_deref(), Some("{\"ok\":true}"));
 
         let cleared = reopened.clear_media();
@@ -1383,7 +1423,13 @@ mod tests {
         assert!(cleared.stats.text_bodies_bytes > 0);
         let after = reopened.hydrate_detail(1).unwrap();
         assert!(after.media_refs[0].evicted);
-        assert!(after.request_body.as_deref().unwrap().contains("修复这个布局问题"));
+        assert!(
+            after
+                .request_body
+                .as_deref()
+                .unwrap()
+                .contains("修复这个布局问题")
+        );
         assert_eq!(after.response_body.as_deref(), Some("{\"ok\":true}"));
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1443,8 +1489,16 @@ mod tests {
             DiskLogStore::open_with_limit_bytes(store_dir, logs_dir, 1024 * 1024, 7).unwrap();
         let now = now_unix_ms();
         let old_ts = now.saturating_sub(10 * MS_PER_DAY);
-        store.store_record(1, base_log(1, old_ts, Some("old".into()), None), RecordBodyFlags::default());
-        store.store_record(2, base_log(2, now, Some("new".into()), None), RecordBodyFlags::default());
+        store.store_record(
+            1,
+            base_log(1, old_ts, Some("old".into()), None),
+            RecordBodyFlags::default(),
+        );
+        store.store_record(
+            2,
+            base_log(2, now, Some("new".into()), None),
+            RecordBodyFlags::default(),
+        );
         assert_eq!(store.expire_old(), 1);
         assert_eq!(store.len(), 1);
         assert!(store.hydrate_detail(1).is_none());

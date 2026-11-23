@@ -1280,6 +1280,7 @@ async fn llm_unsupported_adapter_identified_but_never_rewritten() {
         llm: Some(gateway_with_key()),
         flow: Some(Arc::clone(&recorder) as Arc<dyn qioqio_gateway::FlowSink>),
         babeltele: None,
+        egress: None,
     });
     let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps)
         .await
@@ -2088,7 +2089,8 @@ async fn fast_path_streams_large_binary_upload_omitting_request_body_while_keepi
     let ca_cert = eco.ca_cert_der();
 
     let payload = vec![b'F'; 256 * 1024];
-    let tls = tls_connect_via_proxy(eco.frontend_port(), eco.known_host(), origin_port, &ca_cert).await;
+    let tls =
+        tls_connect_via_proxy(eco.frontend_port(), eco.known_host(), origin_port, &ca_cert).await;
     let io = hyper_util::rt::TokioIo::new(tls);
     let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await.unwrap();
     tokio::spawn(async move {
@@ -2096,12 +2098,17 @@ async fn fast_path_streams_large_binary_upload_omitting_request_body_while_keepi
     });
     let req = hyper::Request::builder()
         .method(hyper::Method::POST)
-        .uri(format!("https://{}:{origin_port}/v1/files", eco.known_host()))
+        .uri(format!(
+            "https://{}:{origin_port}/v1/files",
+            eco.known_host()
+        ))
         .header(
             hyper::header::CONTENT_TYPE,
             "multipart/form-data; boundary=qioqio-boundary",
         )
-        .body(http_body_util::Full::new(bytes::Bytes::from(payload.clone())))
+        .body(http_body_util::Full::new(bytes::Bytes::from(
+            payload.clone(),
+        )))
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();
     assert_eq!(resp.status().as_u16(), 200);
@@ -2123,10 +2130,15 @@ async fn fast_path_streams_large_binary_upload_omitting_request_body_while_keepi
     .await
     .expect("fast-path flow");
     assert_eq!(flow.bytes_to_upstream, payload.len() as u64);
-    assert!(flow.request_binary_omitted, "multipart 大文件请求应跳过正文捕获");
+    assert!(
+        flow.request_binary_omitted,
+        "multipart 大文件请求应跳过正文捕获"
+    );
     assert!(flow.request_body.is_none());
     assert!(
-        flow.response_body.as_deref().is_some_and(|s| s.contains("origin-echo")),
+        flow.response_body
+            .as_deref()
+            .is_some_and(|s| s.contains("origin-echo")),
         "大文件上传的文本响应仍应保留: {:?}",
         flow.response_body
     );
@@ -2181,7 +2193,10 @@ async fn spilled_llm_json_rewrites_model_adjusts_content_length_and_cleans_spool
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].body["model"], "mock-strong");
     assert_eq!(
-        seen[0].body["messages"][0]["content"].as_str().unwrap().len(),
+        seen[0].body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .len(),
         80 * 1024
     );
 
@@ -2194,7 +2209,10 @@ async fn spilled_llm_json_rewrites_model_adjusts_content_length_and_cleans_spool
     .expect("spilled flow");
     assert_eq!(flow.original_model, "claude-sonnet-4-20250514");
     assert!(flow.request_modified);
-    assert!(flow.request_body_truncated, "超出默认 64KiB/侧或溢写预览上限时标记截断");
+    assert!(
+        flow.request_body_truncated,
+        "超出默认 64KiB/侧或溢写预览上限时标记截断"
+    );
 
     // 等待异步 feeder task 退出并确认 .spool 已被清理。
     for _ in 0..20 {
@@ -2223,7 +2241,9 @@ async fn binary_download_in_dev_mode_delivers_exact_bytes_and_omits_capture() {
         v.extend(vec![0x42u8; 32 * 1024]);
         v
     };
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let bin_port = listener.local_addr().unwrap().port();
     let payload_for_srv = binary_payload.clone();
     tokio::spawn(async move {
@@ -2240,9 +2260,7 @@ async fn binary_download_in_dev_mode_delivers_exact_bytes_and_omits_capture() {
                             hyper::Response::builder()
                                 .status(200)
                                 .header(hyper::header::CONTENT_TYPE, "application/octet-stream")
-                                .body(
-                                    http_body_util::Full::new(bytes::Bytes::from(payload)),
-                                )
+                                .body(http_body_util::Full::new(bytes::Bytes::from(payload)))
                                 .unwrap(),
                         )
                     }
@@ -2292,7 +2310,10 @@ async fn binary_download_in_dev_mode_delivers_exact_bytes_and_omits_capture() {
     )
     .await
     .expect("binary download flow");
-    assert!(flow.response_binary_omitted, "devMode 下二进制下载也必须跳过捕获");
+    assert!(
+        flow.response_binary_omitted,
+        "devMode 下二进制下载也必须跳过捕获"
+    );
     assert!(flow.response_body.is_none());
     assert_eq!(flow.bytes_to_client, binary_payload.len() as u64);
 }

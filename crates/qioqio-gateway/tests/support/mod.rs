@@ -272,6 +272,7 @@ impl TestEcosystem {
                     .clone()
                     .map(|recorder| recorder as Arc<dyn FlowSink>),
                 babeltele: setup.babeltele,
+                egress: None,
             });
             let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps)
                 .await

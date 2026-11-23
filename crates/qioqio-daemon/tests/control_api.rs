@@ -2228,3 +2228,128 @@ async fn experimental_babeltele_defaults_off_persists_and_syncs_runtime() {
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }
+
+#[tokio::test]
+async fn egress_tls_profiles_crud_validation_persistence_and_settings_sync() {
+    let running = boot("egress-tls").await;
+    let settings_file = running.home.join("settings.json");
+
+    let initial = http_request(
+        running.port(),
+        "GET",
+        "/api/fingerprints/egress",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(initial.status, 200, "{}", initial.body);
+    let init_json = initial.json();
+    assert_eq!(init_json["profiles"], json!({}));
+    assert!(
+        init_json["availablePresets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "chrome_131")
+    );
+
+    // Invalid profile rejected with 400
+    let invalid = http_request(
+        running.port(),
+        "PATCH",
+        "/api/fingerprints/egress",
+        Some(running.token()),
+        Some(
+            &json!({
+                "target": "provider:openai",
+                "binding": {
+                    "enabled": true,
+                    "profile": "totally_unknown_profile",
+                    "fallbackMode": "strict"
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(invalid.status, 400, "{}", invalid.body);
+
+    // Valid target binding persists atomically to 0600 settings.json and updates runtime
+    let patched = http_request(
+        running.port(),
+        "PATCH",
+        "/api/fingerprints/egress",
+        Some(running.token()),
+        Some(
+            &json!({
+                "target": "Provider:OpenAI",
+                "binding": {
+                    "enabled": true,
+                    "profile": "chrome_131",
+                    "fallbackMode": "compatibility"
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(patched.status, 200, "{}", patched.body);
+    assert_eq!(
+        patched.json()["profiles"]["provider:openai"]["profile"],
+        "chrome_131"
+    );
+    assert_eq!(
+        patched.json()["profiles"]["provider:openai"]["fallbackMode"],
+        "compatibility"
+    );
+    assert_eq!(file_mode(&settings_file), 0o600);
+    assert!(
+        running
+            .runtime
+            .0
+            .egress
+            .snapshot()
+            .contains_key("provider:openai")
+    );
+
+    // PATCH /api/settings syncs egressTlsProfiles into runtime too
+    let settings_patch = http_request(
+        running.port(),
+        "PATCH",
+        "/api/settings",
+        Some(running.token()),
+        Some(
+            &json!({
+                "egressTlsProfiles": {
+                    "endpoint:anthropic-messages": {
+                        "enabled": true,
+                        "profile": "safari_18",
+                        "fallbackMode": "strict"
+                    }
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(settings_patch.status, 200, "{}", settings_patch.body);
+    assert!(
+        running
+            .runtime
+            .0
+            .egress
+            .snapshot()
+            .contains_key("endpoint:anthropic-messages")
+    );
+    assert!(
+        !running
+            .runtime
+            .0
+            .egress
+            .snapshot()
+            .contains_key("provider:openai")
+    );
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}

@@ -1265,6 +1265,7 @@ async fn config_rejects_empty_internal_token() {
             llm: None,
             flow: None,
             babeltele: None,
+            egress: None,
         }),
     )
     .await;

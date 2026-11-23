@@ -67,6 +67,9 @@ pub struct SettingsDocument {
     /// 实验性 BabelTele 全局选项（压缩后端 / 阈值 / 可选模型覆写）。
     #[serde(default)]
     pub babel_tele_options: BabelTeleOptions,
+    /// 按 Egress Provider / Endpoint / Host 显式绑定的出站 TLS Profile。
+    #[serde(default)]
+    pub egress_tls_profiles: BTreeMap<String, qioqio_contract::EgressTlsProfileBinding>,
 }
 
 fn default_ingress() -> Vec<IngressState> {
@@ -119,6 +122,7 @@ impl Default for SettingsDocument {
             ingress: default_ingress(),
             babel_tele_agents: BTreeMap::new(),
             babel_tele_options: BabelTeleOptions::default(),
+            egress_tls_profiles: BTreeMap::new(),
         }
     }
 }
@@ -170,6 +174,7 @@ impl SettingsDocument {
             https_inspection: self.https_inspection,
             babel_tele_agents: self.babel_tele_agents.clone(),
             babel_tele_options: self.babel_tele_options.clone(),
+            egress_tls_profiles: self.egress_tls_profiles.clone(),
         }
     }
 
@@ -222,6 +227,13 @@ impl SettingsDocument {
                 changed = true;
             }
         }
+        if let Some(profiles) = &patch.egress_tls_profiles {
+            let normalized = normalize_egress_profiles(profiles);
+            if self.egress_tls_profiles != normalized {
+                self.egress_tls_profiles = normalized;
+                changed = true;
+            }
+        }
         if let Some(ingress) = &patch.ingress {
             // 只接受合法 mode 词；重复 mode 拒绝（400 由调用方负责，这里保守跳过）。
             if ingress_valid(ingress) && self.ingress != *ingress {
@@ -231,6 +243,27 @@ impl SettingsDocument {
         }
         changed
     }
+}
+
+/// 规范化 Egress TLS Profile 映射 key（trim 去空，值统一 lowercase target）。
+#[must_use]
+pub fn normalize_egress_profiles(
+    profiles: &BTreeMap<String, qioqio_contract::EgressTlsProfileBinding>,
+) -> BTreeMap<String, qioqio_contract::EgressTlsProfileBinding> {
+    let mut normalized = BTreeMap::new();
+    for (k, v) in profiles {
+        let trimmed = k.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut binding = v.clone();
+        binding.profile = binding.profile.trim().to_string();
+        if binding.profile.is_empty() {
+            binding.profile = "standard".to_string();
+        }
+        normalized.insert(trimmed.to_ascii_lowercase(), binding);
+    }
+    normalized
 }
 
 /// ingress 列表校验：mode 合法且不重复。

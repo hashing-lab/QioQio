@@ -46,6 +46,7 @@ pub mod authority;
 pub mod babeltele;
 pub mod body;
 pub mod config;
+pub mod egress;
 pub mod error;
 pub mod events;
 pub mod flow;
@@ -70,6 +71,9 @@ pub mod ws;
 pub use authority::{Authority, AuthorityError};
 pub use babeltele::BabelTeleContextOptimizer;
 pub use config::{GatewayConfig, Limits, Timeouts, UploadConfig, UpstreamRoute};
+pub use egress::{
+    AVAILABLE_EGRESS_PRESETS, EgressForwardResult, EgressTarget, EgressTransportManager,
+};
 pub use error::{GatewayError, Result};
 pub use events::{EventSink, NoopSink};
 pub use flow::{FlowOutcome, FlowRecord, FlowRecorder, FlowSink, NoopFlowSink};

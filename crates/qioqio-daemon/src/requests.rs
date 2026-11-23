@@ -315,7 +315,11 @@ impl RequestStore {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let disk_max_seq = disk.iter_metadata().next_back().map(|(s, _)| s).unwrap_or(0);
+            let disk_max_seq = disk
+                .iter_metadata()
+                .next_back()
+                .map(|(s, _)| s)
+                .unwrap_or(0);
             for (seq, log) in state.pending.iter().rev() {
                 if *seq <= disk_max_seq {
                     continue;
@@ -443,7 +447,11 @@ impl RequestStore {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let disk_max_seq = disk.iter_metadata().next_back().map(|(s, _)| s).unwrap_or(0);
+            let disk_max_seq = disk
+                .iter_metadata()
+                .next_back()
+                .map(|(s, _)| s)
+                .unwrap_or(0);
             for (_, log) in disk.iter_metadata() {
                 absorb(log);
             }
@@ -625,7 +633,11 @@ impl RequestStore {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let disk_max_seq = disk.iter_metadata().next_back().map(|(s, _)| s).unwrap_or(0);
+            let disk_max_seq = disk
+                .iter_metadata()
+                .next_back()
+                .map(|(s, _)| s)
+                .unwrap_or(0);
             let pending_extra = state
                 .pending
                 .iter()
@@ -916,6 +928,11 @@ pub fn flow_to_request_log(record: &FlowRecord) -> RequestLog {
             None
         } else {
             record.babel_tele.clone()
+        },
+        egress_tls_profile: if is_tunnel {
+            None
+        } else {
+            record.egress_tls_profile.clone()
         },
     }
 }
@@ -1446,7 +1463,13 @@ mod tests {
             assert_eq!(store.len(), 1);
             let detail = store.get("req-1").unwrap();
             assert_eq!(detail.media_refs.len(), 1);
-            assert!(detail.request_body.as_deref().unwrap().contains("保留这段文本"));
+            assert!(
+                detail
+                    .request_body
+                    .as_deref()
+                    .unwrap()
+                    .contains("保留这段文本")
+            );
             let stats = store.storage_stats();
             assert_eq!(stats.limit_bytes, 5120 * 1024 * 1024);
             assert!(stats.media_bytes > 0);
@@ -1460,7 +1483,13 @@ mod tests {
         assert_eq!(cleared.stats.media_bytes, 0);
         let after = reopened.get("req-1").unwrap();
         assert!(after.media_refs[0].evicted);
-        assert!(after.request_body.as_deref().unwrap().contains("保留这段文本"));
+        assert!(
+            after
+                .request_body
+                .as_deref()
+                .unwrap()
+                .contains("保留这段文本")
+        );
         assert_eq!(after.response_body.as_deref(), Some("{\"ok\":true}"));
 
         let _ = std::fs::remove_dir_all(&home);

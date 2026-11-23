@@ -35,9 +35,9 @@ use qioqio_gateway::flow::FlowSink;
 use qioqio_gateway::tls::{LeafCertAuthority, UpstreamTls};
 use qioqio_gateway::upstream::UpstreamConnector;
 use qioqio_gateway::{
-    BabelTeleContextOptimizer, FrontendDeps, FrontendHandle, FrontendServer, IdentityResolver,
-    KeyResolver, LlmGateway, MitmDeps, MitmHandle, MitmServer, PolicyPlane,
-    UnknownIdentityResolver,
+    BabelTeleContextOptimizer, EgressTransportManager, FrontendDeps, FrontendHandle,
+    FrontendServer, IdentityResolver, KeyResolver, LlmGateway, MitmDeps, MitmHandle, MitmServer,
+    PolicyPlane, UnknownIdentityResolver,
 };
 use qioqio_policy::{BypassConfig, EndpointRegistry, OrderedRuleStore, ProviderRegistry};
 use tokio::sync::RwLock as AsyncRwLock;
@@ -266,6 +266,8 @@ pub struct DaemonRuntime {
     pub settings: AsyncRwLock<SettingsDocument>,
     /// 实验性 BabelTele 上下文优化器（与 MitmDeps 共享同一实例；变更只影响新请求）。
     pub babeltele: Arc<BabelTeleContextOptimizer>,
+    /// Egress TLS Profile 传输管理器（与 MitmDeps 共享；支持动态切换绑定）。
+    pub egress: Arc<EgressTransportManager>,
     /// 健康快照。
     pub health: Mutex<HealthSnapshot>,
     /// 监听句柄 + 重启材料。
@@ -1127,6 +1129,10 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         BabelTeleContextOptimizer::from_agents(settings.babel_tele_agents.clone())
             .with_options(settings.babel_tele_options.clone()),
     );
+    let egress = Arc::new(
+        EgressTransportManager::new(&[], settings.egress_tls_profiles.clone())
+            .map_err(DaemonError::Other)?,
+    );
 
     // System Proxy 只读视图（t-takeover-inject；注入范式同上：显式测试注入
     // > test_keychain 门造内存 Fake > 生产 None）。真实
@@ -1175,6 +1181,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         ca.as_ref(),
         &llm,
         &babeltele,
+        &egress,
     )
     .await
     {
@@ -1227,6 +1234,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         config: AsyncRwLock::new(config),
         settings: AsyncRwLock::new(settings),
         babeltele,
+        egress,
         health: Mutex::new(health),
         listeners: Mutex::new(listener_set),
         control_listener: Arc::new(control_listener),
@@ -1287,6 +1295,7 @@ struct GatewayMaterial {
 }
 
 /// 绑定 MITM + Frontend（真实端口写回 service config 副本）。
+#[allow(clippy::too_many_arguments)]
 async fn bind_gateway(
     config: &GatewayConfig,
     stores: &PolicyStores,
@@ -1295,6 +1304,7 @@ async fn bind_gateway(
     ca: Option<&Arc<LeafCertAuthority>>,
     llm: &Arc<LlmGateway>,
     babeltele: &Arc<BabelTeleContextOptimizer>,
+    egress: &Arc<EgressTransportManager>,
 ) -> Result<GatewayMaterial> {
     let Some(ca) = ca else {
         return Err(DaemonError::Other(
@@ -1317,6 +1327,7 @@ async fn bind_gateway(
         llm: Some(Arc::clone(llm)),
         flow: Some(Arc::clone(&flow_bridge)),
         babeltele: Some(Arc::clone(babeltele)),
+        egress: Some(Arc::clone(egress)),
     });
     let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps.clone()).await?;
     let mut service_config = config.clone();

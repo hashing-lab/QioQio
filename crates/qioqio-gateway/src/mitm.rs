@@ -50,6 +50,7 @@ use crate::{
     },
     body::LimitBody,
     config::GatewayConfig,
+    egress::{EgressForwardResult, EgressTarget, EgressTransportManager},
     error::{GatewayError, Result},
     events::{EventSink, new_connection_id},
     flow::{FlowOutcome, FlowRecord, FlowSink},
@@ -86,6 +87,8 @@ pub struct MitmDeps {
     pub flow: Option<Arc<dyn FlowSink>>,
     /// 实验性 BabelTele 上下文优化器（默认 None 或全部 Agent=Off）。
     pub babeltele: Option<Arc<BabelTeleContextOptimizer>>,
+    /// Egress TLS Profile 传输管理器（None = 恒走标准传输）。
+    pub egress: Option<Arc<EgressTransportManager>>,
 }
 
 /// 已绑定的内部 MITM 监听。
@@ -860,6 +863,31 @@ impl OriginService {
             .body(full_body(Bytes::new()))
             .unwrap_or_else(|_| unreachable_response());
 
+        let skipped_egress = self
+            .deps
+            .egress
+            .as_ref()
+            .and_then(|mgr| {
+                mgr.resolve_binding(&EgressTarget {
+                    provider: "",
+                    endpoint_id: &endpoint_id,
+                    host: self.origin.host(),
+                    port: self.origin.port(),
+                })
+            })
+            .map(
+                |(target_key, binding)| qioqio_contract::EgressTlsExecutionInfo {
+                    target_key: Some(target_key),
+                    configured_profile: binding.profile,
+                    actual_transport: "standard".to_string(),
+                    actual_profile: "standard".to_string(),
+                    fallback_mode: binding.fallback_mode,
+                    fallback_triggered: false,
+                    fallback_reason: Some("websocket_upgrade_uses_standard_transport".to_string()),
+                    negotiated_alpn: None,
+                    status: "skipped_websocket".to_string(),
+                },
+            );
         // relay + flow（101 已交付，upgrade socket 由 hyper 提供）。
         let connection_id = self.connection_id.clone();
         let identity = self.identity.clone();
@@ -895,6 +923,7 @@ impl OriginService {
                             outcome,
                             detail: format!("ws relay outcome={:?}", result.outcome),
                             dev: dev.clone(),
+                            egress_tls_profile: skipped_egress,
                             ..ws_relay_flow_record(
                                 &connection_id,
                                 &endpoint_id,
@@ -920,6 +949,7 @@ impl OriginService {
                             outcome: FlowOutcome::ClientCancelled,
                             detail: "upgrade socket unavailable".to_string(),
                             dev,
+                            egress_tls_profile: skipped_egress,
                             ..ws_relay_flow_record(
                                 &connection_id,
                                 &endpoint_id,
@@ -1166,8 +1196,18 @@ async fn forward_http_request(
             tls: Some(&deps.upstream_tls),
             handshake_timeout: config.timeouts.mitm_handshake,
         };
+        let egress_target = EgressTarget {
+            provider: &provider,
+            endpoint_id: decision.endpoint_id.as_deref().unwrap_or(""),
+            host: target.host(),
+            port: target.port(),
+        };
         let started = Instant::now();
-        let response = match forward_request(spec).await {
+        let EgressForwardResult {
+            response: forwarded,
+            egress_tls_profile,
+        } = dispatch_forward(deps, spec, egress_target).await;
+        let response = match forwarded {
             Ok(response) => response,
             Err(err) => {
                 let snap = request_tap.snapshot();
@@ -1177,6 +1217,7 @@ async fn forward_http_request(
                     truncated: snap.truncated,
                     binary_omitted: snap.binary_omitted,
                     dev,
+                    egress_tls_profile,
                 };
                 emit_upstream_error(&deps.sink, connection_id, origin, &err);
                 record_flow(
@@ -1205,6 +1246,7 @@ async fn forward_http_request(
         let capture = RequestCapture {
             content_type: request_mime,
             dev,
+            egress_tls_profile,
             ..RequestCapture::default()
         };
         return finish_tapped_response(
@@ -1264,6 +1306,7 @@ async fn forward_http_request(
         truncated: request_body_truncated,
         binary_omitted: false,
         dev,
+        egress_tls_profile: None,
     };
 
     // 决策（带 original_model；规则可按 model 匹配）。
@@ -1466,10 +1509,21 @@ async fn forward_http_request(
         tls: Some(&deps.upstream_tls),
         handshake_timeout: config.timeouts.mitm_handshake,
     };
+    let egress_target = EgressTarget {
+        provider: &provider,
+        endpoint_id: decision.endpoint_id.as_deref().unwrap_or(""),
+        host: target.host(),
+        port: target.port(),
+    };
 
     // 提交上游（此后绝不重试/换 provider——fallback 只发生在提交前）。
     let started = Instant::now();
-    let response = match forward_request(spec).await {
+    let EgressForwardResult {
+        response: forwarded,
+        egress_tls_profile,
+    } = dispatch_forward(deps, spec, egress_target).await;
+    request.egress_tls_profile = egress_tls_profile;
+    let response = match forwarded {
         Ok(response) => response,
         Err(err) => {
             emit_upstream_error(&deps.sink, connection_id, origin, &err);
@@ -1568,6 +1622,21 @@ async fn forward_http_request(
         None,
         babel_tele_metrics,
     )
+}
+
+async fn dispatch_forward<'a>(
+    deps: &MitmDeps,
+    spec: crate::forward::ForwardSpec<'a>,
+    egress_target: EgressTarget<'a>,
+) -> EgressForwardResult {
+    if let Some(egress) = &deps.egress {
+        egress.forward(spec, egress_target).await
+    } else {
+        EgressForwardResult {
+            response: forward_request(spec).await,
+            egress_tls_profile: None,
+        }
+    }
 }
 
 fn apply_route_plan(
@@ -1670,6 +1739,7 @@ fn finish_tapped_response(
         base.request_body_truncated = request.truncated;
         base.request_binary_omitted = request.binary_omitted;
         base.dev = request.dev;
+        base.egress_tls_profile = request.egress_tls_profile;
         if let Some(dev) = base.dev.as_mut() {
             // 上游响应头（forward 已剥 hop-by-hop；即回给客户端的端到端头）。
             dev.response_headers = capture_headers(&parts.headers, redact);
@@ -2081,6 +2151,7 @@ fn emit_mode_b_flow(
         record.response_body_truncated = truncated;
     }
     record.babel_tele = Some(babel_tele);
+    record.egress_tls_profile = request.egress_tls_profile.clone();
     flow.record(record);
 }
 
@@ -2094,6 +2165,7 @@ struct RequestCapture {
     truncated: bool,
     binary_omitted: bool,
     dev: Option<DevCapture>,
+    egress_tls_profile: Option<qioqio_contract::EgressTlsExecutionInfo>,
 }
 
 /// FlowRecord 预填（时序/usage/status 由 tap 补齐）。
@@ -2182,6 +2254,7 @@ fn record_flow(
     record.request_body_truncated = request.truncated;
     record.request_binary_omitted = request.binary_omitted;
     record.dev = request.dev.clone();
+    record.egress_tls_profile = request.egress_tls_profile.clone();
     flow.record(record);
 }
 

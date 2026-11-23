@@ -118,6 +118,9 @@ pub struct FlowRecord {
     /// 实验性 BabelTele 上下文优化观测元数据（默认 None）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub babel_tele: Option<qioqio_contract::BabelTeleMetrics>,
+    /// Egress TLS / HTTP2 Profile 执行情况（默认 standard 可缺席）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_tls_profile: Option<qioqio_contract::EgressTlsExecutionInfo>,
 }
 
 impl Default for FlowRecord {
@@ -165,6 +168,7 @@ impl Default for FlowRecord {
             request_body_truncated: false,
             response_body_truncated: false,
             babel_tele: None,
+            egress_tls_profile: None,
         }
     }
 }
