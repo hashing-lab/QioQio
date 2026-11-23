@@ -1626,6 +1626,12 @@ pub struct RequestLog {
     /// Stage 06：请求级 Middleware 执行轨迹（含耗时、状态与脱敏审计摘要，不含敏感正文）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub middleware_trace: Vec<MiddlewareTraceEntry>,
+    /// Stage 08：连接/请求建立时绑定的上游链路快照（如 direct / http://... / socks5://...）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_path: Option<String>,
+    /// Stage 08：连接/请求创建时所属上游配置 Epoch（切换上游后不重写旧连接归属）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_epoch: Option<u64>,
 }
 
 /* ------------------------------------------------------------------ */
@@ -2151,6 +2157,25 @@ pub enum AttributionFusionSource {
     Unknown,
 }
 
+/// 归因证据层级（UI 明确区分 Verified / Inferred / Unknown）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributionTier {
+    Verified,
+    Inferred,
+    #[default]
+    Unknown,
+}
+
+/// 单条归因证据条目（只增补，不伪造权威身份）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttributionEvidenceItem {
+    pub kind: String,
+    pub tier: AttributionTier,
+    pub value: String,
+}
+
 /// 请求级融合应用归因视图（独立于 PolicyEvaluator 的 `AppIdentity.stable_key`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2170,6 +2195,12 @@ pub struct ApplicationAttribution {
     pub candidate_apps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<String>,
+    /// Stage 08：UI 清晰展示层级（Verified / Inferred / Unknown）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<AttributionTier>,
+    /// Stage 08：支撑本次归因结论的多维证据明细。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<AttributionEvidenceItem>,
 }
 
 /// 单个 JA4 的历史观测画像记录。
@@ -2213,7 +2244,7 @@ pub struct ManualBindingUpsert {
     pub note: Option<String>,
 }
 
-/// 运行时 QUIC Initial 指纹采集能力声明（绝不虚报未挂载的能力）。
+/// 运行时 QUIC Initial 指纹采集能力声明（绝不虚报未挂载的能力，严格分离指纹识别与 HTTP/3 MITM 状态）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuicCaptureCapability {
@@ -2221,6 +2252,12 @@ pub struct QuicCaptureCapability {
     pub parser_ready: bool,
     pub live_capture_active: bool,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mitm_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_addr: Option<String>,
 }
 
 /// `GET /api/fingerprints/profiles` 快照响应。
@@ -2230,6 +2267,188 @@ pub struct FingerprintProfilesSnapshot {
     pub profiles: Vec<FingerprintProfileRecord>,
     pub manual_bindings: Vec<ManualFingerprintBinding>,
     pub quic_capability: QuicCaptureCapability,
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.13 Network Compatibility, QUIC, Watchdog & Coexistence (Stage 08) */
+/* ------------------------------------------------------------------ */
+
+/// 单次 QUIC / JA4 QUIC 观测样本记录（指纹识别状态与 MITM 状态严格分离）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuicObservationRecord {
+    pub id: String,
+    pub observed_at: f64,
+    pub peer_addr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_version: Option<String>,
+    /// `"captured"` | `"incomplete"` | `"parse_failed"` | `"unsupported_version"` | `"insufficient_key_material"`
+    pub fingerprint_status: String,
+    /// `"passthrough_only"`（明确标注未进行 HTTP/3 MITM 解密）
+    pub mitm_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ja4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ja3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni_present: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// 运行时 QUIC 观测与安全透传状态汇总。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuicRuntimeSnapshot {
+    pub capability: QuicCaptureCapability,
+    pub packets_forwarded: u64,
+    pub packets_captured: u64,
+    pub parse_failures: u64,
+    pub unsupported_versions: u64,
+    pub insufficient_key_material: u64,
+    #[serde(default)]
+    pub recent_observations: Vec<QuicObservationRecord>,
+}
+
+/// `POST /api/network/quic/inspect` 请求体（一组连续或乱序的 QUIC UDP 数据报 hex）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuicInspectRequest {
+    #[serde(default)]
+    pub datagrams_hex: Vec<String>,
+}
+
+/// `POST /api/network/quic/inspect` 响应（明确区分指纹提取结果与 passthrough-only 状态）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuicInspectResponse {
+    pub fingerprint_status: String,
+    pub mitm_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_version_raw: Option<u32>,
+    pub ingress_tls: IngressTlsInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// TLS Pinning / CA 拒绝握手失败记录（安全建议固定为透传，绝不绕过 Pinning）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TlsPinningHostEvent {
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    pub classification: String,
+    pub detail: String,
+    pub action: String,
+    pub observed_at: f64,
+}
+
+/// TLS 兼容性策略与诊断快照。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TlsCompatibilitySnapshot {
+    pub pinning_policy: String,
+    #[serde(default)]
+    pub available_egress_presets: Vec<String>,
+    #[serde(default)]
+    pub egress_impersonation_modes: Vec<String>,
+    #[serde(default)]
+    pub handshake_failures: Vec<TlsPinningHostEvent>,
+}
+
+/// 上游代理探测与故障分类诊断结果。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamProbeDiagnostic {
+    pub target: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<String>,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    pub checked_at: f64,
+}
+
+/// 上游共存（Clash / Mihomo / Direct）与连接 Epoch 状态。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamCoexistenceStatus {
+    pub configured_upstream: String,
+    pub resolved_upstream: String,
+    pub current_epoch: u64,
+    pub established_connection_migration: String,
+    #[serde(default)]
+    pub loop_guard_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe: Option<UpstreamProbeDiagnostic>,
+}
+
+/// Watchdog 防抖、RPC 瞬态免疫与恢复审计快照。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchdogStatusSnapshot {
+    pub state: HealthState,
+    pub failure_threshold: u32,
+    pub consecutive_health_failures: u32,
+    pub transient_rpc_errors: u64,
+    pub min_action_interval_secs: f64,
+    pub external_conflict_detected: bool,
+    pub last_decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action_at: Option<f64>,
+}
+
+impl Default for WatchdogStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            state: HealthState::Ok,
+            failure_threshold: 3,
+            consecutive_health_failures: 0,
+            transient_rpc_errors: 0,
+            min_action_interval_secs: 10.0,
+            external_conflict_detected: false,
+            last_decision: "healthy".to_string(),
+            last_action_reason: None,
+            last_action_at: None,
+        }
+    }
+}
+
+/// 分平台网络兼容与实测覆盖说明（如实标记未测项）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformNetworkCapability {
+    pub platform: String,
+    pub takeover_mechanism: String,
+    pub process_attribution: String,
+    pub quic_capture_support: String,
+    pub ca_trust_policy: String,
+    pub test_coverage: String,
+    pub notes: String,
+}
+
+/// `GET /api/network/compatibility` 汇总快照。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkCompatibilitySnapshot {
+    pub contract_version: u32,
+    pub watchdog: WatchdogStatusSnapshot,
+    pub quic: QuicRuntimeSnapshot,
+    pub tls: TlsCompatibilitySnapshot,
+    pub upstream: UpstreamCoexistenceStatus,
+    #[serde(default)]
+    pub platform_matrix: Vec<PlatformNetworkCapability>,
 }
 
 /// 实验性 BabelTele 上下文优化模式（默认 Off）。
@@ -4071,6 +4290,114 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<ExternalMcpServerConfig>(mcp_j).unwrap(),
             mcp
+        );
+    }
+
+    #[test]
+    fn stage08_network_compatibility_dto_serde_roundtrip() {
+        let attr = ApplicationAttribution {
+            app_name: "claude-code".into(),
+            app_id: Some("claude".into()),
+            attribution_source: AttributionFusionSource::Authoritative,
+            confidence: AttributionConfidence::Authoritative,
+            ja4: Some("t13d1516h2_8daaf6152771_e5627efa2ab1".into()),
+            ambiguous: false,
+            conflict: false,
+            candidate_apps: vec![],
+            explanation: Some("Verified PID + start_time".into()),
+            tier: Some(AttributionTier::Verified),
+            evidence: vec![AttributionEvidenceItem {
+                kind: "pid_start_time".into(),
+                tier: AttributionTier::Verified,
+                value: "pid=4242".into(),
+            }],
+        };
+        let a_j = serde_json::to_value(&attr).unwrap();
+        assert_eq!(a_j["tier"], "verified");
+        assert_eq!(
+            serde_json::from_value::<ApplicationAttribution>(a_j).unwrap(),
+            attr
+        );
+
+        let snap = NetworkCompatibilitySnapshot {
+            contract_version: CONTRACT_VERSION,
+            watchdog: WatchdogStatusSnapshot::default(),
+            quic: QuicRuntimeSnapshot {
+                capability: QuicCaptureCapability {
+                    status: "parser_ready".into(),
+                    parser_ready: true,
+                    live_capture_active: false,
+                    reason: "Passthrough only for HTTP/3".into(),
+                    fingerprint_status: Some("supported_offline_and_udp_relay".into()),
+                    mitm_status: Some("passthrough_only".into()),
+                    listen_addr: None,
+                },
+                packets_forwarded: 12,
+                packets_captured: 2,
+                parse_failures: 0,
+                unsupported_versions: 1,
+                insufficient_key_material: 3,
+                recent_observations: vec![QuicObservationRecord {
+                    id: "quic-1".into(),
+                    observed_at: 1000.0,
+                    peer_addr: "127.0.0.1:50000".into(),
+                    upstream_addr: Some("127.0.0.1:8443".into()),
+                    quic_version: Some("v1".into()),
+                    fingerprint_status: "captured".into(),
+                    mitm_status: "passthrough_only".into(),
+                    ja4: Some("q13d0204h3_aaaa_bbbb".into()),
+                    ja3: Some("deadbeef".into()),
+                    alpn: Some("h3".into()),
+                    sni_present: Some(true),
+                    detail: None,
+                }],
+            },
+            tls: TlsCompatibilitySnapshot {
+                pinning_policy: "safe_passthrough_never_bypass_pinning".into(),
+                available_egress_presets: vec!["standard".into(), "observed_ingress".into()],
+                egress_impersonation_modes: vec![
+                    "observed_ingress_hint".into(),
+                    "explicit_profile".into(),
+                ],
+                handshake_failures: vec![TlsPinningHostEvent {
+                    host: "pinned.example.com".into(),
+                    port: 443,
+                    app: Some("claude".into()),
+                    classification: "client_rejected_ca_or_pinned".into(),
+                    detail: "unknown ca alert".into(),
+                    action: "safe_passthrough_never_bypass_pinning".into(),
+                    observed_at: 1001.0,
+                }],
+            },
+            upstream: UpstreamCoexistenceStatus {
+                configured_upstream: "auto".into(),
+                resolved_upstream: "http://127.0.0.1:7890".into(),
+                current_epoch: 1,
+                established_connection_migration: "not_supported_new_connections_only".into(),
+                loop_guard_ports: vec![18080, 18081, 18082],
+                last_probe: Some(UpstreamProbeDiagnostic {
+                    target: "http://127.0.0.1:7890".into(),
+                    ok: true,
+                    failure_kind: None,
+                    detail: "reachable".into(),
+                    latency_ms: Some(2),
+                    checked_at: 1002.0,
+                }),
+            },
+            platform_matrix: vec![PlatformNetworkCapability {
+                platform: "macos".into(),
+                takeover_mechanism: "SystemConfiguration/scproxy".into(),
+                process_attribution: "lsof+ps".into(),
+                quic_capture_support: "udp_relay_and_quic_initial".into(),
+                ca_trust_policy: "explicit_user_auth_only".into(),
+                test_coverage: "verified_mock_and_loopback".into(),
+                notes: "Redirector passive probe only".into(),
+            }],
+        };
+        let s_j = serde_json::to_value(&snap).unwrap();
+        assert_eq!(
+            serde_json::from_value::<NetworkCompatibilitySnapshot>(s_j).unwrap(),
+            snap
         );
     }
 }

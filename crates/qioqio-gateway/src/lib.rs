@@ -61,6 +61,7 @@ pub mod llm;
 pub mod middleware;
 pub mod mitm;
 pub mod policy;
+pub mod quic;
 pub mod redact;
 pub mod relay;
 pub mod secret;
@@ -88,7 +89,9 @@ pub use llm::{KeyResolver, LlmError, LlmGateway, RouteOutcome, RoutePlan};
 pub use middleware::MiddlewarePipeline;
 pub use mitm::{MitmDeps, MitmHandle, MitmServer};
 pub use policy::{MitmAppPayload, PolicyPlane, PolicySnapshot};
+pub use quic::{QuicObserverRegistry, QuicPassthroughHandle, QuicPassthroughRelay};
 pub use sse::{SseDecodeError, SseDecoder, SseEvent};
+pub use upstream::UpstreamFailureKind;
 pub use ws::{
     Frame, Opcode, Utf8Validator, WsError, WsHandshakeError, WsRelayOutcome, WsRelayResult,
     accept_key, generate_client_key, read_frame, relay_ws_frames, write_frame,

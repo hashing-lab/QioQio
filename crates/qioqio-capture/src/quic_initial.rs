@@ -117,6 +117,7 @@ pub enum QuicInitialError {
     Malformed(&'static str),
     UnsupportedVersion(u32),
     NotInitialPacket,
+    InsufficientKeyMaterial,
     CryptoFailed,
     BufferOverflow,
 }
@@ -599,8 +600,214 @@ pub fn parse_quic_initial_datagram(datagram: &[u8], observed_at: u64) -> Ingress
         QuicFeedOutcome::Rejected(
             QuicInitialError::Malformed(_)
             | QuicInitialError::CryptoFailed
-            | QuicInitialError::BufferOverflow,
+            | QuicInitialError::BufferOverflow
+            | QuicInitialError::InsufficientKeyMaterial,
         ) => status_info(TlsCaptureStatus::Malformed, "quic_initial", observed_at),
+    }
+}
+
+/// 分离式 QUIC 检查输出（明确区分指纹提取状态与仅安全透传状态）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuicInspectionOutcome {
+    /// `"captured"` | `"incomplete"` | `"parse_failed"` | `"unsupported_version"` | `"insufficient_key_material"`
+    pub fingerprint_status: String,
+    /// 恒为 `"passthrough_only"`（明确不提供 HTTP/3 MITM 解密）。
+    pub mitm_status: String,
+    pub quic_version: Option<String>,
+    pub quic_version_raw: Option<u32>,
+    pub ingress_tls: IngressTlsInfo,
+    pub detail: Option<String>,
+}
+
+/// 轻量只读检查单个 UDP 数据报头部的 QUIC 版本与包类型（不解密载荷）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuicHeaderProbe {
+    pub version_raw: Option<u32>,
+    pub version_label: Option<String>,
+    pub is_long_header: bool,
+    pub is_initial: bool,
+    pub is_quic_protected_non_initial: bool,
+}
+
+#[must_use]
+pub fn inspect_packet_header(datagram: &[u8]) -> QuicHeaderProbe {
+    let Some(&first) = datagram.first() else {
+        return QuicHeaderProbe {
+            version_raw: None,
+            version_label: None,
+            is_long_header: false,
+            is_initial: false,
+            is_quic_protected_non_initial: false,
+        };
+    };
+    let is_long = (first & 0x80) != 0;
+    if !is_long {
+        let fixed_set = (first & 0x40) != 0;
+        return QuicHeaderProbe {
+            version_raw: None,
+            version_label: None,
+            is_long_header: false,
+            is_initial: false,
+            is_quic_protected_non_initial: fixed_set && datagram.len() >= 8,
+        };
+    }
+    if datagram.len() < 5 {
+        return QuicHeaderProbe {
+            version_raw: None,
+            version_label: None,
+            is_long_header: true,
+            is_initial: false,
+            is_quic_protected_non_initial: false,
+        };
+    }
+    let version_raw = u32::from_be_bytes([datagram[1], datagram[2], datagram[3], datagram[4]]);
+    let version = QuicVersion::from_wire(version_raw);
+    let version_label = match version {
+        Some(QuicVersion::V1) => Some("v1".to_string()),
+        Some(QuicVersion::V2) => Some("v2".to_string()),
+        None if version_raw == 0 => Some("version_negotiation".to_string()),
+        None => Some(format!("0x{version_raw:08x}")),
+    };
+    let pkt_type = (first >> 4) & 0x03;
+    let is_initial = version.is_some_and(|v| (first & 0x40) != 0 && pkt_type == v.initial_packet_type());
+    let is_quic_protected_non_initial = version.is_some() && (first & 0x40) != 0 && !is_initial;
+    QuicHeaderProbe {
+        version_raw: Some(version_raw),
+        version_label,
+        is_long_header: true,
+        is_initial,
+        is_quic_protected_non_initial,
+    }
+}
+
+/// 针对一组（单包或多包乱序）QUIC UDP 数据报执行解密分类与 JA4 `q...` 提取。
+#[must_use]
+pub fn inspect_quic_datagrams(datagrams: &[&[u8]], observed_at: u64) -> QuicInspectionOutcome {
+    const MITM_STATUS: &str = "passthrough_only";
+    if datagrams.is_empty() {
+        return QuicInspectionOutcome {
+            fingerprint_status: "incomplete".to_string(),
+            mitm_status: MITM_STATUS.to_string(),
+            quic_version: None,
+            quic_version_raw: None,
+            ingress_tls: status_info(TlsCaptureStatus::Incomplete, "quic_initial", observed_at),
+            detail: Some("no datagrams provided".to_string()),
+        };
+    }
+    let mut asm = QuicInitialAssembler::new();
+    let mut header_probe = inspect_packet_header(datagrams[0]);
+    let mut last_outcome = QuicFeedOutcome::NeedMoreData;
+    for dgram in datagrams {
+        let probe = inspect_packet_header(dgram);
+        if header_probe.version_raw.is_none() || probe.is_initial {
+            header_probe = probe;
+        }
+        last_outcome = asm.feed_datagram(dgram, observed_at);
+        if matches!(last_outcome, QuicFeedOutcome::Captured(_)) {
+            break;
+        }
+    }
+    classify_feed_outcome(&last_outcome, &header_probe, observed_at)
+}
+
+/// 将单步 [`QuicFeedOutcome`] 与包头探测映射为面向观测/UI 的分类结论。
+#[must_use]
+pub fn classify_feed_outcome(
+    outcome: &QuicFeedOutcome,
+    header_probe: &QuicHeaderProbe,
+    observed_at: u64,
+) -> QuicInspectionOutcome {
+    const MITM_STATUS: &str = "passthrough_only";
+    match outcome {
+        QuicFeedOutcome::Captured(info) => QuicInspectionOutcome {
+            fingerprint_status: "captured".to_string(),
+            mitm_status: MITM_STATUS.to_string(),
+            quic_version: header_probe.version_label.clone(),
+            quic_version_raw: header_probe.version_raw,
+            ingress_tls: (**info).clone(),
+            detail: None,
+        },
+        QuicFeedOutcome::NeedMoreData | QuicFeedOutcome::Rejected(QuicInitialError::Incomplete) => {
+            QuicInspectionOutcome {
+                fingerprint_status: "incomplete".to_string(),
+                mitm_status: MITM_STATUS.to_string(),
+                quic_version: header_probe.version_label.clone(),
+                quic_version_raw: header_probe.version_raw,
+                ingress_tls: status_info(TlsCaptureStatus::Incomplete, "quic_initial", observed_at),
+                detail: Some("awaiting additional QUIC CRYPTO frames to complete ClientHello".to_string()),
+            }
+        }
+        QuicFeedOutcome::Rejected(QuicInitialError::UnsupportedVersion(ver)) => {
+            QuicInspectionOutcome {
+                fingerprint_status: "unsupported_version".to_string(),
+                mitm_status: MITM_STATUS.to_string(),
+                quic_version: Some(format!("0x{ver:08x}")),
+                quic_version_raw: Some(*ver),
+                ingress_tls: status_info(TlsCaptureStatus::Unsupported, "quic_initial", observed_at),
+                detail: Some(format!(
+                    "QUIC wire version 0x{ver:08x} unsupported (only RFC 9001 v1 & RFC 9369 v2 Initial salts are supported)"
+                )),
+            }
+        }
+        QuicFeedOutcome::Rejected(QuicInitialError::InsufficientKeyMaterial) => {
+            QuicInspectionOutcome {
+                fingerprint_status: "insufficient_key_material".to_string(),
+                mitm_status: MITM_STATUS.to_string(),
+                quic_version: header_probe.version_label.clone(),
+                quic_version_raw: header_probe.version_raw,
+                ingress_tls: status_info(TlsCaptureStatus::Unsupported, "quic_initial", observed_at),
+                detail: Some(
+                    "QUIC packet uses non-Initial traffic keys not derivable from Initial salt; safe passthrough only".to_string(),
+                ),
+            }
+        }
+        QuicFeedOutcome::Rejected(QuicInitialError::NotInitialPacket) => {
+            if header_probe.is_quic_protected_non_initial {
+                QuicInspectionOutcome {
+                    fingerprint_status: "insufficient_key_material".to_string(),
+                    mitm_status: MITM_STATUS.to_string(),
+                    quic_version: header_probe.version_label.clone(),
+                    quic_version_raw: header_probe.version_raw,
+                    ingress_tls: status_info(TlsCaptureStatus::Unsupported, "quic_initial", observed_at),
+                    detail: Some(
+                        "QUIC Handshake/0-RTT/1-RTT packet cannot be decrypted without TLS keylog; safe passthrough only".to_string(),
+                    ),
+                }
+            } else {
+                QuicInspectionOutcome {
+                    fingerprint_status: "parse_failed".to_string(),
+                    mitm_status: MITM_STATUS.to_string(),
+                    quic_version: header_probe.version_label.clone(),
+                    quic_version_raw: header_probe.version_raw,
+                    ingress_tls: status_info(TlsCaptureStatus::NotTls, "quic_initial", observed_at),
+                    detail: Some("not a QUIC Initial packet".to_string()),
+                }
+            }
+        }
+        QuicFeedOutcome::Rejected(QuicInitialError::Malformed(why)) => QuicInspectionOutcome {
+            fingerprint_status: "parse_failed".to_string(),
+            mitm_status: MITM_STATUS.to_string(),
+            quic_version: header_probe.version_label.clone(),
+            quic_version_raw: header_probe.version_raw,
+            ingress_tls: status_info(TlsCaptureStatus::Malformed, "quic_initial", observed_at),
+            detail: Some(format!("malformed QUIC Initial: {why}")),
+        },
+        QuicFeedOutcome::Rejected(QuicInitialError::CryptoFailed) => QuicInspectionOutcome {
+            fingerprint_status: "parse_failed".to_string(),
+            mitm_status: MITM_STATUS.to_string(),
+            quic_version: header_probe.version_label.clone(),
+            quic_version_raw: header_probe.version_raw,
+            ingress_tls: status_info(TlsCaptureStatus::Malformed, "quic_initial", observed_at),
+            detail: Some("QUIC Initial AEAD / Header Protection verification failed".to_string()),
+        },
+        QuicFeedOutcome::Rejected(QuicInitialError::BufferOverflow) => QuicInspectionOutcome {
+            fingerprint_status: "parse_failed".to_string(),
+            mitm_status: MITM_STATUS.to_string(),
+            quic_version: header_probe.version_label.clone(),
+            quic_version_raw: header_probe.version_raw,
+            ingress_tls: status_info(TlsCaptureStatus::Malformed, "quic_initial", observed_at),
+            detail: Some("QUIC Initial CRYPTO reassembly buffer exceeded 16 KiB cap".to_string()),
+        },
     }
 }
 
@@ -612,6 +819,38 @@ pub fn current_runtime_quic_capability() -> QuicCaptureCapability {
         parser_ready: true,
         live_capture_active: false,
         reason: "当前代理前端与 MITM 网关仅监听本机 TCP 端口，未介入实时 UDP/QUIC 转发；解耦版 RFC 9001/9369 QUIC Initial 解密与 JA4 q 前缀解析器已就绪。".to_string(),
+        fingerprint_status: Some("parser_ready_unmounted".to_string()),
+        mitm_status: Some("passthrough_only_http3_mitm_unsupported".to_string()),
+        listen_addr: None,
+    }
+}
+
+/// 返回含活跃 UDP 观测/透传中继状态的真实 QUIC 能力声明（严格区分指纹识别与 HTTP/3 MITM）。
+#[must_use]
+pub fn live_runtime_quic_capability(listen_addr: Option<String>) -> QuicCaptureCapability {
+    let active = listen_addr.is_some();
+    QuicCaptureCapability {
+        status: if active {
+            "observing_udp_passthrough".to_string()
+        } else {
+            "parser_ready".to_string()
+        },
+        parser_ready: true,
+        live_capture_active: active,
+        reason: if let Some(addr) = &listen_addr {
+            format!(
+                "UDP QUIC 透传观测已在 {addr} 挂载：可解密 RFC 9001/9369 Initial 并计算 JA4 q 指纹；HTTP/3 MITM 明确不支持，一律安全透传。"
+            )
+        } else {
+            "RFC 9001/9369 QUIC Initial 解密与 JA4 q 指纹解析就绪（支持 UDP 中继与样本检视）；HTTP/3 完整 MITM 明确不支持，一律安全透传。".to_string()
+        },
+        fingerprint_status: Some(if active {
+            "supported_live".to_string()
+        } else {
+            "supported_offline_and_udp_relay".to_string()
+        }),
+        mitm_status: Some("passthrough_only_http3_mitm_unsupported".to_string()),
+        listen_addr,
     }
 }
 
@@ -661,6 +900,133 @@ fn decode_packet_number(largest_pn: u64, truncated_pn: u64, pn_len: usize) -> u6
     }
 }
 
+fn encode_varint_bytes(val: u64, out: &mut Vec<u8>) {
+    if val < 64 {
+        out.push(val as u8);
+    } else if val < 16_384 {
+        let v = (val as u16) | 0x4000;
+        out.extend_from_slice(&v.to_be_bytes());
+    } else if val < 1_073_741_824 {
+        let v = (val as u32) | 0x8000_0000;
+        out.extend_from_slice(&v.to_be_bytes());
+    } else {
+        let v = val | 0xc000_0000_0000_0000;
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+/// 构造真实 TLS 1.3 ClientHello Handshake 报文（供 QUIC CRYPTO 测试样本与验证夹具使用）。
+#[must_use]
+pub fn build_sample_quic_tls_client_hello(sni: &str, alpn: &str) -> Vec<u8> {
+    let mut exts = Vec::new();
+    {
+        let host = sni.as_bytes();
+        let list_len = (1 + 2 + host.len()) as u16;
+        let ext_len = 2 + list_len;
+        exts.extend_from_slice(&0x0000u16.to_be_bytes());
+        exts.extend_from_slice(&ext_len.to_be_bytes());
+        exts.extend_from_slice(&list_len.to_be_bytes());
+        exts.push(0x00);
+        exts.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        exts.extend_from_slice(host);
+    }
+    exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17]);
+    exts.extend_from_slice(&[0x00, 0x0d, 0x00, 0x04, 0x00, 0x02, 0x04, 0x03]);
+    {
+        let ab = alpn.as_bytes();
+        let list_len = (1 + ab.len()) as u16;
+        let ext_len = 2 + list_len;
+        exts.extend_from_slice(&0x0010u16.to_be_bytes());
+        exts.extend_from_slice(&ext_len.to_be_bytes());
+        exts.extend_from_slice(&list_len.to_be_bytes());
+        exts.push(ab.len() as u8);
+        exts.extend_from_slice(ab);
+    }
+    exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0x11; 32]);
+    body.push(0x00);
+    body.extend_from_slice(&[0x00, 0x04, 0x13, 0x01, 0x13, 0x02]);
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+
+    let hs_len = body.len();
+    let mut msg = Vec::with_capacity(4 + hs_len);
+    msg.push(0x01);
+    msg.push(((hs_len >> 16) & 0xff) as u8);
+    msg.push(((hs_len >> 8) & 0xff) as u8);
+    msg.push((hs_len & 0xff) as u8);
+    msg.extend_from_slice(&body);
+    msg
+}
+
+/// 按 RFC 9001 (v1) / RFC 9369 (v2) 加密封包真实 QUIC Initial UDP 数据报（用于集成测试与检视验证）。
+#[must_use]
+pub fn seal_quic_initial_packet_fixture(
+    version: QuicVersion,
+    dcid: &[u8],
+    pn: u64,
+    crypto_chunks: &[(usize, &[u8])],
+    pad_to_min_bytes: usize,
+) -> Vec<u8> {
+    let keys = derive_client_initial_keys(version, dcid).expect("derive");
+
+    let mut plaintext = Vec::new();
+    for &(offset, chunk) in crypto_chunks {
+        plaintext.push(0x06);
+        encode_varint_bytes(offset as u64, &mut plaintext);
+        encode_varint_bytes(chunk.len() as u64, &mut plaintext);
+        plaintext.extend_from_slice(chunk);
+    }
+    let pn_bytes = [(pn & 0xff) as u8];
+    let mut hdr = Vec::new();
+    let first_unprotected = 0xc0 | (version.initial_packet_type() << 4);
+    hdr.push(first_unprotected);
+    hdr.extend_from_slice(&version.wire_version().to_be_bytes());
+    hdr.push(dcid.len() as u8);
+    hdr.extend_from_slice(dcid);
+    hdr.push(0x00);
+    encode_varint_bytes(0, &mut hdr);
+    let min_plaintext = 20usize;
+    while plaintext.len() < min_plaintext
+        || hdr.len() + 2 + pn_bytes.len() + plaintext.len() + 16 < pad_to_min_bytes
+    {
+        plaintext.push(0x00);
+    }
+    let payload_len = (pn_bytes.len() + plaintext.len() + 16) as u64;
+    encode_varint_bytes(payload_len, &mut hdr);
+    let pn_offset = hdr.len();
+    hdr.extend_from_slice(&pn_bytes);
+
+    let mut nonce_bytes = keys.iv;
+    let pn_be = pn.to_be_bytes();
+    for i in 0..8 {
+        nonce_bytes[4 + i] ^= pn_be[i];
+    }
+    let aead = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &keys.key).unwrap());
+    let mut payload = plaintext;
+    aead.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce_bytes),
+        Aad::from(&hdr),
+        &mut payload,
+    )
+    .expect("seal");
+
+    let mut packet = hdr;
+    packet.extend_from_slice(&payload);
+
+    let hp_key = HeaderProtectionKey::new(&AES_128, &keys.hp).unwrap();
+    let mask = hp_key
+        .new_mask(&packet[pn_offset + 4..pn_offset + 20])
+        .expect("mask");
+    packet[0] ^= mask[0] & 0x0f;
+    packet[pn_offset] ^= mask[1];
+    packet
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,75 +1048,10 @@ mod tests {
         out
     }
 
-    fn encode_varint(val: u64, out: &mut Vec<u8>) {
-        if val < 64 {
-            out.push(val as u8);
-        } else if val < 16_384 {
-            let v = (val as u16) | 0x4000;
-            out.extend_from_slice(&v.to_be_bytes());
-        } else if val < 1_073_741_824 {
-            let v = (val as u32) | 0x8000_0000;
-            out.extend_from_slice(&v.to_be_bytes());
-        } else {
-            let v = val | 0xc000_0000_0000_0000;
-            out.extend_from_slice(&v.to_be_bytes());
-        }
-    }
-
-    /// 构造一个真实的 TLS 1.3 ClientHello Handshake 报文（无 TLS Record 头，直接供 QUIC CRYPTO 使用）。
     fn sample_tls_client_hello(sni: &str, alpn: &str) -> Vec<u8> {
-        let mut exts = Vec::new();
-        // SNI (0x0000)
-        {
-            let host = sni.as_bytes();
-            let list_len = (1 + 2 + host.len()) as u16;
-            let ext_len = 2 + list_len;
-            exts.extend_from_slice(&0x0000u16.to_be_bytes());
-            exts.extend_from_slice(&ext_len.to_be_bytes());
-            exts.extend_from_slice(&list_len.to_be_bytes());
-            exts.push(0x00);
-            exts.extend_from_slice(&(host.len() as u16).to_be_bytes());
-            exts.extend_from_slice(host);
-        }
-        // Supported groups (0x000a): X25519 (29), P-256 (23)
-        exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17]);
-        // Signature algorithms (0x000d)
-        exts.extend_from_slice(&[0x00, 0x0d, 0x00, 0x04, 0x00, 0x02, 0x04, 0x03]);
-        // ALPN (0x0010): e.g. "h3"
-        {
-            let ab = alpn.as_bytes();
-            let list_len = (1 + ab.len()) as u16;
-            let ext_len = 2 + list_len;
-            exts.extend_from_slice(&0x0010u16.to_be_bytes());
-            exts.extend_from_slice(&ext_len.to_be_bytes());
-            exts.extend_from_slice(&list_len.to_be_bytes());
-            exts.push(ab.len() as u8);
-            exts.extend_from_slice(ab);
-        }
-        // Supported versions (0x002b): TLS 1.3 (0x0304)
-        exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
-
-        let mut body = Vec::new();
-        body.extend_from_slice(&[0x03, 0x03]); // legacy_version TLS 1.2
-        body.extend_from_slice(&[0x11; 32]); // client random
-        body.push(0x00); // empty legacy_session_id
-        // ciphersuites: TLS_AES_128_GCM_SHA256 (0x1301), TLS_AES_256_GCM_SHA384 (0x1302)
-        body.extend_from_slice(&[0x00, 0x04, 0x13, 0x01, 0x13, 0x02]);
-        body.extend_from_slice(&[0x01, 0x00]); // compression: null
-        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
-        body.extend_from_slice(&exts);
-
-        let hs_len = body.len();
-        let mut msg = Vec::with_capacity(4 + hs_len);
-        msg.push(0x01); // ClientHello
-        msg.push(((hs_len >> 16) & 0xff) as u8);
-        msg.push(((hs_len >> 8) & 0xff) as u8);
-        msg.push((hs_len & 0xff) as u8);
-        msg.extend_from_slice(&body);
-        msg
+        build_sample_quic_tls_client_hello(sni, alpn)
     }
 
-    /// 独立按照 RFC 9001 / RFC 9369 规则打包并加密 QUIC Initial 数据报，用于测试真解密与重组。
     fn seal_quic_initial_packet(
         version: QuicVersion,
         dcid: &[u8],
@@ -758,60 +1059,7 @@ mod tests {
         crypto_chunks: &[(usize, &[u8])],
         pad_to_min_bytes: usize,
     ) -> Vec<u8> {
-        let keys = derive_client_initial_keys(version, dcid).expect("derive");
-
-        let mut plaintext = Vec::new();
-        for &(offset, chunk) in crypto_chunks {
-            plaintext.push(0x06); // CRYPTO frame
-            encode_varint(offset as u64, &mut plaintext);
-            encode_varint(chunk.len() as u64, &mut plaintext);
-            plaintext.extend_from_slice(chunk);
-        }
-        // 确保 AEAD sample 偏移（pn_offset + 4）后至少有 16 字节密文+tag，或按 RFC 填到 1200 字节
-        let pn_bytes = [(pn & 0xff) as u8];
-        let mut hdr = Vec::new();
-        let first_unprotected = 0xc0 | (version.initial_packet_type() << 4); // pn_len - 1 = 0
-        hdr.push(first_unprotected);
-        hdr.extend_from_slice(&version.wire_version().to_be_bytes());
-        hdr.push(dcid.len() as u8);
-        hdr.extend_from_slice(dcid);
-        hdr.push(0x00); // empty SCID
-        encode_varint(0, &mut hdr); // empty token
-        let min_plaintext = 20usize;
-        while plaintext.len() < min_plaintext
-            || hdr.len() + 2 + pn_bytes.len() + plaintext.len() + 16 < pad_to_min_bytes
-        {
-            plaintext.push(0x00); // PADDING
-        }
-        let payload_len = (pn_bytes.len() + plaintext.len() + 16) as u64;
-        encode_varint(payload_len, &mut hdr);
-        let pn_offset = hdr.len();
-        hdr.extend_from_slice(&pn_bytes);
-
-        let mut nonce_bytes = keys.iv;
-        let pn_be = pn.to_be_bytes();
-        for i in 0..8 {
-            nonce_bytes[4 + i] ^= pn_be[i];
-        }
-        let aead = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &keys.key).unwrap());
-        let mut payload = plaintext;
-        aead.seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce_bytes),
-            Aad::from(&hdr),
-            &mut payload,
-        )
-        .expect("seal");
-
-        let mut packet = hdr;
-        packet.extend_from_slice(&payload);
-
-        let hp_key = HeaderProtectionKey::new(&AES_128, &keys.hp).unwrap();
-        let mask = hp_key
-            .new_mask(&packet[pn_offset + 4..pn_offset + 20])
-            .expect("mask");
-        packet[0] ^= mask[0] & 0x0f;
-        packet[pn_offset] ^= mask[1];
-        packet
+        seal_quic_initial_packet_fixture(version, dcid, pn, crypto_chunks, pad_to_min_bytes)
     }
 
     #[test]
@@ -926,5 +1174,71 @@ mod tests {
         assert_eq!(cap.status, "unobservable");
         assert!(cap.parser_ready);
         assert!(!cap.live_capture_active);
+    }
+
+    #[test]
+    fn stage08_inspect_quic_datagrams_classifies_all_states_and_keeps_passthrough_status() {
+        let dcid = hex_decode("8394c8f03e515708");
+        let ch = sample_tls_client_hello("api.anthropic.com", "h3");
+
+        // 1. v1 & v2 captured + passthrough_only
+        let v1_pkt = seal_quic_initial_packet(QuicVersion::V1, &dcid, 0, &[(0, &ch)], 1200);
+        let out_v1 = inspect_quic_datagrams(&[&v1_pkt], 100);
+        assert_eq!(out_v1.fingerprint_status, "captured");
+        assert_eq!(out_v1.mitm_status, "passthrough_only");
+        assert_eq!(out_v1.quic_version.as_deref(), Some("v1"));
+        assert!(out_v1.ingress_tls.ja4.as_deref().is_some_and(|s| s.starts_with("q13d")));
+
+        let v2_pkt = seal_quic_initial_packet(QuicVersion::V2, &dcid, 0, &[(0, &ch)], 1200);
+        let out_v2 = inspect_quic_datagrams(&[&v2_pkt], 101);
+        assert_eq!(out_v2.fingerprint_status, "captured");
+        assert_eq!(out_v2.mitm_status, "passthrough_only");
+        assert_eq!(out_v2.quic_version.as_deref(), Some("v2"));
+        assert_eq!(out_v2.ingress_tls.ja4, out_v1.ingress_tls.ja4);
+
+        // 2. Fragmented out-of-order ClientHello across 2 datagrams -> captured
+        let split = ch.len() / 2;
+        let p2 = seal_quic_initial_packet(QuicVersion::V1, &dcid, 1, &[(split, &ch[split..])], 600);
+        let p1 = seal_quic_initial_packet(QuicVersion::V1, &dcid, 0, &[(0, &ch[..split])], 600);
+        let incomplete = inspect_quic_datagrams(&[&p2], 102);
+        assert_eq!(incomplete.fingerprint_status, "incomplete");
+        assert_eq!(incomplete.mitm_status, "passthrough_only");
+        let reassembled = inspect_quic_datagrams(&[&p2, &p1], 103);
+        assert_eq!(reassembled.fingerprint_status, "captured");
+        assert_eq!(reassembled.ingress_tls.ja4, out_v1.ingress_tls.ja4);
+
+        // 3. Unsupported QUIC draft version (0xff00001d) -> unsupported_version
+        let mut draft = vec![0xc0, 0xff, 0x00, 0x00, 0x1d, 0x08];
+        draft.extend_from_slice(&[0u8; 32]);
+        let out_unsup = inspect_quic_datagrams(&[&draft], 104);
+        assert_eq!(out_unsup.fingerprint_status, "unsupported_version");
+        assert_eq!(out_unsup.mitm_status, "passthrough_only");
+
+        // 4. Valid QUIC Handshake / Short Header -> insufficient_key_material
+        let handshake_v1 = [0xe0, 0x00, 0x00, 0x00, 0x01, 0x04, 1, 2, 3, 4, 0, 10, 0, 0, 0, 0];
+        let out_hs = inspect_quic_datagrams(&[&handshake_v1], 105);
+        assert_eq!(out_hs.fingerprint_status, "insufficient_key_material");
+        assert_eq!(out_hs.mitm_status, "passthrough_only");
+
+        let short_hdr = [0x40, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let out_short = inspect_quic_datagrams(&[&short_hdr], 106);
+        assert_eq!(out_short.fingerprint_status, "insufficient_key_material");
+        assert_eq!(out_short.mitm_status, "passthrough_only");
+
+        // 5. Corrupted AEAD packet -> parse_failed
+        let mut bad = v1_pkt.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        let out_bad = inspect_quic_datagrams(&[&bad], 107);
+        assert_eq!(out_bad.fingerprint_status, "parse_failed");
+        assert_eq!(out_bad.mitm_status, "passthrough_only");
+
+        let live_cap = live_runtime_quic_capability(Some("127.0.0.1:4443".into()));
+        assert!(live_cap.live_capture_active);
+        assert_eq!(live_cap.fingerprint_status.as_deref(), Some("supported_live"));
+        assert_eq!(
+            live_cap.mitm_status.as_deref(),
+            Some("passthrough_only_http3_mitm_unsupported")
+        );
     }
 }

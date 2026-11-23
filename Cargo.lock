@@ -3758,6 +3758,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "qioqio-capture",
  "qioqio-contract",
  "qioqio-core",
  "qioqio-gateway",

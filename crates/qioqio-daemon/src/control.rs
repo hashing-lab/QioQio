@@ -32,11 +32,12 @@ use qioqio_contract::{
     DiagnosticsCheckRequest, DiagnosticsCheckResponse, DiagnosticsCheckResult, DryRunInput,
     EgressTlsConfigPatch, EgressTlsConfigSnapshot, HealthState, HealthSummary, InternetHealth,
     LegacyHealth, LegacyHealthStatus, MAX_LOG_STORAGE_LIMIT_MB, MIN_LOG_STORAGE_LIMIT_MB,
-    ManualBindingUpsert, PortConflict, PortViolation, PortsConfig, ProxyRestoreResult,
-    RecoveryEvent, RecoverySnapshot, RequestLog, RequestStatus, RequestsPage, RuntimePhase,
-    RuntimeStatus, SettingsPatch, ShutdownResponse, ShutdownStatus, Strategy, SystemProxyHealth,
-    TakeoverResult, True, UpstreamHealth, UpstreamSpec, UsageBucket, UsageGroupBy, UsageReport,
-    WatchdogHealth, codes,
+    ManualBindingUpsert, NetworkCompatibilitySnapshot, PortConflict, PortViolation, PortsConfig,
+    ProxyRestoreResult, QuicInspectRequest, RecoveryEvent, RecoverySnapshot, RequestLog,
+    RequestStatus, RequestsPage, RuntimePhase, RuntimeStatus, SettingsPatch, ShutdownResponse,
+    ShutdownStatus, Strategy, SystemProxyHealth, TakeoverResult, TlsCompatibilitySnapshot, True,
+    UpstreamCoexistenceStatus, UpstreamHealth, UpstreamSpec, UsageBucket, UsageGroupBy,
+    UsageReport, WatchdogHealth, codes,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -701,6 +702,15 @@ async fn route(
         }
         (&Method::GET, ["fingerprints", "egress"]) => get_egress_tls(rt, cors),
         (&Method::PATCH, ["fingerprints", "egress"]) => patch_egress_tls(rt, body, cors).await,
+        (&Method::GET, ["network", "compatibility"]) => {
+            get_network_compatibility(rt, cors).await
+        }
+        (&Method::POST, ["network", "quic", "inspect"]) => {
+            inspect_network_quic(rt, body, cors)
+        }
+        (&Method::POST, ["network", "upstream", "probe"]) => {
+            probe_network_upstream(rt, body, cors).await
+        }
         (method, _) => {
             if let Some(detail) = known_unimplemented(method, path) {
                 not_implemented(detail, cors)
@@ -1977,6 +1987,7 @@ async fn health(
         || snapshot.frontend != Some(HealthState::Ok)
         || snapshot.mitm != Some(HealthState::Ok);
     let upstream_state = upstream_state(rt, &snapshot).await;
+    let watchdog_state = current_watchdog_health_state(rt, &snapshot);
     let health = LegacyHealth {
         status: if degraded {
             LegacyHealthStatus::Degraded
@@ -1995,7 +2006,7 @@ async fn health(
             system_proxy: Some(snapshot.system_proxy_state.unwrap_or(HealthState::Disabled)),
             upstream: Some(upstream_state),
             internet: Some(HealthState::Disabled),
-            watchdog: Some(HealthState::Disabled),
+            watchdog: Some(watchdog_state),
             phase: Some(snapshot.phase),
         },
         contract_version: qioqio_contract::CONTRACT_VERSION,
@@ -2074,6 +2085,13 @@ async fn runtime_status(rt: &Arc<DaemonRuntime>) -> RuntimeStatus {
         ports.mitm
     };
     let upstream = upstream_state(rt, &snapshot).await;
+    let watchdog_state = current_watchdog_health_state(rt, &snapshot);
+    let external_change_flag = snapshot.phase == RuntimePhase::ExternalChange
+        || rt
+            .watchdog
+            .lock()
+            .ok()
+            .is_some_and(|w| w.snapshot(watchdog_state).external_conflict_detected);
     RuntimeStatus {
         contract_version: qioqio_contract::CONTRACT_VERSION,
         gateway: snapshot.component(snapshot.gateway, ports.gateway, pid),
@@ -2085,7 +2103,11 @@ async fn runtime_status(rt: &Arc<DaemonRuntime>) -> RuntimeStatus {
         system_proxy: SystemProxyHealth {
             state: snapshot.system_proxy_state.unwrap_or(HealthState::Disabled),
             services: snapshot.system_proxy_services.clone(),
-            external_change: None,
+            external_change: if external_change_flag {
+                Some(true)
+            } else {
+                None
+            },
         },
         upstream: UpstreamHealth {
             state: upstream,
@@ -2095,10 +2117,34 @@ async fn runtime_status(rt: &Arc<DaemonRuntime>) -> RuntimeStatus {
             state: HealthState::Disabled,
         },
         watchdog: WatchdogHealth {
-            state: HealthState::Disabled,
-            pid: None,
+            state: watchdog_state,
+            pid: if matches!(watchdog_state, HealthState::Disabled) {
+                None
+            } else {
+                Some(std::process::id())
+            },
         },
         phase: snapshot.phase,
+    }
+}
+
+fn current_watchdog_health_state(rt: &Arc<DaemonRuntime>, snapshot: &HealthSnapshot) -> HealthState {
+    if snapshot.phase == RuntimePhase::Stopped {
+        return HealthState::Disabled;
+    }
+    if snapshot.phase == RuntimePhase::Failed {
+        return HealthState::Down;
+    }
+    let conflict = snapshot.phase == RuntimePhase::ExternalChange
+        || rt
+            .watchdog
+            .lock()
+            .ok()
+            .is_some_and(|w| w.snapshot(HealthState::Ok).external_conflict_detected);
+    if conflict {
+        HealthState::Degraded
+    } else {
+        HealthState::Ok
     }
 }
 
@@ -2161,9 +2207,11 @@ async fn patch_config(
     }
     let mut config = rt.config.write().await;
     let mut ports_changed = false;
+    let mut upstream_changed = false;
     if let Some(ports) = &patch.ports
         && *ports != config.ports
     {
+        upstream_changed = ports.upstream != config.ports.upstream;
         ports_changed = true;
         config.ports = ports.clone();
     }
@@ -2178,6 +2226,18 @@ async fn patch_config(
         );
     }
     drop(config);
+    if upstream_changed {
+        let new_epoch = rt.upstream_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        rt.diagnostics.push(
+            DiagnosticLevel::Warn,
+            qioqio_contract::DiagnosticKind::Incident,
+            "upstream proxy configuration updated; established connections keep previous path",
+            Some(format!(
+                "upstream epoch incremented to {new_epoch}; restart daemon to bind new connections to updated upstream (established connections are not migrated)"
+            )),
+            Some(qioqio_contract::DiagnosticComponent::Upstream),
+        );
+    }
     rt.logger
         .info("config_patched", json!({"portsChanged": ports_changed}));
     if ports_changed {
@@ -2768,13 +2828,7 @@ async fn diagnostics_checks(
             "config_file" => check_config_file(rt).await,
             "ca" => check_ca(rt),
             "upstream" => check_upstream(rt).await,
-            "system_proxy" => DiagnosticsCheckResult {
-                id: id.clone(),
-                ok: false,
-                level: DiagnosticLevel::Warn,
-                title: "system proxy takeover not implemented in this stage".to_string(),
-                detail: Some("stage-5 wires the journal transaction".to_string()),
-            },
+            "system_proxy" => check_system_proxy(rt),
             "internet" => check_internet().await,
             other => DiagnosticsCheckResult {
                 id: other.to_string(),
@@ -2792,6 +2846,239 @@ async fn diagnostics_checks(
         serde_json::to_value(response).unwrap_or_default(),
         cors,
     )
+}
+
+fn check_system_proxy(rt: &Arc<DaemonRuntime>) -> DiagnosticsCheckResult {
+    let snapshot = health_snapshot(rt);
+    let wd_state = current_watchdog_health_state(rt, &snapshot);
+    let watchdog = rt
+        .watchdog
+        .lock()
+        .map(|w| w.snapshot(wd_state))
+        .unwrap_or_default();
+    if watchdog.external_conflict_detected || snapshot.phase == RuntimePhase::ExternalChange {
+        return DiagnosticsCheckResult {
+            id: "system_proxy".to_string(),
+            ok: false,
+            level: DiagnosticLevel::Warn,
+            title: "system proxy externally modified (ownership yielded cleanly)".to_string(),
+            detail: watchdog.last_action_reason,
+        };
+    }
+    if rt.proxy_transaction.active_summary().is_some()
+        || snapshot.system_proxy_state == Some(HealthState::Ok)
+    {
+        return DiagnosticsCheckResult {
+            id: "system_proxy".to_string(),
+            ok: true,
+            level: DiagnosticLevel::Ok,
+            title: format!(
+                "system proxy active ({} services; anti-flap watchdog armed)",
+                snapshot.system_proxy_services.len()
+            ),
+            detail: None,
+        };
+    }
+    if rt.proxy.backend().is_none() {
+        DiagnosticsCheckResult {
+            id: "system_proxy".to_string(),
+            ok: true,
+            level: DiagnosticLevel::Ok,
+            title: "system proxy not taken over (services-only mode; journal & CAS ready)"
+                .to_string(),
+            detail: Some(
+                "production OS backend is inactive unless explicitly invoked by user takeover"
+                    .to_string(),
+            ),
+        }
+    } else {
+        DiagnosticsCheckResult {
+            id: "system_proxy".to_string(),
+            ok: true,
+            level: DiagnosticLevel::Ok,
+            title: "system proxy backend wired and idle (snapshot/CAS recovery ready)".to_string(),
+            detail: None,
+        }
+    }
+}
+
+/// `GET /api/network/compatibility`：汇聚 Watchdog、QUIC/JA4、TLS Pinning、上游共存与分平台能力矩阵。
+async fn get_network_compatibility(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let h_snap = health_snapshot(rt);
+    let wd_state = current_watchdog_health_state(rt, &h_snap);
+    let watchdog = rt
+        .watchdog
+        .lock()
+        .map(|w| w.snapshot(wd_state))
+        .unwrap_or_default();
+    let quic = rt.quic_observer.snapshot();
+    let tls = TlsCompatibilitySnapshot {
+        pinning_policy: "safe_passthrough_never_bypass_pinning".to_string(),
+        available_egress_presets: qioqio_gateway::AVAILABLE_EGRESS_PRESETS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        egress_impersonation_modes: vec![
+            "standard_native_rustls".to_string(),
+            "observed_ingress_hint".to_string(),
+            "explicit_profile".to_string(),
+            "custom_tls_options".to_string(),
+        ],
+        handshake_failures: rt.tls_compat.snapshot(),
+    };
+    let config = rt.config.read().await;
+    let configured_upstream = config.ports.upstream.clone();
+    drop(config);
+    let resolved_upstream = rt.resolved_upstream.read().await.display();
+    let upstream = UpstreamCoexistenceStatus {
+        configured_upstream,
+        resolved_upstream,
+        current_epoch: rt.upstream_epoch.load(Ordering::Acquire),
+        established_connection_migration: "not_supported_new_connections_only".to_string(),
+        loop_guard_ports: loop_guard_ports(rt).await,
+        last_probe: rt
+            .upstream_probe_diag
+            .lock()
+            .ok()
+            .and_then(|g| g.clone()),
+    };
+
+    let snapshot = NetworkCompatibilitySnapshot {
+        contract_version: qioqio_contract::CONTRACT_VERSION,
+        watchdog,
+        quic,
+        tls,
+        upstream,
+        platform_matrix: qioqio_platform::platform_network_capabilities(),
+    };
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(snapshot).unwrap_or_default(),
+        cors,
+    )
+}
+
+/// `POST /api/network/quic/inspect`：解密并分类 QUIC Initial 数据报（分离指纹状态与 passthrough_only MITM 状态）。
+fn inspect_network_quic(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let req: QuicInspectRequest = match serde_json::from_value(body) {
+        Ok(v) => v,
+        Err(err) => return bad_request(&format!("invalid QUIC inspect request: {err}"), cors),
+    };
+    if req.datagrams_hex.len() > 16 {
+        return bad_request("at most 16 datagrams may be inspected per call", cors);
+    }
+    let mut decoded: Vec<Vec<u8>> = Vec::with_capacity(req.datagrams_hex.len());
+    for (idx, hex_str) in req.datagrams_hex.iter().enumerate() {
+        match decode_hex_bytes(hex_str) {
+            Ok(bytes) if bytes.len() <= 64 * 1024 => decoded.push(bytes),
+            Ok(_) => {
+                return bad_request(&format!("datagram #{idx} exceeds 64 KiB cap"), cors);
+            }
+            Err(reason) => {
+                return bad_request(&format!("datagram #{idx} invalid hex: {reason}"), cors);
+            }
+        }
+    }
+    let refs: Vec<&[u8]> = decoded.iter().map(Vec::as_slice).collect();
+    let outcome = rt.quic_observer.inspect_samples(&refs);
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(outcome).unwrap_or_default(),
+        cors,
+    )
+}
+
+/// `POST /api/network/upstream/probe`：主动探测指定或当前上游代理（HTTP CONNECT / SOCKS5 / 环路 / DNS / 不可达）。
+async fn probe_network_upstream(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let explicit_raw = body
+        .as_ref()
+        .and_then(|v| v.get("upstream"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let (route, is_current) = if let Some(raw) = explicit_raw {
+        match qioqio_gateway::UpstreamRoute::parse_probe_str(&raw) {
+            Ok(parsed) => (parsed, false),
+            Err(msg) => return bad_request(&msg, cors),
+        }
+    } else {
+        (rt.resolved_upstream.read().await.clone(), true)
+    };
+
+    let service_ports = loop_guard_ports(rt).await;
+
+    let connector = qioqio_gateway::upstream::UpstreamConnector::new(
+        route,
+        Duration::from_secs(3),
+    )
+    .with_epoch(rt.upstream_epoch.load(Ordering::Acquire));
+    let diag = connector.probe(&service_ports).await;
+
+    if is_current
+        && let Ok(mut guard) = rt.upstream_probe_diag.lock()
+    {
+        *guard = Some(diag.clone());
+    }
+
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(diag).unwrap_or_default(),
+        cors,
+    )
+}
+
+async fn loop_guard_ports(rt: &Arc<DaemonRuntime>) -> Vec<u16> {
+    let mut ports: std::collections::BTreeSet<u16> = {
+        let config = rt.config.read().await;
+        config
+            .ports
+            .service_ports()
+            .iter()
+            .copied()
+            .filter(|&p| p != 0)
+            .collect()
+    };
+    let live = rt.resolved_ports_snapshot();
+    for port in [live.frontend, live.mitm, live.control] {
+        if port != 0 {
+            ports.insert(port);
+        }
+    }
+    ports.into_iter().collect()
+}
+
+fn decode_hex_bytes(raw: &str) -> std::result::Result<Vec<u8>, &'static str> {
+    let clean: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let trimmed = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+        .unwrap_or(&clean);
+    if !trimmed.len().is_multiple_of(2) {
+        return Err("odd hex string length");
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    for idx in (0..trimmed.len()).step_by(2) {
+        let byte = u8::from_str_radix(&trimmed[idx..idx + 2], 16)
+            .map_err(|_| "non-hex character encountered")?;
+        out.push(byte);
+    }
+    Ok(out)
 }
 
 async fn check_ports(rt: &Arc<DaemonRuntime>) -> DiagnosticsCheckResult {

@@ -17,6 +17,9 @@ import type {
   EgressTlsFallbackMode,
   FingerprintProfilesSnapshot,
   IngressMode,
+  NetworkCompatibilitySnapshot,
+  QuicInspectResponse,
+  UpstreamProbeDiagnostic,
 } from "@/lib/api/schema";
 import { INGRESS_MODE_LABEL } from "@/lib/api/schema";
 import { api } from "@/lib/api/client";
@@ -583,6 +586,8 @@ function NetworkDiagnosticsTab() {
         </div>
       </div>
 
+      <NetworkCompatibilityPanel connected={s.connection === "open"} onToast={s.toast} />
+
       {/* 高级网络诊断（TLS / QUIC / JA4 指纹 / Egress Profile）：按需展开，避免污染日常视图 */}
       <DisclosureSection
         title="高级网络诊断：入出站 TLS 指纹、JA4 绑定与 QUIC Initial 观测"
@@ -732,13 +737,25 @@ function FingerprintAndEgressPanel({
     <div className="flex flex-col gap-4 text-[12px]">
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line px-3 py-2">
         <div>
-          <div className="font-medium text-fg">QUIC Initial 实时采集状态</div>
+          <div className="font-medium text-fg">QUIC Initial 实时采集与 HTTP/3 MITM 状态</div>
           <div className="text-[11px] text-fg-3">
             {fpSnap?.quicCapability.reason ??
               "当前仅监听 TCP 代理端口；解耦版 RFC 9001/9369 QUIC Initial 与 JA4 q 解析器已就绪。"}
           </div>
+          {fpSnap?.quicCapability.listenAddr && (
+            <div className="mt-0.5 font-mono text-[10.5px] text-fg-3">
+              UDP passthrough relay: {fpSnap.quicCapability.listenAddr}
+            </div>
+          )}
         </div>
-        <Chip tone="neutral">{fpSnap?.quicCapability.status ?? "unobservable"}</Chip>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Chip tone={fpSnap?.quicCapability.liveCaptureActive ? "ok" : "neutral"}>
+            Fingerprint: {fpSnap?.quicCapability.fingerprintStatus ?? fpSnap?.quicCapability.status ?? "unobservable"}
+          </Chip>
+          <Chip tone="violet">
+            MITM: {fpSnap?.quicCapability.mitmStatus ?? "passthrough_only"}
+          </Chip>
+        </div>
       </div>
 
       <div>
@@ -864,6 +881,302 @@ function FingerprintAndEgressPanel({
         </form>
       </div>
     </div>
+  );
+}
+
+function NetworkCompatibilityPanel({
+  connected,
+  onToast,
+}: {
+  connected: boolean;
+  onToast: (t: { tone: "ok" | "err" | "info"; title: string; detail?: string }) => void;
+}) {
+  const [snap, setSnap] = React.useState<NetworkCompatibilitySnapshot | null>(null);
+  const [loading, setLoading] = React.useState(false);
+  const [probeTarget, setProbeTarget] = React.useState("");
+  const [probeResult, setProbeResult] = React.useState<UpstreamProbeDiagnostic | null>(null);
+  const [probeBusy, setProbeBusy] = React.useState(false);
+  const [quicHexInput, setQuicHexInput] = React.useState("");
+  const [quicInspectRes, setQuicInspectRes] = React.useState<QuicInspectResponse | null>(null);
+  const [quicBusy, setQuicBusy] = React.useState(false);
+
+  const load = React.useCallback(async () => {
+    if (!connected) return;
+    setLoading(true);
+    try {
+      const next = await api.getNetworkCompatibility();
+      setSnap(next);
+      if (next.upstream.lastProbe) {
+        setProbeResult(next.upstream.lastProbe);
+      }
+    } catch {
+      /* ignore while reconnecting */
+    } finally {
+      setLoading(false);
+    }
+  }, [connected]);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  const runUpstreamProbe = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setProbeBusy(true);
+    try {
+      const res = await api.probeUpstream(probeTarget.trim() || undefined);
+      setProbeResult(res);
+      void load();
+    } catch (err) {
+      onToast({ tone: "err", title: "上游探测失败", detail: String(err) });
+    } finally {
+      setProbeBusy(false);
+    }
+  };
+
+  const runQuicInspect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parts = quicHexInput
+      .split(/[\s,;]+/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    setQuicBusy(true);
+    try {
+      const res = await api.inspectQuicDatagrams(parts);
+      setQuicInspectRes(res);
+    } catch (err) {
+      onToast({ tone: "err", title: "QUIC 检视失败", detail: String(err) });
+    } finally {
+      setQuicBusy(false);
+    }
+  };
+
+  const wd = snap?.watchdog;
+  const quic = snap?.quic;
+  const tls = snap?.tls;
+  const up = snap?.upstream;
+
+  return (
+    <SectionCard
+      title="网络兼容性、抗抖动 Watchdog 与多代理共存"
+      subtitle="Watchdog 防抖 · QUIC 指纹与 HTTP/3 Passthrough · TLS Pinning 保护 · 上游 Epoch 隔离 · 分平台实测矩阵"
+      action={
+        <Button size="sm" onClick={() => void load()} disabled={!connected || loading}>
+          {loading ? <Spinner /> : <RotateCcw className="size-3" />} 刷新兼容性快照
+        </Button>
+      }
+    >
+      {!connected || !snap ? (
+        <div className="p-4 text-[12px] text-fg-3">
+          {!connected ? "后台服务未连接，暂无法读取网络兼容性快照。" : "正在加载网络兼容性快照…"}
+        </div>
+      ) : (
+        <div className="flex flex-col gap-4 p-4 text-[12px]">
+          <div className="grid gap-4 lg:grid-cols-2">
+            {/* 1. Anti-Flap Watchdog */}
+            <div className="rounded-lg border border-line p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="font-semibold text-fg">抗抖动 Watchdog</span>
+                <div className="flex items-center gap-1.5">
+                  <Chip
+                    tone={
+                      wd!.state === "ok"
+                        ? "ok"
+                        : wd!.state === "degraded"
+                          ? "warn"
+                          : wd!.state === "down"
+                            ? "err"
+                            : "neutral"
+                    }
+                  >
+                    {healthStateMeta(wd!.state).label}
+                  </Chip>
+                  {wd!.externalConflictDetected && (
+                    <Chip tone="warn">检测到外部代理变更 · 不覆盖用户设置</Chip>
+                  )}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-[11.5px] text-fg-2">
+                <span>最近判定：{wd!.lastDecision}</span>
+                <span>连续健康失败：{wd!.consecutiveHealthFailures} / {wd!.failureThreshold}</span>
+                <span>瞬态 RPC 忽略：{wd!.transientRpcErrors} 次</span>
+                <span>动作冷却窗口：{wd!.minActionIntervalSecs}s</span>
+              </div>
+              {wd!.lastActionReason && (
+                <div className="mt-1.5 text-[11px] text-fg-3">
+                  最近原因：{wd!.lastActionReason}
+                  {wd!.lastActionAt ? ` · ${ago(wd!.lastActionAt * 1000, Date.now())}` : ""}
+                </div>
+              )}
+            </div>
+
+            {/* 2. Upstream Coexistence & Probe */}
+            <div className="rounded-lg border border-line p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="font-semibold text-fg">上游共存与 Epoch 隔离</span>
+                <Chip tone="info">Epoch #{up!.currentEpoch}</Chip>
+              </div>
+              <div className="space-y-1 text-[11.5px] text-fg-2">
+                <div className="font-mono">
+                  配置：{up!.configuredUpstream} → 解析：{up!.resolvedUpstream}
+                </div>
+                <div className="text-[11px] text-fg-3">
+                  已建立连接策略：{up!.establishedConnectionMigration}（修改上游仅影响新连接/重启） · Loop Guard 端口：
+                  {up!.loopGuardPorts.join(", ")}
+                </div>
+              </div>
+              <form className="mt-2.5 flex flex-wrap gap-1.5" onSubmit={(e) => void runUpstreamProbe(e)}>
+                <Input
+                  value={probeTarget}
+                  onChange={(e) => setProbeTarget(e.target.value)}
+                  placeholder="可选目标，如 socks5://127.0.0.1:1080 或 http://127.0.0.1:7890"
+                  className="h-7 min-w-[210px] flex-1 font-mono text-[11px]"
+                  aria-label="上游探测目标"
+                />
+                <Button size="xs" type="submit" disabled={probeBusy}>
+                  {probeBusy ? "探测中…" : "探测上游"}
+                </Button>
+              </form>
+              {probeResult && (
+                <div className="mt-2 flex flex-wrap items-center gap-1.5 rounded bg-black/[0.03] px-2.5 py-1.5 text-[11px] dark:bg-white/[0.04]">
+                  <Chip tone={probeResult.ok ? "ok" : "err"}>
+                    {probeResult.ok ? "可达" : probeResult.failureKind ?? "失败"}
+                  </Chip>
+                  <span className="font-mono">{probeResult.target}</span>
+                  {probeResult.latencyMs != null && <span>({probeResult.latencyMs}ms)</span>}
+                  <span className="text-fg-2">{probeResult.detail}</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="grid gap-4 lg:grid-cols-2">
+            {/* 3. QUIC Fingerprint vs HTTP/3 MITM */}
+            <div className="rounded-lg border border-line p-3">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-fg">QUIC / HTTP/3 状态边界</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Chip tone={quic!.capability.liveCaptureActive ? "ok" : "neutral"}>
+                    Fingerprint: {quic!.capability.fingerprintStatus ?? quic!.capability.status}
+                  </Chip>
+                  <Chip tone="violet">
+                    MITM: {quic!.capability.mitmStatus ?? "passthrough_only"}
+                  </Chip>
+                </div>
+              </div>
+              <p className="text-[11px] text-fg-3">{quic!.capability.reason}</p>
+              <div className="mt-2 flex flex-wrap gap-3 font-mono text-[11px] text-fg-2">
+                <span>转发包：{quic!.packetsForwarded}</span>
+                <span>Captured：{quic!.packetsCaptured}</span>
+                <span>InsufficientKey：{quic!.insufficientKeyMaterial}</span>
+                <span>UnsupportedVer：{quic!.unsupportedVersions}</span>
+                <span>ParseFailed：{quic!.parseFailures}</span>
+              </div>
+              <form className="mt-2.5 flex flex-wrap gap-1.5" onSubmit={(e) => void runQuicInspect(e)}>
+                <Input
+                  value={quicHexInput}
+                  onChange={(e) => setQuicHexInput(e.target.value)}
+                  placeholder="粘贴 QUIC UDP 数据报 hex（多个以空格/逗号分隔）"
+                  className="h-7 min-w-[200px] flex-1 font-mono text-[11px]"
+                  aria-label="QUIC Hex 样本"
+                />
+                <Button size="xs" type="submit" disabled={quicBusy || !quicHexInput.trim()}>
+                  {quicBusy ? "解析中…" : "检视 QUIC"}
+                </Button>
+              </form>
+              {quicInspectRes && (
+                <div className="mt-2 space-y-1 rounded bg-black/[0.03] px-2.5 py-1.5 font-mono text-[11px] dark:bg-white/[0.04]">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Chip tone={quicInspectRes.fingerprintStatus === "captured" ? "ok" : "warn"}>
+                      {quicInspectRes.fingerprintStatus}
+                    </Chip>
+                    <Chip tone="violet">{quicInspectRes.mitmStatus}</Chip>
+                    {quicInspectRes.quicVersion && <span>{quicInspectRes.quicVersion}</span>}
+                    {quicInspectRes.ingressTls.ja4 && <span>JA4={quicInspectRes.ingressTls.ja4}</span>}
+                  </div>
+                  {quicInspectRes.detail && <div className="text-fg-3">{quicInspectRes.detail}</div>}
+                </div>
+              )}
+              {quic!.recentObservations.length > 0 && (
+                <div className="mt-2 space-y-1 border-t border-line pt-2">
+                  {quic!.recentObservations.slice(0, 4).map((obs) => (
+                    <div key={obs.id} className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-fg-2">
+                      <span>{obs.peerAddr}</span>
+                      <Chip tone={obs.fingerprintStatus === "captured" ? "ok" : "neutral"}>
+                        {obs.fingerprintStatus}
+                      </Chip>
+                      <Chip tone="violet">{obs.mitmStatus}</Chip>
+                      {obs.ja4 && <span>{obs.ja4}</span>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* 4. TLS Pinning Safety */}
+            <div className="rounded-lg border border-line p-3">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-fg">TLS Pinning 安全策略与拒绝事件</span>
+                <Chip tone="ok">{tls!.pinningPolicy}</Chip>
+              </div>
+              <div className="text-[11px] text-fg-3">
+                出站模拟模式：{tls!.egressImpersonationModes.join(", ")} · 支持 Presets：
+                {tls!.availableEgressPresets.join(", ")}
+              </div>
+              {tls!.handshakeFailures.length === 0 ? (
+                <p className="mt-2 text-[11.5px] text-fg-3">
+                  近期无客户端拒绝代理 CA / Certificate Pinning 失败事件（命中时自动安全透传，绝不绕过验证）。
+                </p>
+              ) : (
+                <div className="mt-2 space-y-1.5">
+                  {tls!.handshakeFailures.slice(0, 6).map((ev, idx) => (
+                    <div
+                      key={`${ev.host}-${ev.port}-${idx}`}
+                      className="rounded border border-line px-2.5 py-1.5 text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-medium">
+                          {ev.host}:{ev.port}
+                        </span>
+                        {ev.app && <Chip tone="neutral">{ev.app}</Chip>}
+                        <Chip tone="warn">{ev.classification}</Chip>
+                        <Chip tone="ok">{ev.action}</Chip>
+                      </div>
+                      <div className="mt-0.5 text-fg-3">{ev.detail}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 5. Platform Capability Matrix */}
+          <div className="rounded-lg border border-line p-3">
+            <div className="mb-2 font-semibold text-fg">分平台网络能力与实测覆盖声明</div>
+            <div className="grid gap-3 md:grid-cols-2">
+              {snap.platformMatrix.map((pm) => (
+                <div key={pm.platform} className="rounded-lg border border-line px-3 py-2 text-[11.5px]">
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold uppercase">{pm.platform}</span>
+                    <Chip tone={pm.testCoverage === "not_tested_on_macos_host" ? "warn" : "ok"}>
+                      {pm.testCoverage}
+                    </Chip>
+                  </div>
+                  <div className="space-y-0.5 text-fg-2">
+                    <div>系统代理：{pm.takeoverMechanism}</div>
+                    <div>进程归因：{pm.processAttribution}</div>
+                    <div>QUIC：{pm.quicCaptureSupport}</div>
+                    <div>CA 信任：{pm.caTrustPolicy}</div>
+                  </div>
+                  <div className="mt-1 text-[10.5px] text-fg-3">{pm.notes}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </SectionCard>
   );
 }
 

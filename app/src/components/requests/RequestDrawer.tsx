@@ -106,6 +106,13 @@ export function RequestDrawer() {
                         ["命中规则", <span>{r.ruleName}</span>],
                         ["动作", <span>{STRATEGY_META[r.action].label}</span>],
                         ["进程", <span className="font-mono text-[11.5px]">{r.processLabel}</span>],
+                        [
+                          "上游出口 / Epoch",
+                          <span className="font-mono text-[11.5px]">
+                            {r.upstreamPath ?? "direct"}
+                            {r.upstreamEpoch != null ? ` (epoch ${r.upstreamEpoch})` : ""}
+                          </span>,
+                        ],
                         ["延迟", <span className="tabular">{r.status === "streaming" ? "进行中…" : ms(r.latency)}</span>],
                         [
                           "改写",
@@ -550,10 +557,33 @@ function TlsAndAttributionCard({
 
   const rows: [string, React.ReactNode][] = [];
   if (attribution) {
+    const resolvedTier =
+      attribution.tier ??
+      (attribution.attributionSource === "authoritative"
+        ? "verified"
+        : attribution.attributionSource === "unknown" ||
+            attribution.attributionSource === "shared_fingerprint"
+          ? "unknown"
+          : "inferred");
     rows.push([
       "归因结果",
       <span className="flex flex-wrap items-center gap-1.5">
         <span className="font-medium">{attribution.appName}</span>
+        <Chip
+          tone={
+            resolvedTier === "verified"
+              ? "ok"
+              : resolvedTier === "inferred"
+                ? "info"
+                : "neutral"
+          }
+        >
+          {resolvedTier === "verified"
+            ? "Verified"
+            : resolvedTier === "inferred"
+              ? "Inferred"
+              : "Unknown"}
+        </Chip>
         <Chip tone={attribution.conflict || attribution.ambiguous ? "warn" : "neutral"}>
           {FUSION_SOURCE_LABEL[attribution.attributionSource] ?? attribution.attributionSource}
         </Chip>
@@ -566,17 +596,49 @@ function TlsAndAttributionCard({
         <span className="font-mono text-[11px]">{attribution.candidateApps.join(", ")}</span>,
       ]);
     }
+    if (attribution.evidence && attribution.evidence.length > 0) {
+      rows.push([
+        "多维证据",
+        <div className="flex flex-col gap-1">
+          {attribution.evidence.map((ev, i) => (
+            <span key={`${ev.kind}-${i}`} className="flex flex-wrap items-center gap-1 font-mono text-[10.5px]">
+              <Chip
+                tone={ev.tier === "verified" ? "ok" : ev.tier === "inferred" ? "info" : "neutral"}
+                className="px-1 py-0 text-[9.5px]"
+              >
+                {ev.tier}
+              </Chip>
+              <span className="text-fg-3">{ev.kind}:</span>
+              <span className="break-all text-fg-2">{ev.value}</span>
+            </span>
+          ))}
+        </div>,
+      ]);
+    }
     if (attribution.explanation) {
       rows.push(["归因说明", <span className="text-fg-2">{attribution.explanation}</span>]);
     }
   }
   if (ingressTls) {
     rows.push([
-      "入站采集",
+      "指纹识别状态",
+      <span className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+        <Chip tone={ingressTls.captureStatus === "captured" ? "ok" : "neutral"}>
+          {ingressTls.captureStatus}
+        </Chip>
+        <span>
+          {ingressTls.capturePoint}
+          {ingressTls.tlsVersion ? ` · ${ingressTls.tlsVersion}` : ""}
+          {ingressTls.alpn ? ` · ${ingressTls.alpn}` : ""}
+        </span>
+      </span>,
+    ]);
+    rows.push([
+      "MITM 状态",
       <span className="font-mono text-[11px]">
-        {ingressTls.captureStatus} · {ingressTls.capturePoint}
-        {ingressTls.tlsVersion ? ` · ${ingressTls.tlsVersion}` : ""}
-        {ingressTls.alpn ? ` · ${ingressTls.alpn}` : ""}
+        {ingressTls.transport === "quic"
+          ? "passthrough_only（仅 QUIC Initial 指纹识别，不做 HTTP/3 MITM 解密）"
+          : "tcp_tls_gateway"}
       </span>,
     ]);
     if (ingressTls.ja4) {

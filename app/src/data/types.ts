@@ -34,12 +34,24 @@ export type {
   EgressTlsProfileBinding,
   EgressTlsConfigSnapshot,
   EgressTlsConfigPatch,
+  AttributionTier,
+  AttributionEvidenceItem,
   AttributionFusionSource,
   ApplicationAttribution,
   FingerprintProfileRecord,
   ManualFingerprintBinding,
   ManualBindingUpsert,
   QuicCaptureCapability,
+  QuicObservationRecord,
+  QuicRuntimeSnapshot,
+  QuicInspectResponse,
+  TlsPinningHostEvent,
+  TlsCompatibilitySnapshot,
+  UpstreamProbeDiagnostic,
+  UpstreamCoexistenceStatus,
+  WatchdogStatusSnapshot,
+  PlatformNetworkCapability,
+  NetworkCompatibilitySnapshot,
   FingerprintProfilesSnapshot,
   ModelCapabilities,
   ProviderModelEntry,
@@ -256,6 +268,8 @@ export type RequestLog = {
   affinityInfo?: RequestAffinityInfo;
   retryAttempts?: AttemptRecord[];
   middlewareTrace?: MiddlewareTraceEntry[];
+  upstreamPath?: string;
+  upstreamEpoch?: number;
 };
 
 /**

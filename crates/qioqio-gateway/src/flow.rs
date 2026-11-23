@@ -139,6 +139,12 @@ pub struct FlowRecord {
     /// Stage 06：Gateway Middleware 执行轨迹（含耗时、状态与审计摘要）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub middleware_trace: Vec<qioqio_contract::MiddlewareTraceEntry>,
+    /// Stage 08：请求/连接创建时绑定的上游链路展示（如 direct / http://127.0.0.1:7890 / socks5://...）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_path: Option<String>,
+    /// Stage 08：请求/连接创建时所属的上游配置 Epoch（上游切换不溯及已有连接）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_epoch: Option<u64>,
 }
 
 /// 从强身份构造随 `FlowRecord` 传递的稳定键（`"unknown"` 折为空串）。
@@ -200,6 +206,8 @@ impl Default for FlowRecord {
             identity_key: String::new(),
             client_pid: None,
             middleware_trace: Vec::new(),
+            upstream_path: None,
+            upstream_epoch: None,
         }
     }
 }

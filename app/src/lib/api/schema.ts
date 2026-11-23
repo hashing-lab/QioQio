@@ -454,6 +454,8 @@ export type RequestLog = {
   affinityInfo?: RequestAffinityInfo;
   retryAttempts?: AttemptRecord[];
   middlewareTrace?: MiddlewareTraceEntry[];
+  upstreamPath?: string;
+  upstreamEpoch?: number;
 };
 
 export type IngressTlsInfo = {
@@ -507,6 +509,14 @@ export type AttributionFusionSource =
   | "shared_fingerprint"
   | "unknown";
 
+export type AttributionTier = "verified" | "inferred" | "unknown";
+
+export type AttributionEvidenceItem = {
+  kind: string;
+  tier: AttributionTier;
+  value: string;
+};
+
 export type ApplicationAttribution = {
   appName: string;
   appId?: string;
@@ -517,6 +527,8 @@ export type ApplicationAttribution = {
   conflict: boolean;
   candidateApps?: string[];
   explanation?: string;
+  tier?: AttributionTier;
+  evidence?: AttributionEvidenceItem[];
 };
 
 export type FingerprintProfileRecord = {
@@ -547,6 +559,9 @@ export type QuicCaptureCapability = {
   parserReady: boolean;
   liveCaptureActive: boolean;
   reason: string;
+  fingerprintStatus?: string;
+  mitmStatus?: string;
+  listenAddr?: string;
 };
 
 export type FingerprintProfilesSnapshot = {
@@ -1381,3 +1396,107 @@ export type GatewayTestRequestResult = { ok: boolean; ttftMs: number; marker: st
 
 /** 统一错误体（00-api-contract.md §0；409 专用于端口冲突/外部变更）。error 为机器码。 */
 export type ApiErrorBody = { error?: string; detail?: string; contractVersion?: number };
+
+/* ------------------------------------------------------------------ */
+/* §3.14 Stage 08 Network Compatibility, QUIC, Watchdog & Coexistence */
+/* ------------------------------------------------------------------ */
+
+export type QuicObservationRecord = {
+  id: string;
+  observedAt: number;
+  peerAddr: string;
+  upstreamAddr?: string;
+  quicVersion?: string;
+  fingerprintStatus: string;
+  mitmStatus: string;
+  ja4?: string;
+  ja3?: string;
+  alpn?: string;
+  sniPresent?: boolean;
+  detail?: string;
+};
+
+export type QuicRuntimeSnapshot = {
+  capability: QuicCaptureCapability;
+  packetsForwarded: number;
+  packetsCaptured: number;
+  parseFailures: number;
+  unsupportedVersions: number;
+  insufficientKeyMaterial: number;
+  recentObservations: QuicObservationRecord[];
+};
+
+export type QuicInspectResponse = {
+  fingerprintStatus: string;
+  mitmStatus: string;
+  quicVersion?: string;
+  quicVersionRaw?: number;
+  ingressTls: IngressTlsInfo;
+  detail?: string;
+};
+
+export type TlsPinningHostEvent = {
+  host: string;
+  port: number;
+  app?: string;
+  classification: string;
+  detail: string;
+  action: string;
+  observedAt: number;
+};
+
+export type TlsCompatibilitySnapshot = {
+  pinningPolicy: string;
+  availableEgressPresets: string[];
+  egressImpersonationModes: string[];
+  handshakeFailures: TlsPinningHostEvent[];
+};
+
+export type UpstreamProbeDiagnostic = {
+  target: string;
+  ok: boolean;
+  failureKind?: string;
+  detail: string;
+  latencyMs?: number;
+  checkedAt: number;
+};
+
+export type UpstreamCoexistenceStatus = {
+  configuredUpstream: string;
+  resolvedUpstream: string;
+  currentEpoch: number;
+  establishedConnectionMigration: string;
+  loopGuardPorts: number[];
+  lastProbe?: UpstreamProbeDiagnostic;
+};
+
+export type WatchdogStatusSnapshot = {
+  state: HealthState;
+  failureThreshold: number;
+  consecutiveHealthFailures: number;
+  transientRpcErrors: number;
+  minActionIntervalSecs: number;
+  externalConflictDetected: boolean;
+  lastDecision: string;
+  lastActionReason?: string;
+  lastActionAt?: number;
+};
+
+export type PlatformNetworkCapability = {
+  platform: string;
+  takeoverMechanism: string;
+  processAttribution: string;
+  quicCaptureSupport: string;
+  caTrustPolicy: string;
+  testCoverage: string;
+  notes: string;
+};
+
+export type NetworkCompatibilitySnapshot = {
+  contractVersion: number;
+  watchdog: WatchdogStatusSnapshot;
+  quic: QuicRuntimeSnapshot;
+  tls: TlsCompatibilitySnapshot;
+  upstream: UpstreamCoexistenceStatus;
+  platformMatrix: PlatformNetworkCapability[];
+};

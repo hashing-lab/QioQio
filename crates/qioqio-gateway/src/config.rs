@@ -19,6 +19,13 @@ pub enum UpstreamRoute {
     Direct,
     /// 经 HTTP 代理 CONNECT 隧道转发。
     Http { host: String, port: u16 },
+    /// 经 SOCKS5 上游代理（支持 RFC 1928/1929 无认证与用户名密码认证）转发。
+    Socks5 {
+        host: String,
+        port: u16,
+        username: Option<String>,
+        password: Option<String>,
+    },
 }
 
 impl UpstreamRoute {
@@ -41,11 +48,72 @@ impl UpstreamRoute {
         }
     }
 
+    /// 解析显式 HTTP / SOCKS5 上游探测或测试地址（支持可选 `user:pass@` 与 `[::1]:port`）。
+    ///
+    /// # Errors
+    /// 当 scheme 不受支持、缺少端口或 host 非法时返回可读错误（不包含凭据）。
+    pub fn parse_probe_str(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("direct") {
+            return Ok(Self::Direct);
+        }
+        let (is_socks5, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+            (false, r)
+        } else if let Some(r) = trimmed.strip_prefix("socks5h://") {
+            (true, r)
+        } else if let Some(r) = trimmed.strip_prefix("socks5://") {
+            (true, r)
+        } else {
+            return Err("unsupported upstream scheme (expected direct, none, http://, socks5://, or socks5h://)".to_string());
+        };
+        let rest = rest.trim_end_matches('/');
+        let (auth_part, host_port) = match rest.rsplit_once('@') {
+            Some((auth, hp)) => (Some(auth), hp),
+            None => (None, rest),
+        };
+        let (username, password) = if let Some(auth) = auth_part {
+            match auth.split_once(':') {
+                Some((u, p)) => (Some(u.to_string()), Some(p.to_string())),
+                None => (Some(auth.to_string()), None),
+            }
+        } else {
+            (None, None)
+        };
+        let authority = crate::authority::Authority::parse(host_port, 0)
+            .map_err(|_| "upstream host:port must specify an explicit valid port".to_string())?;
+        if is_socks5 {
+            Ok(Self::Socks5 {
+                host: authority.host().to_string(),
+                port: authority.port(),
+                username,
+                password,
+            })
+        } else {
+            Ok(Self::Http {
+                host: authority.host().to_string(),
+                port: authority.port(),
+            })
+        }
+    }
+
     /// 事件元数据用的 upstream 展示（无凭据字段，可安全落日志）。
     pub fn display(&self) -> String {
         match self {
             Self::Direct => "direct".to_string(),
-            Self::Http { host, port } => format!("http://{host}:{port}"),
+            Self::Http { host, port } => {
+                if host.contains(':') && !host.starts_with('[') {
+                    format!("http://[{host}]:{port}")
+                } else {
+                    format!("http://{host}:{port}")
+                }
+            }
+            Self::Socks5 { host, port, .. } => {
+                if host.contains(':') && !host.starts_with('[') {
+                    format!("socks5://[{host}]:{port}")
+                } else {
+                    format!("socks5://{host}:{port}")
+                }
+            }
         }
     }
 }
@@ -237,7 +305,7 @@ impl GatewayConfig {
             });
         }
 
-        if let UpstreamRoute::Http { port, .. } = &self.upstream {
+        if let UpstreamRoute::Http { port, .. } | UpstreamRoute::Socks5 { port, .. } = &self.upstream {
             // 防代理环：upstream 端口不得等于任何 QioQio 服务端口
             // （archive frontend.py `_validate_ports` 语义，与 host 无关）。
             if *port != 0 {

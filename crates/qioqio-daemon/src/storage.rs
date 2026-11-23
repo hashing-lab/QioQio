@@ -1338,6 +1338,8 @@ mod tests {
             affinity_info: None,
             retry_attempts: Vec::new(),
             middleware_trace: Vec::new(),
+            upstream_path: None,
+            upstream_epoch: None,
         }
     }
 

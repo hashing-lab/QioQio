@@ -788,4 +788,24 @@ export const api = {
       method: "PATCH",
       body: patch,
     }),
+
+  /* Stage 08 网络兼容性 / QUIC / Watchdog / 上游探测 */
+
+  getNetworkCompatibility: (signal?: AbortSignal) =>
+    apiRequest<import("./schema").NetworkCompatibilitySnapshot>("/api/network/compatibility", {
+      signal,
+    }),
+
+  inspectQuicDatagrams: (datagramsHex: string[]) =>
+    apiRequest<import("./schema").QuicInspectResponse>("/api/network/quic/inspect", {
+      method: "POST",
+      body: { datagramsHex },
+    }),
+
+  probeUpstream: (upstream?: string) =>
+    apiRequest<import("./schema").UpstreamProbeDiagnostic>("/api/network/upstream/probe", {
+      method: "POST",
+      body: upstream ? { upstream } : {},
+      timeoutMs: 15_000,
+    }),
 };

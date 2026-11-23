@@ -50,6 +50,7 @@ pub mod restore;
 pub mod scproxy;
 pub mod socket_process;
 pub mod transaction;
+pub mod watchdog;
 
 pub use backend::{SocksTarget, SystemProxyBackend, TakeoverSpec, VerifyExpectation, VerifyReport};
 pub use ca::{
@@ -82,3 +83,31 @@ pub use transaction::{
     ApplyOutcome, BeginPlan, Phase, RestoreOutcome, SystemContext, SystemProxyTransaction,
     assert_no_pac_conflict, restore_payload, select_takeover_services, validate_takeover_request,
 };
+pub use watchdog::{
+    SystemProxyWatchdog, WatchdogConfig, WatchdogDecision, WatchdogTickInput,
+};
+
+/// 诚实输出 macOS 与 Windows 网络兼容与测试覆盖矩阵（明确区分已实测 vs 本机未测试）。
+#[must_use]
+pub fn platform_network_capabilities() -> Vec<qioqio_contract::PlatformNetworkCapability> {
+    vec![
+        qioqio_contract::PlatformNetworkCapability {
+            platform: "macos".to_string(),
+            takeover_mechanism: "SystemConfiguration snapshot + networksetup CLI + Journal CAS + Anti-Flap Watchdog".to_string(),
+            process_attribution: "lsof + ps (PID + lstart start_time + ppid + executable/script)".to_string(),
+            quic_capture_support: "QUIC v1/v2 Initial decrypt + JA4 q* via UDP passthrough relay (HTTP/3 MITM unsupported, safe passthrough only)".to_string(),
+            ca_trust_policy: "Explicit user-authorized Security.framework trust only; never silent global install".to_string(),
+            test_coverage: "verified_loopback_and_mocked_backend (real System Proxy & live Redirector NE bridge intentionally isolated in automated CI)".to_string(),
+            notes: "All state transitions protected by flock recovery journal and field-level CAS so user proxy changes are never overwritten.".to_string(),
+        },
+        qioqio_contract::PlatformNetworkCapability {
+            platform: "windows".to_string(),
+            takeover_mechanism: "Planned: WinINET / Per-User Registry Proxy + WinHTTP isolation (not wired in macOS host build)".to_string(),
+            process_attribution: "Planned: GetExtendedTcpTable + CreateToolhelp32Snapshot / Process StartTime (not implemented yet)".to_string(),
+            quic_capture_support: "Protocol-level QUIC v1/v2 Initial parser & JA4 q* shared cleanly; UDP passthrough relay portable across Tokio sockets".to_string(),
+            ca_trust_policy: "Explicit user-authorized CertMgr/Root store only (never silent trust)".to_string(),
+            test_coverage: "not_tested_on_macos_host".to_string(),
+            notes: "Windows native takeover backend, registry snapshot restore, and WinDivert/WFP hooks have not been executed on this macOS host.".to_string(),
+        },
+    ]
+}

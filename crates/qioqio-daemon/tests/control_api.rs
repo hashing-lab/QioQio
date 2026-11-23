@@ -2625,10 +2625,12 @@ async fn socket_process_attribution_via_frontend_connect_end_to_end() {
         client_port,
         qioqio_platform::SocketPeerProcess {
             pid: 36700,
+            ppid: Some(100),
             start_time: Some(1234.0),
             comm: "node".into(),
             executable: "/opt/homebrew/bin/node".into(),
             script_path: "/opt/@earendil-works/pi-coding-agent/cli.js".into(),
+            signing_identifier: None,
             app_name: "pi".into(),
             is_known_agent: true,
         },
@@ -4428,4 +4430,272 @@ async fn stage07_plugin_lifecycle_permissions_rollback_and_external_mcp_end_to_e
 
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_end() {
+    let home = temp_home("stage08-net");
+
+    let fake_proxy = std::sync::Arc::new(qioqio_platform::FakeSystemProxyBackend::new());
+    let mut options = support::test_options(&home);
+    options.system_proxy_backend = Some(fake_proxy.clone());
+    options.system_proxy_context = Some(fake_system_context());
+    let running = boot_with(home.clone(), options).await;
+
+    // 1. 初始网络兼容性快照 + system_proxy 真实检查 + macOS/Windows 分平台矩阵
+    let compat_res = http_request(
+        running.port(),
+        "GET",
+        "/api/network/compatibility",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(compat_res.status, 200, "{}", compat_res.body);
+    let compat = compat_res.json();
+    assert_eq!(compat["upstream"]["currentEpoch"], 1);
+    assert_eq!(
+        compat["upstream"]["establishedConnectionMigration"],
+        "not_supported_new_connections_only"
+    );
+    assert_eq!(
+        compat["tls"]["pinningPolicy"],
+        "safe_passthrough_never_bypass_pinning"
+    );
+    assert!(
+        compat["tls"]["availableEgressPresets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "observed_ingress")
+    );
+    let matrix = compat["platformMatrix"].as_array().unwrap();
+    assert!(matrix.iter().any(|p| p["platform"] == "macos"));
+    assert!(matrix.iter().any(|p| {
+        p["platform"] == "windows" && p["testCoverage"] == "not_tested_on_macos_host"
+    }));
+
+    let diag_chk = http_request(
+        running.port(),
+        "POST",
+        "/api/diagnostics/checks",
+        Some(running.token()),
+        Some(r#"{"checks":["system_proxy","ca","ports"]}"#),
+    )
+    .await;
+    assert_eq!(diag_chk.status, 200);
+    let sp_res = diag_chk.json()["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "system_proxy")
+        .cloned()
+        .unwrap();
+    assert_eq!(sp_res["ok"], true);
+    assert!(!sp_res["title"].as_str().unwrap().contains("not implemented"));
+
+    // 2. QUIC / JA4 QUIC 检视端点：v1 分片重组 + v2 + 版本不支持 + 密钥不足 + 仅透传状态
+    let hex_enc = |bytes: &[u8]| -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    };
+    let dcid = [0x83u8, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+    let ch = qioqio_capture::build_sample_quic_tls_client_hello("api.anthropic.com", "h3");
+    let split = ch.len() / 2;
+    let pkt_p2 = qioqio_capture::seal_quic_initial_packet_fixture(
+        qioqio_capture::QuicVersion::V1,
+        &dcid,
+        1,
+        &[(split, &ch[split..])],
+        600,
+    );
+    let pkt_p1 = qioqio_capture::seal_quic_initial_packet_fixture(
+        qioqio_capture::QuicVersion::V1,
+        &dcid,
+        0,
+        &[(0, &ch[..split])],
+        600,
+    );
+    let q_res = http_request(
+        running.port(),
+        "POST",
+        "/api/network/quic/inspect",
+        Some(running.token()),
+        Some(&serde_json::json!({"datagramsHex": [hex_enc(&pkt_p2), hex_enc(&pkt_p1)]}).to_string()),
+    )
+    .await;
+    assert_eq!(q_res.status, 200, "{}", q_res.body);
+    let qj = q_res.json();
+    assert_eq!(qj["fingerprintStatus"], "captured");
+    assert_eq!(qj["mitmStatus"], "passthrough_only");
+    assert!(qj["ingressTls"]["ja4"].as_str().unwrap().starts_with("q13d"));
+
+    let q_unsup = http_request(
+        running.port(),
+        "POST",
+        "/api/network/quic/inspect",
+        Some(running.token()),
+        Some(r#"{"datagramsHex":["c0ff00001d08000000000000000000000000000000000000"]}"#),
+    )
+    .await;
+    assert_eq!(q_unsup.json()["fingerprintStatus"], "unsupported_version");
+    assert_eq!(q_unsup.json()["mitmStatus"], "passthrough_only");
+
+    let q_short = http_request(
+        running.port(),
+        "POST",
+        "/api/network/quic/inspect",
+        Some(running.token()),
+        Some(r#"{"datagramsHex":["40010203040506070809"]}"#),
+    )
+    .await;
+    assert_eq!(q_short.json()["fingerprintStatus"], "insufficient_key_material");
+
+    // 3. 上游探测分类：环路保护 / DNS 失败 / 不可达 / HTTP 或 SOCKS5 探活
+    let loop_probe = http_request(
+        running.port(),
+        "POST",
+        "/api/network/upstream/probe",
+        Some(running.token()),
+        Some(&format!(r#"{{"upstream":"http://127.0.0.1:{}"}}"#, running.ports.control)),
+    )
+    .await;
+    assert_eq!(loop_probe.status, 200);
+    assert_eq!(loop_probe.json()["ok"], false);
+    assert_eq!(loop_probe.json()["failureKind"], "proxy_loop");
+
+    let dns_probe = http_request(
+        running.port(),
+        "POST",
+        "/api/network/upstream/probe",
+        Some(running.token()),
+        Some(r#"{"upstream":"socks5://nonexistent.qioqio.invalid:1080"}"#),
+    )
+    .await;
+    assert_eq!(dns_probe.status, 200);
+    assert_eq!(dns_probe.json()["failureKind"], "dns_failed");
+
+    // 4. 修改上游配置触发 epoch 递增，且明确声明已有连接不迁移
+    let gw_port = running.runtime.0.config.read().await.ports.gateway;
+    let patch_up = http_request(
+        running.port(),
+        "PATCH",
+        "/api/config",
+        Some(running.token()),
+        Some(&format!(
+            r#"{{"ports":{{"frontend":{},"mitm":{},"gateway":{},"control":{},"socks":{},"launchPool":[{},{}],"upstream":"http://127.0.0.1:7890"}}}}"#,
+            running.ports.frontend,
+            running.ports.mitm,
+            gw_port,
+            running.ports.control,
+            qioqio_contract::DEFAULT_SOCKS_PORT,
+            qioqio_contract::DEFAULT_LAUNCH_POOL[0],
+            qioqio_contract::DEFAULT_LAUNCH_POOL[1],
+        )),
+    )
+    .await;
+    assert_eq!(patch_up.status, 409, "port/upstream config change requires restart");
+
+    let compat_after = http_request(
+        running.port(),
+        "GET",
+        "/api/network/compatibility",
+        Some(running.token()),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(compat_after["upstream"]["currentEpoch"], 2);
+
+    // 5. 接管 + 运行期外部修改检测 + Watchdog 防抖评估：绝不覆盖用户新设置！
+    let tk_res = http_request(
+        running.port(),
+        "POST",
+        "/api/takeover",
+        Some(running.token()),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(tk_res.status, 200, "{}", tk_res.body);
+
+    // 先验证瞬态 RPC 错误不会触发恢复或覆盖（2 次瞬态失败后 watchdog 仍放行）
+    for _ in 0..2 {
+        let wd = qioqio_daemon::supervisor::evaluate_watchdog_tick(
+            &running.runtime.0,
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(wd, qioqio_platform::WatchdogDecision::IgnoreTransientRpcError);
+    }
+
+    // 模拟用户在运行期间将系统代理改成 7890（Clash/Mihomo）
+    fake_proxy.set_active("HTTPPort", serde_json::json!(7890));
+    fake_proxy.set_active("HTTPSPort", serde_json::json!(7890));
+    fake_proxy.set_service_config("Wi-Fi", "HTTPPort", serde_json::json!(7890));
+    fake_proxy.set_service_config("Wi-Fi", "HTTPSPort", serde_json::json!(7890));
+
+    let wd_conflict = qioqio_daemon::supervisor::evaluate_watchdog_tick(
+        &running.runtime.0,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(
+        wd_conflict,
+        qioqio_platform::WatchdogDecision::ExternalConflictDetected
+    );
+    // 确保用户的 7890 设置毫发无损，绝未被覆盖！
+    let after_wd_active = fake_proxy.active_map();
+    assert_eq!(after_wd_active["HTTPSPort"], serde_json::json!(7890));
+
+    let compat_conflict = http_request(
+        running.port(),
+        "GET",
+        "/api/network/compatibility",
+        Some(running.token()),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(compat_conflict["watchdog"]["externalConflictDetected"], true);
+    assert_eq!(compat_conflict["watchdog"]["transientRpcErrors"], 2);
+
+    // 6. TLS Pinning / CA 拒信事件被追踪且绝不绕过 Pinning
+    {
+        use qioqio_gateway::EventSink as _;
+        running.runtime.0.sink.emit(
+            "mitm_tls_failed",
+            serde_json::json!({
+                "role": "mitm",
+                "host": "pinned.example.com",
+                "port": 443,
+                "app": "claude-code",
+                "classification": "client_rejected_ca_or_pinned",
+                "suggested_action": "safe_passthrough_never_bypass_pinning",
+                "detail": "peer sent unknown_ca alert"
+            }),
+        );
+    }
+    let compat_tls = http_request(
+        running.port(),
+        "GET",
+        "/api/network/compatibility",
+        Some(running.token()),
+        None,
+    )
+    .await
+    .json();
+    let failures = compat_tls["tls"]["handshakeFailures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["host"], "pinned.example.com");
+    assert_eq!(failures[0]["action"], "safe_passthrough_never_bypass_pinning");
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+    cleanup(&home);
 }

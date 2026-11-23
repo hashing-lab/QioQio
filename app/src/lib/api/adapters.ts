@@ -166,6 +166,8 @@ export function requestFromCanonical(r: CanonicalRequestLog): RequestLog {
     affinityInfo: r.affinityInfo,
     retryAttempts: r.retryAttempts,
     middlewareTrace: r.middlewareTrace,
+    upstreamPath: r.upstreamPath,
+    upstreamEpoch: r.upstreamEpoch,
   };
 }
 

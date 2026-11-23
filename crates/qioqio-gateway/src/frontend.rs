@@ -101,13 +101,25 @@ impl FrontendServer {
         config: Arc<GatewayConfig>,
         deps: Arc<FrontendDeps>,
     ) -> Result<FrontendHandle> {
-        if let Err(violations) = config.validate() {
-            return Err(GatewayError::Config(violations));
-        }
         let upstream = Arc::new(UpstreamConnector::new(
             config.upstream.clone(),
             config.timeouts.upstream_connect,
         ));
+        Self::bind_with_upstream(config, deps, upstream).await
+    }
+
+    /// 校验配置并复用显式构造的 [`UpstreamConnector`]（含上游 Epoch 快照）绑定监听。
+    ///
+    /// # Errors
+    /// 配置校验失败（返回全部 [`PortViolation`]）或 bind 失败。
+    pub async fn bind_with_upstream(
+        config: Arc<GatewayConfig>,
+        deps: Arc<FrontendDeps>,
+        upstream: Arc<UpstreamConnector>,
+    ) -> Result<FrontendHandle> {
+        if let Err(violations) = config.validate() {
+            return Err(GatewayError::Config(violations));
+        }
         let listener = TcpListener::bind((BIND_HOST, config.frontend_port)).await?;
         let local_addr = listener.local_addr()?;
         // 端口 0（临时端口，测试用）时把实际解析出的端口写回服务配置，
@@ -440,7 +452,7 @@ impl FrontendService {
             Ok(stream) => stream,
             Err(err) => {
                 if let Some(flow) = &self.deps.flow {
-                    let meta = TunnelMeta::new(&decision, &identity, &authority);
+                    let meta = TunnelMeta::new(&decision, &identity, &authority, &self.upstream);
                     flow.record(meta.flow_record(
                         &self.connection_id,
                         0,
@@ -463,7 +475,7 @@ impl FrontendService {
         let flow = self.deps.flow.clone();
         let fingerprints = self.deps.fingerprints.clone();
         // pre-TLS 决策与身份在 spawn 前固化为纯元数据（隧道行保留可观测 ClientHello 元数据，绝不解密 HTTP）。
-        let meta = TunnelMeta::new(&decision, &identity, &authority);
+        let meta = TunnelMeta::new(&decision, &identity, &authority, &self.upstream);
         tokio::spawn(async move {
             let mut req = req;
             match hyper::upgrade::on(&mut req).await {
@@ -1007,6 +1019,8 @@ struct TunnelMeta {
     client_pid: Option<u32>,
     host: String,
     port: u16,
+    upstream_path: String,
+    upstream_epoch: u64,
 }
 
 impl TunnelMeta {
@@ -1014,6 +1028,7 @@ impl TunnelMeta {
         decision: &qioqio_contract::PolicyDecision,
         identity: &AppIdentity,
         authority: &Authority,
+        upstream: &UpstreamConnector,
     ) -> Self {
         Self {
             decision: decision.decision.clone(),
@@ -1030,6 +1045,8 @@ impl TunnelMeta {
             client_pid: identity.pid,
             host: authority.host().to_string(),
             port: authority.port(),
+            upstream_path: upstream.route().display(),
+            upstream_epoch: upstream.epoch(),
         }
     }
 
@@ -1070,6 +1087,8 @@ impl TunnelMeta {
             status,
             outcome,
             detail: detail.to_string(),
+            upstream_path: Some(self.upstream_path.clone()),
+            upstream_epoch: Some(self.upstream_epoch),
             ..FlowRecord::default()
         }
     }

@@ -29,6 +29,7 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::{BodyExt, StreamBody};
 use qioqio_contract::{
     EgressTlsCustomConfig, EgressTlsExecutionInfo, EgressTlsFallbackMode, EgressTlsProfileBinding,
+    IngressTlsInfo,
 };
 use rustls::pki_types::CertificateDer;
 use wreq::{
@@ -48,6 +49,7 @@ use crate::{
 /// 对外公开支持的一组常用 Egress Browser TLS/HTTP2 预设（全部剥离浏览器 HTTP 头）。
 pub const AVAILABLE_EGRESS_PRESETS: &[&str] = &[
     "standard",
+    "observed_ingress",
     "chrome_131",
     "chrome_133",
     "chrome_136",
@@ -121,7 +123,10 @@ impl EgressTransportManager {
     /// 当 `profile` 未识别、为 `"custom"` 但缺少详细参数、或 `custom` 含非法版本/ALPN 时返回原因。
     pub fn validate_binding(binding: &EgressTlsProfileBinding) -> std::result::Result<(), String> {
         let profile = binding.profile.trim();
-        if profile.is_empty() || profile.eq_ignore_ascii_case("standard") {
+        if profile.is_empty()
+            || profile.eq_ignore_ascii_case("standard")
+            || profile.eq_ignore_ascii_case("observed_ingress")
+        {
             return Ok(());
         }
         if profile.eq_ignore_ascii_case("custom") {
@@ -194,12 +199,22 @@ impl EgressTransportManager {
         None
     }
 
-    /// 转发 HTTP 请求：未命中或为 `standard` 时直走原有 [`forward_request`]；命中显式 Profile 时
-    /// 使用无头污染 `wreq` 传输并遵循 `strict` / pre-send `compatibility` 策略。
+    /// 转发 HTTP 请求（默认无入站指纹上下文，保持严格隔离）。
     pub async fn forward<'a>(
         &self,
         spec: ForwardSpec<'a>,
         target: EgressTarget<'a>,
+    ) -> EgressForwardResult {
+        self.forward_with_ingress(spec, target, None).await
+    }
+
+    /// 转发 HTTP 请求，并在绑定显式声明 `observed_ingress` 时按入站 ClientHello 指纹选择等价 Egress Profile；
+    /// `standard` 与显式具名 Preset 仍与入站指纹保持 100% 隔离。
+    pub async fn forward_with_ingress<'a>(
+        &self,
+        spec: ForwardSpec<'a>,
+        target: EgressTarget<'a>,
+        observed_ingress: Option<&IngressTlsInfo>,
     ) -> EgressForwardResult {
         let Some((target_key, binding)) = self.resolve_binding(&target) else {
             return EgressForwardResult {
@@ -209,6 +224,28 @@ impl EgressTransportManager {
         };
 
         let configured_profile = binding.profile.clone();
+        let (effective_binding, observed_note) =
+            if configured_profile.eq_ignore_ascii_case("observed_ingress") {
+                match resolve_observed_ingress_profile(observed_ingress) {
+                    Some((resolved_preset, note)) => {
+                        let mut mapped = binding.clone();
+                        mapped.profile = resolved_preset.to_string();
+                        (mapped, Some(note))
+                    }
+                    None => {
+                        return self
+                            .handle_pre_send_error(
+                                spec,
+                                &target_key,
+                                &binding,
+                                "observed_ingress_unavailable: falling back to standard transport",
+                            )
+                            .await;
+                    }
+                }
+            } else {
+                (binding.clone(), None)
+            };
 
         // 若目标路由实际走明文 HTTP，不存在 TLS ClientHello 可伪装；按严格模式报错或 pre-send 回退。
         if !spec.use_tls {
@@ -224,7 +261,7 @@ impl EgressTransportManager {
 
         // 先构建 wreq Client（未发送任何字节，可验证 custom config / proxy URL / Emulation）。
         let client = match build_wreq_client(
-            &binding,
+            &effective_binding,
             self.cert_store.clone(),
             spec.upstream.route(),
             spec.upstream.connect_timeout(),
@@ -300,10 +337,10 @@ impl EgressTransportManager {
                         target_key: Some(target_key),
                         configured_profile: configured_profile.clone(),
                         actual_transport: "wreq".to_string(),
-                        actual_profile: configured_profile,
+                        actual_profile: effective_binding.profile.clone(),
                         fallback_mode: binding.fallback_mode,
                         fallback_triggered: false,
-                        fallback_reason: None,
+                        fallback_reason: observed_note,
                         negotiated_alpn,
                         status: "applied".to_string(),
                     }),
@@ -766,11 +803,44 @@ fn build_wreq_client(
                 .map_err(|err| format!("invalid upstream CONNECT proxy '{formatted}': {err}"))?;
             builder = builder.proxy(proxy);
         }
+        UpstreamRoute::Socks5 { .. } => {
+            return Err(
+                "wreq egress transport does not enable SOCKS5 proxy; standard transport handles SOCKS5 tunnels"
+                    .to_string(),
+            );
+        }
     }
 
     builder
         .build()
         .map_err(|err| format!("build wreq client failed: {err}"))
+}
+
+fn resolve_observed_ingress_profile(
+    observed: Option<&IngressTlsInfo>,
+) -> Option<(&'static str, String)> {
+    let info = observed?;
+    if info.capture_status != "captured" {
+        return None;
+    }
+    let ja4 = info.ja4.as_deref().unwrap_or("");
+    let alpn = info.alpn.as_deref().unwrap_or("");
+    let ver = info.tls_version.as_deref().unwrap_or("");
+    let preset = if alpn.eq_ignore_ascii_case("http/1.1") || ver.contains("1.2") {
+        "okhttp_4_12"
+    } else if ja4.contains("1715h2") {
+        "firefox_136"
+    } else if ja4.contains("1516h2") {
+        "chrome_136"
+    } else if ja4.starts_with("t13d") && alpn.eq_ignore_ascii_case("h2") {
+        "safari_18_5"
+    } else {
+        "chrome_133"
+    };
+    Some((
+        preset,
+        format!("observed_ingress_profile_mapped:{preset}"),
+    ))
 }
 
 fn format_error_chain(err: &dyn std::error::Error) -> String {

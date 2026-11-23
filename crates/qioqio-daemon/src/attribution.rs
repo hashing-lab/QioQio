@@ -12,9 +12,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 use qioqio_contract::{
-    ApplicationAttribution, AttributionConfidence, AttributionFusionSource, AttributionSource,
-    FingerprintProfileRecord, FingerprintProfilesSnapshot, ManualBindingUpsert,
-    ManualFingerprintBinding, QuicCaptureCapability,
+    ApplicationAttribution, AttributionConfidence, AttributionEvidenceItem,
+    AttributionFusionSource, AttributionSource, AttributionTier, FingerprintProfileRecord,
+    FingerprintProfilesSnapshot, ManualBindingUpsert, ManualFingerprintBinding,
+    QuicCaptureCapability,
 };
 use qioqio_gateway::flow::FlowRecord;
 use qioqio_gateway::{IdentityResolver, PolicyPlane};
@@ -414,6 +415,55 @@ fn fuse_attribution(
             (false, Vec::new())
         };
 
+        let mut evidence = vec![AttributionEvidenceItem {
+            kind: "identity_source".to_string(),
+            tier: AttributionTier::Verified,
+            value: format!("{:?}", record.identity_source),
+        }];
+        if let Some(pid) = record.client_pid {
+            evidence.push(AttributionEvidenceItem {
+                kind: "pid".to_string(),
+                tier: AttributionTier::Verified,
+                value: format!("pid={pid}"),
+            });
+        }
+        if !record.session_id.is_empty() {
+            evidence.push(AttributionEvidenceItem {
+                kind: "launch_session".to_string(),
+                tier: AttributionTier::Verified,
+                value: record.session_id.clone(),
+            });
+        }
+        if !record.identity_key.is_empty() {
+            evidence.push(AttributionEvidenceItem {
+                kind: "identity_key".to_string(),
+                tier: AttributionTier::Verified,
+                value: record.identity_key.clone(),
+            });
+        }
+        if !record.endpoint_id.is_empty() {
+            evidence.push(AttributionEvidenceItem {
+                kind: "endpoint".to_string(),
+                tier: AttributionTier::Inferred,
+                value: record.endpoint_id.clone(),
+            });
+        }
+        if let Some(ja4_val) = ja4 {
+            evidence.push(AttributionEvidenceItem {
+                kind: "ja4_fingerprint".to_string(),
+                tier: AttributionTier::Inferred,
+                value: ja4_val.to_string(),
+            });
+        }
+
+        let tier = if record.identity_confidence == AttributionConfidence::Authoritative
+            || record.client_pid.is_some()
+        {
+            AttributionTier::Verified
+        } else {
+            AttributionTier::Inferred
+        };
+
         return ApplicationAttribution {
             app_name,
             app_id: strong_app_id,
@@ -424,6 +474,8 @@ fn fuse_attribution(
             conflict,
             candidate_apps,
             explanation: Some(notes.join("；")),
+            tier: Some(tier),
+            evidence,
         };
     }
 
@@ -443,6 +495,18 @@ fn fuse_attribution(
                 candidate_apps.join(", ")
             ));
         }
+        let mut evidence = vec![AttributionEvidenceItem {
+            kind: "manual_binding".to_string(),
+            tier: AttributionTier::Inferred,
+            value: manual_binding.app_name.clone(),
+        }];
+        if let Some(ja4_val) = ja4 {
+            evidence.push(AttributionEvidenceItem {
+                kind: "ja4_fingerprint".to_string(),
+                tier: AttributionTier::Inferred,
+                value: ja4_val.to_string(),
+            });
+        }
         return ApplicationAttribution {
             app_name: manual_binding.app_name.clone(),
             app_id: None,
@@ -453,6 +517,8 @@ fn fuse_attribution(
             conflict: false,
             candidate_apps,
             explanation: Some(explanation),
+            tier: Some(AttributionTier::Inferred),
+            evidence,
         };
     }
 
@@ -460,6 +526,18 @@ fn fuse_attribution(
     if let Some(prof) = profile {
         if prof.observed_apps.len() == 1 {
             let app = prof.observed_apps[0].clone();
+            let mut evidence = vec![AttributionEvidenceItem {
+                kind: "unique_fingerprint_history".to_string(),
+                tier: AttributionTier::Inferred,
+                value: app.clone(),
+            }];
+            if let Some(ja4_val) = ja4 {
+                evidence.push(AttributionEvidenceItem {
+                    kind: "ja4_fingerprint".to_string(),
+                    tier: AttributionTier::Inferred,
+                    value: ja4_val.to_string(),
+                });
+            }
             return ApplicationAttribution {
                 app_name: app.clone(),
                 app_id: None,
@@ -472,10 +550,20 @@ fn fuse_attribution(
                 explanation: Some(format!(
                     "单义指纹弱推断：{app}（该 JA4 仅在单个已知应用上出现过，未获得本机 PID，绝不触发路由策略）"
                 )),
+                tier: Some(AttributionTier::Inferred),
+                evidence,
             };
         }
         if prof.observed_apps.len() > 1 {
             let candidates = prof.observed_apps.clone();
+            let mut evidence = Vec::new();
+            if let Some(ja4_val) = ja4 {
+                evidence.push(AttributionEvidenceItem {
+                    kind: "shared_ja4_collision".to_string(),
+                    tier: AttributionTier::Unknown,
+                    value: format!("{ja4_val} -> [{}]", candidates.join(", ")),
+                });
+            }
             return ApplicationAttribution {
                 app_name: "unknown".to_string(),
                 app_id: None,
@@ -489,11 +577,28 @@ fn fuse_attribution(
                     "共享指纹碰撞：该 JA4 曾被 {} 共享使用且本连接未获 PID，保持 unknown 并列出候选",
                     candidates.join(", ")
                 )),
+                tier: Some(AttributionTier::Unknown),
+                evidence,
             };
         }
     }
 
     // 5. 未知
+    let mut evidence = Vec::new();
+    if let Some(ja4_val) = ja4 {
+        evidence.push(AttributionEvidenceItem {
+            kind: "ja4_fingerprint".to_string(),
+            tier: AttributionTier::Inferred,
+            value: ja4_val.to_string(),
+        });
+    }
+    if !record.endpoint_id.is_empty() {
+        evidence.push(AttributionEvidenceItem {
+            kind: "endpoint".to_string(),
+            tier: AttributionTier::Inferred,
+            value: record.endpoint_id.clone(),
+        });
+    }
     ApplicationAttribution {
         app_name: "unknown".to_string(),
         app_id: None,
@@ -508,6 +613,8 @@ fn fuse_attribution(
         } else {
             "暂未获得本机 PID 与入站 TLS JA4".to_string()
         }),
+        tier: Some(AttributionTier::Unknown),
+        evidence,
     }
 }
 
@@ -531,12 +638,7 @@ fn build_snapshot(doc: &PersistedStoreFile) -> FingerprintProfilesSnapshot {
 /// 当前运行时 QUIC Initial 指纹采集真实能力声明（如实披露为 `unobservable`）。
 #[must_use]
 pub fn runtime_quic_capability() -> QuicCaptureCapability {
-    QuicCaptureCapability {
-        status: "unobservable".to_string(),
-        parser_ready: true,
-        live_capture_active: false,
-        reason: "当前代理前端与 MITM 网关仅监听本机 TCP 端口，未介入实时 UDP/QUIC 转发；解耦版 RFC 9001/9369 QUIC Initial 解密与 JA4 q 前缀解析器已就绪。".to_string(),
-    }
+    qioqio_capture::current_runtime_quic_capability()
 }
 
 /// 校验并规范化 JA4 字符串（标准 3 段 `10_12_12` 小写字符）。
@@ -683,6 +785,8 @@ mod tests {
             node_attr.attribution_source,
             AttributionFusionSource::Authoritative
         );
+        assert_eq!(node_attr.tier, Some(AttributionTier::Verified));
+        assert!(node_attr.evidence.iter().any(|e| e.kind == "pid"));
         assert!(!node_attr.ambiguous);
 
         // 在只见过 node 时，缺失 PID 会给出弱单义推断
@@ -696,6 +800,7 @@ mod tests {
             weak_attr.attribution_source,
             AttributionFusionSource::UniqueFingerprint
         );
+        assert_eq!(weak_attr.tier, Some(AttributionTier::Inferred));
         assert_eq!(weak_attr.app_id, None);
         assert_eq!(weak_attr.confidence, AttributionConfidence::Unknown);
 
@@ -733,6 +838,7 @@ mod tests {
             shared.attribution_source,
             AttributionFusionSource::SharedFingerprint
         );
+        assert_eq!(shared.tier, Some(AttributionTier::Unknown));
         assert!(shared.ambiguous);
         assert_eq!(
             sorted_unique_apps(&shared.candidate_apps),
@@ -820,10 +926,12 @@ mod tests {
             55123,
             SocketPeerProcess {
                 pid: 35870,
+                ppid: None,
                 start_time: Some(123.0),
                 comm: "claude".into(),
                 executable: "/opt/homebrew/bin/claude".into(),
                 script_path: String::new(),
+                signing_identifier: None,
                 app_name: "claude".into(),
                 is_known_agent: true,
             },

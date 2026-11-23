@@ -11,12 +11,90 @@ use std::sync::{Arc, Mutex};
 
 use qioqio_contract::{
     AttributionConfidence, EventEvidence, RuntimeEvent, RuntimeEventObservation, RuntimeEventScope,
-    RuntimeEventSource,
+    RuntimeEventSource, TlsPinningHostEvent,
 };
 use serde_json::Value;
 use tokio::sync::broadcast;
 
 use crate::logging::Logger;
+
+const MAX_TLS_COMPAT_EVENTS: usize = 64;
+
+/// 追踪 TLS Pinning / 客户端拒信本地 CA 等兼容性握手失败事件（绝不绕过 Pinning）。
+#[derive(Debug, Default)]
+pub struct TlsCompatibilityTracker {
+    events: Mutex<VecDeque<TlsPinningHostEvent>>,
+}
+
+impl TlsCompatibilityTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_event(&self, item: TlsPinningHostEvent) {
+        let Ok(mut guard) = self.events.lock() else {
+            return;
+        };
+        if guard.len() >= MAX_TLS_COMPAT_EVENTS {
+            guard.pop_front();
+        }
+        guard.push_back(item);
+    }
+
+    pub fn observe_sink_event(&self, event: &str, fields: &Value) {
+        if event != "mitm_tls_failed" {
+            return;
+        }
+        let host = fields
+            .get("host")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let port = fields
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or(443);
+        let app = fields
+            .get("app")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s != "unknown")
+            .map(ToOwned::to_owned);
+        let classification = fields
+            .get("classification")
+            .and_then(Value::as_str)
+            .unwrap_or("tls_handshake_error")
+            .to_string();
+        let detail = fields
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("tls handshake failed")
+            .to_string();
+        let action = fields
+            .get("suggested_action")
+            .and_then(Value::as_str)
+            .unwrap_or("safe_passthrough_never_bypass_pinning")
+            .to_string();
+        self.record_event(TlsPinningHostEvent {
+            host,
+            port,
+            app,
+            classification,
+            detail,
+            action,
+            observed_at: now_unix_ms() as f64 / 1000.0,
+        });
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<TlsPinningHostEvent> {
+        self.events
+            .lock()
+            .map(|guard| guard.iter().rev().cloned().collect())
+            .unwrap_or_default()
+    }
+}
 
 /// ring 容量（回放窗口）。
 pub const EVENT_RING_CAPACITY: usize = 4096;
@@ -163,6 +241,7 @@ pub struct BridgeSink {
     jsonl_path: std::path::PathBuf,
     max_file_bytes: u64,
     jsonl: Mutex<EventLogWriter>,
+    tls_compat: Option<std::sync::Arc<TlsCompatibilityTracker>>,
 }
 
 impl std::fmt::Debug for BridgeSink {
@@ -207,7 +286,14 @@ impl BridgeSink {
                 file,
                 written_bytes,
             }),
+            tls_compat: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_tls_compat(mut self, tracker: std::sync::Arc<TlsCompatibilityTracker>) -> Self {
+        self.tls_compat = Some(tracker);
+        self
     }
 
     /// JSONL 路径。
@@ -297,6 +383,9 @@ pub fn prune_rotated_events(logs_dir: &std::path::Path, target_free: u64) -> u64
 
 impl qioqio_gateway::events::EventSink for BridgeSink {
     fn emit(&self, event: &str, fields: Value) {
+        if let Some(tracker) = &self.tls_compat {
+            tracker.observe_sink_event(event, &fields);
+        }
         let source = fields
             .get("role")
             .and_then(Value::as_str)

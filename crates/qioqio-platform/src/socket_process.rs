@@ -18,13 +18,15 @@ const CACHE_CAPACITY: usize = 256;
 const CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// 由本机 socket 解析得到的对端进程摘要（不含原始命令行参数中的提示词或凭据）。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SocketPeerProcess {
     pub pid: u32,
+    pub ppid: Option<u32>,
     pub start_time: Option<f64>,
     pub comm: String,
     pub executable: String,
     pub script_path: String,
+    pub signing_identifier: Option<String>,
     pub app_name: String,
     pub is_known_agent: bool,
 }
@@ -219,13 +221,14 @@ impl SocketProcessResolver for MacosSocketProcessResolver {
         }
 
         let (pid, lsof_comm) = probe_lsof_client_pid(client_port, listener_port, self.self_pid)?;
-        let (start_time, args_line) = probe_ps_lstart_args(pid);
-        let process = classify_process(
+        let (start_time, ppid, args_line) = probe_ps_lstart_ppid_args(pid);
+        let mut process = classify_process(
             &lsof_comm,
             args_line.as_deref().unwrap_or(""),
             pid,
             start_time,
         );
+        process.ppid = ppid;
 
         let mut guard = self
             .cache
@@ -270,23 +273,45 @@ fn probe_lsof_client_pid(
     parse_lsof_pcn(&stdout, client_port, listener_port, self_pid)
 }
 
-fn probe_ps_lstart_args(pid: u32) -> (Option<f64>, Option<String>) {
+fn probe_ps_lstart_ppid_args(pid: u32) -> (Option<f64>, Option<u32>, Option<String>) {
     let Ok(output) = Command::new(ps_binary())
         .arg("-p")
         .arg(pid.to_string())
         .arg("-o")
-        .arg("lstart=,args=")
+        .arg("lstart=,ppid=,args=")
         .env("TZ", "UTC0")
         .env("LC_ALL", "C")
         .output()
     else {
-        return (None, None);
+        return (None, None, None);
     };
     if !output.status.success() {
-        return (None, None);
+        return (None, None, None);
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    parse_ps_lstart_and_args(&text)
+    parse_ps_lstart_ppid_and_args(&text)
+}
+
+/// 解析 `ps -p <pid> -o lstart=,ppid=,args=` 输出。
+#[must_use]
+pub fn parse_ps_lstart_ppid_and_args(output: &str) -> (Option<f64>, Option<u32>, Option<String>) {
+    let (start_time, rest) = parse_ps_lstart_and_args(output);
+    let Some(rest_text) = rest else {
+        return (start_time, None, None);
+    };
+    let trimmed = rest_text.trim_start();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or("");
+    if let Ok(ppid) = first.parse::<u32>() {
+        let args = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        (start_time, Some(ppid), args)
+    } else {
+        (start_time, None, Some(rest_text))
+    }
 }
 
 /// 解析 `lsof -nP -F pcn` 输出，寻找本地发起端等于 `client_port` 且非当前 daemon 进程的 PID。
@@ -431,10 +456,12 @@ pub fn classify_process(
 
     SocketPeerProcess {
         pid,
+        ppid: None,
         start_time,
         comm: comm.trim().to_string(),
         executable,
         script_path,
+        signing_identifier: None,
         app_name,
         is_known_agent,
     }
@@ -713,12 +740,11 @@ n[::1]:54322->[::1]:18080
                 (18080, port),
                 SocketPeerProcess {
                     pid: u32::from(port),
-                    start_time: None,
                     comm: "claude".into(),
                     executable: "/opt/homebrew/bin/claude".into(),
-                    script_path: String::new(),
                     app_name: "claude".into(),
                     is_known_agent: true,
+                    ..SocketPeerProcess::default()
                 },
                 now + Duration::from_millis(u64::from(port)),
             );
@@ -731,15 +757,26 @@ n[::1]:54322->[::1]:18080
         let fake = FakeSocketProcessResolver::new();
         let proc = SocketPeerProcess {
             pid: 4242,
+            ppid: Some(100),
             start_time: Some(100.0),
             comm: "pi".into(),
             executable: "/opt/homebrew/bin/node".into(),
             script_path: "/opt/@earendil-works/pi-coding-agent/cli.js".into(),
+            signing_identifier: Some("org.nodejs.node".into()),
             app_name: "pi".into(),
             is_known_agent: true,
         };
         fake.insert(51001, proc.clone());
         assert_eq!(fake.resolve_client_port(51001, 18080), Some(proc));
         assert_eq!(fake.resolve_client_port(51002, 18080), None);
+    }
+
+    #[test]
+    fn parses_lstart_ppid_and_args_preserving_start_time() {
+        let sample = "Sun Nov 23 04:00:00 2026   1234 /opt/homebrew/bin/node /tmp/app.js";
+        let (ts, ppid, args) = parse_ps_lstart_ppid_and_args(sample);
+        assert!(ts.is_some());
+        assert_eq!(ppid, Some(1234));
+        assert_eq!(args.as_deref(), Some("/opt/homebrew/bin/node /tmp/app.js"));
     }
 }

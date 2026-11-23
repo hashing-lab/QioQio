@@ -1020,6 +1020,8 @@ pub fn flow_to_request_log_with_attribution(
         } else {
             record.middleware_trace.clone()
         },
+        upstream_path: record.upstream_path.clone(),
+        upstream_epoch: record.upstream_epoch,
     }
 }
 

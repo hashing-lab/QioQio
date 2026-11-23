@@ -400,16 +400,33 @@ impl MitmService {
             let tls_stream = match accepted {
                 Ok(Ok(tls_stream)) => tls_stream,
                 Ok(Err(err)) => {
+                    let detail = err.to_string();
                     deps.sink.emit(
                         "mitm_tls_failed",
-                        json!({"connection_id": connection_id, "detail": err.to_string()}),
+                        json!({
+                            "connection_id": connection_id,
+                            "host": authority.host(),
+                            "port": authority.port(),
+                            "app": connect_identity.name,
+                            "classification": classify_client_tls_failure(&detail),
+                            "suggested_action": "safe_passthrough_never_bypass_pinning",
+                            "detail": detail,
+                        }),
                     );
                     return;
                 }
                 Err(_) => {
                     deps.sink.emit(
                         "mitm_tls_failed",
-                        json!({"connection_id": connection_id, "detail": "handshake timeout"}),
+                        json!({
+                            "connection_id": connection_id,
+                            "host": authority.host(),
+                            "port": authority.port(),
+                            "app": connect_identity.name,
+                            "classification": "handshake_timeout",
+                            "suggested_action": "safe_passthrough_never_bypass_pinning",
+                            "detail": "handshake timeout",
+                        }),
                     );
                     return;
                 }
@@ -914,6 +931,8 @@ impl OriginService {
         let ws_decision = decision.clone();
         let flow = self.deps.flow.clone();
         let sink = Arc::clone(&self.deps.sink);
+        let upstream_path = self.deps.upstream.route().display();
+        let upstream_epoch = self.deps.upstream.epoch();
         let host = self.origin.host().to_string();
         let port = self.origin.port();
         tokio::spawn(async move {
@@ -942,6 +961,8 @@ impl OriginService {
                             dev: dev.clone(),
                             ingress_tls: ws_ingress_tls.clone(),
                             egress_tls_profile: skipped_egress,
+                            upstream_path: Some(upstream_path.clone()),
+                            upstream_epoch: Some(upstream_epoch),
                             ..ws_relay_flow_record(
                                 &connection_id,
                                 &endpoint_id,
@@ -969,6 +990,8 @@ impl OriginService {
                             dev,
                             ingress_tls: ws_ingress_tls,
                             egress_tls_profile: skipped_egress,
+                            upstream_path: Some(upstream_path),
+                            upstream_epoch: Some(upstream_epoch),
                             ..ws_relay_flow_record(
                                 &connection_id,
                                 &endpoint_id,
@@ -1038,6 +1061,8 @@ impl OriginService {
                 .fingerprints
                 .as_ref()
                 .and_then(|s| s.get(&self.connection_id)),
+            upstream_path: Some(self.deps.upstream.route().display()),
+            upstream_epoch: Some(self.deps.upstream.epoch()),
             ..FlowRecord::default()
         });
     }
@@ -1325,7 +1350,7 @@ async fn forward_http_request(
         let EgressForwardResult {
             response: forwarded,
             egress_tls_profile,
-        } = dispatch_forward(deps, spec, egress_target).await;
+        } = dispatch_forward(deps, connection_id, spec, egress_target).await;
         let mut response = match forwarded {
             Ok(response) => response,
             Err(err) => {
@@ -1767,7 +1792,7 @@ async fn forward_http_request(
     let EgressForwardResult {
         response: forwarded,
         egress_tls_profile,
-    } = dispatch_forward(deps, spec, egress_target).await;
+    } = dispatch_forward(deps, connection_id, spec, egress_target).await;
     request.egress_tls_profile = egress_tls_profile;
     let mut response = match forwarded {
         Ok(response) => response,
@@ -1892,16 +1917,42 @@ async fn forward_http_request(
 
 async fn dispatch_forward<'a>(
     deps: &MitmDeps,
+    connection_id: &str,
     spec: crate::forward::ForwardSpec<'a>,
     egress_target: EgressTarget<'a>,
 ) -> EgressForwardResult {
     if let Some(egress) = &deps.egress {
-        egress.forward(spec, egress_target).await
+        let observed = deps
+            .fingerprints
+            .as_ref()
+            .and_then(|store| store.get(connection_id));
+        egress
+            .forward_with_ingress(spec, egress_target, observed.as_ref())
+            .await
     } else {
         EgressForwardResult {
             response: forward_request(spec).await,
             egress_tls_profile: None,
         }
+    }
+}
+
+fn classify_client_tls_failure(detail: &str) -> &'static str {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("unknown ca")
+        || lower.contains("certificate unknown")
+        || lower.contains("bad certificate")
+        || lower.contains("access denied")
+        || lower.contains("alert")
+        || lower.contains("unexpected eof")
+    {
+        "client_rejected_ca_or_pinned"
+    } else if lower.contains("protocol version") || lower.contains("unsupported") {
+        "unsupported_tls_version"
+    } else if lower.contains("timeout") {
+        "handshake_timeout"
+    } else {
+        "tls_handshake_error"
     }
 }
 
@@ -2020,6 +2071,8 @@ fn finish_tapped_response(
         base.fallback = decision.fallback.clone();
         base.babel_tele = babel_tele;
         base.middleware_trace = request.middleware_trace;
+        base.upstream_path = Some(deps.upstream.route().display());
+        base.upstream_epoch = Some(deps.upstream.epoch());
         let status = parts.status.as_u16();
         let tapped = tap_response(
             body,
@@ -2429,6 +2482,8 @@ fn emit_mode_b_flow(
         .and_then(|s| s.get(connection_id));
     record.egress_tls_profile = request.egress_tls_profile.clone();
     record.middleware_trace = request.middleware_trace.clone();
+    record.upstream_path = Some(deps.upstream.route().display());
+    record.upstream_epoch = Some(deps.upstream.epoch());
     flow.record(record);
 }
 
@@ -2553,6 +2608,8 @@ fn record_flow(
         .and_then(|s| s.get(connection_id));
     record.egress_tls_profile = request.egress_tls_profile.clone();
     record.middleware_trace = request.middleware_trace.clone();
+    record.upstream_path = Some(deps.upstream.route().display());
+    record.upstream_epoch = Some(deps.upstream.epoch());
     flow.record(record);
 }
 

@@ -21,7 +21,7 @@
 //! 继续；正式接管只走 `POST /api/takeover`（control.rs，Fake/显式注入
 //! backend 全链），关机时对槽内事务先 `begin_stop → restore` 再停监听。
 
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,7 @@ use qioqio_gateway::upstream::UpstreamConnector;
 use qioqio_gateway::{
     BabelTeleContextOptimizer, ConnectionFingerprintStore, EgressTransportManager, FrontendDeps,
     FrontendHandle, FrontendServer, IdentityResolver, KeyResolver, LlmGateway, MitmDeps,
-    MitmHandle, MitmServer, PolicyPlane,
+    MitmHandle, MitmServer, PolicyPlane, QuicObserverRegistry,
 };
 use qioqio_policy::{BypassConfig, EndpointRegistry, OrderedRuleStore, ProviderRegistry};
 use tokio::sync::RwLock as AsyncRwLock;
@@ -291,6 +291,18 @@ pub struct DaemonRuntime {
     pub extensions: Arc<crate::extensions::ExtensionStore>,
     /// Stage 07 Plugin Host 与外部 MCP 配置管理（严禁工具执行运行时）。
     pub plugins: Arc<crate::plugins::PluginHost>,
+    /// Stage 08：防抖 System Proxy Watchdog（瞬态 RPC 免疫、外部修改绝不覆盖）。
+    pub watchdog: Mutex<qioqio_platform::SystemProxyWatchdog>,
+    /// Stage 08：UDP/QUIC 安全透传与被动 Initial JA4 观测器。
+    pub quic_observer: Arc<QuicObserverRegistry>,
+    /// Stage 08：TLS Pinning / 客户端拒信诊断追踪器。
+    pub tls_compat: Arc<crate::events::TlsCompatibilityTracker>,
+    /// Stage 08：上游代理切换递增 Epoch（已建立连接保持原路径/Epoch）。
+    pub upstream_epoch: Arc<AtomicU64>,
+    /// Stage 08：启动期解析的显式上游网关路由快照。
+    pub resolved_upstream: AsyncRwLock<UpstreamRoute>,
+    /// Stage 08：最近一次主动上游探活诊断快照。
+    pub upstream_probe_diag: Mutex<Option<qioqio_contract::UpstreamProbeDiagnostic>>,
     /// 当前活跃的前端监听端口（供 SocketIdentityResolver 精准匹配连接）。
     pub frontend_listener_port: Arc<AtomicU16>,
     /// 健康快照。
@@ -1057,11 +1069,15 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
 
     // 事件/记录/诊断/限流。
     let bus = Arc::new(EventBus::default());
-    let sink = Arc::new(BridgeSink::new(
-        Arc::clone(&bus),
-        Arc::clone(&logger),
-        paths.events_log_file(),
-    ));
+    let tls_compat = Arc::new(crate::events::TlsCompatibilityTracker::new());
+    let sink = Arc::new(
+        BridgeSink::new(
+            Arc::clone(&bus),
+            Arc::clone(&logger),
+            paths.events_log_file(),
+        )
+        .with_tls_compat(Arc::clone(&tls_compat)),
+    );
     let requests = Arc::new(RequestStore::with_disk(
         &paths,
         settings.log_storage_limit_mb,
@@ -1250,6 +1266,9 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         .clone()
         .unwrap_or_else(|| Arc::new(qioqio_platform::MacosSocketProcessResolver::new()));
     let frontend_listener_port = Arc::new(AtomicU16::new(0));
+    let upstream_epoch = Arc::new(AtomicU64::new(1));
+    let quic_observer = Arc::new(QuicObserverRegistry::new());
+    let resolved_upstream = AsyncRwLock::new(gateway_config.upstream.clone());
 
     // System Proxy 只读视图（t-takeover-inject；注入范式同上：显式测试注入
     // > test_keychain 门造内存 Fake > 生产 None）。真实
@@ -1312,6 +1331,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         &system_proxy_context.process,
         &socket_process,
         &frontend_listener_port,
+        &upstream_epoch,
     )
     .await
     {
@@ -1371,6 +1391,12 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         routing,
         extensions,
         plugins,
+        watchdog: Mutex::new(qioqio_platform::SystemProxyWatchdog::default()),
+        quic_observer,
+        tls_compat,
+        upstream_epoch,
+        resolved_upstream,
+        upstream_probe_diag: Mutex::new(None),
         frontend_listener_port,
         health: Mutex::new(health),
         listeners: Mutex::new(listener_set),
@@ -1450,12 +1476,17 @@ async fn bind_gateway(
     process_info: &Arc<dyn qioqio_platform::process::ProcessInfo>,
     socket_process: &Arc<dyn qioqio_platform::SocketProcessResolver>,
     frontend_listener_port: &Arc<AtomicU16>,
+    upstream_epoch: &Arc<AtomicU64>,
 ) -> Result<GatewayMaterial> {
     let Some(ca) = ca else {
         return Err(DaemonError::Other(
             "CA material unavailable; MITM listener cannot start".to_string(),
         ));
     };
+    let upstream_connector = Arc::new(
+        UpstreamConnector::new(config.upstream.clone(), config.timeouts.upstream_connect)
+            .with_epoch(upstream_epoch.load(Ordering::Acquire)),
+    );
     // 同一个 FlowSink（FlowBridge）注入 MITM 与 Frontend：HTTP 行与 CONNECT
     // 隧道行（kind=tunnel）都进 /api/requests 的同一 ring，并经归因融合与 Agent 注册表标注。
     let flow_bridge: Arc<dyn FlowSink> = Arc::new(FlowBridge::with_attribution_and_agents(
@@ -1469,10 +1500,7 @@ async fn bind_gateway(
         policy: Arc::clone(&stores.plane),
         sink: Arc::clone(sink) as Arc<dyn EventSink>,
         ca: Arc::clone(ca),
-        upstream: Arc::new(UpstreamConnector::new(
-            config.upstream.clone(),
-            config.timeouts.upstream_connect,
-        )),
+        upstream: Arc::clone(&upstream_connector),
         upstream_tls: Arc::new(UpstreamTls::new(&[])?),
         llm: Some(Arc::clone(llm)),
         flow: Some(Arc::clone(&flow_bridge)),
@@ -1495,8 +1523,12 @@ async fn bind_gateway(
         flow: Some(Arc::clone(&flow_bridge)),
         fingerprints: Some(Arc::clone(fingerprints)),
     });
-    let frontend =
-        FrontendServer::bind(Arc::new(service_config), Arc::clone(&frontend_deps)).await?;
+    let frontend = FrontendServer::bind_with_upstream(
+        Arc::new(service_config),
+        Arc::clone(&frontend_deps),
+        upstream_connector,
+    )
+    .await?;
     frontend_listener_port.store(frontend.port(), Ordering::Release);
     Ok(GatewayMaterial {
         frontend,
@@ -1572,6 +1604,7 @@ pub async fn run_supervision(runtime: Arc<DaemonRuntime>) {
         let ports = runtime.resolved_ports_snapshot();
         let frontend_alive = probe_port(ports.frontend).await;
         let mitm_alive = probe_port(ports.mitm).await;
+        let _ = evaluate_watchdog_tick(&runtime, frontend_alive && mitm_alive, true).await;
         if frontend_alive && mitm_alive {
             budget.on_healthy();
             continue;
@@ -1600,6 +1633,119 @@ pub async fn run_supervision(runtime: Arc<DaemonRuntime>) {
             }
         }
     }
+}
+
+/// Stage 08：在 Supervision 或集成验证中运行单次防抖 Watchdog 评估（瞬态 RPC 错误不抖动、外部修改绝不覆盖）。
+pub async fn evaluate_watchdog_tick(
+    runtime: &Arc<DaemonRuntime>,
+    daemon_healthy: bool,
+    rpc_probe_ok: bool,
+) -> qioqio_platform::WatchdogDecision {
+    let takeover_active = runtime.proxy_transaction.active_summary().is_some();
+    let mut probe_rpc_ok = rpc_probe_ok;
+    let mut matches_fingerprint = true;
+
+    if probe_rpc_ok
+        && takeover_active
+        && let Some(backend) = runtime.proxy.backend().cloned()
+        && let Ok(Some(payload)) = runtime.proxy.journal_payload()
+        && let Some(fp) = payload.applied_fingerprint
+    {
+        let joined = tokio::task::spawn_blocking(move || backend.read_snapshot()).await;
+        match joined {
+            Ok(Ok(snap)) => {
+                let svc_map: std::collections::BTreeMap<String, qioqio_platform::model::JsonMap> =
+                    snap.services
+                        .into_iter()
+                        .map(|s| (s.name, s.config))
+                        .collect();
+                matches_fingerprint = fp.matches_current(&snap.active, &svc_map);
+            }
+            Ok(Err(_)) | Err(_) => {
+                probe_rpc_ok = false;
+            }
+        }
+    }
+
+    let now_secs = runtime.system_proxy_context.clock.now();
+    let decision = runtime
+        .watchdog
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .evaluate_tick(qioqio_platform::WatchdogTickInput {
+            now_secs,
+            daemon_healthy,
+            rpc_probe_ok: probe_rpc_ok,
+            takeover_active,
+            current_proxy_matches_fingerprint: matches_fingerprint,
+        });
+
+    match decision {
+        qioqio_platform::WatchdogDecision::ExternalConflictDetected => {
+            let mut should_notify = false;
+            if let Ok(mut health) = runtime.health.lock()
+                && health.phase == RuntimePhase::Active
+            {
+                health.phase = RuntimePhase::ExternalChange;
+                should_notify = true;
+            }
+            if should_notify {
+                runtime.publish_health_event("external_change");
+                runtime.record_recovery_event(
+                    "external_change",
+                    "watchdog detected external system proxy change; yielding ownership without overwriting".to_string(),
+                );
+                runtime.diagnostics.push(
+                    qioqio_contract::DiagnosticLevel::Warn,
+                    qioqio_contract::DiagnosticKind::Incident,
+                    "watchdog yielded to external system proxy change",
+                    Some("user settings modified while takeover was active; QioQio will not overwrite".to_string()),
+                    Some(qioqio_contract::DiagnosticComponent::Watchdog),
+                );
+            }
+        }
+        qioqio_platform::WatchdogDecision::TriggerSafeRestore => {
+            if let Some(mut txn) = runtime.proxy_transaction.take() {
+                let joined = tokio::task::spawn_blocking(move || {
+                    let _ = txn.begin_stop();
+                    txn.restore()
+                })
+                .await;
+                if let Ok(Ok(outcome)) = joined {
+                    if outcome.external_change {
+                        runtime.record_recovery_event(
+                            "external_change",
+                            "watchdog safe restore yielded to external change".to_string(),
+                        );
+                    } else if outcome.proxy_restored {
+                        runtime.record_recovery_event(
+                            "restored",
+                            format!("watchdog triggered safe CAS restore ({} services)", outcome.restored_services.len()),
+                        );
+                        runtime.diagnostics.push(
+                            qioqio_contract::DiagnosticLevel::Ok,
+                            qioqio_contract::DiagnosticKind::Repair,
+                            "watchdog safely restored system proxy after sustained failure",
+                            Some(format!("services={}", outcome.restored_services.len())),
+                            Some(qioqio_contract::DiagnosticComponent::Watchdog),
+                        );
+                    }
+                    if let Ok(mut health) = runtime.health.lock() {
+                        health.system_proxy_state = None;
+                        health.system_proxy_services.clear();
+                        if !outcome.external_change && health.phase == RuntimePhase::Active {
+                            health.phase = RuntimePhase::ServicesOnly;
+                        } else if outcome.external_change {
+                            health.phase = RuntimePhase::ExternalChange;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    decision
 }
 
 async fn probe_port(port: u16) -> bool {
@@ -1656,6 +1802,7 @@ async fn restart_gateway(runtime: &Arc<DaemonRuntime>) {
     else {
         return;
     };
+    let shared_upstream = Arc::clone(&mitm_deps.upstream);
     match MitmServer::bind(Arc::new(template.clone()), mitm_deps).await {
         Ok(mitm) => {
             let mut template = template;
@@ -1665,7 +1812,13 @@ async fn restart_gateway(runtime: &Arc<DaemonRuntime>) {
             } else {
                 template.frontend_port
             };
-            match FrontendServer::bind(Arc::new(template.clone()), frontend_deps).await {
+            match FrontendServer::bind_with_upstream(
+                Arc::new(template.clone()),
+                frontend_deps,
+                shared_upstream,
+            )
+            .await
+            {
                 Ok(frontend) => {
                     let mitm_port = mitm.port();
                     let frontend_port = frontend.port();

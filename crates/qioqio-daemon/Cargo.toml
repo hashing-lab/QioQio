@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 qioqio-contract.workspace = true
 qioqio-core.workspace = true
+qioqio-capture.workspace = true
 qioqio-policy.workspace = true
 qioqio-platform.workspace = true
 qioqio-gateway.workspace = true

@@ -19,3 +19,11 @@ pub mod tls_fingerprint;
 
 #[cfg(feature = "mitmproxy-native")]
 pub mod native;
+
+pub use quic_initial::{
+    QuicFeedOutcome, QuicHeaderProbe, QuicInitialAssembler, QuicInitialError, QuicInitialKeys,
+    QuicInspectionOutcome, QuicVersion, build_sample_quic_tls_client_hello, classify_feed_outcome,
+    current_runtime_quic_capability, derive_client_initial_keys, inspect_packet_header,
+    inspect_quic_datagrams, live_runtime_quic_capability, parse_quic_initial_datagram,
+    seal_quic_initial_packet_fixture,
+};
