@@ -23,6 +23,7 @@ pub mod defaults;
 pub mod endpoints;
 pub mod error;
 pub mod evaluator;
+pub mod failover;
 pub mod glob;
 pub mod identity;
 pub mod model_selection;

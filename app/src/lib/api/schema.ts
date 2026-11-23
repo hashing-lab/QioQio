@@ -451,6 +451,8 @@ export type RequestLog = {
   ingressTls?: IngressTlsInfo;
   egressTlsProfile?: EgressTlsExecutionInfo;
   applicationAttribution?: ApplicationAttribution;
+  affinityInfo?: RequestAffinityInfo;
+  retryAttempts?: AttemptRecord[];
 };
 
 export type IngressTlsInfo = {
@@ -825,6 +827,81 @@ export type RoutingCandidate = {
   isFree: boolean;
 };
 
+export type AffinityMode = "auto" | "session" | "turn" | "off" | "strict";
+
+export type SessionKeySource =
+  | "explicit_header"
+  | "explicit_body"
+  | "launch_session"
+  | "local_derived"
+  | "none";
+
+export type FailureKind =
+  | "connect_failed"
+  | "tls_handshake_failed"
+  | "tls_verify_failed"
+  | "upstream_timeout"
+  | "response_aborted"
+  | "partial_stream_delivered"
+  | "http_auth_error"
+  | "http_rate_limited"
+  | "http_server_error"
+  | "http_client_error"
+  | "protocol_incompatible"
+  | "client_cancelled";
+
+export type CircuitState = "closed" | "open" | "half_open";
+
+export type FailoverPolicy = {
+  maxAttempts: number;
+  retryOnConnectError: boolean;
+  retryOnRateLimit: boolean;
+  retryOnServerError: boolean;
+  retryOnTimeout: boolean;
+  allowNonIdempotentRetry: boolean;
+  cooldownSecs: number;
+  halfOpenProbeLimit: number;
+};
+
+export type AttemptRecord = {
+  attempt: number;
+  candidateId: string;
+  providerId: string;
+  modelId?: string;
+  accountId?: string;
+  failureKind?: FailureKind;
+  httpStatus?: number;
+  latencyMs: number;
+  outcome: string;
+  reason?: string;
+};
+
+export type ProviderCircuitSnapshot = {
+  providerId: string;
+  state: CircuitState;
+  failureCount: number;
+  lastFailureKind?: FailureKind;
+  cooldownUntil?: number;
+  probesInFlight: number;
+  recoveryRampPct: number;
+};
+
+export type RequestAffinityInfo = {
+  mode: AffinityMode;
+  hit: boolean;
+  sessionKeySource: SessionKeySource;
+  sessionKeyLimitation?: string;
+  pinnedCandidateId?: string;
+  switched: boolean;
+  switchReason?: string;
+};
+
+export type RoutingHealthResponse = {
+  circuits: ProviderCircuitSnapshot[];
+  activeSessions: number;
+  nowSecs: number;
+};
+
 export type RoutingGroup = {
   id: string;
   name: string;
@@ -834,6 +911,8 @@ export type RoutingGroup = {
   defaultModel?: string;
   candidates: RoutingCandidate[];
   fallbackGroupId?: string;
+  affinityMode?: AffinityMode;
+  failoverPolicy?: FailoverPolicy;
   updatedAt?: number;
 };
 
@@ -906,13 +985,18 @@ export type RoutingExplanation = {
   excludedCandidates: ExcludedCandidate[];
   rankedCandidates: RankedCandidate[];
   affinityApplied: boolean;
+  affinityMode?: AffinityMode;
   affinityNote?: string;
+  sessionKeySource?: SessionKeySource;
+  sessionKeyLimitation?: string;
+  strictError?: string;
   failoverUsed: boolean;
   failoverReason?: string;
   selectedProvider?: string;
   selectedModel?: string;
   selectedAccountId?: string;
   fallbackReason?: string;
+  attempts?: AttemptRecord[];
 };
 
 export type PolicyDecision = {

@@ -3582,3 +3582,451 @@ async fn stage04_rules_groups_strategies_intent_end_to_end() {
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }
+
+#[tokio::test]
+async fn stage05_affinity_failover_circuit_concurrency_cancel_end_to_end() {
+    let running = boot("stage05").await;
+
+    // 1. 创建 3 个本地/Mock Provider（p1-oai, p2-oai, p3-anth）
+    for (id, proto) in [
+        ("p1-oai", "openai-compat"),
+        ("p2-oai", "openai-compat"),
+        ("p3-anth", "anthropic"),
+    ] {
+        let res = http_request(
+            running.port(),
+            "POST",
+            "/api/providers",
+            Some(running.token()),
+            Some(&format!(
+                r#"{{"id":"{id}","name":"{id}","baseUrl":"http://127.0.0.1:9","protocol":"{proto}","local":true}}"#
+            )),
+        )
+        .await;
+        assert_eq!(res.status, 201, "create provider {id}: {}", res.body);
+    }
+
+    // 2. 创建覆盖 off / turn / session / strict / 协议切换 5 种场景的 Routing Groups
+    let groups_payloads = [
+        r#"{"id":"g-session","name":"Session Pool","enabled":true,"strategy":"in_order","affinityMode":"session","failoverPolicy":{"cooldownSecs":10,"halfOpenProbeLimit":1},"candidates":[{"id":"c1","providerId":"p1-oai","modelId":"gpt-4o","priority":10,"weight":1,"enabled":true,"isFree":false},{"id":"c2","providerId":"p2-oai","modelId":"gpt-4o","priority":1,"weight":1,"enabled":true,"isFree":false}]}"#,
+        r#"{"id":"g-off","name":"Off Pool","enabled":true,"strategy":"round_robin","affinityMode":"off","candidates":[{"id":"c1","providerId":"p1-oai","modelId":"gpt-4o","priority":10,"weight":1,"enabled":true,"isFree":false},{"id":"c2","providerId":"p2-oai","modelId":"gpt-4o","priority":1,"weight":1,"enabled":true,"isFree":false}]}"#,
+        r#"{"id":"g-turn","name":"Turn Pool","enabled":true,"strategy":"round_robin","affinityMode":"turn","candidates":[{"id":"c1","providerId":"p1-oai","modelId":"gpt-4o","priority":10,"weight":1,"enabled":true,"isFree":false},{"id":"c2","providerId":"p2-oai","modelId":"gpt-4o","priority":1,"weight":1,"enabled":true,"isFree":false}]}"#,
+        r#"{"id":"g-strict","name":"Strict Pool","enabled":true,"strategy":"in_order","affinityMode":"strict","candidates":[{"id":"c1","providerId":"p1-oai","modelId":"gpt-4o","priority":10,"weight":1,"enabled":true,"isFree":false},{"id":"c2","providerId":"p2-oai","modelId":"gpt-4o","priority":1,"weight":1,"enabled":true,"isFree":false}]}"#,
+        r#"{"id":"g-proto","name":"Proto Pool","enabled":true,"strategy":"in_order","affinityMode":"auto","candidates":[{"id":"c1","providerId":"p1-oai","modelId":"gpt-4o","priority":10,"weight":1,"enabled":true,"isFree":false},{"id":"c3","providerId":"p3-anth","modelId":"claude-sonnet","priority":1,"weight":1,"enabled":true,"isFree":false}]}"#,
+        r#"{"id":"g-conc","name":"Concurrent Session Pool","enabled":true,"strategy":"round_robin","affinityMode":"session","candidates":[{"id":"c1","providerId":"p1-oai","modelId":"gpt-4o","priority":10,"weight":1,"enabled":true,"isFree":false},{"id":"c2","providerId":"p2-oai","modelId":"gpt-4o","priority":1,"weight":1,"enabled":true,"isFree":false}]}"#,
+    ];
+    for body in groups_payloads {
+        let gres = http_request(
+            running.port(),
+            "POST",
+            "/api/routing/groups",
+            Some(running.token()),
+            Some(body),
+        )
+        .await;
+        assert_eq!(gres.status, 201, "create group: {}", gres.body);
+    }
+
+    // 3. 验证 off / turn / session / strict 模式与本地派生会话局限提示
+    let off1 = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-off","sessionId":"s-off","useIntent":false}"#),
+    )
+    .await
+    .json();
+    let off2 = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-off","sessionId":"s-off","useIntent":false}"#),
+    )
+    .await
+    .json();
+    assert_eq!(off1["affinityMode"], "off");
+    assert_eq!(off1["affinityApplied"], false);
+    assert_ne!(off1["selectedProvider"], off2["selectedProvider"]);
+
+    let turn1 = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-turn","sessionId":"s-turn","useIntent":false}"#),
+    )
+    .await
+    .json();
+    let turn2 = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-turn","sessionId":"s-turn","useIntent":false}"#),
+    )
+    .await
+    .json();
+    assert_eq!(turn1["affinityMode"], "turn");
+    assert_eq!(turn1["affinityApplied"], false);
+    assert_ne!(turn1["selectedProvider"], turn2["selectedProvider"]);
+
+    let sess1 = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-session","sessionId":"s-stick","useIntent":false}"#),
+    )
+    .await
+    .json();
+    let sess2 = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-session","sessionId":"s-stick","useIntent":false}"#),
+    )
+    .await
+    .json();
+    assert_eq!(sess1["selectedProvider"], "p1-oai");
+    assert_eq!(sess1["sessionKeySource"], "explicit_header");
+    assert_eq!(sess2["affinityApplied"], true);
+    assert_eq!(sess2["selectedProvider"], "p1-oai");
+
+    // 无显式 sessionId 仅有 agentId -> local_derived + 如实返回 sessionKeyLimitation
+    let local_derived = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-session","agentId":"signing:com.example.cli","useIntent":false}"#),
+    )
+    .await
+    .json();
+    assert_eq!(local_derived["sessionKeySource"], "local_derived");
+    assert!(local_derived["sessionKeyLimitation"].as_str().is_some());
+
+    // Strict 模式：目标不可用时硬拒（禁止静默切换）
+    let strict1 = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-strict","sessionId":"s-strict","useIntent":false}"#),
+    )
+    .await
+    .json();
+    assert_eq!(strict1["selectedProvider"], "p1-oai");
+
+    let disable_p1 = http_request(
+        running.port(),
+        "PATCH",
+        "/api/providers/p1-oai",
+        Some(running.token()),
+        Some(r#"{"enabled":false}"#),
+    )
+    .await;
+    assert_eq!(disable_p1.status, 200);
+
+    let strict2 = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-strict","sessionId":"s-strict","useIntent":false}"#),
+    )
+    .await
+    .json();
+    assert!(strict2["selectedProvider"].is_null());
+    assert!(
+        strict2["strictError"]
+            .as_str()
+            .is_some_and(|s| s.contains("strict_affinity_target_unavailable"))
+    );
+
+    let enable_p1 = http_request(
+        running.port(),
+        "PATCH",
+        "/api/providers/p1-oai",
+        Some(running.token()),
+        Some(r#"{"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(enable_p1.status, 200);
+
+    // 4. 清理 Session Affinity
+    let clr_one = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/sessions/clear",
+        Some(running.token()),
+        Some(r#"{"sessionId":"s-stick"}"#),
+    )
+    .await;
+    assert_eq!(clr_one.status, 200);
+    assert!(clr_one.json()["cleared"].as_u64().unwrap_or(0) >= 1);
+
+    let clr_all = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/sessions/clear",
+        Some(running.token()),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(clr_all.status, 200);
+    assert_eq!(clr_all.json()["activeSessions"], 0);
+
+    // 5. Simulate Failover：连接失败切换 / 已交付部分流禁止重放 / 协议兼容性守卫 / Strict 拒绝切换
+    let sim_conn = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/simulate-failover",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-session","simulatedFailures":["connect_failed"],"simulatedNowSecs":500.0}"#),
+    )
+    .await;
+    assert_eq!(sim_conn.status, 200);
+    let sc = sim_conn.json();
+    assert_eq!(sc["failoverUsed"], true);
+    assert_eq!(sc["selectedProvider"], "p2-oai");
+    assert_eq!(sc["attempts"].as_array().unwrap().len(), 2);
+
+    let sim_partial = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/simulate-failover",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-session","bytesDelivered":64,"simulatedFailures":["response_aborted"],"simulatedNowSecs":510.0}"#),
+    )
+    .await;
+    assert_eq!(sim_partial.status, 200);
+    let sp = sim_partial.json();
+    assert_eq!(sp["failoverUsed"], false);
+    assert!(sp["selectedProvider"].is_null());
+    assert!(
+        sp["fallbackReason"]
+            .as_str()
+            .is_some_and(|s| s.contains("partial_stream"))
+    );
+
+    let sim_proto = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/simulate-failover",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-proto","sourceAdapter":"anthropic_messages","hasToolCalls":true,"simulatedNowSecs":520.0}"#),
+    )
+    .await;
+    assert_eq!(sim_proto.status, 200);
+    let spr = sim_proto.json();
+    assert_eq!(spr["failoverUsed"], true);
+    assert_eq!(spr["selectedProvider"], "p3-anth");
+    assert_eq!(spr["attempts"][0]["outcome"], "skipped_protocol_incompatible");
+    assert_eq!(spr["attempts"][0]["failureKind"], "protocol_incompatible");
+
+    let sim_strict = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/simulate-failover",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-strict","sessionId":"s-strict-fo","simulatedFailures":["connect_failed"],"simulatedNowSecs":530.0}"#),
+    )
+    .await;
+    assert_eq!(sim_strict.status, 200);
+    let sst = sim_strict.json();
+    assert!(sst["selectedProvider"].is_null());
+    assert_eq!(sst["strictError"], "strict_affinity_no_silent_switch");
+
+    // 6. 熔断器三态与半开渐进恢复（http_rate_limited -> open -> half_open -> 50% -> closed 100%）
+    let sim_rl = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/simulate-failover",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-session","simulatedFailures":["http_rate_limited"],"simulatedNowSecs":2000.0}"#),
+    )
+    .await
+    .json();
+    assert_eq!(sim_rl["failoverUsed"], true);
+    assert_eq!(sim_rl["selectedProvider"], "p2-oai");
+
+    let h_open = http_request(
+        running.port(),
+        "GET",
+        "/api/routing/health?nowSecs=2005.0",
+        Some(running.token()),
+        None,
+    )
+    .await
+    .json();
+    let p1_open = h_open["circuits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["providerId"] == "p1-oai")
+        .unwrap();
+    assert_eq!(p1_open["state"], "open");
+
+    let h_ho = http_request(
+        running.port(),
+        "GET",
+        "/api/routing/health?nowSecs=2011.0",
+        Some(running.token()),
+        None,
+    )
+    .await
+    .json();
+    let p1_ho = h_ho["circuits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["providerId"] == "p1-oai")
+        .unwrap();
+    assert_eq!(p1_ho["state"], "half_open");
+
+    let probe1 = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/simulate-failover",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-session","simulatedFailures":[],"simulatedNowSecs":2011.0}"#),
+    )
+    .await
+    .json();
+    assert_eq!(probe1["selectedProvider"], "p1-oai");
+    assert_eq!(probe1["attempts"][0]["outcome"], "half_open_probe_succeeded");
+
+    let h_mid = http_request(
+        running.port(),
+        "GET",
+        "/api/routing/health?nowSecs=2011.0",
+        Some(running.token()),
+        None,
+    )
+    .await
+    .json();
+    let p1_mid = h_mid["circuits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["providerId"] == "p1-oai")
+        .unwrap();
+    assert_eq!(p1_mid["state"], "half_open");
+    assert_eq!(p1_mid["recoveryRampPct"], 50);
+
+    let probe2 = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/simulate-failover",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-session","simulatedFailures":[],"simulatedNowSecs":2012.0}"#),
+    )
+    .await
+    .json();
+    assert_eq!(probe2["selectedProvider"], "p1-oai");
+
+    let h_closed = http_request(
+        running.port(),
+        "GET",
+        "/api/routing/health?nowSecs=2012.0",
+        Some(running.token()),
+        None,
+    )
+    .await
+    .json();
+    let p1_closed = h_closed["circuits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["providerId"] == "p1-oai")
+        .unwrap();
+    assert_eq!(p1_closed["state"], "closed");
+    assert_eq!(p1_closed["recoveryRampPct"], 100);
+
+    // 7. 并发 4 个不同 sessionId 共 16 并发请求验证零串流
+    let _ = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/sessions/clear",
+        Some(running.token()),
+        Some("{}"),
+    )
+    .await;
+    let mut expected_map = std::collections::BTreeMap::new();
+    for sid in ["conc-0", "conc-1", "conc-2", "conc-3"] {
+        let init = http_request(
+            running.port(),
+            "POST",
+            "/api/routing/explain",
+            Some(running.token()),
+            Some(&format!(
+                r#"{{"groupId":"g-conc","sessionId":"{sid}","useIntent":false,"simulatedNowSecs":2020.0}}"#
+            )),
+        )
+        .await
+        .json();
+        let chosen = init["selectedProvider"].as_str().unwrap().to_string();
+        expected_map.insert(sid.to_string(), chosen);
+    }
+    let mut handles = Vec::with_capacity(16);
+    for round in 0..4 {
+        for sid in ["conc-0", "conc-1", "conc-2", "conc-3"] {
+            let port = running.port();
+            let token = running.token().to_string();
+            let sid_owned = sid.to_string();
+            let exp_p = expected_map[sid].clone();
+            handles.push(tokio::spawn(async move {
+                let res = http_request(
+                    port,
+                    "POST",
+                    "/api/routing/explain",
+                    Some(&token),
+                    Some(&format!(
+                        r#"{{"groupId":"g-conc","sessionId":"{sid_owned}","useIntent":false,"simulatedNowSecs":2020.0}}"#
+                    )),
+                )
+                .await;
+                assert_eq!(res.status, 200, "round {round} session {sid_owned}");
+                let j = res.json();
+                assert_eq!(j["affinityApplied"], true);
+                assert_eq!(
+                    j["selectedProvider"].as_str(),
+                    Some(exp_p.as_str()),
+                    "session bleed on {sid_owned} round {round}"
+                );
+            }));
+        }
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    // 8. 在途客户端取消场景下 daemon 健康且退出无残留
+    let cancel_req = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/explain",
+        Some(running.token()),
+        Some(r#"{"groupId":"g-session","sessionId":"cancel-test","useIntent":false}"#),
+    );
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep(Duration::from_millis(1)) => {}
+        _ = cancel_req => {}
+    }
+    let st = http_request(
+        running.port(),
+        "GET",
+        "/api/status",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(st.status, 200);
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}

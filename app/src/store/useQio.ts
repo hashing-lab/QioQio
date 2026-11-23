@@ -4,11 +4,13 @@ import type {
   Agent,
   AgentProfile,
   DiagEvent,
+  FailureKind,
   HostEntry,
   IntentRouterConfig,
   Model,
   Page,
   Provider,
+  ProviderCircuitSnapshot,
   ProxyService,
   RequestDetail,
   RequestLog,
@@ -161,6 +163,8 @@ export type Data = {
   routingGroups: RoutingGroup[];
   routingVersion: number;
   intentConfig: IntentRouterConfig;
+  routingCircuits: ProviderCircuitSnapshot[];
+  activeAffinitySessions: number;
   endpoints: HostEntry[];
   bypass: HostEntry[];
   requests: RequestLog[];
@@ -279,6 +283,16 @@ type Actions = {
     sessionId?: string;
     useIntent?: boolean;
   }) => Promise<RoutingExplanation | null>;
+  clearRoutingSessions: (sessionId?: string) => Promise<void>;
+  simulateFailover: (input: {
+    groupId: string;
+    sessionId?: string;
+    sourceAdapter?: string;
+    hasToolCalls?: boolean;
+    isIdempotent?: boolean;
+    bytesDelivered?: number;
+    simulatedFailures?: FailureKind[];
+  }) => Promise<RoutingExplanation | null>;
   setHosts: (list: "endpoints" | "bypass", hosts: HostEntry[]) => void;
   /** Console Launch：启动会话（POST /api/launch）与停止（POST /api/launch/{id}/stop）。 */
   launchStart: (body: { executable: string; name?: string }) => void;
@@ -362,6 +376,8 @@ function initialData(): Data {
       minimizeInput: true,
       categories: [],
     },
+    routingCircuits: [],
+    activeAffinitySessions: 0,
     endpoints: [],
     bypass: [],
     requests: [],
@@ -1349,6 +1365,31 @@ export const useQio = create<Store>()(
         if (demoImpl()) return null;
         try {
           return await api.explainRouting(input);
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return null;
+        }
+      },
+      clearRoutingSessions: async (sessionId) => {
+        if (demoImpl()) return;
+        try {
+          const { cleared } = await api.clearRoutingSessions(sessionId);
+          await refreshRouting();
+          get().toast({
+            tone: "ok",
+            title: "已清理会话粘性",
+            detail: `共清除 ${cleared} 条 Session Affinity 绑定`,
+          });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        }
+      },
+      simulateFailover: async (input) => {
+        if (demoImpl()) return null;
+        try {
+          const res = await api.simulateFailover(input);
+          await refreshRouting();
+          return res;
         } catch (e: unknown) {
           toastApiError(get, e);
           return null;

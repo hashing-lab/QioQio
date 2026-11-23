@@ -165,6 +165,45 @@ export function RequestDrawer() {
                     </span>
                   </div>
                 )}
+                {r.affinityInfo && (
+                  <div className="rounded-[9px] border border-line px-3 py-2 text-[12px]">
+                    <div className="flex flex-wrap items-center gap-1.5 font-medium">
+                      <Chip>Affinity: {r.affinityInfo.mode}</Chip>
+                      <Chip>{r.affinityInfo.hit ? "会话命中" : "新建绑定/未复用"}</Chip>
+                      <Chip>Key 来源: {r.affinityInfo.sessionKeySource}</Chip>
+                      {r.affinityInfo.pinnedCandidateId && (
+                        <Chip mono>{r.affinityInfo.pinnedCandidateId}</Chip>
+                      )}
+                      {r.affinityInfo.switched && <Chip>已切换</Chip>}
+                    </div>
+                    {r.affinityInfo.sessionKeyLimitation && (
+                      <div className="mt-1 text-[11.5px] text-warn">
+                        派生局限：{r.affinityInfo.sessionKeyLimitation}
+                      </div>
+                    )}
+                    {r.affinityInfo.switchReason && (
+                      <div className="mt-1 font-mono text-[11px] text-fg-2">
+                        切换原因：{r.affinityInfo.switchReason}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {r.retryAttempts && r.retryAttempts.length > 0 && (
+                  <div className="rounded-[9px] border border-line px-3 py-2 text-[12px]">
+                    <div className="mb-1.5 text-[11.5px] font-medium text-fg-2">
+                      Failover / 重试轨迹 ({r.retryAttempts.length} 次尝试)
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      {r.retryAttempts.map((a) => (
+                        <div key={`${a.attempt}-${a.candidateId}`} className="font-mono text-[11px] text-fg-2">
+                          #{a.attempt} {a.providerId} · {a.outcome}
+                          {a.failureKind ? ` [${a.failureKind}]` : ""}
+                          {a.reason ? ` — ${a.reason}` : ""}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 <Button
                   size="sm"
                   className="self-start"

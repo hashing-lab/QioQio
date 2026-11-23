@@ -1013,6 +1013,8 @@ pub fn flow_to_request_log_with_attribution(
             record.egress_tls_profile.clone()
         },
         application_attribution,
+        affinity_info: None,
+        retry_attempts: Vec::new(),
     }
 }
 

@@ -597,6 +597,13 @@ async fn route(
         (&Method::GET, ["routing", "intent"]) => get_intent_routing_handler(rt, cors),
         (&Method::PUT, ["routing", "intent"]) => put_intent_routing_handler(rt, body, cors),
         (&Method::POST, ["routing", "explain"]) => explain_routing_handler(rt, body, cors).await,
+        (&Method::GET, ["routing", "health"]) => routing_health_handler(rt, query, cors),
+        (&Method::POST, ["routing", "sessions", "clear"]) => {
+            clear_routing_sessions_handler(rt, body, cors)
+        }
+        (&Method::POST, ["routing", "simulate-failover"]) => {
+            simulate_failover_handler(rt, body, cors)
+        }
         (&Method::GET, ["providers"]) => json_response(
             StatusCode::OK,
             json!({"providers": provider_views(rt)}),
@@ -4602,6 +4609,103 @@ async fn explain_routing_handler(
             unix_seconds(),
         )
         .await;
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(explanation).unwrap_or_default(),
+        cors,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Stage 05：Session Affinity 清理 / 熔断健康 / Failover 模拟
+
+fn routing_health_handler(
+    rt: &Arc<DaemonRuntime>,
+    query: Option<&str>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let now_secs = query_params(query)
+        .into_iter()
+        .find(|(k, _)| k == "nowSecs")
+        .and_then(|(_, v)| v.parse::<f64>().ok())
+        .unwrap_or_else(unix_seconds);
+    let (circuits, active_sessions) = rt.routing.circuit_snapshots(now_secs);
+    json_response(
+        StatusCode::OK,
+        json!({
+            "circuits": circuits,
+            "activeSessions": active_sessions,
+            "nowSecs": now_secs,
+        }),
+        cors,
+    )
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClearSessionsBody {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+fn clear_routing_sessions_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let payload: ClearSessionsBody = match body {
+        Some(val) => match serde_json::from_value(val) {
+            Ok(parsed) => parsed,
+            Err(err) => return bad_request(&format!("invalid clear sessions payload: {err}"), cors),
+        },
+        None => ClearSessionsBody::default(),
+    };
+    let cleared = rt.routing.clear_sessions(payload.session_id.as_deref());
+    let (_, active_sessions) = rt.routing.circuit_snapshots(unix_seconds());
+    rt.bus.publish(
+        "routing.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "kind": "sessions_cleared", "cleared": cleared }),
+    );
+    json_response(
+        StatusCode::OK,
+        json!({ "cleared": cleared, "activeSessions": active_sessions }),
+        cors,
+    )
+}
+
+fn simulate_failover_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let input: crate::routing::SimulateFailoverInput = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(err) => return bad_request(&format!("invalid simulate failover payload: {err}"), cors),
+    };
+    let explanation = rt.routing.simulate_failover(
+        input,
+        &rt.plane,
+        &rt.models,
+        &rt.subscriptions,
+        unix_seconds(),
+    );
+    if !explanation.attempts.is_empty() {
+        rt.bus.publish(
+            "routing.updated",
+            qioqio_contract::RuntimeEventSource::Control,
+            qioqio_contract::RuntimeEventScope::System,
+            json!({
+                "kind": "failover_simulated",
+                "groupId": explanation.group_id,
+                "failoverUsed": explanation.failover_used
+            }),
+        );
+    }
     json_response(
         StatusCode::OK,
         serde_json::to_value(explanation).unwrap_or_default(),

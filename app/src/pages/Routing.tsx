@@ -14,8 +14,12 @@ import {
   X,
 } from "lucide-react";
 import type {
+  AffinityMode,
+  FailoverPolicy,
+  FailureKind,
   IntentCategory,
   IntentRouterConfig,
+  ProviderCircuitSnapshot,
   RoutingCandidate,
   RoutingExplanation,
   RoutingGroup,
@@ -708,6 +712,32 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
 /* Routing Groups 管理                                                */
 /* ------------------------------------------------------------------ */
 
+const AFFINITY_MODES: { value: AffinityMode; label: string; desc: string }[] = [
+  { value: "auto", label: "Auto（自动协调）", desc: "按可获取最佳 Session Key 保持粘性，目标不可用时安全故障切换。" },
+  { value: "session", label: "Session（会话粘性）", desc: "同会话优先复用原候选，缓存/上下文连贯优先，失效可安全切换。" },
+  { value: "turn", label: "Turn（单轮绑定）", desc: "仅锁定当前单轮请求，下一轮按策略重新排序，避免单节点长期偏斜。" },
+  { value: "off", label: "Off（关闭粘性）", desc: "每次请求完全独立评估策略排序，绝不使用历史会话记忆。" },
+  { value: "strict", label: "Strict（严格禁止静默切换）", desc: "绑定目标离线/熔断或失败时直接显式报错，绝不静默切换其他节点。" },
+];
+
+const DEFAULT_FAILOVER_POLICY: FailoverPolicy = {
+  maxAttempts: 3,
+  retryOnConnectError: true,
+  retryOnRateLimit: true,
+  retryOnServerError: true,
+  retryOnTimeout: false,
+  allowNonIdempotentRetry: false,
+  cooldownSecs: 30,
+  halfOpenProbeLimit: 1,
+};
+
+function circuitBadgeLabel(snap?: ProviderCircuitSnapshot): string | null {
+  if (!snap) return null;
+  if (snap.state === "open") return "熔断 Open";
+  if (snap.state === "half_open") return `半开恢复 ${snap.recoveryRampPct}%`;
+  return snap.failureCount > 0 ? `闭合 (失败 ${snap.failureCount})` : "正常 Closed";
+}
+
 function RoutingGroupsTab() {
   const s = useQio();
   const [selectedId, setSelectedId] = React.useState<string | undefined>(s.routingGroups[0]?.id);
@@ -748,15 +778,29 @@ function RoutingGroupsTab() {
     }
   };
 
+  const policy = selected?.failoverPolicy ?? DEFAULT_FAILOVER_POLICY;
+  const affinityMode = selected?.affinityMode ?? "auto";
+  const affinityMeta = AFFINITY_MODES.find((x) => x.value === affinityMode);
+
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-[12px] text-fg-2">
-          将多个 Provider / Model / 官方订阅账号编组并选择可解释调度策略；策略排序前恒经过资格过滤（健康/协议/上下文/额度）。
+          将多个 Provider / Model / 官方订阅账号编组并选择可解释调度策略；策略排序前恒经过资格过滤（健康/协议/上下文/额度/熔断）。
         </span>
-        <Button size="sm" variant="primary" onClick={() => setCreating(true)}>
-          <Plus className="size-3" /> 新建路由组
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Chip>活跃粘性会话 {s.activeAffinitySessions}</Chip>
+          <Button
+            size="sm"
+            disabled={s.activeAffinitySessions === 0}
+            onClick={() => void s.clearRoutingSessions()}
+          >
+            清理会话粘性
+          </Button>
+          <Button size="sm" variant="primary" onClick={() => setCreating(true)}>
+            <Plus className="size-3" /> 新建路由组
+          </Button>
+        </div>
       </div>
 
       {s.routingGroups.length === 0 ? (
@@ -783,7 +827,7 @@ function RoutingGroupsTab() {
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-[13px] font-medium">{g.name}</div>
                     <div className="truncate font-mono text-[11px] text-fg-3">
-                      {g.id} · {g.strategy} · {g.candidates.length} 候选
+                      {g.id} · {g.strategy} · {g.affinityMode ?? "auto"} · {g.candidates.length} 候选
                     </div>
                   </div>
                   {!g.enabled && <Chip>已禁用</Chip>}
@@ -846,14 +890,141 @@ function RoutingGroupsTab() {
                     onChange={(v) =>
                       void s.patchRoutingGroup(selected.id, { fallbackGroupId: v })
                     }
-                    options={[
-                      { value: "", label: "无备用 Group" },
-                      ...s.routingGroups
-                        .filter((g) => g.id !== selected.id)
-                        .map((g) => ({ value: g.id, label: `${g.name} (${g.id})` })),
-                    ]}
+                      options={[
+                        { value: "", label: "无备用 Group" },
+                        ...s.routingGroups
+                          .filter((g) => g.id !== selected.id)
+                          .map((g) => ({ value: g.id, label: `${g.name} (${g.id})` })),
+                      ]}
+                      className="w-[280px]"
+                    />
+                  <label className="text-fg-2">Affinity 模式</label>
+                  <Select
+                    value={affinityMode}
+                    onChange={(v) =>
+                      void s.patchRoutingGroup(selected.id, { affinityMode: v as AffinityMode })
+                    }
+                    options={AFFINITY_MODES.map((x) => ({ value: x.value, label: x.label }))}
                     className="w-[280px]"
                   />
+                  <span className="text-fg-2">粘性语义</span>
+                  <div className="rounded-lg bg-black/[0.03] px-3 py-1.5 text-[11.5px] text-fg-2 dark:bg-white/[0.04]">
+                    {affinityMeta?.desc}
+                  </div>
+                  <span className="text-fg-2">Failover 策略</span>
+                  <div className="flex flex-col gap-2 rounded-lg border border-line p-3 text-[11.5px]">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <label className="flex items-center gap-1.5 text-fg-2">
+                        最大尝试
+                        <Input
+                          key={`${selected.id}-ma-${policy.maxAttempts}`}
+                          defaultValue={String(policy.maxAttempts)}
+                          onBlur={(e) => {
+                            const n = Math.min(4, Math.max(1, Number(e.target.value) || 3));
+                            void s.patchRoutingGroup(selected.id, {
+                              failoverPolicy: { ...policy, maxAttempts: n },
+                            });
+                          }}
+                          className="h-6.5 w-14 font-mono"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1.5 text-fg-2">
+                        熔断冷却(s)
+                        <Input
+                          key={`${selected.id}-cd-${policy.cooldownSecs}`}
+                          defaultValue={String(policy.cooldownSecs)}
+                          onBlur={(e) => {
+                            const n = Math.max(1, Number(e.target.value) || 30);
+                            void s.patchRoutingGroup(selected.id, {
+                              failoverPolicy: { ...policy, cooldownSecs: n },
+                            });
+                          }}
+                          className="h-6.5 w-16 font-mono"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1.5 text-fg-2">
+                        半开探针上限
+                        <Input
+                          key={`${selected.id}-ho-${policy.halfOpenProbeLimit}`}
+                          defaultValue={String(policy.halfOpenProbeLimit)}
+                          onBlur={(e) => {
+                            const n = Math.max(1, Number(e.target.value) || 1);
+                            void s.patchRoutingGroup(selected.id, {
+                              failoverPolicy: { ...policy, halfOpenProbeLimit: n },
+                            });
+                          }}
+                          className="h-6.5 w-14 font-mono"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex flex-wrap gap-4">
+                      <label className="flex items-center gap-1.5 text-fg-2">
+                        <Switch
+                          size="sm"
+                          checked={policy.retryOnConnectError}
+                          onChange={(v) =>
+                            void s.patchRoutingGroup(selected.id, {
+                              failoverPolicy: { ...policy, retryOnConnectError: v },
+                            })
+                          }
+                          label="连接/TLS预检失败切换"
+                        />
+                        连接失败切换
+                      </label>
+                      <label className="flex items-center gap-1.5 text-fg-2">
+                        <Switch
+                          size="sm"
+                          checked={policy.retryOnRateLimit}
+                          onChange={(v) =>
+                            void s.patchRoutingGroup(selected.id, {
+                              failoverPolicy: { ...policy, retryOnRateLimit: v },
+                            })
+                          }
+                          label="429限流切换"
+                        />
+                        429 限流切换
+                      </label>
+                      <label className="flex items-center gap-1.5 text-fg-2">
+                        <Switch
+                          size="sm"
+                          checked={policy.retryOnServerError}
+                          onChange={(v) =>
+                            void s.patchRoutingGroup(selected.id, {
+                              failoverPolicy: { ...policy, retryOnServerError: v },
+                            })
+                          }
+                          label="5xx服务端错误切换"
+                        />
+                        5xx 切换
+                      </label>
+                      <label className="flex items-center gap-1.5 text-fg-2">
+                        <Switch
+                          size="sm"
+                          checked={policy.retryOnTimeout}
+                          onChange={(v) =>
+                            void s.patchRoutingGroup(selected.id, {
+                              failoverPolicy: { ...policy, retryOnTimeout: v },
+                            })
+                          }
+                          label="超时切换"
+                        />
+                        超时切换
+                      </label>
+                      <label className="flex items-center gap-1.5 text-fg-2">
+                        <Switch
+                          size="sm"
+                          checked={policy.allowNonIdempotentRetry}
+                          onChange={(v) =>
+                            void s.patchRoutingGroup(selected.id, {
+                              failoverPolicy: { ...policy, allowNonIdempotentRetry: v },
+                            })
+                          }
+                          label="允许非幂等5xx/超时切换"
+                        />
+                        非幂等重试（已出流仍硬禁）
+                      </label>
+                    </div>
+                  </div>
                 </div>
 
                 <div>
@@ -864,7 +1035,12 @@ function RoutingGroupsTab() {
                     </div>
                   ) : (
                     <div className="divide-y divide-line rounded-lg border border-line">
-                      {selected.candidates.map((c, idx) => (
+                      {selected.candidates.map((c, idx) => {
+                        const cSnap = c.providerId
+                          ? s.routingCircuits.find((x) => x.providerId === c.providerId)
+                          : undefined;
+                        const cLabel = circuitBadgeLabel(cSnap);
+                        return (
                         <div key={c.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
                           <span className="font-mono text-[11px] text-fg-3">#{idx + 1}</span>
                           <Chip>
@@ -876,6 +1052,7 @@ function RoutingGroupsTab() {
                           {c.subscriptionAccountId && <Chip>Sub: {c.subscriptionAccountId}</Chip>}
                           <Chip>weight {c.weight}</Chip>
                           {c.isFree && <Chip>Free</Chip>}
+                          {cLabel && <Chip>{cLabel}</Chip>}
                           <div className="ml-auto flex items-center gap-2">
                             <Switch
                               size="sm"
@@ -901,7 +1078,8 @@ function RoutingGroupsTab() {
                             </Button>
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
 
@@ -960,6 +1138,7 @@ function AddGroupSheet({
   const [id, setId] = React.useState("");
   const [name, setName] = React.useState("");
   const [strategy, setStrategy] = React.useState<RoutingStrategy>("in_order");
+  const [affinityMode, setAffinityMode] = React.useState<AffinityMode>("auto");
   const [defaultModel, setDefaultModel] = React.useState("");
 
   const submit = async () => {
@@ -976,6 +1155,7 @@ function AddGroupSheet({
       name: name.trim() || cleanId,
       enabled: true,
       strategy,
+      affinityMode,
       defaultModel: defaultModel.trim() || undefined,
       candidates: [],
     };
@@ -1021,6 +1201,13 @@ function AddGroupSheet({
           value={strategy}
           onChange={(v) => setStrategy(v as RoutingStrategy)}
           options={ROUTING_STRATEGIES.map((x) => ({ value: x.value, label: x.label }))}
+          className="w-[250px]"
+        />
+        <label className="text-right text-fg-2">Affinity</label>
+        <Select
+          value={affinityMode}
+          onChange={(v) => setAffinityMode(v as AffinityMode)}
+          options={AFFINITY_MODES.map((x) => ({ value: x.value, label: x.label }))}
           className="w-[250px]"
         />
         <label className="text-right text-fg-2">默认模型</label>
@@ -1238,6 +1425,7 @@ function RoutingExplainTab() {
   const [sessionId, setSessionId] = React.useState("");
   const [promptSnippet, setPromptSnippet] = React.useState("");
   const [useIntent, setUseIntent] = React.useState(false);
+  const [simFailure, setSimFailure] = React.useState<string>("");
   const [busy, setBusy] = React.useState(false);
   const [result, setResult] = React.useState<RoutingExplanation | null>(null);
 
@@ -1259,14 +1447,47 @@ function RoutingExplainTab() {
     setBusy(false);
   };
 
+  const runFailoverSim = async () => {
+    if (!groupId) return;
+    setBusy(true);
+    const isPartial = simFailure === "partial_stream_delivered";
+    const exp = await s.simulateFailover({
+      groupId,
+      sessionId: sessionId.trim() || undefined,
+      bytesDelivered: isPartial ? 64 : 0,
+      simulatedFailures: simFailure ? [simFailure as FailureKind] : [],
+    });
+    setResult(exp);
+    setBusy(false);
+  };
+
   return (
     <div className="flex flex-col gap-4">
       <SectionCard
         title="实时路由决策解释（POST /api/routing/explain）"
         action={
-          <Button size="sm" variant="primary" disabled={busy} onClick={() => void run()}>
-            {busy ? <Spinner /> : <RouteIcon className="size-3" />} 模拟决策解释
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Select
+              ariaLabel="模拟故障"
+              value={simFailure}
+              onChange={setSimFailure}
+              options={[
+                { value: "", label: "正常路径（无故障注入）" },
+                { value: "connect_failed", label: "注入：连接失败 (connect_failed)" },
+                { value: "http_rate_limited", label: "注入：429 限流（触发熔断）" },
+                { value: "http_auth_error", label: "注入：401 鉴权失败（凭据降级）" },
+                { value: "partial_stream_delivered", label: "注入：已交付部分流（硬禁重放）" },
+                { value: "protocol_incompatible", label: "注入：协议不兼容（守卫校验）" },
+              ]}
+              className="w-[210px]"
+            />
+            <Button size="sm" disabled={busy || !groupId} onClick={() => void runFailoverSim()}>
+              模拟 Failover
+            </Button>
+            <Button size="sm" variant="primary" disabled={busy} onClick={() => void run()}>
+              {busy ? <Spinner /> : <RouteIcon className="size-3" />} 模拟决策解释
+            </Button>
+          </div>
         }
       >
         <div className="grid gap-3 p-4 md:grid-cols-3 text-[12px]">
@@ -1335,10 +1556,35 @@ function ExplanationSummary({ exp }: { exp: RoutingExplanation }) {
         {exp.matchedRuleId && <Chip>规则 {exp.matchedRuleId}</Chip>}
         {exp.groupId && <Chip>Group {exp.groupId}</Chip>}
         {exp.strategy && <Chip>策略 {exp.strategy}</Chip>}
+        {exp.affinityMode && <Chip>Affinity {exp.affinityMode}</Chip>}
+        {exp.sessionKeySource && <Chip>Session Key: {exp.sessionKeySource}</Chip>}
         {exp.affinityApplied && <Chip>Session Affinity 命中</Chip>}
         {exp.failoverUsed && <Chip>Failover: {exp.failoverReason}</Chip>}
         {exp.selectedAccountId && <Chip>账号 {exp.selectedAccountId}</Chip>}
       </div>
+      {exp.affinityNote && (
+        <div className="text-[11.5px] text-fg-2">粘性说明：{exp.affinityNote}</div>
+      )}
+      {exp.sessionKeyLimitation && (
+        <div className="text-[11.5px] text-warn">Session Key 局限：{exp.sessionKeyLimitation}</div>
+      )}
+      {exp.strictError && (
+        <div className="font-mono text-[11.5px] text-err">Strict 拒止：{exp.strictError}</div>
+      )}
+      {exp.attempts && exp.attempts.length > 0 && (
+        <div>
+          <div className="mb-1 text-[11px] font-medium text-fg-3">尝试与故障切换轨迹</div>
+          <div className="flex flex-col gap-1">
+            {exp.attempts.map((a) => (
+              <div key={`${a.attempt}-${a.candidateId}`} className="font-mono text-[11px] text-fg-2">
+                #{a.attempt} {a.providerId} · {a.outcome}
+                {a.failureKind ? ` [${a.failureKind}]` : ""}
+                {a.reason ? ` — ${a.reason}` : ""}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       {exp.intent && (
         <div className="rounded border border-line px-3 py-2 text-[11.5px]">
           <span className="font-medium">Intent 分类：</span>

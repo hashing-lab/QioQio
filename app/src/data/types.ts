@@ -51,6 +51,14 @@ export type {
   RoutingStrategy,
   RoutingCandidate,
   RoutingGroup,
+  AffinityMode,
+  SessionKeySource,
+  FailureKind,
+  CircuitState,
+  FailoverPolicy,
+  AttemptRecord,
+  ProviderCircuitSnapshot,
+  RequestAffinityInfo,
   IntentMatchConditions,
   IntentCategory,
   IntentRouterConfig,
@@ -62,11 +70,13 @@ export type {
 
 import type {
   ApplicationAttribution,
+  AttemptRecord,
   BabelTeleMetrics,
   BabelTeleMode,
   BabelTeleOptions,
   EgressTlsExecutionInfo,
   IngressTlsInfo,
+  RequestAffinityInfo,
   RequestStrategy,
   ReqStatus,
   RuleAction,
@@ -218,6 +228,8 @@ export type RequestLog = {
   ingressTls?: IngressTlsInfo;
   egressTlsProfile?: EgressTlsExecutionInfo;
   applicationAttribution?: ApplicationAttribution;
+  affinityInfo?: RequestAffinityInfo;
+  retryAttempts?: AttemptRecord[];
 };
 
 /**

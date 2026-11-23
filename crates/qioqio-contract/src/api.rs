@@ -948,6 +948,167 @@ fn default_weight_one() -> u32 {
     1
 }
 
+/* ------------------------------------------------------------------ */
+/* 1.9.2 Stage 05: Session Affinity, Retry / Failover & Circuit       */
+/* ------------------------------------------------------------------ */
+
+/// Session Affinity 模式（5 种）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AffinityMode {
+    /// 根据缓存收益、健康与当前会话状态自动维持粘性（默认）。
+    #[default]
+    Auto,
+    /// 同一 Session 固定候选账号 / Provider（不健康时允许切换）。
+    Session,
+    /// 同一轮请求内固定（跨请求不保持）。
+    Turn,
+    /// 明确关闭粘性。
+    Off,
+    /// 严格固定：目标不可用时报错拒绝，绝不静默切换。
+    Strict,
+}
+
+/// Session Key 来源（透明标记是否退化到局部派生键，绝不假装存在全局精确会话 ID）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKeySource {
+    ExplicitHeader,
+    ExplicitBody,
+    LaunchSession,
+    LocalDerived,
+    #[default]
+    None,
+}
+
+/// 请求失败细粒度分类（禁止把部分流输出 / 认证 / 客户端取消混为一般错误盲目重放）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    ConnectFailed,
+    TlsHandshakeFailed,
+    TlsVerifyFailed,
+    HttpAuthError,
+    HttpRateLimited,
+    HttpServerError,
+    HttpClientError,
+    UpstreamTimeout,
+    ResponseAborted,
+    PartialStreamDelivered,
+    ClientCancelled,
+    ProtocolIncompatible,
+}
+
+/// 熔断器三态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CircuitState {
+    #[default]
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+fn default_max_attempts() -> u8 {
+    2
+}
+fn default_cooldown_secs() -> u64 {
+    30
+}
+fn default_probe_limit() -> u32 {
+    1
+}
+
+/// Failover 与安全重试策略（避免分层重试引发请求风暴，禁止部分流式输出后盲目重放）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailoverPolicy {
+    #[serde(default = "default_max_attempts")]
+    pub max_attempts: u8,
+    #[serde(default = "default_true_bool")]
+    pub retry_on_connect_error: bool,
+    #[serde(default = "default_true_bool")]
+    pub retry_on_rate_limit: bool,
+    #[serde(default = "default_true_bool")]
+    pub retry_on_server_error: bool,
+    #[serde(default)]
+    pub retry_on_timeout: bool,
+    #[serde(default)]
+    pub allow_non_idempotent_retry: bool,
+    #[serde(default = "default_cooldown_secs")]
+    pub cooldown_secs: u64,
+    #[serde(default = "default_probe_limit")]
+    pub half_open_probe_limit: u32,
+}
+
+impl Default for FailoverPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: default_max_attempts(),
+            retry_on_connect_error: true,
+            retry_on_rate_limit: true,
+            retry_on_server_error: true,
+            retry_on_timeout: false,
+            allow_non_idempotent_retry: false,
+            cooldown_secs: default_cooldown_secs(),
+            half_open_probe_limit: default_probe_limit(),
+        }
+    }
+}
+
+/// 单次尝试记录（每次候选选择、失败分类与切换理由）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttemptRecord {
+    pub attempt: u8,
+    pub candidate_id: String,
+    pub provider_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<FailureKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    pub latency_ms: f64,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Provider 熔断与渐进恢复状态快照。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCircuitSnapshot {
+    pub provider_id: String,
+    pub state: CircuitState,
+    pub failure_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure_kind: Option<FailureKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<f64>,
+    pub probes_in_flight: u32,
+    pub recovery_ramp_pct: u8,
+}
+
+/// RequestLog 携带的 Session Affinity 观测字段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestAffinityInfo {
+    pub mode: AffinityMode,
+    pub hit: bool,
+    pub session_key_source: SessionKeySource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key_limitation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_candidate_id: Option<String>,
+    #[serde(default)]
+    pub switched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_reason: Option<String>,
+}
+
 /// Routing Group 单个候选目标（可绑定 Provider / Model / 官方订阅账号，或浅层嵌套子 Group）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -989,6 +1150,10 @@ pub struct RoutingGroup {
     pub candidates: Vec<RoutingCandidate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_group_id: Option<String>,
+    #[serde(default)]
+    pub affinity_mode: AffinityMode,
+    #[serde(default)]
+    pub failover_policy: FailoverPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<f64>,
 }
@@ -1143,7 +1308,15 @@ pub struct RoutingExplanation {
     #[serde(default)]
     pub affinity_applied: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_mode: Option<AffinityMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affinity_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key_source: Option<SessionKeySource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key_limitation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_error: Option<String>,
     #[serde(default)]
     pub failover_used: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1156,6 +1329,8 @@ pub struct RoutingExplanation {
     pub selected_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<AttemptRecord>,
 }
 
 /* ------------------------------------------------------------------ */
@@ -1442,6 +1617,12 @@ pub struct RequestLog {
     /// 融合应用归因视图（强本地归因 > 手工绑定 > 单义指纹 > 共享冲突/未知）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub application_attribution: Option<ApplicationAttribution>,
+    /// Stage 05：Session Affinity 命中与来源详情。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_info: Option<RequestAffinityInfo>,
+    /// Stage 05：Retry / Failover 尝试序列与原因记录。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retry_attempts: Vec<AttemptRecord>,
 }
 
 /// 入站客户端 TLS ClientHello / QUIC Initial 被动指纹观测（metadata-only，零原始握手字节）。
@@ -3353,6 +3534,8 @@ mod tests {
                 is_free: false,
             }],
             fallback_group_id: Some("grp-safe".into()),
+            affinity_mode: AffinityMode::Auto,
+            failover_policy: FailoverPolicy::default(),
             updated_at: Some(1_795_000_000_000.0),
         };
         let g_json = serde_json::to_value(&group).unwrap();
@@ -3388,6 +3571,43 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<IntentRouterConfig>(i_json).unwrap(),
             intent
+        );
+    }
+
+    #[test]
+    fn stage05_affinity_failover_dto_serde_roundtrip() {
+        let circuit = ProviderCircuitSnapshot {
+            provider_id: "p1".into(),
+            state: CircuitState::HalfOpen,
+            failure_count: 2,
+            last_failure_kind: Some(FailureKind::HttpRateLimited),
+            cooldown_until: Some(1_795_000_030.0),
+            probes_in_flight: 1,
+            recovery_ramp_pct: 50,
+        };
+        let c_json = serde_json::to_value(&circuit).unwrap();
+        assert_eq!(c_json["state"], "half_open");
+        assert_eq!(c_json["lastFailureKind"], "http_rate_limited");
+        assert_eq!(
+            serde_json::from_value::<ProviderCircuitSnapshot>(c_json).unwrap(),
+            circuit
+        );
+
+        let aff = RequestAffinityInfo {
+            mode: AffinityMode::Strict,
+            hit: true,
+            session_key_source: SessionKeySource::ExplicitHeader,
+            session_key_limitation: None,
+            pinned_candidate_id: Some("c1".into()),
+            switched: false,
+            switch_reason: None,
+        };
+        let a_json = serde_json::to_value(&aff).unwrap();
+        assert_eq!(a_json["mode"], "strict");
+        assert_eq!(a_json["sessionKeySource"], "explicit_header");
+        assert_eq!(
+            serde_json::from_value::<RequestAffinityInfo>(a_json).unwrap(),
+            aff
         );
     }
 }

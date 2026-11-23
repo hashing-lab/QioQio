@@ -117,11 +117,17 @@ export function refreshRules(): Promise<boolean> {
 
 export function refreshRouting(): Promise<boolean> {
   return swallow("routing", async () => {
-    const [gRes, iRes] = await Promise.all([api.routingGroups(), api.intentConfig()]);
+    const [gRes, iRes, hRes] = await Promise.all([
+      api.routingGroups(),
+      api.intentConfig(),
+      api.routingHealth(),
+    ]);
     useQio.setState({
       routingGroups: gRes.groups,
       routingVersion: Math.max(gRes.version, iRes.version),
       intentConfig: iRes.intent,
+      routingCircuits: hRes.circuits,
+      activeAffinitySessions: hRes.activeSessions,
     });
   });
 }

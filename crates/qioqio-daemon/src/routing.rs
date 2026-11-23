@@ -13,11 +13,17 @@ use std::time::{Duration, Instant};
 
 use http::Method;
 use qioqio_contract::{
-    IntentDecisionTrace, IntentRouterConfig, ProviderProtocol, RoutingCandidate,
+    AffinityMode, AttemptRecord, FailoverPolicy, FailureKind, IntentDecisionTrace,
+    IntentRouterConfig, Model, ProviderCircuitSnapshot, ProviderProtocol, RoutingCandidate,
     RoutingExplanation, RoutingGroup, RoutingStrategy, Rule, RuleAction, RuleMatch, RuleOrigin,
-    Strategy,
+    Strategy, SubscriptionAccount,
 };
 use qioqio_gateway::PolicyPlane;
+use qioqio_policy::ProviderRegistry;
+use qioqio_policy::failover::{
+    CircuitAccess, CircuitBreakerRegistry, check_protocol_failover_compatibility,
+    classify_retry_decision, resolve_session_key,
+};
 use qioqio_policy::routing_engine::{
     CandidateRuntimeFacts, ProviderHealthSnapshot, RoutingEngineConfig, RoutingRequestContext,
     RoutingRuntimeState, build_classifier_input_summary, evaluate_intent_rule_based,
@@ -52,6 +58,7 @@ struct IntentRoutingFileDoc {
 struct RoutingStoreInner {
     config: RoutingEngineConfig,
     state: RoutingRuntimeState,
+    circuits: CircuitBreakerRegistry,
 }
 
 /// 线程安全 Routing Groups + Intent Routing 管理与解释存储。
@@ -73,6 +80,8 @@ pub struct GroupPatchInput {
     pub default_model: Option<String>,
     pub candidates: Option<Vec<RoutingCandidate>>,
     pub fallback_group_id: Option<String>,
+    pub affinity_mode: Option<AffinityMode>,
+    pub failover_policy: Option<FailoverPolicy>,
 }
 
 /// 删除 Group 错误。
@@ -108,7 +117,44 @@ pub struct ExplainRouteInput {
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
+    pub explicit_session_header: Option<String>,
+    #[serde(default)]
+    pub explicit_session_body: Option<String>,
+    #[serde(default)]
+    pub launch_session_id: Option<String>,
+    #[serde(default)]
+    pub source_adapter: Option<String>,
+    #[serde(default)]
+    pub has_tool_calls: bool,
+    #[serde(default)]
     pub use_intent: Option<bool>,
+    #[serde(default)]
+    pub simulated_now_secs: Option<f64>,
+}
+
+/// `POST /api/routing/simulate-failover` 请求载荷。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimulateFailoverInput {
+    pub group_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub source_adapter: Option<String>,
+    #[serde(default)]
+    pub has_tool_calls: bool,
+    #[serde(default = "default_sim_idempotent")]
+    pub is_idempotent: bool,
+    #[serde(default)]
+    pub bytes_delivered: u64,
+    #[serde(default)]
+    pub simulated_failures: Vec<FailureKind>,
+    #[serde(default)]
+    pub simulated_now_secs: Option<f64>,
+}
+
+fn default_sim_idempotent() -> bool {
+    true
 }
 
 impl RoutingStore {
@@ -124,6 +170,7 @@ impl RoutingStore {
                     ..RoutingEngineConfig::default()
                 },
                 state: RoutingRuntimeState::default(),
+                circuits: CircuitBreakerRegistry::default(),
             }),
         }
     }
@@ -150,6 +197,7 @@ impl RoutingStore {
                     intent: i_doc.intent,
                 },
                 state: RoutingRuntimeState::default(),
+                circuits: CircuitBreakerRegistry::default(),
             }),
         }
     }
@@ -271,6 +319,12 @@ impl RoutingStore {
             }
             if let Some(fb) = patch.fallback_group_id {
                 updated.fallback_group_id = if fb.trim().is_empty() { None } else { Some(fb) };
+            }
+            if let Some(am) = patch.affinity_mode {
+                updated.affinity_mode = am;
+            }
+            if let Some(fp) = patch.failover_policy {
+                updated.failover_policy = fp;
             }
             updated.updated_at = Some(now_ms);
             validate_routing_group(&updated, &guard.config.groups).map_err(|e| e.to_string())?;
@@ -501,6 +555,18 @@ impl RoutingStore {
         key_store: &KeychainKeyStore,
         now_secs: f64,
     ) -> RoutingExplanation {
+        let eval_now = input.simulated_now_secs.unwrap_or(now_secs);
+        let resolved_session = resolve_session_key(
+            input
+                .explicit_session_header
+                .as_deref()
+                .or(input.session_id.as_deref()),
+            input.explicit_session_body.as_deref(),
+            input.launch_session_id.as_deref(),
+            input.agent_id.as_deref(),
+            input.endpoint_id.as_deref(),
+            input.requested_model.as_deref(),
+        );
         let req = RoutingRequestContext {
             agent_id: input.agent_id.clone(),
             endpoint_id: input.endpoint_id.clone(),
@@ -509,8 +575,10 @@ impl RoutingStore {
             required_context_tokens: input.required_context_tokens,
             reasoning_effort: input.reasoning_effort.clone(),
             prompt_snippet: input.prompt_snippet.clone(),
-            session_id: input.session_id.clone(),
-            now_secs,
+            session_id: resolved_session.key,
+            session_key_source: resolved_session.source,
+            session_key_limitation: resolved_session.limitation,
+            now_secs: eval_now,
         };
 
         let mut intent_trace: Option<IntentDecisionTrace> = None;
@@ -535,6 +603,8 @@ impl RoutingStore {
                 config_version: snapshot.version,
                 matched_rule_id: input.matched_rule_id,
                 intent: intent_trace,
+                session_key_source: Some(req.session_key_source),
+                session_key_limitation: req.session_key_limitation,
                 fallback_reason: Some("no_target_group_specified".into()),
                 ..RoutingExplanation::default()
             };
@@ -542,56 +612,28 @@ impl RoutingStore {
 
         let providers_opt = plane.providers();
         let catalog = models.list_catalog();
-        let sub_accounts = subscriptions.list(now_secs);
+        let sub_accounts = subscriptions.list(eval_now);
+        let half_open_probe_limit = snapshot
+            .groups
+            .get(&target_group_id)
+            .map_or(1, |g| g.failover_policy.half_open_probe_limit.max(1));
+        let circuits_copy = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .circuits
+            .clone();
 
         let facts_fn = |cand: &RoutingCandidate| -> CandidateRuntimeFacts {
-            let mut facts = CandidateRuntimeFacts::default();
-            let Some(ref reg) = providers_opt else {
-                return facts;
-            };
-            let Some(ref pid) = cand.provider_id else {
-                return facts;
-            };
-            let Some(meta) = reg.get(pid) else {
-                return facts;
-            };
-            facts.provider_exists = true;
-            facts.provider_enabled = meta.enabled;
-            facts.provider_health = ProviderHealthSnapshot::from(meta.health);
-            facts.provider_api_family = Some(api_family_word(meta.protocol).to_string());
-            facts.observed_p50_ms = meta.p50;
-
-            let contract_p = reg.to_contract(meta);
-            facts.credentials_ready = meta.local || contract_p.key_stored;
-
-            if let Some(ref sub_id) = cand.subscription_account_id {
-                if let Some(sub) = sub_accounts.iter().find(|s| &s.id == sub_id) {
-                    facts.subscription_status = Some(sub.auth_status);
-                    facts.credentials_ready = sub.token_stored;
-                    facts.quota.clone_from(&sub.quota);
-                } else {
-                    facts.credentials_ready = false;
-                }
-            }
-
-            if let Some(ref mid) = cand.model_id
-                && let Some(m) = catalog.iter().find(|m| &m.id == mid)
-                && let Some(entries) = &m.provider_entries
-                && let Some(entry) = entries.iter().find(|e| &e.provider_id == pid)
-            {
-                facts.context_window = entry.context_window;
-                facts.price_in_per_1m = entry.price_in_per_1m;
-                facts.price_out_per_1m = entry.price_out_per_1m;
-                if entry.api_family.is_some() {
-                    facts.provider_api_family.clone_from(&entry.api_family);
-                }
-            } else if let Some((pi, po)) = meta.price
-                && (pi > 0.0 || po > 0.0)
-            {
-                facts.price_in_per_1m = Some(pi);
-                facts.price_out_per_1m = Some(po);
-            }
-            facts
+            build_candidate_facts(
+                cand,
+                providers_opt.as_deref(),
+                &catalog,
+                &sub_accounts,
+                &circuits_copy,
+                half_open_probe_limit,
+                eval_now,
+            )
         };
 
         let mut exp = {
@@ -603,6 +645,333 @@ impl RoutingStore {
         };
         exp.matched_rule_id = input.matched_rule_id;
         exp.intent = intent_trace;
+        exp
+    }
+
+    /// 返回当前全量 Provider 熔断快照与活跃 Session Affinity 绑定计数。
+    pub fn circuit_snapshots(&self, now_secs: f64) -> (Vec<ProviderCircuitSnapshot>, usize) {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active_sessions = guard.state.session_affinity.len();
+        let circuits = guard.circuits.snapshots(now_secs);
+        (circuits, active_sessions)
+    }
+
+    /// 清理会话粘性状态（指定 `session_id` 时按显式/前缀变体精确清理；为 `None` 时全部清空），返回清理条数。
+    pub fn clear_sessions(&self, session_id: Option<&str>) -> usize {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let filter = session_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(target) = filter {
+            let candidates = [
+                target.to_string(),
+                format!("hdr:{target}"),
+                format!("body:{target}"),
+                format!("launch:{target}"),
+            ];
+            let mut removed = 0usize;
+            for key in &candidates {
+                if guard.state.session_affinity.remove(key).is_some() {
+                    removed += 1;
+                }
+                guard.state.session_intent.remove(key);
+            }
+            removed
+        } else {
+            let count = guard.state.session_affinity.len();
+            guard.state.session_affinity.clear();
+            guard.state.session_intent.clear();
+            count
+        }
+    }
+
+    /// 模拟请求故障切换与熔断器状态流转（执行真实 `resolve_group`、`check_access`、`check_protocol_failover_compatibility` 与 `classify_retry_decision`）。
+    pub fn simulate_failover(
+        &self,
+        input: SimulateFailoverInput,
+        plane: &PolicyPlane,
+        models: &ModelCatalogStore,
+        subscriptions: &SubscriptionStore,
+        now_secs: f64,
+    ) -> RoutingExplanation {
+        let eval_now = input.simulated_now_secs.unwrap_or(now_secs);
+        let snapshot = self.freeze_snapshot();
+        let resolved_session = resolve_session_key(
+            input.session_id.as_deref(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let req = RoutingRequestContext {
+            session_id: resolved_session.key,
+            session_key_source: resolved_session.source,
+            session_key_limitation: resolved_session.limitation,
+            now_secs: eval_now,
+            ..RoutingRequestContext::default()
+        };
+
+        let Some(group) = snapshot.groups.get(&input.group_id) else {
+            return RoutingExplanation {
+                config_version: snapshot.version,
+                group_id: Some(input.group_id),
+                session_key_source: Some(req.session_key_source),
+                session_key_limitation: req.session_key_limitation,
+                fallback_reason: Some("group_not_found".into()),
+                ..RoutingExplanation::default()
+            };
+        };
+
+        let policy = group.failover_policy.clone();
+        let affinity_mode = group.affinity_mode;
+        let providers_opt = plane.providers();
+        let catalog = models.list_catalog();
+        let sub_accounts = subscriptions.list(eval_now);
+        let circuits_copy = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .circuits
+            .clone();
+
+        let facts_fn = |cand: &RoutingCandidate| -> CandidateRuntimeFacts {
+            build_candidate_facts(
+                cand,
+                providers_opt.as_deref(),
+                &catalog,
+                &sub_accounts,
+                &circuits_copy,
+                policy.half_open_probe_limit,
+                eval_now,
+            )
+        };
+
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut exp = resolve_group(&snapshot, &input.group_id, &req, facts_fn, &mut guard.state);
+        if exp.strict_error.is_some() || exp.ranked_candidates.is_empty() {
+            return exp;
+        }
+
+        // 将当前选中候选置于尝试序列首位，其余合格候选保持原有排序紧随其后。
+        let first_idx = exp
+            .ranked_candidates
+            .iter()
+            .position(|c| {
+                c.provider_id == exp.selected_provider
+                    && (exp.selected_account_id.is_none() || c.account_id == exp.selected_account_id)
+            })
+            .unwrap_or(0);
+        let mut attempt_order = Vec::with_capacity(exp.ranked_candidates.len());
+        attempt_order.push(exp.ranked_candidates[first_idx].clone());
+        for (idx, item) in exp.ranked_candidates.iter().enumerate() {
+            if idx != first_idx {
+                attempt_order.push(item.clone());
+            }
+        }
+
+        let mut attempt_num = 1u8;
+        let mut sim_failures = input.simulated_failures.into_iter().peekable();
+        let mut exhausted = true;
+
+        for rc in attempt_order {
+            let pid = rc.provider_id.clone().unwrap_or_default();
+
+            // 1. 协议语义兼容校验（严格禁止跨 Anthropic ↔ OpenAI Chat ↔ OpenAI Responses 静默转发）。
+            if let Some(ref src_adapter) = input.source_adapter
+                && !src_adapter.trim().is_empty()
+                && let Some(ref reg) = providers_opt
+                && let Some(meta) = reg.get(&pid)
+                && let Err(proto_err) = check_protocol_failover_compatibility(
+                    src_adapter,
+                    meta.protocol,
+                    input.has_tool_calls,
+                )
+            {
+                let decision = classify_retry_decision(
+                    FailureKind::ProtocolIncompatible,
+                    &policy,
+                    attempt_num,
+                    input.bytes_delivered,
+                    input.is_idempotent,
+                    affinity_mode,
+                );
+                exp.attempts.push(AttemptRecord {
+                    attempt: attempt_num,
+                    candidate_id: rc.candidate_id.clone(),
+                    provider_id: pid,
+                    model_id: rc.model_id.clone(),
+                    account_id: rc.account_id.clone(),
+                    failure_kind: Some(FailureKind::ProtocolIncompatible),
+                    http_status: None,
+                    latency_ms: 0.0,
+                    outcome: "skipped_protocol_incompatible".into(),
+                    reason: Some(proto_err.clone()),
+                });
+                if !decision.allow_retry_or_failover {
+                    exp.selected_provider = None;
+                    exp.selected_model = None;
+                    exp.selected_account_id = None;
+                    if affinity_mode == AffinityMode::Strict {
+                        exp.strict_error = Some(decision.reason.clone());
+                    }
+                    exp.fallback_reason = Some(decision.reason);
+                    exhausted = false;
+                    break;
+                }
+                exp.failover_used = true;
+                exp.failover_reason = Some(proto_err);
+                attempt_num = attempt_num.saturating_add(1);
+                continue;
+            }
+
+            // 2. 熔断与半开探测限额检查。
+            let access = guard
+                .circuits
+                .check_access(&pid, eval_now, policy.half_open_probe_limit);
+            if matches!(
+                access,
+                CircuitAccess::OpenBlocked | CircuitAccess::HalfOpenSaturated
+            ) {
+                let reason = if access == CircuitAccess::OpenBlocked {
+                    "circuit_open_blocked".to_string()
+                } else {
+                    "half_open_probe_saturated".to_string()
+                };
+                exp.attempts.push(AttemptRecord {
+                    attempt: attempt_num,
+                    candidate_id: rc.candidate_id.clone(),
+                    provider_id: pid,
+                    model_id: rc.model_id.clone(),
+                    account_id: rc.account_id.clone(),
+                    failure_kind: None,
+                    http_status: None,
+                    latency_ms: 0.0,
+                    outcome: reason.clone(),
+                    reason: Some(reason.clone()),
+                });
+                if affinity_mode == AffinityMode::Strict {
+                    exp.selected_provider = None;
+                    exp.selected_model = None;
+                    exp.selected_account_id = None;
+                    exp.strict_error = Some("strict_affinity_no_silent_switch".into());
+                    exp.fallback_reason = Some(reason);
+                    exhausted = false;
+                    break;
+                }
+                attempt_num = attempt_num.saturating_add(1);
+                continue;
+            }
+
+            // 3. 应用注入的故障序列或按成功结束。
+            if let Some(kind) = sim_failures.next() {
+                let decision = classify_retry_decision(
+                    kind,
+                    &policy,
+                    attempt_num,
+                    input.bytes_delivered,
+                    input.is_idempotent,
+                    affinity_mode,
+                );
+                if decision.trip_circuit {
+                    guard
+                        .circuits
+                        .record_failure(&pid, kind, eval_now, policy.cooldown_secs);
+                } else if access == CircuitAccess::HalfOpenProbe {
+                    // 非熔断型客户端错误/取消也释放探测占位。
+                    guard
+                        .circuits
+                        .record_failure(&pid, kind, eval_now, policy.cooldown_secs);
+                }
+                let http_status = match kind {
+                    FailureKind::HttpAuthError => Some(401),
+                    FailureKind::HttpRateLimited => Some(429),
+                    FailureKind::HttpServerError => Some(502),
+                    FailureKind::HttpClientError => Some(400),
+                    _ => None,
+                };
+                exp.attempts.push(AttemptRecord {
+                    attempt: attempt_num,
+                    candidate_id: rc.candidate_id.clone(),
+                    provider_id: pid,
+                    model_id: rc.model_id.clone(),
+                    account_id: rc.account_id.clone(),
+                    failure_kind: Some(kind),
+                    http_status,
+                    latency_ms: 8.0,
+                    outcome: if decision.allow_retry_or_failover {
+                        "failed_will_failover".into()
+                    } else {
+                        "aborted_no_failover".into()
+                    },
+                    reason: Some(decision.reason.clone()),
+                });
+                if !decision.allow_retry_or_failover {
+                    exp.selected_provider = None;
+                    exp.selected_model = None;
+                    exp.selected_account_id = None;
+                    if affinity_mode == AffinityMode::Strict {
+                        exp.strict_error = Some(decision.reason.clone());
+                    }
+                    exp.fallback_reason = Some(decision.reason);
+                    exhausted = false;
+                    break;
+                }
+                exp.failover_used = true;
+                exp.failover_reason = Some(decision.reason);
+                attempt_num = attempt_num.saturating_add(1);
+            } else {
+                guard.circuits.record_success(&pid);
+                if matches!(
+                    affinity_mode,
+                    AffinityMode::Auto | AffinityMode::Session | AffinityMode::Strict
+                ) && let Some(ref sid) = req.session_id
+                {
+                    guard
+                        .state
+                        .session_affinity
+                        .insert(sid.clone(), (input.group_id.clone(), rc.candidate_id.clone()));
+                }
+                exp.selected_provider = Some(pid.clone());
+                exp.selected_model = rc.model_id.clone().or_else(|| group.default_model.clone());
+                exp.selected_account_id = rc.account_id.clone();
+                let outcome = if access == CircuitAccess::HalfOpenProbe {
+                    "half_open_probe_succeeded".to_string()
+                } else {
+                    "succeeded".to_string()
+                };
+                exp.attempts.push(AttemptRecord {
+                    attempt: attempt_num,
+                    candidate_id: rc.candidate_id,
+                    provider_id: pid,
+                    model_id: exp.selected_model.clone(),
+                    account_id: exp.selected_account_id.clone(),
+                    failure_kind: None,
+                    http_status: Some(200),
+                    latency_ms: 12.0,
+                    outcome,
+                    reason: None,
+                });
+                exhausted = false;
+                break;
+            }
+        }
+
+        if exhausted {
+            exp.selected_provider = None;
+            exp.selected_model = None;
+            exp.selected_account_id = None;
+            if exp.fallback_reason.is_none() {
+                exp.fallback_reason = Some("all_candidates_exhausted_or_incompatible".into());
+            }
+        }
         exp
     }
 
@@ -874,6 +1243,70 @@ impl RoutingStore {
     }
 }
 
+fn build_candidate_facts(
+    cand: &RoutingCandidate,
+    providers_opt: Option<&ProviderRegistry>,
+    catalog: &[Model],
+    sub_accounts: &[SubscriptionAccount],
+    circuits: &CircuitBreakerRegistry,
+    half_open_probe_limit: u32,
+    now_secs: f64,
+) -> CandidateRuntimeFacts {
+    let mut facts = CandidateRuntimeFacts::default();
+    let Some(reg) = providers_opt else {
+        return facts;
+    };
+    let Some(ref pid) = cand.provider_id else {
+        return facts;
+    };
+    let Some(meta) = reg.get(pid) else {
+        return facts;
+    };
+    facts.provider_exists = true;
+    facts.provider_enabled = meta.enabled;
+    facts.provider_health = ProviderHealthSnapshot::from(meta.health);
+    facts.provider_api_family = Some(api_family_word(meta.protocol).to_string());
+    facts.observed_p50_ms = meta.p50;
+
+    match circuits.peek_state(pid, now_secs, half_open_probe_limit) {
+        CircuitAccess::Allowed | CircuitAccess::HalfOpenProbe => {}
+        CircuitAccess::OpenBlocked => facts.circuit_open = true,
+        CircuitAccess::HalfOpenSaturated => facts.circuit_probe_saturated = true,
+    }
+
+    let contract_p = reg.to_contract(meta);
+    facts.credentials_ready = meta.local || contract_p.key_stored;
+
+    if let Some(ref sub_id) = cand.subscription_account_id {
+        if let Some(sub) = sub_accounts.iter().find(|s| &s.id == sub_id) {
+            facts.subscription_status = Some(sub.auth_status);
+            facts.credentials_ready = sub.token_stored;
+            facts.quota.clone_from(&sub.quota);
+        } else {
+            facts.credentials_ready = false;
+        }
+    }
+
+    if let Some(ref mid) = cand.model_id
+        && let Some(m) = catalog.iter().find(|m| &m.id == mid)
+        && let Some(entries) = &m.provider_entries
+        && let Some(entry) = entries.iter().find(|e| &e.provider_id == pid)
+    {
+        facts.context_window = entry.context_window;
+        facts.price_in_per_1m = entry.price_in_per_1m;
+        facts.price_out_per_1m = entry.price_out_per_1m;
+        if entry.api_family.is_some() {
+            facts.provider_api_family.clone_from(&entry.api_family);
+        }
+    } else if let Some((pi, po)) = meta.price
+        && (pi > 0.0 || po > 0.0)
+    {
+        facts.price_in_per_1m = Some(pi);
+        facts.price_out_per_1m = Some(po);
+    }
+    facts
+}
+
 fn api_family_word(protocol: ProviderProtocol) -> &'static str {
     match protocol {
         ProviderProtocol::OpenaiCompat
@@ -1129,6 +1562,8 @@ mod tests {
             default_model: Some("gpt-4o".into()),
             candidates: vec![],
             fallback_group_id: Some("g-main".into()),
+            affinity_mode: qioqio_contract::AffinityMode::Auto,
+            failover_policy: qioqio_contract::FailoverPolicy::default(),
             updated_at: None,
         };
         assert!(store.create_group(g1, 1.0).is_err(), "self cycle must fail");
@@ -1152,6 +1587,8 @@ mod tests {
                 is_free: false,
             }],
             fallback_group_id: None,
+            affinity_mode: qioqio_contract::AffinityMode::Auto,
+            failover_policy: qioqio_contract::FailoverPolicy::default(),
             updated_at: None,
         };
         let (ver, _) = store.create_group(g_ok, 1.0).unwrap();
@@ -1212,6 +1649,8 @@ mod tests {
                         is_free: false,
                     }],
                     fallback_group_id: None,
+                    affinity_mode: qioqio_contract::AffinityMode::Auto,
+                    failover_policy: qioqio_contract::FailoverPolicy::default(),
                     updated_at: None,
                 },
                 1.0,
@@ -1263,6 +1702,178 @@ mod tests {
 
         let rules = list_canonical_rules(&plane);
         assert_eq!(rules.last().unwrap().action.kind(), StrategyKind::Keep);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stage05_clear_sessions_and_simulate_failover_half_open_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "qioqio-stage05-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut reg = ProviderRegistry::empty();
+        reg.upsert(ProviderMeta {
+            id: "p1".into(),
+            name: "Primary".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            protocol: ProviderProtocol::OpenaiCompat,
+            enabled: true,
+            local: true,
+            health: ProviderHealth::Ok,
+            p50: Some(25.0),
+            ..ProviderMeta::default()
+        })
+        .unwrap();
+        reg.upsert(ProviderMeta {
+            id: "p2".into(),
+            name: "Backup".into(),
+            base_url: "http://127.0.0.1:10".into(),
+            protocol: ProviderProtocol::OpenaiCompat,
+            enabled: true,
+            local: true,
+            health: ProviderHealth::Ok,
+            p50: Some(80.0),
+            ..ProviderMeta::default()
+        })
+        .unwrap();
+        let plane = PolicyPlane::new(
+            BypassConfig::builtin(),
+            OrderedRuleStore::new(),
+            EndpointRegistry::builtin(),
+        )
+        .with_providers(reg);
+
+        let models = ModelCatalogStore::in_memory(Default::default());
+        let keychain = Arc::new(FakeKeychain::new());
+        let key_store = KeychainKeyStore::load_or_init(keychain.clone(), None);
+        let subs = SubscriptionStore::in_memory(keychain);
+        let store = RoutingStore::load_or_init(dir.join("groups.json"), dir.join("intent.json"));
+        store
+            .create_group(
+                RoutingGroup {
+                    id: "g-fo".into(),
+                    name: "Failover".into(),
+                    description: None,
+                    enabled: true,
+                    strategy: RoutingStrategy::Fixed,
+                    default_model: Some("gpt-4o".into()),
+                    candidates: vec![
+                        RoutingCandidate {
+                            id: "c1".into(),
+                            provider_id: Some("p1".into()),
+                            model_id: Some("gpt-4o".into()),
+                            subscription_account_id: None,
+                            nested_group_id: None,
+                            weight: 1,
+                            priority: 10,
+                            enabled: true,
+                            is_free: false,
+                        },
+                        RoutingCandidate {
+                            id: "c2".into(),
+                            provider_id: Some("p2".into()),
+                            model_id: Some("gpt-4o".into()),
+                            subscription_account_id: None,
+                            nested_group_id: None,
+                            weight: 1,
+                            priority: 1,
+                            enabled: true,
+                            is_free: false,
+                        },
+                    ],
+                    fallback_group_id: None,
+                    affinity_mode: AffinityMode::Session,
+                    failover_policy: FailoverPolicy {
+                        cooldown_secs: 10,
+                        half_open_probe_limit: 1,
+                        ..FailoverPolicy::default()
+                    },
+                    updated_at: None,
+                },
+                1.0,
+            )
+            .unwrap();
+
+        // 1. 先固定会话并清理会话粘性
+        let first = store
+            .explain_route(
+                ExplainRouteInput {
+                    group_id: Some("g-fo".into()),
+                    session_id: Some("s-clear".into()),
+                    use_intent: Some(false),
+                    simulated_now_secs: Some(100.0),
+                    ..ExplainRouteInput::default()
+                },
+                &plane,
+                &models,
+                &subs,
+                &key_store,
+                100.0,
+            )
+            .await;
+        assert_eq!(first.selected_provider.as_deref(), Some("p1"));
+        assert_eq!(store.circuit_snapshots(100.0).1, 1);
+        assert_eq!(store.clear_sessions(Some("s-clear")), 1);
+        assert_eq!(store.circuit_snapshots(100.0).1, 0);
+
+        // 2. p1 触发限流故障切换 -> p1 进入 Open（冷却 10s），p2 接管成功
+        let sim1 = store.simulate_failover(
+            SimulateFailoverInput {
+                group_id: "g-fo".into(),
+                session_id: Some("s-sim".into()),
+                simulated_failures: vec![FailureKind::HttpRateLimited],
+                simulated_now_secs: Some(1000.0),
+                ..SimulateFailoverInput::default()
+            },
+            &plane,
+            &models,
+            &subs,
+            1000.0,
+        );
+        assert!(sim1.failover_used);
+        assert_eq!(sim1.selected_provider.as_deref(), Some("p2"));
+        assert_eq!(sim1.attempts.len(), 2);
+
+        let (snaps_open, _) = store.circuit_snapshots(1005.0);
+        assert_eq!(snaps_open[0].state, qioqio_contract::CircuitState::Open);
+
+        // 3. 冷却结束（t=1011）：进入 HalfOpen 并完成第 1 次探测（50%）与第 2 次探测（Closed 100%）
+        let (snaps_ho, _) = store.circuit_snapshots(1011.0);
+        assert_eq!(snaps_ho[0].state, qioqio_contract::CircuitState::HalfOpen);
+
+        let sim2 = store.simulate_failover(
+            SimulateFailoverInput {
+                group_id: "g-fo".into(),
+                simulated_now_secs: Some(1011.0),
+                ..SimulateFailoverInput::default()
+            },
+            &plane,
+            &models,
+            &subs,
+            1011.0,
+        );
+        assert_eq!(sim2.selected_provider.as_deref(), Some("p1"));
+        assert_eq!(sim2.attempts[0].outcome, "half_open_probe_succeeded");
+        let (snaps_mid, _) = store.circuit_snapshots(1011.0);
+        assert_eq!(snaps_mid[0].state, qioqio_contract::CircuitState::HalfOpen);
+        assert_eq!(snaps_mid[0].recovery_ramp_pct, 50);
+
+        let _ = store.simulate_failover(
+            SimulateFailoverInput {
+                group_id: "g-fo".into(),
+                simulated_now_secs: Some(1012.0),
+                ..SimulateFailoverInput::default()
+            },
+            &plane,
+            &models,
+            &subs,
+            1012.0,
+        );
+        let (snaps_closed, _) = store.circuit_snapshots(1012.0);
+        assert_eq!(snaps_closed[0].state, qioqio_contract::CircuitState::Closed);
+        assert_eq!(snaps_closed[0].recovery_ramp_pct, 100);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

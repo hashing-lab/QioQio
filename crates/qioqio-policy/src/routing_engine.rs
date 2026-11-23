@@ -14,9 +14,9 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use qioqio_contract::{
-    ExcludedCandidate, IntentCategory, IntentDecisionTrace, IntentRouterConfig, ProviderHealth,
-    RankedCandidate, RoutingCandidate, RoutingExplanation, RoutingGroup, RoutingStrategy,
-    SubscriptionAuthStatus, SubscriptionQuota,
+    AffinityMode, ExcludedCandidate, IntentCategory, IntentDecisionTrace, IntentRouterConfig,
+    ProviderHealth, RankedCandidate, RoutingCandidate, RoutingExplanation, RoutingGroup,
+    RoutingStrategy, SessionKeySource, SubscriptionAuthStatus, SubscriptionQuota,
 };
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +55,8 @@ pub struct CandidateRuntimeFacts {
     pub observed_requests: u64,
     pub quota: Option<SubscriptionQuota>,
     pub rate_limited: bool,
+    pub circuit_open: bool,
+    pub circuit_probe_saturated: bool,
 }
 
 /// Provider 健康快照适配枚举。
@@ -89,6 +91,8 @@ pub struct RoutingRequestContext {
     pub reasoning_effort: Option<String>,
     pub prompt_snippet: Option<String>,
     pub session_id: Option<String>,
+    pub session_key_source: SessionKeySource,
+    pub session_key_limitation: Option<String>,
     pub now_secs: f64,
 }
 
@@ -458,6 +462,23 @@ where
     explanation.excluded_candidates = excluded;
 
     if eligible.is_empty() {
+        if group.affinity_mode == AffinityMode::Strict
+            && let Some(ref sess_id) = req.session_id
+            && !sess_id.trim().is_empty()
+            && let Some((pg, pinned_cand_id)) = state.session_affinity.get(sess_id).cloned()
+            && pg == group_id
+        {
+            explanation.affinity_mode = Some(AffinityMode::Strict);
+            explanation.session_key_source = Some(req.session_key_source);
+            explanation.session_key_limitation.clone_from(&req.session_key_limitation);
+            explanation.strict_error =
+                Some(format!("strict_affinity_target_unavailable:{pinned_cand_id}"));
+            explanation.affinity_note = Some(format!(
+                "strict affinity target '{pinned_cand_id}' unavailable; silent failover refused"
+            ));
+            explanation.fallback_reason = Some("strict_affinity_target_unavailable".to_string());
+            return explanation;
+        }
         if let Some(ref fb_id) = group.fallback_group_id {
             let mut fb_expl = resolve_group_inner(
                 snapshot,
@@ -494,36 +515,72 @@ where
         })
         .collect();
 
-    // 5. Session Affinity（严格按 session_id 隔离；仅当原粘性候选仍在合格集合内时复用）
-    let mut selected_item = &ranked[0].0;
-    if let Some(ref sess_id) = req.session_id
-        && !sess_id.trim().is_empty()
-        && let Some((pinned_group, pinned_cand_id)) = state.session_affinity.get(sess_id).cloned()
-        && pinned_group == group_id
-    {
-        if let Some((found, _)) = ranked
-            .iter()
-            .find(|(item, _)| item.candidate.id == pinned_cand_id)
-        {
-            selected_item = found;
-            explanation.affinity_applied = true;
-            explanation.affinity_note = Some(format!(
-                "reused eligible session affinity candidate '{pinned_cand_id}' for session '{sess_id}'"
-            ));
-        } else {
-            explanation.affinity_note = Some(format!(
-                "previous session candidate '{pinned_cand_id}' no longer eligible; re-selecting"
-            ));
-        }
-    }
+    // 5. Session Affinity（支持 auto / session / turn / off / strict 五种模式）
+    explanation.affinity_mode = Some(group.affinity_mode);
+    explanation.session_key_source = Some(req.session_key_source);
+    explanation
+        .session_key_limitation
+        .clone_from(&req.session_key_limitation);
 
-    if let Some(ref sess_id) = req.session_id
-        && !sess_id.trim().is_empty()
-    {
-        state.session_affinity.insert(
-            sess_id.clone(),
-            (group_id.to_string(), selected_item.candidate.id.clone()),
-        );
+    let mut selected_item = &ranked[0].0;
+    match group.affinity_mode {
+        AffinityMode::Off => {
+            explanation.affinity_note =
+                Some("affinity disabled (mode=off); fresh strategy ranking applied".into());
+        }
+        AffinityMode::Turn => {
+            explanation.affinity_note =
+                Some("turn-scoped affinity (mode=turn); bound for current request only".into());
+        }
+        AffinityMode::Auto | AffinityMode::Session | AffinityMode::Strict => {
+            let valid_sess = req
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(sess_id) = valid_sess {
+                if let Some((pinned_group, pinned_cand_id)) =
+                    state.session_affinity.get(sess_id).cloned()
+                    && pinned_group == group_id
+                {
+                    if let Some((found, _)) = ranked
+                        .iter()
+                        .find(|(item, _)| item.candidate.id == pinned_cand_id)
+                    {
+                        selected_item = found;
+                        explanation.affinity_applied = true;
+                        explanation.affinity_note = Some(format!(
+                            "reused eligible {} affinity candidate '{}' for session '{}'",
+                            if group.affinity_mode == AffinityMode::Strict {
+                                "strict"
+                            } else {
+                                "session"
+                            },
+                            pinned_cand_id,
+                            sess_id
+                        ));
+                    } else if group.affinity_mode == AffinityMode::Strict {
+                        explanation.strict_error =
+                            Some(format!("strict_affinity_target_unavailable:{pinned_cand_id}"));
+                        explanation.affinity_note = Some(format!(
+                            "strict affinity target '{}' no longer eligible; refusing silent switch",
+                            pinned_cand_id
+                        ));
+                        explanation.fallback_reason =
+                            Some("strict_affinity_target_unavailable".into());
+                        return explanation;
+                    } else {
+                        explanation.affinity_note = Some(format!(
+                            "previous session candidate '{pinned_cand_id}' no longer eligible; re-selecting"
+                        ));
+                    }
+                }
+                state.session_affinity.insert(
+                    sess_id.to_string(),
+                    (group_id.to_string(), selected_item.candidate.id.clone()),
+                );
+            }
+        }
     }
 
     if group.strategy == RoutingStrategy::Drain {
@@ -594,6 +651,12 @@ fn check_eligibility(
         && !req_fam.eq_ignore_ascii_case(prov_fam)
     {
         return Some(format!("protocol_incompatible:{prov_fam}!={req_fam}"));
+    }
+    if facts.circuit_open {
+        return Some("circuit_open".into());
+    }
+    if facts.circuit_probe_saturated {
+        return Some("circuit_half_open_probe_busy".into());
     }
     if facts.rate_limited {
         return Some("rate_limited".into());
@@ -1010,6 +1073,8 @@ mod tests {
                 default_model: Some("gpt-4o".into()),
                 candidates: cands,
                 fallback_group_id: None,
+                affinity_mode: qioqio_contract::AffinityMode::Auto,
+                failover_policy: qioqio_contract::FailoverPolicy::default(),
                 updated_at: None,
             },
         );
@@ -1217,6 +1282,8 @@ mod tests {
                 is_free: false,
             }],
             fallback_group_id: None,
+            affinity_mode: qioqio_contract::AffinityMode::Auto,
+            failover_policy: qioqio_contract::FailoverPolicy::default(),
             updated_at: None,
         };
         let g2 = RoutingGroup {
@@ -1238,6 +1305,8 @@ mod tests {
                 is_free: false,
             }],
             fallback_group_id: None,
+            affinity_mode: qioqio_contract::AffinityMode::Auto,
+            failover_policy: qioqio_contract::FailoverPolicy::default(),
             updated_at: None,
         };
         groups.insert("g1".into(), g1.clone());
@@ -1290,5 +1359,56 @@ mod tests {
         let exp_frozen = resolve_group(&frozen, "g1", &req, |_| healthy_facts(), &mut st);
         assert_eq!(exp_frozen.config_version, 7);
         assert_eq!(exp_frozen.selected_provider.as_deref(), Some("p-old"));
+    }
+
+    #[test]
+    fn five_affinity_modes_strict_guard_and_circuit_exclusion() {
+        let c1 = cand("c1", "p1", "gpt-4o");
+        let c2 = cand("c2", "p2", "gpt-4o");
+
+        // 1. Off: never maintains stickiness
+        let mut cfg_off = base_cfg(RoutingStrategy::RoundRobin, vec![c1.clone(), c2.clone()]);
+        cfg_off.groups.get_mut("g1").unwrap().affinity_mode = AffinityMode::Off;
+        let mut st_off = RoutingRuntimeState::default();
+        let req_s = RoutingRequestContext {
+            session_id: Some("sess-1".into()),
+            session_key_source: SessionKeySource::ExplicitHeader,
+            ..RoutingRequestContext::default()
+        };
+        let r1 = resolve_group(&cfg_off, "g1", &req_s, |_| healthy_facts(), &mut st_off);
+        let r2 = resolve_group(&cfg_off, "g1", &req_s, |_| healthy_facts(), &mut st_off);
+        assert_ne!(r1.selected_provider, r2.selected_provider);
+        assert!(!r2.affinity_applied);
+
+        // 2. Strict: pins to p1; when p1 goes down or circuit opens, refuses silent failover!
+        let mut cfg_strict = base_cfg(RoutingStrategy::InOrder, vec![c1.clone(), c2.clone()]);
+        cfg_strict.groups.get_mut("g1").unwrap().affinity_mode = AffinityMode::Strict;
+        let mut st_strict = RoutingRuntimeState::default();
+        let s1 = resolve_group(&cfg_strict, "g1", &req_s, |_| healthy_facts(), &mut st_strict);
+        assert_eq!(s1.selected_provider.as_deref(), Some("p1"));
+
+        let s2 = resolve_group(
+            &cfg_strict,
+            "g1",
+            &req_s,
+            |c| {
+                let mut f = healthy_facts();
+                if c.id == "c1" {
+                    f.circuit_open = true;
+                }
+                f
+            },
+            &mut st_strict,
+        );
+        assert_eq!(s2.selected_provider, None);
+        assert!(s2.strict_error.as_deref().is_some_and(|e| e.contains("c1")));
+
+        // 3. Turn: does not persist across calls
+        let mut cfg_turn = base_cfg(RoutingStrategy::RoundRobin, vec![c1, c2]);
+        cfg_turn.groups.get_mut("g1").unwrap().affinity_mode = AffinityMode::Turn;
+        let mut st_turn = RoutingRuntimeState::default();
+        let t1 = resolve_group(&cfg_turn, "g1", &req_s, |_| healthy_facts(), &mut st_turn);
+        let t2 = resolve_group(&cfg_turn, "g1", &req_s, |_| healthy_facts(), &mut st_turn);
+        assert_ne!(t1.selected_provider, t2.selected_provider);
     }
 }

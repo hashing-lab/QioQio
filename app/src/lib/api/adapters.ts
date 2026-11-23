@@ -163,6 +163,8 @@ export function requestFromCanonical(r: CanonicalRequestLog): RequestLog {
     ingressTls: r.ingressTls,
     egressTlsProfile: r.egressTlsProfile,
     applicationAttribution: r.applicationAttribution,
+    affinityInfo: r.affinityInfo,
+    retryAttempts: r.retryAttempts,
   };
 }
 

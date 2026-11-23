@@ -417,6 +417,29 @@ export const api = {
       body: input,
     }),
 
+  routingHealth: (signal?: AbortSignal) =>
+    apiRequest<import("./schema").RoutingHealthResponse>("/api/routing/health", { signal }),
+
+  clearRoutingSessions: (sessionId?: string) =>
+    apiRequest<{ cleared: number; activeSessions: number }>("/api/routing/sessions/clear", {
+      method: "POST",
+      body: sessionId ? { sessionId } : {},
+    }),
+
+  simulateFailover: (input: {
+    groupId: string;
+    sessionId?: string;
+    sourceAdapter?: string;
+    hasToolCalls?: boolean;
+    isIdempotent?: boolean;
+    bytesDelivered?: number;
+    simulatedFailures?: import("./schema").FailureKind[];
+  }) =>
+    apiRequest<import("./schema").RoutingExplanation>("/api/routing/simulate-failover", {
+      method: "POST",
+      body: input,
+    }),
+
   policySnapshot: (signal?: AbortSignal) => apiRequest<Record<string, unknown>>("/api/policy", { signal }),
 
   /* §3.8 Provider / Model */
