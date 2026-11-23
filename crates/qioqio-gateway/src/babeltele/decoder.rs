@@ -5,14 +5,13 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, uri::PathAndQuery};
 use http_body_util::{BodyExt, Full};
 use qioqio_contract::Usage;
-use regex::Regex;
 
 use crate::authority::{Authority, is_loopback_host};
 use crate::forward::{BoxBody, ForwardSpec, forward_request};
@@ -21,15 +20,12 @@ use crate::llm::AdapterKind;
 use crate::tls::UpstreamTls;
 use crate::upstream::UpstreamConnector;
 
-use super::compiler::{UserLanguage, looks_like_babeltele};
+use super::compiler::{UserLanguage, find_fenced_code_spans, looks_like_babeltele};
 
 const MAX_DECODER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const DECODER_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-static RE_FENCED_BLOCK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)```[^\n]*\n.*?\n```").expect("fenced block regex"));
 
 /// Build the `BT-Decoder` system instruction grounded in `07-canonical-instruction-set.md §7.6`.
 #[must_use]
@@ -57,17 +53,32 @@ pub struct ProtectedCodeBlocks {
     pub blocks: Vec<String>,
 }
 
-/// Replace fenced markdown code blocks with immutable `__BT_CODE_BLOCK_N__` placeholders.
+/// Replace CommonMark fenced code blocks (```` ``` ```` / `~~~`, nested, indented, CRLF, or unclosed)
+/// with immutable `__BT_CODE_BLOCK_N__` placeholders.
 #[must_use]
 pub fn protect_code_blocks(text: &str) -> ProtectedCodeBlocks {
-    let mut blocks = Vec::new();
-    let masked = RE_FENCED_BLOCK
-        .replace_all(text, |caps: &regex::Captures<'_>| {
+    let spans = find_fenced_code_spans(text);
+    if spans.is_empty() {
+        return ProtectedCodeBlocks {
+            masked_text: text.to_string(),
+            blocks: Vec::new(),
+        };
+    }
+    let mut blocks = Vec::with_capacity(spans.len());
+    let mut masked = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (s, e) in spans {
+        if s >= cursor && e <= text.len() {
+            masked.push_str(&text[cursor..s]);
             let idx = blocks.len();
-            blocks.push(caps[0].to_string());
-            format!("__BT_CODE_BLOCK_{idx}__")
-        })
-        .into_owned();
+            blocks.push(text[s..e].to_string());
+            masked.push_str(&format!("__BT_CODE_BLOCK_{idx}__"));
+            cursor = e;
+        }
+    }
+    if cursor < text.len() {
+        masked.push_str(&text[cursor..]);
+    }
     ProtectedCodeBlocks {
         masked_text: masked,
         blocks,
@@ -104,12 +115,14 @@ pub fn should_skip_decode(masked_text: &str) -> Option<&'static str> {
     }
     // Strip placeholders when checking whether prose outside code blocks is JSON or BabelTele.
     let mut prose = trimmed.to_string();
-    for idx in 0..64 {
+    let mut idx = 0usize;
+    loop {
         let marker = format!("__BT_CODE_BLOCK_{idx}__");
         if !prose.contains(&marker) {
             break;
         }
         prose = prose.replace(&marker, "");
+        idx += 1;
     }
     let prose_trimmed = prose.trim();
     if prose_trimmed.is_empty() {
@@ -777,6 +790,29 @@ mod tests {
             restore_code_blocks(broken, &protected),
             Err(DecoderError::IntegrityFailed(_))
         ));
+
+        // Nested 4-backtick block containing inner 3-backtick fence, plus tilde fence + CRLF + unclosed tail.
+        let complex = concat!(
+            "#BT[@out=zh-CN] only:GET\r\n",
+            "````markdown\r\n",
+            "示例：\r\n",
+            "```rust\r\n",
+            "fn inner() {}\r\n",
+            "```\r\n",
+            "````\r\n",
+            "中间文本\r\n",
+            "  ~~~yaml\r\n  port: 8080\r\n  ~~~\r\n",
+            "!ban:POST\n",
+            "```ts\nlet truncated = 1;"
+        );
+        let complex_prot = protect_code_blocks(complex);
+        assert_eq!(complex_prot.blocks.len(), 3, "{:?}", complex_prot.blocks);
+        assert!(!complex_prot.masked_text.contains("fn inner()"));
+        assert!(!complex_prot.masked_text.contains("port: 8080"));
+        assert!(!complex_prot.masked_text.contains("let truncated"));
+        let restored_complex =
+            restore_code_blocks(&complex_prot.masked_text, &complex_prot).unwrap();
+        assert_eq!(restored_complex, complex);
     }
 
     #[test]

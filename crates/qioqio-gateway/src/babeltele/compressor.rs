@@ -599,5 +599,31 @@ mod tests {
             CompileOutcome::Skipped(SkipReason::CompressorTimeout)
         );
         assert_eq!(to_res.compressor_status, "timeout_fallback");
+
+        // Suspected code (tilde fence + minified single-line JS/SQL) must never invoke LLM Compressor.
+        let never_call = MockCompressorTransport::ok("#BT bad", 10, 5, 5);
+        for snippet in [
+            "~~~rust\nfn x() { println!(\"ok\"); }\n~~~",
+            "帮看下：function min(a,b){return a<b?a:b;}",
+            "SELECT id,name FROM users WHERE active=1;",
+        ] {
+            let skipped = llm_compile_segment(
+                snippet,
+                AdapterKind::AnthropicMessages,
+                "m",
+                "anthropic_messages:m",
+                10,
+                &cache,
+                &never_call,
+            )
+            .await;
+            assert_eq!(
+                skipped.compile.outcome,
+                CompileOutcome::Skipped(SkipReason::CodeOrSource),
+                "{snippet}"
+            );
+            assert_eq!(skipped.compile.text, snippet);
+        }
+        assert_eq!(never_call.call_count(), 0);
     }
 }

@@ -43,11 +43,11 @@ Existing Upstream Forwarder -> Existing Response Tap / FlowRecord
 | 模块 | 职责 |
 | :--- | :--- |
 | [mod.rs](../crates/qioqio-gateway/src/babeltele/mod.rs) | 持有按 Agent 映射表 `RwLock<BTreeMap<String, BabelTeleMode>>`、全局 `RwLock<BabelTeleOptions>`（`compression_backend`、`llm_min_segment_tokens`、`compressor_model`、`decoder_model`）、共享有界 `Arc<BabelTeleCache>` 及可选测试 `compressor_override` / `decoder_override`。 |
-| [compiler.rs](../crates/qioqio-gateway/src/babeltele/compiler.rs) | 确定性中英双语（`zh-CN` / `en-US`）BabelTele 编译器、凭据/代码/结构化内容识别、`estimate_tokens` 本地 BPE 估算器、`bt-rust-v2` / `bt-rule-v2` 规则集、`if:`/`else:` 显式条件记号、紧缩 `mode_a_instruction` / `mode_b_instruction` 与 fail-closed Hard Anchor Lock。 |
+| [compiler.rs](../crates/qioqio-gateway/src/babeltele/compiler.rs) | 确定性中英双语（`zh-CN` / `en-US`）BabelTele 编译器、CommonMark 围栏（```` ``` ````+ / `~~~`+ / 嵌套 / 缩进 / 未闭合）与多反引号行内代码扫描器、疑似代码与压缩单行代码全放行保护（JS/TS/Rust/Python/CSS/HTML/SQL/Shell/YAML/TOML/JSONL/Diff/Stacktrace）、`estimate_tokens` 本地 BPE 估算器、`bt-rust-v3` 规则集与 fail-closed Hard Anchor Lock。 |
 | [compressor.rs](../crates/qioqio-gateway/src/babeltele/compressor.rs) | 可选 **BT-Core LLM Semantic Compressor**（默认关闭，仅在 `compressionBackend = "llm"` 且片段估算达到 `llmMinSegmentTokens` 默认 `2000` 时触发）；复用 `decoder::invoke_direct_llm`（`temperature = 0`、默认关闭深度思考、`30s` 超时、输出限长与环路守卫），支持超时/异常/格式错误/Hard Anchor 失败的自动原文回退。 |
 | [cache.rs](../crates/qioqio-gateway/src/babeltele/cache.rs) | 有界本地 LRU 缓存（默认上限 `1024` 条），缓存键纳入文本 `SHA-256`、`compiler_version`、`compression_backend`、`compression_prompt_version`、`compressor_model_id`、`compressor_config_version`、`reasoning_setting`、`reader_model_compat` 与 `policy_version` 9 个维度；拒绝缓存含凭据或瞬时错误段。 |
 | [protocol.rs](../crates/qioqio-gateway/src/babeltele/protocol.rs) | 适配 `AnthropicMessages`、`OpenAiChat` 与 `OpenAiResponses` 的同步规则与异步 LLM 压缩流水线；强制要求「实际压缩段数 > 0 且扣除协议说明 Token 后净节省 `net_estimated_saved_tokens > 0`」；实现跨三协议的安全 `inject_protocol_note()` 与 Mode B 响应重建（透传 `decoder_reasoning_status`）。 |
-| [decoder.rs](../crates/qioqio-gateway/src/babeltele/decoder.rs) | 共享 `UpstreamLlmTarget` + `invoke_direct_llm` 直连客户端（防环路端口守卫、HTTP 400/422 自动退化重试、基于真实返回体与 `usage` 的 Reasoning-OFF 状态审计：`disabled_param` / `non_reasoning_model` / `unsupported_fallback_default` / `ignored_still_thinking`）、围栏代码块 `__BT_CODE_BLOCK_N__` 隔离还原与显式 502 失败保护。 |
+| [decoder.rs](../crates/qioqio-gateway/src/babeltele/decoder.rs) | 共享 `UpstreamLlmTarget` + `invoke_direct_llm` 直连客户端（防环路端口守卫、HTTP 400/422 自动退化重试、基于真实返回体与 `usage` 的 Reasoning-OFF 状态审计：`disabled_param` / `non_reasoning_model` / `unsupported_fallback_default` / `ignored_still_thinking`）、基于 CommonMark 状态机的围栏代码块 `__BT_CODE_BLOCK_N__` 隔离还原与显式 502 失败保护。 |
 
 ---
 

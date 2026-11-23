@@ -10,13 +10,13 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 /// Compiler implementation version (part of cache key).
-pub const COMPILER_VERSION: &str = "bt-rust-v2";
+pub const COMPILER_VERSION: &str = "bt-rust-v3";
 /// Compression rule/prompt version (part of cache key).
 pub const COMPRESSION_PROMPT_VERSION: &str = "bt-rule-v2";
 /// Compressor model version (deterministic rule compiler; part of cache key).
 pub const COMPRESSOR_MODEL_VERSION: &str = "deterministic-v1";
 /// Compression boundary/policy version (part of cache key).
-pub const POLICY_VERSION: &str = "bt-policy-v2";
+pub const POLICY_VERSION: &str = "bt-policy-v3";
 
 /// Detected natural surface language for `@out=...`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,8 +130,6 @@ pub struct CompileResult {
     pub user_language: UserLanguage,
 }
 
-static RE_INLINE_CODE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"`([^`\n]{1,120})`").expect("inline code regex"));
 static RE_URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https?://[^\s,，。；;)\x22'`<>]+").expect("url regex"));
 static RE_IP: LazyLock<Regex> = LazyLock::new(|| {
@@ -260,10 +258,12 @@ static REWRITES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     ]
 });
 
-/// Detect user's primary surface language (`zh-CN` vs `en-US`) while ignoring inline code and URLs.
+/// Detect user's primary surface language (`zh-CN` vs `en-US`) while ignoring inline/fenced code and URLs.
 #[must_use]
 pub fn detect_user_language(raw_text: &str) -> UserLanguage {
-    let without_code = RE_INLINE_CODE.replace_all(raw_text, " ");
+    let without_fences = mask_spans_with_spaces(raw_text, &find_fenced_code_spans(raw_text));
+    let without_code =
+        mask_spans_with_spaces(&without_fences, &find_inline_code_spans(&without_fences));
     let prose = RE_URL.replace_all(&without_code, " ");
     let mut cjk_count = 0usize;
     let mut latin_count = 0usize;
@@ -362,39 +362,495 @@ pub fn contains_credential(text: &str) -> bool {
     RE_CREDENTIAL.is_match(text)
 }
 
-/// Detect fenced code blocks, raw JSON payloads, or multi-line source code snippets.
+fn mask_spans_with_spaces(text: &str, spans: &[(usize, usize)]) -> String {
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for &(start, end) in spans {
+        if start >= cursor && end <= text.len() {
+            out.push_str(&text[cursor..start]);
+            out.push(' ');
+            cursor = end;
+        }
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    out
+}
+
+fn strip_fence_line_prefix(line: &str) -> &str {
+    let mut s = line;
+    loop {
+        s = s.trim_start_matches([' ', '\t']);
+        if let Some(after) = s.strip_prefix('>') {
+            s = after;
+        } else {
+            return s;
+        }
+    }
+}
+
+fn parse_fence_run(line: &str) -> Option<(u8, usize, &str)> {
+    let s = strip_fence_line_prefix(line);
+    let first = *s.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let run_len = s.bytes().take_while(|&b| b == first).count();
+    if run_len < 3 {
+        return None;
+    }
+    Some((first, run_len, &s[run_len..]))
+}
+
+/// Find CommonMark §4.5 fenced code block byte spans `(start, end)`.
+///
+/// Supports backtick (```` ``` ````+) and tilde (`~~~`+) fences of arbitrary length >= 3,
+/// nested fences (e.g. 4-backtick outer wrapping inner 3-backtick blocks), optional indentation
+/// or blockquote prefixes, CRLF/LF line endings, and unclosed trailing fences (extending to EOF).
 #[must_use]
-pub fn is_code_or_structured(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.contains("```") {
+pub fn find_fenced_code_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut open: Option<(usize, u8, usize)> = None;
+    let mut line_start = 0usize;
+
+    while line_start < bytes.len() {
+        let mut line_end = line_start;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let next_start = if line_end < bytes.len() {
+            line_end + 1
+        } else {
+            line_end
+        };
+        let content_end = if line_end > line_start && bytes[line_end - 1] == b'\r' {
+            line_end - 1
+        } else {
+            line_end
+        };
+        let line = &text[line_start..content_end];
+
+        if let Some((open_start, open_char, open_len)) = open {
+            if let Some((close_char, close_len, rest)) = parse_fence_run(line)
+                && close_char == open_char
+                && close_len >= open_len
+                && rest.trim().is_empty()
+            {
+                spans.push((open_start, content_end));
+                open = None;
+            }
+        } else if let Some((fence_char, fence_len, info)) = parse_fence_run(line) {
+            let valid_info = fence_char == b'~' || !info.contains('`');
+            if valid_info {
+                open = Some((line_start, fence_char, fence_len));
+            }
+        }
+
+        line_start = next_start;
+    }
+
+    if let Some((open_start, _, _)) = open {
+        spans.push((open_start, text.len()));
+    }
+    spans
+}
+
+/// Find CommonMark §6.1 backtick inline code spans `(start, end)` within paragraphs.
+///
+/// Supports arbitrary matching backtick lengths (`` `a` ``, `` ``a `b` c`` ``) and arbitrary length,
+/// without crossing paragraph boundaries (`\n\n` / `\r\n\r\n`).
+#[must_use]
+pub fn find_inline_code_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let open_run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+        let mut j = i + open_run;
+        let mut matched_end = None;
+
+        while j < bytes.len() {
+            if bytes[j] == b'\n' {
+                let is_blank = (j + 1 < bytes.len() && bytes[j + 1] == b'\n')
+                    || (j + 2 < bytes.len() && bytes[j + 1] == b'\r' && bytes[j + 2] == b'\n');
+                if is_blank {
+                    break;
+                }
+            }
+            if bytes[j] != b'`' {
+                j += 1;
+                continue;
+            }
+            let close_run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+            if close_run == open_run {
+                matched_end = Some(j + close_run);
+                break;
+            }
+            j += close_run;
+        }
+
+        if let Some(end) = matched_end {
+            spans.push((i, end));
+            i = end;
+        } else {
+            i += open_run;
+        }
+    }
+    spans
+}
+
+fn strip_backtick_delimiters(slice: &str) -> &str {
+    let open = slice.bytes().take_while(|&b| b == b'`').count();
+    let close = slice.bytes().rev().take_while(|&b| b == b'`').count();
+    if open > 0 && close >= open && slice.len() >= open * 2 {
+        slice[open..slice.len() - open].trim()
+    } else {
+        slice.trim()
+    }
+}
+
+fn is_short_prose_code_ref(inner: &str) -> bool {
+    if inner.is_empty() || inner.contains('\n') || inner.chars().count() > 80 {
+        return false;
+    }
+    if inner.contains(';')
+        || (inner.contains('{') && inner.contains('}'))
+        || inner.contains("=>")
+        || looks_like_minified_or_single_line_code(inner)
+    {
+        return false;
+    }
+    !inner.contains(char::is_whitespace) || inner.split_whitespace().count() <= 2
+}
+
+fn is_json_object_or_array(text: &str) -> bool {
+    ((text.starts_with('{') && text.ends_with('}'))
+        || (text.starts_with('[') && text.ends_with(']')))
+        && serde_json::from_str::<serde_json::Value>(text).is_ok()
+}
+
+fn is_jsonl_payload(text: &str) -> bool {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < 2 {
+        return false;
+    }
+    let json_lines = lines.iter().filter(|l| is_json_object_or_array(l)).count();
+    json_lines >= 2 && json_lines * 5 >= lines.len() * 4
+}
+
+fn looks_like_html_or_xml(text: &str) -> bool {
+    static RE_OPEN_TAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"<(?:!DOCTYPE|\?xml|[A-Za-z][A-Za-z0-9:-]*)(?:\s[^<>]{0,120})?/?>").unwrap()
+    });
+    static RE_CLOSE_TAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"</[A-Za-z][A-Za-z0-9:-]*\s*>").unwrap());
+
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("<!DOCTYPE") || trimmed.starts_with("<?xml") {
         return true;
     }
-    if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
-        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
-        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    let open_count = RE_OPEN_TAG.find_iter(text).count();
+    let close_count = RE_CLOSE_TAG.find_iter(text).count();
+    (open_count >= 1 && close_count >= 1) || open_count >= 3
+}
+
+fn looks_like_diff_or_stacktrace(text: &str) -> bool {
+    static RE_HUNK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@").unwrap());
+    static RE_JS_FRAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^\s*at\s+\S.*:\d+:\d+").unwrap());
+    static RE_PY_FRAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?m)^\s*File\s+"[^"]+",\s+line\s+\d+"#).unwrap());
+    static RE_RUST_FRAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^\s*\d+:\s+(?:0x[0-9a-fA-F]+|[A-Za-z0-9_:<>]+)").unwrap()
+    });
+
+    if RE_HUNK.is_match(text)
+        || text.lines().any(|l| l.starts_with("diff --git "))
+        || (text.lines().any(|l| l.starts_with("--- "))
+            && text.lines().any(|l| l.starts_with("+++ ")))
+        || text.contains("Traceback (most recent call last):")
+        || text.contains("panicked at") && text.contains("stack backtrace:")
     {
         return true;
     }
+    RE_JS_FRAME.find_iter(text).count() >= 2
+        || RE_PY_FRAME.find_iter(text).count() >= 2
+        || RE_RUST_FRAME.find_iter(text).count() >= 3
+}
+
+fn looks_like_css(text: &str) -> bool {
+    static RE_CSS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[A-Za-z0-9_.*#:\[\],>+~-][A-Za-z0-9_.*#:\[\]\s,>+~-]{0,60}\{[^{}]*[A-Za-z-]+\s*:\s*[^;{}\n]+;").unwrap()
+    });
+    RE_CSS.is_match(text)
+}
+
+fn looks_like_sql(text: &str) -> bool {
+    static RE_SQL_SELECT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\bSELECT\s+(?:\*|[\w.`\x22,\s()]+?)\s+FROM\s+[A-Za-z_\x22`\[]").unwrap()
+    });
+    static RE_SQL_DML_DDL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:INSERT\s+INTO\s+[A-Za-z_\x22`\[]|UPDATE\s+[A-Za-z_\x22`\[]+\s+SET\s+|DELETE\s+FROM\s+[A-Za-z_\x22`\[]|(?:CREATE|ALTER|DROP)\s+(?:OR\s+REPLACE\s+)?(?:TABLE|INDEX|VIEW|FUNCTION|TRIGGER|DATABASE|SCHEMA)\s+[A-Za-z_\x22`\[]|WITH\s+[A-Za-z_]\w*\s+AS\s*\()").unwrap()
+    });
+    RE_SQL_SELECT.is_match(text) || RE_SQL_DML_DDL.is_match(text)
+}
+
+fn looks_like_shell_pipeline(text: &str) -> bool {
+    static RE_SHELL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)(?:^#!/(?:usr/)?(?:local/)?bin/|^\$\s+[a-z]{2,}|\b(?:sudo|curl|wget|git|cargo|npm|pnpm|yarn|docker|kubectl|python3?|node|bash|zsh|sh|rg|grep|sed|awk|find|xargs|tar|chmod|chown|mkdir|rm|cp|mv|systemctl|brew|apt|pip|uv|make|cmake)\s+(?:-[A-Za-z0-9-]|[^\n]*(?:\|\s*[a-zA-Z]|&&|\|\||2>&1|>/dev/|\$\()))",
+        )
+        .unwrap()
+    });
+    RE_SHELL.is_match(text)
+}
+
+fn looks_like_structured_config(text: &str) -> bool {
+    static RE_KV_COLON: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:-\s+)?[A-Za-z_][A-Za-z0-9_.-]{0,48}\s*:\s*(?:\S.*)?$").unwrap()
+    });
+    static RE_KV_EQ: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\s*[A-Za-z_][A-Za-z0-9_.-]{0,48}\s*=\s*\S.*$").unwrap());
+    static RE_SECTION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\s*\[[A-Za-z0-9_.-]+\]\s*$").unwrap());
+
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < 3 {
+        return false;
+    }
+    let mut cfg_hits = 0usize;
+    for line in &lines {
+        if line.starts_with('#') || line.starts_with("//") || RE_SECTION.is_match(line) {
+            cfg_hits += 1;
+            continue;
+        }
+        if line.ends_with(['。', '！', '？']) {
+            continue;
+        }
+        let is_url = line.starts_with("http:")
+            || line.starts_with("https:")
+            || line.starts_with("ws:")
+            || line.starts_with("wss:")
+            || line.starts_with("ftp:");
+        if !is_url && (RE_KV_COLON.is_match(line) || RE_KV_EQ.is_match(line)) {
+            cfg_hits += 1;
+        }
+    }
+    cfg_hits >= 3 && cfg_hits * 5 >= lines.len() * 3
+}
+
+fn has_high_code_punctuation_density(text: &str) -> bool {
+    let mut run_start: Option<usize> = None;
+    let is_ascii_code_byte = |b: u8| b.is_ascii() && b != b'\n' && b != b'\r';
+
+    let check_slice = |seg: &str| -> bool {
+        let trimmed = seg.trim();
+        if trimmed.len() < 24 {
+            return false;
+        }
+        let non_ws: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        if non_ws.len() < 20 {
+            return false;
+        }
+        // Exclude pure URLs.
+        if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+            && !trimmed.contains(char::is_whitespace)
+            && !trimmed.contains('{')
+        {
+            return false;
+        }
+        let punct = non_ws
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    '(' | ')'
+                        | '{'
+                        | '}'
+                        | '['
+                        | ']'
+                        | ';'
+                        | '='
+                        | '<'
+                        | '>'
+                        | '+'
+                        | '*'
+                        | '&'
+                        | '|'
+                        | '!'
+                )
+            })
+            .count();
+        let ratio = punct as f64 / non_ws.len() as f64;
+        if ratio < 0.20 {
+            return false;
+        }
+        let families = [
+            trimmed.contains('(') && trimmed.contains(')'),
+            trimmed.contains('{') && trimmed.contains('}'),
+            trimmed.contains('['),
+            trimmed.contains(';'),
+            trimmed.contains('='),
+            trimmed.contains("=>") || trimmed.contains("->") || trimmed.contains("::"),
+            trimmed.contains("&&") || trimmed.contains("||"),
+        ]
+        .into_iter()
+        .filter(|&x| x)
+        .count();
+        families >= 3
+    };
+
+    for (idx, ch) in text.char_indices() {
+        let ascii_code = ch.is_ascii() && is_ascii_code_byte(ch as u8);
+        if ascii_code {
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+        } else if let Some(start) = run_start.take()
+            && check_slice(&text[start..idx])
+        {
+            return true;
+        }
+    }
+    if let Some(start) = run_start
+        && check_slice(&text[start..])
+    {
+        return true;
+    }
+    false
+}
+
+fn looks_like_minified_or_single_line_code(text: &str) -> bool {
+    static RE_DECL_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|func|function|def|class|struct|enum|trait|interface|impl)\s+[A-Za-z_][A-Za-z0-9_:<>,\s]*(?:\([^)]*\)[^{;\n]*[\{:]|\{)",
+        )
+        .unwrap()
+    });
+    static RE_IMPORT_STMT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)\b(?:import\s+(?:\{[^}]+\}|[*A-Za-z_][A-Za-z0-9_,\s]*)\s+from\s+['\x22]|from\s+[A-Za-z0-9_.]+\s+import\s+|export\s+(?:default|const|let|var|function|async|class|interface|type)\b|module\.exports\s*=|#include\s*[<'\x22])|\buse\s+[A-Za-z_][A-Za-z0-9_:{}*,\s]*;",
+        )
+        .unwrap()
+    });
+    static RE_CTRL_BRACE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:if|else\s+if|for|while|switch|catch|match)\s*\([^()\n]{1,120}\)\s*\{")
+            .unwrap()
+    });
+    static RE_ARROW_OR_CLOSURE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:\([^()\n]{0,120}\)\s*=>\s*(?:\{|[A-Za-z0-9_(\[])|[A-Za-z_][A-Za-z0-9_]*\s*=>\s*\{|\|[A-Za-z_][A-Za-z0-9_,\s:*&]*\|\s*\{|\.(?:map|filter|reduce|forEach|flatMap|then|catch)\s*\([^()\n]*=>)").unwrap()
+    });
+    static RE_BRACED_BODY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\{[^{}]{0,400}(?:\breturn\b|;[^{}]{0,200}[A-Za-z0-9_)])[^{}]*\}").unwrap()
+    });
+    static RE_SEMI_CHAIN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[A-Za-z_0-9)\]}]\s*;\s*[A-Za-z_{}(!]").unwrap());
+    static RE_BINDING_SEMI: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:let|const|var|mut|final|val)\s+[A-Za-z_][A-Za-z0-9_]*(?:\s*:\s*[^=;]+)?\s*=\s*[^;\n]+;").unwrap()
+    });
+    static RE_CHAINED_CALLS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"[A-Za-z_][A-Za-z0-9_]*\([^()\n]*\)(?:\.[A-Za-z_][A-Za-z0-9_:<>\s]*\([^()\n]*\)){2,}",
+        )
+        .unwrap()
+    });
+    static RE_PY_ONELINER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:\bdef\s+[A-Za-z_]\w*\s*\([^)]*\)\s*(?:->\s*[^:]+)?:\s*\S|\blambda\s+[A-Za-z_][A-Za-z0-9_,\s*]*:\s*\S|\[[^\[\]]+\s+for\s+[A-Za-z_][A-Za-z0-9_,\s]*\s+in\s+[^\[\]]+\])").unwrap()
+    });
+
+    if RE_DECL_BLOCK.is_match(text)
+        || RE_IMPORT_STMT.is_match(text)
+        || RE_CTRL_BRACE.is_match(text)
+        || RE_ARROW_OR_CLOSURE.is_match(text)
+        || RE_BRACED_BODY.is_match(text)
+        || RE_BINDING_SEMI.is_match(text)
+        || RE_CHAINED_CALLS.is_match(text)
+        || RE_PY_ONELINER.is_match(text)
+    {
+        return true;
+    }
+    if text.matches(';').count() >= 2 && RE_SEMI_CHAIN.is_match(text) {
+        return true;
+    }
+    has_high_code_punctuation_density(text)
+}
+
+fn looks_like_multiline_code(text: &str) -> bool {
     let mut code_lines = 0usize;
-    for line in trimmed.lines() {
+    let mut indented_code_lines = 0usize;
+    for line in text.lines() {
+        let is_indented = line.starts_with("    ") || line.starts_with('\t');
         let l = line.trim_start();
-        let looks_like_code = l.starts_with("pub fn ")
+        if is_indented
+            && !l.is_empty()
+            && (l.contains('{')
+                || l.contains('}')
+                || l.ends_with(';')
+                || l.contains("()")
+                || l.contains("=>")
+                || l.contains("->")
+                || l.contains("::"))
+        {
+            indented_code_lines += 1;
+            if indented_code_lines >= 2 {
+                return true;
+            }
+        }
+        let line_kw = l.starts_with("pub ")
             || l.starts_with("fn ")
-            || l.starts_with("pub struct ")
+            || l.starts_with("async fn ")
+            || l.starts_with("unsafe fn ")
             || l.starts_with("struct ")
             || l.starts_with("enum ")
             || l.starts_with("impl ")
+            || l.starts_with("trait ")
+            || l.starts_with("mod ")
+            || l.starts_with("use ")
             || l.starts_with("def ")
             || l.starts_with("async def ")
             || l.starts_with("class ")
             || l.starts_with("import ")
+            || l.starts_with("from ")
             || l.starts_with("export ")
             || l.starts_with("function ")
+            || l.starts_with("async function ")
+            || l.starts_with("interface ")
             || l.starts_with("#include ")
+            || l.starts_with("#define ")
             || l.starts_with("package ")
-            || ((l.starts_with("let ") || l.starts_with("const ") || l.starts_with("return "))
-                && (l.ends_with(';') || l.ends_with('{')));
-        if looks_like_code {
+            || l.starts_with("func ")
+            || l.starts_with("// ")
+            || l.starts_with("/*")
+            || ((l.starts_with("let ")
+                || l.starts_with("const ")
+                || l.starts_with("var ")
+                || l.starts_with("return ")
+                || l.starts_with("if ")
+                || l.starts_with("for ")
+                || l.starts_with("while ")
+                || l.starts_with("switch ")
+                || l.starts_with("match "))
+                && (l.ends_with(';') || l.ends_with('{') || l.ends_with(':')));
+        if line_kw {
             code_lines += 1;
             if code_lines >= 2 {
                 return true;
@@ -402,6 +858,48 @@ pub fn is_code_or_structured(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Fail-closed detection for fenced code blocks, single-line/minified source code,
+/// structured configs (JSON/JSONL/YAML/TOML/INI), HTML/XML/CSS, SQL, Shell, diffs, and stacktraces.
+///
+/// Short inline backtick references like `` `src/lib.rs` `` or `` `should_retry` `` in normal prose
+/// do not falsely trigger skipping, while suspected bare or multi-statement code passes through untouched.
+#[must_use]
+pub fn is_code_or_structured(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if !find_fenced_code_spans(trimmed).is_empty()
+        || trimmed.contains("```")
+        || trimmed.contains("~~~")
+    {
+        return true;
+    }
+    if is_json_object_or_array(trimmed) || is_jsonl_payload(trimmed) {
+        return true;
+    }
+
+    let inline_spans = find_inline_code_spans(trimmed);
+    let mut short_prose_spans = Vec::new();
+    for (s, e) in inline_spans {
+        let inner = strip_backtick_delimiters(&trimmed[s..e]);
+        if !is_short_prose_code_ref(inner) {
+            return true;
+        }
+        short_prose_spans.push((s, e));
+    }
+
+    let stripped = mask_spans_with_spaces(trimmed, &short_prose_spans);
+    looks_like_html_or_xml(&stripped)
+        || looks_like_diff_or_stacktrace(&stripped)
+        || looks_like_css(&stripped)
+        || looks_like_sql(&stripped)
+        || looks_like_shell_pipeline(&stripped)
+        || looks_like_structured_config(&stripped)
+        || looks_like_multiline_code(&stripped)
+        || looks_like_minified_or_single_line_code(&stripped)
 }
 
 /// Extract ASCII identifiers / numeric anchors using true ASCII word boundaries
@@ -483,10 +981,9 @@ pub fn extract_hard_anchors(source: &str) -> Vec<HardAnchor> {
         }
     };
 
-    for cap in RE_INLINE_CODE.captures_iter(source) {
-        if let Some(m) = cap.get(1) {
-            push(m.as_str().trim().to_string(), None);
-        }
+    for (s, e) in find_inline_code_spans(source) {
+        let inner = strip_backtick_delimiters(&source[s..e]);
+        push(inner.to_string(), None);
     }
     for m in RE_URL.find_iter(source) {
         push(m.as_str().to_string(), None);
@@ -653,13 +1150,26 @@ pub fn compile_segment(raw: &str) -> CompileResult {
 
     // 1. Protect inline code spans & URLs before any rule rewriting.
     let mut protected: Vec<String> = Vec::new();
-    let mut working = RE_INLINE_CODE
-        .replace_all(trimmed, |caps: &regex::Captures<'_>| {
-            let idx = protected.len();
-            protected.push(caps[0].to_string());
-            format!("__BTCODE_{idx}__")
-        })
-        .into_owned();
+    let inline_spans = find_inline_code_spans(trimmed);
+    let mut working = if inline_spans.is_empty() {
+        trimmed.to_string()
+    } else {
+        let mut out = String::with_capacity(trimmed.len());
+        let mut cursor = 0usize;
+        for (s, e) in inline_spans {
+            if s >= cursor && e <= trimmed.len() {
+                out.push_str(&trimmed[cursor..s]);
+                let idx = protected.len();
+                protected.push(trimmed[s..e].to_string());
+                out.push_str(&format!("__BTCODE_{idx}__"));
+                cursor = e;
+            }
+        }
+        if cursor < trimmed.len() {
+            out.push_str(&trimmed[cursor..]);
+        }
+        out
+    };
     working = RE_URL
         .replace_all(&working, |caps: &regex::Captures<'_>| {
             let idx = protected.len();
@@ -908,5 +1418,94 @@ mod tests {
         let audit3 = verify_hard_anchors(cond_src, bad_cond);
         assert!(!audit3.passed);
         assert!(!audit3.condition_preserved);
+    }
+
+    #[test]
+    fn commonmark_fenced_and_inline_scanners_handle_nested_tilde_crlf_and_unclosed() {
+        let nested = "前文\r\n````markdown\r\n```rust\r\nfn a() {}\r\n```\r\n````\r\n后文";
+        let spans = find_fenced_code_spans(nested);
+        assert_eq!(
+            spans.len(),
+            1,
+            "nested 4-backtick block must stay single span: {spans:?}"
+        );
+        assert!(nested[spans[0].0..spans[0].1].contains("fn a() {}"));
+
+        let tilde = "说明：\n  ~~~yaml\n  host: localhost\n  port: 8080\n  ~~~\n完成";
+        let tspans = find_fenced_code_spans(tilde);
+        assert_eq!(tspans.len(), 1);
+        assert!(tilde[tspans[0].0..tspans[0].1].contains("port: 8080"));
+
+        let unclosed = "前缀\n```ts\nconst x = 1;";
+        let uspans = find_fenced_code_spans(unclosed);
+        assert_eq!(uspans.len(), 1);
+        assert_eq!(&unclosed[uspans[0].0..uspans[0].1], "```ts\nconst x = 1;");
+
+        let dbl = "请保留 ``let a = `hello`;`` 以及 `short_ident`。";
+        let ispans = find_inline_code_spans(dbl);
+        assert_eq!(ispans.len(), 2);
+        assert_eq!(&dbl[ispans[0].0..ispans[0].1], "``let a = `hello`;``");
+        assert_eq!(&dbl[ispans[1].0..ispans[1].1], "`short_ident`");
+    }
+
+    #[test]
+    fn suspected_code_and_single_line_minified_code_pass_through_untouched() {
+        let code_like_inputs = [
+            // Tilde fence
+            "请看配置：\n~~~toml\nname = \"qioqio\"\nversion = \"0.1.0\"\n~~~",
+            // Nested 4-backtick fence
+            "````md\n```rust\npub fn x() {}\n```\n````",
+            // Minified single-line JS / TS (including mixed Chinese intro)
+            "帮我看下这行压缩代码问题在哪：function retryDelay(a,b){let d=500*(1<<a);return d>30000?30000:d;}",
+            "const f=arr=>arr.filter(x=>x>0).map(x=>x*2).reduce((a,b)=>a+b,0);",
+            "a=b.c(d,e);f&&g(h,i);return (a+b)*c;",
+            // Minified single-line Rust & closures
+            "pub fn should_retry(m:&str,s:u16)->bool{matches!(m,\"GET\"|\"HEAD\")&&matches!(s,429|500|503)}",
+            "items.iter().filter(|x| **x > 0).map(|x| x * 2).collect::<Vec<_>>();",
+            // Minified single-line CSS & HTML/XML
+            ".btn-primary{display:flex;align-items:center;padding:8px 12px;color:#fff;}",
+            "<div class=\"card\"><span>Hello</span><button onclick=\"submit()\">Go</button></div>",
+            // Single-line SQL
+            "请帮我检查这条 SQL：SELECT u.id, COUNT(o.id) FROM users u LEFT JOIN orders o ON u.id = o.user_id WHERE u.active = 1;",
+            // Shell pipeline
+            "cargo test --workspace --offline && cargo clippy --workspace --all-targets -- -D warnings",
+            // Multi-line YAML / JSONL / diff / stacktrace / 4-space indented code
+            "server:\n  host: 127.0.0.1\n  port: 8080\n  tls: true",
+            "{\"id\":1,\"ok\":true}\n{\"id\":2,\"ok\":false}",
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@",
+            "Traceback (most recent call last):\n  File \"app.py\", line 12, in <module>\n    run()",
+            "示例：\n    let mut sum = 0;\n    sum += 1;",
+            // Multi-statement code inside inline backticks
+            "请保留 `{let x = 1; return x + 2;}` 这段单行代码。",
+        ];
+
+        for sample in code_like_inputs {
+            assert!(
+                is_code_or_structured(sample),
+                "expected suspected code to be detected & skipped: {sample}"
+            );
+            let res = compile_segment(sample);
+            assert_eq!(
+                res.outcome,
+                CompileOutcome::Skipped(SkipReason::CodeOrSource),
+                "suspected code must pass through unmodified: {sample}"
+            );
+            assert_eq!(res.text, sample);
+        }
+
+        // Normal Chinese & English prose referencing short inline identifiers MUST still compress!
+        let prose_cn = "你好，麻烦帮我确认一下：我们前面讨论并确认了 `src/lib.rs` 中的 `should_retry()`，只有 GET、HEAD 可以重试，超时限制为 500 毫秒，绝对不要使用随机抖动！";
+        assert!(!is_code_or_structured(prose_cn));
+        assert_eq!(
+            compile_segment(prose_cn).outcome,
+            CompileOutcome::Compressed
+        );
+
+        let prose_en = "Could you please verify in `src/lib.rs` that `should_retry` only allows GET and HEAD, never allows POST, and uses 500ms backoff up to 30s? Thanks!";
+        assert!(!is_code_or_structured(prose_en));
+        assert_eq!(
+            compile_segment(prose_en).outcome,
+            CompileOutcome::Compressed
+        );
     }
 }

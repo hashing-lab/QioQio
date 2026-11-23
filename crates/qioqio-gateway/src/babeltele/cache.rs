@@ -297,7 +297,7 @@ mod tests {
         );
 
         let mut ctx_policy = ctx_v1.clone();
-        ctx_policy.policy_version = "bt-policy-v3";
+        ctx_policy.policy_version = "bt-policy-v99";
         assert!(
             cache
                 .get(&compute_cache_key(&content_hash, &ctx_policy))
