@@ -187,12 +187,16 @@ export function SegmentedControl<T extends string>({
   onChange,
   options,
   ariaLabel,
+  compact = false,
+  fullWidth = false,
   className,
 }: {
   value: T;
   onChange: (next: T) => void;
   options: Array<{ value: T; label: string; count?: number }>;
   ariaLabel?: string;
+  compact?: boolean;
+  fullWidth?: boolean;
   className?: string;
 }) {
   return (
@@ -200,7 +204,8 @@ export function SegmentedControl<T extends string>({
       role="tablist"
       aria-label={ariaLabel}
       className={cn(
-        "inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-zinc-300/60 bg-zinc-200/70 p-0.5 dark:border-white/[0.06] dark:bg-[#1B1E24]",
+        fullWidth ? "flex w-full" : "inline-flex flex-wrap",
+        "items-center gap-0.5 rounded-lg border border-zinc-300/60 bg-zinc-200/70 p-0.5 dark:border-white/[0.06] dark:bg-[#1B1E24]",
         className,
       )}
     >
@@ -214,7 +219,9 @@ export function SegmentedControl<T extends string>({
             aria-selected={active}
             onClick={() => onChange(opt.value)}
             className={cn(
-              "inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors duration-150",
+              "inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap transition-colors duration-150",
+              fullWidth && "flex-1",
+              compact ? "h-[24px] px-2 text-[11px]" : "h-[26px] px-2.5 text-[12px]",
               active
                 ? "bg-white text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,0.06)] dark:bg-[#272B33] dark:text-zinc-100 dark:shadow-none"
                 : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200",

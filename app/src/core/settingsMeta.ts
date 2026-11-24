@@ -40,10 +40,10 @@ export const SETTINGS_META: Record<string, SettingMetaEntry> = {
     key: "menubarIcon",
     label: "菜单栏图标",
     defaultDisplay: "true",
-    consumer: "config.json 偏好字段（Tauri 原生系统托盘尚未接线）",
-    effectTiming: "仅偏好 · 原生托盘未接线",
+    consumer: "Tauri 原生系统托盘 (NSStatusItem)",
+    effectTiming: "实时生效",
     restartRequired: false,
-    tone: "neutral",
+    tone: "ok",
   },
   httpsInspection: {
     key: "httpsInspection",

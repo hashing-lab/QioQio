@@ -76,7 +76,7 @@ function MenuBarExtra() {
   const n = networkStatus(s);
   const recent = s.requests.slice(0, 3);
   const row =
-    "flex h-[26px] w-full items-center gap-2 rounded-[5px] px-2 text-left text-[13px] hover:bg-accent hover:text-white";
+    "flex h-7 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-left text-[12.5px] text-zinc-800 transition-colors hover:bg-zinc-900/[0.06] dark:text-zinc-100 dark:hover:bg-white/[0.08]";
   const open = (fn?: () => void) => {
     s.setWindow("open");
     fn?.();
@@ -122,7 +122,7 @@ function MenuBarExtra() {
           <span className="min-w-0 flex-1 truncate">
             <AppCell r={r} />
           </span>
-          <span className="group-hover:[&_*]:text-white">
+          <span>
             <StatusCell r={r} />
           </span>
         </button>

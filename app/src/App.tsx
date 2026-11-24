@@ -25,6 +25,7 @@ import { Settings } from "@/pages/Settings";
 import { DesignNotes } from "@/pages/DesignNotes";
 import { cn } from "@/lib/cn";
 import { DEMO_MODE } from "@/lib/demo/demoMode";
+import { setTrayVisibleFromHost } from "@/lib/api/bridge";
 import type { Page } from "@/data/types";
 import {
   buildAppHash,
@@ -111,6 +112,11 @@ function currentSubTab(s: {
 export default function App() {
   const dark = useDarkMode();
   const windowState = useQio((s) => s.windowState);
+  const menubarIcon = useQio((s) => s.settings.menubarIcon);
+
+  React.useEffect(() => {
+    void setTrayVisibleFromHost(menubarIcon);
+  }, [menubarIcon]);
 
   // 数据源装配（00-ui-migration-map.md §1「tick 删除，改 SSE 驱动」）：
   // - 生产：SSE /api/events 增量驱动 + REST 拉取（store/serverSync.ts）；此处只剩 UI 时钟。

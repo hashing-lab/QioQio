@@ -6,6 +6,7 @@ import { SETTINGS_META, type SettingMetaEntry } from "@/core/settingsMeta";
 import { useQio } from "@/store/useQio";
 import { refreshRequests } from "@/store/serverSync";
 import { api } from "@/lib/api/client";
+import { setTrayVisibleFromHost } from "@/lib/api/bridge";
 import { bytes } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Chip, Segmented, Select, Switch } from "@/components/ui/controls";
@@ -194,12 +195,15 @@ export function Settings() {
           <Item
             label="菜单栏图标"
             meta={SETTINGS_META.menubarIcon}
-            desc="当前仅保存偏好状态，macOS 原生菜单栏托盘将在桌面壳后续版本接入"
+            desc="在 macOS 顶部菜单栏常驻显示 QioQio 图标，点击弹出快速状态与治理菜单"
           >
             <Switch
               checked={st.menubarIcon}
               disabled={offline}
-              onChange={(v) => applySetting("menubarIcon", { menubarIcon: v })}
+              onChange={(v) => {
+                applySetting("menubarIcon", { menubarIcon: v });
+                void setTrayVisibleFromHost(v);
+              }}
               label="菜单栏图标"
             />
           </Item>

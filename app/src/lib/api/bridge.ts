@@ -93,6 +93,66 @@ export async function fetchAppInfoFromHost(): Promise<HostAppInfo | null> {
   }
 }
 
+export async function showMainWindowFromHost(page?: string): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("show_main_window", { page: page ?? null });
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function hideMenubarPopoverFromHost(): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("hide_menubar_popover");
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function resizeMenubarPopoverFromHost(height: number): Promise<void> {
+  if (!hasTauriRuntime() || !Number.isFinite(height)) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("resize_menubar_popover", { height });
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function setTrayVisibleFromHost(visible: boolean): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("set_tray_visible", { visible });
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function updateTrayTooltipFromHost(tooltip: string): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("update_tray_tooltip", { tooltip });
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function quitAppFromHost(): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("quit_app");
+  } catch {
+    /* ignore */
+  }
+}
+
 export function controlOrigin(): string {
   const b = getBridge();
   if (b.baseUrl) return b.baseUrl.replace(/\/$/, "");

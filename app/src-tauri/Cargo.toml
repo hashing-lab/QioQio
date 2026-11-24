@@ -18,7 +18,7 @@ qioqio-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log = "0.4"
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-log = "2"
 
 [lints]

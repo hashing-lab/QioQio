@@ -7,11 +7,13 @@
 //!   `closeBehavior` 决定。settings 的权威写入方是 daemon Control API
 //!   （PATCH /api/settings，router/stage7.py SettingsStore），本壳只读该文件，
 //!   文件缺失/损坏/字段非法时一律回退 `hide`（关窗永不误杀任何服务）。
-//! - Dock 点击（Reopen）恢复窗口；原生菜单栏常驻图标属 UI 设计后续项，
-//!   本轮不擅自引入 native tray。
+//! - Dock 点击（Reopen）恢复窗口；macOS 原生菜单栏常驻图标（`NSStatusItem` / `TrayIcon`）
+//!   点击弹出状态与快捷治理弹窗（`menubar` 独立 WebView），右键提供极简系统菜单；
+//!   关闭窗口默认隐藏至菜单栏（Daemon 保持独立运行）。
 //!
-//! 原生桥接只暴露必要 API（阶段 8 A 节）：`app_info`、`close_behavior`、
-//! `hide_main_window`、`quit_app`。`quit_app` 仅退出 UI 进程。
+//! 原生桥接暴露：`app_info`、`refresh_bridge`、`close_behavior`、`hide_main_window`、
+//! `show_main_window`、`hide_menubar_popover`、`resize_menubar_popover`、
+//! `set_tray_visible`、`update_tray_tooltip`、`quit_app`。`quit_app` 仅退出 UI 进程。
 //!
 //! Control API 认证桥（00-port-map.md §4 方案 2 / KNOWN-LIMITATIONS #26）：
 //! 宿主进程读取 0600 的 capability token（`state/control-api-token`）与
@@ -23,6 +25,8 @@
 
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Manager, RunEvent, WindowEvent};
 
 /// 与 daemon `settings.json` 的 `closeBehavior` 对齐（hide|quit）。
@@ -35,10 +39,18 @@ pub enum CloseBehavior {
 }
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
+pub const MENUBAR_WINDOW_LABEL: &str = "menubar";
+pub const TRAY_ID: &str = "qioqio-tray";
 pub const MACOS_TRAFFIC_LIGHT_X: f64 = 18.0;
 pub const MACOS_TRAFFIC_LIGHT_Y: f64 = 20.0;
 pub const DEFAULT_WINDOW_WIDTH: f64 = 1040.0;
 pub const DEFAULT_WINDOW_HEIGHT: f64 = 680.0;
+pub const MENUBAR_POPOVER_WIDTH: f64 = 324.0;
+pub const MENUBAR_POPOVER_DEFAULT_HEIGHT: f64 = 276.0;
+pub const MENUBAR_BLUR_DEBOUNCE_MS: u64 = 220;
+
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/tray-template.png");
+static LAST_MENUBAR_BLUR_MS: AtomicU64 = AtomicU64::new(0);
 
 /// 解析 QioQio 数据根目录（与 `crates/qioqio-daemon/src/paths.rs::Paths::resolve` 严格一致）：
 /// `QIOQIO_HOME` > `QIOQIO_APP_SUPPORT` > `$HOME/Library/Application Support/QioQio`。
@@ -251,6 +263,59 @@ pub fn load_close_behavior_from(path: &std::path::Path) -> CloseBehavior {
     parse_close_behavior(value.get("closeBehavior").and_then(|v| v.as_str()))
 }
 
+/// 解析 `menubarIcon` 开关；缺失或非布尔时默认开启（true）。
+pub fn parse_menubar_icon_enabled(raw: Option<bool>) -> bool {
+    raw.unwrap_or(true)
+}
+
+/// 从 settings.json 读取是否显示菜单栏图标；默认 true。
+pub fn load_menubar_icon_enabled() -> bool {
+    load_menubar_icon_enabled_from(&settings_file())
+}
+
+pub fn load_menubar_icon_enabled_from(path: &std::path::Path) -> bool {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return true,
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(_) => return true,
+    };
+    parse_menubar_icon_enabled(value.get("menubarIcon").and_then(|v| v.as_bool()))
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn should_suppress_reopen_after_blur(now_ms: u64, last_blur_ms: u64) -> bool {
+    last_blur_ms > 0 && now_ms.saturating_sub(last_blur_ms) < MENUBAR_BLUR_DEBOUNCE_MS
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_popover_position(
+    tray_x: f64,
+    tray_y: f64,
+    tray_w: f64,
+    tray_h: f64,
+    pop_w: f64,
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+) -> (f64, f64) {
+    let margin = 8.0;
+    let min_x = mon_x + margin;
+    let max_x = (mon_x + mon_w - pop_w - margin).max(min_x);
+    let centered_x = tray_x + (tray_w / 2.0) - (pop_w / 2.0);
+    let x = centered_x.clamp(min_x, max_x);
+    let y = (tray_y + tray_h + 2.0).max(mon_y);
+    (x.round(), y.round())
+}
+
 /// 展示用的应用信息：暴露构建 SHA、API 代次与运行态桥接信息。
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -400,6 +465,90 @@ fn close_behavior() -> &'static str {
     }
 }
 
+fn is_safe_page_hash(page: &str) -> bool {
+    !page.is_empty()
+        && page.len() <= 64
+        && page
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '/')
+}
+
+fn show_main_window_internal(app: &tauri::AppHandle, page: Option<&str>) -> Result<(), String> {
+    if let Some(menubar) = app.get_webview_window(MENUBAR_WINDOW_LABEL) {
+        let _ = menubar.hide();
+    }
+    let window = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or_else(|| format!("window {MAIN_WINDOW_LABEL} not found"))?;
+    let _ = window.unminimize();
+    window.show().map_err(|e| e.to_string())?;
+    let _ = window.set_focus();
+    if let Some(target_page) = page.map(str::trim).filter(|p| is_safe_page_hash(p)) {
+        let hash = serde_json::to_string(&format!("#{target_page}")).map_err(|e| e.to_string())?;
+        let _ = window.eval(format!("window.location.hash = {hash};"));
+    }
+    Ok(())
+}
+
+fn toggle_menubar_popover(app: &tauri::AppHandle, rect: tauri::Rect) {
+    let Some(window) = app.get_webview_window(MENUBAR_WINDOW_LABEL) else {
+        return;
+    };
+    if window.is_visible().unwrap_or(false) {
+        let _ = window.hide();
+        return;
+    }
+    let now_ms = now_epoch_ms();
+    let last_blur_ms = LAST_MENUBAR_BLUR_MS.load(Ordering::Relaxed);
+    if should_suppress_reopen_after_blur(now_ms, last_blur_ms) {
+        return;
+    }
+
+    let monitors = app.available_monitors().unwrap_or_default();
+    let matched_monitor = monitors
+        .into_iter()
+        .find(|m| {
+            let sf = m.scale_factor();
+            let mp = m.position().to_logical::<f64>(sf);
+            let ms = m.size().to_logical::<f64>(sf);
+            let tp = rect.position.to_logical::<f64>(sf);
+            let ts = rect.size.to_logical::<f64>(sf);
+            let cx = tp.x + ts.width / 2.0;
+            let cy = tp.y + ts.height / 2.0;
+            cx >= mp.x && cx <= mp.x + ms.width && cy >= mp.y && cy <= mp.y + ms.height + 64.0
+        })
+        .or_else(|| app.primary_monitor().ok().flatten());
+
+    let scale = matched_monitor
+        .as_ref()
+        .map(|m| m.scale_factor())
+        .unwrap_or_else(|| window.scale_factor().unwrap_or(2.0));
+    let tray_pos = rect.position.to_logical::<f64>(scale);
+    let tray_size = rect.size.to_logical::<f64>(scale);
+    let (mon_x, mon_y, mon_w) = matched_monitor
+        .as_ref()
+        .map(|m| {
+            let mp = m.position().to_logical::<f64>(scale);
+            let ms = m.size().to_logical::<f64>(scale);
+            (mp.x, mp.y, ms.width)
+        })
+        .unwrap_or((0.0, 0.0, 1440.0));
+
+    let (px, py) = compute_popover_position(
+        tray_pos.x,
+        tray_pos.y,
+        tray_size.width,
+        tray_size.height,
+        MENUBAR_POPOVER_WIDTH,
+        mon_x,
+        mon_y,
+        mon_w,
+    );
+    let _ = window.set_position(tauri::LogicalPosition::new(px, py));
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 /// 「退出到菜单栏」：仅隐藏窗口，daemon 不受影响。
 #[tauri::command]
 fn hide_main_window(app: tauri::AppHandle) -> Result<(), String> {
@@ -407,6 +556,55 @@ fn hide_main_window(app: tauri::AppHandle) -> Result<(), String> {
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or_else(|| format!("window {MAIN_WINDOW_LABEL} not found"))?;
     window.hide().map_err(|e| e.to_string())
+}
+
+/// 显示并聚焦主窗口，可选跳转到指定页面 Hash（如 `settings` / `diagnostics`）。
+#[tauri::command]
+fn show_main_window(app: tauri::AppHandle, page: Option<String>) -> Result<(), String> {
+    show_main_window_internal(&app, page.as_deref())
+}
+
+#[tauri::command]
+fn hide_menubar_popover(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(MENUBAR_WINDOW_LABEL) {
+        window.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn resize_menubar_popover(app: tauri::AppHandle, height: f64) -> Result<(), String> {
+    if !height.is_finite() {
+        return Err("invalid popover height".to_string());
+    }
+    let clamped = height.clamp(180.0, 560.0).ceil();
+    let window = app
+        .get_webview_window(MENUBAR_WINDOW_LABEL)
+        .ok_or_else(|| format!("window {MENUBAR_WINDOW_LABEL} not found"))?;
+    window
+        .set_size(tauri::LogicalSize::new(MENUBAR_POPOVER_WIDTH, clamped))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_tray_visible(app: tauri::AppHandle, visible: bool) -> Result<(), String> {
+    if !visible
+        && let Some(window) = app.get_webview_window(MENUBAR_WINDOW_LABEL)
+    {
+        let _ = window.hide();
+    }
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        tray.set_visible(visible).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn update_tray_tooltip(app: tauri::AppHandle, tooltip: String) -> Result<(), String> {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        tray.set_tooltip(Some(tooltip)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// 退出 UI 进程。daemon 由 launchd 继续托管，绝不经此停止 daemon；
@@ -425,6 +623,11 @@ pub fn run() {
             e2e_report,
             close_behavior,
             hide_main_window,
+            show_main_window,
+            hide_menubar_popover,
+            resize_menubar_popover,
+            set_tray_visible,
+            update_tray_tooltip,
             quit_app
         ])
         .setup(|app| {
@@ -438,7 +641,7 @@ pub fn run() {
             // 主窗口在 Rust 侧创建（tauri.conf.json 的 windows 为空数组），
             // 以便携带 initialization_script 注入认证桥（KNOWN-LIMITATIONS #26）。
             let script = bridge_init_script();
-            let builder = tauri::WebviewWindowBuilder::new(
+            let main_builder = tauri::WebviewWindowBuilder::new(
                 app.handle(),
                 MAIN_WINDOW_LABEL,
                 tauri::WebviewUrl::App("index.html".into()),
@@ -448,16 +651,78 @@ pub fn run() {
             .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
             .min_inner_size(700.0, 480.0)
             .resizable(true)
-            .initialization_script(script);
+            .initialization_script(script.clone());
             #[cfg(target_os = "macos")]
-            let builder = builder
+            let main_builder = main_builder
                 .title_bar_style(tauri::TitleBarStyle::Overlay)
                 .hidden_title(true)
                 .traffic_light_position(tauri::LogicalPosition::new(
                     MACOS_TRAFFIC_LIGHT_X,
                     MACOS_TRAFFIC_LIGHT_Y,
                 ));
-            builder.build()?;
+            main_builder.build()?;
+
+            // 预创建 macOS 原生菜单栏常驻 Popover 窗口（隐藏，点击托盘图标定位显示）。
+            let popover_builder = tauri::WebviewWindowBuilder::new(
+                app.handle(),
+                MENUBAR_WINDOW_LABEL,
+                tauri::WebviewUrl::App("index.html?window=menubar".into()),
+            )
+            .title("QioQio Menu Bar")
+            .decorations(false)
+            .resizable(false)
+            .skip_taskbar(true)
+            .always_on_top(true)
+            .visible(false)
+            .inner_size(MENUBAR_POPOVER_WIDTH, MENUBAR_POPOVER_DEFAULT_HEIGHT)
+            .initialization_script(script);
+            #[cfg(target_os = "macos")]
+            let popover_builder = popover_builder.transparent(true).shadow(false);
+            popover_builder.build()?;
+
+            let tray_menu = tauri::menu::MenuBuilder::new(app)
+                .text("open", "打开 QioQio")
+                .text("settings", "偏好设置...")
+                .separator()
+                .text("quit", "退出 QioQio")
+                .build()?;
+
+            let tray_icon = tauri::image::Image::from_bytes(TRAY_ICON_PNG)?;
+            let tray = tauri::tray::TrayIconBuilder::with_id(TRAY_ID)
+                .icon(tray_icon)
+                .icon_as_template(true)
+                .tooltip("QioQio")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "open" => {
+                        let _ = show_main_window_internal(app, Some("home"));
+                    }
+                    "settings" => {
+                        let _ = show_main_window_internal(app, Some("settings"));
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        rect,
+                        ..
+                    } = event
+                    {
+                        toggle_menubar_popover(tray.app_handle(), rect);
+                    }
+                })
+                .build(app)?;
+
+            if !load_menubar_icon_enabled() {
+                let _ = tray.set_visible(false);
+            }
+
             spawn_gui_automation_loop(app.handle().clone());
             Ok(())
         })
@@ -476,6 +741,29 @@ pub fn run() {
                     if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) {
                         let _ = window.hide();
                     }
+                }
+            }
+            // Popover 窗口失焦或关闭请求 → 隐藏并记录失焦时刻，避免再次点击托盘按钮立即重开。
+            RunEvent::WindowEvent {
+                label,
+                event: WindowEvent::Focused(false),
+                ..
+            } if label == MENUBAR_WINDOW_LABEL => {
+                if let Some(window) = app_handle.get_webview_window(MENUBAR_WINDOW_LABEL)
+                    && window.is_visible().unwrap_or(false)
+                {
+                    LAST_MENUBAR_BLUR_MS.store(now_epoch_ms(), Ordering::Relaxed);
+                    let _ = window.hide();
+                }
+            }
+            RunEvent::WindowEvent {
+                label,
+                event: WindowEvent::CloseRequested { api, .. },
+                ..
+            } if label == MENUBAR_WINDOW_LABEL => {
+                api.prevent_close();
+                if let Some(window) = app_handle.get_webview_window(MENUBAR_WINDOW_LABEL) {
+                    let _ = window.hide();
                 }
             }
             // macOS Dock 图标点击：窗口已全部隐藏/关闭时恢复主窗口。
@@ -660,5 +948,49 @@ mod tests {
         let win_script = bridge_script_for_platform(18082, "tok", "windows", false);
         assert!(win_script.contains(r#"platform: "windows""#));
         assert!(win_script.contains("overlayTitlebar: false"));
+    }
+
+    #[test]
+    fn tray_template_png_decodes_cleanly() {
+        let img = tauri::image::Image::from_bytes(TRAY_ICON_PNG).expect("valid tray template png");
+        assert_eq!(img.width(), 88);
+        assert_eq!(img.height(), 88);
+    }
+
+    #[test]
+    fn menubar_icon_setting_defaults_true_and_respects_false() {
+        assert!(parse_menubar_icon_enabled(None));
+        assert!(parse_menubar_icon_enabled(Some(true)));
+        assert!(!parse_menubar_icon_enabled(Some(false)));
+        assert!(load_menubar_icon_enabled_from(&tmp_file(
+            "mb-missing.json",
+            None
+        )));
+        assert!(!load_menubar_icon_enabled_from(&tmp_file(
+            "mb-false.json",
+            Some(r#"{"menubarIcon":false}"#)
+        )));
+    }
+
+    #[test]
+    fn compute_popover_position_centers_and_clamps_within_monitor() {
+        let (x, y) = compute_popover_position(1200.0, 0.0, 28.0, 24.0, 324.0, 0.0, 0.0, 1440.0);
+        assert_eq!(x, 1052.0);
+        assert_eq!(y, 26.0);
+
+        let (clamped_right, _) =
+            compute_popover_position(1410.0, 0.0, 28.0, 24.0, 324.0, 0.0, 0.0, 1440.0);
+        assert_eq!(clamped_right, 1108.0);
+
+        let (clamped_left, _) =
+            compute_popover_position(4.0, 0.0, 28.0, 24.0, 324.0, 0.0, 0.0, 1440.0);
+        assert_eq!(clamped_left, 8.0);
+    }
+
+    #[test]
+    fn blur_debounce_suppresses_immediate_tray_reopen() {
+        assert!(!should_suppress_reopen_after_blur(1000, 0));
+        assert!(should_suppress_reopen_after_blur(1100, 1000));
+        assert!(!should_suppress_reopen_after_blur(1300, 1000));
     }
 }
