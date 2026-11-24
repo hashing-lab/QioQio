@@ -47,15 +47,14 @@ pub struct SettingsDocument {
     /// 仅收紧方向；默认 30 → 历史默认 10s）。gateway config 是启动快照，
     /// PATCH 后**下次 daemon 启动生效**（无热重载）。
     pub timeout: u32,
-    /// 重试次数（**保留字段**：全仓无运行时消费者——PATCH 接受并持久化、
-    /// GET 回显，不影响任何行为；真实落点拆分至 t-settings-limits）。
+    /// 预发送阶段上游 TCP 建连瞬断/超时的重试次数（Stage 11.6 已接线，范围
+    /// `0..=5`，下次 daemon 启动生效；绝不重试已发送请求体或响应状态码）。
     pub retries: u32,
-    /// 并发上限（**保留字段**：同 retries，无运行时消费者；落点
-    /// t-settings-limits）。
+    /// 网关在途并发请求上限（Stage 11.6 已接线为前端并发信号量，范围
+    /// `1..=512`，下次 daemon 启动生效）。
     pub concurrency: u32,
-    /// telemetry 偏好（2026-11-23 与行为对齐：接受任意布尔并持久化/回显
-    /// ——UI 有真实开关（冻结面），但 daemon **无任何遥测出口**，值不影响
-    /// 任何行为；并非「恒 false」，也不做 400 拒绝）。
+    /// telemetry 偏好（本地只读偏好：daemon **无任何外发遥测出口**，接受
+    /// 任意布尔并持久化/回显）。
     pub telemetry: bool,
     /// HTTPS 检查（MITM）意图。
     pub https_inspection: bool,
@@ -78,7 +77,7 @@ fn default_ingress() -> Vec<IngressState> {
             mode: IngressMode::SystemProxy,
             enabled: false,
             active: false,
-            detail: Some("system proxy takeover is not implemented in this daemon stage".into()),
+            detail: None,
         },
         IngressState {
             mode: IngressMode::CliWrapper,

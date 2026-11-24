@@ -17,9 +17,11 @@
 //! mitmdump、不改真实系统代理；自动化测试只用 `--ephemeral-ports
 //! --insecure-test-keychain` + 隔离 `QIOQIO_HOME`。
 
+pub mod adapters;
 pub mod agents;
 pub mod attribution;
 pub mod ca;
+pub mod capabilities;
 pub mod config;
 pub mod control;
 pub mod error;

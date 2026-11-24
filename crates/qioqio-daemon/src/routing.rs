@@ -476,8 +476,7 @@ impl RoutingStore {
             }
             let next_store = OrderedRuleStore::from_document(&doc)
                 .map_err(|e| GroupDeleteError::Storage(e.to_string()))?;
-            write_json(rules_path, &next_store.to_document())
-                .map_err(GroupDeleteError::Storage)?;
+            write_json(rules_path, &next_store.to_document()).map_err(GroupDeleteError::Storage)?;
             plane.update_rules(next_store);
         }
 
@@ -700,14 +699,8 @@ impl RoutingStore {
     ) -> RoutingExplanation {
         let eval_now = input.simulated_now_secs.unwrap_or(now_secs);
         let snapshot = self.freeze_snapshot();
-        let resolved_session = resolve_session_key(
-            input.session_id.as_deref(),
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let resolved_session =
+            resolve_session_key(input.session_id.as_deref(), None, None, None, None, None);
         let req = RoutingRequestContext {
             session_id: resolved_session.key,
             session_key_source: resolved_session.source,
@@ -766,7 +759,8 @@ impl RoutingStore {
             .iter()
             .position(|c| {
                 c.provider_id == exp.selected_provider
-                    && (exp.selected_account_id.is_none() || c.account_id == exp.selected_account_id)
+                    && (exp.selected_account_id.is_none()
+                        || c.account_id == exp.selected_account_id)
             })
             .unwrap_or(0);
         let mut attempt_order = Vec::with_capacity(exp.ranked_candidates.len());
@@ -934,10 +928,10 @@ impl RoutingStore {
                     AffinityMode::Auto | AffinityMode::Session | AffinityMode::Strict
                 ) && let Some(ref sid) = req.session_id
                 {
-                    guard
-                        .state
-                        .session_affinity
-                        .insert(sid.clone(), (input.group_id.clone(), rc.candidate_id.clone()));
+                    guard.state.session_affinity.insert(
+                        sid.clone(),
+                        (input.group_id.clone(), rc.candidate_id.clone()),
+                    );
                 }
                 exp.selected_provider = Some(pid.clone());
                 exp.selected_model = rc.model_id.clone().or_else(|| group.default_model.clone());
@@ -1139,11 +1133,17 @@ impl RoutingStore {
             .unwrap_or("gpt-4o-mini");
 
         let prompt = build_classifier_input_summary(intent_cfg, req);
-        let (url, headers, body_bytes) =
-            build_classifier_http_payload(meta.protocol, &meta.base_url, &secret, clf_model, &prompt);
+        let (url, headers, body_bytes) = build_classifier_http_payload(
+            meta.protocol,
+            &meta.base_url,
+            &secret,
+            clf_model,
+            &prompt,
+        );
         let timeout = Duration::from_millis(intent_cfg.timeout_ms.clamp(100, 15_000));
         let started = Instant::now();
-        let resp = http_request_bytes(Method::POST, &url, &headers, Some(body_bytes), timeout).await;
+        let resp =
+            http_request_bytes(Method::POST, &url, &headers, Some(body_bytes), timeout).await;
         let elapsed_ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
 
         match resp {
@@ -1455,9 +1455,14 @@ pub fn patch_rule(
         }
         write_json(rules_path, &next.to_document())?;
         plane.update_rules(next);
-        return Ok(list_canonical_rules(plane).into_iter().find(|r| r.id == "default"));
+        return Ok(list_canonical_rules(plane)
+            .into_iter()
+            .find(|r| r.id == "default"));
     }
-    let updated = match next.update_rule(rule_id, patch, now_ms).map_err(|e| e.to_string())? {
+    let updated = match next
+        .update_rule(rule_id, patch, now_ms)
+        .map_err(|e| e.to_string())?
+    {
         RuleUpdate::Updated(r) => Some(r.to_contract()),
         RuleUpdate::Deleted(_) => None,
         RuleUpdate::NotFound => return Ok(None),
@@ -1489,11 +1494,7 @@ fn strategy_to_action_compat(strategy: &Strategy) -> Result<RuleAction, String> 
 ///
 /// # Errors
 /// 保留 default 规则拒绝删除或写盘失败。
-pub fn delete_rule(
-    rule_id: &str,
-    plane: &PolicyPlane,
-    rules_path: &Path,
-) -> Result<bool, String> {
+pub fn delete_rule(rule_id: &str, plane: &PolicyPlane, rules_path: &Path) -> Result<bool, String> {
     if rule_id == "default" {
         return Err("default rule cannot be deleted".into());
     }
@@ -1597,10 +1598,8 @@ mod tests {
 
     #[tokio::test]
     async fn explain_isolates_frozen_snapshot_and_handles_missing_classifier_safely() {
-        let dir = std::env::temp_dir().join(format!(
-            "qioqio-routing-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("qioqio-routing-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut reg = ProviderRegistry::empty();
         reg.upsert(ProviderMeta {
@@ -1707,10 +1706,8 @@ mod tests {
 
     #[tokio::test]
     async fn stage05_clear_sessions_and_simulate_failover_half_open_recovery() {
-        let dir = std::env::temp_dir().join(format!(
-            "qioqio-stage05-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("qioqio-stage05-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut reg = ProviderRegistry::empty();
         reg.upsert(ProviderMeta {

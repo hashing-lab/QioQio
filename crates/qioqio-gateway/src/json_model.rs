@@ -163,7 +163,8 @@ impl StreamingModelScanner {
     #[must_use]
     pub fn finish(self) -> ScanResult {
         ScanResult {
-            is_json_object: matches!(self.state, ScanState::Done) && self.open_brace_offset.is_some(),
+            is_json_object: matches!(self.state, ScanState::Done)
+                && self.open_brace_offset.is_some(),
             open_brace_offset: self.open_brace_offset,
             has_fields: self.has_fields,
             model_span: self.model_span,
@@ -282,9 +283,7 @@ impl StreamingModelScanner {
                     *escape = true;
                     push_bounded(buf, b, MAX_MODEL_BYTES, too_long);
                 } else if b == b'"' {
-                    if !*too_long
-                        && let Some(value) = decode_json_string_content(buf)
-                    {
+                    if !*too_long && let Some(value) = decode_json_string_content(buf) {
                         self.model_span = Some(ModelSpan {
                             value_start: *start,
                             value_end: pos + 1,
@@ -423,8 +422,8 @@ mod tests {
         assert!(scan.is_json_object);
         assert_eq!(scan.original_model(), Some("claude-sonnet-4"));
 
-        let rewritten = rewrite_model_bytes(&Bytes::from_static(raw), &scan, "mock-strong")
-            .expect("rewritten");
+        let rewritten =
+            rewrite_model_bytes(&Bytes::from_static(raw), &scan, "mock-strong").expect("rewritten");
         let parsed: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
         assert_eq!(parsed["model"], "mock-strong");
         assert_eq!(parsed["messages"][0]["model"], "nested-model");
@@ -488,7 +487,9 @@ mod tests {
     #[test]
     fn handles_large_2mib_payload_without_dom() {
         let big_text = "a".repeat(2 * 1024 * 1024);
-        let raw = format!(r#"{{"messages":[{{"role":"user","content":"{big_text}"}}],"model":"claude-opus"}}"#);
+        let raw = format!(
+            r#"{{"messages":[{{"role":"user","content":"{big_text}"}}],"model":"claude-opus"}}"#
+        );
         let bytes = Bytes::from(raw);
         let scan = scan_bytes(&bytes);
         assert!(scan.is_json_object);

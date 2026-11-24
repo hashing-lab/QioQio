@@ -1,18 +1,14 @@
 import * as React from "react";
-import { Download, Plus, Power, RotateCcw, ShieldCheck, Trash2 } from "lucide-react";
-import type {
-  BabelTeleCompressionBackend,
-  ExternalMcpServerConfig,
-  PluginManifest,
-  PluginValidationResult,
-  StorageStats,
-} from "@/lib/api/schema";
+import { AlertTriangle, ArrowRight, Download, Power, RotateCcw } from "lucide-react";
+import type { BabelTeleCompressionBackend, StorageStats } from "@/lib/api/schema";
+import { LEGACY_DEFAULT_SETTINGS } from "@/lib/api/adapters";
+import { SETTINGS_META, type SettingMetaEntry } from "@/core/settingsMeta";
 import { useQio } from "@/store/useQio";
+import { refreshRequests } from "@/store/serverSync";
 import { api } from "@/lib/api/client";
 import { bytes } from "@/lib/format";
 import { Button } from "@/components/ui/button";
-import { Chip, Input, Segmented, Select, Switch } from "@/components/ui/controls";
-import { Sheet } from "@/components/ui/dialog";
+import { Chip, Segmented, Select, Switch } from "@/components/ui/controls";
 import { DisclosureSection } from "@/components/ui/Primitives";
 import { StatusIndicator } from "@/components/ui/StatusIndicator";
 
@@ -39,17 +35,27 @@ function Group({
 function Item({
   label,
   desc,
+  meta,
   children,
 }: {
   label: string;
   desc?: string;
+  meta?: SettingMetaEntry;
   children: React.ReactNode;
 }) {
   return (
     <div className="flex min-h-[46px] items-center gap-4 px-4 py-2.5">
       <div className="min-w-0 flex-1">
-        <div className="text-[13px] font-medium text-fg">{label}</div>
-        {desc && <div className="mt-0.5 text-[11.5px] leading-snug text-fg-3">{desc}</div>}
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[13px] font-medium text-fg">{label}</span>
+          {meta && <Chip tone={meta.tone}>{meta.effectTiming}</Chip>}
+        </div>
+        {(desc || meta?.consumer) && (
+          <div className="mt-0.5 text-[11.5px] leading-snug text-fg-3">
+            {desc}
+            {meta ? `${desc ? " · " : ""}消费者：${meta.consumer}` : ""}
+          </div>
+        )}
       </div>
       <div className="shrink-0">{children}</div>
     </div>
@@ -59,19 +65,41 @@ function Item({
 export function Settings() {
   const s = useQio();
   const st = s.settings;
-  const up = s.updateSettings;
+  const offline = s.connection !== "open";
   const [experimentalOpen, setExperimentalOpen] = React.useState(false);
-  const [installPluginOpen, setInstallPluginOpen] = React.useState(false);
-  const [mcpName, setMcpName] = React.useState("");
-  const [mcpTransport, setMcpTransport] = React.useState<"stdio" | "sse" | "streamable_http">("stdio");
-  const [mcpCmd, setMcpCmd] = React.useState("");
-  const [mcpEnvKeys, setMcpEnvKeys] = React.useState("");
+  const [restartDirtyLabels, setRestartDirtyLabels] = React.useState<string[]>([]);
+
+  const applySetting = (key: keyof typeof SETTINGS_META, patch: Partial<typeof st>) => {
+    const meta = SETTINGS_META[key];
+    if (meta?.restartRequired) {
+      setRestartDirtyLabels((prev) => (prev.includes(meta.label) ? prev : [...prev, meta.label]));
+    }
+    s.updateSettings(patch);
+  };
+
+  const restoreDefaults = () => {
+    if (!window.confirm("确认将常规、日志、脱敏与网关连接设置恢复为默认值？不会删除规则或 Provider。")) {
+      return;
+    }
+    s.updateSettings({ ...LEGACY_DEFAULT_SETTINGS });
+    setRestartDirtyLabels(["HTTPS MITM 解析", "保存请求正文", "开发模式（保留所有字段）", "网关参数"]);
+    s.toast({
+      tone: "ok",
+      title: "已恢复默认偏好设置",
+      detail: "已保存至 config.json，部分字段将在重启 qioqio-daemon 后完全生效",
+    });
+  };
 
   const exportConfig = () => {
     const data = {
-      version: 1,
+      version: 2,
+      exportedAt: new Date().toISOString(),
       settings: st,
       rules: s.rules,
+      routingGroups: s.routingGroups,
+      intentConfig: s.intentConfig,
+      middlewares: s.middlewares,
+      hooks: s.hooks,
       endpoints: s.endpoints,
       bypass: s.bypass,
       providers: s.providers.map(({ id, name, baseUrl, protocol }) => ({
@@ -80,6 +108,8 @@ export function Settings() {
         baseUrl,
         protocol,
       })),
+      externalMcpServers: s.externalMcpServers,
+      capabilitiesGovernance: s.capabilities.governance,
     };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
@@ -87,22 +117,52 @@ export function Settings() {
     a.download = "qioqio-config.json";
     a.click();
     URL.revokeObjectURL(a.href);
-    s.toast({ tone: "ok", title: "已导出配置", detail: "qioqio-config.json · 不包含任何 API Key" });
+    s.toast({ tone: "ok", title: "已导出配置快照", detail: "qioqio-config.json · 零 API Key / 零密钥" });
   };
 
   return (
     <div className="thin-scroll h-full overflow-y-auto px-5 py-5">
-      <div className="mx-auto flex max-w-[700px] flex-col gap-6 pb-8">
+      <div className="mx-auto flex max-w-[740px] flex-col gap-6 pb-8">
+        {offline && (
+          <div className="flex items-center gap-2 rounded-xl border border-warn/30 bg-warn-soft px-4 py-2.5 text-[12px] text-fg">
+            <AlertTriangle className="size-4 shrink-0 text-warn" />
+            <span>
+              qioqio-daemon 当前未连接：需要写入 `config.json` 或操纵磁盘存储的设置已禁用。
+            </span>
+          </div>
+        )}
+
+        {restartDirtyLabels.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warn/30 bg-warn-soft px-4 py-2.5 text-[12px] text-fg">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+              <div>
+                <div className="font-medium">以下设置已保存到 config.json，需重启 qioqio-daemon 后生效</div>
+                <div className="text-[11px] text-fg-2">{restartDirtyLabels.join("、")}</div>
+              </div>
+            </div>
+            <Button size="xs" variant="ghost" onClick={() => setRestartDirtyLabels([])}>
+              知道了
+            </Button>
+          </div>
+        )}
+
         <Group title="常规与外观">
-          <Item label="登录时启动" desc="登录 macOS 时由 launchd 启动 qioqiod 后台服务">
+          <Item
+            label="登录时启动"
+            meta={SETTINGS_META.launchAtLogin}
+            desc="写入持久化开关；由外部 launchd plist 控制随登录拉起 qioqiod"
+          >
             <Switch
               checked={st.launchAtLogin}
-              onChange={(v) => up({ launchAtLogin: v })}
+              disabled={offline}
+              onChange={(v) => applySetting("launchAtLogin", { launchAtLogin: v })}
               label="登录时启动"
             />
           </Item>
           <Item
             label="关闭窗口时"
+            meta={SETTINGS_META.closeBehavior}
             desc={
               st.closeBehavior === "hide"
                 ? "仅隐藏窗口，Gateway 与后台服务继续运行"
@@ -111,7 +171,8 @@ export function Settings() {
           >
             <Select
               value={st.closeBehavior}
-              onChange={(v) => up({ closeBehavior: v as "hide" | "quit" })}
+              disabled={offline}
+              onChange={(v) => applySetting("closeBehavior", { closeBehavior: v as "hide" | "quit" })}
               options={[
                 { value: "hide", label: "保持后台运行" },
                 { value: "quit", label: "退出应用窗口" },
@@ -119,10 +180,10 @@ export function Settings() {
               className="w-[155px]"
             />
           </Item>
-          <Item label="主题外观">
+          <Item label="主题外观" meta={SETTINGS_META.appearance}>
             <Segmented
               value={st.appearance}
-              onChange={(v) => up({ appearance: v })}
+              onChange={(v) => applySetting("appearance", { appearance: v })}
               options={[
                 { value: "system", label: "跟随系统" },
                 { value: "light", label: "浅色" },
@@ -130,17 +191,27 @@ export function Settings() {
               ]}
             />
           </Item>
-          <Item label="菜单栏图标" desc="在系统状态栏显示快捷控制入口">
+          <Item
+            label="菜单栏图标"
+            meta={SETTINGS_META.menubarIcon}
+            desc="当前仅保存偏好状态，macOS 原生菜单栏托盘将在桌面壳后续版本接入"
+          >
             <Switch
               checked={st.menubarIcon}
-              onChange={(v) => up({ menubarIcon: v })}
+              disabled={offline}
+              onChange={(v) => applySetting("menubarIcon", { menubarIcon: v })}
               label="菜单栏图标"
             />
           </Item>
-          <Item label="HTTPS MITM 解析" desc="仅针对已登记且允许解析的 LLM Endpoint，需先在系统信任本地 CA">
+          <Item
+            label="HTTPS MITM 解析"
+            meta={SETTINGS_META.httpsInspection}
+            desc="仅针对已登记且允许解析的 LLM Endpoint，需先在系统信任本地 CA"
+          >
             <Switch
               checked={st.httpsInspection}
-              onChange={(v) => up({ httpsInspection: v })}
+              disabled={offline}
+              onChange={(v) => applySetting("httpsInspection", { httpsInspection: v })}
               label="HTTPS 解析"
             />
           </Item>
@@ -152,30 +223,45 @@ export function Settings() {
         >
           <Item
             label="保存请求正文"
-            desc="默认每侧截断 64KiB；关闭后仅保留元数据，不写正文。"
+            meta={SETTINGS_META.storeBodies}
+            desc="默认每侧截断 64KiB；关闭后仅保留元数据，不写正文"
           >
             <Switch
               checked={st.storeBodies}
-              onChange={(v) => up({ storeBodies: v })}
+              disabled={offline}
+              onChange={(v) => applySetting("storeBodies", { storeBodies: v })}
               label="保存请求正文"
             />
           </Item>
           <Item
             label="开发模式（保留所有字段）"
-            desc="正文不截断，并记录请求头、上游改写头、响应头与完整 URL；重启 daemon 生效。"
+            meta={SETTINGS_META.devMode}
+            desc="正文不截断，并记录请求头、上游改写头、响应头与完整 URL"
           >
-            <Switch checked={st.devMode} onChange={(v) => up({ devMode: v })} label="开发模式" />
+            <Switch
+              checked={st.devMode}
+              disabled={offline}
+              onChange={(v) => applySetting("devMode", { devMode: v })}
+              label="开发模式"
+            />
           </Item>
           <Item
             label="脱敏 Authorization 与 API Key"
-            desc="开发模式下对请求头与 query 里的凭据折叠掩码（如 Bearer sk-a…7890）。"
+            meta={SETTINGS_META.redact}
+            desc="对请求头与 query 里的凭据折叠掩码（如 Bearer sk-a…7890）"
           >
-            <Switch checked={st.redact} onChange={(v) => up({ redact: v })} label="脱敏" />
+            <Switch
+              checked={st.redact}
+              disabled={offline}
+              onChange={(v) => applySetting("redact", { redact: v })}
+              label="脱敏"
+            />
           </Item>
-          <Item label="日志保留天数">
+          <Item label="日志保留天数" meta={SETTINGS_META.logRetention}>
             <Select
               value={String(st.logRetention)}
-              onChange={(v) => up({ logRetention: Number(v) })}
+              disabled={offline}
+              onChange={(v) => applySetting("logRetention", { logRetention: Number(v) })}
               options={[
                 { value: "1", label: "1 天" },
                 { value: "7", label: "7 天" },
@@ -184,10 +270,11 @@ export function Settings() {
               className="w-[95px]"
             />
           </Item>
-          <Item label="日志磁盘空间上限" desc="默认 5 GB">
+          <Item label="日志磁盘空间上限" meta={SETTINGS_META.logStorageLimitMb} desc="默认 5 GB">
             <Select
               value={String(st.logStorageLimitMb)}
-              onChange={(v) => up({ logStorageLimitMb: Number(v) })}
+              disabled={offline}
+              onChange={(v) => applySetting("logStorageLimitMb", { logStorageLimitMb: Number(v) })}
               options={[
                 { value: "1024", label: "1 GB" },
                 { value: "2048", label: "2 GB" },
@@ -201,44 +288,73 @@ export function Settings() {
           </Item>
           <StorageQuotaItem
             limitMb={st.logStorageLimitMb}
-            connected={s.connection === "open"}
+            connected={!offline}
             onToast={s.toast}
           />
         </Group>
 
         <Group
-          title="网关与保留参数"
-          footer="「网络接入模式」「服务端口」「TLS 指纹画像与 Egress Profile」已归入左侧「网络与接入」模块统一管理。"
+          title="网关限流与连接"
+          footer="「网络接入模式」「服务端口」「TLS 指纹画像与 Egress Profile」归口于「网络与接入」模块；telemetry 仅本地保持 false（零外发遥测，已从界面收敛）。"
         >
           <Item
             label="上游连接等待上限"
-            desc="映射到 gateway upstream_connect（收紧至 1–10 秒）；修改后下次启动 daemon 生效。"
+            meta={SETTINGS_META.timeout}
+            desc="映射到 gateway upstream_connect（收紧至 1–10 秒）"
           >
             <Select
               value={String(st.timeout)}
-              onChange={(v) => up({ timeout: Number(v) })}
+              disabled={offline}
+              onChange={(v) => applySetting("timeout", { timeout: Number(v) })}
               options={["10", "30", "60", "120"].map((x) => ({ value: x, label: `${x} 秒` }))}
               className="w-[95px]"
             />
           </Item>
           <Item
-            label="失败重试与并发限制（阶段 05 接线）"
-            desc={`当前后端保留字段：retries=${st.retries}，concurrency=${st.concurrency}（暂不触发上游自动重试）。`}
+            label="预发送建连重试次数"
+            meta={SETTINGS_META.retries}
+            desc="仅重试发送任何请求字节前的 TCP 建连瞬断/超时（0–5 次）"
           >
-            <Chip tone="neutral">只读保留</Chip>
+            <Select
+              value={String(st.retries)}
+              disabled={offline}
+              onChange={(v) => applySetting("retries", { retries: Number(v) })}
+              options={Array.from(new Set([0, 1, 2, 3, 5, st.retries]))
+                .sort((a, b) => a - b)
+                .map((x) => ({ value: String(x), label: `${x} 次` }))}
+              className="w-[95px]"
+            />
+          </Item>
+          <Item
+            label="网关最大并发请求数"
+            meta={SETTINGS_META.concurrency}
+            desc="映射到前端在途请求信号量（1–512）"
+          >
+            <Select
+              value={String(st.concurrency)}
+              disabled={offline}
+              onChange={(v) => applySetting("concurrency", { concurrency: Number(v) })}
+              options={Array.from(new Set([4, 8, 16, 32, 64, st.concurrency]))
+                .sort((a, b) => a - b)
+                .map((x) => ({ value: String(x), label: `${x} 并发` }))}
+              className="w-[105px]"
+            />
           </Item>
         </Group>
 
         <DisclosureSection
           title="实验性能力：BabelTele 上下文压缩"
-          summary="默认关闭；按 Agent 在「Agents → 详情」单独开启"
+          summary="实时热切换 · 按 Agent 在「Agents → 详情」单独开启"
           open={experimentalOpen}
           onToggle={() => setExperimentalOpen((v) => !v)}
         >
           <div className="divide-y divide-line">
             <div className="flex items-center justify-between gap-4 py-2.5">
               <div>
-                <div className="text-[12.5px] font-medium">已启用优化的 Agent</div>
+                <div className="flex items-center gap-2 text-[12.5px] font-medium">
+                  <span>已启用优化的 Agent</span>
+                  <Chip tone="ok">{SETTINGS_META.babelTele.effectTiming}</Chip>
+                </div>
                 <div className="text-[11px] text-fg-3">随时可一键全部重置为关闭</div>
               </div>
               <div className="flex items-center gap-2">
@@ -248,7 +364,7 @@ export function Settings() {
                     : "全部关闭"}
                 </Chip>
                 {Object.keys(st.babelTeleAgents ?? {}).length > 0 && (
-                  <Button size="xs" onClick={() => s.clearBabelTele()}>
+                  <Button size="xs" disabled={offline} onClick={() => s.clearBabelTele()}>
                     全部关闭
                   </Button>
                 )}
@@ -263,6 +379,7 @@ export function Settings() {
               </div>
               <Select
                 value={st.babelTeleOptions?.compressionBackend ?? "deterministic"}
+                disabled={offline}
                 onChange={(v) =>
                   s.setBabelTeleOptions({
                     compressionBackend: v as BabelTeleCompressionBackend,
@@ -279,24 +396,47 @@ export function Settings() {
         </DisclosureSection>
 
         <Group title="配置与服务控制">
-          <Item label="导出配置快照" desc="规则、Provider 元数据（不含 Key）、白名单与设置">
+          <Item
+            label="导出配置快照"
+            desc="设置、规则、路由组、Middleware/Hooks、Provider 元数据（零密钥）与能力治理配置"
+          >
             <Button size="sm" onClick={exportConfig}>
               <Download className="size-3" /> 导出 JSON
+            </Button>
+          </Item>
+          <Item label="恢复默认偏好设置" desc="将本页可编辑开关与数值还原为 canonical 默认值">
+            <Button size="sm" disabled={offline} onClick={restoreDefaults}>
+              <RotateCcw className="size-3" /> 恢复默认
             </Button>
           </Item>
           <Item label="Daemon 服务状态" desc={`Control API 127.0.0.1:${st.ports.control}`}>
             <div className="flex items-center gap-3">
               <StatusIndicator
-                tone={s.connection === "open" ? "emerald" : "zinc"}
-                label={s.connection === "open" ? "已连接" : "未连接"}
+                tone={!offline ? "emerald" : "zinc"}
+                label={!offline ? "已连接" : "未连接"}
               />
               <Button
                 size="sm"
                 className="text-err"
-                disabled={s.connection !== "open"}
+                disabled={offline}
                 onClick={() => {
                   if (window.confirm("停止 qioqio-daemon 后台服务？停止前将自动恢复已接管的系统代理。")) {
-                    void api.shutdown().catch(() => undefined);
+                    void api
+                      .shutdown()
+                      .then(() =>
+                        s.toast({
+                          tone: "info",
+                          title: "正在停止 qioqio-daemon",
+                          detail: "系统代理将在退出前自动恢复",
+                        }),
+                      )
+                      .catch((e) =>
+                        s.toast({
+                          tone: "err",
+                          title: "停止服务失败",
+                          detail: String(e),
+                        }),
+                      );
                   }
                 }}
               >
@@ -307,267 +447,40 @@ export function Settings() {
         </Group>
 
         <Group
-          title={`插件系统与扩展生态（Plugin API v${s.pluginApiVersion}）`}
-          footer="未知 API 版本、未知 Capability 与越权 Permission（跨 Provider 读取密钥、修改系统代理、信任 CA、内置工具执行）默认拒绝；禁用/卸载清理注册资源。"
+          title={`能力中心与扩展（Plugin API v${s.pluginApiVersion}）`}
+          footer="Skills、Tools、外部 MCP、Agent 来源、冲突去重、策略与声明式插件统一归口至左侧「能力中心」管理。"
         >
           <Item
-            label="安装声明式插件"
-            desc={`已加载 ${s.plugins.length} 个插件（官方内置不可卸载，第三方声明式遵循严格权能隔离）`}
+            label="声明式插件宿主"
+            desc={`已加载 ${s.plugins.length} 个插件（已启用 ${s.plugins.filter((p) => p.state === "enabled").length} 个）；Deny-by-Default 权能隔离`}
           >
-            <Button size="sm" onClick={() => setInstallPluginOpen(true)}>
-              <Plus className="size-3" /> 安装声明式插件
-            </Button>
-          </Item>
-          {s.plugins.map((p) => {
-            const enabled = p.state === "enabled";
-            return (
-              <div key={p.manifest.pluginId} className="flex flex-wrap items-center gap-3 px-4 py-3 text-[12px]">
-                <div className="min-w-[200px] flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[13px] font-medium text-fg">{p.manifest.name}</span>
-                    <Chip mono>v{p.manifest.version}</Chip>
-                    <Chip>{p.origin === "builtin_official" ? "官方内置" : "本地声明式"}</Chip>
-                    <Chip>{p.trustBoundary}</Chip>
-                    {p.manifest.uiSlot && <Chip>UI Slot: {p.manifest.uiSlot}</Chip>}
-                  </div>
-                  <div className="mt-0.5 text-[11.5px] text-fg-3">
-                    {p.manifest.description} · Capabilities: {p.manifest.capabilities.join(", ")} · Granted:{" "}
-                    {p.grantedPermissions.join(", ") || "none"}
-                  </div>
-                  {p.lastError && <div className="mt-0.5 font-mono text-[11px] text-err">{p.lastError}</div>}
-                </div>
-                <div className="flex items-center gap-2">
-                  {p.previousVersion && (
-                    <Button
-                      size="xs"
-                      onClick={() => void s.rollbackPlugin(p.manifest.pluginId)}
-                      title={`回滚至 v${p.previousVersion.version}`}
-                    >
-                      <RotateCcw className="size-3" /> 回滚
-                    </Button>
-                  )}
-                  <Switch
-                    size="sm"
-                    checked={enabled}
-                    onChange={(v) =>
-                      void (v
-                        ? s.enablePlugin(p.manifest.pluginId)
-                        : s.disablePlugin(p.manifest.pluginId))
-                    }
-                    label={`启用插件 ${p.manifest.name}`}
-                  />
-                  {p.origin !== "builtin_official" && (
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      className="text-err"
-                      onClick={() => s.uninstallPlugin(p.manifest.pluginId)}
-                    >
-                      <Trash2 className="size-3" />
-                    </Button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </Group>
-
-        <Group
-          title="外部 MCP Server 配置适配（非工具运行时）"
-          footer="仅管理外部 Agent 的 MCP 配置元数据（仅声明环境变量键名，严禁填写任何明文密钥）；QioQio 绝不自建 MCP Tool Server 或执行工具调用。"
-        >
-          <div className="flex flex-wrap items-center gap-2 px-4 py-3 text-[12px]">
-            <Input
-              value={mcpName}
-              onChange={(e) => setMcpName(e.target.value)}
-              placeholder="名称（如 github-mcp）"
-              className="h-7 w-[150px]"
-            />
-            <Select
-              ariaLabel="MCP 传输"
-              value={mcpTransport}
-              onChange={(v) => setMcpTransport(v as "stdio" | "sse" | "streamable_http")}
-              options={[
-                { value: "stdio", label: "stdio" },
-                { value: "sse", label: "sse" },
-                { value: "streamable_http", label: "streamable_http" },
-              ]}
-              className="w-[140px]"
-            />
-            <Input
-              value={mcpCmd}
-              onChange={(e) => setMcpCmd(e.target.value)}
-              placeholder="命令或 URL（如 npx @modelcontextprotocol/server-git）"
-              className="h-7 min-w-[200px] flex-1 font-mono"
-            />
-            <Input
-              value={mcpEnvKeys}
-              onChange={(e) => setMcpEnvKeys(e.target.value)}
-              placeholder="环境变量键名（逗号分隔，仅键名）"
-              className="h-7 w-[190px] font-mono"
-            />
             <Button
               size="sm"
-              variant="primary"
-              disabled={!mcpName.trim() || !mcpCmd.trim()}
               onClick={() => {
-                const parts = mcpCmd.trim().split(/\s+/);
-                const server: ExternalMcpServerConfig = {
-                  id: "mcp-" + Date.now().toString(36).slice(-5),
-                  name: mcpName.trim(),
-                  transport: mcpTransport,
-                  commandOrUrl: parts[0],
-                  args: parts.slice(1),
-                  envKeys: mcpEnvKeys
-                    .split(",")
-                    .map((k) => k.trim())
-                    .filter(Boolean),
-                  targetAgents: [],
-                  enabled: true,
-                };
-                void s.upsertExternalMcp(server).then((ok) => {
-                  if (ok) {
-                    setMcpName("");
-                    setMcpCmd("");
-                    setMcpEnvKeys("");
-                  }
-                });
+                s.setCapabilitiesTab("plugins");
+                s.setPage("capabilities");
               }}
             >
-              <Plus className="size-3" /> 添加配置
+              打开插件管理 <ArrowRight className="size-3" />
             </Button>
-          </div>
-          {s.externalMcpServers.length === 0 ? (
-            <div className="px-4 py-3 text-[12px] text-fg-3">暂无外部 MCP Server 声明配置。</div>
-          ) : (
-            s.externalMcpServers.map((m) => (
-              <div key={m.id} className="flex flex-wrap items-center gap-2 px-4 py-2.5 text-[12px]">
-                <span className="font-medium text-fg">{m.name}</span>
-                <Chip>{m.transport}</Chip>
-                <Chip mono>{m.commandOrUrl} {m.args.join(" ")}</Chip>
-                {m.envKeys.length > 0 && <Chip mono>ENV: {m.envKeys.join(", ")}</Chip>}
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  className="ml-auto text-err"
-                  onClick={() => s.deleteExternalMcp(m.id)}
-                >
-                  <Trash2 className="size-3" />
-                </Button>
-              </div>
-            ))
-          )}
+          </Item>
+          <Item
+            label="Capability Center 与外部 MCP"
+            desc={`已发现 ${s.capabilities.mcpServers.length} 个 MCP Server、${s.capabilities.skills.length} 个 Skills（外部目录只读）`}
+          >
+            <Button
+              size="sm"
+              onClick={() => {
+                s.setCapabilitiesTab("mcp");
+                s.setPage("capabilities");
+              }}
+            >
+              打开能力中心 <ArrowRight className="size-3" />
+            </Button>
+          </Item>
         </Group>
-
-        <InstallPluginSheet open={installPluginOpen} onOpenChange={setInstallPluginOpen} />
       </div>
     </div>
-  );
-}
-
-function InstallPluginSheet({
-  open,
-  onOpenChange,
-}: {
-  open: boolean;
-  onOpenChange: (v: boolean) => void;
-}) {
-  const s = useQio();
-  const [manifestText, setManifestText] = React.useState(
-    JSON.stringify(
-      {
-        pluginId: "com.local.header-note",
-        name: "Custom Header Note",
-        version: "1.0.0",
-        description: "Declarative sample middleware plugin",
-        publisher: "Local User",
-        pluginApiVersion: 1,
-        supportedQioqioVersions: ">=0.1.0",
-        capabilities: ["gateway_middleware"],
-        requestedPermissions: ["contribute_middleware"],
-        entrypoint: "decl::header",
-        adapterType: "middleware",
-        configSchema: {
-          type: "object",
-          properties: { headerName: { type: "string" }, headerValue: { type: "string" } },
-          required: ["headerName", "headerValue"],
-        },
-      },
-      null,
-      2,
-    ),
-  );
-  const [configText, setConfigText] = React.useState(
-    '{"headerName":"x-plugin-tag","headerValue":"local-v1"}',
-  );
-  const [validation, setValidation] = React.useState<PluginValidationResult | null>(null);
-
-  const runValidate = async () => {
-    try {
-      const m = JSON.parse(manifestText) as PluginManifest;
-      setValidation(await s.validatePlugin(m));
-    } catch {
-      s.toast({ tone: "err", title: "Manifest JSON 语法错误" });
-    }
-  };
-
-  const install = async () => {
-    try {
-      const m = JSON.parse(manifestText) as PluginManifest;
-      const cfg = JSON.parse(configText) as Record<string, unknown>;
-      if (await s.installPlugin(m, cfg)) {
-        setValidation(null);
-        onOpenChange(false);
-      }
-    } catch {
-      s.toast({ tone: "err", title: "JSON 语法错误" });
-    }
-  };
-
-  return (
-    <Sheet
-      open={open}
-      onOpenChange={onOpenChange}
-      title="安装本地声明式插件"
-      description="所有 Manifest 经过严格权能校验，未知 API 版本与越权权限默认拒绝。"
-      footer={
-        <>
-          <Button size="md" onClick={() => void runValidate()}>
-            <ShieldCheck className="size-3" /> 校验 Manifest
-          </Button>
-          <Button size="md" onClick={() => onOpenChange(false)}>
-            取消
-          </Button>
-          <Button size="md" variant="primary" onClick={() => void install()}>
-            校验并安装
-          </Button>
-        </>
-      }
-    >
-      <div className="flex flex-col gap-3 px-5 py-3 text-[12px]">
-        <textarea
-          value={manifestText}
-          onChange={(e) => setManifestText(e.target.value)}
-          rows={11}
-          className="w-full rounded-lg border border-line bg-surface p-2 font-mono text-[11px]"
-        />
-        <Input
-          value={configText}
-          onChange={(e) => setConfigText(e.target.value)}
-          className="h-7 font-mono"
-        />
-        {validation && (
-          <div className="rounded-lg border border-line p-2 text-[11.5px]">
-            <Chip>{validation.valid ? "校验通过" : "校验拒绝"}</Chip>
-            {validation.errors.map((e, i) => (
-              <div key={i} className="mt-1 font-mono text-err">
-                • {e}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-    </Sheet>
   );
 }
 
@@ -618,6 +531,7 @@ function StorageQuotaItem({
     try {
       const res = await api.clearBodies();
       setStats(res.stats);
+      void refreshRequests();
       onToast({
         tone: "ok",
         title: "已清空全部正文",
@@ -625,6 +539,27 @@ function StorageQuotaItem({
       });
     } catch (e) {
       onToast({ tone: "err", title: "清理失败", detail: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clearAll = async () => {
+    if (!window.confirm("确认清空全部请求记录、正文与独立附件？此操作不可恢复，不会影响任何规则、Provider 或配置。")) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.clearAllStorage();
+      setStats(res.stats);
+      void refreshRequests();
+      onToast({
+        tone: "ok",
+        title: "已清空全部日志与存储",
+        detail: `共释放 ${bytes(res.freedBytes)}`,
+      });
+    } catch (e) {
+      onToast({ tone: "err", title: "清空失败", detail: String(e) });
     } finally {
       setBusy(false);
     }
@@ -647,7 +582,7 @@ function StorageQuotaItem({
                 : "daemon 未连接，仅显示配置上限"}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
           <Button
             size="xs"
             disabled={!connected || busy || (stats?.mediaBytes ?? 0) === 0}
@@ -661,6 +596,15 @@ function StorageQuotaItem({
             onClick={() => void clearBodies()}
           >
             清空全部正文
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            className="text-err"
+            disabled={!connected || busy || totalBytes === 0}
+            onClick={() => void clearAll()}
+          >
+            清空全部存储
           </Button>
         </div>
       </div>

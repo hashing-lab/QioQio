@@ -83,6 +83,18 @@ impl Paths {
         &self.state_dir
     }
 
+    /// 运行时本地二进制工具目录（`<home>/runtime/bin`，用于存放按需编译的 `scproxy` 等辅助程序）。
+    #[must_use]
+    pub fn runtime_bin_dir(&self) -> PathBuf {
+        self.home.join("runtime").join("bin")
+    }
+
+    /// macOS SystemConfiguration helper（`scproxy`）默认路径。
+    #[must_use]
+    pub fn scproxy_helper_file(&self) -> PathBuf {
+        self.runtime_bin_dir().join("scproxy")
+    }
+
     /// config.json。
     #[must_use]
     pub fn config_file(&self) -> PathBuf {
@@ -191,6 +203,18 @@ impl Paths {
         self.policy_dir.join("external-mcp.json")
     }
 
+    /// 能力中心治理与策略持久化文件（`<home>/config/capabilities.json`，0600）。
+    #[must_use]
+    pub fn capabilities_file(&self) -> PathBuf {
+        self.policy_dir.join("capabilities.json")
+    }
+
+    /// QioQio 自有本地 Skills 目录（`<home>/skills`）。
+    #[must_use]
+    pub fn skills_dir(&self) -> PathBuf {
+        self.home.join("skills")
+    }
+
     /// Control API Bearer token 文件（0600）。
     #[must_use]
     pub fn control_token_file(&self) -> PathBuf {
@@ -270,6 +294,7 @@ impl Paths {
         let chunks = store.join("chunks");
         let media = store.join("media");
         let spool = self.spool_dir();
+        let bin_dir = self.runtime_bin_dir();
         for dir in [
             &self.state_dir,
             &self.logs_dir,
@@ -280,6 +305,7 @@ impl Paths {
             &chunks,
             &media,
             &spool,
+            &bin_dir,
         ] {
             std::fs::create_dir_all(dir)?;
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;

@@ -846,8 +846,43 @@ pub enum SubscriptionAuthStatus {
     Expiring,
     Expired,
     ReauthRequired,
+    Revoked,
+    Disabled,
     Pending,
     Error,
+}
+
+fn default_adapter_id() -> String {
+    "generic_oauth".to_string()
+}
+
+fn default_availability() -> String {
+    "pending".to_string()
+}
+
+/// 订阅账号单个额度时间窗口（百分比、请求次数或独立 Credits 不混合计算）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionQuotaWindow {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<f64>,
+    #[serde(default)]
+    pub unlimited: bool,
+    #[serde(default)]
+    pub stale: bool,
+    pub known: bool,
 }
 
 /// 订阅账号额度（无法从官方来源获取时 `known = false` 且 `remaining`/`limit` 为 `None`，绝不估算冒充）。
@@ -857,15 +892,103 @@ pub struct SubscriptionQuota {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_type: Option<String>,
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<f64>,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<SubscriptionQuotaWindow>,
     pub known: bool,
+}
+
+impl Default for SubscriptionQuota {
+    fn default() -> Self {
+        Self {
+            remaining: None,
+            used: None,
+            limit: None,
+            unit: None,
+            period: None,
+            reset_at: None,
+            plan_type: None,
+            source: "unavailable".to_string(),
+            updated_at: None,
+            stale: false,
+            last_error: None,
+            windows: Vec::new(),
+            known: false,
+        }
+    }
+}
+
+/// 订阅账号发现的模型记录（明确标注发现来源，绝不把本地推断伪装为官方返回）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionModelRecord {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// `"provider_discovered" | "local_alias" | "inferred"`
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_apis: Vec<String>,
+    #[serde(default = "default_true_bool")]
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+}
+
+/// 订阅适配器统一配置表单字段定义（供 UI 通用渲染，无需按厂商硬编码独立页面）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionAdapterFieldSchema {
+    pub key: String,
+    pub label: String,
+    pub field_type: String,
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// 已注册的订阅适配器能力描述。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionAdapterDescriptor {
+    pub adapter_id: String,
+    pub provider_id: String,
+    pub display_name: String,
+    pub auth_methods: Vec<SubscriptionAuthMethod>,
+    pub supports_model_discovery: bool,
+    pub supports_quota_query: bool,
+    pub supports_token_refresh: bool,
+    #[serde(default)]
+    pub config_schema: Vec<SubscriptionAdapterFieldSchema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
 }
 
 /// 官方订阅账号元数据（**无 Token 明文**：Access/Refresh Token 仅存隔离 Keychain）。
@@ -874,7 +997,13 @@ pub struct SubscriptionQuota {
 pub struct SubscriptionAccount {
     pub id: String,
     pub provider_id: String,
+    #[serde(default = "default_adapter_id")]
+    pub adapter_id: String,
     pub label: String,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+    #[serde(default = "default_availability")]
+    pub availability: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -885,12 +1014,20 @@ pub struct SubscriptionAccount {
     pub expires_at: Option<f64>,
     #[serde(default)]
     pub available_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discovered_models: Vec<SubscriptionModelRecord>,
     pub health: ProviderHealth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota: Option<SubscriptionQuota>,
     pub token_stored: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model_discovery_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adapter_config: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_authorize_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -919,6 +1056,8 @@ pub struct DeviceAuthStartResponse {
     pub authorize_url: Option<String>,
     pub state: String,
     pub expires_in_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_secs: Option<u64>,
 }
 
 /* ------------------------------------------------------------------ */
@@ -2340,6 +2479,10 @@ pub struct QuicRuntimeSnapshot {
     pub capability: QuicCaptureCapability,
     pub packets_forwarded: u64,
     pub packets_captured: u64,
+    #[serde(default)]
+    pub non_quic_packets: u64,
+    #[serde(default)]
+    pub upstream_send_errors: u64,
     pub parse_failures: u64,
     pub unsupported_versions: u64,
     pub insufficient_key_material: u64,
@@ -3850,33 +3993,29 @@ mod tests {
         };
         let m_json = serde_json::to_value(&model).unwrap();
         assert_eq!(m_json["providerEntries"][0]["priceInPer1m"], 2.5);
-        assert_eq!(
-            serde_json::from_value::<Model>(m_json).unwrap(),
-            model
-        );
+        assert_eq!(serde_json::from_value::<Model>(m_json).unwrap(), model);
 
         let sub = SubscriptionAccount {
             id: "sub-1".into(),
             provider_id: "openai".into(),
+            adapter_id: "openai_chatgpt".into(),
             label: "Work Codex".into(),
+            enabled: true,
+            availability: "available".into(),
             account_identity: Some("user@example.com".into()),
             plan_type: Some("pro".into()),
             auth_method: SubscriptionAuthMethod::OauthPkce,
             auth_status: SubscriptionAuthStatus::Active,
             expires_at: Some(1_800_000_000.0),
             available_models: vec!["gpt-5".into()],
+            discovered_models: Vec::new(),
             health: ProviderHealth::Ok,
-            quota: Some(SubscriptionQuota {
-                remaining: None,
-                limit: None,
-                unit: None,
-                reset_at: None,
-                source: "unavailable".into(),
-                updated_at: None,
-                known: false,
-            }),
+            quota: Some(SubscriptionQuota::default()),
             token_stored: true,
             last_error: None,
+            last_refresh_at: None,
+            last_model_discovery_at: None,
+            adapter_config: BTreeMap::new(),
             oauth_authorize_url: Some("https://auth.example.com/authorize".into()),
             oauth_token_url: Some("https://auth.example.com/oauth/token".into()),
             device_auth_url: None,
@@ -4169,10 +4308,7 @@ mod tests {
         let a_json = serde_json::to_value(&agent).unwrap();
         assert_eq!(a_json["activeProfileId"], "prof-1");
         assert_eq!(a_json["instances"][0]["processStartTime"], 1_795_000_000.0);
-        assert_eq!(
-            serde_json::from_value::<Agent>(a_json).unwrap(),
-            agent
-        );
+        assert_eq!(serde_json::from_value::<Agent>(a_json).unwrap(), agent);
 
         let profile = AgentProfile {
             id: "prof-1".into(),
@@ -4336,10 +4472,7 @@ mod tests {
         assert_eq!(mw_j["kind"], "model_alias");
         assert_eq!(mw_j["phase"], "request");
         assert_eq!(mw_j["errorPolicy"], "fail_open");
-        assert_eq!(
-            serde_json::from_value::<MiddlewareSpec>(mw_j).unwrap(),
-            mw
-        );
+        assert_eq!(serde_json::from_value::<MiddlewareSpec>(mw_j).unwrap(), mw);
 
         let hk = GatewayHookSpec {
             id: "hk-audit".into(),
@@ -4359,10 +4492,7 @@ mod tests {
         let hk_j = serde_json::to_value(&hk).unwrap();
         assert_eq!(hk_j["kind"], "audit_log");
         assert_eq!(hk_j["mode"], "async");
-        assert_eq!(
-            serde_json::from_value::<GatewayHookSpec>(hk_j).unwrap(),
-            hk
-        );
+        assert_eq!(serde_json::from_value::<GatewayHookSpec>(hk_j).unwrap(), hk);
     }
 
     #[test]
@@ -4390,7 +4520,10 @@ mod tests {
         let mj = serde_json::to_value(&manifest).unwrap();
         assert_eq!(mj["pluginApiVersion"], PLUGIN_API_VERSION);
         assert_eq!(mj["uiSlot"], "traffic_analytics");
-        assert_eq!(serde_json::from_value::<PluginManifest>(mj).unwrap(), manifest);
+        assert_eq!(
+            serde_json::from_value::<PluginManifest>(mj).unwrap(),
+            manifest
+        );
 
         let mcp = ExternalMcpServerConfig {
             id: "ext-git".into(),
@@ -4452,6 +4585,8 @@ mod tests {
                 },
                 packets_forwarded: 12,
                 packets_captured: 2,
+                non_quic_packets: 0,
+                upstream_send_errors: 0,
                 parse_failures: 0,
                 unsupported_versions: 1,
                 insufficient_key_material: 3,
@@ -4580,10 +4715,8 @@ mod tests {
         let p_j = serde_json::to_value(&page).unwrap();
         assert_eq!(serde_json::from_value::<SessionsPage>(p_j).unwrap(), page);
         assert_eq!(
-            serde_json::from_value::<RequestTimelineEvent>(
-                serde_json::to_value(&ev).unwrap()
-            )
-            .unwrap(),
+            serde_json::from_value::<RequestTimelineEvent>(serde_json::to_value(&ev).unwrap())
+                .unwrap(),
             ev
         );
     }

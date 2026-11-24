@@ -10,9 +10,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use qioqio_contract::{
-    GatewayHookEvent, GatewayHookSpec, HookDeliveryRecord, HookKind, HookMode,
-};
+use qioqio_contract::{GatewayHookEvent, GatewayHookSpec, HookDeliveryRecord, HookKind, HookMode};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -135,7 +133,8 @@ impl HookBus {
                 let meta = metadata.clone();
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(async move {
-                        let rec = run_hook_isolated(&spec, event, &cid, &meta, sink.as_deref()).await;
+                        let rec =
+                            run_hook_isolated(&spec, event, &cid, &meta, sink.as_deref()).await;
                         record_delivery(&state, rec);
                     });
                 } else {
@@ -213,7 +212,9 @@ pub fn validate_hook_spec(spec: &GatewayHookSpec) -> Result<(), String> {
             return Err("local_webhook requires loopback targetUrl".into());
         };
         if !is_loopback_webhook_url(url) {
-            return Err(format!("local_webhook targetUrl must be loopback only: {url}"));
+            return Err(format!(
+                "local_webhook targetUrl must be loopback only: {url}"
+            ));
         }
     }
     Ok(())
@@ -387,7 +388,12 @@ mod tests {
     use super::*;
     use crate::events::CaptureSink;
 
-    fn hook(id: &str, kind: HookKind, mode: HookMode, events: Vec<GatewayHookEvent>) -> GatewayHookSpec {
+    fn hook(
+        id: &str,
+        kind: HookKind,
+        mode: HookMode,
+        events: Vec<GatewayHookEvent>,
+    ) -> GatewayHookSpec {
         GatewayHookSpec {
             id: id.into(),
             name: id.into(),

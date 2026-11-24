@@ -65,7 +65,11 @@ export type {
   ProviderModelEntry,
   SubscriptionAuthMethod,
   SubscriptionAuthStatus,
+  SubscriptionQuotaWindow,
   SubscriptionQuota,
+  SubscriptionModelRecord,
+  SubscriptionAdapterFieldSchema,
+  SubscriptionAdapterDescriptor,
   SubscriptionAccount,
   DeviceAuthStartResponse,
   RoutingStrategy,
@@ -349,10 +353,11 @@ export type Scenario = "normal" | "provider-outage" | "proxy-conflict" | "gatewa
 
 export type Page =
   | "home"
+  | "agents"
+  | "capabilities"
   | "traffic"
   | "routing"
   | "providers"
-  | "agents"
   | "diagnostics"
   | "settings"
   | "notes";

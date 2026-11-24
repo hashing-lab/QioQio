@@ -152,8 +152,7 @@ impl PolicyPlane {
     ) -> PolicyDecision {
         let snap = self.snapshot();
         let endpoint_rule = snap.endpoints.host_match(host, port);
-        let evaluator =
-            PolicyEvaluator::new(&snap.bypass, &snap.rules, snap.providers.as_deref());
+        let evaluator = PolicyEvaluator::new(&snap.bypass, &snap.rules, snap.providers.as_deref());
         let frozen = evaluator.freeze(now_unix());
         let input = EvaluateInput::connect(app, host, port, endpoint_rule, ingress_mode)
             .with_frozen(&frozen);
@@ -192,8 +191,7 @@ impl PolicyPlane {
         let endpoint_match = snap
             .endpoints
             .match_request(host, port, method, path, websocket);
-        let evaluator =
-            PolicyEvaluator::new(&snap.bypass, &snap.rules, snap.providers.as_deref());
+        let evaluator = PolicyEvaluator::new(&snap.bypass, &snap.rules, snap.providers.as_deref());
         let frozen = evaluator.freeze(now_unix());
         let input = EvaluateInput::request(
             app,

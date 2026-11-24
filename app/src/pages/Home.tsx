@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowRight,
+  Blocks,
   Bot,
   Pause,
   Play,
@@ -14,6 +15,7 @@ import type { RequestLog } from "@/data/types";
 import type { UsageReport } from "@/lib/api/schema";
 import { api } from "@/lib/api/client";
 import { formatCostHonest } from "@/core/requestMonitor";
+import { summarizeCapabilities } from "@/lib/capabilities/selectors";
 import { useQio } from "@/store/useQio";
 import {
   gatewayStatus,
@@ -21,7 +23,7 @@ import {
   proxyStatus,
   trafficOf,
 } from "@/store/selectors";
-import { refreshAll } from "@/store/serverSync";
+import { refreshAll, refreshDiscovery, refreshLaunch } from "@/store/serverSync";
 import { strategyTag } from "@/components/agents/strategyTag";
 import { AgentIcon } from "@/components/agents/AgentIcon";
 import { AgentInspector } from "@/components/agents/AgentInspector";
@@ -29,14 +31,8 @@ import { AppCell, ModelFlow, ProviderCell, StatusCell } from "@/components/reque
 import { Drawer } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Chip, Select } from "@/components/ui/controls";
-import {
-  EmptyState,
-  NotImplementedBanner,
-  SearchInput,
-  SectionCard,
-  StatPill,
-} from "@/components/ui/Primitives";
-import { healthStateMeta, StatusIndicator } from "@/components/ui/StatusIndicator";
+import { EmptyState, SearchInput, SectionCard, StatPill } from "@/components/ui/Primitives";
+import { StatusIndicator, healthStateMeta } from "@/components/ui/StatusIndicator";
 import { clock, ms, tokens } from "@/lib/format";
 import { cn } from "@/lib/cn";
 
@@ -136,6 +132,14 @@ export function Home() {
   }, [s.agents]);
 
   const offline = s.connection !== "open";
+  const capSummary = React.useMemo(
+    () => summarizeCapabilities(s.capabilities, s.plugins),
+    [s.capabilities, s.plugins],
+  );
+  const externalSources = React.useMemo(
+    () => s.capabilities.sources.filter((src) => src.id !== "qioqio"),
+    [s.capabilities.sources],
+  );
 
   return (
     <div className="thin-scroll h-full overflow-y-auto px-5 py-5">
@@ -218,11 +222,148 @@ export function Home() {
         </div>
 
         {failingProviders.length > 0 && (
-          <NotImplementedBanner
-            title={`${failingProviders.length} 个 Provider 健康异常`}
-            detail={`${failingProviders.map((x) => x.name).join("、")} 当前处于不可达状态，请前往「模型供应商」测试连接。`}
-          />
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warn/30 bg-warn-soft px-4 py-3 text-[12.5px]">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+              <div>
+                <div className="font-medium text-fg">
+                  {failingProviders.length} 个 Provider 健康异常
+                </div>
+                <div className="mt-0.5 text-[11.5px] text-fg-2">
+                  {failingProviders.map((x) => x.name).join("、")} 当前处于不可达状态，请求可能超时或触发自动故障转移。
+                </div>
+              </div>
+            </div>
+            <Button
+              size="sm"
+              onClick={() => {
+                s.setFocusProvider(failingProviders[0]?.id ?? null);
+                s.setProvidersTab("providers");
+                s.setPage("providers");
+              }}
+            >
+              测试连接与排查 <ArrowRight className="size-3" />
+            </Button>
+          </div>
         )}
+
+        {/* 能力中心联动摘要：实时共享 CapabilityStore 与本机 Agent 来源状态 */}
+        <SectionCard
+          title="能力中心与本机发现"
+          subtitle={
+            s.capabilitiesSource === "daemon"
+              ? `来自 Daemon 实时扫描 · 仅只读读取外部 Agent 配置`
+              : s.capabilitiesSource === "mock_fallback"
+                ? "当前显示 Mock 回退快照（Daemon 未提供扫描端点）"
+                : "连接 Daemon 后自动扫描 Claude Code / Pi / Codex 等本机能力"
+          }
+          action={
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="xs"
+                disabled={offline || s.capabilitiesScanning}
+                onClick={() => void s.scanCapabilities()}
+              >
+                <RefreshCw className={cn("size-3", s.capabilitiesScanning && "animate-spin")} />{" "}
+                重新扫描
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  s.setCapabilitiesTab("overview");
+                  s.setPage("capabilities");
+                }}
+              >
+                打开能力中心 <ArrowRight className="size-3" />
+              </Button>
+            </div>
+          }
+        >
+          <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3 text-[12px]">
+            <div className="flex flex-wrap items-center gap-2">
+              <Blocks className="size-4 text-fg-3" />
+              <span className="text-fg-2">外部来源：</span>
+              {externalSources.length === 0 ? (
+                <span className="text-fg-3">等待扫描…</span>
+              ) : (
+                externalSources.map((src) => (
+                  <button
+                    key={src.id}
+                    type="button"
+                    onClick={() => {
+                      s.setFocusCapabilityAgent(src.id);
+                      s.setCapabilitiesTab("sources");
+                      s.setPage("capabilities");
+                    }}
+                    className="rounded-md transition-opacity hover:opacity-80"
+                  >
+                    <Chip tone={src.detected ? "ok" : "neutral"}>
+                      {src.label}
+                      {src.detected ? ` · ${src.skillCount}S/${src.mcpCount}M` : " · 未检测到"}
+                    </Chip>
+                  </button>
+                ))
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 tabular">
+              <button
+                type="button"
+                onClick={() => {
+                  s.setCapabilitiesTab("skills");
+                  s.setPage("capabilities");
+                }}
+                className="rounded-md px-1.5 py-0.5 text-fg-2 hover:bg-hover hover:text-fg"
+              >
+                Skills <b>{capSummary.enabledSkills}</b>/{capSummary.totalSkills}
+              </button>
+              <span className="text-fg-3">·</span>
+              <button
+                type="button"
+                onClick={() => {
+                  s.setCapabilitiesTab("tools");
+                  s.setPage("capabilities");
+                }}
+                className="rounded-md px-1.5 py-0.5 text-fg-2 hover:bg-hover hover:text-fg"
+              >
+                Tools <b>{capSummary.enabledTools}</b>/{capSummary.totalTools}
+              </button>
+              <span className="text-fg-3">·</span>
+              <button
+                type="button"
+                onClick={() => {
+                  s.setCapabilitiesTab("mcp");
+                  s.setPage("capabilities");
+                }}
+                className="rounded-md px-1.5 py-0.5 text-fg-2 hover:bg-hover hover:text-fg"
+              >
+                MCP <b>{capSummary.enabledMcpServers}</b>/{capSummary.totalMcpServers}
+              </button>
+              <span className="text-fg-3">·</span>
+              <button
+                type="button"
+                onClick={() => {
+                  s.setCapabilitiesTab("plugins");
+                  s.setPage("capabilities");
+                }}
+                className="rounded-md px-1.5 py-0.5 text-fg-2 hover:bg-hover hover:text-fg"
+              >
+                插件 <b>{capSummary.enabledPlugins}</b>/{capSummary.totalPlugins}
+              </button>
+              {capSummary.unresolvedConflictsCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    s.setCapabilitiesTab("conflicts");
+                    s.setPage("capabilities");
+                  }}
+                >
+                  <Chip tone="warn">{capSummary.unresolvedConflictsCount} 个未处理冲突 →</Chip>
+                </button>
+              )}
+            </div>
+          </div>
+        </SectionCard>
 
         {/* 中部双栏：活跃 Agent 与 系统网络/Provider 健康 */}
         <div className="grid gap-4 lg:grid-cols-2">
@@ -230,9 +371,19 @@ export function Home() {
             title="活跃 Agent"
             subtitle="按运行状态与最近使用排序"
             action={
-              <Button size="xs" variant="ghost" onClick={() => s.setPage("agents")}>
-                全部 Agents <ArrowRight className="size-3" />
-              </Button>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={offline}
+                  onClick={() => void Promise.all([refreshDiscovery(), refreshLaunch()])}
+                >
+                  <RefreshCw className="size-3" /> 刷新
+                </Button>
+                <Button size="xs" variant="ghost" onClick={() => s.setPage("agents")}>
+                  全部 Agents <ArrowRight className="size-3" />
+                </Button>
+              </div>
             }
           >
             {featuredAgents.length === 0 ? (
@@ -243,15 +394,13 @@ export function Home() {
                     offline
                       ? "后台服务未连接"
                       : s.apiCapabilities.discovery === "not_implemented"
-                        ? "Agent 自动发现接口尚未接线 (501)"
+                        ? "Agent 自动发现接口暂不可用 (501)"
                         : "暂无已注册 Agent"
                   }
                   description={
                     offline
                       ? "连接 qioqio-daemon 后将显示本机已识别与运行中的 Agent。"
-                      : s.apiCapabilities.discovery === "not_implemented"
-                        ? "当前 Rust daemon 尚未开放 /api/discovery，请求中的本地进程仍可通过 Socket-PID 与 JA4 画像在「请求监控」查看。"
-                        : "可通过命令行 wrapper 或系统代理发起 AI 请求以自动发现。"
+                      : "可通过命令行 wrapper 或系统代理发起 AI 请求以自动发现。"
                   }
                   action={
                     <Button size="sm" onClick={() => s.setPage("agents")}>
@@ -348,20 +497,30 @@ export function Home() {
                 ) : (
                   <div className="flex flex-wrap gap-1.5">
                     {s.providers.slice(0, 8).map((prov) => (
-                      <Chip
+                      <button
                         key={prov.id}
-                        tone={
-                          prov.health === "down"
-                            ? "err"
-                            : prov.health === "degraded"
-                              ? "warn"
-                              : prov.health === "ok"
-                                ? "ok"
-                                : "neutral"
-                        }
+                        type="button"
+                        onClick={() => {
+                          s.setFocusProvider(prov.id);
+                          s.setProvidersTab("providers");
+                          s.setPage("providers");
+                        }}
+                        className="rounded-md transition-opacity hover:opacity-80"
                       >
-                        {prov.name}
-                      </Chip>
+                        <Chip
+                          tone={
+                            prov.health === "down"
+                              ? "err"
+                              : prov.health === "degraded"
+                                ? "warn"
+                                : prov.health === "ok"
+                                  ? "ok"
+                                  : "neutral"
+                          }
+                        >
+                          {prov.name}
+                        </Chip>
+                      </button>
                     ))}
                   </div>
                 )}
@@ -413,14 +572,22 @@ export function Home() {
                 </button>
               ))}
               {recentIncidents.map((inc) => (
-                <div key={inc.id} className="flex items-center gap-3 px-4 py-2 text-[11.5px]">
+                <button
+                  key={inc.id}
+                  type="button"
+                  onClick={() => {
+                    s.setNetworkTab("diagnostics");
+                    s.setPage("diagnostics");
+                  }}
+                  className="flex w-full items-center gap-3 px-4 py-2 text-left text-[11.5px] hover:bg-hover"
+                >
                   <AlertTriangle className="size-3.5 shrink-0 text-warn" />
                   <span className="w-[62px] shrink-0 font-mono text-[11px] text-fg-3 tabular">
                     {clock(inc.at)}
                   </span>
                   <span className="font-medium text-fg">{inc.title}</span>
                   {inc.detail && <span className="truncate text-fg-3">{inc.detail}</span>}
-                </div>
+                </button>
               ))}
             </div>
           )}

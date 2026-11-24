@@ -54,6 +54,7 @@ pub struct UpstreamConnector {
     route: UpstreamRoute,
     connect_timeout: std::time::Duration,
     epoch: u64,
+    connect_retries: u32,
 }
 
 const MAX_PROXY_HEAD: usize = 16 * 1024;
@@ -64,6 +65,7 @@ impl UpstreamConnector {
             route,
             connect_timeout,
             epoch: 1,
+            connect_retries: 0,
         }
     }
 
@@ -71,6 +73,18 @@ impl UpstreamConnector {
     pub fn with_epoch(mut self, epoch: u64) -> Self {
         self.epoch = epoch.max(1);
         self
+    }
+
+    /// 配置预发送阶段 TCP 建连重试次数（上限 5；绝不重试已发送请求的响应或认证拒绝）。
+    #[must_use]
+    pub fn with_connect_retries(mut self, retries: u32) -> Self {
+        self.connect_retries = retries.min(5);
+        self
+    }
+
+    #[must_use]
+    pub fn connect_retries(&self) -> u32 {
+        self.connect_retries
     }
 
     #[must_use]
@@ -106,7 +120,8 @@ impl UpstreamConnector {
                     UpstreamFailureKind::DnsFailed
                 } else if lower.contains("proxy loop") {
                     UpstreamFailureKind::ProxyLoop
-                } else if lower.contains("refused connect") || lower.contains("data before tunnel") {
+                } else if lower.contains("refused connect") || lower.contains("data before tunnel")
+                {
                     UpstreamFailureKind::HttpConnectRefused
                 } else if lower.contains("unreachable") {
                     UpstreamFailureKind::Unreachable
@@ -272,22 +287,48 @@ impl UpstreamConnector {
     }
 
     async fn connect_tcp_classified(&self, host: &str, port: u16) -> Result<TcpStream> {
+        let total_attempts = self.connect_retries.saturating_add(1);
+        let mut attempt = 0u32;
+        loop {
+            match self.connect_tcp_once(host, port).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => {
+                    attempt += 1;
+                    let kind = Self::classify_error(&err);
+                    // 仅重试预发送阶段的瞬时建连不可达或超时；DNS/环路/认证/协议拒绝立停。
+                    let retryable = matches!(
+                        kind,
+                        UpstreamFailureKind::Unreachable | UpstreamFailureKind::Timeout
+                    );
+                    if !retryable || attempt >= total_attempts {
+                        return Err(err);
+                    }
+                    let backoff = std::time::Duration::from_millis(50 * u64::from(attempt));
+                    tokio::time::sleep(backoff).await;
+                }
+            }
+        }
+    }
+
+    async fn connect_tcp_once(&self, host: &str, port: u16) -> Result<TcpStream> {
         let stripped = host.trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = stripped.parse::<IpAddr>() {
             return timeout(self.connect_timeout, TcpStream::connect((ip, port)))
                 .await
                 .map_err(|_| GatewayError::Timeout)?
-                .map_err(|err| GatewayError::Upstream(format!("unreachable {host}:{port}: {err}")));
+                .map_err(|err| {
+                    GatewayError::Upstream(format!("unreachable {host}:{port}: {err}"))
+                });
         }
 
-        let resolved: Vec<std::net::SocketAddr> = timeout(
-            self.connect_timeout,
-            lookup_host((stripped, port)),
-        )
-        .await
-        .map_err(|_| GatewayError::Timeout)?
-        .map_err(|err| GatewayError::Upstream(format!("dns lookup failed for {host}: {err}")))?
-        .collect();
+        let resolved: Vec<std::net::SocketAddr> =
+            timeout(self.connect_timeout, lookup_host((stripped, port)))
+                .await
+                .map_err(|_| GatewayError::Timeout)?
+                .map_err(|err| {
+                    GatewayError::Upstream(format!("dns lookup failed for {host}: {err}"))
+                })?
+                .collect();
 
         if resolved.is_empty() {
             return Err(GatewayError::Upstream(format!(
@@ -397,9 +438,15 @@ impl UpstreamConnector {
         connect_req.extend_from_slice(&target_port.to_be_bytes());
 
         timeout(self.connect_timeout, async {
-            stream.write_all(&connect_req).await.map_err(GatewayError::from)?;
+            stream
+                .write_all(&connect_req)
+                .await
+                .map_err(GatewayError::from)?;
             let mut reply_hdr = [0u8; 4];
-            stream.read_exact(&mut reply_hdr).await.map_err(GatewayError::from)?;
+            stream
+                .read_exact(&mut reply_hdr)
+                .await
+                .map_err(GatewayError::from)?;
             if reply_hdr[0] != 0x05 {
                 return Err(GatewayError::Upstream(
                     "socks5 handshake failed: unexpected reply version".to_string(),
@@ -414,17 +461,29 @@ impl UpstreamConnector {
             match reply_hdr[3] {
                 0x01 => {
                     let mut rest = [0u8; 6];
-                    stream.read_exact(&mut rest).await.map_err(GatewayError::from)?;
+                    stream
+                        .read_exact(&mut rest)
+                        .await
+                        .map_err(GatewayError::from)?;
                 }
                 0x04 => {
                     let mut rest = [0u8; 18];
-                    stream.read_exact(&mut rest).await.map_err(GatewayError::from)?;
+                    stream
+                        .read_exact(&mut rest)
+                        .await
+                        .map_err(GatewayError::from)?;
                 }
                 0x03 => {
                     let mut len_buf = [0u8; 1];
-                    stream.read_exact(&mut len_buf).await.map_err(GatewayError::from)?;
+                    stream
+                        .read_exact(&mut len_buf)
+                        .await
+                        .map_err(GatewayError::from)?;
                     let mut rest = vec![0u8; usize::from(len_buf[0]) + 2];
-                    stream.read_exact(&mut rest).await.map_err(GatewayError::from)?;
+                    stream
+                        .read_exact(&mut rest)
+                        .await
+                        .map_err(GatewayError::from)?;
                 }
                 other => {
                     return Err(GatewayError::Upstream(format!(
@@ -500,7 +559,9 @@ async fn negotiate_socks5_auth(
             })
             .await
             .map_err(|_| GatewayError::Timeout)?
-            .map_err(|err| GatewayError::Upstream(format!("socks5 authentication failed: {err}")))?;
+            .map_err(|err| {
+                GatewayError::Upstream(format!("socks5 authentication failed: {err}"))
+            })?;
 
             if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
                 return Err(GatewayError::Upstream(
@@ -659,5 +720,76 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, GatewayError::Upstream(msg) if msg.contains("data before tunnel")));
+    }
+
+    #[tokio::test]
+    async fn connect_retries_transient_tcp_refusal_until_listener_appears() {
+        let probe_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = probe_listener.local_addr().unwrap().port();
+        drop(probe_listener);
+
+        let connector =
+            UpstreamConnector::new(UpstreamRoute::Direct, std::time::Duration::from_millis(400))
+                .with_connect_retries(4);
+
+        let server_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+                let _ = listener.accept().await;
+            }
+        });
+
+        let stream = connector
+            .tcp_stream("127.0.0.1", port)
+            .await
+            .expect("pre-send connect retries must succeed once listener binds");
+        assert_eq!(stream.peer_addr().unwrap().port(), port);
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn connect_retries_never_retry_post_connect_http_refusal() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_c = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_c.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+                });
+            }
+        });
+
+        let connector = UpstreamConnector::new(
+            UpstreamRoute::Http {
+                host: "127.0.0.1".to_string(),
+                port: proxy_port,
+            },
+            std::time::Duration::from_secs(2),
+        )
+        .with_connect_retries(3);
+
+        let err = connector
+            .tcp_stream("target.internal", 443)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GatewayError::Upstream(msg) if msg.contains("403")));
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "HTTP 403 proxy refusal after TCP connect must never be retried"
+        );
     }
 }

@@ -894,6 +894,7 @@ async fn proxy_endpoints_without_backend_are_501_but_recovery_view_works() {
     let home = temp_home("recnobackend");
     let mut options = support::test_options(&home);
     options.test_keychain = false;
+    options.disable_system_proxy_backend = true;
     options.system_proxy_backend = None;
     options.system_proxy_context = None;
     let running = boot_with(home, options).await;

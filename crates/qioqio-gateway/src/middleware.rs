@@ -517,15 +517,15 @@ pub fn validate_middleware_spec(spec: &MiddlewareSpec) -> Result<(), String> {
         if let Some(ov) = spec.config.get("overrides").and_then(Value::as_object) {
             for k in ov.keys() {
                 if is_protected_json_key(k) {
-                    return Err(format!("param_transform cannot override protected key '{k}'"));
+                    return Err(format!(
+                        "param_transform cannot override protected key '{k}'"
+                    ));
                 }
             }
         }
         if let Some(ren) = spec.config.get("rename").and_then(Value::as_object) {
             for (k, v) in ren {
-                if is_protected_json_key(k)
-                    || v.as_str().is_some_and(is_protected_json_key)
-                {
+                if is_protected_json_key(k) || v.as_str().is_some_and(is_protected_json_key) {
                     return Err("param_transform cannot rename protected credential keys".into());
                 }
             }
@@ -678,10 +678,7 @@ fn apply_header_rules(
             }
         }
     }
-    Ok((
-        modified,
-        modified.then(|| format!("headers_updated:{ops}")),
-    ))
+    Ok((modified, modified.then(|| format!("headers_updated:{ops}"))))
 }
 
 fn apply_param_transform(
@@ -1080,7 +1077,12 @@ mod tests {
         let mut h = HeaderMap::new();
 
         let out = pipe
-            .apply_request(&snap, Some(AdapterKind::OpenAiChat), &mut h, Some(&raw_bytes))
+            .apply_request(
+                &snap,
+                Some(AdapterKind::OpenAiChat),
+                &mut h,
+                Some(&raw_bytes),
+            )
             .await;
         assert!(out.modified);
         assert_eq!(out.trace.len(), 2);
@@ -1134,7 +1136,12 @@ mod tests {
         }))
         .unwrap();
         let out = pipe
-            .apply_request(&snap, Some(AdapterKind::OpenAiChat), &mut h, Some(&oai_body))
+            .apply_request(
+                &snap,
+                Some(AdapterKind::OpenAiChat),
+                &mut h,
+                Some(&oai_body),
+            )
             .await;
         let trimmed: Value = serde_json::from_slice(out.body_bytes.as_ref().unwrap()).unwrap();
         let msgs = trimmed["messages"].as_array().unwrap();
@@ -1194,7 +1201,10 @@ mod tests {
         let snap = pipe.freeze();
         let mut h = HeaderMap::new();
         h.insert("authorization", HeaderValue::from_static("Bearer real-key"));
-        let body = serde_json::to_vec(&json!({"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]})).unwrap();
+        let body = serde_json::to_vec(
+            &json!({"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}),
+        )
+        .unwrap();
 
         let out = pipe
             .apply_request(&snap, Some(AdapterKind::OpenAiChat), &mut h, Some(&body))
@@ -1246,7 +1256,10 @@ mod tests {
             .apply_request(&snap2, Some(AdapterKind::OpenAiChat), &mut h, Some(&raw))
             .await;
         assert!(out_closed.rejected.is_some());
-        assert_eq!(out_closed.trace[0].status, MiddlewareStatus::ErrorFailClosed);
+        assert_eq!(
+            out_closed.trace[0].status,
+            MiddlewareStatus::ErrorFailClosed
+        );
     }
 
     #[tokio::test]
@@ -1310,6 +1323,9 @@ mod tests {
         }
         let on_us = t1.elapsed().as_micros() as f64 / 1000.0;
         println!("middleware_baseline_us_per_req off={off_us:.2}us on_4mw={on_us:.2}us");
-        assert!(on_us < 1000.0, "expected < 1ms/req middleware overhead, got {on_us:.2}us");
+        assert!(
+            on_us < 1000.0,
+            "expected < 1ms/req middleware overhead, got {on_us:.2}us"
+        );
     }
 }

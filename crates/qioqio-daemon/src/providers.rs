@@ -16,9 +16,7 @@ use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
-use qioqio_contract::{
-    ProviderHealth, ProviderProtocol, ProviderTestResult, RuleAction,
-};
+use qioqio_contract::{ProviderHealth, ProviderProtocol, ProviderTestResult, RuleAction};
 use qioqio_gateway::PolicyPlane;
 use qioqio_gateway::tls::UpstreamTls;
 use qioqio_platform::keychain::{KeyRef, KeychainBackend, SecretString};
@@ -202,8 +200,12 @@ pub fn scrub_secrets(raw: &str, known_secrets: &[&str]) -> String {
         }
     }
     out = scrub_prefix_tokens(&out, "sk-");
+    out = scrub_prefix_tokens(&out, "ghu_");
+    out = scrub_prefix_tokens(&out, "gho_");
+    out = scrub_prefix_tokens(&out, "ghp_");
     out = scrub_header_token(&out, "Bearer ");
     out = scrub_header_token(&out, "bearer ");
+    out = scrub_header_token(&out, "token ");
     out
 }
 
@@ -422,7 +424,10 @@ pub fn delete_provider(
             } = &rule.action
             {
                 if provider == provider_id {
-                    if let Some(fb) = fallback_provider.clone().filter(|f| !f.is_empty() && f != provider_id) {
+                    if let Some(fb) = fallback_provider
+                        .clone()
+                        .filter(|f| !f.is_empty() && f != provider_id)
+                    {
                         rule.action = RuleAction::Route {
                             model: model.clone(),
                             provider: fb,
@@ -479,14 +484,8 @@ pub async fn probe_provider(
 
     let (probe_url, extra_headers) = build_models_probe_request(&meta, &secret_str);
     let started = Instant::now();
-    let probe_res = http_request_bytes(
-        Method::GET,
-        &probe_url,
-        &extra_headers,
-        None,
-        PROBE_TIMEOUT,
-    )
-    .await;
+    let probe_res =
+        http_request_bytes(Method::GET, &probe_url, &extra_headers, None, PROBE_TIMEOUT).await;
     let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
     let now_secs = now_unix_secs_f64();
     let now_ms = now_secs * 1000.0;
@@ -675,6 +674,22 @@ pub async fn http_request_bytes(
     body: Option<Vec<u8>>,
     request_timeout: Duration,
 ) -> Result<(u16, Bytes), String> {
+    let (status, _resp_headers, bytes) =
+        http_request_with_headers(method, url, headers, body, request_timeout).await?;
+    Ok((status, bytes))
+}
+
+/// 统一 HTTP/1.1 + 严格系统 CA TLS 客户端（附带小写化的响应头，供速率限制/重试解析）。
+///
+/// # Errors
+/// URL 非法、连接超时/失败、TLS 证书校验失败或响应超限。
+pub async fn http_request_with_headers(
+    method: Method,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<Vec<u8>>,
+    request_timeout: Duration,
+) -> Result<(u16, BTreeMap<String, String>, Bytes), String> {
     let (host, port, path_and_query, is_tls) = parse_http_url_full(url)?;
     let host_header = if (is_tls && port == 443) || (!is_tls && port == 80) {
         host.clone()
@@ -684,13 +699,17 @@ pub async fn http_request_bytes(
     let mut builder = Request::builder()
         .method(method)
         .uri(path_and_query)
-        .header(http::header::HOST, host_header)
-        .header(http::header::ACCEPT, "application/json");
+        .header(http::header::HOST, host_header);
+    let has_accept = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("accept"));
+    if !has_accept {
+        builder = builder.header(http::header::ACCEPT, "application/json");
+    }
     for (k, v) in headers {
         let name = HeaderName::from_bytes(k.as_bytes())
             .map_err(|err| format!("invalid header name: {err}"))?;
-        let val = HeaderValue::from_str(v)
-            .map_err(|err| format!("invalid header value: {err}"))?;
+        let val = HeaderValue::from_str(v).map_err(|err| format!("invalid header value: {err}"))?;
         builder = builder.header(name, val);
     }
     let payload = body.map(Bytes::from).unwrap_or_default();
@@ -705,8 +724,8 @@ pub async fn http_request_bytes(
 
     if is_tls {
         // 严格启用系统 CA + Hostname 校验，绝不关闭或绕过 TLS 验证。
-        let upstream_tls = UpstreamTls::new(&[])
-            .map_err(|err| format!("init upstream TLS failed: {err}"))?;
+        let upstream_tls =
+            UpstreamTls::new(&[]).map_err(|err| format!("init upstream TLS failed: {err}"))?;
         let tls_stream = upstream_tls
             .connect(&host, port, tcp, request_timeout)
             .await
@@ -721,7 +740,7 @@ async fn send_h1_over_io<IO>(
     io: IO,
     req: Request<Full<Bytes>>,
     request_timeout: Duration,
-) -> Result<(u16, Bytes), String>
+) -> Result<(u16, BTreeMap<String, String>, Bytes), String>
 where
     IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
@@ -733,15 +752,31 @@ where
     });
     let resp = tokio::time::timeout(request_timeout, sender.send_request(req))
         .await
-        .map_err(|_| format!("HTTP request timed out after {}ms", request_timeout.as_millis()))?
+        .map_err(|_| {
+            format!(
+                "HTTP request timed out after {}ms",
+                request_timeout.as_millis()
+            )
+        })?
         .map_err(|err| format!("HTTP send failed: {err}"))?;
     let status = resp.status().as_u16();
+    let mut resp_headers = BTreeMap::new();
+    for (k, v) in resp.headers() {
+        if let Ok(val) = v.to_str() {
+            resp_headers.insert(k.as_str().to_ascii_lowercase(), val.to_string());
+        }
+    }
     let limited = Limited::new(resp.into_body(), MAX_HTTP_RESPONSE_BYTES);
-    let collected = limited
-        .collect()
+    let collected = tokio::time::timeout(request_timeout, limited.collect())
         .await
+        .map_err(|_| {
+            format!(
+                "HTTP response body timed out after {}ms",
+                request_timeout.as_millis()
+            )
+        })?
         .map_err(|err| format!("read HTTP response failed: {err}"))?;
-    Ok((status, collected.to_bytes()))
+    Ok((status, resp_headers, collected.to_bytes()))
 }
 
 fn persist_providers_strict(path: &Path, reg: &ProviderRegistry) -> Result<(), String> {
@@ -749,8 +784,8 @@ fn persist_providers_strict(path: &Path, reg: &ProviderRegistry) -> Result<(), S
 }
 
 fn write_json_private<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
-    let raw = serde_json::to_vec_pretty(val)
-        .map_err(|err| format!("serialize JSON failed: {err}"))?;
+    let raw =
+        serde_json::to_vec_pretty(val).map_err(|err| format!("serialize JSON failed: {err}"))?;
     write_private_atomic(path, &raw)
         .map_err(|err| format!("write {} failed: {err}", path.display()))
 }
@@ -778,7 +813,11 @@ mod tests {
 
         let scoped_openai = ks.scoped_reader("openai");
         assert_eq!(
-            scoped_openai.read_key("openai").unwrap().unwrap().expose_secret(),
+            scoped_openai
+                .read_key("openai")
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
             "sk-openai-secret-9999"
         );
         let denied = scoped_openai.read_key("anthropic").unwrap_err();
@@ -840,27 +879,14 @@ mod tests {
         ks.set_key("openai", "sk-test-secret", 1.0).unwrap();
 
         // 非强制删除被规则引用的 Provider 必须拒绝并返回关联规则 ID
-        let err = delete_provider(
-            "openai",
-            false,
-            &plane,
-            &ks,
-            &providers_path,
-            &rules_path,
-        )
-        .unwrap_err();
-        assert!(matches!(err, ProviderDeleteError::InUse(ref ids) if ids == &vec!["r-route".to_string()]));
+        let err = delete_provider("openai", false, &plane, &ks, &providers_path, &rules_path)
+            .unwrap_err();
+        assert!(
+            matches!(err, ProviderDeleteError::InUse(ref ids) if ids == &vec!["r-route".to_string()])
+        );
 
         // force=true 自动把规则主 Provider 切换到可用 fallback（mock），清空悬空引用并清除钥匙串密钥
-        delete_provider(
-            "openai",
-            true,
-            &plane,
-            &ks,
-            &providers_path,
-            &rules_path,
-        )
-        .unwrap();
+        delete_provider("openai", true, &plane, &ks, &providers_path, &rules_path).unwrap();
         assert!(plane.providers().unwrap().get("openai").is_none());
         assert!(!ks.has_key("openai"));
         let updated_rule = plane.rules().rule("r-route").unwrap().clone();

@@ -74,18 +74,17 @@ pub use process::{
     FakeProcessControl, FakeProcessInfo, ProcessControl, ProcessInfo, PsProcessInfo,
 };
 pub use recover::{RecoveryOptions, RecoveryReport, owner_alive, recover_journal};
+pub use scproxy::ScProxySystemProxyBackend;
 pub use socket_process::{
     FakeSocketProcessResolver, MacosSocketProcessResolver, NoopSocketProcessResolver,
-    SocketPeerProcess, SocketProcessResolver, classify_process, parse_lsof_pcn,
-    parse_ps_lstart_and_args,
+    SocketPeerProcess, SocketProcessResolver, SocketResolverMetricsSnapshot, classify_process,
+    parse_lsof_pcn, parse_lsof_pcn_table, parse_netstat_anv_tcp, parse_ps_lstart_and_args,
 };
 pub use transaction::{
     ApplyOutcome, BeginPlan, Phase, RestoreOutcome, SystemContext, SystemProxyTransaction,
     assert_no_pac_conflict, restore_payload, select_takeover_services, validate_takeover_request,
 };
-pub use watchdog::{
-    SystemProxyWatchdog, WatchdogConfig, WatchdogDecision, WatchdogTickInput,
-};
+pub use watchdog::{SystemProxyWatchdog, WatchdogConfig, WatchdogDecision, WatchdogTickInput};
 
 /// 诚实输出 macOS 与 Windows 网络兼容与测试覆盖矩阵（明确区分已实测 vs 本机未测试）。
 #[must_use]

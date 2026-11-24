@@ -194,7 +194,10 @@ impl PluginHost {
             .iter()
             .any(|p| p.manifest.plugin_id == manifest.plugin_id)
         {
-            return Err(format!("plugin '{}' is already installed", manifest.plugin_id));
+            return Err(format!(
+                "plugin '{}' is already installed",
+                manifest.plugin_id
+            ));
         }
 
         let record = PluginRecord {
@@ -533,7 +536,9 @@ impl PluginHost {
             return Err(format!("plugin '{plugin_id}' not found"));
         };
         let Some(prev) = guard.plugins[pos].previous_version.take() else {
-            return Err(format!("plugin '{plugin_id}' has no previous version to roll back to"));
+            return Err(format!(
+                "plugin '{plugin_id}' has no previous version to roll back to"
+            ));
         };
         let cur_ver = guard.plugins[pos].manifest.version.clone();
         let was_enabled = guard.plugins[pos].state == PluginLifecycleState::Enabled;
@@ -613,10 +618,7 @@ impl PluginHost {
         if cfg.id.trim().is_empty() || cfg.name.trim().is_empty() {
             return Err("external MCP server id and name cannot be empty".into());
         }
-        if !matches!(
-            cfg.transport.as_str(),
-            "stdio" | "sse" | "streamable_http"
-        ) {
+        if !matches!(cfg.transport.as_str(), "stdio" | "sse" | "streamable_http") {
             return Err("transport must be stdio, sse, or streamable_http".into());
         }
         if cfg.command_or_url.trim().is_empty() {
@@ -754,11 +756,17 @@ pub fn validate_plugin_manifest(
         let cap_ok = match perm.as_str() {
             "contribute_middleware" => caps.contains("gateway_middleware"),
             "subscribe_gateway_hooks" => caps.contains("gateway_hook"),
-            "read_usage_summary" => caps.contains("usage_analytics_slot") || caps.contains("dashboard_slot"),
+            "read_usage_summary" => {
+                caps.contains("usage_analytics_slot") || caps.contains("dashboard_slot")
+            }
             "manage_external_mcp_config" => caps.contains("external_mcp_config"),
             "provide_skill_guidance" => caps.contains("skill_pack"),
-            "register_ui_slot" => caps.contains("dashboard_slot") || caps.contains("usage_analytics_slot"),
-            "read_routing_config" => caps.contains("routing_strategy") || caps.contains("gateway_middleware"),
+            "register_ui_slot" => {
+                caps.contains("dashboard_slot") || caps.contains("usage_analytics_slot")
+            }
+            "read_routing_config" => {
+                caps.contains("routing_strategy") || caps.contains("gateway_middleware")
+            }
             _ => false,
         };
         if !cap_ok {
@@ -822,10 +830,22 @@ fn activate_plugin_resources(
 ) -> Result<Vec<String>, String> {
     let mut resources = Vec::new();
     let pid = &rec.manifest.plugin_id;
-    let has_mw = rec.granted_permissions.iter().any(|p| p == "contribute_middleware");
-    let has_hook = rec.granted_permissions.iter().any(|p| p == "subscribe_gateway_hooks");
+    let has_mw = rec
+        .granted_permissions
+        .iter()
+        .any(|p| p == "contribute_middleware");
+    let has_hook = rec
+        .granted_permissions
+        .iter()
+        .any(|p| p == "subscribe_gateway_hooks");
 
-    if has_mw && rec.manifest.capabilities.iter().any(|c| c == "gateway_middleware") {
+    if has_mw
+        && rec
+            .manifest
+            .capabilities
+            .iter()
+            .any(|c| c == "gateway_middleware")
+    {
         let mw_id = format!("mw-plugin-{pid}");
         let hdr_name = rec
             .config
@@ -857,7 +877,13 @@ fn activate_plugin_resources(
         resources.push(mw_id);
     }
 
-    if has_hook && rec.manifest.capabilities.iter().any(|c| c == "gateway_hook") {
+    if has_hook
+        && rec
+            .manifest
+            .capabilities
+            .iter()
+            .any(|c| c == "gateway_hook")
+    {
         let hk_id = format!("hk-plugin-{pid}");
         let mode = match rec.config.get("mode").and_then(Value::as_str) {
             Some("sync") => HookMode::Sync,
@@ -926,8 +952,7 @@ fn check_version_constraint(host: &str, expr: &str) -> bool {
         } else if let Some(rest) = clause.strip_prefix('^') {
             parse_semver(rest).is_some_and(|v| host_v.0 == v.0 && host_v >= v)
         } else {
-            parse_semver(clause.trim_start_matches('='))
-                .is_some_and(|v| host_v == v)
+            parse_semver(clause.trim_start_matches('=')).is_some_and(|v| host_v == v)
         };
         if !ok {
             return false;
@@ -972,7 +997,8 @@ fn builtin_plugins(now_secs: f64) -> Vec<PluginRecord> {
                 plugin_id: "qioqio.builtin.lifecycle-audit".into(),
                 name: "Gateway Lifecycle Audit Hook".into(),
                 version: "1.0.0".into(),
-                description: "异步订阅 request_received 与 response_completed 事件用于审计记录。".into(),
+                description: "异步订阅 request_received 与 response_completed 事件用于审计记录。"
+                    .into(),
                 publisher: "QioQio Official".into(),
                 plugin_api_version: PLUGIN_API_VERSION,
                 supported_qioqio_versions: ">=0.1.0".into(),
@@ -997,7 +1023,8 @@ fn builtin_plugins(now_secs: f64) -> Vec<PluginRecord> {
                 plugin_id: "qioqio.builtin.external-mcp-adapter".into(),
                 name: "External MCP Config Adapter".into(),
                 version: "1.0.0".into(),
-                description: "仅管理外部 Agent 的 MCP Server 声明式配置；绝不构建内置工具运行时。".into(),
+                description: "仅管理外部 Agent 的 MCP Server 声明式配置；绝不构建内置工具运行时。"
+                    .into(),
                 publisher: "QioQio Official".into(),
                 plugin_api_version: PLUGIN_API_VERSION,
                 supported_qioqio_versions: ">=0.1.0".into(),
@@ -1019,7 +1046,8 @@ fn builtin_plugins(now_secs: f64) -> Vec<PluginRecord> {
                 plugin_id: "qioqio.builtin.agent-skill-pack".into(),
                 name: "QioQio Agent Guidance Pack".into(),
                 version: "1.0.0".into(),
-                description: "向受支持 Agent 提供 QioQio 代理配置与故障排查说明（非可执行工具）。".into(),
+                description: "向受支持 Agent 提供 QioQio 代理配置与故障排查说明（非可执行工具）。"
+                    .into(),
                 publisher: "QioQio Official".into(),
                 plugin_api_version: PLUGIN_API_VERSION,
                 supported_qioqio_versions: ">=0.1.0".into(),
@@ -1044,7 +1072,8 @@ fn builtin_plugins(now_secs: f64) -> Vec<PluginRecord> {
                 plugin_id: "qioqio.builtin.analytics-slot".into(),
                 name: "Traffic Usage Analytics Slot".into(),
                 version: "1.0.0".into(),
-                description: "在流量分析页扩展独立只读统计 Slot（展示模型/Middleware 观测概览）。".into(),
+                description: "在流量分析页扩展独立只读统计 Slot（展示模型/Middleware 观测概览）。"
+                    .into(),
                 publisher: "QioQio Official".into(),
                 plugin_api_version: PLUGIN_API_VERSION,
                 supported_qioqio_versions: ">=0.1.0".into(),
@@ -1129,22 +1158,36 @@ mod tests {
         bad_api.plugin_api_version = 99;
         let res_api = validate_plugin_manifest(&bad_api, QIOQIO_HOST_VERSION);
         assert!(!res_api.valid);
-        assert!(res_api.errors.iter().any(|e| e.contains("pluginApiVersion")));
+        assert!(
+            res_api
+                .errors
+                .iter()
+                .any(|e| e.contains("pluginApiVersion"))
+        );
 
         let mut bad_cap = sample_manifest("com.test.cap", "1.0.0");
         bad_cap.capabilities.push("built_in_mcp_executor".into());
         let res_cap = validate_plugin_manifest(&bad_cap, QIOQIO_HOST_VERSION);
         assert!(!res_cap.valid);
-        assert!(res_cap.errors.iter().any(|e| e.contains("unknown_capability")));
+        assert!(
+            res_cap
+                .errors
+                .iter()
+                .any(|e| e.contains("unknown_capability"))
+        );
 
         let mut bad_perm = sample_manifest("com.test.perm", "1.0.0");
-        bad_perm.requested_permissions.push("read_other_provider_keys".into());
+        bad_perm
+            .requested_permissions
+            .push("read_other_provider_keys".into());
         let res_perm = validate_plugin_manifest(&bad_perm, QIOQIO_HOST_VERSION);
         assert!(!res_perm.valid);
-        assert!(res_perm
-            .errors
-            .iter()
-            .any(|e| e.contains("unknown_or_forbidden_permission")));
+        assert!(
+            res_perm
+                .errors
+                .iter()
+                .any(|e| e.contains("unknown_or_forbidden_permission"))
+        );
     }
 
     #[test]
@@ -1171,24 +1214,15 @@ mod tests {
 
     #[test]
     fn update_failure_rolls_back_cleanly_to_previous_version() {
-        let dir = std::env::temp_dir().join(format!(
-            "qioqio-plugin-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("qioqio-plugin-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let host = PluginHost::load_or_init(
-            dir.join("plugins.json"),
-            dir.join("external-mcp.json"),
-        );
+        let host =
+            PluginHost::load_or_init(dir.join("plugins.json"), dir.join("external-mcp.json"));
         let exts = ExtensionStore::in_memory(None);
 
         let m1 = sample_manifest("com.test.hdr", "1.0.0");
-        host.install(
-            m1,
-            json!({"headerName":"x-v","headerValue":"v1"}),
-            1.0,
-        )
-        .unwrap();
+        host.install(m1, json!({"headerName":"x-v","headerValue":"v1"}), 1.0)
+            .unwrap();
         host.enable("com.test.hdr", &exts, 2.0).unwrap();
 
         let m2_bad = sample_manifest("com.test.hdr", "2.0.0");

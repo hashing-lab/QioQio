@@ -54,7 +54,10 @@ impl UpstreamRoute {
     /// 当 scheme 不受支持、缺少端口或 host 非法时返回可读错误（不包含凭据）。
     pub fn parse_probe_str(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("direct") {
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("direct")
+        {
             return Ok(Self::Direct);
         }
         let (is_socks5, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
@@ -140,11 +143,15 @@ impl Default for Timeouts {
     }
 }
 
-/// 请求体上限（防无界缓冲；流式透传支持大文件上传）。
+/// 请求体上限与网关并发/建连重试限制（防无界缓冲；流式透传支持大文件上传）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// 单请求 body 最大字节数；超限显式 413。
     pub max_request_body_bytes: u64,
+    /// 在途并发请求上限（`0` 表示不启用信号量限制；daemon 由 `settings.concurrency` 注入）。
+    pub max_concurrent_requests: usize,
+    /// 预发送阶段上游 TCP 建连瞬断/超时的重试次数（`0` 表示不重试；绝不重试已发送请求的响应错误）。
+    pub upstream_connect_retries: u32,
 }
 
 impl Default for Limits {
@@ -152,6 +159,8 @@ impl Default for Limits {
         // 大文件流式上传上限（2 GiB）；需改写检查的 JSON 另受 UploadConfig 控制。
         Self {
             max_request_body_bytes: 2 * 1024 * 1024 * 1024,
+            max_concurrent_requests: 0,
+            upstream_connect_retries: 0,
         }
     }
 }
@@ -305,7 +314,9 @@ impl GatewayConfig {
             });
         }
 
-        if let UpstreamRoute::Http { port, .. } | UpstreamRoute::Socks5 { port, .. } = &self.upstream {
+        if let UpstreamRoute::Http { port, .. } | UpstreamRoute::Socks5 { port, .. } =
+            &self.upstream
+        {
             // 防代理环：upstream 端口不得等于任何 QioQio 服务端口
             // （archive frontend.py `_validate_ports` 语义，与 host 无关）。
             if *port != 0 {

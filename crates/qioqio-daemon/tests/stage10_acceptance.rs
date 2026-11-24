@@ -51,9 +51,7 @@ async fn read_http_req_str(stream: &mut TcpStream) -> Option<String> {
                 })
             });
             if is_chunked {
-                if buf[hdr_end + 4..]
-                    .windows(5)
-                    .any(|w| w == b"0\r\n\r\n")
+                if buf[hdr_end + 4..].windows(5).any(|w| w == b"0\r\n\r\n")
                     || buf[hdr_end + 4..].starts_with(b"0\r\n\r\n")
                 {
                     break;
@@ -78,12 +76,16 @@ async fn read_http_req_str(stream: &mut TcpStream) -> Option<String> {
         {
             break;
         }
-        if buf.windows(4).position(|w| w == b"\r\n\r\n").is_some_and(|h| {
-            String::from_utf8_lossy(&buf[..h])
-                .to_ascii_lowercase()
-                .contains("transfer-encoding: chunked")
-                && buf[h + 4..].windows(5).any(|w| w == b"0\r\n\r\n")
-        }) {
+        if buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .is_some_and(|h| {
+                String::from_utf8_lossy(&buf[..h])
+                    .to_ascii_lowercase()
+                    .contains("transfer-encoding: chunked")
+                    && buf[h + 4..].windows(5).any(|w| w == b"0\r\n\r\n")
+            })
+        {
             break;
         }
     }
@@ -111,8 +113,7 @@ async fn spawn_mock_llm_and_oauth_server() -> (u16, tokio::task::JoinHandle<()>)
                 let method = parts.next().unwrap_or("");
                 let raw_target = parts.next().unwrap_or("");
                 let req_path = if let Some(rest) = raw_target.strip_prefix("http://") {
-                    rest.find('/')
-                        .map_or("/", |idx| &rest[idx..])
+                    rest.find('/').map_or("/", |idx| &rest[idx..])
                 } else {
                     raw_target
                 };
@@ -368,10 +369,7 @@ async fn stage10_cross_cutting_e2e_acceptance_scenarios_a_through_h() {
     .await;
     assert_eq!(test_prov.status, 200);
     assert_eq!(test_prov.json()["ok"], true);
-    assert_eq!(
-        test_prov.json()["discoveredModels"][1],
-        "claude-sonnet-4"
-    );
+    assert_eq!(test_prov.json()["discoveredModels"][1], "claude-sonnet-4");
 
     let priced_model = http_request(
         control_port,
@@ -517,7 +515,10 @@ async fn stage10_cross_cutting_e2e_acceptance_scenarios_a_through_h() {
     fake_proxy.set_active("HTTPSPort", json!(7890));
     fake_proxy.set_service_config("Wi-Fi", "HTTPSPort", json!(7890));
     let wd = evaluate_watchdog_tick(&rt, true, true).await;
-    assert_eq!(wd, qioqio_platform::WatchdogDecision::ExternalConflictDetected);
+    assert_eq!(
+        wd,
+        qioqio_platform::WatchdogDecision::ExternalConflictDetected
+    );
     assert_eq!(fake_proxy.active_map()["HTTPSPort"], json!(7890));
 
     let ch = qioqio_capture::build_sample_quic_tls_client_hello("api.anthropic.com", "h3");
@@ -549,7 +550,9 @@ async fn stage10_cross_cutting_e2e_acceptance_scenarios_a_through_h() {
         "POST",
         "/api/network/upstream/probe",
         Some(&token),
-        Some(&format!(r#"{{"upstream":"http://127.0.0.1:{frontend_port}"}}"#)),
+        Some(&format!(
+            r#"{{"upstream":"http://127.0.0.1:{frontend_port}"}}"#
+        )),
     )
     .await;
     assert_eq!(loop_probe.json()["failureKind"], "proxy_loop");
@@ -591,7 +594,11 @@ async fn stage10_cross_cutting_e2e_acceptance_scenarios_a_through_h() {
     .await;
     assert_eq!(reqs_res.status, 200);
     let rlist = reqs_res.json()["requests"].as_array().unwrap().clone();
-    assert!(rlist.len() >= 2, "expected at least 2 proxied flows: {}", reqs_res.body);
+    assert!(
+        rlist.len() >= 2,
+        "expected at least 2 proxied flows: {}",
+        reqs_res.body
+    );
     let priced_row = rlist
         .iter()
         .find(|r| r["protocol"] == "http" && r["actualModel"] == "claude-sonnet-4")
@@ -622,7 +629,12 @@ async fn stage10_cross_cutting_e2e_acceptance_scenarios_a_through_h() {
     )
     .await
     .json();
-    assert!(usage_res["coverage"]["observedUsageRequests"].as_u64().unwrap() >= 2);
+    assert!(
+        usage_res["coverage"]["observedUsageRequests"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
 
     let sess_res = http_request(control_port, "GET", "/api/sessions", Some(&token), None).await;
     assert_eq!(sess_res.status, 200);
@@ -710,7 +722,10 @@ fn read_rss_kib(pid: u32) -> Option<u64> {
     if !out.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
 fn percentile_ms(samples: &[f64], p: f64) -> f64 {
@@ -749,7 +764,8 @@ async fn stage10_live_binary_gateway_performance_benchmark() {
     let mut proxy_ms = Vec::with_capacity(40);
     for _ in 0..40 {
         let (st, _, _, dur) =
-            send_proxy_http_post(daemon.frontend, mock_port, "/v1/chat/completions", req_body).await;
+            send_proxy_http_post(daemon.frontend, mock_port, "/v1/chat/completions", req_body)
+                .await;
         assert_eq!(st, 200);
         proxy_ms.push(dur.as_secs_f64() * 1000.0);
     }
@@ -775,12 +791,14 @@ async fn stage10_live_binary_gateway_performance_benchmark() {
     let throughput_rps = 80.0 / conc_elapsed_secs.max(0.0001);
 
     // 4. Streaming SSE TTFT (5 reqs)
-    let sse_body = r#"{"model":"claude-sonnet-4","stream":true,"messages":[{"role":"user","content":"sse"}]}"#;
+    let sse_body =
+        r#"{"model":"claude-sonnet-4","stream":true,"messages":[{"role":"user","content":"sse"}]}"#;
     let mut sse_ttft_ms = Vec::with_capacity(5);
     let mut sse_total_ms = Vec::with_capacity(5);
     for _ in 0..5 {
         let (st, body, ttft, tot) =
-            send_proxy_http_post(daemon.frontend, mock_port, "/v1/chat/completions", sse_body).await;
+            send_proxy_http_post(daemon.frontend, mock_port, "/v1/chat/completions", sse_body)
+                .await;
         assert_eq!(st, 200);
         assert!(body.contains("data: [DONE]"));
         assert!(

@@ -21,10 +21,25 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::backend::{SystemProxyBackend, TakeoverSpec, VerifyExpectation, VerifyReport};
 use crate::error::{PlatformError, Result};
 use crate::model::{JsonMap, ProxySnapshot, boolish, int_of, string_of, strip_internal};
+
+/// 内嵌 `scproxy.swift` 源码，生产路径自动同步到 runtime bin 目录并在需要接管时按 SHA-256 按需编译。
+pub const SCPROXY_SWIFT_SOURCE: &str = include_str!("../resources/scproxy.swift");
+
+/// 返回内嵌 `scproxy.swift` 的 SHA-256 十六进制摘要（用于增量编译校验）。
+#[must_use]
+pub fn embedded_source_sha256() -> String {
+    let digest = Sha256::digest(SCPROXY_SWIFT_SOURCE.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
 
 /// networksetup 默认路径（Python `shutil.which` 回退值一致）。
 pub const NETWORKSETUP: &str = "/usr/sbin/networksetup";
@@ -150,6 +165,8 @@ pub struct ScProxySystemProxyBackend {
     networksetup: PathBuf,
     /// CLI runner（真实 [`StdRunner`]；测试注入脚本化 runner）。
     runner: Box<dyn CliRunner>,
+    /// 是否由测试注入了自定义 `CliRunner`（测试桩路径不检查宿主磁盘 `helper` 文件存在性）。
+    using_custom_runner: bool,
     /// 调用记录（诊断；不含 stdin 内容）。
     call_log: Mutex<Vec<CallEntry>>,
 }
@@ -172,14 +189,99 @@ impl ScProxySystemProxyBackend {
             helper,
             networksetup: PathBuf::from(NETWORKSETUP),
             runner: Box::new(StdRunner),
+            using_custom_runner: false,
             call_log: Mutex::new(Vec::new()),
         }
+    }
+
+    /// 生产路径只读解析 `scproxy` helper 位置（优先级：`QIOQIO_SCPROXY_BIN` > 同目录兄弟二进制 > `<bin_dir>/scproxy`）。
+    /// 本方法绝不触发 `swiftc` 编译或写入磁盘。
+    #[must_use]
+    pub fn resolve_helper_path(bin_dir: &Path) -> PathBuf {
+        if let Ok(env_bin) = std::env::var("QIOQIO_SCPROXY_BIN") {
+            let trimmed = env_bin.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let sibling = dir.join("scproxy");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+        bin_dir.join("scproxy")
+    }
+
+    /// 生产路径只读构造：绑定解析后的 `scproxy` 路径，绝不在只读探测/启动时触发编译。
+    #[must_use]
+    pub fn resolve_for_production(bin_dir: &Path) -> Self {
+        Self::new(Self::resolve_helper_path(bin_dir))
+    }
+
+    /// 返回绑定 helper 的路径。
+    #[must_use]
+    pub fn helper_path(&self) -> &Path {
+        &self.helper
+    }
+
+    /// 在显式执行接管 / doctor 时按需编译内嵌 `scproxy.swift` 到 `bin_dir/scproxy`（通过 SHA-256 戳跳过重复编译）。
+    pub fn ensure_embedded_helper(bin_dir: &Path) -> Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let resolved = Self::resolve_helper_path(bin_dir);
+        if resolved != bin_dir.join("scproxy") && resolved.is_file() {
+            return Ok(resolved);
+        }
+
+        let expected_sha = embedded_source_sha256();
+        let sha_file = bin_dir.join("scproxy.sha256");
+        let target = bin_dir.join("scproxy");
+        if target.is_file()
+            && let Ok(existing_sha) = std::fs::read_to_string(&sha_file)
+            && existing_sha.trim() == expected_sha
+        {
+            return Ok(target);
+        }
+
+        std::fs::create_dir_all(bin_dir).map_err(|err| {
+            PlatformError::ScProxy(format!(
+                "create scproxy bin dir {}: {err}",
+                bin_dir.display()
+            ))
+        })?;
+        let _ = std::fs::set_permissions(bin_dir, std::fs::Permissions::from_mode(0o700));
+
+        let src_path = bin_dir.join("scproxy.swift");
+        std::fs::write(&src_path, SCPROXY_SWIFT_SOURCE).map_err(|err| {
+            PlatformError::ScProxy(format!("write embedded scproxy.swift: {err}"))
+        })?;
+        let _ = std::fs::set_permissions(&src_path, std::fs::Permissions::from_mode(0o600));
+
+        let tmp_out = bin_dir.join(format!("scproxy.tmp.{}", std::process::id()));
+        Self::ensure_helper(&src_path, &tmp_out)?;
+        std::fs::set_permissions(&tmp_out, std::fs::Permissions::from_mode(0o700))
+            .map_err(|err| PlatformError::ScProxy(format!("chmod scproxy helper: {err}")))?;
+        std::fs::rename(&tmp_out, &target).map_err(|err| {
+            let _ = std::fs::remove_file(&tmp_out);
+            PlatformError::ScProxy(format!("rename scproxy helper: {err}"))
+        })?;
+        std::fs::write(&sha_file, format!("{expected_sha}\n"))
+            .map_err(|err| PlatformError::ScProxy(format!("write scproxy sha256 stamp: {err}")))?;
+        let _ = std::fs::set_permissions(&sha_file, std::fs::Permissions::from_mode(0o600));
+        Ok(target)
     }
 
     /// 替换 runner（诊断 / 审计 / 测试）。
     #[must_use]
     pub fn with_runner(mut self, runner: Box<dyn CliRunner>) -> Self {
         self.runner = runner;
+        self.using_custom_runner = true;
         self
     }
 
@@ -234,6 +336,12 @@ impl ScProxySystemProxyBackend {
     }
 
     fn helper_command(&self, command: &str) -> Result<Value> {
+        if !self.using_custom_runner && !self.helper.is_file() {
+            return Err(PlatformError::ScProxy(format!(
+                "helper_not_built: scproxy helper not found at {}",
+                self.helper.display()
+            )));
+        }
         let argv = vec![self.helper.display().to_string(), command.to_string()];
         let output = self
             .runner

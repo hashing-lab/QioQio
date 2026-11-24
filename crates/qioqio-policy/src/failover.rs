@@ -59,8 +59,14 @@ pub fn resolve_session_key(
         };
     }
     if let Some(agent) = agent_stable_key.map(str::trim).filter(|s| !s.is_empty()) {
-        let ep = endpoint_id.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("*");
-        let mod_fam = model_family.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("*");
+        let ep = endpoint_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("*");
+        let mod_fam = model_family
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("*");
         return ResolvedSessionKey {
             key: Some(format!("local:{agent}:{ep}:{mod_fam}")),
             source: SessionKeySource::LocalDerived,
@@ -107,10 +113,10 @@ pub fn check_protocol_failover_compatibility(
         )
         .to_lowercase())
     } else {
-        Err(format!(
-            "protocol_incompatible:source_{clean}_incompatible_with_{target_protocol:?}"
+        Err(
+            format!("protocol_incompatible:source_{clean}_incompatible_with_{target_protocol:?}")
+                .to_lowercase(),
         )
-        .to_lowercase())
     }
 }
 
@@ -234,8 +240,8 @@ pub fn classify_retry_decision(
             }
         }
         FailureKind::UpstreamTimeout | FailureKind::ResponseAborted => {
-            let safe = policy.retry_on_timeout
-                && (is_idempotent || policy.allow_non_idempotent_retry);
+            let safe =
+                policy.retry_on_timeout && (is_idempotent || policy.allow_non_idempotent_retry);
             RetryDecision {
                 allow_retry_or_failover: safe,
                 degrade_credentials: false,
@@ -339,7 +345,12 @@ impl CircuitBreakerRegistry {
 
     /// 仅只读检查（不消耗探针配额，用于多阶段预检）。
     #[must_use]
-    pub fn peek_state(&self, provider_id: &str, now_secs: f64, half_open_probe_limit: u32) -> CircuitAccess {
+    pub fn peek_state(
+        &self,
+        provider_id: &str,
+        now_secs: f64,
+        half_open_probe_limit: u32,
+    ) -> CircuitAccess {
         let Some(entry) = self.entries.get(provider_id) else {
             return CircuitAccess::Allowed;
         };
@@ -413,7 +424,9 @@ impl CircuitBreakerRegistry {
 
         let immediate_open = matches!(
             kind,
-            FailureKind::HttpAuthError | FailureKind::HttpRateLimited | FailureKind::TlsVerifyFailed
+            FailureKind::HttpAuthError
+                | FailureKind::HttpRateLimited
+                | FailureKind::TlsVerifyFailed
         ) || entry.state == CircuitState::HalfOpen;
 
         if immediate_open || entry.failure_count >= 2 {
@@ -493,8 +506,12 @@ mod tests {
     #[test]
     fn protocol_failover_rejects_cross_protocol_rewrite() {
         assert!(
-            check_protocol_failover_compatibility("openai_chat", ProviderProtocol::OpenaiCompat, true)
-                .is_ok()
+            check_protocol_failover_compatibility(
+                "openai_chat",
+                ProviderProtocol::OpenaiCompat,
+                true
+            )
+            .is_ok()
         );
         assert!(
             check_protocol_failover_compatibility(
@@ -576,7 +593,10 @@ mod tests {
         assert_eq!(reg.check_access("p1", 20.0, 1), CircuitAccess::OpenBlocked);
 
         // 冷却结束后（t=45）进入半开：仅放行 1 个探针，并发第 2 个被阻塞防流量倾斜
-        assert_eq!(reg.check_access("p1", 45.0, 1), CircuitAccess::HalfOpenProbe);
+        assert_eq!(
+            reg.check_access("p1", 45.0, 1),
+            CircuitAccess::HalfOpenProbe
+        );
         assert_eq!(
             reg.check_access("p1", 45.0, 1),
             CircuitAccess::HalfOpenSaturated
@@ -589,7 +609,10 @@ mod tests {
         assert_eq!(snap1[0].recovery_ramp_pct, 50);
 
         // 第 2 次成功探针 -> 恢复 Closed 100%
-        assert_eq!(reg.check_access("p1", 46.0, 1), CircuitAccess::HalfOpenProbe);
+        assert_eq!(
+            reg.check_access("p1", 46.0, 1),
+            CircuitAccess::HalfOpenProbe
+        );
         reg.record_success("p1");
         let snap2 = reg.snapshots(46.0);
         assert_eq!(snap2[0].state, CircuitState::Closed);

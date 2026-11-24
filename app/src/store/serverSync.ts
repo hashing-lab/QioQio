@@ -24,6 +24,7 @@ import {
 } from "@/lib/api/adapters";
 import type { ProxySnapshot, RuntimeEvent } from "@/lib/api/schema";
 import { RuntimeEventChannel, type EventChannelState } from "@/lib/api/sse";
+import { fetchCapabilitySnapshot } from "@/lib/capabilities/service";
 import { agentRuleId } from "@/lib/routing";
 import { useQio } from "./useQio";
 
@@ -156,6 +157,17 @@ export function refreshPlugins(): Promise<boolean> {
   });
 }
 
+export function refreshCapabilities(): Promise<boolean> {
+  return swallow("capabilities", async () => {
+    const st = useQio.getState();
+    const res = await fetchCapabilitySnapshot(st.plugins, st.externalMcpServers);
+    useQio.setState({
+      capabilities: res.snapshot,
+      capabilitiesSource: res.dataSource,
+    });
+  });
+}
+
 export function refreshProviders(): Promise<boolean> {
   return swallow("providers", async () => {
     const { providers } = await api.providers();
@@ -172,8 +184,15 @@ export function refreshModels(): Promise<boolean> {
 
 export function refreshSubscriptions(): Promise<boolean> {
   return swallow("subscriptions", async () => {
-    const { subscriptions } = await api.subscriptions();
-    useQio.setState({ subscriptions });
+    const [{ subscriptions }, adaptersResp] = await Promise.all([
+      api.subscriptions(),
+      api.subscriptionAdapters().catch(() => ({ adapters: [] })),
+    ]);
+    useQio.setState((prev) => ({
+      subscriptions,
+      subscriptionAdapters:
+        adaptersResp.adapters.length > 0 ? adaptersResp.adapters : prev.subscriptionAdapters,
+    }));
   });
 }
 
@@ -247,7 +266,7 @@ export async function refreshAll(): Promise<void> {
     refreshRules(),
     refreshRouting(),
     refreshExtensions(),
-    refreshPlugins(),
+    refreshPlugins().then(() => refreshCapabilities()),
     refreshProviders(),
     refreshModels(),
     refreshSubscriptions(),
@@ -311,13 +330,17 @@ export function connectRuntime(): () => void {
       case "provider.tested":
         schedule("providers", refreshProviders);
         schedule("models", refreshModels);
+        schedule("routing", refreshRouting);
         schedule("rules", refreshRules);
         break;
       case "models.updated":
         schedule("models", refreshModels);
+        schedule("routing", refreshRouting);
         break;
       case "subscription.updated":
         schedule("subscriptions", refreshSubscriptions);
+        schedule("models", refreshModels);
+        schedule("routing", refreshRouting);
         break;
       case "rules.updated":
         schedule("rules", refreshRules);
@@ -330,8 +353,11 @@ export function connectRuntime(): () => void {
         schedule("extensions", refreshExtensions);
         break;
       case "plugins.updated":
-        schedule("plugins", refreshPlugins);
+        schedule("plugins", () => refreshPlugins().then(() => refreshCapabilities()));
         schedule("extensions", refreshExtensions);
+        break;
+      case "capabilities.updated":
+        schedule("capabilities", refreshCapabilities);
         break;
       case "recovery.phase":
         schedule("status", refreshStatus);

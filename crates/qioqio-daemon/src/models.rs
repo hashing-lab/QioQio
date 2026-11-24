@@ -158,9 +158,8 @@ impl ModelCatalogStore {
                 if let Some(ref new_entries) = model.provider_entries {
                     let entries = existing.provider_entries.get_or_insert_with(Vec::new);
                     for ne in new_entries {
-                        if let Some(pos) = entries
-                            .iter()
-                            .position(|e| e.provider_id == ne.provider_id)
+                        if let Some(pos) =
+                            entries.iter().position(|e| e.provider_id == ne.provider_id)
                         {
                             entries[pos] = ne.clone();
                         } else {
@@ -212,12 +211,7 @@ impl ModelCatalogStore {
     }
 
     /// 合并从 Provider 探测到的模型 ID（不编造价格或未验证能力）。
-    pub fn merge_discovered(
-        &self,
-        provider_id: &str,
-        api_family: &str,
-        discovered_ids: &[String],
-    ) {
+    pub fn merge_discovered(&self, provider_id: &str, api_family: &str, discovered_ids: &[String]) {
         let doc = {
             let mut guard = self
                 .catalog
@@ -280,7 +274,11 @@ impl ModelCatalogStore {
 
     /// 查找指定 `(provider_id, model_id)` 的已配置每百万 token 价格（未知 → None）。
     #[must_use]
-    pub fn lookup_price(&self, provider_id: &str, model_id: &str) -> Option<(f64, f64, Option<f64>)> {
+    pub fn lookup_price(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Option<(f64, f64, Option<f64>)> {
         let guard = self
             .catalog
             .lock()
@@ -291,7 +289,11 @@ impl ModelCatalogStore {
             .as_ref()?
             .iter()
             .find(|e| e.provider_id == provider_id)?;
-        Some((entry.price_in_per_1m?, entry.price_out_per_1m?, entry.price_cache_read_per_1m))
+        Some((
+            entry.price_in_per_1m?,
+            entry.price_out_per_1m?,
+            entry.price_cache_read_per_1m,
+        ))
     }
 
     /// 返回 `/api/models` 选择配置文档快照。
@@ -349,8 +351,7 @@ fn sync_providers_from_entries(model: &mut Model) {
 fn persist_catalog(path: &Path, doc: &CatalogFileDoc) -> Result<(), String> {
     let raw = serde_json::to_vec_pretty(doc)
         .map_err(|err| format!("serialize models-catalog failed: {err}"))?;
-    write_private_atomic(path, &raw)
-        .map_err(|err| format!("persist models-catalog failed: {err}"))
+    write_private_atomic(path, &raw).map_err(|err| format!("persist models-catalog failed: {err}"))
 }
 
 #[cfg(test)]
@@ -404,7 +405,10 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(store.lookup_price("openai", "gpt-4o"), Some((2.5, 10.0, None)));
+        assert_eq!(
+            store.lookup_price("openai", "gpt-4o"),
+            Some((2.5, 10.0, None))
+        );
         assert!(store.lookup_price("openrouter", "gpt-4o").is_none());
     }
 }

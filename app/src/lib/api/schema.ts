@@ -344,32 +344,95 @@ export type SubscriptionAuthStatus =
   | "expiring"
   | "expired"
   | "reauth_required"
+  | "revoked"
+  | "disabled"
   | "error";
+
+export type SubscriptionQuotaWindow = {
+  name: string;
+  usedPercent?: number;
+  remaining?: number;
+  used?: number;
+  limit?: number;
+  unit: string;
+  period?: string;
+  resetAt?: number;
+  unlimited: boolean;
+  stale: boolean;
+  known: boolean;
+};
 
 export type SubscriptionQuota = {
   remaining?: number;
+  used?: number;
   limit?: number;
   unit?: string;
+  period?: string;
   resetAt?: number;
+  planType?: string;
   source: string;
   updatedAt?: number;
+  stale: boolean;
+  lastError?: string;
+  windows: SubscriptionQuotaWindow[];
   known: boolean;
+};
+
+export type SubscriptionModelRecord = {
+  id: string;
+  displayName?: string;
+  source: "provider_discovered" | "local_alias" | "inferred" | string;
+  contextWindow?: number;
+  supportsVision?: boolean;
+  supportsTools?: boolean;
+  supportedApis: string[];
+  available: boolean;
+  aliases: string[];
+};
+
+export type SubscriptionAdapterFieldSchema = {
+  key: string;
+  label: string;
+  fieldType: string;
+  required: boolean;
+  defaultValue?: string;
+  placeholder?: string;
+  description?: string;
+};
+
+export type SubscriptionAdapterDescriptor = {
+  adapterId: string;
+  providerId: string;
+  displayName: string;
+  authMethods: SubscriptionAuthMethod[];
+  supportsModelDiscovery: boolean;
+  supportsQuotaQuery: boolean;
+  supportsTokenRefresh: boolean;
+  configSchema: SubscriptionAdapterFieldSchema[];
+  notes?: string;
 };
 
 export type SubscriptionAccount = {
   id: string;
   providerId: string;
+  adapterId: string;
   label: string;
+  enabled: boolean;
+  availability: string;
   accountIdentity?: string;
   planType?: string;
   authMethod: SubscriptionAuthMethod;
   authStatus: SubscriptionAuthStatus;
   expiresAt?: number;
   availableModels: string[];
+  discoveredModels?: SubscriptionModelRecord[];
   health: ProviderHealth;
   quota?: SubscriptionQuota;
   tokenStored: boolean;
   lastError?: string;
+  lastRefreshAt?: number;
+  lastModelDiscoveryAt?: number;
+  adapterConfig?: Record<string, string>;
   oauthAuthorizeUrl?: string;
   oauthTokenUrl?: string;
   deviceAuthUrl?: string;
@@ -387,6 +450,7 @@ export type DeviceAuthStartResponse = {
   authorizeUrl?: string;
   state: string;
   expiresInSecs: number;
+  pollIntervalSecs?: number;
 };
 
 /* ------------------------------------------------------------------ */

@@ -35,6 +35,10 @@ pub enum CloseBehavior {
 }
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
+pub const MACOS_TRAFFIC_LIGHT_X: f64 = 18.0;
+pub const MACOS_TRAFFIC_LIGHT_Y: f64 = 20.0;
+pub const DEFAULT_WINDOW_WIDTH: f64 = 1040.0;
+pub const DEFAULT_WINDOW_HEIGHT: f64 = 680.0;
 
 /// daemon 侧 settings.json 路径；`QIOQIO_APP_SUPPORT` 为隔离/测试覆盖
 /// （与 router/config.py::app_support_dir 同语义）。壳只读不写。
@@ -78,22 +82,32 @@ pub fn resolve_control_port() -> u16 {
     }
 }
 
-/// capability token 的候选目录（与 router/config.py::runtime_dir 同语义）：
-/// 1) `AGENT_ROUTER_RUNTIME/router/state`（install-daemon.sh 渲染的布局）；
-/// 2) `QIOQIO_APP_SUPPORT/runtime/router/state`（App Support 下的运行时）；
-/// 3) `$HOME/Library/Application Support/QioQio/runtime/router/state`（生产默认）；
-/// 4) 开发态兜底：`<仓>/macos-agent-router-mvp/.runtime/router/state`
-///    （`tauri dev` 的工作目录是 app/src-tauri）。
+/// capability token 的候选目录：
+/// 1) `QIOQIO_HOME/runtime/router/state`（显式隔离或自定义 home）；
+/// 2) `AGENT_ROUTER_RUNTIME/router/state`（install-daemon.sh 渲染的布局）；
+/// 3) `QIOQIO_APP_SUPPORT/runtime/router/state`（App Support 下的运行时）；
+/// 4) `$HOME/Library/Application Support/QioQio/runtime/router/state`（生产默认）。
 pub fn runtime_state_dirs() -> Vec<PathBuf> {
+    let qioqio_home = std::env::var("QIOQIO_HOME").ok();
+    let agent_router_runtime = std::env::var("AGENT_ROUTER_RUNTIME").ok();
+    let app_support = std::env::var("QIOQIO_APP_SUPPORT").ok();
+    let home = std::env::var("HOME").ok();
+    runtime_state_dirs_from(
+        qioqio_home.as_deref(),
+        agent_router_runtime.as_deref(),
+        app_support.as_deref(),
+        home.as_deref(),
+    )
+}
+
+fn runtime_state_dirs_from(
+    qioqio_home: Option<&str>,
+    agent_router_runtime: Option<&str>,
+    app_support: Option<&str>,
+    home: Option<&str>,
+) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(base) = std::env::var("AGENT_ROUTER_RUNTIME")
-        && !base.trim().is_empty()
-    {
-        dirs.push(PathBuf::from(base).join("router").join("state"));
-    }
-    if let Ok(base) = std::env::var("QIOQIO_APP_SUPPORT")
-        && !base.trim().is_empty()
-    {
+    if let Some(base) = qioqio_home.map(str::trim).filter(|s| !s.is_empty()) {
         dirs.push(
             PathBuf::from(base)
                 .join("runtime")
@@ -101,9 +115,23 @@ pub fn runtime_state_dirs() -> Vec<PathBuf> {
                 .join("state"),
         );
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(base) = agent_router_runtime
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        dirs.push(PathBuf::from(base).join("router").join("state"));
+    }
+    if let Some(base) = app_support.map(str::trim).filter(|s| !s.is_empty()) {
         dirs.push(
-            PathBuf::from(home)
+            PathBuf::from(base)
+                .join("runtime")
+                .join("router")
+                .join("state"),
+        );
+    }
+    if let Some(base) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        dirs.push(
+            PathBuf::from(base)
                 .join("Library")
                 .join("Application Support")
                 .join("QioQio")
@@ -112,15 +140,6 @@ pub fn runtime_state_dirs() -> Vec<PathBuf> {
                 .join("state"),
         );
     }
-    dirs.push(
-        PathBuf::from("..")
-            .join("..")
-            .join("..")
-            .join("macos-agent-router-mvp")
-            .join(".runtime")
-            .join("router")
-            .join("state"),
-    );
     dirs
 }
 
@@ -145,12 +164,23 @@ pub fn bridge_init_script() -> String {
     bridge_script_for(port, &token)
 }
 
-pub fn bridge_script_for(port: u16, token: &str) -> String {
+pub fn bridge_script_for_platform(
+    port: u16,
+    token: &str,
+    platform: &str,
+    overlay_titlebar: bool,
+) -> String {
     let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
+    let platform_json =
+        serde_json::to_string(platform).unwrap_or_else(|_| "\"unknown\"".to_string());
     format!(
         "window.__QIOQIO_BRIDGE__ = Object.assign(window.__QIOQIO_BRIDGE__ || {{}}, \
-         {{ controlPort: {port}, token: {token_json} }});"
+         {{ controlPort: {port}, token: {token_json}, platform: {platform_json}, overlayTitlebar: {overlay_titlebar} }});"
     )
+}
+
+pub fn bridge_script_for(port: u16, token: &str) -> String {
+    bridge_script_for_platform(port, token, std::env::consts::OS, cfg!(target_os = "macos"))
 }
 
 /// 解析 `closeBehavior` 原始值；未知/为空一律回退 hide。
@@ -243,17 +273,26 @@ pub fn run() {
             // 主窗口在 Rust 侧创建（tauri.conf.json 的 windows 为空数组），
             // 以便携带 initialization_script 注入认证桥（KNOWN-LIMITATIONS #26）。
             let script = bridge_init_script();
-            tauri::WebviewWindowBuilder::new(
+            let builder = tauri::WebviewWindowBuilder::new(
                 app.handle(),
                 MAIN_WINDOW_LABEL,
                 tauri::WebviewUrl::App("index.html".into()),
             )
-            .title("qioqio")
-            .inner_size(1200.0, 800.0)
-            .min_inner_size(720.0, 500.0)
+            .title("QioQio")
+            .decorations(true)
+            .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+            .min_inner_size(700.0, 480.0)
             .resizable(true)
-            .initialization_script(script)
-            .build()?;
+            .initialization_script(script);
+            #[cfg(target_os = "macos")]
+            let builder = builder
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true)
+                .traffic_light_position(tauri::LogicalPosition::new(
+                    MACOS_TRAFFIC_LIGHT_X,
+                    MACOS_TRAFFIC_LIGHT_Y,
+                ));
+            builder.build()?;
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -381,5 +420,47 @@ mod tests {
         // 请求不带 Authorization；daemon 按 port-map §4 只放行 /api/health。
         let script = bridge_script_for(18082, "");
         assert!(script.contains("token: \"\""));
+    }
+
+    #[test]
+    fn runtime_state_dirs_prioritizes_qioqio_home_without_legacy_fallback() {
+        let dirs = runtime_state_dirs_from(
+            Some("/tmp/custom-qioqio"),
+            Some("/tmp/agent-runtime"),
+            Some("/tmp/app-support"),
+            Some("/Users/demo"),
+        );
+        assert_eq!(dirs.len(), 4);
+        assert_eq!(
+            dirs[0],
+            PathBuf::from("/tmp/custom-qioqio/runtime/router/state")
+        );
+        assert_eq!(dirs[1], PathBuf::from("/tmp/agent-runtime/router/state"));
+        assert_eq!(
+            dirs[2],
+            PathBuf::from("/tmp/app-support/runtime/router/state")
+        );
+        assert_eq!(
+            dirs[3],
+            PathBuf::from("/Users/demo/Library/Application Support/QioQio/runtime/router/state")
+        );
+        assert!(
+            dirs.iter()
+                .all(|p| !p.to_string_lossy().contains("macos-agent-router-mvp"))
+        );
+    }
+
+    #[test]
+    fn macos_traffic_light_position_and_platform_bridge_script_match_spec() {
+        assert!((MACOS_TRAFFIC_LIGHT_X - 18.0).abs() < f64::EPSILON);
+        assert!((MACOS_TRAFFIC_LIGHT_Y - 20.0).abs() < f64::EPSILON);
+
+        let mac_script = bridge_script_for_platform(18082, "tok", "macos", true);
+        assert!(mac_script.contains(r#"platform: "macos""#));
+        assert!(mac_script.contains("overlayTitlebar: true"));
+
+        let win_script = bridge_script_for_platform(18082, "tok", "windows", false);
+        assert!(win_script.contains(r#"platform: "windows""#));
+        assert!(win_script.contains("overlayTitlebar: false"));
     }
 }

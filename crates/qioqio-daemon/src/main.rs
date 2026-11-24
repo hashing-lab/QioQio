@@ -68,6 +68,26 @@ fn run(args: Vec<String>) -> Result<u8, String> {
         index += 1;
     }
     options.log_level = log_level;
+    if let Ok(listen_raw) = std::env::var("QIOQIO_QUIC_RELAY_LISTEN")
+        && !listen_raw.trim().is_empty()
+    {
+        options.quic_relay_listen = Some(
+            listen_raw
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid QIOQIO_QUIC_RELAY_LISTEN: {e}"))?,
+        );
+    }
+    if let Ok(up_raw) = std::env::var("QIOQIO_QUIC_RELAY_UPSTREAM")
+        && !up_raw.trim().is_empty()
+    {
+        options.quic_relay_upstream = Some(
+            up_raw
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid QIOQIO_QUIC_RELAY_UPSTREAM: {e}"))?,
+        );
+    }
     match command.as_str() {
         "serve" => serve(options),
         "ca" => ca_command(&args),

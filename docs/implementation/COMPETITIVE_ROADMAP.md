@@ -265,3 +265,17 @@
      ./packaging/tests/uninstall-drill.sh
      ```
    - `app/src-tauri/tauri.conf.json` 的 `security.csp` 收紧与 `app/src-tauri/src/lib.rs` 清理旧 `macos-agent-router-mvp` 兜底路径需在阶段 `01` 或 `08` 专项验证桌面端加载。
+
+---
+
+## 8. Stage 11 完成状态更新（2026-11-24）
+
+依据 [stage-11-production-integration.md](file:///Volumes/data/git/qioqio/docs/implementation/stage-11-production-integration.md)、[stage-11-adapter-test-report.md](file:///Volumes/data/git/qioqio/docs/implementation/stage-11-adapter-test-report.md) 与 [magpie-adapter-porting-matrix.md](file:///Volumes/data/git/qioqio/docs/implementation/magpie-adapter-porting-matrix.md)，原第 7 节多个 `NOT VERIFIED` 事项已在 Stage 11 完成真实接线、隔离实测或加固清理：
+
+1. **真实 macOS System Proxy 生产接线**：`ScProxySystemProxyBackend::resolve_for_production` 与 `--takeover` 已接入共享接管事务链，[system_proxy_production.rs](file:///Volumes/data/git/qioqio/crates/qioqio-daemon/tests/system_proxy_production.rs) 通过本机真实 `swiftc` 编译及只读 `scproxy` `snapshot`/`active` 校验（7 passed）；`uninstall-drill.sh` 保持 59/59 PASS，隔离 `install-daemon.sh` 新装与 `--upgrade` + `plutil -lint` 实测通过。（不改动宿主机真实系统代理。）
+2. **QUIC 安全透传中继**：`QuicPassthroughRelay` 接入 daemon 运行期生命周期、`runtime-ports.json` 与 Control API `/api/network/quic{,/relay}`，[quic_relay.rs](file:///Volumes/data/git/qioqio/crates/qioqio-gateway/tests/quic_relay.rs)（6 passed）与 [quic_runtime.rs](file:///Volumes/data/git/qioqio/crates/qioqio-daemon/tests/quic_runtime.rs)（2 passed）通过；严守零 HTTP/3 MITM 边界。
+3. **归因性能显著突破**：Gateway 按 TCP 连接缓存 `OnceLock<AppIdentity>` + 平台层 `sysinfo 0.36.1`（`ps_calls = 0`）+ 合并 `netstat`/`lsof` 快照 + 两级防 PID 复用缓存。真实 `qioqio-daemon` 子进程 Release 基准达到 **Keep-Alive `8619.7 req/s`（`P50 = 0.34 ms`, `P95 = 0.51 ms`）**、**并发短连接 `1181.9 req/s`（`P50 = 6.24 ms`, `P95 = 11.27 ms`）**。
+4. **macOS Keychain 与 Redirector 隔离真机验证**：修复 `SecurityCliKeychain::save` 在无 TTY 场景下的 `/dev/tty` 卡死缺陷（改用 `/usr/bin/security -i` + `-X <hex>` 经 stdin 写入），隔离 Keychain 探针 `QioQio.Stage11Probe.<pid>`、隔离 CA 探针与只读 Redirector `Ready { version: "2.0" }` 探针全部实测通过；`qioqio-capture --features mitmproxy-native`（35 passed, 1 ignored）通过。
+5. **Magpie 只读审计与第一批订阅适配器迁移**：产出完整对比清单，并原生 Rust 重写 `github_copilot`、`openai_chatgpt`、`openai_siwc`（连同 `generic_oauth`），打通并发刷新锁、Keychain 持久化、Control API 与 Schema 驱动前端 UI，离线矩阵与格式单测全过。
+6. **工程加固与终期门禁**：补齐 `.github/workflows/ci.yml`、清除全部 3 个 manifest `unused_dependencies`、收紧 `tauri.conf.json` CSP、清除旧 `macos-agent-router-mvp` 回退路径、完成 `settings.retries` / `settings.concurrency` 真实网关接线。终期全门禁通过：`cargo fmt --check` 零差异、`cargo clippy --all-targets -- -D warnings` 零告警、`cargo test --workspace --offline` **742 passed（3 ignored）**、前端 `bun test` **19 pass** + `npm run build` 成功。
+

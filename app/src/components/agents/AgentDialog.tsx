@@ -1,11 +1,25 @@
 import * as React from "react";
-import { FolderOpen } from "lucide-react";
 import { useQio } from "@/store/useQio";
 import { Sheet } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input, Segmented, Select, Switch } from "@/components/ui/controls";
 import { ACCESS_LABEL, agentAccess } from "@/lib/routing";
 import { AgentIcon } from "./AgentIcon";
+
+const AGENT_TEMPLATES: {
+  label: string;
+  kind: "app" | "cli";
+  name: string;
+  path: string;
+  matchBy: "exe" | "bundle" | "args";
+  matchVal: string;
+  bundleId?: string;
+}[] = [
+  { label: "Claude Code", kind: "cli", name: "Claude Code", path: "/opt/homebrew/bin/claude", matchBy: "exe", matchVal: "claude" },
+  { label: "Pi CLI", kind: "cli", name: "Pi", path: "~/.bun/bin/pi", matchBy: "exe", matchVal: "pi" },
+  { label: "Codex CLI", kind: "cli", name: "Codex", path: "/opt/homebrew/bin/codex", matchBy: "exe", matchVal: "codex" },
+  { label: "Cursor", kind: "app", name: "Cursor", path: "/Applications/Cursor.app", matchBy: "bundle", matchVal: "com.todesktop.230313mzl4w4u92", bundleId: "com.todesktop.230313mzl4w4u92" },
+];
 
 export function AddAgentDialog() {
   const s = useQio();
@@ -14,22 +28,33 @@ export function AddAgentDialog() {
   const [path, setPath] = React.useState("");
   const [matchBy, setMatchBy] = React.useState("exe");
   const [matchVal, setMatchVal] = React.useState("");
+  const [bundleId, setBundleId] = React.useState("");
+  const [touched, setTouched] = React.useState(false);
+
   React.useEffect(() => {
     if (s.addAgentOpen) {
       setName("");
       setPath("");
       setMatchVal("");
+      setBundleId("");
+      setTouched(false);
     }
   }, [s.addAgentOpen]);
+
   const valid = name.trim().length > 0 && path.trim().length > 0;
-  const submit = () =>
-    valid &&
+  const submit = () => {
+    setTouched(true);
+    if (!valid) return;
+    const effectiveBundle =
+      bundleId.trim() || (matchBy === "bundle" ? matchVal.trim() : "") || undefined;
     s.addAgent({
       name: name.trim(),
       kind,
       path: path.trim(),
-      match: `${matchBy === "bundle" ? "Bundle ID" : matchBy === "exe" ? "可执行文件" : "参数包含"} = ${matchVal || path.split("/").pop()}`,
+      bundleId: effectiveBundle,
+      match: `${matchBy === "bundle" ? "Bundle ID" : matchBy === "exe" ? "可执行文件" : "参数包含"} = ${matchVal.trim() || path.split("/").pop()}`,
     });
+  };
   return (
     <Sheet
       open={s.addAgentOpen}
@@ -54,6 +79,26 @@ export function AddAgentDialog() {
           submit();
         }}
       >
+        <span className="text-right text-fg-2">常见模板</span>
+        <div className="flex flex-wrap gap-1.5">
+          {AGENT_TEMPLATES.map((tpl) => (
+            <Button
+              key={tpl.label}
+              size="xs"
+              type="button"
+              onClick={() => {
+                setKind(tpl.kind);
+                setName(tpl.name);
+                setPath(tpl.path);
+                setMatchBy(tpl.matchBy);
+                setMatchVal(tpl.matchVal);
+                setBundleId(tpl.bundleId ?? "");
+              }}
+            >
+              {tpl.label}
+            </Button>
+          ))}
+        </div>
         <label className="text-right text-fg-2">类型</label>
         <Segmented
           className="justify-self-start"
@@ -67,35 +112,54 @@ export function AddAgentDialog() {
         <label className="text-right text-fg-2" htmlFor="ag-name">
           名称
         </label>
-        <Input
-          id="ag-name"
-          autoFocus
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder="例如 我的评测脚本"
-          className="h-7"
-        />
+        <div>
+          <Input
+            id="ag-name"
+            autoFocus
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              setTouched(true);
+            }}
+            placeholder="例如 我的评测脚本"
+            className="h-7 w-full"
+          />
+          {touched && !name.trim() && (
+            <p className="mt-0.5 text-[11px] text-err">请输入显示名称</p>
+          )}
+        </div>
         <label className="text-right text-fg-2" htmlFor="ag-path">
           {kind === "cli" ? "可执行文件" : "应用路径"}
         </label>
-        <div className="flex gap-2">
+        <div>
           <Input
             id="ag-path"
             value={path}
-            onChange={(e) => setPath(e.target.value)}
-            placeholder={kind === "cli" ? "/usr/local/bin/…" : "/Applications/….app"}
-            className="h-7 flex-1 font-mono"
+            onChange={(e) => {
+              setPath(e.target.value);
+              setTouched(true);
+            }}
+            placeholder={kind === "cli" ? "/opt/homebrew/bin/claude 或 ~/..." : "/Applications/Cursor.app"}
+            className="h-7 w-full font-mono"
           />
-          <Button
-            size="md"
-            type="button"
-            onClick={() =>
-              setPath(kind === "cli" ? "~/projects/eval/run_agent.py" : "/Applications/Raycast.app")
-            }
-          >
-            <FolderOpen className="size-3.5" /> 选择…
-          </Button>
+          {touched && !path.trim() && (
+            <p className="mt-0.5 text-[11px] text-err">请填写真实可执行文件路径或 .app 路径</p>
+          )}
         </div>
+        {kind === "app" && (
+          <>
+            <label className="text-right text-fg-2" htmlFor="ag-bundle">
+              Bundle ID
+            </label>
+            <Input
+              id="ag-bundle"
+              value={bundleId}
+              onChange={(e) => setBundleId(e.target.value)}
+              placeholder="可选，例如 com.example.desktop"
+              className="h-7 font-mono"
+            />
+          </>
+        )}
         <label className="text-right text-fg-2">识别规则</label>
         <div className="flex gap-2">
           <Select
@@ -150,8 +214,10 @@ export function EditAgentDialog() {
               size="md"
               className="mr-auto text-err"
               onClick={() => {
-                s.removeAgent(a.id);
-                s.setEditAgent(null);
+                if (window.confirm(`确认移除自定义 Agent「${a.name}」？`)) {
+                  s.removeAgent(a.id);
+                  s.setEditAgent(null);
+                }
               }}
             >
               移除 Agent

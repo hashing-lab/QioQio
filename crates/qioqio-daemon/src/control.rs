@@ -627,6 +627,11 @@ async fn route(
         (&Method::POST, ["plugins", id, "update"]) => update_plugin_handler(rt, id, body, cors),
         (&Method::POST, ["plugins", id, "rollback"]) => rollback_plugin_handler(rt, id, cors),
         (&Method::DELETE, ["plugins", id]) => delete_plugin_handler(rt, id, cors),
+        (&Method::GET, ["capabilities", "snapshot"]) => get_capabilities_snapshot_handler(rt, cors),
+        (&Method::POST, ["capabilities", "scan"]) => scan_capabilities_handler(rt, cors),
+        (&Method::PUT, ["capabilities", "governance"]) => {
+            put_capabilities_governance_handler(rt, body, cors)
+        }
         (&Method::GET, ["providers"]) => json_response(
             StatusCode::OK,
             json!({"providers": provider_views(rt)}),
@@ -641,11 +646,9 @@ async fn route(
         (&Method::POST, ["providers", id, "discover-models"]) => {
             test_provider_handler(rt, id, cors).await
         }
-        (&Method::GET, ["models"]) => json_response(
-            StatusCode::OK,
-            rt.models.selection_snapshot(),
-            cors,
-        ),
+        (&Method::GET, ["models"]) => {
+            json_response(StatusCode::OK, rt.models.selection_snapshot(), cors)
+        }
         (&Method::PUT, ["models"]) => put_models_selection_handler(rt, body, cors),
         (&Method::GET, ["models", "catalog"]) => json_response(
             StatusCode::OK,
@@ -654,9 +657,12 @@ async fn route(
         ),
         (&Method::PATCH, ["models", "catalog"]) => patch_models_catalog_handler(rt, body, cors),
         (&Method::POST, ["models", "catalog"]) => upsert_model_catalog_handler(rt, body, cors),
-        (&Method::DELETE, ["models", "catalog", id]) => {
-            delete_model_catalog_handler(rt, id, cors)
-        }
+        (&Method::DELETE, ["models", "catalog", id]) => delete_model_catalog_handler(rt, id, cors),
+        (&Method::GET, ["subscriptions", "adapters"]) => json_response(
+            StatusCode::OK,
+            json!({ "adapters": rt.subscriptions.adapter_descriptors() }),
+            cors,
+        ),
         (&Method::GET, ["subscriptions"]) => json_response(
             StatusCode::OK,
             json!({ "subscriptions": rt.subscriptions.list(unix_seconds()) }),
@@ -664,7 +670,7 @@ async fn route(
         ),
         (&Method::POST, ["subscriptions"]) => create_subscription_handler(rt, body, cors),
         (&Method::PATCH, ["subscriptions", id]) => patch_subscription_handler(rt, id, body, cors),
-        (&Method::DELETE, ["subscriptions", id]) => delete_subscription_handler(rt, id, cors),
+        (&Method::DELETE, ["subscriptions", id]) => delete_subscription_handler(rt, id, cors).await,
         (&Method::POST, ["subscriptions", id, "auth", "start"]) => {
             start_subscription_auth_handler(rt, id, cors).await
         }
@@ -673,6 +679,12 @@ async fn route(
         }
         (&Method::POST, ["subscriptions", id, "refresh"]) => {
             refresh_subscription_handler(rt, id, cors).await
+        }
+        (&Method::POST, ["subscriptions", id, "models", "discover"]) => {
+            discover_subscription_models_handler(rt, id, cors).await
+        }
+        (&Method::POST, ["subscriptions", id, "quota", "refresh"]) => {
+            refresh_subscription_quota_handler(rt, id, cors).await
         }
         (&Method::GET, ["ingress"]) => json_response(
             StatusCode::OK,
@@ -697,11 +709,11 @@ async fn route(
         }
         (&Method::GET, ["fingerprints", "egress"]) => get_egress_tls(rt, cors),
         (&Method::PATCH, ["fingerprints", "egress"]) => patch_egress_tls(rt, body, cors).await,
-        (&Method::GET, ["network", "compatibility"]) => {
-            get_network_compatibility(rt, cors).await
-        }
-        (&Method::POST, ["network", "quic", "inspect"]) => {
-            inspect_network_quic(rt, body, cors)
+        (&Method::GET, ["network", "compatibility"]) => get_network_compatibility(rt, cors).await,
+        (&Method::GET, ["network", "quic"]) => get_network_quic(rt, cors),
+        (&Method::POST, ["network", "quic", "inspect"]) => inspect_network_quic(rt, body, cors),
+        (&Method::POST, ["network", "quic", "relay"]) => {
+            control_network_quic_relay(rt, body, cors).await
         }
         (&Method::POST, ["network", "upstream", "probe"]) => {
             probe_network_upstream(rt, body, cors).await
@@ -1570,127 +1582,10 @@ async fn takeover_apply(
     if let Some(summary) = rt.proxy_transaction.active_summary() {
         return applied_takeover_response(summary.applied_services, cors);
     }
-    let upstream = rt.config.read().await.ports.upstream.clone();
-    let journal_path = rt.proxy.journal_path().to_owned();
-    let state_file = rt.paths.daemon_state_file().display().to_string();
-    let frontend_port = resolved.frontend;
-    let ctx = rt.system_proxy_context.clone();
-    let chain = tokio::task::spawn_blocking(move || {
-        run_takeover_chain(
-            backend,
-            journal_path,
-            ctx,
-            frontend_port,
-            upstream,
-            state_file,
-        )
-    })
-    .await;
-    match chain {
-        Ok(Ok((transaction, services))) => {
-            if let Some(dropped) = rt.proxy_transaction.store(transaction) {
-                // 理论不可达（幂等守卫先行 + journal flock 互斥）；诚实记
-                // 警告——丢槽会让文件锁随事务释放，绝不能谎称槽已持有。
-                rt.logger.warn(
-                    "takeover_slot_store_conflict",
-                    json!({"phase": dropped.phase().as_str()}),
-                );
-            }
-            {
-                let mut health = rt
-                    .health
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                health.phase = RuntimePhase::Active;
-                health.system_proxy_state = Some(HealthState::Ok);
-                health.system_proxy_services = services.clone();
-            }
-            rt.publish_health_event("active");
-            // metadata-only：服务计数与端口，不含代理配置内容。
-            rt.logger.info(
-                "takeover_applied",
-                json!({"services": services.len(), "frontend": frontend_port}),
-            );
-            rt.diagnostics.push(
-                qioqio_contract::DiagnosticLevel::Ok,
-                qioqio_contract::DiagnosticKind::Repair,
-                "system proxy taken over",
-                Some(format!(
-                    "services={} frontend={frontend_port}",
-                    services.len()
-                )),
-                Some(qioqio_contract::DiagnosticComponent::SystemProxy),
-            );
-            applied_takeover_response(services, cors)
-        }
-        Ok(Err(failure)) => {
-            if failure.began {
-                takeover_apply_runtime_failure(rt, &failure.error);
-            } else {
-                rt.logger.warn(
-                    "takeover_rejected",
-                    json!({"error": failure.error.to_string()}),
-                );
-            }
-            takeover_chain_error_response(&failure.error, cors)
-        }
-        Err(join_error) => {
-            // 链任务 panic：journal 状态未知 → 运行态按 failed 处理（诚实）。
-            takeover_apply_runtime_failure(
-                rt,
-                &qioqio_platform::PlatformError::Journal(format!(
-                    "takeover task failed: {join_error}"
-                )),
-            );
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &ApiError::new(codes::INTERNAL)
-                    .with_detail(format!("takeover task failed: {join_error}")),
-                cors,
-            )
-        }
+    match crate::supervisor::execute_takeover_apply(rt, backend).await {
+        Ok(services) => applied_takeover_response(services, cors),
+        Err((error, _began)) => takeover_chain_error_response(&error, cors),
     }
-}
-
-/// 链失败后的运行态收账（只读盘上 journal，短临界区）：phase=failed 且
-/// 回滚完整 → services_only；其余非终态（prepared 残留 / 回滚不完整）→
-/// failed + Error 诊断，journal 留给 ④ 启动恢复。
-fn takeover_apply_runtime_failure(rt: &Arc<DaemonRuntime>, error: &PlatformError) {
-    let journal_payload = rt.proxy.journal_payload().ok().flatten();
-    let phase = match journal_payload {
-        Some(payload)
-            if payload.phase == "failed"
-                && payload
-                    .rollback
-                    .as_ref()
-                    .is_some_and(|report| report.complete) =>
-        {
-            RuntimePhase::ServicesOnly
-        }
-        _ => RuntimePhase::Failed,
-    };
-    {
-        let mut health = rt
-            .health
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        health.phase = phase;
-        health.system_proxy_state = None;
-        health.system_proxy_services = Vec::new();
-    }
-    rt.publish_health_event(match phase {
-        RuntimePhase::Failed => "failed",
-        _ => "services_only",
-    });
-    rt.diagnostics.push(
-        qioqio_contract::DiagnosticLevel::Error,
-        qioqio_contract::DiagnosticKind::Incident,
-        "system proxy takeover failed",
-        Some(error.to_string()),
-        Some(qioqio_contract::DiagnosticComponent::SystemProxy),
-    );
-    rt.logger
-        .error("takeover_apply_failed", json!({"error": error.to_string()}));
 }
 
 /// 成功/幂等共用的 `Applied` 响应（external_change 本阶段恒 None：运行期
@@ -1720,6 +1615,10 @@ fn takeover_chain_error_response(
     cors: Option<Vec<(&'static str, String)>>,
 ) -> Response<BoxBody> {
     let (status, api_error) = match error {
+        PlatformError::ScProxy(msg) if msg.starts_with("helper_not_built:") => (
+            StatusCode::CONFLICT,
+            ApiError::new(codes::HELPER_NOT_BUILT).with_detail(msg.clone()),
+        ),
         PlatformError::ScProxy(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             ApiError::new("scproxy_failed").with_detail(error.to_string()),
@@ -1745,79 +1644,6 @@ fn takeover_chain_error_response(
         ),
     };
     error_response(status, &api_error, cors)
-}
-
-/// 正式链的失败载体：`began` 标记失败发生在 journal `prepared` 落盘之后
-/// （盘上可能有非终态 journal，运行态需收账）；预检/打开期的失败不碰盘。
-struct ChainFailure {
-    error: PlatformError,
-    began: bool,
-}
-
-/// `spawn_blocking` 内执行 open → begin → apply → activate（阻塞慢路径；
-/// 真实 backend 单服务写是子进程调用，绝不放进 async 上下文）。
-fn run_takeover_chain(
-    backend: Arc<dyn qioqio_platform::backend::SystemProxyBackend>,
-    journal_path: std::path::PathBuf,
-    ctx: qioqio_platform::SystemContext,
-    frontend_port: u16,
-    upstream: String,
-    state_file: String,
-) -> Result<(qioqio_platform::SystemProxyTransaction, Vec<String>), ChainFailure> {
-    // 预检（只读；begin 内用同一对函数再校验一次——同一快照语义）。
-    let snapshot = backend.read_snapshot().map_err(|error| ChainFailure {
-        error,
-        began: false,
-    })?;
-    let selected = select_takeover_services(&snapshot);
-    validate_takeover_request(qioqio_contract::ports::BIND_HOST, false, None, &selected).map_err(
-        |error| ChainFailure {
-            error,
-            began: false,
-        },
-    )?;
-    assert_no_pac_conflict(&snapshot, &selected).map_err(|error| ChainFailure {
-        error,
-        began: false,
-    })?;
-    let mut transaction =
-        qioqio_platform::SystemProxyTransaction::open(journal_path, Arc::clone(&backend), ctx)
-            .map_err(|error| ChainFailure {
-                error,
-                began: false,
-            })?;
-    transaction
-        .begin(qioqio_platform::BeginPlan {
-            expected: qioqio_platform::ExpectedProxy {
-                host: qioqio_contract::ports::BIND_HOST.to_string(),
-                http_port: frontend_port,
-                socks_port: None,
-            },
-            selected_services: selected,
-            upstream,
-            socks_taken_over: false,
-            state_file: Some(state_file),
-            children: std::collections::BTreeMap::new(),
-        })
-        .map_err(|error| ChainFailure {
-            // begin 的失败都发生在 journal 写入前（纯校验/读快照）；journal
-            // 写入失败属极罕见路径，④ 启动恢复兜底。
-            error,
-            began: false,
-        })?;
-    let applied = transaction
-        .apply()
-        .map_err(|error| ChainFailure { error, began: true })?;
-    // startup probe：系统代理已指向本 daemon frontend，确认监听真的活着。
-    let startup_probe = move || -> std::result::Result<(), String> {
-        std::net::TcpStream::connect(std::net::SocketAddr::from(([127, 0, 0, 1], frontend_port)))
-            .map(|_| ())
-            .map_err(|error| format!("tcp connect 127.0.0.1:{frontend_port} failed: {error}"))
-    };
-    transaction
-        .activate(Some(&startup_probe))
-        .map_err(|error| ChainFailure { error, began: true })?;
-    Ok((transaction, applied.applied_services))
 }
 
 /// `POST /api/takeover` dry-run（t-takeover-dryrun）：`{"dryRun":true}` 预检
@@ -2123,7 +1949,10 @@ async fn runtime_status(rt: &Arc<DaemonRuntime>) -> RuntimeStatus {
     }
 }
 
-fn current_watchdog_health_state(rt: &Arc<DaemonRuntime>, snapshot: &HealthSnapshot) -> HealthState {
+fn current_watchdog_health_state(
+    rt: &Arc<DaemonRuntime>,
+    snapshot: &HealthSnapshot,
+) -> HealthState {
     if snapshot.phase == RuntimePhase::Stopped {
         return HealthState::Disabled;
     }
@@ -2934,11 +2763,7 @@ async fn get_network_compatibility(
         current_epoch: rt.upstream_epoch.load(Ordering::Acquire),
         established_connection_migration: "not_supported_new_connections_only".to_string(),
         loop_guard_ports: loop_guard_ports(rt).await,
-        last_probe: rt
-            .upstream_probe_diag
-            .lock()
-            .ok()
-            .and_then(|g| g.clone()),
+        last_probe: rt.upstream_probe_diag.lock().ok().and_then(|g| g.clone()),
     };
 
     let snapshot = NetworkCompatibilitySnapshot {
@@ -2993,6 +2818,174 @@ fn inspect_network_quic(
     )
 }
 
+/// `GET /api/network/quic`：查询实时 UDP/QUIC 安全透传中继状态与观测快照。
+fn get_network_quic(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let (running, listen_addr, upstream_addr) = {
+        let listeners = rt
+            .listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match listeners.quic_relay.as_ref() {
+            Some(handle) => (
+                true,
+                Some(handle.local_addr().to_string()),
+                Some(handle.upstream_addr().to_string()),
+            ),
+            None => (false, None, None),
+        }
+    };
+    let snapshot = rt.quic_observer.snapshot();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "running": running,
+            "listenAddr": listen_addr,
+            "upstreamAddr": upstream_addr,
+            "mitmStatus": "passthrough_only",
+            "snapshot": snapshot,
+        }),
+        cors,
+    )
+}
+
+/// `POST /api/network/quic/relay`：运行期启动或停止 UDP/QUIC 安全透传中继（只做环回 UDP 透传，不做 HTTP/3 MITM）。
+async fn control_network_quic_relay(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let action = body
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    match action {
+        "stop" => {
+            let prev = rt
+                .listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .quic_relay
+                .take();
+            if let Some(handle) = prev {
+                handle.shutdown();
+            }
+            let _ = rt.write_runtime_ports_file();
+            rt.bus.publish(
+                "quic.relay.changed",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "running": false }),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "running": false,
+                    "listenAddr": Value::Null,
+                    "upstreamAddr": Value::Null,
+                    "snapshot": rt.quic_observer.snapshot(),
+                }),
+                cors,
+            )
+        }
+        "start" => {
+            let Some(up_str) = body
+                .get("upstream")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return bad_request("upstream SocketAddr is required for action=start", cors);
+            };
+            let upstream: std::net::SocketAddr = match up_str.parse() {
+                Ok(addr) => addr,
+                Err(err) => return bad_request(&format!("invalid upstream address: {err}"), cors),
+            };
+            let listen_str = body
+                .get("listen")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("127.0.0.1:0");
+            let listen: std::net::SocketAddr = match listen_str.parse() {
+                Ok(addr) => addr,
+                Err(err) => return bad_request(&format!("invalid listen address: {err}"), cors),
+            };
+            if !listen.ip().is_loopback() {
+                return bad_request(
+                    "QUIC relay Control API only allows loopback listen addresses (127.0.0.1 / ::1)",
+                    cors,
+                );
+            }
+
+            // 先停旧实例（锁外释放），再异步绑定新 UDP Socket。
+            let prev = rt
+                .listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .quic_relay
+                .take();
+            if let Some(handle) = prev {
+                handle.shutdown();
+            }
+
+            let handle = match qioqio_gateway::QuicPassthroughRelay::bind(
+                listen,
+                upstream,
+                Arc::clone(&rt.quic_observer),
+            )
+            .await
+            {
+                Ok(h) => h,
+                Err(err) => {
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &ApiError::new(codes::INTERNAL)
+                            .with_detail(format!("failed to bind QUIC relay: {err}")),
+                        cors,
+                    );
+                }
+            };
+            let actual_listen = handle.local_addr().to_string();
+            {
+                let mut listeners = rt
+                    .listeners
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                listeners.quic_relay = Some(handle);
+            }
+            let _ = rt.write_runtime_ports_file();
+            rt.bus.publish(
+                "quic.relay.changed",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "running": true, "listenAddr": actual_listen }),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "running": true,
+                    "listenAddr": actual_listen,
+                    "upstreamAddr": upstream.to_string(),
+                    "mitmStatus": "passthrough_only",
+                    "snapshot": rt.quic_observer.snapshot(),
+                }),
+                cors,
+            )
+        }
+        other => bad_request(
+            &format!("unsupported action '{other}'; expected 'start' or 'stop'"),
+            cors,
+        ),
+    }
+}
+
 /// `POST /api/network/upstream/probe`：主动探测指定或当前上游代理（HTTP CONNECT / SOCKS5 / 环路 / DNS / 不可达）。
 async fn probe_network_upstream(
     rt: &Arc<DaemonRuntime>,
@@ -3018,16 +3011,11 @@ async fn probe_network_upstream(
 
     let service_ports = loop_guard_ports(rt).await;
 
-    let connector = qioqio_gateway::upstream::UpstreamConnector::new(
-        route,
-        Duration::from_secs(3),
-    )
-    .with_epoch(rt.upstream_epoch.load(Ordering::Acquire));
+    let connector = qioqio_gateway::upstream::UpstreamConnector::new(route, Duration::from_secs(3))
+        .with_epoch(rt.upstream_epoch.load(Ordering::Acquire));
     let diag = connector.probe(&service_ports).await;
 
-    if is_current
-        && let Ok(mut guard) = rt.upstream_probe_diag.lock()
-    {
+    if is_current && let Ok(mut guard) = rt.upstream_probe_diag.lock() {
         *guard = Some(diag.clone());
     }
 
@@ -3380,9 +3368,14 @@ fn sessions_list(
         .find(|(key, _)| key == "limit")
         .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(50);
-    let page = rt
-        .requests
-        .list_sessions(from, to, agent_id.as_deref(), q.as_deref(), limit, &rt.models);
+    let page = rt.requests.list_sessions(
+        from,
+        to,
+        agent_id.as_deref(),
+        q.as_deref(),
+        limit,
+        &rt.models,
+    );
     json_response(
         StatusCode::OK,
         serde_json::to_value(page).unwrap_or_default(),
@@ -3555,9 +3548,9 @@ fn get_application(
 ) -> Response<BoxBody> {
     let id = percent_decode(raw_id);
     let rules = rt.plane.rules();
-    let Some(app) =
-        rt.agents
-            .get_agent(&id, &rules, rt.system_proxy_context.process.as_ref())
+    let Some(app) = rt
+        .agents
+        .get_agent(&id, &rules, rt.system_proxy_context.process.as_ref())
     else {
         return error_response(
             StatusCode::NOT_FOUND,
@@ -3881,9 +3874,7 @@ fn upsert_agent_profile(
         description,
         crate::events::now_unix_ms() as f64,
     ) {
-        Ok(profile) => {
-            json_response(StatusCode::CREATED, json!({ "profile": profile }), cors)
-        }
+        Ok(profile) => json_response(StatusCode::CREATED, json!({ "profile": profile }), cors),
         Err(detail) => bad_request(&detail, cors),
     }
 }
@@ -3913,9 +3904,7 @@ fn launch_list(
     rt: &Arc<DaemonRuntime>,
     cors: Option<Vec<(&'static str, String)>>,
 ) -> Response<BoxBody> {
-    let sessions = rt
-        .launch
-        .list(rt.system_proxy_context.process.as_ref());
+    let sessions = rt.launch.list(rt.system_proxy_context.process.as_ref());
     json_response(StatusCode::OK, json!({ "sessions": sessions }), cors)
 }
 
@@ -3925,10 +3914,7 @@ fn launch_get(
     cors: Option<Vec<(&'static str, String)>>,
 ) -> Response<BoxBody> {
     let id = percent_decode(raw_id);
-    let Some(session) = rt
-        .launch
-        .get(&id, rt.system_proxy_context.process.as_ref())
-    else {
+    let Some(session) = rt.launch.get(&id, rt.system_proxy_context.process.as_ref()) else {
         return error_response(
             StatusCode::NOT_FOUND,
             &ApiError::not_found(format!("launch session '{id}' not found")),
@@ -4043,9 +4029,40 @@ fn default_provider_enabled() -> bool {
 }
 
 fn has_inline_secret_fields(body: &Value) -> bool {
-    ["key", "apiKey", "accessToken", "refreshToken"]
+    const SECRET_KEYS: &[&str] = &[
+        "key",
+        "apiKey",
+        "accessToken",
+        "refreshToken",
+        "clientSecret",
+        "idToken",
+        "sessionToken",
+    ];
+    if SECRET_KEYS
         .iter()
         .any(|k| body.get(*k).is_some_and(|v| !v.is_null()))
+    {
+        return true;
+    }
+    if let Some(cfg) = body.get("adapterConfig").and_then(Value::as_object) {
+        return cfg.keys().any(|k| {
+            let norm = k.to_ascii_lowercase();
+            matches!(
+                norm.as_str(),
+                "accesstoken"
+                    | "access_token"
+                    | "refreshtoken"
+                    | "refresh_token"
+                    | "idtoken"
+                    | "id_token"
+                    | "sessiontoken"
+                    | "session_token"
+                    | "clientsecret"
+                    | "client_secret"
+            )
+        });
+    }
+    false
 }
 
 fn api_family_for_protocol(protocol: qioqio_contract::ProviderProtocol) -> &'static str {
@@ -4090,12 +4107,7 @@ fn create_provider_handler(
         ..qioqio_policy::providers::ProviderMeta::default()
     };
     let now_ms = crate::events::now_unix_ms() as f64;
-    match crate::providers::create_provider(
-        meta,
-        &rt.plane,
-        &rt.paths.providers_file(),
-        now_ms,
-    ) {
+    match crate::providers::create_provider(meta, &rt.plane, &rt.paths.providers_file(), now_ms) {
         Ok(created) => {
             let view = rt
                 .plane
@@ -4307,11 +4319,8 @@ async fn test_provider_handler(
             if let Some(ref discovered) = result.discovered_models
                 && !discovered.is_empty()
             {
-                rt.models.merge_discovered(
-                    &id,
-                    api_family_for_protocol(meta.protocol),
-                    discovered,
-                );
+                rt.models
+                    .merge_discovered(&id, api_family_for_protocol(meta.protocol), discovered);
             }
             rt.bus.publish(
                 "provider.tested",
@@ -4466,10 +4475,7 @@ fn create_subscription_handler(
         Ok(parsed) => parsed,
         Err(err) => return bad_request(&format!("invalid subscription payload: {err}"), cors),
     };
-    match rt
-        .subscriptions
-        .create(input, crate::events::now_unix_ms() as f64)
-    {
+    match rt.subscriptions.create(input, unix_seconds()) {
         Ok(acc) => {
             rt.bus.publish(
                 "subscription.updated",
@@ -4500,11 +4506,16 @@ fn patch_subscription_handler(
         Ok(parsed) => parsed,
         Err(err) => return bad_request(&format!("invalid subscription patch: {err}"), cors),
     };
-    match rt
-        .subscriptions
-        .patch(&id, patch, crate::events::now_unix_ms() as f64)
-    {
-        Ok(Some(acc)) => json_response(StatusCode::OK, json!({ "subscription": acc }), cors),
+    match rt.subscriptions.patch(&id, patch, unix_seconds()) {
+        Ok(Some(acc)) => {
+            rt.bus.publish(
+                "subscription.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "subscriptionId": acc.id, "action": "patched" }),
+            );
+            json_response(StatusCode::OK, json!({ "subscription": acc }), cors)
+        }
         Ok(None) => error_response(
             StatusCode::NOT_FOUND,
             &ApiError::not_found(format!("subscription '{id}' not found")),
@@ -4514,13 +4525,13 @@ fn patch_subscription_handler(
     }
 }
 
-fn delete_subscription_handler(
+async fn delete_subscription_handler(
     rt: &Arc<DaemonRuntime>,
     raw_id: &str,
     cors: Option<Vec<(&'static str, String)>>,
 ) -> Response<BoxBody> {
     let id = percent_decode(raw_id);
-    match rt.subscriptions.delete(&id) {
+    match rt.subscriptions.revoke_and_delete(&id).await {
         Ok(true) => {
             rt.bus.publish(
                 "subscription.updated",
@@ -4555,11 +4566,9 @@ async fn start_subscription_auth_handler(
             serde_json::to_value(resp).unwrap_or_default(),
             cors,
         ),
-        Err(detail) if detail.contains("not found") => error_response(
-            StatusCode::NOT_FOUND,
-            &ApiError::not_found(detail),
-            cors,
-        ),
+        Err(detail) if detail.contains("not found") => {
+            error_response(StatusCode::NOT_FOUND, &ApiError::not_found(detail), cors)
+        }
         Err(detail) => bad_request(&detail, cors),
     }
 }
@@ -4600,11 +4609,9 @@ async fn complete_subscription_auth_handler(
             );
             json_response(StatusCode::OK, json!({ "subscription": acc }), cors)
         }
-        Err(detail) if detail.contains("not found") => error_response(
-            StatusCode::NOT_FOUND,
-            &ApiError::not_found(detail),
-            cors,
-        ),
+        Err(detail) if detail.contains("not found") => {
+            error_response(StatusCode::NOT_FOUND, &ApiError::not_found(detail), cors)
+        }
         Err(detail) => bad_request(&detail, cors),
     }
 }
@@ -4625,12 +4632,78 @@ async fn refresh_subscription_handler(
             );
             json_response(StatusCode::OK, json!({ "subscription": acc }), cors)
         }
-        Err(detail) if detail.contains("not found") => error_response(
-            StatusCode::NOT_FOUND,
-            &ApiError::not_found(detail),
+        Err(detail) if detail.contains("not found") => {
+            error_response(StatusCode::NOT_FOUND, &ApiError::not_found(detail), cors)
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+async fn discover_subscription_models_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    match rt.subscriptions.discover_models(&id, unix_seconds()).await {
+        Ok(acc) => {
+            rt.bus.publish(
+                "subscription.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "subscriptionId": acc.id, "action": "models_discovered" }),
+            );
+            json_response(StatusCode::OK, json!({ "subscription": acc }), cors)
+        }
+        Err(detail) if detail.contains("not found") => {
+            error_response(StatusCode::NOT_FOUND, &ApiError::not_found(detail), cors)
+        }
+        Err(detail) if detail.contains("disabled") || detail.contains("configuration") => {
+            bad_request(&detail, cors)
+        }
+        Err(detail) => error_response(
+            StatusCode::BAD_GATEWAY,
+            &ApiError::new("upstream_error").with_detail(detail),
             cors,
         ),
-        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+async fn refresh_subscription_quota_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    match rt.subscriptions.refresh_quota(&id, unix_seconds()).await {
+        Ok(acc) => {
+            rt.bus.publish(
+                "subscription.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "subscriptionId": acc.id, "action": "quota_refreshed" }),
+            );
+            json_response(StatusCode::OK, json!({ "subscription": acc }), cors)
+        }
+        Err(detail) if detail.contains("not found") => {
+            error_response(StatusCode::NOT_FOUND, &ApiError::not_found(detail), cors)
+        }
+        Err(detail) if detail.contains("disabled") || detail.contains("configuration") => {
+            bad_request(&detail, cors)
+        }
+        Err(detail) => {
+            rt.bus.publish(
+                "subscription.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "subscriptionId": id, "action": "quota_error" }),
+            );
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                &ApiError::new("upstream_error").with_detail(detail),
+                cors,
+            )
+        }
     }
 }
 
@@ -4701,9 +4774,7 @@ fn patch_rule_handler(
         }
         Ok(None) => {
             // 区分 agent 规则 inherit 删除 与 未知规则 404
-            if id.starts_with("r-agent-")
-                && matches!(patch.action, Some(Strategy::Inherit))
-            {
+            if id.starts_with("r-agent-") && matches!(patch.action, Some(Strategy::Inherit)) {
                 rt.bus.publish(
                     "rules.updated",
                     qioqio_contract::RuntimeEventSource::Control,
@@ -5036,7 +5107,9 @@ fn clear_routing_sessions_handler(
     let payload: ClearSessionsBody = match body {
         Some(val) => match serde_json::from_value(val) {
             Ok(parsed) => parsed,
-            Err(err) => return bad_request(&format!("invalid clear sessions payload: {err}"), cors),
+            Err(err) => {
+                return bad_request(&format!("invalid clear sessions payload: {err}"), cors);
+            }
         },
         None => ClearSessionsBody::default(),
     };
@@ -5491,11 +5564,9 @@ fn enable_plugin_handler(
             publish_plugin_change(rt, &id, "enabled");
             json_response(StatusCode::OK, json!({ "plugin": plugin }), cors)
         }
-        Err(detail) if detail.contains("not found") => error_response(
-            StatusCode::NOT_FOUND,
-            &ApiError::not_found(detail),
-            cors,
-        ),
+        Err(detail) if detail.contains("not found") => {
+            error_response(StatusCode::NOT_FOUND, &ApiError::not_found(detail), cors)
+        }
         Err(detail) => bad_request(&detail, cors),
     }
 }
@@ -5511,11 +5582,9 @@ fn disable_plugin_handler(
             publish_plugin_change(rt, &id, "disabled");
             json_response(StatusCode::OK, json!({ "plugin": plugin }), cors)
         }
-        Err(detail) if detail.contains("not found") => error_response(
-            StatusCode::NOT_FOUND,
-            &ApiError::not_found(detail),
-            cors,
-        ),
+        Err(detail) if detail.contains("not found") => {
+            error_response(StatusCode::NOT_FOUND, &ApiError::not_found(detail), cors)
+        }
         Err(detail) => bad_request(&detail, cors),
     }
 }
@@ -5531,16 +5600,17 @@ fn configure_plugin_handler(
         return bad_request("missing JSON body", cors);
     };
     let cfg = body.get("config").cloned().unwrap_or(body);
-    match rt.plugins.configure(&id, cfg, &rt.extensions, unix_seconds()) {
+    match rt
+        .plugins
+        .configure(&id, cfg, &rt.extensions, unix_seconds())
+    {
         Ok(plugin) => {
             publish_plugin_change(rt, &id, "configured");
             json_response(StatusCode::OK, json!({ "plugin": plugin }), cors)
         }
-        Err(detail) if detail.contains("not found") => error_response(
-            StatusCode::NOT_FOUND,
-            &ApiError::not_found(detail),
-            cors,
-        ),
+        Err(detail) if detail.contains("not found") => {
+            error_response(StatusCode::NOT_FOUND, &ApiError::not_found(detail), cors)
+        }
         Err(detail) => bad_request(&detail, cors),
     }
 }
@@ -5581,7 +5651,11 @@ fn update_plugin_handler(
             publish_plugin_change(
                 rt,
                 &id,
-                if outcome.rolled_back { "rolled_back" } else { "updated" },
+                if outcome.rolled_back {
+                    "rolled_back"
+                } else {
+                    "updated"
+                },
             );
             json_response(
                 StatusCode::OK,
@@ -5589,11 +5663,9 @@ fn update_plugin_handler(
                 cors,
             )
         }
-        Err(detail) if detail.contains("not found") => error_response(
-            StatusCode::NOT_FOUND,
-            &ApiError::not_found(detail),
-            cors,
-        ),
+        Err(detail) if detail.contains("not found") => {
+            error_response(StatusCode::NOT_FOUND, &ApiError::not_found(detail), cors)
+        }
         Err(detail) => bad_request(&detail, cors),
     }
 }
@@ -5609,11 +5681,9 @@ fn rollback_plugin_handler(
             publish_plugin_change(rt, &id, "rolled_back");
             json_response(StatusCode::OK, json!({ "plugin": plugin }), cors)
         }
-        Err(detail) if detail.contains("not found") => error_response(
-            StatusCode::NOT_FOUND,
-            &ApiError::not_found(detail),
-            cors,
-        ),
+        Err(detail) if detail.contains("not found") => {
+            error_response(StatusCode::NOT_FOUND, &ApiError::not_found(detail), cors)
+        }
         Err(detail) => bad_request(&detail, cors),
     }
 }
@@ -5629,11 +5699,9 @@ fn delete_plugin_handler(
             publish_plugin_change(rt, &id, "uninstalled");
             json_response(StatusCode::OK, json!({ "ok": true }), cors)
         }
-        Err(detail) if detail.contains("not found") => error_response(
-            StatusCode::NOT_FOUND,
-            &ApiError::not_found(detail),
-            cors,
-        ),
+        Err(detail) if detail.contains("not found") => {
+            error_response(StatusCode::NOT_FOUND, &ApiError::not_found(detail), cors)
+        }
         Err(detail) => bad_request(&detail, cors),
     }
 }
@@ -5698,6 +5766,97 @@ fn delete_external_mcp_handler(
             cors,
         ),
         Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+fn get_capabilities_snapshot_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let current = rt.capabilities.snapshot();
+    let snapshot = if current.last_scanned_at == 0 {
+        rt.scan_capabilities()
+    } else {
+        current
+    };
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(snapshot).unwrap_or_default(),
+        cors,
+    )
+}
+
+fn scan_capabilities_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    rt.scan_local_agents();
+    let snapshot = rt.scan_capabilities();
+    rt.bus.publish(
+        "capabilities.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "action": "scan", "lastScannedAt": snapshot.last_scanned_at }),
+    );
+    rt.bus.publish(
+        "agent.seen",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "action": "scan" }),
+    );
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(snapshot).unwrap_or_default(),
+        cors,
+    )
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GovernanceUpdatePayload {
+    governance: crate::capabilities::CapabilityGovernanceState,
+    #[serde(default)]
+    event: Option<crate::capabilities::CapabilityActivityEvent>,
+}
+
+fn put_capabilities_governance_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let (gov, ev) = if body.get("governance").is_some() {
+        match serde_json::from_value::<GovernanceUpdatePayload>(body) {
+            Ok(parsed) => (parsed.governance, parsed.event),
+            Err(err) => return bad_request(&format!("invalid governance payload: {err}"), cors),
+        }
+    } else {
+        match serde_json::from_value::<crate::capabilities::CapabilityGovernanceState>(body) {
+            Ok(g) => (g, None),
+            Err(err) => return bad_request(&format!("invalid governance state: {err}"), cors),
+        }
+    };
+    match rt.capabilities.update_governance(gov, ev) {
+        Ok(saved) => {
+            rt.bus.publish(
+                "capabilities.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "action": "governance_updated" }),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({ "governance": saved }),
+                cors,
+            )
+        }
+        Err(detail) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        ),
     }
 }
 

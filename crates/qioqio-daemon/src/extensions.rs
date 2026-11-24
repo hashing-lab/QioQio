@@ -310,7 +310,10 @@ impl ExtensionStore {
     }
 
     /// 无副作用执行当前冻结 Middleware 管道预览。
-    pub async fn preview_middleware(&self, input: MiddlewarePreviewInput) -> MiddlewarePreviewResult {
+    pub async fn preview_middleware(
+        &self,
+        input: MiddlewarePreviewInput,
+    ) -> MiddlewarePreviewResult {
         let adapter = input.adapter.as_deref().and_then(adapter_kind_for);
         self.pipeline
             .preview(adapter, &input.headers, input.body)
@@ -435,7 +438,11 @@ impl ExtensionStore {
         self.hooks.emit(event, &conn, input.metadata).await
     }
 
-    fn persist_middleware(&self, version: u64, middlewares: &[MiddlewareSpec]) -> Result<(), String> {
+    fn persist_middleware(
+        &self,
+        version: u64,
+        middlewares: &[MiddlewareSpec],
+    ) -> Result<(), String> {
         if let Some(path) = self.middleware_path.as_deref() {
             write_json(
                 path,
@@ -475,16 +482,10 @@ mod tests {
 
     #[tokio::test]
     async fn extension_store_crud_reorder_preview_and_loopback_guard() {
-        let dir = std::env::temp_dir().join(format!(
-            "qioqio-ext-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("qioqio-ext-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = ExtensionStore::load_or_init(
-            dir.join("middleware.json"),
-            dir.join("hooks.json"),
-            None,
-        );
+        let store =
+            ExtensionStore::load_or_init(dir.join("middleware.json"), dir.join("hooks.json"), None);
 
         let mw1 = MiddlewareSpec {
             id: "mw-1".into(),

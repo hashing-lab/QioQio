@@ -201,10 +201,20 @@
 .qq-spin {
   animation: qq-spin 0.9s linear infinite;
 }
+@keyframes qio-view-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
 @keyframes qio-slide-right {
   from {
     opacity: 0;
-    transform: translate3d(18px, 0, 0);
+    transform: translate3d(24px, 0, 0);
   }
   to {
     opacity: 1;
@@ -214,27 +224,111 @@
 @keyframes qio-pop-in {
   from {
     opacity: 0;
-    transform: translate3d(0, -4px, 0) scale(0.985);
+    transform: translate3d(0, -5px, 0) scale(0.975);
   }
   to {
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
   }
 }
+@keyframes qio-dropdown-down {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -5px, 0) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+@keyframes qio-dropdown-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+@keyframes qio-check-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.65);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes qio-banner-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+.qio-anim-view {
+  animation: qio-view-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
 .qio-anim-drawer {
-  animation: qio-slide-right 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: qio-slide-right 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 .qio-anim-pop {
-  animation: qio-pop-in 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  transform-origin: top right;
+  animation: qio-pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.qio-anim-dropdown-down {
+  transform-origin: top center;
+  animation: qio-dropdown-down 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.qio-anim-dropdown-up {
+  transform-origin: bottom center;
+  animation: qio-dropdown-up 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.qio-anim-check {
+  animation: qio-check-pop 170ms cubic-bezier(0.34, 1.45, 0.64, 1) both;
+}
+.qio-anim-banner {
+  animation: qio-banner-in 170ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.qio-press {
+  transition-property: color, background-color, border-color, box-shadow, opacity, transform;
+  transition-duration: 150ms;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+.qio-press:not(:disabled):active {
+  transform: scale(0.975);
+}
+tbody tr {
+  transition: background-color 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+button:not(:disabled) {
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+button:not(:disabled):not([role="switch"]):not([role="tab"]):not([role="option"]):active {
+  transform: scale(0.985);
 }
 @media (prefers-reduced-motion: reduce) {
   .qq-pulse,
   .qq-fade-in,
   .qq-row-in,
   .qq-spin,
+  .qio-anim-view,
   .qio-anim-drawer,
-  .qio-anim-pop {
+  .qio-anim-pop,
+  .qio-anim-dropdown-down,
+  .qio-anim-dropdown-up,
+  .qio-anim-check,
+  .qio-anim-banner {
     animation: none !important;
+  }
+  .qio-press:not(:disabled):active,
+  button:not(:disabled):not([role="switch"]):not([role="tab"]):not([role="option"]):active {
+    transform: none !important;
   }
   * {
     transition-duration: 0ms !important;

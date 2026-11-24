@@ -32,6 +32,7 @@ import type {
   Settings,
   Strategy,
   SubscriptionAccount,
+  SubscriptionAdapterDescriptor,
   SubscriptionAuthMethod,
   UnknownProcess,
 } from "@/data/types";
@@ -78,12 +79,34 @@ import {
   refreshRouting,
   refreshExtensions,
   refreshPlugins,
+  refreshCapabilities,
   refreshSubscriptions,
   refreshSettings,
   refreshStatus,
   refreshUnknown,
   refreshAll,
 } from "./serverSync";
+import type {
+  AgentsTab,
+  CapabilityTab,
+  NetworkTab,
+  ProvidersTab,
+  RoutingTab,
+  TrafficTab,
+} from "@/core/hashRouting";
+import type {
+  CapabilityActivityEvent,
+  CapabilityDataSource,
+  CapabilityGovernanceState,
+  CapabilityPolicies,
+  CapabilitySnapshot,
+  ConflictResolutionStrategy,
+} from "@/lib/capabilities/types";
+import { emptyCapabilitySnapshot } from "@/lib/capabilities/selectors";
+import {
+  persistCapabilityGovernance,
+  triggerCapabilityScan,
+} from "@/lib/capabilities/service";
 
 export type Toast = {
   id: number;
@@ -151,15 +174,19 @@ export type Data = {
   commits: Record<string, Commit>;
   recentModels: string[];
   focusRuleId: string | null;
+  focusProviderId: string | null;
+  focusCapabilityAgent: string | null;
   trafficApp: string | null;
   menubarOpen: boolean;
   addAgentOpen: boolean;
   editAgentId: string | null;
-  agentsTab: "agents" | "unknown" | "endpoints" | "bypass";
-  trafficTab: "requests" | "usage" | "sessions";
+  agentsTab: AgentsTab;
+  capabilitiesTab: CapabilityTab;
+  trafficTab: TrafficTab;
+  routingTab: RoutingTab;
   sidebarCollapsed: boolean;
-  providersTab: "providers" | "models" | "subscriptions";
-  networkTab: "overview" | "config" | "rules" | "diagnostics";
+  providersTab: ProvidersTab;
+  networkTab: NetworkTab;
   apiCapabilities: Record<string, "ok" | "not_implemented" | "error">;
 
   /* ---- serverState 缓存（daemon 权威） ---- */
@@ -172,6 +199,7 @@ export type Data = {
   providers: Provider[];
   models: Model[];
   subscriptions: SubscriptionAccount[];
+  subscriptionAdapters: SubscriptionAdapterDescriptor[];
   routingGroups: RoutingGroup[];
   routingVersion: number;
   intentConfig: IntentRouterConfig;
@@ -185,6 +213,9 @@ export type Data = {
   plugins: PluginRecord[];
   pluginApiVersion: number;
   externalMcpServers: ExternalMcpServerConfig[];
+  capabilities: CapabilitySnapshot;
+  capabilitiesSource: CapabilityDataSource;
+  capabilitiesScanning: boolean;
   endpoints: HostEntry[];
   bypass: HostEntry[];
   requests: RequestLog[];
@@ -224,7 +255,7 @@ type Actions = {
   setAgentStrategy: (id: string, s: Strategy, opts?: { silent?: boolean }) => void;
   togglePin: (id: string) => void;
   setHidden: (id: string, hidden: boolean) => void;
-  addAgent: (a: Pick<Agent, "name" | "kind" | "path"> & { match: string }) => void;
+  addAgent: (a: Pick<Agent, "name" | "kind" | "path"> & { match: string; bundleId?: string }) => void;
   updateAgent: (id: string, patch: Partial<Agent>) => void;
   removeAgent: (id: string) => void;
   createAgentFromUnknown: (uid: string) => void;
@@ -262,9 +293,12 @@ type Actions = {
   upsertModel: (model: Model) => Promise<boolean>;
   removeModel: (id: string) => void;
   addSubscription: (body: {
-    providerId: string;
+    providerId?: string;
+    adapterId?: string;
     label: string;
+    enabled?: boolean;
     authMethod: SubscriptionAuthMethod;
+    adapterConfig?: Record<string, string>;
     oauthAuthorizeUrl?: string;
     oauthTokenUrl?: string;
     deviceAuthUrl?: string;
@@ -272,6 +306,7 @@ type Actions = {
     scopes?: string[];
     availableModels?: string[];
   }) => Promise<SubscriptionAccount | null>;
+  toggleSubscriptionEnabled: (id: string, enabled: boolean) => Promise<void>;
   removeSubscription: (id: string) => void;
   startSubscriptionAuth: (id: string) => Promise<DeviceAuthStartResponse | null>;
   completeSubscriptionAuth: (
@@ -281,11 +316,14 @@ type Actions = {
       code?: string;
       redirectUri?: string;
       deviceCode?: string;
+      issuedClientId?: string;
       accountIdentity?: string;
       planType?: string;
     },
   ) => Promise<boolean>;
   refreshSubscription: (id: string) => Promise<void>;
+  discoverSubscriptionModels: (id: string) => Promise<void>;
+  refreshSubscriptionQuota: (id: string) => Promise<void>;
   createRoutingGroup: (g: RoutingGroup) => Promise<boolean>;
   patchRoutingGroup: (id: string, patch: Partial<RoutingGroup>) => Promise<boolean>;
   deleteRoutingGroup: (id: string, force?: boolean) => void;
@@ -361,8 +399,28 @@ type Actions = {
   setAddAgent: (v: boolean) => void;
   setEditAgent: (id: string | null) => void;
   toggleSidebar: () => void;
-  setProvidersTab: (t: Data["providersTab"]) => void;
-  setNetworkTab: (t: Data["networkTab"]) => void;
+  setAgentsTab: (t: AgentsTab) => void;
+  setCapabilitiesTab: (t: CapabilityTab) => void;
+  setTrafficTab: (t: TrafficTab) => void;
+  setRoutingTab: (t: RoutingTab) => void;
+  setProvidersTab: (t: ProvidersTab) => void;
+  setNetworkTab: (t: NetworkTab) => void;
+  setFocusProvider: (id: string | null) => void;
+  setFocusCapabilityAgent: (sourceId: string | null) => void;
+  scanCapabilities: () => Promise<void>;
+  toggleSkillEnabled: (skillId: string, enabled: boolean) => Promise<void>;
+  toggleToolEnabled: (toolId: string, enabled: boolean) => Promise<void>;
+  toggleMcpServerEnabled: (serverId: string, enabled: boolean) => Promise<void>;
+  toggleMcpToolEnabled: (toolId: string, enabled: boolean) => Promise<void>;
+  resolveCapabilityConflict: (
+    conflictKey: string,
+    strategy: ConflictResolutionStrategy,
+    canonicalSkillId?: string,
+    note?: string,
+  ) => Promise<void>;
+  dismissSimilarCandidate: (candidateId: string, dismissed?: boolean) => Promise<void>;
+  updateCapabilityPolicies: (policies: CapabilityPolicies, note?: string) => Promise<void>;
+  clearCapabilityActivity: () => Promise<void>;
   setAgentBabelTele: (agentKey: string, mode: BabelTeleMode) => void;
   setBabelTeleOptions: (opts: Partial<BabelTeleOptions>) => void;
   clearBabelTele: () => void;
@@ -393,12 +451,16 @@ function initialData(): Data {
     commits: {},
     recentModels: [],
     focusRuleId: null,
+    focusProviderId: null,
+    focusCapabilityAgent: null,
     trafficApp: null,
     menubarOpen: false,
     addAgentOpen: false,
     editAgentId: null,
     agentsTab: "agents",
+    capabilitiesTab: "overview",
     trafficTab: "requests",
+    routingTab: "rules",
     sidebarCollapsed: false,
     providersTab: "providers",
     networkTab: "overview",
@@ -413,6 +475,7 @@ function initialData(): Data {
     providers: [],
     models: [],
     subscriptions: [],
+    subscriptionAdapters: [],
     routingGroups: [],
     routingVersion: 1,
     intentConfig: {
@@ -432,6 +495,9 @@ function initialData(): Data {
     plugins: [],
     pluginApiVersion: 1,
     externalMcpServers: [],
+    capabilities: emptyCapabilitySnapshot(),
+    capabilitiesSource: "none",
+    capabilitiesScanning: false,
     endpoints: [],
     bypass: [],
     requests: [],
@@ -573,8 +639,14 @@ export const useQio = create<Store>()(
       setAddAgent: (v) => set({ addAgentOpen: v }),
       setEditAgent: (id) => set({ editAgentId: id }),
       toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
+      setAgentsTab: (agentsTab) => set({ agentsTab }),
+      setCapabilitiesTab: (capabilitiesTab) => set({ capabilitiesTab }),
+      setTrafficTab: (trafficTab) => set({ trafficTab }),
+      setRoutingTab: (routingTab) => set({ routingTab }),
       setProvidersTab: (providersTab) => set({ providersTab }),
       setNetworkTab: (networkTab) => set({ networkTab }),
+      setFocusProvider: (focusProviderId) => set({ focusProviderId }),
+      setFocusCapabilityAgent: (focusCapabilityAgent) => set({ focusCapabilityAgent }),
       setMaximized: (v) => set({ maximized: v }),
       setPalette: (v) => set({ paletteOpen: v }),
       setOnboarding: (v) => set({ onboardingOpen: v }),
@@ -661,6 +733,7 @@ export const useQio = create<Store>()(
             name: a.name,
             kind: a.kind === "unknown" ? "custom" : a.kind,
             path: a.path,
+            ...(a.bundleId ? { bundleId: a.bundleId } : {}),
           })
           .then(async ({ application }) => {
             await refreshDiscovery();
@@ -1132,7 +1205,14 @@ export const useQio = create<Store>()(
         if (demo) return demo.updateProvider(id, p);
         api
           .patchProvider(id, p)
-          .then(() => refreshProviders())
+          .then(() =>
+            Promise.all([
+              refreshProviders(),
+              refreshModels(),
+              refreshRouting(),
+              refreshRules(),
+            ]),
+          )
           .catch((e: unknown) => toastApiError(get, e));
       },
       addProvider: (p) => {
@@ -1144,7 +1224,12 @@ export const useQio = create<Store>()(
         return api
           .createProvider(p)
           .then(async () => {
-            await refreshProviders();
+            await Promise.all([
+              refreshProviders(),
+              refreshModels(),
+              refreshRouting(),
+              refreshRules(),
+            ]);
             return true;
           })
           .catch((e: unknown) => {
@@ -1159,7 +1244,12 @@ export const useQio = create<Store>()(
         api
           .deleteProvider(id, force)
           .then(async () => {
-            await Promise.all([refreshProviders(), refreshRules()]);
+            await Promise.all([
+              refreshProviders(),
+              refreshModels(),
+              refreshRouting(),
+              refreshRules(),
+            ]);
             get().toast({
               tone: "ok",
               title: `已删除 Provider「${name}」`,
@@ -1220,7 +1310,12 @@ export const useQio = create<Store>()(
         return api
           .testProvider(id)
           .then(async (r) => {
-            await Promise.all([refreshProviders(), refreshModels()]);
+            await Promise.all([
+              refreshProviders(),
+              refreshModels(),
+              refreshRouting(),
+              refreshRules(),
+            ]);
             return {
               ok: r.ok,
               latency: r.latencyMs ?? 0,
@@ -1263,14 +1358,14 @@ export const useQio = create<Store>()(
         if (!m) return;
         api
           .upsertModelCatalog({ ...m, ...p })
-          .then(() => refreshModels())
+          .then(() => Promise.all([refreshModels(), refreshRouting()]))
           .catch((e: unknown) => toastApiError(get, e));
       },
       upsertModel: async (model) => {
         if (demoImpl()) return false;
         try {
           await api.upsertModelCatalog(model);
-          await refreshModels();
+          await Promise.all([refreshModels(), refreshRouting()]);
           get().toast({ tone: "ok", title: `已保存模型「${model.id}」` });
           return true;
         } catch (e: unknown) {
@@ -1283,7 +1378,7 @@ export const useQio = create<Store>()(
         api
           .deleteModelCatalog(id)
           .then(async () => {
-            await refreshModels();
+            await Promise.all([refreshModels(), refreshRouting()]);
             get().toast({ tone: "ok", title: `已删除模型「${id}」` });
           })
           .catch((e: unknown) => toastApiError(get, e));
@@ -1305,7 +1400,7 @@ export const useQio = create<Store>()(
         api
           .deleteSubscription(id)
           .then(async () => {
-            await refreshSubscriptions();
+            await Promise.all([refreshSubscriptions(), refreshModels(), refreshRouting()]);
             get().toast({ tone: "ok", title: "已移除订阅账号并清理 Keychain 令牌" });
           })
           .catch((e: unknown) => toastApiError(get, e));
@@ -1341,10 +1436,50 @@ export const useQio = create<Store>()(
             title:
               subscription.authStatus === "reauth_required"
                 ? "Refresh Token 已失效，需重新授权"
-                : "订阅令牌刷新完成",
+                : subscription.authStatus === "revoked"
+                  ? "账号授权已被吊销"
+                  : "订阅令牌刷新完成",
             detail: subscription.lastError,
           });
         } catch (e: unknown) {
+          toastApiError(get, e);
+        }
+      },
+      toggleSubscriptionEnabled: async (id, enabled) => {
+        if (demoImpl()) return;
+        try {
+          await api.patchSubscription(id, { enabled });
+          await Promise.all([refreshSubscriptions(), refreshModels(), refreshRouting()]);
+          get().toast({ tone: "ok", title: enabled ? "已启用订阅账号" : "已禁用订阅账号" });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        }
+      },
+      discoverSubscriptionModels: async (id) => {
+        if (demoImpl()) return;
+        try {
+          const { subscription } = await api.discoverSubscriptionModels(id);
+          await Promise.all([refreshSubscriptions(), refreshModels(), refreshRouting()]);
+          get().toast({
+            tone: "ok",
+            title: `已同步 ${subscription.discoveredModels?.length ?? subscription.availableModels.length} 个官方模型`,
+          });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        }
+      },
+      refreshSubscriptionQuota: async (id) => {
+        if (demoImpl()) return;
+        try {
+          const { subscription } = await api.refreshSubscriptionQuota(id);
+          await refreshSubscriptions();
+          get().toast({
+            tone: subscription.quota?.known ? "ok" : "warn",
+            title: subscription.quota?.known ? "额度快照已更新" : "官方接口未提供额度 (Unknown)",
+            detail: subscription.quota?.lastError,
+          });
+        } catch (e: unknown) {
+          await refreshSubscriptions();
           toastApiError(get, e);
         }
       },
@@ -1566,7 +1701,7 @@ export const useQio = create<Store>()(
         if (demoImpl()) return false;
         try {
           const { plugin } = await api.installPlugin(manifest, config);
-          await refreshPlugins();
+          await Promise.all([refreshPlugins(), refreshExtensions()]).then(() => refreshCapabilities());
           get().toast({ tone: "ok", title: `已安装插件「${plugin.manifest.name}」` });
           return true;
         } catch (e: unknown) {
@@ -1578,7 +1713,7 @@ export const useQio = create<Store>()(
         if (demoImpl()) return;
         try {
           await api.enablePlugin(id);
-          await Promise.all([refreshPlugins(), refreshExtensions()]);
+          await Promise.all([refreshPlugins(), refreshExtensions()]).then(() => refreshCapabilities());
           get().toast({ tone: "ok", title: `已启用插件 ${id}` });
         } catch (e: unknown) {
           toastApiError(get, e);
@@ -1588,7 +1723,7 @@ export const useQio = create<Store>()(
         if (demoImpl()) return;
         try {
           await api.disablePlugin(id);
-          await Promise.all([refreshPlugins(), refreshExtensions()]);
+          await Promise.all([refreshPlugins(), refreshExtensions()]).then(() => refreshCapabilities());
           get().toast({ tone: "ok", title: `已禁用插件并清理注册资源`, detail: id });
         } catch (e: unknown) {
           toastApiError(get, e);
@@ -1598,7 +1733,7 @@ export const useQio = create<Store>()(
         if (demoImpl()) return false;
         try {
           await api.configurePlugin(id, config);
-          await Promise.all([refreshPlugins(), refreshExtensions()]);
+          await Promise.all([refreshPlugins(), refreshExtensions()]).then(() => refreshCapabilities());
           get().toast({ tone: "ok", title: `已保存插件配置` });
           return true;
         } catch (e: unknown) {
@@ -1610,7 +1745,7 @@ export const useQio = create<Store>()(
         if (demoImpl()) return;
         try {
           const { plugin } = await api.rollbackPlugin(id);
-          await Promise.all([refreshPlugins(), refreshExtensions()]);
+          await Promise.all([refreshPlugins(), refreshExtensions()]).then(() => refreshCapabilities());
           get().toast({
             tone: "ok",
             title: `已回滚插件到 v${plugin.manifest.version}`,
@@ -1624,7 +1759,9 @@ export const useQio = create<Store>()(
         api
           .uninstallPlugin(id)
           .then(async () => {
-            await Promise.all([refreshPlugins(), refreshExtensions()]);
+            await Promise.all([refreshPlugins(), refreshExtensions()]).then(() =>
+              refreshCapabilities(),
+            );
             get().toast({ tone: "ok", title: "已卸载插件并清理扩展注册" });
           })
           .catch((e: unknown) => toastApiError(get, e));
@@ -1633,7 +1770,7 @@ export const useQio = create<Store>()(
         if (demoImpl()) return false;
         try {
           await api.upsertExternalMcp(server);
-          await refreshPlugins();
+          await refreshPlugins().then(() => refreshCapabilities());
           get().toast({ tone: "ok", title: `已保存外部 MCP 配置「${server.name}」` });
           return true;
         } catch (e: unknown) {
@@ -1646,10 +1783,208 @@ export const useQio = create<Store>()(
         api
           .deleteExternalMcp(id)
           .then(async () => {
-            await refreshPlugins();
+            await refreshPlugins().then(() => refreshCapabilities());
             get().toast({ tone: "ok", title: "已移除外部 MCP 配置" });
           })
           .catch((e: unknown) => toastApiError(get, e));
+      },
+      scanCapabilities: async () => {
+        set({ capabilitiesScanning: true });
+        try {
+          await Promise.allSettled([refreshDiscovery(), refreshPlugins()]);
+          const { plugins, externalMcpServers } = get();
+          const res = await triggerCapabilityScan(plugins, externalMcpServers);
+          set({
+            capabilities: res.snapshot,
+            capabilitiesSource: res.dataSource,
+          });
+          const detected = res.snapshot.sources.filter((src) => src.id !== "qioqio" && src.detected);
+          get().toast({
+            tone: res.dataSource === "daemon" ? "ok" : "warn",
+            title:
+              res.dataSource === "daemon"
+                ? `能力扫描完成：发现 ${detected.length} 个外部 Agent`
+                : "能力扫描使用本地 Mock 回退（Daemon 暂未提供扫描端点）",
+            detail: `${res.snapshot.skills.length} Skills · ${res.snapshot.mcpServers.length} MCP · ${res.snapshot.conflicts.length} 冲突`,
+          });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        } finally {
+          set({ capabilitiesScanning: false });
+        }
+      },
+      toggleSkillEnabled: async (skillId, enabled) => {
+        const cur = get().capabilities;
+        const skill = cur.skills.find((x) => x.id === skillId);
+        const nextGov: CapabilityGovernanceState = {
+          ...cur.governance,
+          skillEnabled: { ...cur.governance.skillEnabled, [skillId]: enabled },
+        };
+        await commitCapabilityGovernance(
+          set,
+          get,
+          nextGov,
+          {
+            id: `act-skill-${Date.now()}`,
+            at: Date.now(),
+            kind: "toggle",
+            title: `${enabled ? "启用" : "禁用"} Skill「${skill?.name ?? skillId}」`,
+            detail: skill?.readOnly ? "仅更新 QioQio 治理开关，未修改外部源文件" : undefined,
+            source: skill?.source ?? "qioqio",
+            level: "info",
+          },
+        );
+      },
+      toggleToolEnabled: async (toolId, enabled) => {
+        const cur = get().capabilities;
+        const tool = cur.tools.find((x) => x.id === toolId);
+        const nextGov: CapabilityGovernanceState = {
+          ...cur.governance,
+          toolEnabled: { ...cur.governance.toolEnabled, [toolId]: enabled },
+        };
+        await commitCapabilityGovernance(
+          set,
+          get,
+          nextGov,
+          {
+            id: `act-tool-${Date.now()}`,
+            at: Date.now(),
+            kind: "toggle",
+            title: `${enabled ? "启用" : "禁用"} Tool「${tool?.name ?? toolId}」`,
+            source: tool?.source ?? "qioqio",
+            level: "info",
+          },
+        );
+      },
+      toggleMcpServerEnabled: async (serverId, enabled) => {
+        const cur = get().capabilities;
+        const srv = cur.mcpServers.find((x) => x.id === serverId);
+        const nextGov: CapabilityGovernanceState = {
+          ...cur.governance,
+          mcpServerEnabled: { ...cur.governance.mcpServerEnabled, [serverId]: enabled },
+        };
+        await commitCapabilityGovernance(
+          set,
+          get,
+          nextGov,
+          {
+            id: `act-mcp-${Date.now()}`,
+            at: Date.now(),
+            kind: "mcp_status",
+            title: `${enabled ? "启用" : "禁用"} MCP Server「${srv?.name ?? serverId}」`,
+            detail: srv?.readOnly
+              ? "外部只读配置：仅更新 QioQio 策略网关状态"
+              : "已同步影响所属 MCP Tool 有效状态",
+            source: srv?.source ?? "qioqio",
+            level: enabled ? "ok" : "warn",
+          },
+        );
+      },
+      toggleMcpToolEnabled: async (toolId, enabled) => {
+        const cur = get().capabilities;
+        const tool = cur.tools.find((x) => x.id === toolId);
+        const nextGov: CapabilityGovernanceState = {
+          ...cur.governance,
+          mcpToolEnabled: { ...cur.governance.mcpToolEnabled, [toolId]: enabled },
+        };
+        await commitCapabilityGovernance(
+          set,
+          get,
+          nextGov,
+          {
+            id: `act-mcptool-${Date.now()}`,
+            at: Date.now(),
+            kind: "toggle",
+            title: `${enabled ? "启用" : "禁用"} MCP Tool「${tool?.name ?? toolId}」`,
+            source: tool?.source ?? "qioqio",
+            level: "info",
+          },
+        );
+      },
+      resolveCapabilityConflict: async (conflictKey, strategy, canonicalSkillId, note) => {
+        const cur = get().capabilities;
+        const nextRes = [
+          ...cur.governance.resolutions.filter((r) => r.conflictKey !== conflictKey),
+          {
+            conflictKey,
+            strategy,
+            canonicalSkillId,
+            note,
+            resolvedAt: Date.now(),
+          },
+        ];
+        const nextGov: CapabilityGovernanceState = {
+          ...cur.governance,
+          resolutions: nextRes,
+        };
+        await commitCapabilityGovernance(
+          set,
+          get,
+          nextGov,
+          {
+            id: `act-conflict-${Date.now()}`,
+            at: Date.now(),
+            kind: "conflict",
+            title: `处理冲突「${conflictKey}」→ ${strategy === "canonical" ? "指定规范版本" : "保留多版本"}`,
+            detail: canonicalSkillId ? `规范 ID: ${canonicalSkillId}` : note,
+            source: "qioqio",
+            level: "ok",
+          },
+          `已处理冲突「${conflictKey}」`,
+        );
+      },
+      dismissSimilarCandidate: async (candidateId, dismissed = true) => {
+        const cur = get().capabilities;
+        const nextDismissed = dismissed
+          ? Array.from(new Set([...cur.governance.dismissedSimilarIds, candidateId]))
+          : cur.governance.dismissedSimilarIds.filter((x) => x !== candidateId);
+        const nextGov: CapabilityGovernanceState = {
+          ...cur.governance,
+          dismissedSimilarIds: nextDismissed,
+        };
+        await commitCapabilityGovernance(
+          set,
+          get,
+          nextGov,
+          {
+            id: `act-dedup-${Date.now()}`,
+            at: Date.now(),
+            kind: "dedup",
+            title: dismissed ? `已忽略相似能力候选项 ${candidateId}` : `已恢复相似候选项 ${candidateId}`,
+            source: "qioqio",
+            level: "info",
+          },
+        );
+      },
+      updateCapabilityPolicies: async (policies, note) => {
+        const cur = get().capabilities;
+        const nextGov: CapabilityGovernanceState = {
+          ...cur.governance,
+          policies,
+        };
+        await commitCapabilityGovernance(
+          set,
+          get,
+          nextGov,
+          {
+            id: `act-policy-${Date.now()}`,
+            at: Date.now(),
+            kind: "policy",
+            title: "已更新 Capability 使用策略",
+            detail: note ?? `网站 ${policies.websites.length} · Agent ${policies.agentClients.length} · MCP Server ${policies.mcpServers.length}`,
+            source: "qioqio",
+            level: "ok",
+          },
+          "Capability 策略已保存",
+        );
+      },
+      clearCapabilityActivity: async () => {
+        const cur = get().capabilities;
+        const nextGov: CapabilityGovernanceState = {
+          ...cur.governance,
+          activity: [],
+        };
+        await commitCapabilityGovernance(set, get, nextGov, undefined, "已清空能力活动记录");
       },
       setHosts: (list, hosts) => {
         const demo = demoImpl();
@@ -1779,15 +2114,43 @@ export const useQio = create<Store>()(
       partialize: (s) => ({
         page: s.page,
         agentsTab: s.agentsTab,
+        capabilitiesTab: s.capabilitiesTab,
         trafficTab: s.trafficTab,
+        routingTab: s.routingTab,
         sidebarCollapsed: s.sidebarCollapsed,
         providersTab: s.providersTab,
         networkTab: s.networkTab,
         onboarded: s.onboarded,
       }),
+      onRehydrateStorage: () => (state) => {
+        if (state && (state.capabilitiesTab as string) === "extensions") {
+          state.setCapabilitiesTab("plugins");
+        }
+      },
     },
   ),
 );
+
+async function commitCapabilityGovernance(
+  set: (partial: Partial<Store> | ((s: Store) => Partial<Store>)) => void,
+  get: () => Store,
+  nextGov: CapabilityGovernanceState,
+  event?: CapabilityActivityEvent,
+  toastTitle?: string,
+) {
+  try {
+    const res = await persistCapabilityGovernance(nextGov, event);
+    set((prev) => ({
+      capabilities: { ...prev.capabilities, governance: res.governance },
+      capabilitiesSource: res.dataSource,
+    }));
+    if (toastTitle) {
+      get().toast({ tone: "ok", title: toastTitle });
+    }
+  } catch (e: unknown) {
+    toastApiError(get, e);
+  }
+}
 
 function toastApiError(get: () => Store, e: unknown) {
   const msg = e instanceof ApiError ? e.userMessage : String(e);

@@ -1,0 +1,138 @@
+export type SettingMetaEntry = {
+  key: string;
+  label: string;
+  defaultDisplay: string;
+  consumer: string;
+  effectTiming: string;
+  restartRequired: boolean;
+  tone: "ok" | "warn" | "neutral";
+};
+
+export const SETTINGS_META: Record<string, SettingMetaEntry> = {
+  launchAtLogin: {
+    key: "launchAtLogin",
+    label: "登录时启动",
+    defaultDisplay: "true",
+    consumer: "config.json · 需配合 launchd 启动脚本读取",
+    effectTiming: "写入配置 · 需外部 launchd",
+    restartRequired: false,
+    tone: "warn",
+  },
+  closeBehavior: {
+    key: "closeBehavior",
+    label: "关闭窗口时",
+    defaultDisplay: "hide",
+    consumer: "Tauri 桌面壳 (app/src-tauri)",
+    effectTiming: "实时生效",
+    restartRequired: false,
+    tone: "ok",
+  },
+  appearance: {
+    key: "appearance",
+    label: "主题外观",
+    defaultDisplay: "system",
+    consumer: "前端 UI useDarkMode 立即应用",
+    effectTiming: "实时生效",
+    restartRequired: false,
+    tone: "ok",
+  },
+  menubarIcon: {
+    key: "menubarIcon",
+    label: "菜单栏图标",
+    defaultDisplay: "true",
+    consumer: "config.json 偏好字段（Tauri 原生系统托盘尚未接线）",
+    effectTiming: "仅偏好 · 原生托盘未接线",
+    restartRequired: false,
+    tone: "neutral",
+  },
+  httpsInspection: {
+    key: "httpsInspection",
+    label: "HTTPS MITM 解析",
+    defaultDisplay: "true",
+    consumer: "Gateway TLS Acceptor & PolicyEvaluator",
+    effectTiming: "重启 Daemon 生效",
+    restartRequired: true,
+    tone: "warn",
+  },
+  storeBodies: {
+    key: "storeBodies",
+    label: "保存请求正文",
+    defaultDisplay: "false",
+    consumer: "RequestStore 正文采集管道",
+    effectTiming: "重启 Daemon 生效",
+    restartRequired: true,
+    tone: "warn",
+  },
+  devMode: {
+    key: "devMode",
+    label: "开发模式（保留所有字段）",
+    defaultDisplay: "false",
+    consumer: "RequestStore & Gateway 全量头采集",
+    effectTiming: "重启 Daemon 生效",
+    restartRequired: true,
+    tone: "warn",
+  },
+  redact: {
+    key: "redact",
+    label: "脱敏 Authorization 与 API Key",
+    defaultDisplay: "true",
+    consumer: "日志落盘脱敏与导出脱敏器",
+    effectTiming: "重启 Daemon 生效",
+    restartRequired: true,
+    tone: "warn",
+  },
+  logRetention: {
+    key: "logRetention",
+    label: "日志保留天数",
+    defaultDisplay: "7 天",
+    consumer: "RequestStore 后台过期清理任务",
+    effectTiming: "实时生效",
+    restartRequired: false,
+    tone: "ok",
+  },
+  logStorageLimitMb: {
+    key: "logStorageLimitMb",
+    label: "日志磁盘空间上限",
+    defaultDisplay: "5120 MB (5 GB)",
+    consumer: "RequestStore CAS 磁盘配额回收器",
+    effectTiming: "实时生效",
+    restartRequired: false,
+    tone: "ok",
+  },
+  timeout: {
+    key: "timeout",
+    label: "上游连接等待上限",
+    defaultDisplay: "120 秒",
+    consumer: "Gateway 上游 TCP connectTimeout（后端收紧 1-10s）",
+    effectTiming: "重启 Daemon 生效",
+    restartRequired: true,
+    tone: "warn",
+  },
+  retries: {
+    key: "retries",
+    label: "预发送建连重试次数",
+    defaultDisplay: "1 次",
+    consumer: "Gateway TCP 建连瞬断重试（已发送请求体不重试）",
+    effectTiming: "重启 Daemon 生效",
+    restartRequired: true,
+    tone: "warn",
+  },
+  concurrency: {
+    key: "concurrency",
+    label: "网关最大并发请求数",
+    defaultDisplay: "16 并发",
+    consumer: "Gateway 在途请求信号量",
+    effectTiming: "重启 Daemon 生效",
+    restartRequired: true,
+    tone: "warn",
+  },
+  babelTele: {
+    key: "babelTele",
+    label: "BabelTele 上下文压缩引擎",
+    defaultDisplay: "关闭 / deterministic",
+    consumer: "Gateway 热切换 Context Compressor",
+    effectTiming: "实时热生效",
+    restartRequired: false,
+    tone: "ok",
+  },
+};

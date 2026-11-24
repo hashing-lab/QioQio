@@ -97,9 +97,7 @@ fn validate_tool_name(name: &str) -> Result<String, CliError> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
-        return Err(CliError::Usage(format!(
-            "invalid shim tool name: {name:?}"
-        )));
+        return Err(CliError::Usage(format!("invalid shim tool name: {name:?}")));
     }
     Ok(trimmed.to_string())
 }
@@ -167,7 +165,10 @@ pub fn install_shims(
     ca_cert_path: Option<&Path>,
 ) -> Result<ShimStatusReport, CliError> {
     let selected: Vec<String> = if tools.is_empty() {
-        DEFAULT_SHIM_TOOLS.iter().map(|s| (*s).to_string()).collect()
+        DEFAULT_SHIM_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
     } else {
         tools
             .iter()
@@ -225,7 +226,10 @@ pub fn install_shims(
 /// 工具名非法、遇到非 QioQio 文件、或 I/O 失败。
 pub fn uninstall_shims(shim_dir: &Path, tools: &[String]) -> Result<Vec<String>, CliError> {
     let selected: Vec<String> = if tools.is_empty() {
-        DEFAULT_SHIM_TOOLS.iter().map(|s| (*s).to_string()).collect()
+        DEFAULT_SHIM_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
     } else {
         tools
             .iter()
@@ -249,8 +253,9 @@ pub fn uninstall_shims(shim_dir: &Path, tools: &[String]) -> Result<Vec<String>,
                     target.display()
                 )));
             }
-            std::fs::remove_file(&target)
-                .map_err(|err| CliError::Local(format!("remove {} failed: {err}", target.display())))?;
+            std::fs::remove_file(&target).map_err(|err| {
+                CliError::Local(format!("remove {} failed: {err}", target.display()))
+            })?;
             removed.push(tool.clone());
         }
         manifest.tools.remove(tool);
@@ -275,15 +280,16 @@ pub fn status_with_path(
     path_env: &str,
 ) -> ShimStatusReport {
     let check_list: Vec<String> = if tools.is_empty() {
-        DEFAULT_SHIM_TOOLS.iter().map(|s| (*s).to_string()).collect()
+        DEFAULT_SHIM_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
     } else {
         tools.to_vec()
     };
     let canon_shim = std::fs::canonicalize(shim_dir).ok();
     let in_path = std::env::split_paths(path_env).any(|dir| {
-        dir == shim_dir
-            || (canon_shim.is_some()
-                && std::fs::canonicalize(&dir).ok() == canon_shim)
+        dir == shim_dir || (canon_shim.is_some() && std::fs::canonicalize(&dir).ok() == canon_shim)
     });
 
     let entries = check_list

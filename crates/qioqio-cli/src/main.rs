@@ -201,8 +201,8 @@ fn shim_command(args: &[String], options: &GlobalOptions) -> Result<(), CliError
     let home = options.home();
     let shim_dir = shim::resolve_shim_dir(shim_dir_override.as_deref());
     let proxy_port = shim::resolve_frontend_port(&home, proxy_port_override);
-    let ca_cert = qioqio_platform::CaStorePaths::under(home.join("runtime/router/state"))
-        .cert_path();
+    let ca_cert =
+        qioqio_platform::CaStorePaths::under(home.join("runtime/router/state")).cert_path();
 
     match sub {
         "install" => {
@@ -285,10 +285,16 @@ fn launch_command(args: &[String], options: &GlobalOptions) -> Result<i32, CliEr
     let home = options.home();
     let proxy_port = shim::resolve_frontend_port(&home, None);
     let proxy_url = proxy_url_override.unwrap_or_else(|| format!("http://127.0.0.1:{proxy_port}"));
-    let ca_cert = qioqio_platform::CaStorePaths::under(home.join("runtime/router/state"))
-        .cert_path();
+    let ca_cert =
+        qioqio_platform::CaStorePaths::under(home.join("runtime/router/state")).cert_path();
     let ca_opt = ca_cert.exists().then_some(ca_cert.as_path());
-    shim::run_launch_wrapper(executable, child_args, &proxy_url, ca_opt, agent_label.as_deref())
+    shim::run_launch_wrapper(
+        executable,
+        child_args,
+        &proxy_url,
+        ca_opt,
+        agent_label.as_deref(),
+    )
 }
 
 fn config_command(args: &[String], client: &ControlClient) -> Result<(), CliError> {

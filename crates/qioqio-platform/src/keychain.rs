@@ -226,24 +226,20 @@ impl Default for SecurityCliKeychain {
 
 impl KeychainBackend for SecurityCliKeychain {
     fn save(&self, key_ref: &KeyRef, secret: &SecretString) -> Result<()> {
-        if key_ref.account.is_empty() || secret.is_empty() {
+        if key_ref.service.is_empty() || key_ref.account.is_empty() || secret.is_empty() {
             return Err(PlatformError::Keychain(
-                "provider id and key are required".into(),
+                "service, account, and secret are required".into(),
             ));
         }
-        // `-U` 幂等更新；`-w` 从 stdin 读 secret（绝不进 argv）。
-        self.run(
-            &[
-                "add-generic-password",
-                "-U",
-                "-s",
-                &key_ref.service,
-                "-a",
-                &key_ref.account,
-                "-w",
-            ],
-            Some(secret.expose_secret()),
-        )?;
+        // `security add-generic-password -w` 无参数时会从 `/dev/tty` 提示交互输入并在
+        // headless daemon 下无限阻塞；改用 `security -i`（stdin 脚本模式）+ `-X <hex>`：
+        // 密钥既不进入进程 argv，也不触发 `/dev/tty` 阻塞，且能安全承载 JSON/引号/特殊字符。
+        let service_q = validate_and_quote_security_arg("service", &key_ref.service)?;
+        let account_q = validate_and_quote_security_arg("account", &key_ref.account)?;
+        let hex_secret = encode_hex(secret.expose_secret().as_bytes());
+        let cmd_line =
+            format!("add-generic-password -U -s {service_q} -a {account_q} -X {hex_secret}\n");
+        self.run(&["-i"], Some(&cmd_line))?;
         Ok(())
     }
 
@@ -307,6 +303,25 @@ impl KeychainBackend for SecurityCliKeychain {
         // security CLI 不暴露逐条时间戳；如实 None（providers.py:201-206）。
         Ok(None)
     }
+}
+
+fn validate_and_quote_security_arg(field: &str, value: &str) -> Result<String> {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(PlatformError::Keychain(format!(
+            "invalid {field}: empty or contains control characters"
+        )));
+    }
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!("\"{escaped}\""))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -402,13 +417,30 @@ mod tests {
             "secret leaked into argv: {argv:?}"
         );
         assert_eq!(
-            stdin.as_deref(),
-            Some("sk-openai-secret"),
-            "secret must go through stdin"
+            argv,
+            &vec!["/usr/bin/security".to_string(), "-i".to_string()]
         );
-        assert!(argv.contains(&"-U".to_string()), "upsert flag expected");
-        assert!(argv.iter().any(|part| part == "QioQio.ProviderKeys"));
-        assert!(argv.contains(&"add-generic-password".to_string()));
+        let stdin_cmd = stdin
+            .as_deref()
+            .expect("command line must go through stdin");
+        assert!(stdin_cmd.contains("add-generic-password"));
+        assert!(stdin_cmd.contains("-U"));
+        assert!(stdin_cmd.contains("QioQio.ProviderKeys"));
+        assert!(stdin_cmd.contains("-X"));
+        assert!(stdin_cmd.contains(&encode_hex(b"sk-openai-secret")));
+        assert!(!stdin_cmd.contains("sk-openai-secret"));
+    }
+
+    #[test]
+    fn security_cli_rejects_control_char_injection_in_key_ref() {
+        let runner = Arc::new(RecordingRunner::default());
+        let store = SecurityCliKeychain::new().with_runner(Box::new(runner.clone()));
+        let bad_ref = KeyRef {
+            service: "QioQio.ProviderKeys\nadd-generic-password".to_string(),
+            account: "openai".to_string(),
+        };
+        assert!(store.save(&bad_ref, &SecretString::new("sec")).is_err());
+        assert!(runner.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -467,5 +499,66 @@ mod tests {
                 .iter()
                 .all(|(_, stdin)| stdin.is_none())
         );
+    }
+
+    #[test]
+    #[ignore = "probes macOS login Keychain under temporary service QioQio.Stage11Probe.<pid>"]
+    fn manual_isolated_keychain_crud_probe() {
+        struct ProbeCleanup<'a>(&'a SecurityCliKeychain, KeyRef);
+        impl Drop for ProbeCleanup<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.delete(&self.1);
+            }
+        }
+
+        let store = SecurityCliKeychain::new();
+        let service = format!("QioQio.Stage11Probe.{}", std::process::id());
+        let api_ref = KeyRef {
+            service: service.clone(),
+            account: "probe-account".to_string(),
+        };
+        let json_ref = KeyRef {
+            service,
+            account: "probe-json-account".to_string(),
+        };
+        let _cleanup_api = ProbeCleanup(&store, api_ref.clone());
+        let _cleanup_json = ProbeCleanup(&store, json_ref.clone());
+
+        match store.save(&api_ref, &SecretString::new("s11-probe-secret")) {
+            Ok(()) => {
+                assert!(store.exists(&api_ref).expect("exists after save"));
+                let loaded = store
+                    .load(&api_ref)
+                    .expect("load after save")
+                    .expect("secret present");
+                assert_eq!(loaded.expose_secret(), "s11-probe-secret");
+                assert!(store.delete(&api_ref).expect("delete after load"));
+                assert!(!store.exists(&api_ref).expect("absent after delete"));
+
+                let json_secret = r#"{"access_token":"tok_123","refresh_token":"ref_456"}"#;
+                store
+                    .save(&json_ref, &SecretString::new(json_secret))
+                    .expect("save json payload");
+                assert!(store.exists(&json_ref).expect("json exists after save"));
+                let loaded_json = store
+                    .load(&json_ref)
+                    .expect("load json")
+                    .expect("json present");
+                assert_eq!(loaded_json.expose_secret(), json_secret);
+                assert!(store.delete(&json_ref).expect("delete json"));
+                assert!(!store.exists(&json_ref).expect("json absent"));
+
+                println!(
+                    "STAGE11_KEYCHAIN_PROBE status=ok service={}",
+                    api_ref.service
+                );
+            }
+            Err(err) => {
+                println!(
+                    "STAGE11_KEYCHAIN_PROBE status=denied service={} error={err}",
+                    api_ref.service
+                );
+            }
+        }
     }
 }

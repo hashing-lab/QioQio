@@ -4,12 +4,13 @@ import { connectRuntime, refreshAll } from "@/store/serverSync";
 import { TooltipProvider } from "@/components/ui/controls";
 import { windowRef } from "@/components/ui/window-ref";
 import { ClosedView } from "@/components/shell/ClosedView";
-import { Sidebar, NAV } from "@/components/shell/Sidebar";
+import { Sidebar, SidebarToggleButton, NAV } from "@/components/shell/Sidebar";
 import { Toolbar } from "@/components/shell/Toolbar";
 import { IncidentBanner } from "@/components/shell/IncidentBanner";
 import { Toasts } from "@/components/shell/Toasts";
 import { CommandPalette } from "@/components/shell/CommandPalette";
 import { LayoutContext, layoutFor, useElementWidth } from "@/components/shell/layout";
+import { useWindowChrome } from "@/components/shell/windowChrome";
 import { RequestDrawer } from "@/components/requests/RequestDrawer";
 import { AddAgentDialog, EditAgentDialog } from "@/components/agents/AgentDialog";
 import { Onboarding } from "@/onboarding/Onboarding";
@@ -18,12 +19,23 @@ import { Traffic } from "@/pages/Traffic";
 import { Routing } from "@/pages/Routing";
 import { Providers } from "@/pages/Providers";
 import { Agents } from "@/pages/Agents";
+import { Capabilities } from "@/pages/Capabilities";
 import { Diagnostics } from "@/pages/Diagnostics";
 import { Settings } from "@/pages/Settings";
 import { DesignNotes } from "@/pages/DesignNotes";
 import { cn } from "@/lib/cn";
 import { DEMO_MODE } from "@/lib/demo/demoMode";
 import type { Page } from "@/data/types";
+import {
+  buildAppHash,
+  parseAppHash,
+  type AgentsTab,
+  type CapabilityTab,
+  type NetworkTab,
+  type ProvidersTab,
+  type RoutingTab,
+  type TrafficTab,
+} from "@/core/hashRouting";
 
 
 function useDarkMode() {
@@ -47,14 +59,54 @@ function useDarkMode() {
 
 const PAGES: Record<Page, React.ComponentType> = {
   home: Home,
+  agents: Agents,
+  capabilities: Capabilities,
   traffic: Traffic,
   routing: Routing,
   providers: Providers,
-  agents: Agents,
   diagnostics: Diagnostics,
   settings: Settings,
   notes: DesignNotes,
 };
+
+const PAGE_TITLES: Record<Page, string> = {
+  home: "总览",
+  agents: "Agents",
+  capabilities: "能力中心",
+  traffic: "请求监控",
+  routing: "路由规则",
+  providers: "模型供应商",
+  diagnostics: "网络与接入",
+  settings: "偏好设置",
+  notes: "设计说明",
+};
+
+function currentSubTab(s: {
+  page: Page;
+  agentsTab: AgentsTab;
+  capabilitiesTab: CapabilityTab;
+  trafficTab: TrafficTab;
+  routingTab: RoutingTab;
+  providersTab: ProvidersTab;
+  networkTab: NetworkTab;
+}): string | undefined {
+  switch (s.page) {
+    case "agents":
+      return s.agentsTab;
+    case "capabilities":
+      return s.capabilitiesTab;
+    case "traffic":
+      return s.trafficTab;
+    case "routing":
+      return s.routingTab;
+    case "providers":
+      return s.providersTab;
+    case "diagnostics":
+      return s.networkTab;
+    default:
+      return undefined;
+  }
+}
 
 export default function App() {
   const dark = useDarkMode();
@@ -97,31 +149,81 @@ export default function App() {
     else return useQio.persist.onFinishHydration(open);
   }, []);
 
-  // Hash sync (works under file://).
+  // Hash sync with sub-tabs + Back/Forward navigation + document.title (works under file:// and Vite).
   React.useEffect(() => {
-    const HASH_ALIASES: Record<string, Page> = {
-      overview: "home",
-      requests: "traffic",
-      network: "diagnostics",
+    let applyingFromHash = false;
+    const syncTitle = (p: Page) => {
+      document.title = `QioQio · ${PAGE_TITLES[p] ?? p}`;
     };
-    const fromHash = () => {
-      const raw = location.hash.replace("#", "");
-      const h = (HASH_ALIASES[raw] ?? raw) as Page;
-      if (h && h in PAGES) useQio.setState({ page: h });
+    const applyFromHash = () => {
+      const parsed = parseAppHash(location.hash);
+      if (!parsed || !(parsed.page in PAGES)) {
+        syncTitle(useQio.getState().page);
+        return;
+      }
+      applyingFromHash = true;
+      try {
+        const patch: Record<string, unknown> = { page: parsed.page };
+        if (parsed.subTab) {
+          switch (parsed.page) {
+            case "agents":
+              patch.agentsTab = parsed.subTab as AgentsTab;
+              break;
+            case "capabilities":
+              patch.capabilitiesTab = parsed.subTab as CapabilityTab;
+              break;
+            case "traffic":
+              patch.trafficTab = parsed.subTab as TrafficTab;
+              break;
+            case "routing":
+              patch.routingTab = parsed.subTab as RoutingTab;
+              break;
+            case "providers":
+              patch.providersTab = parsed.subTab as ProvidersTab;
+              break;
+            case "diagnostics":
+              patch.networkTab = parsed.subTab as NetworkTab;
+              break;
+          }
+        }
+        useQio.setState(patch);
+        syncTitle(parsed.page);
+      } finally {
+        applyingFromHash = false;
+      }
     };
-    fromHash();
-    window.addEventListener("hashchange", fromHash);
+
+    applyFromHash();
+    const unsubHydrate = useQio.persist.onFinishHydration(() => applyFromHash());
+    window.addEventListener("hashchange", applyFromHash);
+    window.addEventListener("popstate", applyFromHash);
+
     const unsub = useQio.subscribe((s, prev) => {
-      if (s.page !== prev.page) {
+      const changed =
+        s.page !== prev.page ||
+        s.agentsTab !== prev.agentsTab ||
+        s.capabilitiesTab !== prev.capabilitiesTab ||
+        s.trafficTab !== prev.trafficTab ||
+        s.routingTab !== prev.routingTab ||
+        s.providersTab !== prev.providersTab ||
+        s.networkTab !== prev.networkTab;
+      if (!changed) return;
+      syncTitle(s.page);
+      if (applyingFromHash) return;
+      const targetHash = buildAppHash(s.page, currentSubTab(s));
+      if (location.hash !== targetHash) {
         try {
-          history.replaceState(null, "", "#" + s.page);
+          history.pushState(null, "", targetHash);
         } catch {
-          /* ignore */
+          location.hash = targetHash;
         }
       }
     });
+
     return () => {
-      window.removeEventListener("hashchange", fromHash);
+      unsubHydrate();
+      window.removeEventListener("hashchange", applyFromHash);
+      window.removeEventListener("popstate", applyFromHash);
       unsub();
     };
   }, []);
@@ -159,6 +261,9 @@ export default function App() {
 function AppWindow({ dark }: { dark: boolean }) {
   const page = useQio((s) => s.page);
   const connection = useQio((s) => s.connection);
+  const sidebarCollapsed = useQio((s) => s.sidebarCollapsed);
+  const toggleSidebar = useQio((s) => s.toggleSidebar);
+  const chrome = useWindowChrome();
   const [ref, w] = useElementWidth<HTMLDivElement>();
   const layout = layoutFor(w);
   const [sidebarOverlay, setSidebarOverlay] = React.useState(false);
@@ -166,6 +271,10 @@ function AppWindow({ dark }: { dark: boolean }) {
   const effectivePage: Page = page === "notes" && !DEMO_MODE ? "home" : page;
   const PageComp = PAGES[effectivePage];
   React.useEffect(() => setSidebarOverlay(false), [page, layout.sidebar]);
+
+  const isOverlayMode = layout.sidebar === "hidden";
+  const dockedSidebarOpen = !isOverlayMode && !sidebarCollapsed;
+  const sidebarOpen = isOverlayMode ? sidebarOverlay : dockedSidebarOpen;
 
   return (
     <div
@@ -179,24 +288,62 @@ function AppWindow({ dark }: { dark: boolean }) {
           (ref as React.MutableRefObject<HTMLDivElement | null>).current = el;
           windowRef.current = el;
         }}
-        className="shadow-win relative flex h-full w-full overflow-hidden rounded-[12px] text-fg"
+        className={cn(
+          "relative flex h-full w-full overflow-hidden text-fg",
+          chrome.isDesktopTauri ? "bg-surface" : "shadow-win rounded-[12px]",
+        )}
         style={undefined}
       >
         <LayoutContext.Provider value={layout}>
-          {layout.sidebar !== "hidden" && <Sidebar mode={layout.sidebar} />}
-          {layout.sidebar === "hidden" && sidebarOverlay && (
+          <div
+            data-tauri-drag-region="false"
+            className={cn(
+              "absolute top-0 z-[62] flex h-12 items-center",
+              chrome.showTrafficLightInset ? "left-[84px]" : "left-3",
+            )}
+          >
+            <SidebarToggleButton
+              collapsed={!sidebarOpen}
+              onClick={() => (isOverlayMode ? setSidebarOverlay((v) => !v) : toggleSidebar())}
+            />
+          </div>
+
+          {!isOverlayMode && (
+            <div
+              aria-hidden={!dockedSidebarOpen}
+              className={cn(
+                "h-full shrink-0 overflow-hidden transition-[width,opacity] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]",
+                dockedSidebarOpen
+                  ? chrome.showTrafficLightInset
+                    ? "w-[224px] opacity-100"
+                    : "w-[212px] opacity-100"
+                  : "pointer-events-none w-0 opacity-0",
+              )}
+            >
+              <Sidebar showTrafficLightInset={chrome.showTrafficLightInset} />
+            </div>
+          )}
+
+          {isOverlayMode && sidebarOverlay && (
             <>
               <div
                 className="absolute inset-0 z-[58] bg-black/10"
                 onClick={() => setSidebarOverlay(false)}
               />
-              <div className="shadow-pop absolute inset-y-0 left-0 z-[59] qq-fade-in">
-                <Sidebar mode="full" onNavigate={() => setSidebarOverlay(false)} />
+              <div className="shadow-pop qio-anim-drawer absolute inset-y-0 left-0 z-[59]">
+                <Sidebar
+                  showTrafficLightInset={chrome.showTrafficLightInset}
+                  onNavigate={() => setSidebarOverlay(false)}
+                />
               </div>
             </>
           )}
           <div className="flex min-w-0 flex-1 flex-col bg-surface">
-            <Toolbar onToggleSidebar={() => setSidebarOverlay((v) => !v)} dark={dark} />
+            <Toolbar
+              dark={dark}
+              showTrafficLightInset={chrome.showTrafficLightInset}
+              sidebarDockedOpen={dockedSidebarOpen}
+            />
             {DEMO_MODE ? (
               <div className="bg-amber-100 px-4 py-1 text-xs text-amber-950" role="status">
                 演示模式：界面数据和操作均为模拟，尚未连接本机网关。
@@ -205,7 +352,7 @@ function AppWindow({ dark }: { dark: boolean }) {
               connection !== "open" && <ConnectionBar state={connection} />
             )}
             <IncidentBanner />
-            <main key={effectivePage} className="qq-fade-in min-h-0 flex-1">
+            <main key={effectivePage} className="qio-anim-view min-h-0 flex-1">
               <PageComp />
             </main>
           </div>

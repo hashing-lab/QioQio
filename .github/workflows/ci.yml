@@ -1,0 +1,58 @@
+name: QioQio CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  rust-workspace:
+    name: Rust Format, Clippy, Tests & Packaging (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace
+      - name: Run native Redirector capture tests
+        run: cargo test -p qioqio-capture --features mitmproxy-native
+      - name: Run packaging uninstall drill
+        run: bash packaging/tests/uninstall-drill.sh
+
+  desktop-frontend:
+    name: Desktop UI Tests & Build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: app/package-lock.json
+      - name: Install frontend dependencies
+        run: npm --prefix app ci
+      - name: Run frontend unit tests
+        run: cd app && bun test
+      - name: Type-check and build frontend
+        run: npm --prefix app run build

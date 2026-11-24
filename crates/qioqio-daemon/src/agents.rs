@@ -487,21 +487,48 @@ impl AgentRegistry {
         applications_dir: Option<&Path>,
         now_ms: f64,
     ) {
-        let mut discovered: Vec<(&'static AgentAdapterSpec, String)> = Vec::new();
+        self.scan_local_installations_with_home(
+            path_env,
+            shim_dir,
+            applications_dir,
+            None,
+            false,
+            now_ms,
+        );
+    }
+
+    /// 扫描本机已安装的 CLI（扩展 macOS 常见安装路径 + 用户家目录工具链 + 配置目录兜底）与桌面应用。
+    pub fn scan_local_installations_with_home(
+        &self,
+        path_env: Option<&str>,
+        shim_dir: Option<&Path>,
+        applications_dir: Option<&Path>,
+        home_dir: Option<&Path>,
+        include_system_fallbacks: bool,
+        now_ms: f64,
+    ) {
+        let search_dirs =
+            build_augmented_search_paths(path_env, home_dir, include_system_fallbacks);
+        let user_apps_dir = home_dir.map(|h| h.join("Applications"));
+        let mut discovered: Vec<(&'static AgentAdapterSpec, String, &'static str)> = Vec::new();
         for spec in BUILTIN_ADAPTERS {
-            if spec.kind == AgentKind::Cli
-                && let Some(path_str) = path_env
-                && let Some(real_bin) =
-                    find_real_binary_in_path(spec.executable_names, path_str, shim_dir)
-            {
-                discovered.push((spec, real_bin));
+            if spec.kind == AgentKind::Cli {
+                if let Some(real_bin) =
+                    find_real_binary_in_dirs(spec.executable_names, &search_dirs, shim_dir)
+                {
+                    discovered.push((spec, real_bin, "builtin_adapter"));
+                } else if let Some(home) = home_dir
+                    && let Some(cfg_dir) = detect_cli_config_dir(spec.id, home)
+                {
+                    discovered.push((spec, cfg_dir.display().to_string(), "config_dir_detected"));
+                }
             } else if spec.kind == AgentKind::App
-                && let Some(app_dir) = applications_dir
                 && let Some(bundle_name) = spec.desktop_app_bundle
             {
-                let candidate = app_dir.join(bundle_name);
-                if candidate.exists() {
-                    discovered.push((spec, candidate.display().to_string()));
+                let sys_cand = applications_dir.map(|d| d.join(bundle_name));
+                let user_cand = user_apps_dir.as_ref().map(|d| d.join(bundle_name));
+                if let Some(cand) = sys_cand.filter(|p| p.exists()).or_else(|| user_cand.filter(|p| p.exists())) {
+                    discovered.push((spec, cand.display().to_string(), "builtin_adapter"));
                 }
             }
         }
@@ -514,19 +541,27 @@ impl AgentRegistry {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut dirty = false;
-            for (spec, path) in discovered {
+            for (spec, path, config_source) in discovered {
                 let stable_key = if let Some(bundle) = spec.bundle_ids.first() {
                     format!("bundle:{bundle}")
                 } else {
                     format!("exec:{path}")
                 };
-                // 若同 adapter 或同 stable_key 已登记，保留用户自定义名称与持久化偏好。
-                let already_present = guard.agents_doc.agents.values().any(|a| {
+                // 若同 adapter 或同 stable_key 已登记，保留用户自定义名称与持久化偏好；
+                // 若原先仅靠 config_dir_detected 发现而现已找到真实可执行文件，升级 path。
+                if let Some(existing) = guard.agents_doc.agents.values_mut().find(|a| {
                     a.stable_key == stable_key
                         || a.adapter_id.as_deref() == Some(spec.id)
                         || (!path.is_empty() && a.path == path)
-                });
-                if already_present {
+                }) {
+                    if existing.config_source == "config_dir_detected"
+                        && config_source == "builtin_adapter"
+                        && existing.path != path
+                    {
+                        existing.path = path;
+                        existing.config_source = config_source.to_string();
+                        dirty = true;
+                    }
                     continue;
                 }
                 if guard.agents_doc.agents.len() >= MAX_AGENTS {
@@ -567,7 +602,7 @@ impl AgentRegistry {
                     native_models: None,
                     adapter_id: Some(spec.id.to_string()),
                     active_profile_id: None,
-                    config_source: "builtin_adapter".to_string(),
+                    config_source: config_source.to_string(),
                     access_note: Some(spec.access_note.to_string()),
                     observed_endpoints: BTreeMap::new(),
                 };
@@ -734,11 +769,14 @@ impl AgentRegistry {
             .filter(|s| !s.is_empty())
             .unwrap_or("");
 
-        let pid_start_time = ctx.process_start_time.or(parsed.pid_start_time).or_else(|| {
-            record
-                .client_pid
-                .and_then(|pid| process_info.start_time(pid))
-        });
+        let pid_start_time = ctx
+            .process_start_time
+            .or(parsed.pid_start_time)
+            .or_else(|| {
+                record
+                    .client_pid
+                    .and_then(|pid| process_info.start_time(pid))
+            });
 
         let base_confidence =
             honest_verification_level(record.identity_source, record.identity_confidence);
@@ -768,8 +806,7 @@ impl AgentRegistry {
                 if inst.alive
                     && (!process_info.is_alive(inst.pid)
                         || (inst.process_start_time.is_some()
-                            && !process_info
-                                .matches_start_time(inst.pid, inst.process_start_time)))
+                            && !process_info.matches_start_time(inst.pid, inst.process_start_time)))
                 {
                     inst.alive = false;
                 }
@@ -1014,7 +1051,11 @@ impl AgentRegistry {
 
     /// 列出全部已知 Agent（先回收已退出/PID 复用实例，再融合当前规则策略覆盖）。
     #[must_use]
-    pub fn list_agents(&self, rules: &OrderedRuleStore, process_info: &dyn ProcessInfo) -> Vec<Agent> {
+    pub fn list_agents(
+        &self,
+        rules: &OrderedRuleStore,
+        process_info: &dyn ProcessInfo,
+    ) -> Vec<Agent> {
         self.reap_exited_instances(process_info);
         let guard = self
             .state
@@ -1083,10 +1124,7 @@ impl AgentRegistry {
         } else if !path_trim.is_empty() {
             format!("exec:{path_trim}")
         } else {
-            let slug = format!(
-                "manual:{}",
-                &sha1_hex(name.as_bytes())[..12]
-            );
+            let slug = format!("manual:{}", &sha1_hex(name.as_bytes())[..12]);
             slug
         };
         let adapter = match_adapter(path_trim, name, bundle_id.unwrap_or(""), "");
@@ -1170,7 +1208,13 @@ impl AgentRegistry {
         };
 
         if let Some(ref strategy) = patch.strategy {
-            apply_agent_strategy_to_plane(&stable_key, strategy, plane, rules_path, now_ms / 1000.0)?;
+            apply_agent_strategy_to_plane(
+                &stable_key,
+                strategy,
+                plane,
+                rules_path,
+                now_ms / 1000.0,
+            )?;
         }
 
         let doc = {
@@ -1470,11 +1514,7 @@ impl AgentRegistry {
                     def.active_profile_id = None;
                 }
             }
-            (
-                true,
-                guard.agents_doc.clone(),
-                guard.profiles_doc.clone(),
-            )
+            (true, guard.agents_doc.clone(), guard.profiles_doc.clone())
         };
         if let Some(path) = self.profiles_path.as_deref() {
             write_profiles_strict(path, &profiles_doc)?;
@@ -1521,7 +1561,13 @@ impl AgentRegistry {
         };
 
         if let Some(strategy) = strategy {
-            apply_agent_strategy_to_plane(&stable_key, &strategy, plane, rules_path, now_ms / 1000.0)?;
+            apply_agent_strategy_to_plane(
+                &stable_key,
+                &strategy,
+                plane,
+                rules_path,
+                now_ms / 1000.0,
+            )?;
         }
         if let Some(path) = self.agents_path.as_deref() {
             write_agents_strict(path, &doc)?;
@@ -1787,24 +1833,26 @@ fn record_unknown_flow(
         unknown.remove(&oldest);
     }
 
-    let entry = unknown.entry(uid.clone()).or_insert_with(|| StoredUnknownEntry {
-        id: uid.clone(),
-        group_key,
-        process: process_name.clone(),
-        latest_pid: record.client_pid.unwrap_or(0),
-        path: path_display.clone(),
-        requests: 0,
-        hosts: BTreeSet::new(),
-        last_seen_at: now_ms as u64,
-        ignored: false,
-        verification_level,
-        attribution_source: record.identity_source,
-        process_start_time,
-        parent_pid,
-        stable_key: stable_candidate.clone(),
-        evidence: Vec::new(),
-        seen_pids: BTreeSet::new(),
-    });
+    let entry = unknown
+        .entry(uid.clone())
+        .or_insert_with(|| StoredUnknownEntry {
+            id: uid.clone(),
+            group_key,
+            process: process_name.clone(),
+            latest_pid: record.client_pid.unwrap_or(0),
+            path: path_display.clone(),
+            requests: 0,
+            hosts: BTreeSet::new(),
+            last_seen_at: now_ms as u64,
+            ignored: false,
+            verification_level,
+            attribution_source: record.identity_source,
+            process_start_time,
+            parent_pid,
+            stable_key: stable_candidate.clone(),
+            evidence: Vec::new(),
+            seen_pids: BTreeSet::new(),
+        });
     entry.requests += 1;
     entry.last_seen_at = now_ms as u64;
     if let Some(pid) = record.client_pid {
@@ -1852,7 +1900,11 @@ fn materialize_agent(
             evidence: inst.evidence.clone(),
         })
         .collect();
-    agent_instances.sort_by(|a, b| b.alive.cmp(&a.alive).then_with(|| b.last_seen_at.total_cmp(&a.last_seen_at)));
+    agent_instances.sort_by(|a, b| {
+        b.alive
+            .cmp(&a.alive)
+            .then_with(|| b.last_seen_at.total_cmp(&a.last_seen_at))
+    });
 
     let mut pids = Vec::new();
     for inst in &agent_instances {
@@ -1976,15 +2028,70 @@ fn parse_identity_key(key: &str) -> ParsedKey {
     out
 }
 
-fn find_real_binary_in_path(
+/// 汇总 `PATH` 与 macOS / 家目录常见 CLI 安装目录（去重保序），解决 GUI / launchd 最小 PATH 问题。
+#[must_use]
+pub fn build_augmented_search_paths(
+    path_env: Option<&str>,
+    home_dir: Option<&Path>,
+    include_system_fallbacks: bool,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    if let Some(path_str) = path_env {
+        for d in std::env::split_paths(path_str) {
+            push_unique(d);
+        }
+    }
+    if include_system_fallbacks {
+        for sys in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
+            push_unique(PathBuf::from(sys));
+        }
+    }
+    if let Some(home) = home_dir {
+        for rel in [
+            ".bun/bin",
+            ".local/bin",
+            ".cargo/bin",
+            ".opencode/bin",
+            "Library/pnpm",
+            ".npm-global/bin",
+            ".volta/bin",
+            ".codebuddy/bin",
+        ] {
+            push_unique(home.join(rel));
+        }
+        let nvm_dir = home.join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(&nvm_dir) {
+            let mut nvm_bins: Vec<PathBuf> = entries
+                .filter_map(std::result::Result::ok)
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            nvm_bins.sort();
+            nvm_bins.reverse();
+            for bin_dir in nvm_bins {
+                push_unique(bin_dir);
+            }
+        }
+    }
+    dirs
+}
+
+/// 在给定目录列表中查找真实可执行文件（跳过 QioQio CLI shim）。
+#[must_use]
+pub fn find_real_binary_in_dirs(
     names: &[&str],
-    path_env: &str,
+    dirs: &[PathBuf],
     shim_dir: Option<&Path>,
 ) -> Option<String> {
     let canon_shim = shim_dir.and_then(|d| std::fs::canonicalize(d).ok());
-    for dir in std::env::split_paths(path_env) {
+    for dir in dirs {
         if let Some(ref cshim) = canon_shim
-            && std::fs::canonicalize(&dir).ok().as_ref() == Some(cshim)
+            && std::fs::canonicalize(dir).ok().as_ref() == Some(cshim)
         {
             continue;
         }
@@ -1996,6 +2103,22 @@ fn find_real_binary_in_path(
         }
     }
     None
+}
+
+fn detect_cli_config_dir(adapter_id: &str, home: &Path) -> Option<PathBuf> {
+    let candidates: &[&str] = match adapter_id {
+        "claude" => &[".claude"],
+        "pi" => &[".pi"],
+        "codex" => &[".codex"],
+        "gemini" => &[".gemini"],
+        "opencode" => &[".config/opencode", ".opencode"],
+        "aider" => &[".aider"],
+        _ => &[],
+    };
+    candidates
+        .iter()
+        .map(|rel| home.join(rel))
+        .find(|p| p.is_dir())
 }
 
 fn is_non_shim_executable(path: &Path) -> bool {
@@ -2021,16 +2144,15 @@ fn persist_agents_quiet(path: &Path, doc: &PersistedAgentsFile) {
 }
 
 fn write_agents_strict(path: &Path, doc: &PersistedAgentsFile) -> Result<(), String> {
-    let raw = serde_json::to_vec_pretty(doc)
-        .map_err(|err| format!("serialize agents failed: {err}"))?;
+    let raw =
+        serde_json::to_vec_pretty(doc).map_err(|err| format!("serialize agents failed: {err}"))?;
     write_private_atomic(path, &raw).map_err(|err| format!("persist agents failed: {err}"))
 }
 
 fn write_profiles_strict(path: &Path, doc: &PersistedProfilesFile) -> Result<(), String> {
     let raw = serde_json::to_vec_pretty(doc)
         .map_err(|err| format!("serialize agent profiles failed: {err}"))?;
-    write_private_atomic(path, &raw)
-        .map_err(|err| format!("persist agent profiles failed: {err}"))
+    write_private_atomic(path, &raw).map_err(|err| format!("persist agent profiles failed: {err}"))
 }
 
 /// 生成当前时间戳毫秒（代理 [`now_unix_ms`] 便于测试对齐）。
@@ -2045,7 +2167,14 @@ mod tests {
     use qioqio_platform::process::FakeProcessInfo;
     use qioqio_policy::{BypassConfig, EndpointRegistry};
 
-    fn flow(app: &str, key: &str, pid: Option<u32>, host: &str, src: AttributionSource, conf: AttributionConfidence) -> FlowRecord {
+    fn flow(
+        app: &str,
+        key: &str,
+        pid: Option<u32>,
+        host: &str,
+        src: AttributionSource,
+        conf: AttributionConfidence,
+    ) -> FlowRecord {
         FlowRecord {
             app: app.to_string(),
             identity_key: key.to_string(),
@@ -2090,7 +2219,10 @@ mod tests {
         let rules = OrderedRuleStore::new();
         let listed_before = reg.list_agents(&rules, &proc_info);
         assert_eq!(listed_before.len(), 1);
-        assert!(!listed_before[0].running, "stale reused PID must be marked offline");
+        assert!(
+            !listed_before[0].running,
+            "stale reused PID must be marked offline"
+        );
         assert!(listed_before[0].pids.is_empty());
 
         // 若新 PID=4242 实际对应另一个未知程序，绝不能因为同 PID 而合并进旧实例，且旧实例保持 alive=false。
@@ -2239,8 +2371,8 @@ mod tests {
             identity_confidence: AttributionConfidence::Authoritative,
             ..FlowRecord::default()
         };
-        assert!(reg
-            .observe_flow(
+        assert!(
+            reg.observe_flow(
                 &unk_flow,
                 &FlowObservationContext {
                     process_start_time: Some(200.0),
@@ -2250,7 +2382,8 @@ mod tests {
                 5_000.0,
                 None,
             )
-            .is_none());
+            .is_none()
+        );
 
         let unknown_list = reg.list_unknown();
         assert_eq!(unknown_list.len(), 1);
@@ -2306,8 +2439,62 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(applied.strategy_override, StrategyKind::Keep);
-        assert_eq!(applied.active_profile_id.as_deref(), Some(profile.id.as_str()));
+        assert_eq!(
+            applied.active_profile_id.as_deref(),
+            Some(profile.id.as_str())
+        );
         assert!(plane.providers().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scan_discovers_claude_and_pi_even_with_minimal_launchd_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("qioqio-scan-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let fake_home = tmp.join("home");
+        let bun_bin = fake_home.join(".bun/bin");
+        let local_bin = fake_home.join(".local/bin");
+        std::fs::create_dir_all(&bun_bin).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(fake_home.join(".codex")).unwrap();
+
+        let write_exec = |p: &Path, body: &str| {
+            std::fs::write(p, body).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let pi_bin = bun_bin.join("pi");
+        write_exec(&pi_bin, "#!/bin/sh\necho pi\n");
+        let claude_bin = local_bin.join("claude");
+        write_exec(&claude_bin, "#!/bin/sh\necho claude\n");
+
+        let reg = AgentRegistry::in_memory();
+        reg.scan_local_installations_with_home(
+            Some("/usr/bin:/bin"),
+            None,
+            None,
+            Some(&fake_home),
+            false,
+            1234.0,
+        );
+        let apps = reg.list_agents(&OrderedRuleStore::new(), &FakeProcessInfo::new());
+        assert!(
+            apps.iter()
+                .any(|a| a.name == "Claude Code" && a.path == claude_bin.display().to_string()),
+            "Claude Code must be discovered from ~/.local/bin even with minimal PATH: {apps:?}"
+        );
+        assert!(
+            apps.iter()
+                .any(|a| a.name == "Pi CLI" && a.path == pi_bin.display().to_string()),
+            "Pi CLI must be discovered from ~/.bun/bin even with minimal PATH: {apps:?}"
+        );
+        assert!(
+            apps.iter()
+                .any(|a| a.name == "Codex CLI" && a.config_source.as_deref() == Some("config_dir_detected")),
+            "Codex CLI should fall back to ~/.codex config dir when binary missing: {apps:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

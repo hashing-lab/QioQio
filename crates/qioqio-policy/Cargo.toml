@@ -8,7 +8,6 @@ description = "QioQio 唯一策略评估器：identity/endpoints/rules/bypass/pr
 
 [dependencies]
 qioqio-contract.workspace = true
-qioqio-core.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

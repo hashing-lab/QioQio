@@ -190,6 +190,7 @@ async fn request_over_body_limit_is_413() {
     let eco = spawn_ecosystem(Arc::clone(&sink), |config| {
         config.limits = Limits {
             max_request_body_bytes: 1024,
+            ..Limits::default()
         };
     })
     .await;
@@ -1379,6 +1380,188 @@ async fn raw_tunnel_routes_through_explicit_upstream_proxy() {
             .any(|t| t == &format!("127.0.0.1:{origin_port}")),
         "upstream proxy must see the CONNECT target: {targets:?}"
     );
+}
+
+#[tokio::test]
+async fn keep_alive_connection_reuses_attribution_identity() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingResolver {
+        calls: AtomicUsize,
+        identity: AppIdentity,
+    }
+
+    impl qioqio_gateway::IdentityResolver for CountingResolver {
+        fn identify(&self, _client_port: u16) -> AppIdentity {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.identity.clone()
+        }
+    }
+
+    let origin_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = origin_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let sink: Arc<dyn qioqio_gateway::EventSink> = Arc::new(CaptureSink::default());
+    let resolver = Arc::new(CountingResolver {
+        calls: AtomicUsize::new(0),
+        identity: known_identity(),
+    });
+    let deps = Arc::new(FrontendDeps {
+        policy: policy_plane_builtin(),
+        sink,
+        resolver: resolver.clone(),
+        flow: None,
+        fingerprints: None,
+    });
+    let frontend = FrontendServer::bind(Arc::new(test_config()), deps)
+        .await
+        .expect("bind frontend");
+    let frontend_port = frontend.local_addr().port();
+
+    // 第一条 Keep-Alive TCP 连接发送 3 次 HTTP/1.1 请求：归因只应执行 1 次。
+    let stream1 = tokio::net::TcpStream::connect(("127.0.0.1", frontend_port))
+        .await
+        .unwrap();
+    let (mut sender1, conn1) = hyper::client::conn::http1::handshake(TokioIo::new(stream1))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn1.await;
+    });
+
+    for idx in 0..3 {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("http://127.0.0.1:{origin_port}/ka-{idx}"))
+            .header("host", format!("127.0.0.1:{origin_port}"))
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender1.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        resolver.calls.load(Ordering::SeqCst),
+        1,
+        "multiple requests over a single Keep-Alive connection must invoke identify() once"
+    );
+
+    // 第二条新 TCP 连接再发 1 次请求：应触发第 2 次归因（按连接隔离，而非全局死缓存）。
+    let stream2 = tokio::net::TcpStream::connect(("127.0.0.1", frontend_port))
+        .await
+        .unwrap();
+    let (mut sender2, conn2) = hyper::client::conn::http1::handshake(TokioIo::new(stream2))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn2.await;
+    });
+    let req2 = Request::builder()
+        .method(Method::GET)
+        .uri(format!("http://127.0.0.1:{origin_port}/conn2"))
+        .header("host", format!("127.0.0.1:{origin_port}"))
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+    let resp2 = sender2.send_request(req2).await.unwrap();
+    assert_eq!(resp2.status(), 200);
+    assert_eq!(
+        resolver.calls.load(Ordering::SeqCst),
+        2,
+        "a new TCP connection must resolve attribution independently"
+    );
+
+    frontend.shutdown();
+}
+
+#[tokio::test]
+async fn max_concurrent_requests_caps_simultaneous_inflight_requests() {
+    use std::sync::atomic::AtomicUsize;
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_seen = Arc::new(AtomicUsize::new(0));
+    let origin_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    let active_origin = Arc::clone(&active);
+    let max_seen_origin = Arc::clone(&max_seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = origin_listener.accept().await else {
+                break;
+            };
+            let active_req = Arc::clone(&active_origin);
+            let max_req = Arc::clone(&max_seen_origin);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let cur = active_req.fetch_add(1, Ordering::SeqCst) + 1;
+                max_req.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                active_req.fetch_sub(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let sink = Arc::new(CaptureSink::default());
+    let mut cfg = test_config();
+    cfg.limits = Limits {
+        max_concurrent_requests: 2,
+        ..Limits::default()
+    };
+    let deps = frontend_deps(sink, policy_plane_builtin());
+    let frontend = FrontendServer::bind(Arc::new(cfg), deps)
+        .await
+        .expect("bind bounded frontend");
+    let frontend_port = frontend.local_addr().port();
+
+    let mut handles = Vec::with_capacity(6);
+    for idx in 0..6 {
+        handles.push(tokio::spawn(async move {
+            raw_http(
+                frontend_port,
+                &format!(
+                    "GET http://127.0.0.1:{origin_port}/slow-{idx} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await
+        }));
+    }
+    for h in handles {
+        let (status, body, _) = h.await.unwrap();
+        assert_eq!(status, 200, "bounded request must succeed: {body}");
+    }
+    let high_water = max_seen.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&high_water),
+        "max_concurrent_requests=2 must cap simultaneous origin concurrency at <=2, observed {high_water}"
+    );
+    frontend.shutdown();
 }
 
 // ---------------------------------------------------------------------

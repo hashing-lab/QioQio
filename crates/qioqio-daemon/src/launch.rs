@@ -499,12 +499,7 @@ impl LaunchManager {
     }
 
     /// 显式停止 Launch 会话（向子进程发送 kill 并关闭会话代理监听）。
-    pub fn stop(
-        &self,
-        id: &str,
-        agents: &AgentRegistry,
-        bus: &EventBus,
-    ) -> Option<LaunchSession> {
+    pub fn stop(&self, id: &str, agents: &AgentRegistry, bus: &EventBus) -> Option<LaunchSession> {
         let (stop_tx, frontend, session_snapshot) = {
             let mut guard = self
                 .inner
@@ -592,10 +587,8 @@ fn refresh_entry_descendants(
     }
     if !process_info.is_alive(entry.session.root_pid)
         || (entry.session.process_start_time.is_some()
-            && !process_info.matches_start_time(
-                entry.session.root_pid,
-                entry.session.process_start_time,
-            ))
+            && !process_info
+                .matches_start_time(entry.session.root_pid, entry.session.process_start_time))
     {
         return;
     }
@@ -787,9 +780,7 @@ mod tests {
 
     #[test]
     fn descendant_tree_bfs_handles_grandchildren_and_cycles() {
-        let parsed = parse_ps_ppid_map(
-            "  100   1\n  101 100\n  102 100\n  103 101\n  999 888\n",
-        );
+        let parsed = parse_ps_ppid_map("  100   1\n  101 100\n  102 100\n  103 101\n  999 888\n");
         let kids = collect_descendants_bfs(100, &parsed);
         assert_eq!(kids, vec![101, 102, 103]);
     }

@@ -221,7 +221,9 @@ impl TapMutable {
             let ev = match outcome {
                 FlowOutcome::Completed => GatewayHookEvent::ResponseCompleted,
                 FlowOutcome::ClientCancelled => GatewayHookEvent::RequestCancelled,
-                FlowOutcome::UpstreamError | FlowOutcome::Rejected => GatewayHookEvent::RequestFailed,
+                FlowOutcome::UpstreamError | FlowOutcome::Rejected => {
+                    GatewayHookEvent::RequestFailed
+                }
             };
             hooks.emit_nonblocking(
                 ev,

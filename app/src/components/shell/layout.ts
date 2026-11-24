@@ -2,7 +2,7 @@ import * as React from "react";
 
 export type Layout = {
   w: number;
-  sidebar: "full" | "icons" | "hidden";
+  sidebar: "full" | "hidden";
   inspector: "fixed" | "drawer";
   compactStatus: boolean;
   dockIcon: number;
@@ -12,20 +12,20 @@ export type Layout = {
 export function layoutFor(w: number): Layout {
   return {
     w,
-    sidebar: w >= 1280 ? "full" : w >= 1080 ? "icons" : "hidden",
-    inspector: w >= 1080 ? "fixed" : "drawer",
-    compactStatus: w < 1180,
-    dockIcon: w >= 1080 ? 52 : 44,
-    narrow: w < 900,
+    sidebar: w >= 840 ? "full" : "hidden",
+    inspector: w >= 920 ? "fixed" : "drawer",
+    compactStatus: w < 960,
+    dockIcon: w >= 920 ? 52 : 44,
+    narrow: w < 780,
   };
 }
 
-export const LayoutContext = React.createContext<Layout>(layoutFor(1400));
+export const LayoutContext = React.createContext<Layout>(layoutFor(1040));
 export const useLayout = () => React.useContext(LayoutContext);
 
 export function useElementWidth<T extends HTMLElement>() {
   const ref = React.useRef<T>(null);
-  const [w, setW] = React.useState(1400);
+  const [w, setW] = React.useState(1040);
   React.useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;

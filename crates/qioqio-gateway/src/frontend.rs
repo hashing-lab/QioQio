@@ -101,10 +101,10 @@ impl FrontendServer {
         config: Arc<GatewayConfig>,
         deps: Arc<FrontendDeps>,
     ) -> Result<FrontendHandle> {
-        let upstream = Arc::new(UpstreamConnector::new(
-            config.upstream.clone(),
-            config.timeouts.upstream_connect,
-        ));
+        let upstream = Arc::new(
+            UpstreamConnector::new(config.upstream.clone(), config.timeouts.upstream_connect)
+                .with_connect_retries(config.limits.upstream_connect_retries),
+        );
         Self::bind_with_upstream(config, deps, upstream).await
     }
 
@@ -138,6 +138,11 @@ impl FrontendServer {
                 "token_configured": !config.internal_token.is_empty(),
             }),
         );
+        let request_semaphore = (service_config.limits.max_concurrent_requests > 0).then(|| {
+            Arc::new(tokio::sync::Semaphore::new(
+                service_config.limits.max_concurrent_requests,
+            ))
+        });
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, peer)) = listener.accept().await else {
@@ -156,6 +161,8 @@ impl FrontendServer {
                     upstream: Arc::clone(&upstream),
                     peer_port: peer.port(),
                     connection_id: new_connection_id(),
+                    cached_identity: Arc::new(std::sync::OnceLock::new()),
+                    request_semaphore: request_semaphore.clone(),
                 };
                 tokio::spawn(async move {
                     serve_connection(stream, service).await;
@@ -217,6 +224,8 @@ struct FrontendService {
     upstream: Arc<UpstreamConnector>,
     peer_port: u16,
     connection_id: String,
+    cached_identity: Arc<std::sync::OnceLock<AppIdentity>>,
+    request_semaphore: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 fn text_response(status: StatusCode, message: &str, close: bool) -> http::Response<BoxBody> {
@@ -239,6 +248,22 @@ fn text_response(status: StatusCode, message: &str, close: bool) -> http::Respon
 }
 
 impl FrontendService {
+    /// 每条 TCP 连接最多执行一次端口进程归因，Keep-Alive 后续请求直接复用。
+    fn resolve_identity(&self) -> AppIdentity {
+        self.cached_identity
+            .get_or_init(|| self.deps.resolver.identify(self.peer_port))
+            .clone()
+    }
+
+    async fn acquire_concurrency_permit(
+        &self,
+    ) -> std::result::Result<Option<tokio::sync::SemaphorePermit<'_>>, ()> {
+        let Some(sem) = &self.request_semaphore else {
+            return Ok(None);
+        };
+        sem.acquire().await.map(Some).map_err(|_| ())
+    }
+
     async fn handle(&self, req: Request<Incoming>) -> http::Response<BoxBody> {
         if req.method() == Method::CONNECT {
             return self.handle_connect(req).await;
@@ -333,6 +358,9 @@ impl FrontendService {
     // -- CONNECT -------------------------------------------------------
 
     async fn handle_connect(&self, req: Request<Incoming>) -> http::Response<BoxBody> {
+        let Ok(_permit) = self.acquire_concurrency_permit().await else {
+            return text_response(StatusCode::SERVICE_UNAVAILABLE, "gateway busy", true);
+        };
         let authority = match req.uri().authority() {
             Some(auth) => {
                 let port = auth.port_u16().unwrap_or(443);
@@ -382,7 +410,7 @@ impl FrontendService {
             );
         }
 
-        let identity = self.deps.resolver.identify(self.peer_port);
+        let identity = self.resolve_identity();
         let endpoints = self.deps.policy.endpoints();
         let endpoint_rule = endpoints.host_match(authority.host(), authority.port());
         let endpoint_id = endpoint_rule
@@ -582,6 +610,9 @@ impl FrontendService {
     // -- plain HTTP（absolute-form）-------------------------------------
 
     async fn handle_http(&self, req: Request<Incoming>) -> http::Response<BoxBody> {
+        let Ok(_permit) = self.acquire_concurrency_permit().await else {
+            return text_response(StatusCode::SERVICE_UNAVAILABLE, "gateway busy", true);
+        };
         let uri = req.uri().clone();
         if uri.scheme_str() != Some("http") {
             return text_response(
@@ -638,7 +669,7 @@ impl FrontendService {
             );
         }
 
-        let identity = self.deps.resolver.identify(self.peer_port);
+        let identity = self.resolve_identity();
         let path = uri.path().to_string();
         let websocket = req
             .headers()
@@ -1136,6 +1167,8 @@ impl Service<Request<Incoming>> for FrontendService {
             upstream: Arc::clone(&self.upstream),
             peer_port: self.peer_port,
             connection_id: self.connection_id.clone(),
+            cached_identity: Arc::clone(&self.cached_identity),
+            request_semaphore: self.request_semaphore.clone(),
         };
         Box::pin(async move { Ok(this.handle(req).await) })
     }

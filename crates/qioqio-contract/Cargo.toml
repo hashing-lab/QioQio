@@ -9,7 +9,6 @@ description = "QioQio canonical API contract：版本化 serde DTO、PortsConfig
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 
 [dev-dependencies]
 

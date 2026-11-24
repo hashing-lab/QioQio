@@ -1,0 +1,295 @@
+import { describe, expect, test } from "bun:test";
+import {
+  computeLineDiff,
+  defaultGovernanceState,
+  effectiveMcpState,
+  effectiveSkillState,
+  effectiveToolState,
+  emptyCapabilitySnapshot,
+  summarizeCapabilities,
+  unresolvedConflicts,
+} from "../src/lib/capabilities/selectors";
+import type { PluginRecord } from "../src/lib/api/schema";
+import type { CapabilitySnapshot } from "../src/lib/capabilities/types";
+
+function makePlugin(id: string, state: PluginRecord["state"]): PluginRecord {
+  return {
+    manifest: {
+      pluginId: id,
+      name: id,
+      version: "1.0.0",
+      description: "test",
+      publisher: "qioqio",
+      pluginApiVersion: 1,
+      supportedQioqioVersions: ">=0.1.0",
+      capabilities: ["skill_pack"],
+      requestedPermissions: [],
+      entrypoint: "decl::test",
+      adapterType: "builtin",
+    },
+    origin: "builtin_official",
+    trustBoundary: "sandboxed_declarative",
+    state,
+    grantedPermissions: [],
+    config: {},
+    history: [],
+    registeredResources: [],
+    updatedAt: 0,
+  };
+}
+
+describe("capabilities selectors", () => {
+  test("effectiveMcpState enforces global policy, server policy, and switch precedence", () => {
+    const srv = {
+      id: "mcp-1",
+      name: "context7",
+      source: "claude-code",
+      sourceLabel: "Claude Code",
+      readOnly: true,
+      scope: "global",
+      configPath: "~/.claude.json",
+      transport: "streamable_http",
+      commandOrUrl: "https://mcp.context7.com/mcp",
+      args: [],
+      envKeys: [],
+      connectionStatus: "external_readonly",
+      configEnabled: true,
+      declaredTools: [],
+      declaredResources: [],
+      declaredPrompts: [],
+    };
+    const gov = defaultGovernanceState();
+    expect(effectiveMcpState(srv, gov).enabled).toBe(true);
+
+    gov.mcpServerEnabled["mcp-1"] = false;
+    expect(effectiveMcpState(srv, gov).enabled).toBe(false);
+
+    gov.mcpServerEnabled["mcp-1"] = true;
+    gov.policies.mcpServers = [
+      { serverId: "mcp-1", serverName: "context7", mode: "deny", readOnlyConfig: true },
+    ];
+    expect(effectiveMcpState(srv, gov).enabled).toBe(false);
+
+    gov.policies.mcpServers = [];
+    gov.policies.global.mcpEnabled = false;
+    expect(effectiveMcpState(srv, gov).enabled).toBe(false);
+  });
+
+  test("effectiveToolState cascades disabled state from plugin, MCP server, and global policy", () => {
+    const gov = defaultGovernanceState();
+    const mcpServers = [
+      {
+        id: "mcp-gh",
+        name: "github",
+        source: "qioqio",
+        sourceLabel: "QioQio",
+        readOnly: false,
+        scope: "qioqio",
+        configPath: "config",
+        transport: "stdio",
+        commandOrUrl: "npx",
+        args: [],
+        envKeys: [],
+        connectionStatus: "config_only",
+        configEnabled: true,
+        declaredTools: [],
+        declaredResources: [],
+        declaredPrompts: [],
+      },
+    ];
+    const mcpTool = {
+      id: "tool-gh-issue",
+      name: "create_issue",
+      description: "",
+      origin: "mcp",
+      source: "qioqio",
+      sourceLabel: "QioQio",
+      executionSource: "mcp::github",
+      runtimeStatus: "metadata_only",
+      parentMcpId: "mcp-gh",
+      readOnly: false,
+      schema: {},
+    };
+    const pluginTool = {
+      ...mcpTool,
+      id: "tool-plug",
+      origin: "plugin",
+      parentMcpId: undefined,
+      parentPluginId: "plug.a",
+    };
+
+    const disabledPlugin = makePlugin("plug.a", "disabled");
+    expect(effectiveToolState(pluginTool, mcpServers, [disabledPlugin], gov).enabled).toBe(false);
+
+    const enabledPlugin = makePlugin("plug.a", "enabled");
+    expect(effectiveToolState(pluginTool, mcpServers, [enabledPlugin], gov).enabled).toBe(true);
+
+    gov.mcpServerEnabled["mcp-gh"] = false;
+    const cascaded = effectiveToolState(mcpTool, mcpServers, [enabledPlugin], gov);
+    expect(cascaded.enabled).toBe(false);
+    expect(cascaded.reason).toContain("github");
+
+    gov.mcpServerEnabled["mcp-gh"] = true;
+    gov.policies.mcpTools = [
+      { toolId: "tool-gh-issue", serverId: "mcp-gh", toolName: "create_issue", mode: "deny" },
+    ];
+    expect(effectiveToolState(mcpTool, mcpServers, [enabledPlugin], gov).enabled).toBe(false);
+  });
+
+  test("effectiveSkillState handles exact duplicates, unresolved conflicts, and canonical resolutions", () => {
+    const baseSkill = {
+      id: "s1",
+      name: "review",
+      normalizedName: "review",
+      description: "",
+      source: "claude-code",
+      sourceLabel: "Claude Code",
+      readOnly: true,
+      version: "1.0.0",
+      contentHash: "h1",
+      filePath: "~/.claude/skills/review/SKILL.md",
+      canonicalPath: "~/.agents/skills/review/SKILL.md",
+      content: "hello",
+      truncated: false,
+      updatedAt: 0,
+      tags: [],
+    };
+    const dupSkill = { ...baseSkill, id: "s2", source: "pi", sourceLabel: "Pi" };
+    const conflictSkillA = { ...baseSkill, id: "c1", name: "deploy", normalizedName: "deploy" };
+    const conflictSkillB = {
+      ...conflictSkillA,
+      id: "c2",
+      source: "codex",
+      contentHash: "h2",
+    };
+
+    const dups = [
+      {
+        normalizedName: "review",
+        contentHash: "h1",
+        canonicalSkillId: "s1",
+        skillIds: ["s1", "s2"],
+        sources: ["claude-code", "pi"],
+        filePaths: [baseSkill.filePath, dupSkill.filePath],
+      },
+    ];
+    const conflicts = [
+      {
+        conflictKey: "deploy",
+        name: "deploy",
+        variants: [
+          {
+            skillId: "c1",
+            source: "claude-code",
+            sourceLabel: "Claude Code",
+            version: "1.0.0",
+            contentHash: "h1",
+            filePath: conflictSkillA.filePath,
+            content: "v1",
+            readOnly: true,
+          },
+          {
+            skillId: "c2",
+            source: "codex",
+            sourceLabel: "Codex",
+            version: "2.0.0",
+            contentHash: "h2",
+            filePath: conflictSkillB.filePath,
+            content: "v2",
+            readOnly: true,
+          },
+        ],
+      },
+    ];
+
+    const gov = defaultGovernanceState();
+    expect(effectiveSkillState(baseSkill, dups, conflicts, gov).canonicalStatus).toBe("active");
+    expect(effectiveSkillState(dupSkill, dups, conflicts, gov).canonicalStatus).toBe(
+      "duplicate_suppressed",
+    );
+    expect(effectiveSkillState(conflictSkillA, dups, conflicts, gov).canonicalStatus).toBe(
+      "conflict_unresolved",
+    );
+
+    gov.resolutions.push({
+      conflictKey: "deploy",
+      strategy: "canonical",
+      canonicalSkillId: "c2",
+      resolvedAt: 1,
+    });
+    expect(effectiveSkillState(conflictSkillB, dups, conflicts, gov)).toEqual({
+      enabled: true,
+      canonicalStatus: "canonical",
+      reason: "已选定为规范版本",
+    });
+    expect(effectiveSkillState(conflictSkillA, dups, conflicts, gov)).toEqual({
+      enabled: false,
+      canonicalStatus: "conflict_suppressed",
+      reason: "已在冲突处理中由规范版本替代",
+    });
+  });
+
+  test("summarizeCapabilities, unresolvedConflicts, and computeLineDiff compute exact outputs", () => {
+    const snap: CapabilitySnapshot = emptyCapabilitySnapshot();
+    snap.sources = [
+      {
+        id: "qioqio",
+        label: "QioQio",
+        detected: true,
+        readOnly: false,
+        skillScanStatus: "empty",
+        mcpScanStatus: "empty",
+        skillCount: 0,
+        mcpCount: 0,
+        pluginCount: 1,
+        lastScannedAt: 1,
+      },
+      {
+        id: "pi",
+        label: "Pi",
+        detected: true,
+        readOnly: true,
+        skillScanStatus: "ok",
+        mcpScanStatus: "empty",
+        skillCount: 1,
+        mcpCount: 0,
+        pluginCount: 0,
+        lastScannedAt: 1,
+      },
+    ];
+    snap.conflicts = [
+      {
+        conflictKey: "alpha",
+        name: "alpha",
+        variants: [],
+      },
+    ];
+    snap.similarCandidates = [
+      {
+        id: "sim-1",
+        skillAId: "a",
+        skillAName: "a",
+        skillASource: "pi",
+        skillBId: "b",
+        skillBName: "b",
+        skillBSource: "codex",
+        similarity: 0.5,
+      },
+    ];
+
+    expect(unresolvedConflicts(snap).length).toBe(1);
+    const summary = summarizeCapabilities(snap, [makePlugin("p1", "enabled")]);
+    expect(summary.detectedExternalSources).toBe(1);
+    expect(summary.enabledPlugins).toBe(1);
+    expect(summary.unresolvedConflictsCount).toBe(1);
+    expect(summary.similarCandidatesCount).toBe(1);
+
+    const diff = computeLineDiff("line1\nold\nline3", "line1\nnew\nline3");
+    expect(diff).toEqual([
+      { kind: "same", line: "line1" },
+      { kind: "remove", line: "old" },
+      { kind: "add", line: "new" },
+      { kind: "same", line: "line3" },
+    ]);
+  });
+});

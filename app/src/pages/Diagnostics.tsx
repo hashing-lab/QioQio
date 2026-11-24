@@ -4,6 +4,8 @@ import {
   CheckCircle2,
   Circle,
   Plus,
+  Power,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Stethoscope,
@@ -26,6 +28,7 @@ import { api } from "@/lib/api/client";
 import { PROTOCOL_LABEL } from "@/lib/routing";
 import { useQio } from "@/store/useQio";
 import { gatewayStatus, networkStatus, proxyStatus } from "@/store/selectors";
+import { refreshEvents, refreshStatus } from "@/store/serverSync";
 import { ago, clock } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
@@ -62,7 +65,7 @@ export function Diagnostics() {
       </div>
 
       <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-5">
-        <div className="mx-auto max-w-[1360px]">
+        <div key={tab} className="qio-anim-view mx-auto max-w-[1360px]">
           {tab === "overview" && <NetworkOverviewTab />}
           {tab === "config" && <NetworkConfigTab />}
           {tab === "rules" && <NetworkRulesTab />}
@@ -100,6 +103,36 @@ function NetworkOverviewTab() {
       <SectionCard
         title="当前流量接管链路"
         subtitle="QioQio 数据面仅监听 127.0.0.1 loopback，按配置上游或直连出口转发"
+        action={
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="xs"
+              variant={s.proxy.status === "active" || s.proxy.status === "conflict" ? "default" : "primary"}
+              disabled={s.connection !== "open" || s.gateway.status === "starting"}
+              onClick={() =>
+                s.setTakeover(!(s.proxy.status === "active" || s.proxy.status === "conflict"))
+              }
+            >
+              <Power className="size-3" />
+              {s.proxy.status === "active" || s.proxy.status === "conflict" ? "停止接管" : "启用接管"}
+            </Button>
+            {s.proxy.status !== "inactive" && (
+              <Button size="xs" disabled={s.connection !== "open"} onClick={() => s.restoreProxy()}>
+                <RotateCcw className="size-3" /> 恢复原始代理
+              </Button>
+            )}
+            <Button
+              size="xs"
+              disabled={s.connection !== "open" || s.checks.running}
+              onClick={() => {
+                s.setNetworkTab("diagnostics");
+                s.runChecks();
+              }}
+            >
+              <Stethoscope className="size-3" /> 运行网络检查
+            </Button>
+          </div>
+        }
       >
         <div className="flex flex-wrap items-center gap-2 px-4 py-3 text-[12px]">
           <Chip tone="neutral">Agents / System Proxy</Chip>
@@ -206,6 +239,7 @@ function NetworkConfigTab() {
   const st = s.settings;
   const modes: IngressMode[] = ["system_proxy", "cli_wrapper", "console_launch", "network_extension"];
   const offline = s.connection !== "open";
+  const ingressNotImpl = s.apiCapabilities.ingress === "not_implemented";
   const stateOf = (m: IngressMode) => s.ingress.find((i) => i.mode === m);
 
   return (
@@ -214,11 +248,11 @@ function NetworkConfigTab() {
         title="接入模式（可并存）"
         subtitle="来自 GET /api/ingress · 各模式独立开关，开启不等于运行时已激活"
       >
-        {s.apiCapabilities.ingress === "not_implemented" && (
+        {ingressNotImpl && (
           <div className="p-3 pb-0">
             <NotImplementedBanner
               title="接入模式动态开关尚未接线 (501)"
-              detail="PATCH /api/ingress/{mode} 将在后续阶段接线；当前如实展示后端状态。"
+              detail="PATCH /api/ingress/{mode} 当前返回 501，开关处于只读展示模式。"
             />
           </div>
         )}
@@ -230,14 +264,16 @@ function NetworkConfigTab() {
           <div className="divide-y divide-line">
             {modes.map((m) => {
               const row = stateOf(m);
-              const readOnly = m === "network_extension";
+              const readOnly = m === "network_extension" || ingressNotImpl;
               return (
                 <div key={m} className="flex items-center justify-between gap-3 px-4 py-3 text-[12.5px]">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <span className="font-medium text-fg">{INGRESS_MODE_LABEL[m]}</span>
                       {row?.active && <Chip tone="ok">已生效</Chip>}
-                      {readOnly && <Chip>只读展示</Chip>}
+                      {readOnly && (
+                        <Chip>{m === "network_extension" ? "只读展示" : "只读 (501)"}</Chip>
+                      )}
                     </div>
                     {row?.detail && <div className="mt-0.5 text-[11px] text-fg-3">{row.detail}</div>}
                   </div>
@@ -354,9 +390,10 @@ function HostListSection({
   const hosts = s[list];
   const [val, setVal] = React.useState("");
   const [proto, setProto] = React.useState<Protocol>("openai-compat");
+  const readOnly = s.apiCapabilities[list] === "not_implemented" || s.connection !== "open";
   const set = (h: HostEntry[]) => s.setHosts(list, h);
   const add = () => {
-    if (!val.trim()) return;
+    if (readOnly || !val.trim()) return;
     set([
       ...hosts,
       {
@@ -369,7 +406,15 @@ function HostListSection({
     setVal("");
   };
   return (
-    <SectionCard title={title} subtitle={desc}>
+    <SectionCard
+      title={title}
+      subtitle={desc}
+      action={
+        s.apiCapabilities[list] === "not_implemented" ? (
+          <Chip tone="warn">只读快照 (501)</Chip>
+        ) : undefined
+      }
+    >
       <div className="p-4">
         <form
           className="mb-3 flex flex-wrap gap-2"
@@ -380,6 +425,7 @@ function HostListSection({
         >
           <Input
             value={val}
+            disabled={readOnly}
             onChange={(e) => setVal(e.target.value)}
             placeholder={placeholder}
             className="h-7.5 min-w-[200px] flex-1 font-mono"
@@ -393,7 +439,7 @@ function HostListSection({
               className="w-[155px]"
             />
           )}
-          <Button size="sm" type="submit" disabled={!val.trim()}>
+          <Button size="sm" type="submit" disabled={readOnly || !val.trim()}>
             <Plus className="size-3" /> 添加
           </Button>
         </form>
@@ -406,6 +452,7 @@ function HostListSection({
                 <Switch
                   size="sm"
                   checked={h.enabled}
+                  disabled={readOnly}
                   onChange={(v) => set(hosts.map((x) => (x.id === h.id ? { ...x, enabled: v } : x)))}
                   label={`启用 ${h.host}`}
                 />
@@ -418,8 +465,13 @@ function HostListSection({
                 ) : (
                   <button
                     aria-label={`删除 ${h.host}`}
-                    onClick={() => set(hosts.filter((x) => x.id !== h.id))}
-                    className="rounded p-1 text-fg-3 hover:bg-hover hover:text-err"
+                    disabled={readOnly}
+                    onClick={() => {
+                      if (window.confirm(`确认删除 ${h.host}？`)) {
+                        set(hosts.filter((x) => x.id !== h.id));
+                      }
+                    }}
+                    className="rounded p-1 text-fg-3 hover:bg-hover hover:text-err disabled:opacity-40"
                   >
                     <Trash2 className="size-3.5" />
                   </button>
@@ -437,9 +489,14 @@ function NetworkDiagnosticsTab() {
   const s = useQio();
   const [confirm, setConfirm] = React.useState(false);
   const [advancedOpen, setAdvancedOpen] = React.useState(false);
+  const [eventLevel, setEventLevel] = React.useState<"all" | "error" | "warn" | "info" | "ok">("all");
   const conflict = s.proxy.status === "conflict";
-  const incidents = s.events.filter((e) => e.kind === "incident");
-  const repairs = s.events.filter((e) => e.kind === "repair");
+  const incidents = s.events.filter(
+    (e) => e.kind === "incident" && (eventLevel === "all" || e.level === eventLevel),
+  );
+  const repairs = s.events.filter(
+    (e) => e.kind === "repair" && (eventLevel === "all" || e.level === eventLevel),
+  );
 
   return (
     <div className="flex flex-col gap-5">
@@ -567,7 +624,33 @@ function NetworkDiagnosticsTab() {
             </div>
           </SectionCard>
 
-          <SectionCard title="最近事件（修复与异常）">
+          <SectionCard
+            title="最近事件（修复与异常）"
+            action={
+              <div className="flex items-center gap-1.5">
+                <Select
+                  ariaLabel="事件级别筛选"
+                  value={eventLevel}
+                  onChange={(v) => setEventLevel(v as typeof eventLevel)}
+                  options={[
+                    { value: "all", label: "全部级别" },
+                    { value: "error", label: "仅错误" },
+                    { value: "warn", label: "仅警告" },
+                    { value: "ok", label: "仅成功" },
+                    { value: "info", label: "仅信息" },
+                  ]}
+                  className="w-[105px]"
+                />
+                <Button
+                  size="xs"
+                  disabled={s.connection !== "open"}
+                  onClick={() => void Promise.all([refreshStatus(), refreshEvents()])}
+                >
+                  <RefreshCw className="size-3" /> 刷新
+                </Button>
+              </div>
+            }
+          >
             <div className="space-y-4 p-4">
               <div>
                 <div className="mb-1.5 flex items-center gap-1.5 text-[12px] font-semibold">
@@ -657,13 +740,15 @@ function FingerprintAndEgressPanel({
       const [fp, eg] = await Promise.all([api.fingerprintProfiles(), api.egressTlsConfig()]);
       setFpSnap(fp);
       setEgressSnap(eg);
-      if (eg.availablePresets.length > 0 && !eg.availablePresets.includes(preset)) {
-        setPreset(eg.availablePresets[0]);
+      if (eg.availablePresets.length > 0) {
+        setPreset((prev) =>
+          eg.availablePresets.includes(prev) ? prev : eg.availablePresets[0]!,
+        );
       }
     } catch {
       /* ignore */
     }
-  }, [connected, preset]);
+  }, [connected]);
 
   React.useEffect(() => {
     void load();
@@ -1194,12 +1279,16 @@ function PortRow({
   const [v, setV] = React.useState(String(value));
   React.useEffect(() => setV(String(value)), [value]);
   const n = Number(v);
-  const valid = Number.isFinite(n) && n >= 1024 && n <= 65535 && n !== value;
+  const inRange = Number.isFinite(n) && n >= 1024 && n <= 65535;
+  const valid = inRange && n !== value;
   return (
     <div className="flex items-center justify-between gap-3 px-4 py-2.5">
       <div className="min-w-0">
         <div className="text-[12.5px] font-medium">{label}</div>
         {desc && <div className="text-[11px] text-fg-3">{desc}</div>}
+        {v.trim() !== "" && !inRange && (
+          <div className="text-[11px] text-err">端口范围必须为 1024–65535</div>
+        )}
       </div>
       <form
         className="flex gap-1.5"
@@ -1234,57 +1323,62 @@ function LaunchPoolInput({
   const m = v.match(/^(\d+)\s*-\s*(\d+)$/);
   const lo = m ? Number(m[1]) : NaN;
   const hi = m ? Number(m[2]) : NaN;
-  const valid =
-    Number.isFinite(lo) &&
-    Number.isFinite(hi) &&
-    lo >= 1024 &&
-    hi <= 65535 &&
-    lo < hi &&
-    (lo !== value[0] || hi !== value[1]);
+  const inRange =
+    Number.isFinite(lo) && Number.isFinite(hi) && lo >= 1024 && hi <= 65535 && lo < hi;
+  const valid = inRange && (lo !== value[0] || hi !== value[1]);
   return (
-    <form
-      className="flex gap-1.5"
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (valid) onSubmit([lo, hi]);
-      }}
-    >
-      <Input
-        value={v}
-        onChange={(e) => setV(e.target.value)}
-        className="w-[120px] text-right font-mono tabular"
-        aria-label="Launch 端口池"
-      />
-      <Button size="sm" type="submit" disabled={!valid}>
-        应用
-      </Button>
-    </form>
+    <div className="flex flex-col items-end gap-0.5">
+      <form
+        className="flex gap-1.5"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (valid) onSubmit([lo, hi]);
+        }}
+      >
+        <Input
+          value={v}
+          onChange={(e) => setV(e.target.value)}
+          className="w-[120px] text-right font-mono tabular"
+          aria-label="Launch 端口池"
+        />
+        <Button size="sm" type="submit" disabled={!valid}>
+          应用
+        </Button>
+      </form>
+      {!inRange && <span className="text-[10.5px] text-err">格式 start-end (1024–65535)</span>}
+    </div>
   );
 }
 
 function UpstreamInput({ value, onSubmit }: { value: string; onSubmit: (v: string) => void }) {
   const [v, setV] = React.useState(value);
   React.useEffect(() => setV(value), [value]);
-  const valid =
-    (v === "auto" || v === "none" || /^https?:\/\/.+:\d+$/.test(v.trim())) && v !== value;
+  const syntaxOk =
+    v === "auto" || v === "none" || /^(https?|socks5h?):\/\/.+:\d+$/.test(v.trim());
+  const valid = syntaxOk && v !== value;
   return (
-    <form
-      className="flex gap-1.5"
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (valid) onSubmit(v.trim());
-      }}
-    >
-      <Input
-        value={v}
-        onChange={(e) => setV(e.target.value)}
-        className="w-[200px] font-mono"
-        aria-label="上游"
-      />
-      <Button size="sm" type="submit" disabled={!valid}>
-        应用
-      </Button>
-    </form>
+    <div className="flex flex-col items-end gap-0.5">
+      <form
+        className="flex gap-1.5"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (valid) onSubmit(v.trim());
+        }}
+      >
+        <Input
+          value={v}
+          onChange={(e) => setV(e.target.value)}
+          className="w-[200px] font-mono"
+          aria-label="上游"
+        />
+        <Button size="sm" type="submit" disabled={!valid}>
+          应用
+        </Button>
+      </form>
+      {!syntaxOk && (
+        <span className="text-[10.5px] text-err">应为 auto、none 或 http/socks5://host:port</span>
+      )}
+    </div>
   );
 }
 

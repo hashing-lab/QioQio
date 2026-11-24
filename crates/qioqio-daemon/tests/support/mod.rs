@@ -27,6 +27,7 @@ pub fn test_options(home: &Path) -> ServeOptions {
     ServeOptions {
         ephemeral_ports: true,
         test_keychain: true,
+        disable_system_proxy_backend: false,
         takeover: false,
         log_level: Some(qioqio_core::LogLevel::Error),
         supervision: None,
@@ -44,6 +45,7 @@ pub fn test_options(home: &Path) -> ServeOptions {
         // None → 默认使用只读 MacosSocketProcessResolver（未连 Frontend 时零子进程开销）；
         // 归因/碰撞单测可注入 FakeSocketProcessResolver。
         socket_process: None,
+        ..ServeOptions::default()
     }
 }
 

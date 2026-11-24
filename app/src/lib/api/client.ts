@@ -638,13 +638,22 @@ export const api = {
 
   /* §3.8.1 Official Subscriptions (OAuth PKCE / Device Auth) */
 
+  subscriptionAdapters: (signal?: AbortSignal) =>
+    apiRequest<{ adapters: import("./schema").SubscriptionAdapterDescriptor[] }>(
+      "/api/subscriptions/adapters",
+      { signal },
+    ),
+
   subscriptions: (signal?: AbortSignal) =>
     apiRequest<{ subscriptions: import("./schema").SubscriptionAccount[] }>("/api/subscriptions", { signal }),
 
   createSubscription: (body: {
-    providerId: string;
+    providerId?: string;
+    adapterId?: string;
     label: string;
+    enabled?: boolean;
     authMethod: import("./schema").SubscriptionAuthMethod;
+    adapterConfig?: Record<string, string>;
     oauthAuthorizeUrl?: string;
     oauthTokenUrl?: string;
     deviceAuthUrl?: string;
@@ -659,7 +668,14 @@ export const api = {
 
   patchSubscription: (
     id: string,
-    patch: { label?: string; availableModels?: string[]; planType?: string; accountIdentity?: string },
+    patch: {
+      label?: string;
+      enabled?: boolean;
+      availableModels?: string[];
+      planType?: string;
+      accountIdentity?: string;
+      adapterConfig?: Record<string, string>;
+    },
   ) =>
     apiRequest<{ subscription: import("./schema").SubscriptionAccount }>(
       `/api/subscriptions/${encodeURIComponent(id)}`,
@@ -682,6 +698,7 @@ export const api = {
       code?: string;
       redirectUri?: string;
       deviceCode?: string;
+      issuedClientId?: string;
       accountIdentity?: string;
       planType?: string;
     },
@@ -694,6 +711,18 @@ export const api = {
   refreshSubscription: (id: string) =>
     apiRequest<{ subscription: import("./schema").SubscriptionAccount }>(
       `/api/subscriptions/${encodeURIComponent(id)}/refresh`,
+      { method: "POST", body: {}, timeoutMs: 30_000 },
+    ),
+
+  discoverSubscriptionModels: (id: string) =>
+    apiRequest<{ subscription: import("./schema").SubscriptionAccount }>(
+      `/api/subscriptions/${encodeURIComponent(id)}/models/discover`,
+      { method: "POST", body: {}, timeoutMs: 30_000 },
+    ),
+
+  refreshSubscriptionQuota: (id: string) =>
+    apiRequest<{ subscription: import("./schema").SubscriptionAccount }>(
+      `/api/subscriptions/${encodeURIComponent(id)}/quota/refresh`,
       { method: "POST", body: {}, timeoutMs: 30_000 },
     ),
 
@@ -822,4 +851,30 @@ export const api = {
       body: upstream ? { upstream } : {},
       timeoutMs: 15_000,
     }),
+
+  /* Capability Center 只读外部扫描与治理策略 */
+
+  capabilitiesSnapshot: (signal?: AbortSignal) =>
+    apiRequest<import("@/lib/capabilities/types").CapabilitySnapshot>("/api/capabilities/snapshot", {
+      signal,
+    }),
+
+  scanCapabilities: () =>
+    apiRequest<import("@/lib/capabilities/types").CapabilitySnapshot>("/api/capabilities/scan", {
+      method: "POST",
+      body: {},
+      timeoutMs: 30_000,
+    }),
+
+  putCapabilitiesGovernance: (
+    governance: import("@/lib/capabilities/types").CapabilityGovernanceState,
+    event?: import("@/lib/capabilities/types").CapabilityActivityEvent,
+  ) =>
+    apiRequest<{ governance: import("@/lib/capabilities/types").CapabilityGovernanceState }>(
+      "/api/capabilities/governance",
+      {
+        method: "PUT",
+        body: { governance, event },
+      },
+    ),
 };

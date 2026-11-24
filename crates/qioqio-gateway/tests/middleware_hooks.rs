@@ -70,7 +70,8 @@ impl Service<Request<Incoming>> for StreamingOriginSvc {
             let parsed: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
             captured.reqs.lock().unwrap().push((hdrs, parsed));
 
-            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, crate::BoxErrorAlias>>(4);
+            let (tx, rx) =
+                tokio::sync::mpsc::channel::<Result<Frame<Bytes>, crate::BoxErrorAlias>>(4);
             tokio::spawn(async move {
                 let _ = tx
                     .send(Ok(Frame::data(Bytes::from_static(
@@ -243,7 +244,9 @@ async fn streaming_middleware_order_hooks_and_disable_rollback() {
         middleware: Some(Arc::clone(&middleware)),
         hooks: Some(Arc::clone(&hooks)),
     });
-    let mitm = MitmServer::bind(Arc::new(cfg.clone()), mitm_deps).await.unwrap();
+    let mitm = MitmServer::bind(Arc::new(cfg.clone()), mitm_deps)
+        .await
+        .unwrap();
     cfg.mitm_port = mitm.port();
 
     let fe_deps = Arc::new(FrontendDeps {

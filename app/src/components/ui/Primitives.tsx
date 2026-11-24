@@ -182,6 +182,64 @@ export function DisclosureSection({
   );
 }
 
+export function SegmentedControl<T extends string>({
+  value,
+  onChange,
+  options,
+  ariaLabel,
+  className,
+}: {
+  value: T;
+  onChange: (next: T) => void;
+  options: Array<{ value: T; label: string; count?: number }>;
+  ariaLabel?: string;
+  className?: string;
+}) {
+  return (
+    <div
+      role="tablist"
+      aria-label={ariaLabel}
+      className={cn(
+        "inline-flex flex-wrap items-center gap-0.5 rounded-[9px] bg-black/[0.05] p-[3px] dark:bg-white/[0.06]",
+        className,
+      )}
+    >
+      {options.map((opt) => {
+        const active = value === opt.value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            onClick={() => onChange(opt.value)}
+            className={cn(
+              "inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] font-medium whitespace-nowrap transition-all duration-150",
+              active
+                ? "bg-raised text-fg shadow-[0_1px_2px_rgba(15,23,42,0.08)] dark:bg-white/[0.11]"
+                : "text-fg-2 hover:text-fg",
+            )}
+          >
+            <span>{opt.label}</span>
+            {opt.count !== undefined && (
+              <span
+                className={cn(
+                  "rounded-full px-1.5 py-[1px] font-mono text-[10.5px] tabular",
+                  active
+                    ? "bg-black/[0.06] text-fg dark:bg-white/[0.12]"
+                    : "bg-black/[0.04] text-fg-3 dark:bg-white/[0.06]",
+                )}
+              >
+                {opt.count}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function NotImplementedBanner({
   title,
   detail,

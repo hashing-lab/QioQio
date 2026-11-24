@@ -669,7 +669,8 @@ pub fn inspect_packet_header(datagram: &[u8]) -> QuicHeaderProbe {
         None => Some(format!("0x{version_raw:08x}")),
     };
     let pkt_type = (first >> 4) & 0x03;
-    let is_initial = version.is_some_and(|v| (first & 0x40) != 0 && pkt_type == v.initial_packet_type());
+    let is_initial =
+        version.is_some_and(|v| (first & 0x40) != 0 && pkt_type == v.initial_packet_type());
     let is_quic_protected_non_initial = version.is_some() && (first & 0x40) != 0 && !is_initial;
     QuicHeaderProbe {
         version_raw: Some(version_raw),
@@ -1187,7 +1188,13 @@ mod tests {
         assert_eq!(out_v1.fingerprint_status, "captured");
         assert_eq!(out_v1.mitm_status, "passthrough_only");
         assert_eq!(out_v1.quic_version.as_deref(), Some("v1"));
-        assert!(out_v1.ingress_tls.ja4.as_deref().is_some_and(|s| s.starts_with("q13d")));
+        assert!(
+            out_v1
+                .ingress_tls
+                .ja4
+                .as_deref()
+                .is_some_and(|s| s.starts_with("q13d"))
+        );
 
         let v2_pkt = seal_quic_initial_packet(QuicVersion::V2, &dcid, 0, &[(0, &ch)], 1200);
         let out_v2 = inspect_quic_datagrams(&[&v2_pkt], 101);
@@ -1215,7 +1222,9 @@ mod tests {
         assert_eq!(out_unsup.mitm_status, "passthrough_only");
 
         // 4. Valid QUIC Handshake / Short Header -> insufficient_key_material
-        let handshake_v1 = [0xe0, 0x00, 0x00, 0x00, 0x01, 0x04, 1, 2, 3, 4, 0, 10, 0, 0, 0, 0];
+        let handshake_v1 = [
+            0xe0, 0x00, 0x00, 0x00, 0x01, 0x04, 1, 2, 3, 4, 0, 10, 0, 0, 0, 0,
+        ];
         let out_hs = inspect_quic_datagrams(&[&handshake_v1], 105);
         assert_eq!(out_hs.fingerprint_status, "insufficient_key_material");
         assert_eq!(out_hs.mitm_status, "passthrough_only");
@@ -1235,7 +1244,10 @@ mod tests {
 
         let live_cap = live_runtime_quic_capability(Some("127.0.0.1:4443".into()));
         assert!(live_cap.live_capture_active);
-        assert_eq!(live_cap.fingerprint_status.as_deref(), Some("supported_live"));
+        assert_eq!(
+            live_cap.fingerprint_status.as_deref(),
+            Some("supported_live")
+        );
         assert_eq!(
             live_cap.mitm_status.as_deref(),
             Some("passthrough_only_http3_mitm_unsupported")

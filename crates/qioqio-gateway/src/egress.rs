@@ -837,10 +837,7 @@ fn resolve_observed_ingress_profile(
     } else {
         "chrome_133"
     };
-    Some((
-        preset,
-        format!("observed_ingress_profile_mapped:{preset}"),
-    ))
+    Some((preset, format!("observed_ingress_profile_mapped:{preset}")))
 }
 
 fn format_error_chain(err: &dyn std::error::Error) -> String {

@@ -37,7 +37,8 @@ use qioqio_gateway::upstream::UpstreamConnector;
 use qioqio_gateway::{
     BabelTeleContextOptimizer, ConnectionFingerprintStore, EgressTransportManager, FrontendDeps,
     FrontendHandle, FrontendServer, IdentityResolver, KeyResolver, LlmGateway, MitmDeps,
-    MitmHandle, MitmServer, PolicyPlane, QuicObserverRegistry,
+    MitmHandle, MitmServer, PolicyPlane, QuicObserverRegistry, QuicPassthroughHandle,
+    QuicPassthroughRelay,
 };
 use qioqio_policy::{BypassConfig, EndpointRegistry, OrderedRuleStore, ProviderRegistry};
 use tokio::sync::RwLock as AsyncRwLock;
@@ -65,11 +66,11 @@ pub struct ServeOptions {
     pub ephemeral_ports: bool,
     /// 测试专用：Keychain 用内存 fake（隔离，绝不触碰真实钥匙串）。
     pub test_keychain: bool,
-    /// 显式 takeover 请求（启动期自动接管仍未接线 → 记诊断，以 services_only
-    /// 继续运行，绝不假装接管；启动期 stale journal 恢复已随
-    /// t-takeover-restore ④ 接线，见 `startup_recover`；运行期接管/恢复走
-    /// `POST /api/takeover|proxy/restore|proxy/retake|proxy/conflict/resolve`，
-    /// 见 control.rs）。
+    /// 测试专用：显式禁用 System Proxy 后端（即使在 macOS 生产模式也保持
+    /// `backend = None`，仅用于验证无 backend 时的 `501 not_implemented` 契约边界）。
+    pub disable_system_proxy_backend: bool,
+    /// 启动期自动接管系统代理（macOS 生产路径经 `SystemProxyTransaction` + recovery journal 执行；
+    /// 失败时 fail-safe 记诊断并保持 `services_only` / `failed` 运行）。
     pub takeover: bool,
     /// 覆盖日志级别（缺省用 config.log_level）。
     pub log_level: Option<LogLevel>,
@@ -94,6 +95,10 @@ pub struct ServeOptions {
     pub scutil_proxy: Option<Arc<dyn ScutilProxyReader>>,
     /// 测试注入：本机 socket -> 进程 PID 只读归因解析器；缺省生产路径使用只读 `MacosSocketProcessResolver`。
     pub socket_process: Option<Arc<dyn qioqio_platform::SocketProcessResolver>>,
+    /// Stage 11.3：可选 UDP/QUIC 安全透传中继监听地址（需与 `quic_relay_upstream` 成对配置）。
+    pub quic_relay_listen: Option<std::net::SocketAddr>,
+    /// Stage 11.3：可选 UDP/QUIC 安全透传中继上游目标地址（绝不做 HTTP/3 MITM）。
+    pub quic_relay_upstream: Option<std::net::SocketAddr>,
 }
 
 impl std::fmt::Debug for ServeOptions {
@@ -102,6 +107,10 @@ impl std::fmt::Debug for ServeOptions {
             .debug_struct("ServeOptions")
             .field("ephemeral_ports", &self.ephemeral_ports)
             .field("test_keychain", &self.test_keychain)
+            .field(
+                "disable_system_proxy_backend",
+                &self.disable_system_proxy_backend,
+            )
             .field("takeover", &self.takeover)
             .field("log_level", &self.log_level)
             .field("supervision", &self.supervision)
@@ -111,6 +120,8 @@ impl std::fmt::Debug for ServeOptions {
             .field("system_proxy_context", &self.system_proxy_context)
             .field("scutil_proxy", &self.scutil_proxy.is_some())
             .field("socket_process", &self.socket_process.is_some())
+            .field("quic_relay_listen", &self.quic_relay_listen)
+            .field("quic_relay_upstream", &self.quic_relay_upstream)
             .finish()
     }
 }
@@ -256,6 +267,8 @@ pub struct DaemonRuntime {
     /// 事务系统上下文（时钟/进程身份/进程控制；测试注入 fake，生产
     /// `SystemContext::real()` 只读 ps）。
     pub system_proxy_context: qioqio_platform::SystemContext,
+    /// 是否由 macOS 生产路径自动装配 `ScProxySystemProxyBackend`（显式接管时按需编译内嵌 helper）。
+    pub proxy_ensure_embedded_helper: bool,
     /// recovery 事件（t-takeover-restore ④：启动期恢复与 restore/retake/
     /// conflict resolve 的结果；`GET /api/recovery` events 来源）。
     pub recovery_events: Mutex<Vec<qioqio_contract::RecoveryEvent>>,
@@ -291,6 +304,8 @@ pub struct DaemonRuntime {
     pub extensions: Arc<crate::extensions::ExtensionStore>,
     /// Stage 07 Plugin Host 与外部 MCP 配置管理（严禁工具执行运行时）。
     pub plugins: Arc<crate::plugins::PluginHost>,
+    /// Capability Center 外部能力只读扫描与治理策略存储。
+    pub capabilities: Arc<crate::capabilities::CapabilityStore>,
     /// Stage 08：防抖 System Proxy Watchdog（瞬态 RPC 免疫、外部修改绝不覆盖）。
     pub watchdog: Mutex<qioqio_platform::SystemProxyWatchdog>,
     /// Stage 08：UDP/QUIC 安全透传与被动 Initial JA4 观测器。
@@ -336,6 +351,8 @@ pub struct ListenerSet {
     pub frontend: Option<FrontendHandle>,
     /// MITM 句柄。
     pub mitm: Option<MitmHandle>,
+    /// 可选 UDP/QUIC 安全透传中继句柄（仅观测与透传，不做 HTTP/3 MITM）。
+    pub quic_relay: Option<QuicPassthroughHandle>,
     /// gateway 配置模板（重启重建用；端口字段随解析更新）。
     pub config_template: Option<GatewayConfig>,
     /// MITM deps（重启重建用）。
@@ -680,6 +697,223 @@ async fn startup_recover(
     }
 }
 
+struct TakeoverChainFailure {
+    error: qioqio_platform::PlatformError,
+    began: bool,
+}
+
+fn run_takeover_chain(
+    backend: Arc<dyn qioqio_platform::backend::SystemProxyBackend>,
+    journal_path: std::path::PathBuf,
+    ctx: qioqio_platform::SystemContext,
+    frontend_port: u16,
+    upstream: String,
+    state_file: String,
+) -> std::result::Result<(qioqio_platform::SystemProxyTransaction, Vec<String>), TakeoverChainFailure>
+{
+    let snapshot = backend
+        .read_snapshot()
+        .map_err(|error| TakeoverChainFailure {
+            error,
+            began: false,
+        })?;
+    let selected = qioqio_platform::select_takeover_services(&snapshot);
+    qioqio_platform::validate_takeover_request(
+        qioqio_contract::ports::BIND_HOST,
+        false,
+        None,
+        &selected,
+    )
+    .map_err(|error| TakeoverChainFailure {
+        error,
+        began: false,
+    })?;
+    qioqio_platform::assert_no_pac_conflict(&snapshot, &selected).map_err(|error| {
+        TakeoverChainFailure {
+            error,
+            began: false,
+        }
+    })?;
+    let mut transaction =
+        qioqio_platform::SystemProxyTransaction::open(journal_path, Arc::clone(&backend), ctx)
+            .map_err(|error| TakeoverChainFailure {
+                error,
+                began: false,
+            })?;
+    transaction
+        .begin(qioqio_platform::BeginPlan {
+            expected: qioqio_platform::ExpectedProxy {
+                host: qioqio_contract::ports::BIND_HOST.to_string(),
+                http_port: frontend_port,
+                socks_port: None,
+            },
+            selected_services: selected,
+            upstream,
+            socks_taken_over: false,
+            state_file: Some(state_file),
+            children: std::collections::BTreeMap::new(),
+        })
+        .map_err(|error| TakeoverChainFailure {
+            error,
+            began: false,
+        })?;
+    let applied = transaction
+        .apply()
+        .map_err(|error| TakeoverChainFailure { error, began: true })?;
+    let startup_probe = move || -> std::result::Result<(), String> {
+        std::net::TcpStream::connect(std::net::SocketAddr::from(([127, 0, 0, 1], frontend_port)))
+            .map(|_| ())
+            .map_err(|error| format!("tcp connect 127.0.0.1:{frontend_port} failed: {error}"))
+    };
+    transaction
+        .activate(Some(&startup_probe))
+        .map_err(|error| TakeoverChainFailure { error, began: true })?;
+    Ok((transaction, applied.applied_services))
+}
+
+/// 链失败后的运行态收账（以盘上 journal 是否回滚完整决定 `services_only` vs `failed`）。
+pub(crate) fn takeover_apply_runtime_failure(
+    rt: &Arc<DaemonRuntime>,
+    error: &qioqio_platform::PlatformError,
+) {
+    let journal_payload = rt.proxy.journal_payload().ok().flatten();
+    let phase = match journal_payload {
+        Some(payload)
+            if payload.phase == "failed"
+                && payload
+                    .rollback
+                    .as_ref()
+                    .is_some_and(|report| report.complete) =>
+        {
+            RuntimePhase::ServicesOnly
+        }
+        _ => RuntimePhase::Failed,
+    };
+    {
+        let mut health = rt
+            .health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        health.phase = phase;
+        health.system_proxy_state = None;
+        health.system_proxy_services = Vec::new();
+    }
+    rt.publish_health_event(match phase {
+        RuntimePhase::Failed => "failed",
+        _ => "services_only",
+    });
+    rt.diagnostics.push(
+        qioqio_contract::DiagnosticLevel::Error,
+        qioqio_contract::DiagnosticKind::Incident,
+        "system proxy takeover failed",
+        Some(error.to_string()),
+        Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+    );
+    rt.logger.error(
+        "takeover_apply_failed",
+        serde_json::json!({"error": error.to_string()}),
+    );
+}
+
+/// CLI `--takeover` 与 Control API `POST /api/takeover` 共用的真实接管执行器（阻塞链放 `spawn_blocking`）。
+pub(crate) async fn execute_takeover_apply(
+    rt: &Arc<DaemonRuntime>,
+    backend: Arc<dyn qioqio_platform::backend::SystemProxyBackend>,
+) -> std::result::Result<Vec<String>, (qioqio_platform::PlatformError, bool)> {
+    let resolved = rt.resolved_ports_snapshot();
+    if resolved.frontend == 0 {
+        return Err((qioqio_platform::PlatformError::NoServiceSelected, false));
+    }
+    if let Some(summary) = rt.proxy_transaction.active_summary() {
+        return Ok(summary.applied_services);
+    }
+    let upstream = rt.config.read().await.ports.upstream.clone();
+    let journal_path = rt.proxy.journal_path().to_owned();
+    let state_file = rt.paths.daemon_state_file().display().to_string();
+    let frontend_port = resolved.frontend;
+    let ctx = rt.system_proxy_context.clone();
+    let ensure_helper = rt.proxy_ensure_embedded_helper;
+    let bin_dir = rt.paths.runtime_bin_dir();
+
+    let chain = tokio::task::spawn_blocking(move || {
+        let active_backend = if ensure_helper {
+            let helper =
+                qioqio_platform::ScProxySystemProxyBackend::ensure_embedded_helper(&bin_dir)
+                    .map_err(|error| TakeoverChainFailure {
+                        error,
+                        began: false,
+                    })?;
+            Arc::new(qioqio_platform::ScProxySystemProxyBackend::new(helper))
+                as Arc<dyn qioqio_platform::backend::SystemProxyBackend>
+        } else {
+            backend
+        };
+        run_takeover_chain(
+            active_backend,
+            journal_path,
+            ctx,
+            frontend_port,
+            upstream,
+            state_file,
+        )
+    })
+    .await;
+
+    match chain {
+        Ok(Ok((transaction, services))) => {
+            if let Some(dropped) = rt.proxy_transaction.store(transaction) {
+                rt.logger.warn(
+                    "takeover_slot_store_conflict",
+                    serde_json::json!({"phase": dropped.phase().as_str()}),
+                );
+            }
+            {
+                let mut health = rt
+                    .health
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                health.phase = RuntimePhase::Active;
+                health.system_proxy_state = Some(HealthState::Ok);
+                health.system_proxy_services = services.clone();
+            }
+            rt.publish_health_event("active");
+            rt.logger.info(
+                "takeover_applied",
+                serde_json::json!({"services": services.len(), "frontend": frontend_port}),
+            );
+            rt.diagnostics.push(
+                qioqio_contract::DiagnosticLevel::Ok,
+                qioqio_contract::DiagnosticKind::Repair,
+                "system proxy taken over",
+                Some(format!(
+                    "services={} frontend={frontend_port}",
+                    services.len()
+                )),
+                Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+            );
+            Ok(services)
+        }
+        Ok(Err(failure)) => {
+            if failure.began {
+                takeover_apply_runtime_failure(rt, &failure.error);
+            } else {
+                rt.logger.warn(
+                    "takeover_rejected",
+                    serde_json::json!({"error": failure.error.to_string()}),
+                );
+            }
+            Err((failure.error, failure.began))
+        }
+        Err(join_error) => {
+            let err = qioqio_platform::PlatformError::Journal(format!(
+                "takeover task failed: {join_error}"
+            ));
+            takeover_apply_runtime_failure(rt, &err);
+            Err((err, true))
+        }
+    }
+}
+
 impl DaemonRuntime {
     /// 请求优雅关机（幂等）。
     pub fn request_shutdown(&self) {
@@ -691,7 +925,7 @@ impl DaemonRuntime {
         let _ = self.shutdown_tx.send(true);
     }
 
-    /// 停止 Gateway/Frontend 监听（幂等）。
+    /// 停止 Gateway/Frontend/QUIC 监听（幂等）。
     pub fn stop_listeners(&self) {
         let mut listeners = self
             .listeners
@@ -703,6 +937,9 @@ impl DaemonRuntime {
         if let Some(mitm) = listeners.mitm.take() {
             mitm.shutdown();
         }
+        if let Some(quic_relay) = listeners.quic_relay.take() {
+            quic_relay.shutdown();
+        }
         drop(listeners);
         let mut health = self
             .health
@@ -711,6 +948,32 @@ impl DaemonRuntime {
         health.frontend = Some(HealthState::Disabled);
         health.mitm = Some(HealthState::Disabled);
         health.gateway = Some(HealthState::Disabled);
+    }
+
+    /// 原子刷新 `runtime-ports.json`（含活跃的 `quicRelay` 端口）。
+    pub fn write_runtime_ports_file(&self) -> Result<()> {
+        let resolved = self.resolved_ports_snapshot();
+        let quic_relay_port = self
+            .listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .quic_relay
+            .as_ref()
+            .map(|h| h.local_addr().port());
+        let mut doc = serde_json::Map::new();
+        doc.insert("control".to_string(), serde_json::json!(resolved.control));
+        doc.insert("frontend".to_string(), serde_json::json!(resolved.frontend));
+        doc.insert("mitm".to_string(), serde_json::json!(resolved.mitm));
+        if let Some(qp) = quic_relay_port {
+            doc.insert("quicRelay".to_string(), serde_json::json!(qp));
+        }
+        write_private_atomic(
+            &self.paths.runtime_ports_file(),
+            serde_json::to_vec_pretty(&serde_json::Value::Object(doc))
+                .unwrap_or_default()
+                .as_slice(),
+        )?;
+        Ok(())
     }
 
     /// 发布 phase 变化事件（`health.changed`，payload 仅 phase）。
@@ -791,22 +1054,73 @@ impl DaemonRuntime {
             return;
         }
         let path_env = std::env::var("PATH").ok();
+        let home_dir = std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from);
         let shim_dir = std::env::var("QIOQIO_SHIM_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(std::path::PathBuf::from)
             .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| std::path::PathBuf::from(h).join(".local/share/qioqio/bin"))
+                home_dir
+                    .as_ref()
+                    .map(|h| h.join(".local/share/qioqio/bin"))
             });
         let app_dir = std::path::Path::new("/Applications");
-        self.agents.scan_local_installations(
+        self.agents.scan_local_installations_with_home(
             path_env.as_deref(),
             shim_dir.as_deref(),
             app_dir.exists().then_some(app_dir),
+            home_dir.as_deref(),
+            true,
             crate::events::now_unix_ms() as f64,
         );
+    }
+
+    /// 只读扫描本机 Claude Code / Pi / Codex 能力并与 QioQio 插件/MCP 归并。
+    pub fn scan_capabilities(&self) -> crate::capabilities::CapabilitySnapshot {
+        let path_env = std::env::var("PATH").ok();
+        let override_home = std::env::var("QIOQIO_CAPABILITIES_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from);
+        let home_dir = override_home.or_else(|| {
+            if self.ephemeral {
+                None
+            } else {
+                std::env::var("HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(std::path::PathBuf::from)
+            }
+        });
+        let shim_dir = std::env::var("QIOQIO_SHIM_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                home_dir
+                    .as_ref()
+                    .map(|h| h.join(".local/share/qioqio/bin"))
+            });
+        let search_dirs = crate::agents::build_augmented_search_paths(
+            path_env.as_deref(),
+            home_dir.as_deref(),
+            !self.ephemeral,
+        );
+        let plugins = self.plugins.list_plugins();
+        let own_mcp = self.plugins.list_external_mcp();
+        let qioqio_skills_dir = self.paths.skills_dir();
+        self.capabilities.scan_with_dirs(
+            home_dir.as_deref(),
+            &search_dirs,
+            shim_dir.as_deref(),
+            &plugins,
+            &own_mcp,
+            Some(qioqio_skills_dir.as_path()),
+            crate::events::now_unix_ms(),
+        )
     }
 
     /// 当前解析端口快照。
@@ -933,9 +1247,8 @@ fn load_policy_stores(
             }),
     };
 
-    let plane = Arc::new(
-        PolicyPlane::new(bypass, rules, endpoints).with_providers(providers_registry),
-    );
+    let plane =
+        Arc::new(PolicyPlane::new(bypass, rules, endpoints).with_providers(providers_registry));
     note_degraded(logger, diagnostics, &degraded);
     PolicyStores { plane, selection }
 }
@@ -961,6 +1274,16 @@ pub fn derive_timeouts(timeout_secs: u32) -> Timeouts {
     Timeouts {
         upstream_connect: Duration::from_secs(u64::from(timeout_secs.clamp(1, 10))),
         ..Timeouts::default()
+    }
+}
+
+/// 从 `settings.json` 派生网关并发信号量上限与预发送 TCP 重试次数。
+#[must_use]
+pub fn derive_limits(retries: u32, concurrency: u32) -> Limits {
+    Limits {
+        max_concurrent_requests: concurrency.clamp(1, 512) as usize,
+        upstream_connect_retries: retries.min(5),
+        ..Limits::default()
     }
 }
 
@@ -1148,19 +1471,6 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         tokio::net::TcpListener::bind((qioqio_contract::ports::BIND_HOST, control_target)).await?;
     let control_port = control_listener.local_addr()?.port();
 
-    // takeover 请求：启动期自动接管（④）未接线，如实记录并以 services_only
-    // 继续；运行期接管由 `POST /api/takeover` 正式链承担。
-    if options.takeover {
-        logger.warn("takeover_not_implemented", serde_json::json!({}));
-        diagnostics.push(
-            qioqio_contract::DiagnosticLevel::Warn,
-            qioqio_contract::DiagnosticKind::Incident,
-            "--takeover requested but system proxy transaction is not implemented in this daemon stage; running services_only",
-            None,
-            Some(qioqio_contract::DiagnosticComponent::SystemProxy),
-        );
-    }
-
     // gateway 配置（service config 副本：真实端口防环）。
     let gateway_config = GatewayConfig {
         frontend_port: if options.ephemeral_ports {
@@ -1178,14 +1488,13 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         internal_token: token::generate_token(),
         session_secret: None,
         ingress_mode: IngressMode::SystemProxy,
-        limits: Limits::default(),
+        limits: derive_limits(settings.retries, settings.concurrency),
         upload: UploadConfig {
             spool_dir: Some(paths.spool_dir()),
             ..UploadConfig::default()
         },
-        // t-settings-wire：settings.timeout 派生 upstream_connect（启动快照；
-        // 映射语义见 `derive_timeouts`。默认 30s → 与 Timeouts::default() 一致）。
-        // limits 本阶段仍取默认：settings 无对应消费字段（t-settings-limits）。
+        // t-settings-wire：settings.timeout 派生 upstream_connect；
+        // Stage 11.6：settings.retries / concurrency 派生网关预发送重连与在途并发上限（启动快照）。
         timeouts: derive_timeouts(settings.timeout),
         // storeBodies（2026-11-23 默认 true）正文捕获 64KiB/侧截断；devMode
         // （同日用户决策）恒蕴含捕获且不截断，并采集 query/三组头部——
@@ -1243,10 +1552,10 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         paths.plugins_file(),
         paths.external_mcp_file(),
     ));
-    plugins.sync_enabled_to_extensions(
-        &extensions,
-        crate::events::now_unix_ms() as f64 / 1000.0,
-    );
+    plugins.sync_enabled_to_extensions(&extensions, crate::events::now_unix_ms() as f64 / 1000.0);
+    let capabilities = Arc::new(crate::capabilities::CapabilityStore::load_or_init(
+        paths.capabilities_file(),
+    ));
     let babeltele = Arc::new(
         BabelTeleContextOptimizer::from_agents(settings.babel_tele_agents.clone())
             .with_options(settings.babel_tele_options.clone()),
@@ -1270,16 +1579,33 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
     let quic_observer = Arc::new(QuicObserverRegistry::new());
     let resolved_upstream = AsyncRwLock::new(gateway_config.upstream.clone());
 
-    // System Proxy 只读视图（t-takeover-inject；注入范式同上：显式测试注入
-    // > test_keychain 门造内存 Fake > 生产 None）。真实
-    // ScProxySystemProxyBackend 本阶段不接线——构造本对象绝不触碰
-    // networksetup / scutil / scproxy。
+    // System Proxy 后端解析：显式测试注入 > 测试显式禁用 > test_keychain 内存 Fake >
+    // macOS 生产路径 `ScProxySystemProxyBackend::resolve_for_production`（只读初始化，不触碰系统代理）。
+    let using_production_scproxy = options.system_proxy_backend.is_none()
+        && !options.disable_system_proxy_backend
+        && !options.test_keychain
+        && cfg!(target_os = "macos");
     let system_proxy_backend: Option<Arc<dyn qioqio_platform::backend::SystemProxyBackend>> =
-        options.system_proxy_backend.clone().or_else(|| {
-            options
-                .test_keychain
-                .then_some(Arc::new(qioqio_platform::FakeSystemProxyBackend::new()) as _)
-        });
+        if let Some(backend) = options.system_proxy_backend.clone() {
+            Some(backend)
+        } else if options.disable_system_proxy_backend {
+            None
+        } else if options.test_keychain {
+            Some(Arc::new(qioqio_platform::FakeSystemProxyBackend::new()))
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                Some(Arc::new(
+                    qioqio_platform::ScProxySystemProxyBackend::resolve_for_production(
+                        &paths.runtime_bin_dir(),
+                    ),
+                ))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                None
+            }
+        };
     let proxy = crate::proxy::SystemProxyView::new(
         system_proxy_backend.clone(),
         paths.recovery_journal_file(),
@@ -1359,6 +1685,43 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         }
     }
 
+    if let (Some(quic_listen), Some(quic_upstream)) =
+        (options.quic_relay_listen, options.quic_relay_upstream)
+    {
+        match QuicPassthroughRelay::bind(quic_listen, quic_upstream, Arc::clone(&quic_observer))
+            .await
+        {
+            Ok(handle) => {
+                logger.info(
+                    "quic_relay_started",
+                    serde_json::json!({
+                        "listen": handle.local_addr().to_string(),
+                        "upstream": quic_upstream.to_string(),
+                        "mode": "passthrough_only",
+                    }),
+                );
+                listener_set.quic_relay = Some(handle);
+            }
+            Err(err) => {
+                logger.warn(
+                    "quic_relay_bind_failed",
+                    serde_json::json!({
+                        "listen": quic_listen.to_string(),
+                        "upstream": quic_upstream.to_string(),
+                        "error": err.to_string(),
+                    }),
+                );
+                diagnostics.push(
+                    qioqio_contract::DiagnosticLevel::Warn,
+                    qioqio_contract::DiagnosticKind::Incident,
+                    "failed to bind optional QUIC passthrough relay",
+                    Some(err.to_string()),
+                    Some(qioqio_contract::DiagnosticComponent::Gateway),
+                );
+            }
+        }
+    }
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let supervision = options.supervision.unwrap_or_default();
     let runtime = Arc::new(DaemonRuntime {
@@ -1374,6 +1737,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         proxy,
         proxy_transaction: crate::proxy::TransactionSlot::new(),
         system_proxy_context,
+        proxy_ensure_embedded_helper: using_production_scproxy,
         recovery_events: Mutex::new(Vec::new()),
         config: AsyncRwLock::new(config),
         settings: AsyncRwLock::new(settings),
@@ -1391,6 +1755,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         routing,
         extensions,
         plugins,
+        capabilities,
         watchdog: Mutex::new(qioqio_platform::SystemProxyWatchdog::default()),
         quic_observer,
         tls_compat,
@@ -1417,20 +1782,43 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
     // 的事件与诊断 store，Control accept loop 到 run_until_shutdown 才启动，
     // 任何请求都不可能观察到恢复前的状态。
     runtime.scan_local_agents();
-    startup_recover(&runtime, system_proxy_backend).await;
+    startup_recover(&runtime, system_proxy_backend.clone()).await;
+
+    if options.takeover {
+        if let Some(backend) = system_proxy_backend {
+            if let Err((err, began)) = execute_takeover_apply(&runtime, backend).await
+                && !began
+            {
+                runtime.diagnostics.push(
+                    qioqio_contract::DiagnosticLevel::Warn,
+                    qioqio_contract::DiagnosticKind::Incident,
+                    "startup --takeover skipped; running services_only",
+                    Some(err.to_string()),
+                    Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+                );
+            }
+        } else {
+            runtime
+                .logger
+                .warn("takeover_backend_unavailable", serde_json::json!({}));
+            runtime.diagnostics.push(
+                qioqio_contract::DiagnosticLevel::Warn,
+                qioqio_contract::DiagnosticKind::Incident,
+                "--takeover requested without a system proxy backend; running services_only",
+                None,
+                Some(qioqio_contract::DiagnosticComponent::SystemProxy),
+            );
+        }
+    }
 
     // runtime-ports.json + daemon-state.json（0600）。
-    write_private_atomic(
-        &runtime.paths.runtime_ports_file(),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "control": resolved.control,
-            "frontend": resolved.frontend,
-            "mitm": resolved.mitm,
-        }))
-        .unwrap_or_default()
-        .as_slice(),
-    )?;
-    write_daemon_state(&runtime, RuntimePhase::ServicesOnly);
+    runtime.write_runtime_ports_file()?;
+    let initial_phase = runtime
+        .health
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .phase;
+    write_daemon_state(&runtime, initial_phase);
 
     runtime.logger.info(
         "ready",
@@ -1441,7 +1829,12 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
             "ephemeral": options.ephemeral_ports,
         }),
     );
-    runtime.publish_health_event("services_only");
+    let ready_phase = match initial_phase {
+        RuntimePhase::Active => "active",
+        RuntimePhase::Failed => "failed",
+        _ => "services_only",
+    };
+    runtime.publish_health_event(ready_phase);
 
     Ok(StartedRuntime {
         runtime,
@@ -1485,7 +1878,8 @@ async fn bind_gateway(
     };
     let upstream_connector = Arc::new(
         UpstreamConnector::new(config.upstream.clone(), config.timeouts.upstream_connect)
-            .with_epoch(upstream_epoch.load(Ordering::Acquire)),
+            .with_epoch(upstream_epoch.load(Ordering::Acquire))
+            .with_connect_retries(config.limits.upstream_connect_retries),
     );
     // 同一个 FlowSink（FlowBridge）注入 MITM 与 Frontend：HTTP 行与 CONNECT
     // 隧道行（kind=tunnel）都进 /api/requests 的同一 ring，并经归因融合与 Agent 注册表标注。
@@ -1720,7 +2114,10 @@ pub async fn evaluate_watchdog_tick(
                     } else if outcome.proxy_restored {
                         runtime.record_recovery_event(
                             "restored",
-                            format!("watchdog triggered safe CAS restore ({} services)", outcome.restored_services.len()),
+                            format!(
+                                "watchdog triggered safe CAS restore ({} services)",
+                                outcome.restored_services.len()
+                            ),
                         );
                         runtime.diagnostics.push(
                             qioqio_contract::DiagnosticLevel::Ok,
@@ -1961,6 +2358,28 @@ mod tests {
             derive_timeouts(45).upstream_connect,
             Duration::from_secs(10)
         );
+    }
+
+    #[test]
+    fn settings_retries_and_concurrency_derive_clamped_limits() {
+        let default_limits = derive_limits(
+            SettingsDocument::default().retries,
+            SettingsDocument::default().concurrency,
+        );
+        assert_eq!(default_limits.upstream_connect_retries, 2);
+        assert_eq!(default_limits.max_concurrent_requests, 8);
+        assert_eq!(
+            default_limits.max_request_body_bytes,
+            Limits::default().max_request_body_bytes
+        );
+
+        let clamped_low = derive_limits(0, 0);
+        assert_eq!(clamped_low.upstream_connect_retries, 0);
+        assert_eq!(clamped_low.max_concurrent_requests, 1);
+
+        let clamped_high = derive_limits(99, 9999);
+        assert_eq!(clamped_high.upstream_connect_retries, 5);
+        assert_eq!(clamped_high.max_concurrent_requests, 512);
     }
 
     // -- t-upstream-scutil：auto 解析决策 + 告警语义 ------------------------------

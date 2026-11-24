@@ -25,6 +25,10 @@ export type BridgeConfig = {
   controlPort?: number;
   /** 宿主注入的短期 capability token；只进内存。 */
   token?: string;
+  /** 宿主操作系统标识（由 Tauri initialization_script 注入，如 "macos"）。 */
+  platform?: string;
+  /** 是否启用 macOS 原生 Overlay Titlebar（由宿主注入，非 macOS/浏览器为 false）。 */
+  overlayTitlebar?: boolean;
   /** 完整 origin 覆盖（测试用）。 */
   baseUrl?: string;
   /** 自定义传输（UDS 桥 / Tauri command 转发）；默认 loopback fetch。 */

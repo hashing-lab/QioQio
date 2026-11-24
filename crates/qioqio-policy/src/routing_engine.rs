@@ -470,9 +470,12 @@ where
         {
             explanation.affinity_mode = Some(AffinityMode::Strict);
             explanation.session_key_source = Some(req.session_key_source);
-            explanation.session_key_limitation.clone_from(&req.session_key_limitation);
-            explanation.strict_error =
-                Some(format!("strict_affinity_target_unavailable:{pinned_cand_id}"));
+            explanation
+                .session_key_limitation
+                .clone_from(&req.session_key_limitation);
+            explanation.strict_error = Some(format!(
+                "strict_affinity_target_unavailable:{pinned_cand_id}"
+            ));
             explanation.affinity_note = Some(format!(
                 "strict affinity target '{pinned_cand_id}' unavailable; silent failover refused"
             ));
@@ -560,8 +563,9 @@ where
                             sess_id
                         ));
                     } else if group.affinity_mode == AffinityMode::Strict {
-                        explanation.strict_error =
-                            Some(format!("strict_affinity_target_unavailable:{pinned_cand_id}"));
+                        explanation.strict_error = Some(format!(
+                            "strict_affinity_target_unavailable:{pinned_cand_id}"
+                        ));
                         explanation.affinity_note = Some(format!(
                             "strict affinity target '{}' no longer eligible; refusing silent switch",
                             pinned_cand_id
@@ -646,8 +650,7 @@ fn check_eligibility(
     if facts.provider_health == ProviderHealthSnapshot::Down {
         return Some("provider_down".into());
     }
-    if let (Some(req_fam), Some(prov_fam)) =
-        (&req.required_api_family, &facts.provider_api_family)
+    if let (Some(req_fam), Some(prov_fam)) = (&req.required_api_family, &facts.provider_api_family)
         && !req_fam.eq_ignore_ascii_case(prov_fam)
     {
         return Some(format!("protocol_incompatible:{prov_fam}!={req_fam}"));
@@ -734,7 +737,10 @@ fn rank_eligible<'a>(
                     let item = &eligible[idx];
                     (
                         item,
-                        format!("round_robin slot={start}, offset={offset}, index={}", item.index),
+                        format!(
+                            "round_robin slot={start}, offset={offset}, index={}",
+                            item.index
+                        ),
                     )
                 })
                 .collect()
@@ -1135,8 +1141,16 @@ mod tests {
         assert_eq!(exp2.selected_provider.as_deref(), Some("p-ok"));
         assert_eq!(exp2.excluded_candidates.len(), 3);
         assert_eq!(exp2.excluded_candidates[0].reason, "provider_down");
-        assert!(exp2.excluded_candidates[1].reason.contains("protocol_incompatible"));
-        assert!(exp2.excluded_candidates[2].reason.contains("context_window_too_small"));
+        assert!(
+            exp2.excluded_candidates[1]
+                .reason
+                .contains("protocol_incompatible")
+        );
+        assert!(
+            exp2.excluded_candidates[2]
+                .reason
+                .contains("context_window_too_small")
+        );
     }
 
     #[test]
@@ -1203,9 +1217,27 @@ mod tests {
         w2.weight = 1;
         let cfg_rr = base_cfg(RoutingStrategy::RoundRobin, vec![w1.clone(), w2.clone()]);
         let mut st = RoutingRuntimeState::default();
-        let p_first = resolve_group(&cfg_rr, "g1", &RoutingRequestContext::default(), |_| healthy_facts(), &mut st);
-        let p_second = resolve_group(&cfg_rr, "g1", &RoutingRequestContext::default(), |_| healthy_facts(), &mut st);
-        let p_third = resolve_group(&cfg_rr, "g1", &RoutingRequestContext::default(), |_| healthy_facts(), &mut st);
+        let p_first = resolve_group(
+            &cfg_rr,
+            "g1",
+            &RoutingRequestContext::default(),
+            |_| healthy_facts(),
+            &mut st,
+        );
+        let p_second = resolve_group(
+            &cfg_rr,
+            "g1",
+            &RoutingRequestContext::default(),
+            |_| healthy_facts(),
+            &mut st,
+        );
+        let p_third = resolve_group(
+            &cfg_rr,
+            "g1",
+            &RoutingRequestContext::default(),
+            |_| healthy_facts(),
+            &mut st,
+        );
         assert_eq!(p_first.selected_provider.as_deref(), Some("p1"));
         assert_eq!(p_second.selected_provider.as_deref(), Some("p2"));
         assert_eq!(p_third.selected_provider.as_deref(), Some("p1"));
@@ -1215,9 +1247,15 @@ mod tests {
         let mut wst = RoutingRuntimeState::default();
         let seq: Vec<_> = (0..3)
             .map(|_| {
-                resolve_group(&cfg_w, "g1", &RoutingRequestContext::default(), |_| healthy_facts(), &mut wst)
-                    .selected_provider
-                    .unwrap()
+                resolve_group(
+                    &cfg_w,
+                    "g1",
+                    &RoutingRequestContext::default(),
+                    |_| healthy_facts(),
+                    &mut wst,
+                )
+                .selected_provider
+                .unwrap()
             })
             .collect();
         assert_eq!(seq, vec!["p1", "p1", "p2"]);
@@ -1316,9 +1354,11 @@ mod tests {
         // Intent JSON 解析：无效 JSON 与未知分类拒绝
         assert!(parse_classifier_json_output("not json", &["code"]).is_err());
         assert!(parse_classifier_json_output(r#"{"intent":"hallucinated"}"#, &["code"]).is_err());
-        let (intent_id, conf) =
-            parse_classifier_json_output("```json\n{\"intent\":\"code\",\"confidence\":0.85}\n```", &["code"])
-                .unwrap();
+        let (intent_id, conf) = parse_classifier_json_output(
+            "```json\n{\"intent\":\"code\",\"confidence\":0.85}\n```",
+            &["code"],
+        )
+        .unwrap();
         assert_eq!(intent_id, "code");
         assert_eq!(conf, Some(0.85));
 
@@ -1384,7 +1424,13 @@ mod tests {
         let mut cfg_strict = base_cfg(RoutingStrategy::InOrder, vec![c1.clone(), c2.clone()]);
         cfg_strict.groups.get_mut("g1").unwrap().affinity_mode = AffinityMode::Strict;
         let mut st_strict = RoutingRuntimeState::default();
-        let s1 = resolve_group(&cfg_strict, "g1", &req_s, |_| healthy_facts(), &mut st_strict);
+        let s1 = resolve_group(
+            &cfg_strict,
+            "g1",
+            &req_s,
+            |_| healthy_facts(),
+            &mut st_strict,
+        );
         assert_eq!(s1.selected_provider.as_deref(), Some("p1"));
 
         let s2 = resolve_group(

@@ -1,6 +1,7 @@
 import * as React from "react";
 import {
   Bot,
+  MoreHorizontal,
   Play,
   Plus,
   RefreshCw,
@@ -16,7 +17,8 @@ import { agentIngressText, agentStrategy } from "@/lib/routing";
 import { ago, clock } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
-import { Chip, Input, Segmented, Spinner, Switch } from "@/components/ui/controls";
+import { Chip, Input, Segmented, Select, Spinner, Switch } from "@/components/ui/controls";
+import { DropdownMenu } from "@/components/ui/menu";
 import { Drawer } from "@/components/ui/dialog";
 import {
   DisclosureSection,
@@ -56,6 +58,9 @@ export function Agents() {
   const s = useQio();
   const [search, setSearch] = React.useState("");
   const [kindFilter, setKindFilter] = React.useState<"all" | "cli" | "app" | "custom">("all");
+  const [statusFilter, setStatusFilter] = React.useState<"all" | "running" | "taken" | "bypassed">("all");
+  const [sortBy, setSortBy] = React.useState<"recent" | "name" | "status">("recent");
+  const [showHidden, setShowHidden] = React.useState(false);
   const [scanning, setScanning] = React.useState(false);
   const pendingUnknown = s.unknown.filter((u) => !u.ignored);
   const [unknownOpen, setUnknownOpen] = React.useState(
@@ -63,6 +68,7 @@ export function Agents() {
   );
   const [launchOpen, setLaunchOpen] = React.useState(() => s.launchSessions.length > 0);
   const offline = s.connection !== "open";
+  const hiddenCount = s.agents.filter((a) => a.hiddenFromDock).length;
 
   React.useEffect(() => {
     if (s.agentsTab === "unknown") {
@@ -72,16 +78,33 @@ export function Agents() {
 
   const filteredAgents = React.useMemo(() => {
     const q = search.trim().toLowerCase();
-    return s.agents.filter((a) => {
+    const list = s.agents.filter((a) => {
+      if (!showHidden && a.hiddenFromDock) return false;
       if (kindFilter !== "all" && a.kind !== kindFilter) return false;
+      const strat = agentStrategy(a.id, s.rules);
+      const takenOver = strat.kind !== "bypass";
+      if (statusFilter === "running" && !a.running) return false;
+      if (statusFilter === "taken" && !takenOver) return false;
+      if (statusFilter === "bypassed" && takenOver) return false;
       if (!q) return true;
       return `${a.name} ${a.path} ${a.endpoint}`.toLowerCase().includes(q);
     });
-  }, [s.agents, search, kindFilter]);
+    return [...list].sort((a, b) => {
+      if (sortBy === "name") return a.name.localeCompare(b.name);
+      if (sortBy === "status") {
+        return Number(b.running) - Number(a.running) || Number(b.pinned) - Number(a.pinned);
+      }
+      return (
+        Number(b.pinned) - Number(a.pinned) ||
+        Number(b.running) - Number(a.running) ||
+        (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0)
+      );
+    });
+  }, [s.agents, s.rules, search, kindFilter, statusFilter, sortBy, showHidden]);
 
   const scan = async () => {
     setScanning(true);
-    await Promise.all([refreshDiscovery(), refreshUnknown()]);
+    await Promise.all([refreshDiscovery(), refreshUnknown(), s.scanCapabilities()]);
     const st = useQio.getState();
     setScanning(false);
     st.toast({
@@ -103,12 +126,12 @@ export function Agents() {
 
         {/* 筛选与操作栏 */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <SearchInput
               value={search}
               onChange={setSearch}
               placeholder="搜索 Agent 名称、路径或 Endpoint"
-              className="w-[240px]"
+              className="w-[220px]"
             />
             <Segmented
               value={kindFilter}
@@ -120,6 +143,38 @@ export function Agents() {
                 { value: "custom", label: "自定义" },
               ]}
             />
+            <Select
+              ariaLabel="按状态筛选"
+              value={statusFilter}
+              onChange={(v) => setStatusFilter(v as typeof statusFilter)}
+              options={[
+                { value: "all", label: "全部状态" },
+                { value: "running", label: "仅运行中" },
+                { value: "taken", label: "已接管" },
+                { value: "bypassed", label: "已绕过" },
+              ]}
+              className="w-[115px]"
+            />
+            <Select
+              ariaLabel="排序方式"
+              value={sortBy}
+              onChange={(v) => setSortBy(v as typeof sortBy)}
+              options={[
+                { value: "recent", label: "置顶与最近" },
+                { value: "status", label: "运行状态优先" },
+                { value: "name", label: "按名称 A-Z" },
+              ]}
+              className="w-[125px]"
+            />
+            {hiddenCount > 0 && (
+              <Button
+                size="sm"
+                variant={showHidden ? "primary" : "ghost"}
+                onClick={() => setShowHidden((v) => !v)}
+              >
+                {showHidden ? "隐藏已折叠项" : `显示已隐藏 (${hiddenCount})`}
+              </Button>
+            )}
           </div>
           <div className="flex items-center gap-2">
             <Button size="sm" disabled={scanning || offline} onClick={() => void scan()}>
@@ -158,6 +213,7 @@ export function Agents() {
                     <th className="w-[175px] px-3 font-medium">当前模型 / 策略</th>
                     <th className="w-[135px] px-3 font-medium">最近活动</th>
                     <th className="w-[95px] px-3 text-right font-medium">QioQio 接管</th>
+                    <th className="w-[46px] px-2 text-right font-medium" />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
@@ -174,6 +230,7 @@ export function Agents() {
                         className={cn(
                           "h-12 cursor-default hover:bg-hover",
                           s.selectedAgentId === a.id && s.inspectorOpen && "bg-accent-soft",
+                          a.hiddenFromDock && "opacity-65",
                         )}
                       >
                         <td className="px-4">
@@ -187,6 +244,7 @@ export function Agents() {
                                   label={a.running ? "运行中" : "离线"}
                                   compact
                                 />
+                                {a.hiddenFromDock && <Chip>已隐藏</Chip>}
                               </div>
                               <div className="truncate font-mono text-[10.5px] text-fg-3">{a.path}</div>
                             </div>
@@ -223,6 +281,65 @@ export function Agents() {
                               s.setAgentStrategy(a.id, v ? { kind: "inherit" } : { kind: "bypass" })
                             }
                             label={`接管 ${a.name}`}
+                          />
+                        </td>
+                        <td
+                          className="px-2 text-right"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <DropdownMenu
+                            align="end"
+                            entries={[
+                              {
+                                type: "item",
+                                label: "查看详情与策略",
+                                onSelect: () => s.selectAgent(a.id, true),
+                              },
+                              {
+                                type: "item",
+                                label: "查看关联请求",
+                                onSelect: () => s.showTraffic(a.id),
+                              },
+                              {
+                                type: "item",
+                                label: a.pinned ? "取消置顶" : "置顶 Agent",
+                                onSelect: () => s.togglePin(a.id),
+                              },
+                              {
+                                type: "item",
+                                label: a.hiddenFromDock ? "从隐藏中恢复" : "在列表隐藏",
+                                onSelect: () => s.setHidden(a.id, !a.hiddenFromDock),
+                              },
+                              {
+                                type: "item",
+                                label: "编辑名称与显示…",
+                                onSelect: () => s.setEditAgent(a.id),
+                              },
+                              ...(a.discovery === "manual"
+                                ? [
+                                    { type: "separator" as const },
+                                    {
+                                      type: "item" as const,
+                                      label: "删除自定义 Agent",
+                                      danger: true,
+                                      onSelect: () => {
+                                        if (window.confirm(`确认删除自定义 Agent「${a.name}」？`)) {
+                                          s.removeAgent(a.id);
+                                        }
+                                      },
+                                    },
+                                  ]
+                                : []),
+                            ]}
+                            trigger={
+                              <button
+                                type="button"
+                                aria-label={`操作 ${a.name}`}
+                                className="inline-flex size-7 items-center justify-center rounded-md text-fg-3 hover:bg-hover hover:text-fg"
+                              >
+                                <MoreHorizontal className="size-4" />
+                              </button>
+                            }
                           />
                         </td>
                       </tr>
@@ -350,6 +467,21 @@ function LaunchPanel() {
   const [exe, setExe] = React.useState("");
   const [name, setName] = React.useState("");
   const offline = s.connection !== "open";
+  const cliPresets = React.useMemo(() => {
+    const out: { label: string; path: string }[] = [];
+    for (const a of s.agents) {
+      if (a.kind === "cli" && a.path && !out.some((x) => x.path === a.path)) {
+        out.push({ label: a.name, path: a.path });
+      }
+    }
+    for (const src of s.capabilities.sources) {
+      if (src.binaryPath && !out.some((x) => x.path === src.binaryPath)) {
+        out.push({ label: src.label, path: src.binaryPath });
+      }
+    }
+    return out.slice(0, 6);
+  }, [s.agents, s.capabilities.sources]);
+
   return (
     <div className="flex flex-col gap-3">
       {s.apiCapabilities.launch === "not_implemented" && (
@@ -357,6 +489,24 @@ function LaunchPanel() {
           title="Console Launch 接口暂不可用 (501)"
           detail="当前 daemon 尚未启用 /api/launch 端口池启动会话。"
         />
+      )}
+      {cliPresets.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+          <span className="text-fg-3">快速填入已发现 CLI：</span>
+          {cliPresets.map((p) => (
+            <Button
+              key={p.path}
+              size="xs"
+              variant="ghost"
+              onClick={() => {
+                setExe(p.path);
+                setName(p.label);
+              }}
+            >
+              {p.label}
+            </Button>
+          ))}
+        </div>
       )}
       <form
         className="flex flex-wrap gap-2"

@@ -3,12 +3,14 @@ import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
+  Blocks,
   Check,
   Copy,
   Cpu,
   Fingerprint,
   MoreHorizontal,
   Plug,
+  Trash2,
   UserPlus,
   X,
 } from "lucide-react";
@@ -181,9 +183,13 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
             QioQio。策略会被保存，切换回系统代理模式后生效。{" "}
             <button
               className="font-medium text-accent-fg hover:underline"
-              onClick={() => s.setPage("settings")}
+              onClick={() => {
+                s.setNetworkTab("config");
+                s.setInspectorOpen(false);
+                s.setPage("diagnostics");
+              }}
             >
-              打开设置
+              前往网络配置
             </button>
           </Notice>
         )}
@@ -298,9 +304,96 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
                 ]}
                 className="flex-1"
               />
+              {agent.activeProfileId && (
+                <Tip content="删除当前 Profile">
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="text-err"
+                    onClick={() => {
+                      if (window.confirm("确认删除该 Agent Profile？不会删除当前 Agent 规则。")) {
+                        s.deleteAgentProfile(agent.activeProfileId!);
+                      }
+                    }}
+                  >
+                    <Trash2 className="size-3.5" />
+                  </Button>
+                </Tip>
+              )}
             </div>
           </div>
         )}
+
+        {!isUnknown && (() => {
+          const lower = `${agent.id} ${agent.name} ${agent.path}`.toLowerCase();
+          const matchedSourceId = lower.includes("claude")
+            ? "claude-code"
+            : lower.includes("codex")
+              ? "codex"
+              : lower.includes("pi")
+                ? "pi"
+                : null;
+          const capSource = matchedSourceId
+            ? s.capabilities.sources.find((src) => src.id === matchedSourceId)
+            : undefined;
+          const clientPol = s.capabilities.governance.policies.agentClients.find(
+            (p) => p.agentId === agent.id,
+          );
+          return (
+            <div className="mt-4 rounded-[10px] bg-black/[0.025] px-3 py-2.5 shadow-[0_0_0_0.5px_var(--qq-line-strong)] dark:bg-white/[0.03]">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[12.5px] font-medium">
+                  <Blocks className="size-3.5 text-fg-2" />
+                  <span>关联能力与策略</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {capSource && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => {
+                        s.setFocusCapabilityAgent(capSource.id);
+                        s.setCapabilitiesTab("skills");
+                        s.setInspectorOpen(false);
+                        s.setPage("capabilities");
+                      }}
+                    >
+                      查看 Skills ({capSource.skillCount})
+                    </Button>
+                  )}
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => {
+                      s.setFocusCapabilityAgent(agent.id);
+                      s.setCapabilitiesTab("policies");
+                      s.setInspectorOpen(false);
+                      s.setPage("capabilities");
+                    }}
+                  >
+                    策略配置
+                  </Button>
+                </div>
+              </div>
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-fg-2">
+                {capSource ? (
+                  <Chip tone={capSource.detected ? "ok" : "neutral"}>
+                    {capSource.label} · {capSource.skillCount} Skills / {capSource.mcpCount} MCP
+                  </Chip>
+                ) : (
+                  <span className="text-fg-3">未匹配外部 CLI 能力目录</span>
+                )}
+                {clientPol ? (
+                  <Chip tone={clientPol.enabled ? "info" : "neutral"}>
+                    策略：{clientPol.skillPolicy}/{clientPol.toolPolicy}/{clientPol.mcpPolicy}
+                  </Chip>
+                ) : (
+                  <Chip>遵循全局 Capability 策略</Chip>
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
         {!isUnknown && (
           <div className="mt-4 rounded-[10px] bg-black/[0.025] px-3 py-2.5 shadow-[0_0_0_0.5px_var(--qq-line-strong)] dark:bg-white/[0.03]">

@@ -55,10 +55,7 @@ impl EventSink for CollectingSink {
 
 impl CollectingSink {
     fn snapshot(&self) -> Vec<(String, Value)> {
-        self.events
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.events.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
 
@@ -119,14 +116,22 @@ async fn stage08_quic_udp_passthrough_relay_extracts_v1_v2_and_classifies_failur
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(&rbuf[..n2], pkt_p2.as_slice(), "first datagram passed verbatim");
+    assert_eq!(
+        &rbuf[..n2],
+        pkt_p2.as_slice(),
+        "first datagram passed verbatim"
+    );
 
     c1.send(&pkt_p1).await.unwrap();
     let n1 = tokio::time::timeout(Duration::from_secs(2), c1.recv(&mut rbuf))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(&rbuf[..n1], pkt_p1.as_slice(), "second datagram passed verbatim");
+    assert_eq!(
+        &rbuf[..n1],
+        pkt_p1.as_slice(),
+        "second datagram passed verbatim"
+    );
 
     // 2. RFC 9369 QUIC v2 Initial -> 同等 JA4 q* 且 passthrough_only
     let pkt_v2 = seal_quic_initial_packet_fixture(QuicVersion::V2, &dcid, 0, &[(0, &ch)], 1200);
@@ -312,8 +317,13 @@ async fn stage08_upstream_socks5_http_failures_and_ipv6_loop_guard() {
     });
 
     // SOCKS5 凭据隐藏展示 + 正确凭据隧道打通
-    let route_ok = UpstreamRoute::parse_probe_str(&format!("socks5://qio:secret@127.0.0.1:{socks_port}")).unwrap();
-    assert_eq!(route_ok.display(), format!("socks5://127.0.0.1:{socks_port}"));
+    let route_ok =
+        UpstreamRoute::parse_probe_str(&format!("socks5://qio:secret@127.0.0.1:{socks_port}"))
+            .unwrap();
+    assert_eq!(
+        route_ok.display(),
+        format!("socks5://127.0.0.1:{socks_port}")
+    );
     let conn_ok = UpstreamConnector::new(route_ok, Duration::from_secs(3)).with_epoch(7);
     assert_eq!(conn_ok.epoch(), 7);
     let diag_ok = conn_ok.probe(&[18080, 18081]).await;
@@ -342,13 +352,19 @@ async fn stage08_upstream_socks5_http_failures_and_ipv6_loop_guard() {
         .tcp_stream("127.0.0.1", target_addr.port())
         .await
         .unwrap_err();
-    assert_eq!(UpstreamConnector::classify_error(&err_auth), UpstreamFailureKind::AuthFailed);
+    assert_eq!(
+        UpstreamConnector::classify_error(&err_auth),
+        UpstreamFailureKind::AuthFailed
+    );
     let diag_auth = conn_bad_auth.probe(&[18080]).await;
     assert!(!diag_auth.ok);
     assert_eq!(diag_auth.failure_kind.as_deref(), Some("auth_failed"));
 
     // SOCKS5 握手被拒 -> SocksHandshakeFailed
-    let err_socks = conn_ok.tcp_stream("refused.internal", 443).await.unwrap_err();
+    let err_socks = conn_ok
+        .tcp_stream("refused.internal", 443)
+        .await
+        .unwrap_err();
     assert_eq!(
         UpstreamConnector::classify_error(&err_socks),
         UpstreamFailureKind::SocksHandshakeFailed
@@ -374,7 +390,10 @@ async fn stage08_upstream_socks5_http_failures_and_ipv6_loop_guard() {
         Duration::from_secs(3),
     );
     let err_407 = conn_407.tcp_stream("example.com", 443).await.unwrap_err();
-    assert_eq!(UpstreamConnector::classify_error(&err_407), UpstreamFailureKind::AuthFailed);
+    assert_eq!(
+        UpstreamConnector::classify_error(&err_407),
+        UpstreamFailureKind::AuthFailed
+    );
 
     // DNS 失败与 ProxyLoop 校验与 IPv6 loopback 检查
     let direct_conn = UpstreamConnector::new(UpstreamRoute::Direct, Duration::from_secs(2));
@@ -382,7 +401,10 @@ async fn stage08_upstream_socks5_http_failures_and_ipv6_loop_guard() {
         .tcp_stream("nonexistent.qioqio.invalid", 443)
         .await
         .unwrap_err();
-    assert_eq!(UpstreamConnector::classify_error(&dns_err), UpstreamFailureKind::DnsFailed);
+    assert_eq!(
+        UpstreamConnector::classify_error(&dns_err),
+        UpstreamFailureKind::DnsFailed
+    );
 
     let loop_diag = UpstreamConnector::new(
         UpstreamRoute::Socks5 {
@@ -430,7 +452,11 @@ async fn stage08_upstream_socks5_http_failures_and_ipv6_loop_guard() {
     http_407_task.abort();
 }
 
-fn build_test_cert(san: &str, alpn: &[&[u8]], tls12_only: bool) -> (CertificateDer<'static>, Arc<rustls::ServerConfig>) {
+fn build_test_cert(
+    san: &str,
+    alpn: &[&[u8]],
+    tls12_only: bool,
+) -> (CertificateDer<'static>, Arc<rustls::ServerConfig>) {
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let ca_params = LeafCertAuthority::new_ca_params().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
@@ -461,9 +487,12 @@ fn build_test_cert(san: &str, alpn: &[&[u8]], tls12_only: bool) -> (CertificateD
 struct SimpleOkSvc;
 
 impl Service<http::Request<hyper::body::Incoming>> for SimpleOkSvc {
-    type Response = http::Response<http_body_util::combinators::UnsyncBoxBody<Bytes, std::convert::Infallible>>;
+    type Response =
+        http::Response<http_body_util::combinators::UnsyncBoxBody<Bytes, std::convert::Infallible>>;
     type Error = std::convert::Infallible;
-    type Future = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
 
     fn call(&self, _req: http::Request<hyper::body::Incoming>) -> Self::Future {
         Box::pin(async move {
@@ -512,9 +541,11 @@ async fn start_wire_inspect_tls_server(
                 let alpn = tls.get_ref().1.alpn_protocol().map(|b| b.to_vec());
                 let io = TokioIo::new(tls);
                 if alpn.as_deref() == Some(b"h2") {
-                    let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-                        .serve_connection(io, SimpleOkSvc)
-                        .await;
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(io, SimpleOkSvc)
+                    .await;
                 } else {
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(io, SimpleOkSvc)
@@ -560,7 +591,9 @@ async fn stage08_tls_wire_impersonation_observed_ingress_and_pinning_passthrough
                 alpn: vec!["http/1.1".to_string()],
                 min_tls_version: Some("1.2".to_string()),
                 max_tls_version: Some("1.2".to_string()),
-                cipher_list: Some("ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256".to_string()),
+                cipher_list: Some(
+                    "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256".to_string(),
+                ),
                 grease: Some(false),
                 permute_extensions: Some(false),
                 ..Default::default()
@@ -717,7 +750,9 @@ async fn stage08_tls_wire_impersonation_observed_ingress_and_pinning_passthrough
             policy: Arc::clone(&policy),
             sink: Arc::clone(&sink) as Arc<dyn EventSink>,
             ca,
-            upstream: Arc::new(UpstreamConnector::new(UpstreamRoute::Direct, Duration::from_secs(3)).with_epoch(3)),
+            upstream: Arc::new(
+                UpstreamConnector::new(UpstreamRoute::Direct, Duration::from_secs(3)).with_epoch(3),
+            ),
             upstream_tls: Arc::new(UpstreamTls::new(&[]).unwrap()),
             llm: None,
             flow: Some(Arc::clone(&flow_rec) as Arc<dyn FlowSink>),
@@ -779,7 +814,10 @@ async fn stage08_tls_wire_impersonation_observed_ingress_and_pinning_passthrough
     let handshake_res = connector
         .connect("api.anthropic.com".try_into().unwrap(), proxy_tcp)
         .await;
-    assert!(handshake_res.is_err(), "pinned client must fail TLS handshake cleanly");
+    assert!(
+        handshake_res.is_err(),
+        "pinned client must fail TLS handshake cleanly"
+    );
 
     let mut tls_failed_event = None;
     for _ in 0..30 {

@@ -584,6 +584,7 @@ async fn unimplemented_contract_routes_return_501_envelope() {
     let home = temp_home("envelope");
     let mut options = support::test_options(&home);
     options.test_keychain = false;
+    options.disable_system_proxy_backend = true;
     let running = boot_with(home, options).await;
     let cases: Vec<(&str, &str, Option<&str>)> = vec![
         ("GET", "/api/endpoints", None),
@@ -780,6 +781,7 @@ async fn proxy_current_without_backend_is_501_and_backup_still_reads_journal() {
     let home = temp_home("proxyprod");
     let mut options = support::test_options(&home);
     options.test_keychain = false;
+    options.disable_system_proxy_backend = true;
     let running = boot_with(home, options).await;
 
     let response = http_request(
@@ -989,6 +991,7 @@ async fn takeover_without_backend_is_501_for_all_request_shapes() {
     let home = temp_home("takendryprod");
     let mut options = support::test_options(&home);
     options.test_keychain = false;
+    options.disable_system_proxy_backend = true;
     options.system_proxy_backend = None;
     let running = boot_with(home, options).await;
     let journal_file = running.home.join("runtime/router/state/recovery.json");
@@ -3074,7 +3077,11 @@ async fn stage03_provider_model_subscription_end_to_end() {
         ),
     )
     .await;
-    assert_eq!(multi_model.status, 201, "upsert multi: {}", multi_model.body);
+    assert_eq!(
+        multi_model.status, 201,
+        "upsert multi: {}",
+        multi_model.body
+    );
     let merged_providers = multi_model.json()["model"]["providerEntries"]
         .as_array()
         .unwrap()
@@ -3102,9 +3109,11 @@ async fn stage03_provider_model_subscription_end_to_end() {
             updated_at: None,
         },
     );
-    running.runtime.0.plane.update_rules(
-        qioqio_policy::rules::OrderedRuleStore::from_document(&rules_doc).unwrap(),
-    );
+    running
+        .runtime
+        .0
+        .plane
+        .update_rules(qioqio_policy::rules::OrderedRuleStore::from_document(&rules_doc).unwrap());
     let del_blocked = http_request(
         running.port(),
         "DELETE",
@@ -3113,7 +3122,11 @@ async fn stage03_provider_model_subscription_end_to_end() {
         None,
     )
     .await;
-    assert_eq!(del_blocked.status, 409, "dangling delete must fail: {}", del_blocked.body);
+    assert_eq!(
+        del_blocked.status, 409,
+        "dangling delete must fail: {}",
+        del_blocked.body
+    );
     assert_eq!(del_blocked.json()["error"], "provider_in_use");
 
     let del_forced = http_request(
@@ -3144,7 +3157,11 @@ async fn stage03_provider_model_subscription_end_to_end() {
         ),
     )
     .await;
-    assert_eq!(put_sel.status, 200, "put models selection: {}", put_sel.body);
+    assert_eq!(
+        put_sel.status, 200,
+        "put models selection: {}",
+        put_sel.body
+    );
     let get_sel = http_request(
         running.port(),
         "GET",
@@ -3238,7 +3255,11 @@ async fn stage03_provider_model_subscription_end_to_end() {
         None,
     )
     .await;
-    assert_eq!(refreshed.status, 200, "refresh invalid_grant: {}", refreshed.body);
+    assert_eq!(
+        refreshed.status, 200,
+        "refresh invalid_grant: {}",
+        refreshed.body
+    );
     assert_eq!(
         refreshed.json()["subscription"]["authStatus"],
         "reauth_required"
@@ -3264,7 +3285,11 @@ async fn stage03_provider_model_subscription_end_to_end() {
         None,
     )
     .await;
-    assert_eq!(start_dev.status, 200, "start device auth: {}", start_dev.body);
+    assert_eq!(
+        start_dev.status, 200,
+        "start device auth: {}",
+        start_dev.body
+    );
     assert_eq!(start_dev.json()["userCode"], "ABCD-EFGH");
 
     let done_dev = http_request(
@@ -3275,7 +3300,11 @@ async fn stage03_provider_model_subscription_end_to_end() {
         Some("{}"),
     )
     .await;
-    assert_eq!(done_dev.status, 200, "complete device auth: {}", done_dev.body);
+    assert_eq!(
+        done_dev.status, 200,
+        "complete device auth: {}",
+        done_dev.body
+    );
     assert_eq!(done_dev.json()["subscription"]["authStatus"], "active");
     assert_eq!(done_dev.json()["subscription"]["tokenStored"], true);
 
@@ -3460,7 +3489,11 @@ async fn stage04_rules_groups_strategies_intent_end_to_end() {
         ),
     )
     .await;
-    assert_eq!(created_rule.status, 201, "create rule: {}", created_rule.body);
+    assert_eq!(
+        created_rule.status, 201,
+        "create rule: {}",
+        created_rule.body
+    );
     assert_eq!(created_rule.json()["rule"]["match"]["endpoint"], "openai-*");
 
     let created_rule2 = http_request(
@@ -3496,10 +3529,7 @@ async fn stage04_rules_groups_strategies_intent_end_to_end() {
     )
     .await;
     assert_eq!(dry.status, 200, "dry-run group: {}", dry.body);
-    assert_eq!(
-        dry.json()["routingExplanation"]["groupId"],
-        "g-code"
-    );
+    assert_eq!(dry.json()["routingExplanation"]["groupId"], "g-code");
 
     // 删除被规则引用的 Group 返回 409 group_in_use
     let del_blocked = http_request(
@@ -3551,7 +3581,12 @@ async fn stage04_rules_groups_strategies_intent_end_to_end() {
     assert_eq!(int_bad_json.status, 200);
     let bad_j = int_bad_json.json();
     assert_eq!(bad_j["groupId"], "g-fallback");
-    assert!(bad_j["intent"]["fallbackReason"].as_str().unwrap().contains("invalid JSON"));
+    assert!(
+        bad_j["intent"]["fallbackReason"]
+            .as_str()
+            .unwrap()
+            .contains("invalid JSON")
+    );
 
     let int_timeout = http_request(
         running.port(),
@@ -3564,7 +3599,12 @@ async fn stage04_rules_groups_strategies_intent_end_to_end() {
     assert_eq!(int_timeout.status, 200);
     let to_j = int_timeout.json();
     assert_eq!(to_j["groupId"], "g-fallback");
-    assert!(to_j["intent"]["fallbackReason"].as_str().unwrap().contains("timed out"));
+    assert!(
+        to_j["intent"]["fallbackReason"]
+            .as_str()
+            .unwrap()
+            .contains("timed out")
+    );
 
     // 清理强制删除 group 并确认 rules.json 已落盘
     let del_forced = http_request(
@@ -3826,7 +3866,10 @@ async fn stage05_affinity_failover_circuit_concurrency_cancel_end_to_end() {
     let spr = sim_proto.json();
     assert_eq!(spr["failoverUsed"], true);
     assert_eq!(spr["selectedProvider"], "p3-anth");
-    assert_eq!(spr["attempts"][0]["outcome"], "skipped_protocol_incompatible");
+    assert_eq!(
+        spr["attempts"][0]["outcome"],
+        "skipped_protocol_incompatible"
+    );
     assert_eq!(spr["attempts"][0]["failureKind"], "protocol_incompatible");
 
     let sim_strict = http_request(
@@ -3899,7 +3942,10 @@ async fn stage05_affinity_failover_circuit_concurrency_cancel_end_to_end() {
     .await
     .json();
     assert_eq!(probe1["selectedProvider"], "p1-oai");
-    assert_eq!(probe1["attempts"][0]["outcome"], "half_open_probe_succeeded");
+    assert_eq!(
+        probe1["attempts"][0]["outcome"],
+        "half_open_probe_succeeded"
+    );
 
     let h_mid = http_request(
         running.port(),
@@ -4047,7 +4093,11 @@ async fn stage06_middleware_hooks_crud_preview_and_isolation_end_to_end() {
         Some(r#"{"id":"mw-bad","name":"Bad Header","kind":"header_normalize","phase":"request","enabled":true,"order":10,"config":{"set":{"authorization":"Bearer hijack"}}}"#),
     )
     .await;
-    assert_eq!(bad_mw.status, 400, "protected header must be rejected: {}", bad_mw.body);
+    assert_eq!(
+        bad_mw.status, 400,
+        "protected header must be rejected: {}",
+        bad_mw.body
+    );
 
     // 2. 创建 4 个确定性顺序 Middleware：ParamTransform / ModelAlias / HistoryTrim / SystemPromptInject
     let mws = [
@@ -4148,9 +4198,20 @@ async fn stage06_middleware_hooks_crud_preview_and_isolation_end_to_end() {
     .await
     .json();
     assert_eq!(p_blocked["allowed"], false);
-    assert!(p_blocked["error"].as_str().unwrap().contains("injected_gate_error"));
+    assert!(
+        p_blocked["error"]
+            .as_str()
+            .unwrap()
+            .contains("injected_gate_error")
+    );
 
-    for id in ["mw-fail-closed", "mw-alias", "mw-param", "mw-trim", "mw-sys"] {
+    for id in [
+        "mw-fail-closed",
+        "mw-alias",
+        "mw-param",
+        "mw-trim",
+        "mw-sys",
+    ] {
         let patch = http_request(
             running.port(),
             "PATCH",
@@ -4287,11 +4348,13 @@ async fn stage07_plugin_lifecycle_permissions_rollback_and_external_mcp_end_to_e
     )
     .await
     .json();
-    assert!(mw_after_en["middlewares"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|m| m["id"] == "mw-plugin-qioqio.builtin.safe-header-hygiene"));
+    assert!(
+        mw_after_en["middlewares"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "mw-plugin-qioqio.builtin.safe-header-hygiene")
+    );
 
     let dis = http_request(
         running.port(),
@@ -4311,11 +4374,13 @@ async fn stage07_plugin_lifecycle_permissions_rollback_and_external_mcp_end_to_e
     )
     .await
     .json();
-    assert!(mw_after_dis["middlewares"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|m| m["id"] != "mw-plugin-qioqio.builtin.safe-header-hygiene"));
+    assert!(
+        mw_after_dis["middlewares"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["id"] != "mw-plugin-qioqio.builtin.safe-header-hygiene")
+    );
 
     // 4. 声明式插件完整 lifecycle：install -> configure -> enable -> update(fail->auto rollback) -> update(v1.1.0) -> explicit rollback -> uninstall
     let inst = http_request(
@@ -4492,7 +4557,12 @@ async fn stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_e
         .cloned()
         .unwrap();
     assert_eq!(sp_res["ok"], true);
-    assert!(!sp_res["title"].as_str().unwrap().contains("not implemented"));
+    assert!(
+        !sp_res["title"]
+            .as_str()
+            .unwrap()
+            .contains("not implemented")
+    );
 
     // 2. QUIC / JA4 QUIC 检视端点：v1 分片重组 + v2 + 版本不支持 + 密钥不足 + 仅透传状态
     let hex_enc = |bytes: &[u8]| -> String {
@@ -4525,14 +4595,21 @@ async fn stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_e
         "POST",
         "/api/network/quic/inspect",
         Some(running.token()),
-        Some(&serde_json::json!({"datagramsHex": [hex_enc(&pkt_p2), hex_enc(&pkt_p1)]}).to_string()),
+        Some(
+            &serde_json::json!({"datagramsHex": [hex_enc(&pkt_p2), hex_enc(&pkt_p1)]}).to_string(),
+        ),
     )
     .await;
     assert_eq!(q_res.status, 200, "{}", q_res.body);
     let qj = q_res.json();
     assert_eq!(qj["fingerprintStatus"], "captured");
     assert_eq!(qj["mitmStatus"], "passthrough_only");
-    assert!(qj["ingressTls"]["ja4"].as_str().unwrap().starts_with("q13d"));
+    assert!(
+        qj["ingressTls"]["ja4"]
+            .as_str()
+            .unwrap()
+            .starts_with("q13d")
+    );
 
     let q_unsup = http_request(
         running.port(),
@@ -4553,7 +4630,10 @@ async fn stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_e
         Some(r#"{"datagramsHex":["40010203040506070809"]}"#),
     )
     .await;
-    assert_eq!(q_short.json()["fingerprintStatus"], "insufficient_key_material");
+    assert_eq!(
+        q_short.json()["fingerprintStatus"],
+        "insufficient_key_material"
+    );
 
     // 3. 上游探测分类：环路保护 / DNS 失败 / 不可达 / HTTP 或 SOCKS5 探活
     let loop_probe = http_request(
@@ -4561,7 +4641,10 @@ async fn stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_e
         "POST",
         "/api/network/upstream/probe",
         Some(running.token()),
-        Some(&format!(r#"{{"upstream":"http://127.0.0.1:{}"}}"#, running.ports.control)),
+        Some(&format!(
+            r#"{{"upstream":"http://127.0.0.1:{}"}}"#,
+            running.ports.control
+        )),
     )
     .await;
     assert_eq!(loop_probe.status, 200);
@@ -4598,7 +4681,10 @@ async fn stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_e
         )),
     )
     .await;
-    assert_eq!(patch_up.status, 409, "port/upstream config change requires restart");
+    assert_eq!(
+        patch_up.status, 409,
+        "port/upstream config change requires restart"
+    );
 
     let compat_after = http_request(
         running.port(),
@@ -4624,13 +4710,13 @@ async fn stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_e
 
     // 先验证瞬态 RPC 错误不会触发恢复或覆盖（2 次瞬态失败后 watchdog 仍放行）
     for _ in 0..2 {
-        let wd = qioqio_daemon::supervisor::evaluate_watchdog_tick(
-            &running.runtime.0,
-            false,
-            false,
-        )
-        .await;
-        assert_eq!(wd, qioqio_platform::WatchdogDecision::IgnoreTransientRpcError);
+        let wd =
+            qioqio_daemon::supervisor::evaluate_watchdog_tick(&running.runtime.0, false, false)
+                .await;
+        assert_eq!(
+            wd,
+            qioqio_platform::WatchdogDecision::IgnoreTransientRpcError
+        );
     }
 
     // 模拟用户在运行期间将系统代理改成 7890（Clash/Mihomo）
@@ -4639,12 +4725,8 @@ async fn stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_e
     fake_proxy.set_service_config("Wi-Fi", "HTTPPort", serde_json::json!(7890));
     fake_proxy.set_service_config("Wi-Fi", "HTTPSPort", serde_json::json!(7890));
 
-    let wd_conflict = qioqio_daemon::supervisor::evaluate_watchdog_tick(
-        &running.runtime.0,
-        true,
-        true,
-    )
-    .await;
+    let wd_conflict =
+        qioqio_daemon::supervisor::evaluate_watchdog_tick(&running.runtime.0, true, true).await;
     assert_eq!(
         wd_conflict,
         qioqio_platform::WatchdogDecision::ExternalConflictDetected
@@ -4662,7 +4744,10 @@ async fn stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_e
     )
     .await
     .json();
-    assert_eq!(compat_conflict["watchdog"]["externalConflictDetected"], true);
+    assert_eq!(
+        compat_conflict["watchdog"]["externalConflictDetected"],
+        true
+    );
     assert_eq!(compat_conflict["watchdog"]["transientRpcErrors"], 2);
 
     // 6. TLS Pinning / CA 拒信事件被追踪且绝不绕过 Pinning
@@ -4693,7 +4778,10 @@ async fn stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_e
     let failures = compat_tls["tls"]["handshakeFailures"].as_array().unwrap();
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0]["host"], "pinned.example.com");
-    assert_eq!(failures[0]["action"], "safe_passthrough_never_bypass_pinning");
+    assert_eq!(
+        failures[0]["action"],
+        "safe_passthrough_never_bypass_pinning"
+    );
 
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
@@ -4961,6 +5049,83 @@ async fn stage09_request_monitor_usage_sessions_privacy_and_cost_honesty() {
     )
     .await;
     assert_eq!(s_miss.status, 404);
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn capabilities_snapshot_scan_and_governance_roundtrip() {
+    let running = boot("capabilities-roundtrip").await;
+
+    let snap_res = http_request(
+        running.port(),
+        "GET",
+        "/api/capabilities/snapshot",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(snap_res.status, 200, "{}", snap_res.body);
+    let snap = snap_res.json();
+    assert!(snap["lastScannedAt"].as_u64().unwrap_or(0) > 0);
+    assert!(snap["sources"].as_array().unwrap().len() >= 4);
+    assert!(snap["tools"].as_array().unwrap().len() >= 3);
+
+    let scan_res = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/scan",
+        Some(running.token()),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(scan_res.status, 200, "{}", scan_res.body);
+
+    let mut gov = snap["governance"].clone();
+    gov["policies"]["global"]["defaultToolPolicy"] = serde_json::json!("deny");
+    let put_body = serde_json::json!({
+        "governance": gov,
+        "event": {
+            "id": "evt-test-1",
+            "at": 123456,
+            "kind": "policy",
+            "title": "更新全局工具策略为 deny",
+            "level": "info"
+        }
+    })
+    .to_string();
+    let put_res = http_request(
+        running.port(),
+        "PUT",
+        "/api/capabilities/governance",
+        Some(running.token()),
+        Some(&put_body),
+    )
+    .await;
+    assert_eq!(put_res.status, 200, "{}", put_res.body);
+
+    let after_res = http_request(
+        running.port(),
+        "GET",
+        "/api/capabilities/snapshot",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(after_res.status, 200);
+    let after = after_res.json();
+    assert_eq!(
+        after["governance"]["policies"]["global"]["defaultToolPolicy"],
+        "deny"
+    );
+    assert!(
+        after["governance"]["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == "evt-test-1")
+    );
 
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");

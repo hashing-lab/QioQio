@@ -1,0 +1,225 @@
+export type CapabilitySourceId = "qioqio" | "claude-code" | "pi" | "codex";
+
+export type PolicyDecisionMode = "allow" | "ask" | "deny";
+
+export type AgentSourceRecord = {
+  id: CapabilitySourceId | string;
+  label: string;
+  detected: boolean;
+  readOnly: boolean;
+  binaryPath?: string;
+  configDir?: string;
+  skillScanStatus: "ok" | "not_found" | "empty" | "error" | string;
+  mcpScanStatus: "ok" | "not_found" | "empty" | "error" | string;
+  skillCount: number;
+  mcpCount: number;
+  pluginCount: number;
+  lastScannedAt: number;
+  notes?: string;
+};
+
+export type DiscoveredSkillRecord = {
+  id: string;
+  name: string;
+  normalizedName: string;
+  description: string;
+  source: CapabilitySourceId | string;
+  sourceLabel: string;
+  readOnly: boolean;
+  version: string;
+  contentHash: string;
+  filePath: string;
+  canonicalPath: string;
+  content: string;
+  truncated: boolean;
+  updatedAt: number;
+  tags: string[];
+};
+
+export type McpDeclaredItem = {
+  name: string;
+  description: string;
+  uri?: string;
+  inputSchema?: Record<string, unknown>;
+};
+
+export type DiscoveredMcpRecord = {
+  id: string;
+  name: string;
+  source: CapabilitySourceId | string;
+  sourceLabel: string;
+  readOnly: boolean;
+  scope: "qioqio" | "global" | "project" | string;
+  projectPath?: string;
+  configPath: string;
+  transport: "stdio" | "sse" | "streamable_http" | string;
+  commandOrUrl: string;
+  args: string[];
+  envKeys: string[];
+  connectionStatus: "config_only" | "external_readonly" | string;
+  configEnabled: boolean;
+  declaredTools: McpDeclaredItem[];
+  declaredResources: McpDeclaredItem[];
+  declaredPrompts: McpDeclaredItem[];
+};
+
+export type DiscoveredToolRecord = {
+  id: string;
+  name: string;
+  description: string;
+  origin: "native" | "plugin" | "mcp" | "external" | string;
+  source: string;
+  sourceLabel: string;
+  executionSource: string;
+  runtimeStatus: "gateway_builtin" | "declarative_plugin" | "metadata_only" | string;
+  parentMcpId?: string;
+  parentPluginId?: string;
+  readOnly: boolean;
+  schema: Record<string, unknown>;
+};
+
+export type DuplicateGroup = {
+  normalizedName: string;
+  contentHash: string;
+  canonicalSkillId: string;
+  skillIds: string[];
+  sources: string[];
+  filePaths: string[];
+};
+
+export type ConflictVariant = {
+  skillId: string;
+  source: string;
+  sourceLabel: string;
+  version: string;
+  contentHash: string;
+  filePath: string;
+  content: string;
+  readOnly: boolean;
+};
+
+export type ConflictGroup = {
+  conflictKey: string;
+  name: string;
+  variants: ConflictVariant[];
+};
+
+export type SimilarCandidate = {
+  id: string;
+  skillAId: string;
+  skillAName: string;
+  skillASource: string;
+  skillBId: string;
+  skillBName: string;
+  skillBSource: string;
+  similarity: number;
+};
+
+export type GlobalCapabilityPolicy = {
+  skillsEnabled: boolean;
+  toolsEnabled: boolean;
+  mcpEnabled: boolean;
+  externalDiscoveryEnabled: boolean;
+  defaultSkillPolicy: PolicyDecisionMode | string;
+  defaultToolPolicy: PolicyDecisionMode | string;
+  defaultMcpPolicy: PolicyDecisionMode | string;
+};
+
+export type WebsiteCapabilityPolicy = {
+  id: string;
+  domain: string;
+  skillPolicy: PolicyDecisionMode | string;
+  toolPolicy: PolicyDecisionMode | string;
+  mcpPolicy: PolicyDecisionMode | string;
+  enabled: boolean;
+  note?: string;
+};
+
+export type AgentClientCapabilityPolicy = {
+  agentId: string;
+  agentName: string;
+  skillPolicy: PolicyDecisionMode | string;
+  toolPolicy: PolicyDecisionMode | string;
+  mcpPolicy: PolicyDecisionMode | string;
+  allowedSources: string[];
+  enabled: boolean;
+};
+
+export type McpServerCapabilityPolicy = {
+  serverId: string;
+  serverName: string;
+  mode: PolicyDecisionMode | string;
+  readOnlyConfig: boolean;
+};
+
+export type McpToolCapabilityPolicy = {
+  toolId: string;
+  serverId: string;
+  toolName: string;
+  mode: PolicyDecisionMode | string;
+};
+
+export type CapabilityPolicies = {
+  global: GlobalCapabilityPolicy;
+  websites: WebsiteCapabilityPolicy[];
+  agentClients: AgentClientCapabilityPolicy[];
+  mcpServers: McpServerCapabilityPolicy[];
+  mcpTools: McpToolCapabilityPolicy[];
+};
+
+export type ConflictResolutionStrategy = "canonical" | "keep_multiple" | "dismissed";
+
+export type ConflictResolutionRecord = {
+  conflictKey: string;
+  strategy: ConflictResolutionStrategy | string;
+  canonicalSkillId?: string;
+  note?: string;
+  resolvedAt: number;
+};
+
+export type CapabilityActivityKind =
+  | "discovery"
+  | "update"
+  | "toggle"
+  | "mcp_status"
+  | "dedup"
+  | "conflict"
+  | "tool_call"
+  | "policy"
+  | "error";
+
+export type CapabilityActivityEvent = {
+  id: string;
+  at: number;
+  kind: CapabilityActivityKind | string;
+  title: string;
+  detail?: string;
+  source?: string;
+  level: "info" | "ok" | "warn" | "error" | string;
+};
+
+export type CapabilityGovernanceState = {
+  version: number;
+  skillEnabled: Record<string, boolean>;
+  toolEnabled: Record<string, boolean>;
+  mcpServerEnabled: Record<string, boolean>;
+  mcpToolEnabled: Record<string, boolean>;
+  policies: CapabilityPolicies;
+  resolutions: ConflictResolutionRecord[];
+  dismissedSimilarIds: string[];
+  activity: CapabilityActivityEvent[];
+};
+
+export type CapabilitySnapshot = {
+  lastScannedAt: number;
+  sources: AgentSourceRecord[];
+  skills: DiscoveredSkillRecord[];
+  mcpServers: DiscoveredMcpRecord[];
+  tools: DiscoveredToolRecord[];
+  exactDuplicates: DuplicateGroup[];
+  conflicts: ConflictGroup[];
+  similarCandidates: SimilarCandidate[];
+  governance: CapabilityGovernanceState;
+};
+
+export type CapabilityDataSource = "none" | "daemon" | "mock_fallback" | "demo";

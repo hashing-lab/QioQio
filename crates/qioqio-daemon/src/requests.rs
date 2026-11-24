@@ -296,10 +296,7 @@ impl RequestStore {
 
     /// 按 Stage 09 扩展过滤/排序分页查询请求元数据；返回 `(page_items, next_since_id, total_matched)`。
     #[must_use]
-    pub fn query_filtered(
-        &self,
-        filter: &RequestFilter,
-    ) -> (Vec<RequestLog>, Option<String>, u64) {
+    pub fn query_filtered(&self, filter: &RequestFilter) -> (Vec<RequestLog>, Option<String>, u64) {
         let take = usize::try_from(filter.limit.max(1)).unwrap_or(50).min(500);
         let needle = filter
             .q
@@ -316,7 +313,9 @@ impl RequestStore {
 
         let total_matched = matched.len() as u64;
         match sort_key {
-            "ts_asc" => matched.sort_by(|(sa, a), (sb, b)| a.ts.cmp(&b.ts).then_with(|| sa.cmp(sb))),
+            "ts_asc" => {
+                matched.sort_by(|(sa, a), (sb, b)| a.ts.cmp(&b.ts).then_with(|| sa.cmp(sb)))
+            }
             "latency_desc" => matched.sort_by(|(sa, a), (sb, b)| {
                 b.latency
                     .unwrap_or(-1.0)
@@ -662,7 +661,10 @@ impl RequestStore {
             if !log.provider.is_empty() {
                 acc.providers.insert(log.provider.clone());
             }
-            if let Some(m) = log.actual_model.as_deref().or(log.original_model.as_deref())
+            if let Some(m) = log
+                .actual_model
+                .as_deref()
+                .or(log.original_model.as_deref())
                 && !m.is_empty()
             {
                 acc.models.insert(m.to_string());
@@ -790,7 +792,10 @@ impl RequestStore {
             if !log.provider.is_empty() {
                 providers.insert(log.provider.clone());
             }
-            if let Some(m) = log.actual_model.as_deref().or(log.original_model.as_deref())
+            if let Some(m) = log
+                .actual_model
+                .as_deref()
+                .or(log.original_model.as_deref())
                 && !m.is_empty()
             {
                 model_names.insert(m.to_string());
@@ -1076,7 +1081,10 @@ fn effective_protocol(log: &RequestLog) -> &str {
     if log.status == RequestStatus::Tunnel {
         return "tunnel";
     }
-    if log.method.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("GET"))
+    if log
+        .method
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("GET"))
         && log.path.contains("realtime")
     {
         return "ws";
@@ -1433,7 +1441,10 @@ impl FlowSink for FlowBridge {
         if let Some(ref agent_id) = matched_agent_id
             && let Some(obj) = summary.as_object_mut()
         {
-            obj.insert("agentId".to_string(), serde_json::Value::String(agent_id.clone()));
+            obj.insert(
+                "agentId".to_string(),
+                serde_json::Value::String(agent_id.clone()),
+            );
         }
         self.bus.publish(
             "request.completed",
@@ -1515,7 +1526,10 @@ pub fn flow_to_request_log_with_attribution(
     let (session_id, session_source) = if record.session_id.is_empty() {
         (None, None)
     } else {
-        (Some(record.session_id.clone()), Some("launch_session".to_string()))
+        (
+            Some(record.session_id.clone()),
+            Some("launch_session".to_string()),
+        )
     };
     let events = build_flow_events(record, is_tunnel, &protocol);
 
@@ -1654,7 +1668,11 @@ pub fn flow_to_request_log_with_attribution(
         upstream_path: record.upstream_path.clone(),
         upstream_epoch: record.upstream_epoch,
         protocol: Some(protocol),
-        streaming: if is_tunnel { None } else { Some(record.streaming) },
+        streaming: if is_tunnel {
+            None
+        } else {
+            Some(record.streaming)
+        },
         error_category,
         cost_estimate: None,
         session_id,
@@ -2379,7 +2397,12 @@ mod tests {
         r_priced.session_id = "launch-sess-42".into();
         r_priced.provider = "anthropic".into();
         r_priced.actual_model = "claude-sonnet-4".into();
-        r_priced.usage = Some(Usage::counts(1_000_000, 100_000, 200_000, UsageQuality::Upstream));
+        r_priced.usage = Some(Usage::counts(
+            1_000_000,
+            100_000,
+            200_000,
+            UsageQuality::Upstream,
+        ));
         bridge.record(r_priced);
 
         // 2. 缺失价格表（openrouter 未设价格；session 为空应标为 local_inferred）
@@ -2410,10 +2433,18 @@ mod tests {
         assert_eq!(cov.priced_requests, 1);
         assert_eq!(cov.unpriced_requests, 1);
 
-        let ant = report.buckets.iter().find(|b| b.key == "anthropic").unwrap();
+        let ant = report
+            .buckets
+            .iter()
+            .find(|b| b.key == "anthropic")
+            .unwrap();
         // (800_000 * 3 + 200_000 * 0.3 + 100_000 * 15) / 1e6 = 2.4 + 0.06 + 1.5 = 3.96
         assert!((ant.cost_estimate.unwrap() - 3.96).abs() < 1e-6);
-        let or_b = report.buckets.iter().find(|b| b.key == "openrouter").unwrap();
+        let or_b = report
+            .buckets
+            .iter()
+            .find(|b| b.key == "openrouter")
+            .unwrap();
         assert!(
             or_b.cost_estimate.is_none(),
             "missing price must stay None -> Unknown"
@@ -2434,7 +2465,9 @@ mod tests {
             .unwrap();
         assert!(inferred_sess.cost_estimate.is_none());
 
-        let detail = store.get_session(&inferred_sess.session_id, &models).unwrap();
+        let detail = store
+            .get_session(&inferred_sess.session_id, &models)
+            .unwrap();
         assert_eq!(detail.requests.len(), 1);
         assert!(detail.requests[0].request_body.is_none());
     }

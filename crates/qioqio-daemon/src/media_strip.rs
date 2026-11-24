@@ -211,7 +211,11 @@ fn try_strip_data_uri(s: &str, state: &mut StripState<'_>) -> Option<String> {
             .unwrap_or("application/octet-stream")
             .to_string()
     } else {
-        meta.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+        meta.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
     };
     Some(state.record_media(mime, raw))
 }
@@ -304,7 +308,8 @@ fn detect_mime_from_magic(raw: &[u8]) -> Option<&'static str> {
         Some("application/zip")
     } else if raw.starts_with(b"\x1f\x8b") {
         Some("application/gzip")
-    } else if raw.starts_with(b"ID3") || (raw.len() >= 2 && raw[0] == 0xff && (raw[1] & 0xe0) == 0xe0)
+    } else if raw.starts_with(b"ID3")
+        || (raw.len() >= 2 && raw[0] == 0xff && (raw[1] & 0xe0) == 0xe0)
     {
         Some("audio/mpeg")
     } else if raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WAVE" {

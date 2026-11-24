@@ -47,7 +47,14 @@ export function IncidentBanner() {
             <RotateCcw className="size-3" /> 立即恢复原始代理
           </Button>
         )}
-        <Button size="xs" variant="ghost" onClick={() => s.setPage("diagnostics")}>
+        <Button
+          size="xs"
+          variant="ghost"
+          onClick={() => {
+            s.setNetworkTab("diagnostics");
+            s.setPage("diagnostics");
+          }}
+        >
           网络诊断
         </Button>
       </>
@@ -61,7 +68,14 @@ export function IncidentBanner() {
     );
     actions = (
       <>
-        <Button size="xs" variant="ghost" onClick={() => s.setPage("diagnostics")}>
+        <Button
+          size="xs"
+          variant="ghost"
+          onClick={() => {
+            s.setNetworkTab("overview");
+            s.setPage("diagnostics");
+          }}
+        >
           查看差异
         </Button>
         <Button size="xs" onClick={() => s.resolveConflict("retake")}>
@@ -81,10 +95,24 @@ export function IncidentBanner() {
     );
     actions = (
       <>
-        <Button size="xs" variant="ghost" onClick={() => s.setPage("providers")}>
+        <Button
+          size="xs"
+          variant="ghost"
+          onClick={() => {
+            s.setFocusProvider(down[0]?.id ?? null);
+            s.setProvidersTab("providers");
+            s.setPage("providers");
+          }}
+        >
           查看 Provider
         </Button>
-        <Button size="xs" onClick={() => s.setPage("diagnostics")}>
+        <Button
+          size="xs"
+          onClick={() => {
+            s.setNetworkTab("diagnostics");
+            s.setPage("diagnostics");
+          }}
+        >
           网络诊断
         </Button>
       </>
@@ -101,7 +129,14 @@ export function IncidentBanner() {
         </span>
       );
       actions = (
-        <Button size="xs" variant="ghost" onClick={() => s.setPage("diagnostics")}>
+        <Button
+          size="xs"
+          variant="ghost"
+          onClick={() => {
+            s.setNetworkTab("diagnostics");
+            s.setPage("diagnostics");
+          }}
+        >
           网络诊断
         </Button>
       );

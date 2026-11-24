@@ -89,9 +89,9 @@ function MenuBarExtra() {
           <div className="text-[11px] text-fg-3">qioqiod · HTTP 127.0.0.1:{s.settings.ports.frontend} · Gateway 127.0.0.1:{s.settings.ports.gateway}</div>
         </div>
         <Switch
-          checked={s.gateway.status !== "stopped"}
+          checked={s.proxy.status === "active" || s.proxy.status === "conflict"}
           onChange={(v) => s.setTakeover(v)}
-          disabled={s.gateway.status === "starting"}
+          disabled={s.gateway.status === "starting" || s.connection !== "open"}
           label="接管"
         />
       </div>

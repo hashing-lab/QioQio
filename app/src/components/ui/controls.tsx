@@ -4,6 +4,7 @@ import { Select as BSelect } from "@base-ui/react/select";
 import { Tooltip as BTooltip } from "@base-ui/react/tooltip";
 import { Popover as BPopover } from "@base-ui/react/popover";
 import { Check, ChevronsUpDown } from "lucide-react";
+import { inferOptionSemanticTone, type OptionSemanticTone } from "@/core/selectOptions";
 import { cn } from "@/lib/cn";
 
 export function Switch({
@@ -53,6 +54,19 @@ export type Opt = {
 };
 export type OptGroup = { label: string; options: Opt[] };
 
+const OPTION_TONE_DOT: Record<Exclude<OptionSemanticTone, null>, string> = {
+  success: "bg-ok",
+  warning: "bg-warn",
+  error: "bg-err",
+  muted: "bg-fg-3",
+};
+
+function resolveOptionTone(opt?: Opt): OptionSemanticTone {
+  if (!opt) return null;
+  const text = typeof opt.label === "string" ? opt.label : (opt.text ?? opt.value);
+  return inferOptionSemanticTone(opt.value, text);
+}
+
 export function Select({
   value,
   onChange,
@@ -76,20 +90,33 @@ export function Select({
 }) {
   const flat = groups ? groups.flatMap((g) => g.options) : (options ?? []);
   const items = Object.fromEntries(flat.map((o) => [o.value, o.label]));
-  const renderOpt = (o: Opt) => (
-    <BSelect.Item
-      key={o.value}
-      value={o.value}
-      disabled={o.disabled}
-      className="grid cursor-default grid-cols-[14px_1fr_auto] items-center gap-2 rounded-[5px] py-[5px] pr-3 pl-2 text-[13px] outline-none select-none data-disabled:opacity-40 data-highlighted:bg-accent data-highlighted:text-white"
-    >
-      <BSelect.ItemIndicator className="col-start-1">
-        <Check className="size-3.5" strokeWidth={2.5} />
-      </BSelect.ItemIndicator>
-      <BSelect.ItemText className="col-start-2 truncate">{o.label}</BSelect.ItemText>
-      {o.hint && <span className="col-start-3 text-[11px] opacity-60">{o.hint}</span>}
-    </BSelect.Item>
-  );
+  const selectedOpt = flat.find((o) => o.value === value);
+  const selectedTone = resolveOptionTone(selectedOpt);
+  const renderOpt = (o: Opt) => {
+    const tone = resolveOptionTone(o);
+    return (
+      <BSelect.Item
+        key={o.value}
+        value={o.value}
+        disabled={o.disabled}
+        className="grid cursor-default grid-cols-[14px_1fr_auto] items-center gap-2 rounded-[5px] py-[5px] pr-3 pl-2 text-[13px] outline-none select-none data-disabled:opacity-40 data-highlighted:bg-accent data-highlighted:text-white"
+      >
+        <BSelect.ItemIndicator className="col-start-1">
+          <Check className="size-3.5" strokeWidth={2.5} />
+        </BSelect.ItemIndicator>
+        <span className="col-start-2 flex min-w-0 items-center gap-1.5">
+          {tone && (
+            <span
+              className={cn("size-1.5 shrink-0 rounded-full", OPTION_TONE_DOT[tone])}
+              aria-hidden="true"
+            />
+          )}
+          <BSelect.ItemText className="truncate">{o.label}</BSelect.ItemText>
+        </span>
+        {o.hint && <span className="col-start-3 text-[11px] opacity-60">{o.hint}</span>}
+      </BSelect.Item>
+    );
+  };
   return (
     <BSelect.Root
       value={value}
@@ -105,8 +132,16 @@ export function Select({
           className,
         )}
       >
-        <BSelect.Value className="truncate data-placeholder:text-fg-3" placeholder={placeholder} />
-        <BSelect.Icon className="flex h-[18px] w-4 items-center justify-center rounded-[4px] bg-accent text-white">
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+          {selectedTone && (
+            <span
+              className={cn("size-1.5 shrink-0 rounded-full", OPTION_TONE_DOT[selectedTone])}
+              aria-hidden="true"
+            />
+          )}
+          <BSelect.Value className="truncate data-placeholder:text-fg-3" placeholder={placeholder} />
+        </span>
+        <BSelect.Icon className="flex h-[18px] w-4 shrink-0 items-center justify-center rounded-[4px] bg-accent text-white">
           <ChevronsUpDown className="size-3" strokeWidth={2.5} />
         </BSelect.Icon>
       </BSelect.Trigger>

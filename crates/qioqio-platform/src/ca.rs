@@ -436,4 +436,27 @@ mod tests {
             "presence must not fake trust: {state:?}"
         );
     }
+
+    #[test]
+    #[ignore = "runs read-only macOS /usr/bin/security find-certificate probe"]
+    fn manual_isolated_ca_probe() {
+        let probe = SecurityCliCaProbe::new();
+        let fresh_untrusted = CaIdentity {
+            label: format!("QioQio.Stage11ProbeCA.{}", std::process::id()),
+            cert_path: PathBuf::from("/tmp/nonexistent-ca.crt"),
+        };
+        let fresh_present = probe.cert_present(&fresh_untrusted).expect("cert_present");
+        let fresh_trust = probe.trust_state(&fresh_untrusted).expect("trust_state");
+        assert!(!fresh_present, "uninstalled probe CA must report absent");
+        assert!(matches!(fresh_trust, TrustState::Unknown(_)));
+
+        let default_ca = CaIdentity {
+            label: "QioQio Local CA".to_string(),
+            cert_path: PathBuf::from("/tmp/qioqio-ca.crt"),
+        };
+        let default_present = probe.cert_present(&default_ca);
+        println!(
+            "STAGE11_CA_PROBE fresh_present={fresh_present} fresh_trust={fresh_trust:?} host_default_ca_present={default_present:?}"
+        );
+    }
 }

@@ -1,6 +1,6 @@
 import * as React from "react";
 import { Dialog } from "@base-ui/react/dialog";
-import { CornerDownLeft, RotateCcw, Search, Stethoscope, Power } from "lucide-react";
+import { Blocks, CornerDownLeft, GitBranch, Network, RefreshCw, RotateCcw, Search, Stethoscope, Power } from "lucide-react";
 import { useQio } from "@/store/useQio";
 import { windowRef } from "@/components/ui/window-ref";
 import { AgentIcon } from "@/components/agents/AgentIcon";
@@ -51,11 +51,82 @@ export function CommandPalette() {
       run: () => s.setPage(n.page),
     })),
     {
+      id: "sub-cap-skills",
+      group: "子视图",
+      label: "能力中心 → Skills",
+      icon: <Blocks className="size-4 text-fg-2" />,
+      run: () => {
+        s.setCapabilitiesTab("skills");
+        s.setPage("capabilities");
+      },
+    },
+    {
+      id: "sub-cap-mcp",
+      group: "子视图",
+      label: "能力中心 → MCP Servers",
+      icon: <Blocks className="size-4 text-fg-2" />,
+      run: () => {
+        s.setCapabilitiesTab("mcp");
+        s.setPage("capabilities");
+      },
+    },
+    {
+      id: "sub-cap-conflicts",
+      group: "子视图",
+      label: "能力中心 → 去重与冲突",
+      icon: <Blocks className="size-4 text-fg-2" />,
+      run: () => {
+        s.setCapabilitiesTab("conflicts");
+        s.setPage("capabilities");
+      },
+    },
+    {
+      id: "sub-cap-policies",
+      group: "子视图",
+      label: "能力中心 → 使用策略",
+      icon: <Blocks className="size-4 text-fg-2" />,
+      run: () => {
+        s.setCapabilitiesTab("policies");
+        s.setPage("capabilities");
+      },
+    },
+    {
+      id: "sub-route-ext",
+      group: "子视图",
+      label: "路由规则 → 扩展 Middleware / Hooks",
+      icon: <GitBranch className="size-4 text-fg-2" />,
+      run: () => {
+        s.setRoutingTab("extensions");
+        s.setPage("routing");
+      },
+    },
+    {
+      id: "sub-diag-cfg",
+      group: "子视图",
+      label: "网络与接入 → 接入模式与端口配置",
+      icon: <Network className="size-4 text-fg-2" />,
+      run: () => {
+        s.setNetworkTab("config");
+        s.setPage("diagnostics");
+      },
+    },
+    {
+      id: "c-scan-cap",
+      group: "操作",
+      label: "重新扫描本机 Agent 与能力",
+      icon: <RefreshCw className="size-4 text-fg-2" />,
+      run: () => {
+        void s.scanCapabilities();
+      },
+    },
+    {
       id: "c-take",
       group: "操作",
-      label: s.gateway.status === "stopped" ? "启用接管" : "停止接管",
+      label:
+        s.proxy.status === "active" || s.proxy.status === "conflict" ? "停止接管" : "启用接管",
       icon: <Power className="size-4 text-fg-2" />,
-      run: () => s.setTakeover(s.gateway.status === "stopped"),
+      run: () =>
+        s.setTakeover(!(s.proxy.status === "active" || s.proxy.status === "conflict")),
     },
     {
       id: "c-restore",

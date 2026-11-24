@@ -24,7 +24,7 @@ use qioqio_capture::quic_initial::{
 use qioqio_contract::{
     QuicCaptureCapability, QuicInspectResponse, QuicObservationRecord, QuicRuntimeSnapshot,
 };
-use tokio::{net::UdpSocket, task::JoinHandle};
+use tokio::{net::UdpSocket, sync::watch, task::JoinHandle};
 
 const MAX_OBSERVATIONS: usize = 128;
 const MAX_UDP_SESSIONS: usize = 256;
@@ -56,6 +56,8 @@ struct ObserverState {
 pub struct QuicObserverRegistry {
     packets_forwarded: AtomicU64,
     packets_captured: AtomicU64,
+    non_quic_packets: AtomicU64,
+    upstream_send_errors: AtomicU64,
     parse_failures: AtomicU64,
     unsupported_versions: AtomicU64,
     insufficient_key_material: AtomicU64,
@@ -88,12 +90,7 @@ impl QuicObserverRegistry {
     #[must_use]
     pub fn inspect_samples(&self, datagrams: &[&[u8]]) -> QuicInspectResponse {
         let outcome = inspect_quic_datagrams(datagrams, now_unix_ms());
-        self.record_outcome(
-            None,
-            None,
-            &outcome,
-            false,
-        );
+        self.record_outcome(None, None, &outcome, false);
         QuicInspectResponse {
             fingerprint_status: outcome.fingerprint_status,
             mitm_status: outcome.mitm_status,
@@ -114,6 +111,29 @@ impl QuicObserverRegistry {
     ) -> QuicInspectionOutcome {
         self.packets_forwarded.fetch_add(1, Ordering::Relaxed);
         let probe = inspect_packet_header(datagram);
+        if !probe.is_long_header && !probe.is_quic_protected_non_initial {
+            self.non_quic_packets.fetch_add(1, Ordering::Relaxed);
+            return QuicInspectionOutcome {
+                fingerprint_status: "non_quic_passthrough".to_string(),
+                mitm_status: "passthrough_only".to_string(),
+                quic_version: None,
+                quic_version_raw: None,
+                ingress_tls: qioqio_contract::IngressTlsInfo {
+                    ja3: None,
+                    ja3_raw: None,
+                    ja4: None,
+                    tls_version: None,
+                    alpn: None,
+                    sni_present: None,
+                    transport: Some("udp".to_string()),
+                    capture_status: "not_tls".to_string(),
+                    capture_point: "quic_initial".to_string(),
+                    observed_at: Some(now_unix_ms()),
+                    parser_version: None,
+                },
+                detail: None,
+            };
+        }
         let feed = assembler.feed_datagram(datagram, now_unix_ms());
         let outcome = classify_feed_outcome(&feed, &probe, now_unix_ms());
         let should_push_record = !matches!(feed, QuicFeedOutcome::NeedMoreData)
@@ -126,6 +146,14 @@ impl QuicObserverRegistry {
             should_push_record,
         );
         outcome
+    }
+
+    pub fn record_non_quic_packet(&self) {
+        self.non_quic_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_upstream_send_error(&self) {
+        self.upstream_send_errors.fetch_add(1, Ordering::Relaxed);
     }
 
     fn record_outcome(
@@ -192,6 +220,8 @@ impl QuicObserverRegistry {
             capability,
             packets_forwarded: self.packets_forwarded.load(Ordering::Relaxed),
             packets_captured: self.packets_captured.load(Ordering::Relaxed),
+            non_quic_packets: self.non_quic_packets.load(Ordering::Relaxed),
+            upstream_send_errors: self.upstream_send_errors.load(Ordering::Relaxed),
             parse_failures: self.parse_failures.load(Ordering::Relaxed),
             unsupported_versions: self.unsupported_versions.load(Ordering::Relaxed),
             insufficient_key_material: self.insufficient_key_material.load(Ordering::Relaxed),
@@ -203,7 +233,9 @@ impl QuicObserverRegistry {
 /// 活跃 UDP/QUIC 安全透传中继句柄。
 pub struct QuicPassthroughHandle {
     local_addr: SocketAddr,
+    upstream_addr: SocketAddr,
     registry: Arc<QuicObserverRegistry>,
+    shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
@@ -213,15 +245,35 @@ impl QuicPassthroughHandle {
         self.local_addr
     }
 
+    #[must_use]
+    pub fn upstream_addr(&self) -> SocketAddr {
+        self.upstream_addr
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> QuicRuntimeSnapshot {
+        self.registry.snapshot()
+    }
+
     pub fn shutdown(self) {
         self.registry.set_listen_addr(None);
+        let _ = self.shutdown_tx.send(true);
         self.task.abort();
+    }
+
+    /// 优雅通知中继主循环与全部 peer reply 任务退出并等待任务清理完毕。
+    pub async fn stop_and_wait(mut self) {
+        self.registry.set_listen_addr(None);
+        let _ = self.shutdown_tx.send(true);
+        let task = std::mem::replace(&mut self.task, tokio::spawn(async {}));
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     }
 }
 
 impl Drop for QuicPassthroughHandle {
     fn drop(&mut self) {
         self.registry.set_listen_addr(None);
+        let _ = self.shutdown_tx.send(true);
         self.task.abort();
     }
 }
@@ -256,14 +308,22 @@ impl QuicPassthroughRelay {
         let front_socket = Arc::new(UdpSocket::bind(bind_addr).await?);
         let local_addr = front_socket.local_addr()?;
         registry.set_listen_addr(Some(local_addr.to_string()));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let reg = Arc::clone(&registry);
+        let task_shutdown_tx = shutdown_tx.clone();
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; 64 * 1024];
             let mut sessions: HashMap<SocketAddr, PeerSession> = HashMap::new();
             let mut cleanup_tick = tokio::time::interval(Duration::from_secs(15));
             loop {
                 tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            sessions.clear();
+                            break;
+                        }
+                    }
                     recv = front_socket.recv_from(&mut buf) => {
                         let Ok((len, peer)) = recv else {
                             break;
@@ -284,19 +344,34 @@ impl QuicPassthroughRelay {
                                 "0.0.0.0:0"
                             };
                             let Ok(up_sock) = UdpSocket::bind(bind_ip).await else {
+                                reg.record_upstream_send_error();
                                 continue;
                             };
                             if up_sock.connect(upstream_addr).await.is_err() {
+                                reg.record_upstream_send_error();
                                 continue;
                             }
                             let up_sock = Arc::new(up_sock);
                             let up_recv = Arc::clone(&up_sock);
                             let front_reply = Arc::clone(&front_socket);
+                            let mut peer_shutdown = task_shutdown_tx.subscribe();
                             let reply_task = tokio::spawn(async move {
                                 let mut rbuf = vec![0u8; 64 * 1024];
-                                while let Ok(n) = up_recv.recv(&mut rbuf).await {
-                                    if front_reply.send_to(&rbuf[..n], peer).await.is_err() {
-                                        break;
+                                loop {
+                                    tokio::select! {
+                                        _ = peer_shutdown.changed() => {
+                                            if *peer_shutdown.borrow() {
+                                                break;
+                                            }
+                                        }
+                                        res = up_recv.recv(&mut rbuf) => {
+                                            let Ok(n) = res else {
+                                                break;
+                                            };
+                                            if front_reply.send_to(&rbuf[..n], peer).await.is_err() {
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
                             });
@@ -325,8 +400,14 @@ impl QuicPassthroughRelay {
                                 }
                             } else {
                                 reg.packets_forwarded.fetch_add(1, Ordering::Relaxed);
+                                let probe = inspect_packet_header(payload);
+                                if !probe.is_long_header && !probe.is_quic_protected_non_initial {
+                                    reg.record_non_quic_packet();
+                                }
                             }
-                            let _ = session.upstream_socket.send(payload).await;
+                            if session.upstream_socket.send(payload).await.is_err() {
+                                reg.record_upstream_send_error();
+                            }
                         }
                     }
                     _ = cleanup_tick.tick() => {
@@ -339,7 +420,9 @@ impl QuicPassthroughRelay {
 
         Ok(QuicPassthroughHandle {
             local_addr,
+            upstream_addr,
             registry,
+            shutdown_tx,
             task,
         })
     }

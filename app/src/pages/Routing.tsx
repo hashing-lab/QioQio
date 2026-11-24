@@ -6,6 +6,7 @@ import {
   GripVertical,
   Layers,
   MoreHorizontal,
+  Pencil,
   Plus,
   Route as RouteIcon,
   ShieldAlert,
@@ -55,7 +56,7 @@ import { Button } from "@/components/ui/button";
 import { Chip, Input, Segmented, Select, Spinner, Switch, Tip } from "@/components/ui/controls";
 import { DropdownMenu } from "@/components/ui/menu";
 import { Drawer, DialogClose, DialogTitle, Sheet } from "@/components/ui/dialog";
-import { EmptyState, SectionCard } from "@/components/ui/Primitives";
+import { EmptyState, SearchInput, SectionCard } from "@/components/ui/Primitives";
 import { AgentIcon } from "@/components/agents/AgentIcon";
 import { StrategyPicker, modelGroups } from "@/components/agents/StrategyPicker";
 
@@ -76,12 +77,30 @@ const ROUTING_STRATEGIES: { value: RoutingStrategy; label: string; desc: string 
 
 export function Routing() {
   const s = useQio();
-  const [tab, setTab] = React.useState<"rules" | "groups" | "intent" | "explain" | "extensions">("rules");
+  const tab = s.routingTab;
+  const setTab = s.setRoutingTab;
   const [editing, setEditing] = React.useState<Rule | null>(null);
   const [dragId, setDragId] = React.useState<string | null>(null);
   const [overIdx, setOverIdx] = React.useState<number | null>(null);
+  const [ruleSearch, setRuleSearch] = React.useState("");
+  const [ruleActionFilter, setRuleActionFilter] = React.useState<
+    "all" | "route" | "keep" | "passthrough" | "bypass"
+  >("all");
   const rules = s.rules.filter((r) => r.origin !== "default");
   const def = defaultRule(s.rules);
+
+  const filteredRules = React.useMemo(() => {
+    const q = ruleSearch.trim().toLowerCase();
+    return rules.filter((r) => {
+      if (ruleActionFilter !== "all" && r.action.kind !== ruleActionFilter) return false;
+      if (!q) return true;
+      const targetStr =
+        r.action.kind === "route" ? `${r.action.model} ${r.action.provider}` : r.action.kind;
+      return `${r.name} ${r.match.app ?? ""} ${r.match.endpoint ?? ""} ${r.match.model ?? ""} ${targetStr}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [rules, ruleSearch, ruleActionFilter]);
 
   React.useEffect(() => {
     if (!s.focusRuleId) return;
@@ -90,7 +109,7 @@ export function Routing() {
     el?.scrollIntoView({ block: "center", behavior: "smooth" });
     const t = window.setTimeout(() => useQio.setState({ focusRuleId: null }), 2600);
     return () => clearTimeout(t);
-  }, [s.focusRuleId]);
+  }, [s.focusRuleId, setTab]);
 
   const newRule = (): Rule => ({
     id: "r-" + Date.now().toString(36),
@@ -123,15 +142,31 @@ export function Routing() {
       </div>
 
       <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-5">
-        <div className="mx-auto flex max-w-[1360px] flex-col gap-4">
+        <div key={tab} className="qio-anim-view mx-auto flex max-w-[1360px] flex-col gap-4">
           {tab === "rules" && (
             <>
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <p className="max-w-[700px] text-[12.5px] leading-relaxed text-fg-2">
-                  规则从上到下依次匹配，支持指向单个 Provider 或{" "}
-                  <span className="font-mono text-[11.5px] text-fg">group:&lt;id&gt;</span>{" "}
-                  路由组；修改仅对新建请求生效，不影响已开始处理的请求。
-                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <SearchInput
+                    value={ruleSearch}
+                    onChange={setRuleSearch}
+                    placeholder="搜索规则名、Agent、模型或 Host"
+                    className="w-[220px]"
+                  />
+                  <Select
+                    ariaLabel="按动作筛选规则"
+                    value={ruleActionFilter}
+                    onChange={(v) => setRuleActionFilter(v as typeof ruleActionFilter)}
+                    options={[
+                      { value: "all", label: `全部动作 · ${rules.length}` },
+                      { value: "route", label: "指定路由 / 路由组" },
+                      { value: "keep", label: "保持原模型" },
+                      { value: "passthrough", label: "透传" },
+                      { value: "bypass", label: "绕过 Gateway" },
+                    ]}
+                    className="w-[155px]"
+                  />
+                </div>
                 <div className="flex items-center gap-2">
                   <Button size="sm" onClick={() => setEditing(def)}>
                     <Sparkles className="size-3" /> Dry-Run 验证
@@ -154,12 +189,12 @@ export function Routing() {
                       <span>启用</span>
                       <span />
                     </div>
-                    {rules.map((r, i) => (
+                    {filteredRules.map((r, i) => (
                       <RuleRow
                         key={r.id}
                         rule={r}
                         index={i}
-                        last={i === rules.length - 1}
+                        last={i === filteredRules.length - 1}
                         focused={s.focusRuleId === r.id}
                         dragging={dragId === r.id}
                         dropTarget={overIdx === i && dragId !== r.id}
@@ -329,7 +364,11 @@ function RuleRow({
             type: "item",
             label: rule.origin === "agent" ? "删除（Agent 改为继承默认）" : "删除规则",
             danger: true,
-            onSelect: () => s.deleteRule(rule.id),
+            onSelect: () => {
+              if (window.confirm(`确认删除规则「${rule.name}」？`)) {
+                s.deleteRule(rule.id);
+              }
+            },
           },
         ]}
         trigger={
@@ -355,20 +394,39 @@ function ActionTag({ action }: { action: RuleAction }) {
         : action.kind === "bypass"
           ? "warn"
           : "neutral";
+  let warnReason: string | null = null;
+  if (action.kind === "route") {
+    if (action.provider.startsWith("group:")) {
+      const gid = action.provider.slice("group:".length);
+      const grp = s.routingGroups.find((g) => g.id === gid);
+      if (!grp) warnReason = `引用路由组 ${gid} 不存在`;
+      else if (!grp.enabled) warnReason = `路由组「${grp.name}」已禁用`;
+    } else {
+      const prov = s.providers.find((p) => p.id === action.provider);
+      const mdl = s.models.find((m) => m.id === action.model);
+      if (!prov) warnReason = `Provider「${action.provider}」不存在`;
+      else if (!prov.enabled) warnReason = `Provider「${prov.name}」已禁用`;
+      else if (prov.health === "down") warnReason = `Provider「${prov.name}」当前离线`;
+      else if (mdl && !mdl.enabled) warnReason = `模型「${mdl.id}」已禁用`;
+    }
+  }
   return (
     <Tip
       content={
-        action.kind === "route" && action.fallbackProvider
-          ? `备用：${s.providers.find((p) => p.id === action.fallbackProvider)?.name}`
-          : actionLabel(action, s.models, s.providers)
+        warnReason
+          ? `⚠ ${warnReason}`
+          : action.kind === "route" && action.fallbackProvider
+            ? `备用：${s.providers.find((p) => p.id === action.fallbackProvider)?.name}`
+            : actionLabel(action, s.models, s.providers)
       }
     >
-      <span>
-        <Chip tone={tone}>
+      <span className="inline-flex items-center gap-1">
+        <Chip tone={warnReason ? "warn" : tone}>
           {action.kind === "route" ? "→ " : ""}
           {actionLabel(action, s.models, s.providers)}
           {action.kind === "route" && action.fallbackProvider ? " ⤳" : ""}
         </Chip>
+        {warnReason && <ShieldAlert className="size-3.5 shrink-0 text-warn" />}
       </span>
     </Tip>
   );
@@ -378,6 +436,8 @@ function DefaultRow({ rule, focused }: { rule: Rule; focused: boolean }) {
   const s = useQio();
   const a = rule.action;
   const kind = a.kind;
+  const firstEnabledModel = s.models.find((m) => m.enabled) ?? s.models[0];
+  const fallbackProvider = firstEnabledModel?.providers[0] ?? s.providers.find((p) => p.enabled)?.id ?? s.providers[0]?.id;
   return (
     <div
       data-rule={rule.id}
@@ -394,16 +454,27 @@ function DefaultRow({ rule, focused }: { rule: Rule; focused: boolean }) {
           ariaLabel="默认策略"
           value={kind}
           onChange={(k) => {
-            if (k === "route")
+            if (k === "route") {
+              const targetModel = s.recentModels[0] ?? firstEnabledModel?.id;
+              const targetProvider =
+                (targetModel && s.models.find((m) => m.id === targetModel)?.providers[0]) ||
+                fallbackProvider;
+              if (!targetModel || !targetProvider) {
+                s.toast({
+                  tone: "warn",
+                  title: "尚未配置可用模型或 Provider",
+                  detail: "请先在「模型供应商」中配置至少一个模型与 Provider",
+                });
+                return;
+              }
               s.setDefaultAction({
                 kind: "route",
-                model: s.recentModels[0] ?? s.models[0]?.id ?? "mock-fast",
-                provider:
-                  s.models.find((m) => m.id === (s.recentModels[0] ?? s.models[0]?.id))?.providers[0] ??
-                  s.providers[0]?.id ??
-                  "mock",
+                model: targetModel,
+                provider: targetProvider,
               });
-            else s.setDefaultAction({ kind: k as "keep" | "passthrough" });
+            } else {
+              s.setDefaultAction({ kind: k as "keep" | "passthrough" });
+            }
           }}
           options={[
             { value: "keep", label: "保持原模型" },
@@ -863,7 +934,11 @@ function RoutingGroupsTab() {
                     size="xs"
                     variant="ghost"
                     className="text-err"
-                    onClick={() => s.deleteRoutingGroup(selected.id)}
+                    onClick={() => {
+                      if (window.confirm(`确认删除路由组「${selected.name}」？`)) {
+                        s.deleteRoutingGroup(selected.id);
+                      }
+                    }}
                   >
                     <Trash2 className="size-3" /> 删除
                   </Button>
@@ -1051,19 +1126,33 @@ function RoutingGroupsTab() {
                           ? s.routingCircuits.find((x) => x.providerId === c.providerId)
                           : undefined;
                         const cLabel = circuitBadgeLabel(cSnap);
+                        const candProv = c.providerId
+                          ? s.providers.find((p) => p.id === c.providerId)
+                          : undefined;
+                        const candModel = c.modelId
+                          ? s.models.find((m) => m.id === c.modelId)
+                          : undefined;
+                        const candWarn = c.providerId && !candProv
+                          ? "Provider 不存在"
+                          : candProv && !candProv.enabled
+                            ? "Provider 已禁用"
+                            : candProv && candProv.health === "down"
+                              ? "Provider 离线"
+                              : candModel && !candModel.enabled
+                                ? "模型已禁用"
+                                : null;
                         return (
                         <div key={c.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
                           <span className="font-mono text-[11px] text-fg-3">#{idx + 1}</span>
-                          <Chip>
-                            {s.providers.find((p) => p.id === c.providerId)?.name ??
-                              c.providerId ??
-                              c.nestedGroupId}
+                          <Chip tone={candWarn ? "warn" : "neutral"}>
+                            {candProv?.name ?? c.providerId ?? c.nestedGroupId}
                           </Chip>
                           {c.modelId && <Chip mono>{c.modelId}</Chip>}
                           {c.subscriptionAccountId && <Chip>Sub: {c.subscriptionAccountId}</Chip>}
                           <Chip>weight {c.weight}</Chip>
                           {c.isFree && <Chip>Free</Chip>}
                           {cLabel && <Chip>{cLabel}</Chip>}
+                          {candWarn && <Chip tone="warn">⚠ {candWarn}</Chip>}
                           <div className="ml-auto flex items-center gap-2">
                             <Switch
                               size="sm"
@@ -1099,20 +1188,56 @@ function RoutingGroupsTab() {
                       ariaLabel="候选 Provider"
                       value={newCandProvider}
                       onChange={setNewCandProvider}
-                      options={s.providers.map((p) => ({ value: p.id, label: p.name }))}
-                      className="w-[160px]"
+                      options={s.providers.map((p) => ({
+                        value: p.id,
+                        label: p.enabled ? p.name : `${p.name} (已禁用)`,
+                      }))}
+                      className="w-[165px]"
                     />
-                    <Input
-                      value={newCandModel}
-                      onChange={(e) => setNewCandModel(e.target.value)}
-                      placeholder="模型 ID（可选）"
-                      className="h-7 w-[150px] font-mono"
+                    <Select
+                      ariaLabel="候选模型"
+                      value={
+                        newCandModel === "" || s.models.some((m) => m.id === newCandModel)
+                          ? newCandModel
+                          : "__custom__"
+                      }
+                      onChange={(v) => setNewCandModel(v === "__custom__" ? "custom-model" : v)}
+                      options={[
+                        { value: "", label: "遵循 Group 默认模型" },
+                        ...s.models
+                          .filter(
+                            (m) => !newCandProvider || m.providers.includes(newCandProvider) || m.providers.length === 0,
+                          )
+                          .map((m) => ({
+                            value: m.id,
+                            label: m.enabled ? m.id : `${m.id} (已禁用)`,
+                          })),
+                        { value: "__custom__", label: "自定义模型 ID…" },
+                      ]}
+                      className="w-[180px]"
                     />
-                    <Input
+                    {newCandModel !== "" && !s.models.some((m) => m.id === newCandModel) && (
+                      <Input
+                        value={newCandModel === "custom-model" ? "" : newCandModel}
+                        onChange={(e) => setNewCandModel(e.target.value || "custom-model")}
+                        placeholder="输入模型 ID"
+                        className="h-7 w-[140px] font-mono"
+                      />
+                    )}
+                    <Select
+                      ariaLabel="关联订阅账号"
                       value={newCandSub}
-                      onChange={(e) => setNewCandSub(e.target.value)}
-                      placeholder="订阅账号 ID（可选）"
-                      className="h-7 w-[140px] font-mono"
+                      onChange={setNewCandSub}
+                      options={[
+                        { value: "", label: "不使用订阅账号" },
+                        ...s.subscriptions
+                          .filter((sub) => !newCandProvider || sub.providerId === newCandProvider)
+                          .map((sub) => ({
+                            value: sub.id,
+                            label: `${sub.label} (${sub.authStatus})`,
+                          })),
+                      ]}
+                      className="w-[170px]"
                     />
                     <Input
                       value={newCandWeight}
@@ -1667,8 +1792,10 @@ const HOOK_EVENTS: GatewayHookEvent[] = [
 
 function ExtensionsTab() {
   const s = useQio();
-  const [creatingMw, setCreatingMw] = React.useState(false);
-  const [creatingHook, setCreatingHook] = React.useState(false);
+  const [mwSheetOpen, setMwSheetOpen] = React.useState(false);
+  const [editingMw, setEditingMw] = React.useState<MiddlewareSpec | null>(null);
+  const [hookSheetOpen, setHookSheetOpen] = React.useState(false);
+  const [editingHook, setEditingHook] = React.useState<GatewayHookSpec | null>(null);
   const [previewInput, setPreviewInput] = React.useState(
     '{\n  "model": "fast",\n  "messages": [{"role":"user","content":"hello"}]\n}',
   );
@@ -1703,7 +1830,14 @@ function ExtensionsTab() {
         title={`Gateway Middleware 管道（v${s.middlewareVersion}）`}
         subtitle="确定性顺序执行；禁用后零解析恢复原路径，受保护凭据头与响应流永不绕过。"
         action={
-          <Button size="sm" variant="primary" onClick={() => setCreatingMw(true)}>
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={() => {
+              setEditingMw(null);
+              setMwSheetOpen(true);
+            }}
+          >
             <Plus className="size-3" /> 添加 Middleware
           </Button>
         }
@@ -1762,8 +1896,23 @@ function ExtensionsTab() {
                 <Button
                   size="xs"
                   variant="ghost"
+                  onClick={() => {
+                    setEditingMw(m);
+                    setMwSheetOpen(true);
+                  }}
+                  aria-label={`编辑 ${m.name}`}
+                >
+                  <Pencil className="size-3" />
+                </Button>
+                <Button
+                  size="xs"
+                  variant="ghost"
                   className="text-err"
-                  onClick={() => s.deleteMiddleware(m.id)}
+                  onClick={() => {
+                    if (window.confirm(`确认删除 Middleware「${m.name}」？`)) {
+                      s.deleteMiddleware(m.id);
+                    }
+                  }}
                 >
                   <Trash2 className="size-3" />
                 </Button>
@@ -1823,7 +1972,14 @@ function ExtensionsTab() {
             <Button size="sm" onClick={() => void s.testHook({ event: "request_received" })}>
               测试触发
             </Button>
-            <Button size="sm" variant="primary" onClick={() => setCreatingHook(true)}>
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => {
+                setEditingHook(null);
+                setHookSheetOpen(true);
+              }}
+            >
               <Plus className="size-3" /> 添加 Hook
             </Button>
           </div>
@@ -1859,8 +2015,23 @@ function ExtensionsTab() {
                     <Button
                       size="xs"
                       variant="ghost"
+                      onClick={() => {
+                        setEditingHook(h);
+                        setHookSheetOpen(true);
+                      }}
+                      aria-label={`编辑 Hook ${h.name}`}
+                    >
+                      <Pencil className="size-3" />
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
                       className="text-err"
-                      onClick={() => s.deleteHook(h.id)}
+                      onClick={() => {
+                        if (window.confirm(`确认删除 Hook「${h.name}」？`)) {
+                          s.deleteHook(h.id);
+                        }
+                      }}
                     >
                       <Trash2 className="size-3" />
                     </Button>
@@ -1890,31 +2061,67 @@ function ExtensionsTab() {
         </div>
       </SectionCard>
 
-      <AddMiddlewareSheet open={creatingMw} onOpenChange={setCreatingMw} />
-      <AddHookSheet open={creatingHook} onOpenChange={setCreatingHook} />
+      <MiddlewareFormSheet
+        open={mwSheetOpen}
+        initial={editingMw}
+        onOpenChange={(v) => {
+          setMwSheetOpen(v);
+          if (!v) setEditingMw(null);
+        }}
+      />
+      <HookFormSheet
+        open={hookSheetOpen}
+        initial={editingHook}
+        onOpenChange={(v) => {
+          setHookSheetOpen(v);
+          if (!v) setEditingHook(null);
+        }}
+      />
     </div>
   );
 }
 
-function AddMiddlewareSheet({
+function MiddlewareFormSheet({
   open,
+  initial,
   onOpenChange,
 }: {
   open: boolean;
+  initial: MiddlewareSpec | null;
   onOpenChange: (v: boolean) => void;
 }) {
   const s = useQio();
+  const isEdit = Boolean(initial);
   const [name, setName] = React.useState("");
   const [kind, setKind] = React.useState<MiddlewareKind>("param_transform");
   const [errorPolicy, setErrorPolicy] = React.useState<MiddlewareErrorPolicy>("fail_open");
   const [timeoutMs, setTimeoutMs] = React.useState("50");
   const [configText, setConfigText] = React.useState(MW_KINDS[0].sampleConfig);
 
+  React.useEffect(() => {
+    if (!open) return;
+    if (initial) {
+      setName(initial.name);
+      setKind(initial.kind);
+      setErrorPolicy(initial.errorPolicy);
+      setTimeoutMs(String(initial.timeoutMs));
+      setConfigText(JSON.stringify(initial.config ?? {}, null, 2));
+    } else {
+      setName("");
+      setKind("param_transform");
+      setErrorPolicy("fail_open");
+      setTimeoutMs("50");
+      setConfigText(MW_KINDS[0].sampleConfig);
+    }
+  }, [open, initial]);
+
   const onKindChange = (v: string) => {
     const k = v as MiddlewareKind;
     setKind(k);
-    const meta = MW_KINDS.find((x) => x.value === k);
-    if (meta) setConfigText(meta.sampleConfig);
+    if (!isEdit) {
+      const meta = MW_KINDS.find((x) => x.value === k);
+      if (meta) setConfigText(meta.sampleConfig);
+    }
   };
 
   const submit = async () => {
@@ -1927,20 +2134,19 @@ function AddMiddlewareSheet({
     }
     const phase: MiddlewarePhase = kind === "response_header_fix" ? "response_headers" : "request";
     const spec: MiddlewareSpec = {
-      id: "mw-" + Date.now().toString(36).slice(-5),
+      id: initial?.id ?? "mw-" + Date.now().toString(36).slice(-5),
       name: name.trim(),
       kind,
       phase,
-      enabled: kind !== "system_prompt_inject",
-      order: (s.middlewares.length + 1) * 10,
+      enabled: initial ? initial.enabled : kind !== "system_prompt_inject",
+      order: initial ? initial.order : (s.middlewares.length + 1) * 10,
       timeoutMs: Math.min(5000, Math.max(5, Number(timeoutMs) || 50)),
       errorPolicy,
-      sideEffects: [],
+      sideEffects: initial?.sideEffects ?? [],
       ioSpec: phase === "response_headers" ? "headers -> headers" : "request -> request",
       config,
     };
     if (await s.upsertMiddleware(spec)) {
-      setName("");
       onOpenChange(false);
     }
   };
@@ -1949,7 +2155,7 @@ function AddMiddlewareSheet({
     <Sheet
       open={open}
       onOpenChange={onOpenChange}
-      title="新增 Gateway Middleware"
+      title={isEdit ? `编辑 Middleware · ${initial?.name}` : "新增 Gateway Middleware"}
       description="System Prompt Inject 默认禁用，需显式开启；禁止触碰认证与传输安全头。"
       footer={
         <>
@@ -1957,7 +2163,7 @@ function AddMiddlewareSheet({
             取消
           </Button>
           <Button size="md" variant="primary" disabled={!name.trim()} onClick={() => void submit()}>
-            保存 Middleware
+            {isEdit ? "保存修改" : "保存 Middleware"}
           </Button>
         </>
       }
@@ -1998,34 +2204,67 @@ function AddMiddlewareSheet({
   );
 }
 
-function AddHookSheet({
+function isLoopbackHttpUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw.trim());
+    return (
+      (u.protocol === "http:" || u.protocol === "https:") &&
+      (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function HookFormSheet({
   open,
+  initial,
   onOpenChange,
 }: {
   open: boolean;
+  initial: GatewayHookSpec | null;
   onOpenChange: (v: boolean) => void;
 }) {
   const s = useQio();
+  const isEdit = Boolean(initial);
   const [name, setName] = React.useState("");
   const [kind, setKind] = React.useState<HookKind>("audit_log");
   const [mode, setMode] = React.useState<HookMode>("async");
   const [event, setEvent] = React.useState<GatewayHookEvent>("request_received");
   const [targetUrl, setTargetUrl] = React.useState("");
 
+  React.useEffect(() => {
+    if (!open) return;
+    if (initial) {
+      setName(initial.name);
+      setKind(initial.kind);
+      setMode(initial.mode);
+      setEvent(initial.events[0] ?? "request_received");
+      setTargetUrl(initial.targetUrl ?? "");
+    } else {
+      setName("");
+      setKind("audit_log");
+      setMode("async");
+      setEvent("request_received");
+      setTargetUrl("");
+    }
+  }, [open, initial]);
+
+  const webhookInvalid = kind === "local_webhook" && !isLoopbackHttpUrl(targetUrl);
+
   const submit = async () => {
+    if (webhookInvalid) return;
     const spec: GatewayHookSpec = {
-      id: "hk-" + Date.now().toString(36).slice(-5),
+      id: initial?.id ?? "hk-" + Date.now().toString(36).slice(-5),
       name: name.trim(),
       kind,
-      enabled: true,
-      events: [event],
+      enabled: initial ? initial.enabled : true,
+      events: initial && initial.events.length > 1 ? initial.events : [event],
       mode,
-      timeoutMs: 100,
+      timeoutMs: initial?.timeoutMs ?? 100,
       targetUrl: kind === "local_webhook" ? targetUrl.trim() : undefined,
     };
     if (await s.upsertHook(spec)) {
-      setName("");
-      setTargetUrl("");
       onOpenChange(false);
     }
   };
@@ -2034,15 +2273,20 @@ function AddHookSheet({
     <Sheet
       open={open}
       onOpenChange={onOpenChange}
-      title="新增 Gateway Hook"
+      title={isEdit ? `编辑 Hook · ${initial?.name}` : "新增 Gateway Hook"}
       description="仅用于观测、统计与本机 loopback 回调；不会阻塞正常流式响应。"
       footer={
         <>
           <Button size="md" onClick={() => onOpenChange(false)}>
             取消
           </Button>
-          <Button size="md" variant="primary" disabled={!name.trim()} onClick={() => void submit()}>
-            保存 Hook
+          <Button
+            size="md"
+            variant="primary"
+            disabled={!name.trim() || webhookInvalid}
+            onClick={() => void submit()}
+          >
+            {isEdit ? "保存修改" : "保存 Hook"}
           </Button>
         </>
       }
@@ -2079,12 +2323,19 @@ function AddHookSheet({
         {kind === "local_webhook" && (
           <>
             <label className="text-right text-fg-2">Loopback URL</label>
-            <Input
-              value={targetUrl}
-              onChange={(e) => setTargetUrl(e.target.value)}
-              placeholder="http://127.0.0.1:9001/hook"
-              className="h-7 font-mono"
-            />
+            <div>
+              <Input
+                value={targetUrl}
+                onChange={(e) => setTargetUrl(e.target.value)}
+                placeholder="http://127.0.0.1:9001/hook"
+                className="h-7 w-full font-mono"
+              />
+              {webhookInvalid && (
+                <p className="mt-0.5 text-[11px] text-err">
+                  仅允许本机 loopback URL（http://127.0.0.1 或 http://localhost）
+                </p>
+              )}
+            </div>
           </>
         )}
       </div>

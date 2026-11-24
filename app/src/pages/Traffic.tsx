@@ -61,7 +61,9 @@ export function Traffic() {
           列表仅显示元数据 · 正文在详情「请求/响应」中按需查看
         </span>
       </div>
-      {tab === "requests" ? <RequestsTab /> : tab === "usage" ? <UsageTab /> : <SessionsTab />}
+      <div key={tab} className="qio-anim-view flex min-h-0 flex-1 flex-col">
+        {tab === "requests" ? <RequestsTab /> : tab === "usage" ? <UsageTab /> : <SessionsTab />}
+      </div>
     </div>
   );
 }
@@ -83,6 +85,7 @@ function RequestsTab() {
   const openRequest = useQio((s) => s.openRequest);
   const drawerReqId = useQio((s) => s.drawerReqId);
   const now = useQio((s) => s.now);
+  const connection = useQio((s) => s.connection);
   const trafficApp = useQio((s) => s.trafficApp);
   const agents = useQio((s) => s.agents);
   const providers = useQio((s) => s.providers);
@@ -178,6 +181,37 @@ function RequestsTab() {
     void load("reset");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [version]);
+  React.useEffect(() => {
+    if (connection === "open") {
+      void load("reset");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connection]);
+
+  const hasFilters =
+    q !== "" ||
+    timeRange !== "all" ||
+    app !== "all" ||
+    model !== "all" ||
+    provider !== "all" ||
+    protocolFilter !== "all" ||
+    status !== "all" ||
+    rewrittenOnly ||
+    showNonModel;
+
+  const resetFilters = () => {
+    setQ("");
+    setQueryQ("");
+    setTimeRange("all");
+    setApp("all");
+    useQio.setState({ trafficApp: null });
+    setModel("all");
+    setProvider("all");
+    setProtocolFilter("all");
+    setStatus("all");
+    setRewrittenOnly(false);
+    setShowNonModel(false);
+  };
 
   const baseRows = React.useMemo(
     () => (showNonModel ? rows : rows.filter(isModelInvocationRequest)),
@@ -398,7 +432,10 @@ function RequestsTab() {
         <Select
           ariaLabel="应用"
           value={app}
-          onChange={setApp}
+          onChange={(v) => {
+            setApp(v);
+            useQio.setState({ trafficApp: v === "all" ? null : v });
+          }}
           options={[
             { value: "all", label: "全部应用" },
             ...appIds.map((id) => ({ value: id, label: agentName(id) })),
@@ -474,6 +511,11 @@ function RequestsTab() {
             {totalMatched != null && totalMatched > data.length ? ` / ${totalMatched}` : ""} 条
             {nextSinceId ? "+" : ""}
           </span>
+          {hasFilters && (
+            <Button size="sm" variant="ghost" onClick={resetFilters}>
+              重置筛选
+            </Button>
+          )}
           <Button size="sm" onClick={exportRedacted} disabled={data.length === 0} title="仅导出脱敏元数据，不含正文或明文凭据">
             <Download className="size-3" /> 导出脱敏日志
           </Button>
@@ -580,13 +622,16 @@ function UsageTab() {
 
   const n = range === "today" ? 12 : range === "7d" ? 7 : 30;
   const spanMs = range === "today" ? 2 * 3_600_000 : 86_400_000;
-  const from = Date.now() - n * spanMs;
+  const usageAbortRef = React.useRef<AbortController | null>(null);
 
-  React.useEffect(() => {
+  const loadUsage = React.useCallback(() => {
+    usageAbortRef.current?.abort();
     const ac = new AbortController();
+    usageAbortRef.current = ac;
     setLoadingUsage(true);
     setUsageErr(null);
     const to = Date.now();
+    const from = to - n * spanMs;
     Promise.all([
       api.usage({ from, to, groupBy }, ac.signal),
       api.usage({ from, to, groupBy: "time" }, ac.signal),
@@ -604,9 +649,12 @@ function UsageTab() {
         setTimeBucketsServer(null);
       })
       .finally(() => setLoadingUsage(false));
-    return () => ac.abort();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [range, groupBy]);
+  }, [n, spanMs, groupBy]);
+
+  React.useEffect(() => {
+    loadUsage();
+    return () => usageAbortRef.current?.abort();
+  }, [loadUsage, s.connection, s.requestsVersion]);
 
   const bucketLabel = (key: string) => {
     if (groupBy === "agent") {
@@ -669,6 +717,9 @@ function UsageTab() {
             : `${totalRequests} 次请求 · ${tokens(totalTokens)} tokens · 错误率 ${totalRequests > 0 ? ((totalErrors / totalRequests) * 100).toFixed(1) : "0.0"}% · 费用 ${hasAnyPriced ? formatCostHonest(pricedSum) : "Unknown"}`}
           {usageErr && <span className="ml-2 text-warn">（后端聚合不可用：{usageErr}）</span>}
         </span>
+        <Button size="sm" onClick={loadUsage} disabled={loadingUsage}>
+          <RefreshCw className={cn("size-3", loadingUsage && "animate-spin")} /> 刷新
+        </Button>
       </div>
 
       {/* 采样、缺失与未知费用诚实说明 */}
@@ -818,20 +869,21 @@ function SessionsTab() {
       });
       setSessions(res.sessions);
       setTotal(res.total);
-      if (res.sessions.length > 0 && !res.sessions.some((x) => x.sessionId === selectedId)) {
-        setSelectedId(res.sessions[0].sessionId);
-      }
+      setSelectedId((prev) => {
+        if (res.sessions.length === 0) return null;
+        return res.sessions.some((x) => x.sessionId === prev) ? prev : res.sessions[0].sessionId;
+      });
     } catch {
       setSessions([]);
       setTotal(0);
     } finally {
       setLoading(false);
     }
-  }, [range, agentId, q, selectedId]);
+  }, [range, agentId, q]);
 
   React.useEffect(() => {
     void loadList();
-  }, [loadList]);
+  }, [loadList, s.connection]);
 
   React.useEffect(() => {
     if (!selectedId) {
