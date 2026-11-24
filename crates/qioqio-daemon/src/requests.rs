@@ -261,7 +261,7 @@ pub struct RequestFilter {
 }
 
 impl RequestStore {
-    fn collect_all_metadata(&self) -> Vec<(u64, RequestLog)> {
+    pub(crate) fn collect_all_metadata(&self) -> Vec<(u64, RequestLog)> {
         if let Some(backend) = &self.disk {
             let disk = backend
                 .disk

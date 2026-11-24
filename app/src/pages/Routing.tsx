@@ -146,6 +146,30 @@ export function Routing() {
         <div key={tab} className="qio-anim-view mx-auto flex max-w-[1360px] flex-col gap-4">
           {tab === "rules" && (
             <>
+              {s.settings.trafficMode !== "normal_routing" && (
+                <div
+                  role="status"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/25 bg-amber-500/[0.08] px-4 py-2.5 text-[12px] text-fg"
+                >
+                  <div className="flex items-center gap-2">
+                    <ShieldAlert className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <span>
+                      当前全局流量模式为「
+                      <strong className="font-semibold">
+                        {s.settings.trafficMode === "llm_passthrough" ? "LLM 流量直通" : "完全绕过"}
+                      </strong>
+                      」，所有 Agent 与自定义路由规则已临时暂停，原有配置保持完整；切回「正常路由」立即恢复。
+                    </span>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="default"
+                    onClick={() => void s.setGlobalTrafficMode("normal_routing")}
+                  >
+                    切回正常路由
+                  </Button>
+                </div>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2">
                   <SearchInput
@@ -502,6 +526,7 @@ function DefaultRow({ rule, focused }: { rule: Rule; focused: boolean }) {
             { value: "keep", label: "保持原模型" },
             { value: "route", label: "指定模型" },
             { value: "passthrough", label: "透传" },
+            ...(kind === "bypass" ? [{ value: "bypass", label: "绕过 Gateway" }] : []),
           ]}
           className="w-[120px]"
         />

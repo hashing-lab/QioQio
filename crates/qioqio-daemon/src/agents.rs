@@ -16,11 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use qioqio_contract::{
-    Agent, AgentInstance, AgentKind, AgentProfile, Attribution, AttributionConfidence,
-    AttributionSource, IngressMode, ObservedEndpoint, Strategy, StrategyKind, UnknownProcess,
+    Agent, AgentInstance, AgentKind, AgentProfile, AgentTemplateRecord, Attribution,
+    AttributionConfidence, AttributionSource, IngressMode, ObservedEndpoint, ObservedSiteCandidate,
+    PathInspectResult, Strategy, StrategyKind, UnknownProcess, WebProtocolCapability,
 };
-use qioqio_gateway::PolicyPlane;
 use qioqio_gateway::flow::FlowRecord;
+use qioqio_gateway::{PolicyPlane, RegisteredWebTarget};
 use qioqio_platform::process::ProcessInfo;
 use qioqio_policy::identity::{
     agent_rule_id, application_id_for, is_launch_source, sha1_hex, validate_rule_key,
@@ -30,11 +31,91 @@ use serde::{Deserialize, Serialize};
 
 use crate::events::{EventBus, now_unix_ms};
 use crate::paths::write_private_atomic;
+use crate::requests::RequestStore;
 
 const SCHEMA_VERSION: u32 = 1;
 const MAX_AGENTS: usize = 512;
 const MAX_UNKNOWN_ENTRIES: usize = 512;
 const MAX_INSTANCES_PER_AGENT: usize = 64;
+const MAX_OBSERVED_SITES: usize = 256;
+
+/// 第一批 Builtin AI 网站模板（严格区分「支持注册」与「已具备协议增强能力」）。
+#[derive(Debug, Clone, Copy)]
+pub struct WebTemplateSpec {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub canonical_host: &'static str,
+    pub site_url: &'static str,
+    pub site_domains: &'static [&'static str],
+    pub favicon_url: &'static str,
+    pub site_adapter_id: &'static str,
+    pub protocol_capability: WebProtocolCapability,
+    pub description: &'static str,
+    pub access_note: &'static str,
+}
+
+pub const BUILTIN_WEB_TEMPLATES: &[WebTemplateSpec] = &[
+    WebTemplateSpec {
+        id: "deepseek-web",
+        name: "DeepSeek Web",
+        canonical_host: "chat.deepseek.com",
+        site_url: "https://chat.deepseek.com",
+        site_domains: &["chat.deepseek.com", "api.deepseek.com"],
+        favicon_url: "https://chat.deepseek.com/favicon.ico",
+        site_adapter_id: "deepseek_web",
+        protocol_capability: WebProtocolCapability::SiteAdapterEnhanced,
+        description: "DeepSeek 网页版；支持独立 Web Agent 归因，并在显式授权后适配 DeepSeek Web 对话协议与 PoW 诚实降级。",
+        access_note: "Web Agent 注册不会自动开启 MITM 或内容改写；若站点启用一次性 PoW 反重放校验，Gateway 会如实降级并保留会话完整性。",
+    },
+    WebTemplateSpec {
+        id: "doubao-web",
+        name: "豆包 Web",
+        canonical_host: "www.doubao.com",
+        site_url: "https://www.doubao.com",
+        site_domains: &["www.doubao.com", "doubao.com", "ark.cn-beijing.volces.com"],
+        favicon_url: "https://www.doubao.com/favicon.ico",
+        site_adapter_id: "doubao_web",
+        protocol_capability: WebProtocolCapability::RegistrationOnly,
+        description: "字节豆包网页版模板；支持稳定站点归因与域名映射，暂未启用站点协议增强。",
+        access_note: "仅支持站点注册与流量归因（RegistrationOnly）；默认不开启 MITM 与内容改写，也不对未支持站点声明协议注入能力。",
+    },
+    WebTemplateSpec {
+        id: "chatgpt-web",
+        name: "ChatGPT Web",
+        canonical_host: "chatgpt.com",
+        site_url: "https://chatgpt.com",
+        site_domains: &["chatgpt.com", "chat.openai.com", "ab.chatgpt.com"],
+        favicon_url: "https://chatgpt.com/favicon.ico",
+        site_adapter_id: "chatgpt_web",
+        protocol_capability: WebProtocolCapability::RegistrationOnly,
+        description: "OpenAI ChatGPT 网页版模板；跨浏览器统一归因到同一 Web Agent，暂未启用站点协议增强。",
+        access_note: "仅支持站点注册与流量归因（RegistrationOnly）；默认不开启 MITM 与内容改写。",
+    },
+    WebTemplateSpec {
+        id: "claude-web",
+        name: "Claude Web",
+        canonical_host: "claude.ai",
+        site_url: "https://claude.ai",
+        site_domains: &["claude.ai"],
+        favicon_url: "https://claude.ai/favicon.ico",
+        site_adapter_id: "claude_web",
+        protocol_capability: WebProtocolCapability::RegistrationOnly,
+        description: "Anthropic Claude 网页版模板；跨浏览器统一归因，默认不自动开启 MITM 或内容改写。",
+        access_note: "仅支持站点注册与流量归因（RegistrationOnly）；与本机 Claude Code CLI 独立隔离。",
+    },
+    WebTemplateSpec {
+        id: "gemini-web",
+        name: "Gemini Web",
+        canonical_host: "gemini.google.com",
+        site_url: "https://gemini.google.com",
+        site_domains: &["gemini.google.com", "aistudio.google.com"],
+        favicon_url: "https://gemini.google.com/favicon.ico",
+        site_adapter_id: "gemini_web",
+        protocol_capability: WebProtocolCapability::RegistrationOnly,
+        description: "Google Gemini 网页版模板；支持稳定站点归因，默认不自动开启 MITM 或内容改写。",
+        access_note: "仅支持站点注册与流量归因（RegistrationOnly）；默认不开启 MITM 与内容改写。",
+    },
+];
 
 /// Agent Adapter 规格声明（将常用 CLI / Desktop 适配收敛在注册表元数据中，不散落进 Gateway 主流程）。
 #[derive(Debug, Clone, Copy)]
@@ -252,14 +333,14 @@ pub fn honest_verification_level(
                 AttributionConfidence::BestEffort
             }
         }
-        AttributionSource::SocketAttribution | AttributionSource::Manual => {
-            AttributionConfidence::BestEffort
-        }
+        AttributionSource::SocketAttribution
+        | AttributionSource::SiteAdapter
+        | AttributionSource::Manual => AttributionConfidence::BestEffort,
         AttributionSource::Unknown => AttributionConfidence::Unknown,
     }
 }
 
-/// 持久化 Agent 定义（对应一个逻辑 Agent，可对应多个历史/活跃进程实例）。
+/// 持久化 Agent 定义（对应一个逻辑 Agent，可对应多个历史/活跃进程实例或站点身份）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredAgentDef {
@@ -299,6 +380,20 @@ pub struct StoredAgentDef {
     pub access_note: Option<String>,
     #[serde(default)]
     pub observed_endpoints: BTreeMap<String, ObservedEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_domains: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favicon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_adapter_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_capability: Option<WebProtocolCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mitm_authorized: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_policy: Option<String>,
 }
 
 /// 进程级观测实例（按 `(pid, quantized_start_time_ms)` 索引）。
@@ -399,13 +494,44 @@ pub struct FlowObservationContext {
     pub evidence: Vec<String>,
 }
 
-/// Application PATCH 输入（Strategy + UI 元数据）。
+/// Application PATCH 输入（Strategy + UI/Web/Capability 元数据）。
 #[derive(Debug, Clone, Default)]
 pub struct AgentPatchInput {
     pub name: Option<String>,
     pub pinned: Option<bool>,
     pub hidden_from_dock: Option<bool>,
     pub strategy: Option<Strategy>,
+    pub capability_policy: Option<String>,
+    pub mitm_authorized: Option<bool>,
+    pub site_url: Option<String>,
+    pub site_domains: Option<Vec<String>>,
+}
+
+/// 创建 Agent 的完整输入（支持 CLI / Desktop / Web）。
+#[derive(Debug, Clone)]
+pub struct ManualAgentInput {
+    pub name: String,
+    pub kind: AgentKind,
+    pub path: String,
+    pub bundle_id: Option<String>,
+    pub endpoint: Option<String>,
+    pub site_url: Option<String>,
+    pub site_domains: Vec<String>,
+    pub favicon_url: Option<String>,
+    pub site_adapter_id: Option<String>,
+    pub protocol_capability: Option<WebProtocolCapability>,
+    pub mitm_authorized: bool,
+    pub capability_policy: Option<String>,
+    pub template_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ObservedSiteAccumulator {
+    canonical_host: String,
+    requests: u64,
+    last_seen_at: f64,
+    browsers: BTreeSet<String>,
+    domains: BTreeSet<String>,
 }
 
 /// Registry 状态容器。
@@ -414,6 +540,7 @@ struct RegistryState {
     agents_doc: PersistedAgentsFile,
     profiles_doc: PersistedProfilesFile,
     instances: BTreeMap<(u32, Option<u64>), TrackedInstance>,
+    observed_sites: BTreeMap<String, ObservedSiteAccumulator>,
 }
 
 /// 线程安全且原子持久化到 `<home>/config/agents.json` 与 `agent-profiles.json` 的 Agent 注册表。
@@ -447,6 +574,7 @@ impl AgentRegistry {
                     ..PersistedProfilesFile::default()
                 },
                 instances: BTreeMap::new(),
+                observed_sites: BTreeMap::new(),
             }),
         }
     }
@@ -475,6 +603,7 @@ impl AgentRegistry {
                 agents_doc,
                 profiles_doc,
                 instances: BTreeMap::new(),
+                observed_sites: BTreeMap::new(),
             }),
         }
     }
@@ -734,6 +863,13 @@ impl AgentRegistry {
                     config_source: config_source.to_string(),
                     access_note: Some(spec.access_note.to_string()),
                     observed_endpoints: BTreeMap::new(),
+                    site_url: None,
+                    site_domains: None,
+                    favicon_url: None,
+                    site_adapter_id: None,
+                    protocol_capability: None,
+                    mitm_authorized: None,
+                    capability_policy: None,
                 };
                 guard.agents_doc.agents.insert(id, def);
                 dirty = true;
@@ -1139,198 +1275,280 @@ impl AgentRegistry {
                 None
             };
 
-            // 2) 已登记 Agent（按 stable_key / bundle / signing / executable）
-            let by_registered = by_launch.or_else(|| {
-                find_registered_agent_id(
-                    &guard.agents_doc.agents,
-                    &record.identity_key,
-                    &executable,
-                    parsed.bundle_id.as_deref(),
-                    parsed.signing_identifier.as_deref(),
-                )
-            });
-
-            // 3) 内置已知 Agent 适配器（如 claude / codex / cursor）
-            let matched_adapter = match_adapter(
-                &executable,
-                &record.app,
-                parsed.bundle_id.as_deref().unwrap_or(""),
-                script_path,
-            );
-
-            // 4) 若进程未直接匹配已知 Agent，检查父进程是否属于某个受控/已知活跃实例（标注 BestEffort）
-            let parent_link = if by_registered.is_none()
-                && matched_adapter.is_none()
-                && let Some(ppid) = ctx.parent_pid
+            // 记录可作为 AI 网站候选的轻量站点观测（不记录 path/query/token；用于 Web Agent 发现）。
+            let is_cli_like = !script_path.is_empty()
+                || record.identity_source == AttributionSource::CliWrapper
+                || is_launch_source(record.identity_source);
+            let browser_label = if is_cli_like {
+                None
+            } else {
+                infer_browser_label(record, &executable, parsed.bundle_id.as_deref())
+            };
+            if let Some(candidate_host) = pick_site_candidate_host(record, browser_label.is_some())
             {
-                guard
-                    .instances
-                    .values()
-                    .find(|inst| {
-                        inst.pid == ppid
-                            && inst.alive
-                            && process_info.is_alive(ppid)
-                            && (inst.process_start_time.is_none()
-                                || process_info.matches_start_time(ppid, inst.process_start_time))
-                    })
-                    .map(|inst| (inst.agent_id.clone(), format!("child_of_pid:{ppid}")))
+                let canonical = canonicalize_site_host_for_observation(&candidate_host);
+                if guard.observed_sites.len() >= MAX_OBSERVED_SITES
+                    && !guard.observed_sites.contains_key(&canonical)
+                    && let Some(oldest) = guard
+                        .observed_sites
+                        .iter()
+                        .min_by(|(_, a), (_, b)| a.last_seen_at.total_cmp(&b.last_seen_at))
+                        .map(|(k, _)| k.clone())
+                {
+                    guard.observed_sites.remove(&oldest);
+                }
+                let acc = guard
+                    .observed_sites
+                    .entry(canonical.clone())
+                    .or_insert_with(|| ObservedSiteAccumulator {
+                        canonical_host: canonical.clone(),
+                        requests: 0,
+                        last_seen_at: now_ms,
+                        browsers: BTreeSet::new(),
+                        domains: BTreeSet::new(),
+                    });
+                acc.requests += 1;
+                acc.last_seen_at = now_ms;
+                if let Some(ref br) = browser_label {
+                    acc.browsers.insert(br.clone());
+                }
+                if !record.host.is_empty() {
+                    acc.domains.insert(normalize_host_token(&record.host));
+                }
+                if let Some(ref oh) = record.origin_host {
+                    acc.domains.insert(normalize_host_token(oh));
+                }
+            }
+
+            // 1.5) Web Agent 网站级归因（同浏览器不同站点分开，不同浏览器同站点合并；绝不把 Chrome/Safari 当 Agent）。
+            let by_web = if by_launch.is_none()
+                && !is_cli_like
+                && (browser_label.is_some()
+                    || record.identity_source == AttributionSource::SiteAdapter
+                    || record.identity_key.starts_with("web:")
+                    || record.origin_host.is_some()
+                    || record.referer_host.is_some())
+            {
+                find_matching_web_agent_id(&guard.agents_doc.agents, record)
             } else {
                 None
             };
 
-            if let Some((agent_id, child_ev)) = parent_link {
-                evidence.push(child_ev);
-                // 子进程归属最高只可能是 BestEffort（除非经 LaunchSession 直接认证）。
-                let child_confidence = match base_confidence {
-                    AttributionConfidence::Authoritative => AttributionConfidence::Authoritative,
-                    _ => AttributionConfidence::BestEffort,
-                };
-                if let Some(def) = guard.agents_doc.agents.get_mut(&agent_id) {
+            if let Some(web_id) = by_web {
+                if let Some(br) = browser_label {
+                    evidence.push(format!("browser:{br}"));
+                }
+                if let Some(def) = guard.agents_doc.agents.get_mut(&web_id) {
                     update_agent_observation(
                         def,
-                        ingress,
+                        IngressMode::SystemProxy,
                         Attribution {
-                            source: record.identity_source,
-                            confidence: child_confidence,
+                            source: AttributionSource::SiteAdapter,
+                            confidence: AttributionConfidence::BestEffort,
                         },
                         record,
                         now_ms,
                     );
                 }
-                if let Some(pid) = record.client_pid {
-                    let inst_key = (pid, quantize_start_time(pid_start_time));
-                    guard.instances.insert(
-                        inst_key,
-                        TrackedInstance {
-                            agent_id: agent_id.clone(),
-                            pid,
-                            process_start_time: pid_start_time,
-                            parent_pid: ctx.parent_pid,
-                            executable: executable.clone(),
-                            ingress,
-                            launch_session_id: (!record.session_id.is_empty())
-                                .then(|| record.session_id.clone()),
-                            alive: true,
-                            last_seen_at: now_ms,
-                            evidence: evidence.clone(),
-                        },
-                    );
-                    trim_instances_if_needed(&mut guard.instances, &agent_id);
-                }
-                (Some(agent_id), None, Some(guard.agents_doc.clone()))
-            } else if by_registered.is_some()
-                || matched_adapter.is_some()
-                || is_launch_source(record.identity_source)
-            {
-                let target_stable_key = if !record.identity_key.is_empty()
-                    && !record.identity_key.starts_with("pid:")
-                    && record.identity_key != "unknown"
+                (Some(web_id), None, Some(guard.agents_doc.clone()))
+            } else {
+                // 2) 已登记非 Web Agent（按 stable_key / bundle / signing / executable）
+                let by_registered = by_launch.or_else(|| {
+                    find_registered_agent_id(
+                        &guard.agents_doc.agents,
+                        &record.identity_key,
+                        &executable,
+                        parsed.bundle_id.as_deref(),
+                        parsed.signing_identifier.as_deref(),
+                    )
+                });
+
+                // 3) 内置已知 Agent 适配器（如 claude / codex / cursor）
+                let matched_adapter = match_adapter(
+                    &executable,
+                    &record.app,
+                    parsed.bundle_id.as_deref().unwrap_or(""),
+                    script_path,
+                );
+
+                // 4) 若进程未直接匹配已知 Agent，检查父进程是否属于某个受控/已知活跃实例（标注 BestEffort）
+                let parent_link = if by_registered.is_none()
+                    && matched_adapter.is_none()
+                    && let Some(ppid) = ctx.parent_pid
                 {
-                    record.identity_key.clone()
-                } else if let Some(spec) = matched_adapter {
-                    if let Some(bundle) = spec.bundle_ids.first() {
-                        format!("bundle:{bundle}")
-                    } else if !executable.is_empty() {
-                        format!("exec:{executable}")
-                    } else {
-                        format!("exec:{}", spec.id)
-                    }
-                } else if !executable.is_empty() {
-                    format!("exec:{executable}")
+                    guard
+                        .instances
+                        .values()
+                        .find(|inst| {
+                            inst.pid == ppid
+                                && inst.alive
+                                && process_info.is_alive(ppid)
+                                && (inst.process_start_time.is_none()
+                                    || process_info
+                                        .matches_start_time(ppid, inst.process_start_time))
+                        })
+                        .map(|inst| (inst.agent_id.clone(), format!("child_of_pid:{ppid}")))
                 } else {
-                    format!("launch:{}", record.session_id)
+                    None
                 };
 
-                let agent_id = if let Some(existing_id) = by_registered {
-                    if let Some(def) = guard.agents_doc.agents.get_mut(&existing_id) {
+                if let Some((agent_id, child_ev)) = parent_link {
+                    evidence.push(child_ev);
+                    // 子进程归属最高只可能是 BestEffort（除非经 LaunchSession 直接认证）。
+                    let child_confidence = match base_confidence {
+                        AttributionConfidence::Authoritative => {
+                            AttributionConfidence::Authoritative
+                        }
+                        _ => AttributionConfidence::BestEffort,
+                    };
+                    if let Some(def) = guard.agents_doc.agents.get_mut(&agent_id) {
                         update_agent_observation(
                             def,
                             ingress,
                             Attribution {
                                 source: record.identity_source,
-                                confidence: base_confidence,
+                                confidence: child_confidence,
                             },
                             record,
                             now_ms,
                         );
                     }
-                    existing_id
-                } else {
-                    let display_name = matched_adapter
-                        .map(|s| s.display_name.to_string())
-                        .unwrap_or_else(|| {
-                            if !record.app.is_empty() && record.app != "unknown" {
-                                record.app.clone()
-                            } else if !executable.is_empty() {
-                                path_basename(&executable).to_string()
-                            } else {
-                                "Agent".to_string()
-                            }
-                        });
-                    let kind = matched_adapter.map_or_else(
-                        || {
-                            if is_launch_source(record.identity_source) {
-                                AgentKind::Cli
-                            } else {
-                                AgentKind::Custom
-                            }
-                        },
-                        |spec| spec.kind,
-                    );
-                    resolve_or_create_agent_id(
-                        &mut guard.agents_doc.agents,
-                        &target_stable_key,
-                        &display_name,
-                        &executable,
-                        parsed.bundle_id.as_deref(),
-                        parsed.signing_identifier.as_deref(),
-                        kind,
-                        matched_adapter,
-                        Attribution {
-                            source: record.identity_source,
-                            confidence: base_confidence,
-                        },
-                        ingress,
-                        now_ms,
-                        true,
-                        "discovered_flow",
-                    )
-                };
+                    if let Some(pid) = record.client_pid {
+                        let inst_key = (pid, quantize_start_time(pid_start_time));
+                        guard.instances.insert(
+                            inst_key,
+                            TrackedInstance {
+                                agent_id: agent_id.clone(),
+                                pid,
+                                process_start_time: pid_start_time,
+                                parent_pid: ctx.parent_pid,
+                                executable: executable.clone(),
+                                ingress,
+                                launch_session_id: (!record.session_id.is_empty())
+                                    .then(|| record.session_id.clone()),
+                                alive: true,
+                                last_seen_at: now_ms,
+                                evidence: evidence.clone(),
+                            },
+                        );
+                        trim_instances_if_needed(&mut guard.instances, &agent_id);
+                    }
+                    (Some(agent_id), None, Some(guard.agents_doc.clone()))
+                } else if by_registered.is_some()
+                    || matched_adapter.is_some()
+                    || is_launch_source(record.identity_source)
+                {
+                    let target_stable_key = if !record.identity_key.is_empty()
+                        && !record.identity_key.starts_with("pid:")
+                        && record.identity_key != "unknown"
+                    {
+                        record.identity_key.clone()
+                    } else if let Some(spec) = matched_adapter {
+                        if let Some(bundle) = spec.bundle_ids.first() {
+                            format!("bundle:{bundle}")
+                        } else if !executable.is_empty() {
+                            format!("exec:{executable}")
+                        } else {
+                            format!("exec:{}", spec.id)
+                        }
+                    } else if !executable.is_empty() {
+                        format!("exec:{executable}")
+                    } else {
+                        format!("launch:{}", record.session_id)
+                    };
 
-                if let Some(pid) = record.client_pid {
-                    let inst_key = (pid, quantize_start_time(pid_start_time));
-                    guard.instances.insert(
-                        inst_key,
-                        TrackedInstance {
-                            agent_id: agent_id.clone(),
-                            pid,
-                            process_start_time: pid_start_time,
-                            parent_pid: ctx.parent_pid,
-                            executable: executable.clone(),
+                    let agent_id = if let Some(existing_id) = by_registered {
+                        if let Some(def) = guard.agents_doc.agents.get_mut(&existing_id) {
+                            update_agent_observation(
+                                def,
+                                ingress,
+                                Attribution {
+                                    source: record.identity_source,
+                                    confidence: base_confidence,
+                                },
+                                record,
+                                now_ms,
+                            );
+                        }
+                        existing_id
+                    } else {
+                        let display_name = matched_adapter
+                            .map(|s| s.display_name.to_string())
+                            .unwrap_or_else(|| {
+                                if !record.app.is_empty() && record.app != "unknown" {
+                                    record.app.clone()
+                                } else if !executable.is_empty() {
+                                    path_basename(&executable).to_string()
+                                } else {
+                                    "Agent".to_string()
+                                }
+                            });
+                        let kind = matched_adapter.map_or_else(
+                            || {
+                                if is_launch_source(record.identity_source) {
+                                    AgentKind::Cli
+                                } else {
+                                    AgentKind::Custom
+                                }
+                            },
+                            |spec| spec.kind,
+                        );
+                        resolve_or_create_agent_id(
+                            &mut guard.agents_doc.agents,
+                            &target_stable_key,
+                            &display_name,
+                            &executable,
+                            parsed.bundle_id.as_deref(),
+                            parsed.signing_identifier.as_deref(),
+                            kind,
+                            matched_adapter,
+                            Attribution {
+                                source: record.identity_source,
+                                confidence: base_confidence,
+                            },
                             ingress,
-                            launch_session_id: (!record.session_id.is_empty())
-                                .then(|| record.session_id.clone()),
-                            alive: true,
-                            last_seen_at: now_ms,
-                            evidence: evidence.clone(),
-                        },
+                            now_ms,
+                            true,
+                            "discovered_flow",
+                        )
+                    };
+
+                    if let Some(pid) = record.client_pid {
+                        let inst_key = (pid, quantize_start_time(pid_start_time));
+                        guard.instances.insert(
+                            inst_key,
+                            TrackedInstance {
+                                agent_id: agent_id.clone(),
+                                pid,
+                                process_start_time: pid_start_time,
+                                parent_pid: ctx.parent_pid,
+                                executable: executable.clone(),
+                                ingress,
+                                launch_session_id: (!record.session_id.is_empty())
+                                    .then(|| record.session_id.clone()),
+                                alive: true,
+                                last_seen_at: now_ms,
+                                evidence: evidence.clone(),
+                            },
+                        );
+                        trim_instances_if_needed(&mut guard.instances, &agent_id);
+                    }
+                    (Some(agent_id), None, Some(guard.agents_doc.clone()))
+                } else {
+                    // 未识别到已知 Agent：归入 UnknownProcess（浏览器流量按站点 host 区分，不把浏览器本身当成单个未知 Agent）
+                    let unknown_id = record_unknown_flow(
+                        &mut guard.agents_doc.unknown,
+                        record,
+                        &executable,
+                        browser_label.as_deref(),
+                        pid_start_time,
+                        ctx.parent_pid,
+                        base_confidence,
+                        &evidence,
+                        now_ms,
                     );
-                    trim_instances_if_needed(&mut guard.instances, &agent_id);
+                    (None, Some(unknown_id), Some(guard.agents_doc.clone()))
                 }
-                (Some(agent_id), None, Some(guard.agents_doc.clone()))
-            } else {
-                // 未识别到已知 Agent：归入 UnknownProcess（按应用合理归并，保留进程实例证据与核验等级）
-                let unknown_id = record_unknown_flow(
-                    &mut guard.agents_doc.unknown,
-                    record,
-                    &executable,
-                    pid_start_time,
-                    ctx.parent_pid,
-                    base_confidence,
-                    &evidence,
-                    now_ms,
-                );
-                (None, Some(unknown_id), Some(guard.agents_doc.clone()))
             }
         };
 
@@ -1412,6 +1630,34 @@ impl AgentRegistry {
         Some(materialize_agent(def, &guard.instances, rules))
     }
 
+    /// 查询持久化 Agent 的能力权限摘要（不触发进程扫描与规则锁），按 `id` 或 `stable_key` 匹配。
+    #[must_use]
+    pub fn get_stored_agent_policy(
+        &self,
+        id_or_key: &str,
+    ) -> Option<(String, AgentKind, Option<bool>, Option<String>)> {
+        if id_or_key.is_empty() {
+            return None;
+        }
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let def = guard.agents_doc.agents.get(id_or_key).or_else(|| {
+            guard
+                .agents_doc
+                .agents
+                .values()
+                .find(|d| d.stable_key == id_or_key)
+        })?;
+        Some((
+            def.id.clone(),
+            def.kind,
+            def.mitm_authorized,
+            def.capability_policy.clone(),
+        ))
+    }
+
     /// 手动添加自定义 Agent。
     ///
     /// # Errors
@@ -1428,48 +1674,297 @@ impl AgentRegistry {
         process_info: &dyn ProcessInfo,
         now_ms: f64,
     ) -> Result<Agent, String> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err("agent name cannot be empty".into());
+        self.create_manual_agent_ext(
+            ManualAgentInput {
+                name: name.to_string(),
+                kind,
+                path: executable_path.to_string(),
+                bundle_id: bundle_id.map(ToOwned::to_owned),
+                endpoint: endpoint.map(ToOwned::to_owned),
+                site_url: (kind == AgentKind::Web).then(|| executable_path.to_string()),
+                site_domains: Vec::new(),
+                favicon_url: None,
+                site_adapter_id: None,
+                protocol_capability: None,
+                mitm_authorized: false,
+                capability_policy: None,
+                template_id: None,
+            },
+            rules,
+            process_info,
+            now_ms,
+        )
+    }
+
+    /// 创建或幂等复用 Agent（完整支持 CLI / Desktop / Web、URL 规范化、模板与去重）。
+    ///
+    /// # Errors
+    /// 名称为空、Web URL 非法或持久化失败。
+    pub fn create_manual_agent_ext(
+        &self,
+        input: ManualAgentInput,
+        rules: &OrderedRuleStore,
+        process_info: &dyn ProcessInfo,
+        now_ms: f64,
+    ) -> Result<Agent, String> {
+        if input.kind == AgentKind::Web {
+            let tpl = input
+                .template_id
+                .as_deref()
+                .and_then(|tid| BUILTIN_WEB_TEMPLATES.iter().find(|t| t.id == tid));
+            let raw_url = input
+                .site_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let p = input.path.trim();
+                    (!p.is_empty()).then_some(p)
+                })
+                .or_else(|| tpl.map(|t| t.site_url))
+                .ok_or_else(|| "web agent requires a valid siteUrl".to_string())?;
+            let (canonical_url, canonical_host) = canonicalize_web_url(raw_url)?;
+            let matched_tpl = tpl.or_else(|| match_web_template_by_host(&canonical_host));
+            let resolved_name = {
+                let raw_name = input.name.trim();
+                if !raw_name.is_empty() {
+                    raw_name.to_string()
+                } else if let Some(t) = matched_tpl {
+                    t.name.to_string()
+                } else {
+                    canonical_host.clone()
+                }
+            };
+            let stable_key = format!("web:{canonical_host}");
+            let mut domains = BTreeSet::new();
+            domains.insert(canonical_host.clone());
+            if let Some(t) = matched_tpl {
+                for d in t.site_domains {
+                    domains.insert(normalize_host_token(d));
+                }
+            }
+            for d in &input.site_domains {
+                let norm = normalize_host_token(d);
+                if !norm.is_empty() {
+                    domains.insert(norm);
+                }
+            }
+            let site_domains: Vec<String> = domains.into_iter().collect();
+            let favicon_url = input
+                .favicon_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| matched_tpl.map(|t| t.favicon_url.to_string()))
+                .unwrap_or_else(|| format!("https://{canonical_host}/favicon.ico"));
+            let site_adapter_id = input
+                .site_adapter_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| matched_tpl.map(|t| t.site_adapter_id.to_string()));
+            let protocol_capability = input.protocol_capability.unwrap_or_else(|| {
+                matched_tpl.map_or(WebProtocolCapability::RegistrationOnly, |t| {
+                    t.protocol_capability
+                })
+            });
+            let capability_policy = input
+                .capability_policy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("inherit")
+                .to_string();
+
+            let (agent_id, doc) = {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let existing = find_existing_web_agent_id(
+                    &guard.agents_doc.agents,
+                    &stable_key,
+                    &canonical_host,
+                );
+                if let Some(id) = existing {
+                    if let Some(def) = guard.agents_doc.agents.get_mut(&id) {
+                        let mut merged: BTreeSet<String> = def
+                            .site_domains
+                            .clone()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .collect();
+                        for d in &site_domains {
+                            merged.insert(d.clone());
+                        }
+                        def.site_domains = Some(merged.into_iter().collect());
+                        def.last_seen_at = Some(now_ms);
+                    }
+                    (id, guard.agents_doc.clone())
+                } else {
+                    let id = application_id_for(&stable_key);
+                    let access_note = matched_tpl
+                        .map(|t| t.access_note.to_string())
+                        .unwrap_or_else(|| {
+                            "自定义站点 Web Agent（RegistrationOnly）；默认继承全局路由策略，不自动授权 MITM 或内容改写。".to_string()
+                        });
+                    let def = StoredAgentDef {
+                        id: id.clone(),
+                        stable_key: stable_key.clone(),
+                        name: resolved_name,
+                        kind: AgentKind::Web,
+                        path: canonical_url.clone(),
+                        bundle_id: None,
+                        signing_identifier: None,
+                        pinned: false,
+                        hidden_from_dock: false,
+                        ingress_sources: vec![IngressMode::SystemProxy],
+                        attribution: Attribution {
+                            source: AttributionSource::SiteAdapter,
+                            confidence: AttributionConfidence::BestEffort,
+                        },
+                        last_seen_at: Some(now_ms),
+                        last_used_at: None,
+                        endpoint: input
+                            .endpoint
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .or_else(|| Some(canonical_host.clone())),
+                        api_path: None,
+                        native_models: None,
+                        adapter_id: site_adapter_id.clone(),
+                        active_profile_id: None,
+                        config_source: if matched_tpl.is_some() {
+                            "web_template".to_string()
+                        } else {
+                            "manual_web".to_string()
+                        },
+                        access_note: Some(access_note),
+                        observed_endpoints: BTreeMap::new(),
+                        site_url: Some(canonical_url),
+                        site_domains: Some(site_domains),
+                        favicon_url: Some(favicon_url),
+                        site_adapter_id,
+                        protocol_capability: Some(protocol_capability),
+                        // 注册 Web Agent 绝不自动放开 MITM 或内容改写
+                        mitm_authorized: Some(input.mitm_authorized),
+                        capability_policy: Some(capability_policy),
+                    };
+                    if guard.agents_doc.agents.len() >= MAX_AGENTS
+                        && let Some(oldest_unpinned) = guard
+                            .agents_doc
+                            .agents
+                            .iter()
+                            .filter(|(_, a)| !a.pinned)
+                            .min_by(|(_, a), (_, b)| {
+                                a.last_seen_at
+                                    .unwrap_or(0.0)
+                                    .total_cmp(&b.last_seen_at.unwrap_or(0.0))
+                            })
+                            .map(|(k, _)| k.clone())
+                    {
+                        guard.agents_doc.agents.remove(&oldest_unpinned);
+                    }
+                    guard.agents_doc.agents.insert(id.clone(), def);
+                    (id, guard.agents_doc.clone())
+                }
+            };
+            if let Some(path) = self.agents_path.as_deref() {
+                write_agents_strict(path, &doc)?;
+            }
+            return self
+                .get_agent(&agent_id, rules, process_info)
+                .ok_or_else(|| "created web agent disappeared".to_string());
         }
-        let path_trim = executable_path.trim();
-        let stable_key = if let Some(bundle) = bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
+
+        let name = input.name.trim();
+        let path_trim = expand_tilde_path(input.path.trim());
+        let adapter = match_adapter(
+            &path_trim,
+            name,
+            input.bundle_id.as_deref().unwrap_or(""),
+            "",
+        );
+        let resolved_name = if !name.is_empty() {
+            name.to_string()
+        } else if let Some(spec) = adapter {
+            spec.display_name.to_string()
+        } else if !path_trim.is_empty() {
+            path_basename(&path_trim)
+                .trim_end_matches(".app")
+                .to_string()
+        } else {
+            return Err("agent name cannot be empty".into());
+        };
+        let plist_bundle = (input.kind == AgentKind::App || path_trim.ends_with(".app"))
+            .then(|| inspect_app_bundle_plist(Path::new(&path_trim)))
+            .flatten()
+            .and_then(|(bid, _)| bid);
+        let eff_bundle = input
+            .bundle_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or(plist_bundle);
+        let stable_key = if let Some(ref bundle) = eff_bundle {
             format!("bundle:{bundle}")
         } else if !path_trim.is_empty() {
             format!("exec:{path_trim}")
         } else {
-            let slug = format!("manual:{}", &sha1_hex(name.as_bytes())[..12]);
-            slug
+            format!("manual:{}", &sha1_hex(resolved_name.as_bytes())[..12])
         };
-        let adapter = match_adapter(path_trim, name, bundle_id.unwrap_or(""), "");
 
         let (agent_id, doc) = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let agent_id = resolve_or_create_agent_id(
-                &mut guard.agents_doc.agents,
+            let duplicate_id = find_registered_agent_id(
+                &guard.agents_doc.agents,
                 &stable_key,
-                name,
-                path_trim,
-                bundle_id,
+                &path_trim,
+                eff_bundle.as_deref(),
                 None,
-                kind,
-                adapter,
-                Attribution {
-                    source: AttributionSource::Manual,
-                    confidence: AttributionConfidence::BestEffort,
-                },
-                IngressMode::SystemProxy,
-                now_ms,
-                false,
-                "manual",
             );
-            if let Some(ep) = endpoint.map(str::trim).filter(|s| !s.is_empty())
-                && let Some(def) = guard.agents_doc.agents.get_mut(&agent_id)
-            {
-                def.endpoint = Some(ep.to_string());
+            let agent_id = if let Some(existing_id) = duplicate_id {
+                existing_id
+            } else {
+                resolve_or_create_agent_id(
+                    &mut guard.agents_doc.agents,
+                    &stable_key,
+                    &resolved_name,
+                    &path_trim,
+                    eff_bundle.as_deref(),
+                    None,
+                    input.kind,
+                    adapter,
+                    Attribution {
+                        source: AttributionSource::Manual,
+                        confidence: AttributionConfidence::BestEffort,
+                    },
+                    IngressMode::SystemProxy,
+                    now_ms,
+                    false,
+                    "manual",
+                )
+            };
+            if let Some(def) = guard.agents_doc.agents.get_mut(&agent_id) {
+                if let Some(ep) = input
+                    .endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    def.endpoint = Some(ep.to_string());
+                }
+                if let Some(ref cap) = input.capability_policy {
+                    def.capability_policy = Some(cap.clone());
+                }
             }
             (agent_id, guard.agents_doc.clone())
         };
@@ -1513,6 +2008,45 @@ impl AgentRegistry {
             }
             if let Some(hidden) = patch.hidden_from_dock {
                 def.hidden_from_dock = hidden;
+            }
+            if let Some(ref cap_pol) = patch.capability_policy {
+                let clean = cap_pol.trim();
+                if !clean.is_empty() {
+                    def.capability_policy = Some(clean.to_string());
+                }
+            }
+            if let Some(mitm_auth) = patch.mitm_authorized {
+                def.mitm_authorized = Some(mitm_auth);
+            }
+            if let Some(ref site_url) = patch.site_url
+                && def.kind == AgentKind::Web
+                && let Ok((norm_url, norm_host)) = canonicalize_web_url(site_url)
+            {
+                def.site_url = Some(norm_url.clone());
+                def.path = norm_url;
+                let mut domains: BTreeSet<String> = def
+                    .site_domains
+                    .clone()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                domains.insert(norm_host);
+                def.site_domains = Some(domains.into_iter().collect());
+            }
+            if let Some(ref domains) = patch.site_domains
+                && def.kind == AgentKind::Web
+            {
+                let mut norm: BTreeSet<String> = domains
+                    .iter()
+                    .map(|d| normalize_host_token(d))
+                    .filter(|d| !d.is_empty())
+                    .collect();
+                if let Some(ref su) = def.site_url
+                    && let Ok((_, host)) = canonicalize_web_url(su)
+                {
+                    norm.insert(host);
+                }
+                def.site_domains = Some(norm.into_iter().collect());
             }
             if patch.strategy.is_some() {
                 // 手工修改策略时清除旧的 Profile 绑定标签，避免展示与实际策略漂移。
@@ -1889,6 +2423,360 @@ impl AgentRegistry {
         let rules = plane.rules();
         Ok(self.get_agent(agent_id, &rules, process_info))
     }
+
+    /// 导出当前已注册 Web Agent 的域名表（供 `PolicyPlane::update_web_targets` 同步使用）。
+    #[must_use]
+    pub fn registered_web_targets(&self) -> Vec<RegisteredWebTarget> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .agents_doc
+            .agents
+            .values()
+            .filter(|def| def.kind == AgentKind::Web)
+            .filter_map(|def| {
+                let host = def
+                    .stable_key
+                    .strip_prefix("web:")
+                    .map(normalize_host_token)
+                    .or_else(|| {
+                        def.site_url
+                            .as_deref()
+                            .and_then(|u| canonicalize_web_url(u).ok().map(|(_, h)| h))
+                    })?;
+                if host.is_empty() {
+                    return None;
+                }
+                let mut domains = def.site_domains.clone().unwrap_or_default();
+                if !domains.iter().any(|d| d == &host) {
+                    domains.insert(0, host.clone());
+                }
+                Some(RegisteredWebTarget {
+                    canonical_host: host,
+                    name: def.name.clone(),
+                    domains,
+                    mitm_authorized: def.mitm_authorized.unwrap_or(false),
+                    site_adapter_id: def.site_adapter_id.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// 列出全部内置 Agent 模板（CLI / Desktop / 第一批 Web 站点模板）及已注册状态。
+    #[must_use]
+    pub fn list_templates(&self) -> Vec<AgentTemplateRecord> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        for spec in BUILTIN_ADAPTERS {
+            let existing = guard.agents_doc.agents.iter().find_map(|(id, def)| {
+                (def.adapter_id.as_deref() == Some(spec.id)
+                    || spec
+                        .bundle_ids
+                        .iter()
+                        .any(|b| def.bundle_id.as_deref() == Some(*b)))
+                .then(|| id.clone())
+            });
+            let default_path = if spec.kind == AgentKind::App {
+                spec.desktop_app_bundle
+                    .map(|bundle| format!("/Applications/{bundle}"))
+            } else {
+                spec.executable_names
+                    .first()
+                    .map(|bin| format!("/opt/homebrew/bin/{bin}"))
+            };
+            out.push(AgentTemplateRecord {
+                id: spec.id.to_string(),
+                name: spec.display_name.to_string(),
+                kind: spec.kind,
+                description: spec.access_note.to_string(),
+                default_path,
+                bundle_id: spec.bundle_ids.first().map(|s| (*s).to_string()),
+                site_url: None,
+                site_domains: Vec::new(),
+                favicon_url: None,
+                site_adapter_id: None,
+                protocol_capability: None,
+                already_registered: existing.is_some(),
+                existing_agent_id: existing,
+            });
+        }
+        for tpl in BUILTIN_WEB_TEMPLATES {
+            let web_key = format!("web:{}", tpl.canonical_host);
+            let existing =
+                find_existing_web_agent_id(&guard.agents_doc.agents, &web_key, tpl.canonical_host);
+            out.push(AgentTemplateRecord {
+                id: tpl.id.to_string(),
+                name: tpl.name.to_string(),
+                kind: AgentKind::Web,
+                description: tpl.description.to_string(),
+                default_path: None,
+                bundle_id: None,
+                site_url: Some(tpl.site_url.to_string()),
+                site_domains: tpl.site_domains.iter().map(|s| (*s).to_string()).collect(),
+                favicon_url: Some(tpl.favicon_url.to_string()),
+                site_adapter_id: Some(tpl.site_adapter_id.to_string()),
+                protocol_capability: Some(tpl.protocol_capability),
+                already_registered: existing.is_some(),
+                existing_agent_id: existing,
+            });
+        }
+        out
+    }
+
+    /// 校验并识别本机 CLI 可执行文件或 macOS `.app` 路径，返回规范名称、Bundle ID、Adapter 与去重状态。
+    #[must_use]
+    pub fn inspect_agent_path(&self, raw_path: &str) -> PathInspectResult {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return PathInspectResult {
+                valid: false,
+                exists: false,
+                kind: AgentKind::Custom,
+                name: String::new(),
+                normalized_path: String::new(),
+                bundle_id: None,
+                adapter_id: None,
+                already_registered: false,
+                existing_agent_id: None,
+                error: Some("路径不能为空".into()),
+            };
+        }
+        let expanded = expand_tilde_path(trimmed);
+        let p = Path::new(&expanded);
+        let exists = p.exists();
+        let is_app = expanded.to_ascii_lowercase().ends_with(".app") && p.is_dir();
+        let kind = if is_app {
+            AgentKind::App
+        } else {
+            AgentKind::Cli
+        };
+        let (plist_bundle, plist_name) = if is_app {
+            inspect_app_bundle_plist(p).unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+        let adapter = match_adapter(
+            &expanded,
+            plist_name.as_deref().unwrap_or(""),
+            plist_bundle.as_deref().unwrap_or(""),
+            "",
+        );
+        let kind = adapter.map_or(kind, |s| s.kind);
+        let bundle_id = plist_bundle
+            .or_else(|| adapter.and_then(|s| s.bundle_ids.first().map(|b| (*b).to_string())));
+        let name = adapter
+            .map(|s| s.display_name.to_string())
+            .or(plist_name)
+            .unwrap_or_else(|| {
+                path_basename(&expanded)
+                    .trim_end_matches(".app")
+                    .to_string()
+            });
+
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stable_cand = bundle_id
+            .as_deref()
+            .map(|b| format!("bundle:{b}"))
+            .unwrap_or_else(|| format!("exec:{expanded}"));
+        let existing = find_registered_agent_id(
+            &guard.agents_doc.agents,
+            &stable_cand,
+            &expanded,
+            bundle_id.as_deref(),
+            None,
+        )
+        .or_else(|| {
+            adapter.and_then(|spec| {
+                guard
+                    .agents_doc
+                    .agents
+                    .iter()
+                    .find(|(_, d)| d.adapter_id.as_deref() == Some(spec.id))
+                    .map(|(id, _)| id.clone())
+            })
+        });
+        let error =
+            (!exists).then(|| "未在本机找到该路径；仍可作为手动路径保留或改选真实文件".into());
+
+        PathInspectResult {
+            valid: exists && !name.is_empty(),
+            exists,
+            kind,
+            name,
+            normalized_path: expanded,
+            bundle_id,
+            adapter_id: adapter.map(|s| s.id.to_string()),
+            already_registered: existing.is_some(),
+            existing_agent_id: existing,
+            error,
+        }
+    }
+
+    /// 从已观察到的 HTTP/HTTPS 流量与未知浏览器会话中聚合候选 AI 网站。
+    #[must_use]
+    pub fn list_observed_sites(&self, requests: &RequestStore) -> Vec<ObservedSiteCandidate> {
+        let mut agg: BTreeMap<String, ObservedSiteAccumulator> = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.observed_sites.clone()
+        };
+
+        // 补齐 Unknown 进程中携带 host 的条目（如纯 CONNECT 隧道或跨重启持久化的 Unknown）。
+        {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for unk in guard.agents_doc.unknown.values() {
+                if unk.ignored {
+                    continue;
+                }
+                let browser = unk
+                    .group_key
+                    .starts_with("web-unk:")
+                    .then(|| {
+                        unk.process
+                            .split(" · ")
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string()
+                    })
+                    .filter(|s| !s.is_empty());
+                for host in &unk.hosts {
+                    let h = normalize_host_token(host);
+                    if h.is_empty() {
+                        continue;
+                    }
+                    let tpl = match_web_template_by_host(&h);
+                    if tpl.is_none() && browser.is_none() {
+                        continue;
+                    }
+                    let canonical = tpl
+                        .map(|t| t.canonical_host.to_string())
+                        .unwrap_or_else(|| canonicalize_site_host_for_observation(&h));
+                    let entry =
+                        agg.entry(canonical.clone())
+                            .or_insert_with(|| ObservedSiteAccumulator {
+                                canonical_host: canonical.clone(),
+                                requests: 0,
+                                last_seen_at: unk.last_seen_at as f64,
+                                browsers: BTreeSet::new(),
+                                domains: BTreeSet::new(),
+                            });
+                    entry.requests = entry.requests.max(unk.requests);
+                    entry.last_seen_at = entry.last_seen_at.max(unk.last_seen_at as f64);
+                    entry.domains.insert(h);
+                    if let Some(ref b) = browser {
+                        entry.browsers.insert(b.clone());
+                    }
+                }
+            }
+        }
+
+        // 补齐 RequestStore 中的已知 AI 网站 host 或未归因浏览器 host。
+        for (_, log) in requests.collect_all_metadata() {
+            let h = normalize_host_token(&log.host);
+            if h.is_empty() {
+                continue;
+            }
+            let tpl = match_web_template_by_host(&h);
+            let looks_web_candidate = tpl.is_some()
+                || log.endpoint_id.is_some()
+                || h.starts_with("chat.")
+                || h.contains("deepseek")
+                || h.contains("chatgpt")
+                || h.contains("claude.ai")
+                || h.contains("gemini")
+                || h.contains("doubao")
+                || h.contains("kimi")
+                || h.contains("perplexity");
+            if !looks_web_candidate {
+                continue;
+            }
+            let canonical = tpl
+                .map(|t| t.canonical_host.to_string())
+                .unwrap_or_else(|| canonicalize_site_host_for_observation(&h));
+            let entry = agg
+                .entry(canonical.clone())
+                .or_insert_with(|| ObservedSiteAccumulator {
+                    canonical_host: canonical.clone(),
+                    requests: 0,
+                    last_seen_at: log.ts as f64,
+                    browsers: BTreeSet::new(),
+                    domains: BTreeSet::new(),
+                });
+            if entry.requests == 0 {
+                entry.requests = 1;
+            }
+            entry.last_seen_at = entry.last_seen_at.max(log.ts as f64);
+            entry.domains.insert(h);
+        }
+
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out: Vec<ObservedSiteCandidate> = agg
+            .into_values()
+            .map(|acc| {
+                let tpl = match_web_template_by_host(&acc.canonical_host);
+                let canonical_host = tpl
+                    .map(|t| t.canonical_host.to_string())
+                    .unwrap_or(acc.canonical_host.clone());
+                let web_key = format!("web:{canonical_host}");
+                let existing =
+                    find_existing_web_agent_id(&guard.agents_doc.agents, &web_key, &canonical_host);
+                let mut domains: BTreeSet<String> = acc.domains;
+                domains.insert(canonical_host.clone());
+                if let Some(t) = tpl {
+                    for d in t.site_domains {
+                        domains.insert(normalize_host_token(d));
+                    }
+                }
+                ObservedSiteCandidate {
+                    host: canonical_host.clone(),
+                    canonical_host: canonical_host.clone(),
+                    name: tpl
+                        .map(|t| t.name.to_string())
+                        .unwrap_or_else(|| canonical_host.clone()),
+                    site_url: tpl
+                        .map(|t| t.site_url.to_string())
+                        .unwrap_or_else(|| format!("https://{canonical_host}")),
+                    site_domains: domains.into_iter().collect(),
+                    favicon_url: Some(
+                        tpl.map(|t| t.favicon_url.to_string())
+                            .unwrap_or_else(|| format!("https://{canonical_host}/favicon.ico")),
+                    ),
+                    site_adapter_id: tpl.map(|t| t.site_adapter_id.to_string()),
+                    protocol_capability: tpl
+                        .map(|t| t.protocol_capability)
+                        .unwrap_or(WebProtocolCapability::ObservedTrafficOnly),
+                    requests: acc.requests.max(1),
+                    last_seen_at: acc.last_seen_at,
+                    browsers: acc.browsers.into_iter().collect(),
+                    already_registered: existing.is_some(),
+                    existing_agent_id: existing,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.last_seen_at
+                .total_cmp(&a.last_seen_at)
+                .then_with(|| b.requests.cmp(&a.requests))
+        });
+        out
+    }
 }
 
 fn apply_agent_strategy_to_plane(
@@ -2003,6 +2891,13 @@ fn resolve_or_create_agent_id(
         config_source: config_source.to_string(),
         access_note: adapter.map(|s| s.access_note.to_string()),
         observed_endpoints: BTreeMap::new(),
+        site_url: None,
+        site_domains: None,
+        favicon_url: None,
+        site_adapter_id: None,
+        protocol_capability: None,
+        mitm_authorized: None,
+        capability_policy: None,
     };
     agents.insert(id.clone(), def);
     id
@@ -2077,21 +2972,21 @@ fn find_registered_agent_id(
     if let Some(bundle) = bundle_id.filter(|s| !s.is_empty())
         && let Some((id, _)) = agents
             .iter()
-            .find(|(_, a)| a.bundle_id.as_deref() == Some(bundle))
+            .find(|(_, a)| a.kind != AgentKind::Web && a.bundle_id.as_deref() == Some(bundle))
     {
         return Some(id.clone());
     }
     if let Some(signing) = signing_identifier.filter(|s| !s.is_empty())
-        && let Some((id, _)) = agents
-            .iter()
-            .find(|(_, a)| a.signing_identifier.as_deref() == Some(signing))
+        && let Some((id, _)) = agents.iter().find(|(_, a)| {
+            a.kind != AgentKind::Web && a.signing_identifier.as_deref() == Some(signing)
+        })
     {
         return Some(id.clone());
     }
     if !executable.is_empty()
         && let Some((id, _)) = agents
             .iter()
-            .find(|(_, a)| !a.path.is_empty() && a.path == executable)
+            .find(|(_, a)| a.kind != AgentKind::Web && !a.path.is_empty() && a.path == executable)
     {
         return Some(id.clone());
     }
@@ -2103,13 +2998,18 @@ fn record_unknown_flow(
     unknown: &mut BTreeMap<String, StoredUnknownEntry>,
     record: &FlowRecord,
     executable: &str,
+    browser_label: Option<&str>,
     process_start_time: Option<f64>,
     parent_pid: Option<u32>,
     verification_level: AttributionConfidence,
     evidence: &[String],
     now_ms: f64,
 ) -> String {
-    let process_name = if !record.app.is_empty() && record.app != "unknown" {
+    let process_name = if let Some(br) = browser_label
+        && let Some(site_host) = pick_site_candidate_host(record, true)
+    {
+        format!("{br} · {site_host}")
+    } else if !record.app.is_empty() && record.app != "unknown" {
         record.app.clone()
     } else if !executable.is_empty() {
         path_basename(executable).to_string()
@@ -2126,10 +3026,16 @@ fn record_unknown_flow(
         && record.identity_key != "unknown")
         .then(|| record.identity_key.clone());
 
-    // 合理归并：按稳定身份 / 可执行路径 / 进程名归并同应用，避免同一个未知 CLI 因多次连接刷屏，
-    // 同时保留实例 PID 集合与验证证据。
+    // 合理归并：浏览器流量按站点域分组（避免把浏览器本身当成一个巨大未知 Agent），其余按稳定身份/路径/进程名归并。
     let group_key = if let Some(ref key) = stable_candidate {
         format!("key:{key}")
+    } else if browser_label.is_some()
+        && let Some(site_host) = pick_site_candidate_host(record, true)
+    {
+        format!(
+            "web-unk:{}",
+            canonicalize_site_host_for_observation(&site_host)
+        )
     } else if !executable.is_empty() {
         format!("exec:{executable}")
     } else {
@@ -2267,10 +3173,20 @@ fn materialize_agent(
         access_note: def.access_note.clone(),
         instances: (!agent_instances.is_empty()).then_some(agent_instances),
         observed_endpoints: (!observed_endpoints.is_empty()).then_some(observed_endpoints),
+        site_url: def.site_url.clone(),
+        site_domains: def.site_domains.clone(),
+        favicon_url: def.favicon_url.clone(),
+        site_adapter_id: def.site_adapter_id.clone(),
+        protocol_capability: def.protocol_capability,
+        mitm_authorized: def.mitm_authorized,
+        capability_policy: def.capability_policy.clone(),
     }
 }
 
 fn evaluate_install_state(def: &StoredAgentDef) -> (String, Option<bool>, String) {
+    if def.kind == AgentKind::Web {
+        return ("ok".to_string(), None, "web".to_string());
+    }
     if def.path.trim().is_empty() {
         let install = if def.config_source == "manual" {
             "manual"
@@ -2627,6 +3543,246 @@ fn write_profiles_strict(path: &Path, doc: &PersistedProfilesFile) -> Result<(),
 #[must_use]
 pub fn registry_now_ms() -> f64 {
     now_unix_ms() as f64
+}
+
+fn normalize_host_token(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn web_host_matches(candidate: &str, domain: &str) -> bool {
+    let c = normalize_host_token(candidate);
+    let d = normalize_host_token(domain);
+    if c.is_empty() || d.is_empty() {
+        return false;
+    }
+    c == d || c.ends_with(&format!(".{d}"))
+}
+
+fn canonicalize_web_url(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("web url cannot be empty".into());
+    }
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else if trimmed.contains("://") {
+        return Err("web agent URL only supports http or https".into());
+    } else {
+        ("https", trimmed)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if authority.is_empty() || authority.contains('@') {
+        return Err("invalid web agent host".into());
+    }
+    let host_only = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .map(|s| format!("{s}]"))
+            .unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or("").to_string()
+    };
+    let canonical_host = normalize_host_token(&host_only);
+    if canonical_host.is_empty()
+        || !canonical_host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+    {
+        return Err("invalid web agent hostname".into());
+    }
+    Ok((format!("{scheme}://{authority}"), canonical_host))
+}
+
+fn match_web_template_by_host(host: &str) -> Option<&'static WebTemplateSpec> {
+    let h = normalize_host_token(host);
+    if h.is_empty() {
+        return None;
+    }
+    BUILTIN_WEB_TEMPLATES.iter().find(|tpl| {
+        web_host_matches(&h, tpl.canonical_host)
+            || tpl.site_domains.iter().any(|d| web_host_matches(&h, d))
+    })
+}
+
+fn canonicalize_site_host_for_observation(host: &str) -> String {
+    let h = normalize_host_token(host);
+    match h.as_str() {
+        "chat.openai.com" | "ab.chatgpt.com" => "chatgpt.com".to_string(),
+        "doubao.com" | "ark.cn-beijing.volces.com" => "www.doubao.com".to_string(),
+        "aistudio.google.com" => "gemini.google.com".to_string(),
+        _ => h,
+    }
+}
+
+fn find_existing_web_agent_id(
+    agents: &BTreeMap<String, StoredAgentDef>,
+    stable_key: &str,
+    canonical_host: &str,
+) -> Option<String> {
+    if let Some((id, _)) = agents.iter().find(|(_, a)| a.stable_key == stable_key) {
+        return Some(id.clone());
+    }
+    agents
+        .iter()
+        .find(|(_, a)| {
+            a.kind == AgentKind::Web
+                && (a
+                    .site_url
+                    .as_deref()
+                    .and_then(|u| canonicalize_web_url(u).ok())
+                    .is_some_and(|(_, h)| h == canonical_host)
+                    || a.site_domains.as_deref().is_some_and(|ds| {
+                        ds.iter().any(|d| normalize_host_token(d) == canonical_host)
+                    }))
+        })
+        .map(|(id, _)| id.clone())
+}
+
+fn find_matching_web_agent_id(
+    agents: &BTreeMap<String, StoredAgentDef>,
+    record: &FlowRecord,
+) -> Option<String> {
+    if record.identity_key.starts_with("web:")
+        && let Some((id, _)) = agents
+            .iter()
+            .find(|(_, def)| def.kind == AgentKind::Web && def.stable_key == record.identity_key)
+    {
+        return Some(id.clone());
+    }
+    let candidates = [
+        record.origin_host.as_deref(),
+        record.referer_host.as_deref(),
+        (!record.host.is_empty()).then_some(record.host.as_str()),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        for (id, def) in agents {
+            if def.kind != AgentKind::Web {
+                continue;
+            }
+            if let Some(canon) = def.stable_key.strip_prefix("web:")
+                && web_host_matches(candidate, canon)
+            {
+                return Some(id.clone());
+            }
+            if def
+                .site_domains
+                .as_deref()
+                .is_some_and(|ds| ds.iter().any(|d| web_host_matches(candidate, d)))
+            {
+                return Some(id.clone());
+            }
+        }
+    }
+    None
+}
+
+fn infer_browser_label(
+    record: &FlowRecord,
+    executable: &str,
+    bundle_id: Option<&str>,
+) -> Option<String> {
+    if let Some(ref fam) = record.user_agent_family {
+        let label = match fam.as_str() {
+            "chrome" => Some("Chrome"),
+            "safari" => Some("Safari"),
+            "arc" => Some("Arc"),
+            "edge" => Some("Edge"),
+            "brave" => Some("Brave"),
+            "firefox" => Some("Firefox"),
+            "opera" => Some("Opera"),
+            "vivaldi" => Some("Vivaldi"),
+            "browser" => Some("Browser"),
+            _ => None,
+        };
+        if let Some(l) = label {
+            return Some(l.to_string());
+        }
+    }
+    let hay =
+        format!("{} {} {}", record.app, executable, bundle_id.unwrap_or("")).to_ascii_lowercase();
+    if hay.contains("chrome") {
+        Some("Chrome".to_string())
+    } else if hay.contains("safari") || hay.contains("webkit") {
+        Some("Safari".to_string())
+    } else if hay.contains("arc") || hay.contains("thebrowser") {
+        Some("Arc".to_string())
+    } else if hay.contains("edge") {
+        Some("Edge".to_string())
+    } else if hay.contains("brave") {
+        Some("Brave".to_string())
+    } else if hay.contains("firefox") {
+        Some("Firefox".to_string())
+    } else if hay.contains("comet") {
+        Some("Comet".to_string())
+    } else if hay.contains("/dia.app") {
+        Some("Dia".to_string())
+    } else {
+        None
+    }
+}
+
+fn pick_site_candidate_host(record: &FlowRecord, is_browser: bool) -> Option<String> {
+    if let Some(ref origin) = record.origin_host {
+        let h = normalize_host_token(origin);
+        if !h.is_empty() {
+            return Some(h);
+        }
+    }
+    if let Some(ref referer) = record.referer_host {
+        let h = normalize_host_token(referer);
+        if !h.is_empty() {
+            return Some(h);
+        }
+    }
+    let h = normalize_host_token(&record.host);
+    if h.is_empty() {
+        return None;
+    }
+    if is_browser || match_web_template_by_host(&h).is_some() {
+        return Some(h);
+    }
+    None
+}
+
+fn expand_tilde_path(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(rest).display().to_string();
+    }
+    raw.to_string()
+}
+
+fn inspect_app_bundle_plist(app_dir: &Path) -> Option<(Option<String>, Option<String>)> {
+    let plist = app_dir.join("Contents").join("Info.plist");
+    if !plist.is_file() {
+        return None;
+    }
+    let output = std::process::Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(&plist)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let bundle_id = val
+        .get("CFBundleIdentifier")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let name = val
+        .get("CFBundleDisplayName")
+        .or_else(|| val.get("CFBundleName"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some((bundle_id, name))
 }
 
 #[cfg(test)]
@@ -3148,6 +4304,250 @@ mod tests {
         );
         let after_uninstall = reg.list_agents(&plane.rules(), &proc_info);
         assert!(!after_uninstall.iter().any(|a| a.name == "ChatGPT"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn web_agent_lifecycle_cross_browser_attribution_dedup_and_legacy_migration() {
+        let tmp = std::env::temp_dir().join(format!("qioqio-web-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. 旧格式 agents.json 无 web 字段也能兼容迁移加载
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "agents": {
+                "app-legacy1": {
+                    "id": "app-legacy1",
+                    "stableKey": "exec:/usr/bin/legacy-cli",
+                    "name": "Legacy CLI",
+                    "kind": "cli",
+                    "path": "/usr/bin/legacy-cli",
+                    "ingressSources": ["cli_wrapper"],
+                    "attribution": { "source": "cli_wrapper", "confidence": "authoritative" },
+                    "configSource": "manual"
+                }
+            }
+        });
+        let agents_path = tmp.join("agents.json");
+        std::fs::write(
+            &agents_path,
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        let reg = AgentRegistry::load_or_init(agents_path, tmp.join("profiles.json"));
+        let rules = OrderedRuleStore::new();
+        let procs = FakeProcessInfo::default();
+        assert!(reg.get_agent("app-legacy1", &rules, &procs).is_some());
+
+        // 2. 第一批 5 个 Web 模板具备诚实协议支持级别区分
+        let tpls = reg.list_templates();
+        let web_tpls: Vec<_> = tpls.iter().filter(|t| t.kind == AgentKind::Web).collect();
+        assert_eq!(web_tpls.len(), 5);
+        assert_eq!(
+            web_tpls
+                .iter()
+                .find(|t| t.id == "deepseek-web")
+                .unwrap()
+                .protocol_capability,
+            Some(WebProtocolCapability::SiteAdapterEnhanced)
+        );
+        assert_eq!(
+            web_tpls
+                .iter()
+                .find(|t| t.id == "chatgpt-web")
+                .unwrap()
+                .protocol_capability,
+            Some(WebProtocolCapability::RegistrationOnly)
+        );
+
+        // 3. 注册 DeepSeek Web 与 Claude Web：不自动授权 MITM，重复域名自动去重
+        let ds = reg
+            .create_manual_agent_ext(
+                ManualAgentInput {
+                    name: String::new(),
+                    kind: AgentKind::Web,
+                    path: "https://chat.deepseek.com/a/chat/s/123".into(),
+                    bundle_id: None,
+                    endpoint: None,
+                    site_url: None,
+                    site_domains: vec![],
+                    favicon_url: None,
+                    site_adapter_id: None,
+                    protocol_capability: None,
+                    mitm_authorized: false,
+                    capability_policy: None,
+                    template_id: Some("deepseek-web".into()),
+                },
+                &rules,
+                &procs,
+                1_000.0,
+            )
+            .unwrap();
+        assert_eq!(ds.stable_key, "web:chat.deepseek.com");
+        assert_eq!(ds.mitm_authorized, Some(false));
+        assert_eq!(ds.install_state.as_deref(), Some("web"));
+
+        let ds_dup = reg
+            .create_manual_agent(
+                "DeepSeek Dup",
+                AgentKind::Web,
+                "chat.deepseek.com",
+                None,
+                None,
+                &rules,
+                &procs,
+                1_100.0,
+            )
+            .unwrap();
+        assert_eq!(ds_dup.id, ds.id);
+
+        let claude_web = reg
+            .create_manual_agent_ext(
+                ManualAgentInput {
+                    name: "Claude Web".into(),
+                    kind: AgentKind::Web,
+                    path: "https://claude.ai".into(),
+                    bundle_id: None,
+                    endpoint: None,
+                    site_url: None,
+                    site_domains: vec![],
+                    favicon_url: None,
+                    site_adapter_id: None,
+                    protocol_capability: None,
+                    mitm_authorized: false,
+                    capability_policy: None,
+                    template_id: Some("claude-web".into()),
+                },
+                &rules,
+                &procs,
+                1_200.0,
+            )
+            .unwrap();
+        assert_ne!(claude_web.id, ds.id);
+
+        // 4. 同浏览器（Chrome）访问不同 AI 网站分别归因；不同浏览器（Safari）访问同一网站归于同一 Web Agent
+        let chrome_ds = FlowRecord {
+            host: "api.deepseek.com".into(),
+            origin_host: Some("chat.deepseek.com".into()),
+            user_agent_family: Some("chrome".into()),
+            app: "Google Chrome".into(),
+            identity_key: "bundle:com.google.Chrome".into(),
+            identity_source: AttributionSource::SocketAttribution,
+            identity_confidence: AttributionConfidence::BestEffort,
+            client_pid: Some(4100),
+            ..FlowRecord::default()
+        };
+        assert_eq!(
+            reg.observe_flow(
+                &chrome_ds,
+                &FlowObservationContext {
+                    executable: Some(
+                        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into(),
+                    ),
+                    ..FlowObservationContext::default()
+                },
+                &procs,
+                2_000.0,
+                None,
+            ),
+            Some(ds.id.clone())
+        );
+
+        let chrome_claude = FlowRecord {
+            host: "claude.ai".into(),
+            user_agent_family: Some("chrome".into()),
+            app: "Google Chrome".into(),
+            identity_key: "bundle:com.google.Chrome".into(),
+            identity_source: AttributionSource::SocketAttribution,
+            identity_confidence: AttributionConfidence::BestEffort,
+            client_pid: Some(4100),
+            ..FlowRecord::default()
+        };
+        assert_eq!(
+            reg.observe_flow(
+                &chrome_claude,
+                &FlowObservationContext {
+                    executable: Some(
+                        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into(),
+                    ),
+                    ..FlowObservationContext::default()
+                },
+                &procs,
+                2_100.0,
+                None,
+            ),
+            Some(claude_web.id.clone())
+        );
+
+        let safari_ds = FlowRecord {
+            host: "chat.deepseek.com".into(),
+            user_agent_family: Some("safari".into()),
+            app: "Safari".into(),
+            identity_key: "bundle:com.apple.Safari".into(),
+            identity_source: AttributionSource::SocketAttribution,
+            identity_confidence: AttributionConfidence::BestEffort,
+            client_pid: Some(4200),
+            ..FlowRecord::default()
+        };
+        assert_eq!(
+            reg.observe_flow(
+                &safari_ds,
+                &FlowObservationContext {
+                    executable: Some("/Applications/Safari.app/Contents/MacOS/Safari".into()),
+                    ..FlowObservationContext::default()
+                },
+                &procs,
+                2_200.0,
+                None,
+            ),
+            Some(ds.id.clone())
+        );
+
+        // 5. 未注册网站流量留在 Unknown 并进入 observed_sites，绝不把浏览器变成 Agent
+        let chrome_unreg = FlowRecord {
+            host: "chatgpt.com".into(),
+            user_agent_family: Some("chrome".into()),
+            app: "Google Chrome".into(),
+            identity_key: "bundle:com.google.Chrome".into(),
+            identity_source: AttributionSource::SocketAttribution,
+            identity_confidence: AttributionConfidence::BestEffort,
+            client_pid: Some(4100),
+            ..FlowRecord::default()
+        };
+        assert_eq!(
+            reg.observe_flow(
+                &chrome_unreg,
+                &FlowObservationContext {
+                    executable: Some(
+                        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into(),
+                    ),
+                    ..FlowObservationContext::default()
+                },
+                &procs,
+                2_300.0,
+                None,
+            ),
+            None
+        );
+        let req_store = RequestStore::new();
+        let observed = reg.list_observed_sites(&req_store);
+        assert!(observed.iter().any(|s| {
+            s.canonical_host == "chatgpt.com"
+                && !s.already_registered
+                && s.browsers.contains(&"Chrome".to_string())
+        }));
+
+        // 6. 路径校验（存在的真实文件 vs 不存在路径）
+        let missing = reg.inspect_agent_path("/nonexistent/path/to/my-agent");
+        assert!(!missing.exists);
+        let fake_cli = tmp.join("my-custom-cli");
+        std::fs::write(&fake_cli, b"#!/bin/sh\necho ok\n").unwrap();
+        let found = reg.inspect_agent_path(fake_cli.to_str().unwrap());
+        assert!(found.exists);
+        assert_eq!(found.kind, AgentKind::Cli);
+        assert!(!found.already_registered);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

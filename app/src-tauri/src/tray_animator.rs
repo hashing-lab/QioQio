@@ -10,9 +10,9 @@
 //!   随后在持续流量期间按 10~30 秒随机节流播放；`Ears` 强制至少 5 秒冷却且仅响应有意义事件；
 //! - `Alert` 动画播完后切至带右下角感叹号的静态 `alert.png`，确保故障未解除前持续可辨识。
 
+use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use serde::{Deserialize, Serialize};
 
 /// 托盘高阶运行态模式（由前端持久化的 `menubar` WebView 唯一计算并同步）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -132,88 +132,344 @@ impl FrameStore {
         let alert_static = decode_png(include_bytes!("../icons/tray/alert.png"), "alert.png")?;
 
         let blink = decode_steps(&[
-            ("blink/001.png", include_bytes!("../icons/tray/blink/001.png"), 40),
-            ("blink/002.png", include_bytes!("../icons/tray/blink/002.png"), 45),
-            ("blink/003.png", include_bytes!("../icons/tray/blink/003.png"), 45),
-            ("blink/004.png", include_bytes!("../icons/tray/blink/004.png"), 65),
-            ("blink/005.png", include_bytes!("../icons/tray/blink/005.png"), 45),
-            ("blink/006.png", include_bytes!("../icons/tray/blink/006.png"), 45),
-            ("blink/007.png", include_bytes!("../icons/tray/blink/007.png"), 45),
-            ("blink/008.png", include_bytes!("../icons/tray/blink/008.png"), 40),
+            (
+                "blink/001.png",
+                include_bytes!("../icons/tray/blink/001.png"),
+                40,
+            ),
+            (
+                "blink/002.png",
+                include_bytes!("../icons/tray/blink/002.png"),
+                45,
+            ),
+            (
+                "blink/003.png",
+                include_bytes!("../icons/tray/blink/003.png"),
+                45,
+            ),
+            (
+                "blink/004.png",
+                include_bytes!("../icons/tray/blink/004.png"),
+                65,
+            ),
+            (
+                "blink/005.png",
+                include_bytes!("../icons/tray/blink/005.png"),
+                45,
+            ),
+            (
+                "blink/006.png",
+                include_bytes!("../icons/tray/blink/006.png"),
+                45,
+            ),
+            (
+                "blink/007.png",
+                include_bytes!("../icons/tray/blink/007.png"),
+                45,
+            ),
+            (
+                "blink/008.png",
+                include_bytes!("../icons/tray/blink/008.png"),
+                40,
+            ),
         ])?;
 
         let wag = decode_steps(&[
-            ("wag/001.png", include_bytes!("../icons/tray/wag/001.png"), 50),
-            ("wag/002.png", include_bytes!("../icons/tray/wag/002.png"), 50),
-            ("wag/003.png", include_bytes!("../icons/tray/wag/003.png"), 50),
-            ("wag/004.png", include_bytes!("../icons/tray/wag/004.png"), 50),
-            ("wag/005.png", include_bytes!("../icons/tray/wag/005.png"), 50),
-            ("wag/006.png", include_bytes!("../icons/tray/wag/006.png"), 50),
-            ("wag/007.png", include_bytes!("../icons/tray/wag/007.png"), 50),
-            ("wag/008.png", include_bytes!("../icons/tray/wag/008.png"), 50),
-            ("wag/009.png", include_bytes!("../icons/tray/wag/009.png"), 50),
-            ("wag/010.png", include_bytes!("../icons/tray/wag/010.png"), 50),
-            ("wag/011.png", include_bytes!("../icons/tray/wag/011.png"), 50),
-            ("wag/012.png", include_bytes!("../icons/tray/wag/012.png"), 50),
-            ("wag/013.png", include_bytes!("../icons/tray/wag/013.png"), 50),
-            ("wag/014.png", include_bytes!("../icons/tray/wag/014.png"), 50),
-            ("wag/015.png", include_bytes!("../icons/tray/wag/015.png"), 50),
-            ("wag/016.png", include_bytes!("../icons/tray/wag/016.png"), 50),
+            (
+                "wag/001.png",
+                include_bytes!("../icons/tray/wag/001.png"),
+                50,
+            ),
+            (
+                "wag/002.png",
+                include_bytes!("../icons/tray/wag/002.png"),
+                50,
+            ),
+            (
+                "wag/003.png",
+                include_bytes!("../icons/tray/wag/003.png"),
+                50,
+            ),
+            (
+                "wag/004.png",
+                include_bytes!("../icons/tray/wag/004.png"),
+                50,
+            ),
+            (
+                "wag/005.png",
+                include_bytes!("../icons/tray/wag/005.png"),
+                50,
+            ),
+            (
+                "wag/006.png",
+                include_bytes!("../icons/tray/wag/006.png"),
+                50,
+            ),
+            (
+                "wag/007.png",
+                include_bytes!("../icons/tray/wag/007.png"),
+                50,
+            ),
+            (
+                "wag/008.png",
+                include_bytes!("../icons/tray/wag/008.png"),
+                50,
+            ),
+            (
+                "wag/009.png",
+                include_bytes!("../icons/tray/wag/009.png"),
+                50,
+            ),
+            (
+                "wag/010.png",
+                include_bytes!("../icons/tray/wag/010.png"),
+                50,
+            ),
+            (
+                "wag/011.png",
+                include_bytes!("../icons/tray/wag/011.png"),
+                50,
+            ),
+            (
+                "wag/012.png",
+                include_bytes!("../icons/tray/wag/012.png"),
+                50,
+            ),
+            (
+                "wag/013.png",
+                include_bytes!("../icons/tray/wag/013.png"),
+                50,
+            ),
+            (
+                "wag/014.png",
+                include_bytes!("../icons/tray/wag/014.png"),
+                50,
+            ),
+            (
+                "wag/015.png",
+                include_bytes!("../icons/tray/wag/015.png"),
+                50,
+            ),
+            (
+                "wag/016.png",
+                include_bytes!("../icons/tray/wag/016.png"),
+                50,
+            ),
         ])?;
 
         let ears = decode_steps(&[
-            ("ears/001.png", include_bytes!("../icons/tray/ears/001.png"), 50),
-            ("ears/002.png", include_bytes!("../icons/tray/ears/002.png"), 50),
-            ("ears/003.png", include_bytes!("../icons/tray/ears/003.png"), 50),
-            ("ears/004.png", include_bytes!("../icons/tray/ears/004.png"), 50),
-            ("ears/005.png", include_bytes!("../icons/tray/ears/005.png"), 50),
-            ("ears/006.png", include_bytes!("../icons/tray/ears/006.png"), 50),
-            ("ears/007.png", include_bytes!("../icons/tray/ears/007.png"), 50),
-            ("ears/008.png", include_bytes!("../icons/tray/ears/008.png"), 50),
-            ("ears/009.png", include_bytes!("../icons/tray/ears/009.png"), 50),
-            ("ears/010.png", include_bytes!("../icons/tray/ears/010.png"), 50),
-            ("ears/011.png", include_bytes!("../icons/tray/ears/011.png"), 50),
-            ("ears/012.png", include_bytes!("../icons/tray/ears/012.png"), 50),
+            (
+                "ears/001.png",
+                include_bytes!("../icons/tray/ears/001.png"),
+                50,
+            ),
+            (
+                "ears/002.png",
+                include_bytes!("../icons/tray/ears/002.png"),
+                50,
+            ),
+            (
+                "ears/003.png",
+                include_bytes!("../icons/tray/ears/003.png"),
+                50,
+            ),
+            (
+                "ears/004.png",
+                include_bytes!("../icons/tray/ears/004.png"),
+                50,
+            ),
+            (
+                "ears/005.png",
+                include_bytes!("../icons/tray/ears/005.png"),
+                50,
+            ),
+            (
+                "ears/006.png",
+                include_bytes!("../icons/tray/ears/006.png"),
+                50,
+            ),
+            (
+                "ears/007.png",
+                include_bytes!("../icons/tray/ears/007.png"),
+                50,
+            ),
+            (
+                "ears/008.png",
+                include_bytes!("../icons/tray/ears/008.png"),
+                50,
+            ),
+            (
+                "ears/009.png",
+                include_bytes!("../icons/tray/ears/009.png"),
+                50,
+            ),
+            (
+                "ears/010.png",
+                include_bytes!("../icons/tray/ears/010.png"),
+                50,
+            ),
+            (
+                "ears/011.png",
+                include_bytes!("../icons/tray/ears/011.png"),
+                50,
+            ),
+            (
+                "ears/012.png",
+                include_bytes!("../icons/tray/ears/012.png"),
+                50,
+            ),
         ])?;
 
         let sleep_clip = decode_steps(&[
-            ("sleep/001.png", include_bytes!("../icons/tray/sleep/001.png"), 55),
-            ("sleep/002.png", include_bytes!("../icons/tray/sleep/002.png"), 65),
-            ("sleep/003.png", include_bytes!("../icons/tray/sleep/003.png"), 75),
-            ("sleep/004.png", include_bytes!("../icons/tray/sleep/004.png"), 90),
-            ("sleep/005.png", include_bytes!("../icons/tray/sleep/005.png"), 115),
+            (
+                "sleep/001.png",
+                include_bytes!("../icons/tray/sleep/001.png"),
+                55,
+            ),
+            (
+                "sleep/002.png",
+                include_bytes!("../icons/tray/sleep/002.png"),
+                65,
+            ),
+            (
+                "sleep/003.png",
+                include_bytes!("../icons/tray/sleep/003.png"),
+                75,
+            ),
+            (
+                "sleep/004.png",
+                include_bytes!("../icons/tray/sleep/004.png"),
+                90,
+            ),
+            (
+                "sleep/005.png",
+                include_bytes!("../icons/tray/sleep/005.png"),
+                115,
+            ),
         ])?;
 
         let wake = decode_steps(&[
-            ("wake/001.png", include_bytes!("../icons/tray/wake/001.png"), 65),
-            ("wake/002.png", include_bytes!("../icons/tray/wake/002.png"), 75),
-            ("wake/003.png", include_bytes!("../icons/tray/wake/003.png"), 85),
-            ("wake/004.png", include_bytes!("../icons/tray/wake/004.png"), 85),
-            ("wake/005.png", include_bytes!("../icons/tray/wake/005.png"), 90),
+            (
+                "wake/001.png",
+                include_bytes!("../icons/tray/wake/001.png"),
+                65,
+            ),
+            (
+                "wake/002.png",
+                include_bytes!("../icons/tray/wake/002.png"),
+                75,
+            ),
+            (
+                "wake/003.png",
+                include_bytes!("../icons/tray/wake/003.png"),
+                85,
+            ),
+            (
+                "wake/004.png",
+                include_bytes!("../icons/tray/wake/004.png"),
+                85,
+            ),
+            (
+                "wake/005.png",
+                include_bytes!("../icons/tray/wake/005.png"),
+                90,
+            ),
         ])?;
 
         let alert_clip = decode_steps(&[
-            ("alert/001.png", include_bytes!("../icons/tray/alert/001.png"), 60),
-            ("alert/002.png", include_bytes!("../icons/tray/alert/002.png"), 40),
-            ("alert/003.png", include_bytes!("../icons/tray/alert/003.png"), 50),
-            ("alert/004.png", include_bytes!("../icons/tray/alert/004.png"), 50),
-            ("alert/005.png", include_bytes!("../icons/tray/alert/005.png"), 90),
-            ("alert/006.png", include_bytes!("../icons/tray/alert/006.png"), 90),
-            ("alert/007.png", include_bytes!("../icons/tray/alert/007.png"), 65),
-            ("alert/008.png", include_bytes!("../icons/tray/alert/008.png"), 55),
-            ("alert/009.png", include_bytes!("../icons/tray/alert/009.png"), 50),
-            ("alert/010.png", include_bytes!("../icons/tray/alert/010.png"), 50),
+            (
+                "alert/001.png",
+                include_bytes!("../icons/tray/alert/001.png"),
+                60,
+            ),
+            (
+                "alert/002.png",
+                include_bytes!("../icons/tray/alert/002.png"),
+                40,
+            ),
+            (
+                "alert/003.png",
+                include_bytes!("../icons/tray/alert/003.png"),
+                50,
+            ),
+            (
+                "alert/004.png",
+                include_bytes!("../icons/tray/alert/004.png"),
+                50,
+            ),
+            (
+                "alert/005.png",
+                include_bytes!("../icons/tray/alert/005.png"),
+                90,
+            ),
+            (
+                "alert/006.png",
+                include_bytes!("../icons/tray/alert/006.png"),
+                90,
+            ),
+            (
+                "alert/007.png",
+                include_bytes!("../icons/tray/alert/007.png"),
+                65,
+            ),
+            (
+                "alert/008.png",
+                include_bytes!("../icons/tray/alert/008.png"),
+                55,
+            ),
+            (
+                "alert/009.png",
+                include_bytes!("../icons/tray/alert/009.png"),
+                50,
+            ),
+            (
+                "alert/010.png",
+                include_bytes!("../icons/tray/alert/010.png"),
+                50,
+            ),
         ])?;
 
         let connecting = decode_steps(&[
-            ("connecting/001.png", include_bytes!("../icons/tray/connecting/001.png"), 50),
-            ("connecting/002.png", include_bytes!("../icons/tray/connecting/002.png"), 50),
-            ("connecting/003.png", include_bytes!("../icons/tray/connecting/003.png"), 50),
-            ("connecting/004.png", include_bytes!("../icons/tray/connecting/004.png"), 50),
-            ("connecting/005.png", include_bytes!("../icons/tray/connecting/005.png"), 50),
-            ("connecting/006.png", include_bytes!("../icons/tray/connecting/006.png"), 50),
-            ("connecting/007.png", include_bytes!("../icons/tray/connecting/007.png"), 50),
-            ("connecting/008.png", include_bytes!("../icons/tray/connecting/008.png"), 50),
+            (
+                "connecting/001.png",
+                include_bytes!("../icons/tray/connecting/001.png"),
+                50,
+            ),
+            (
+                "connecting/002.png",
+                include_bytes!("../icons/tray/connecting/002.png"),
+                50,
+            ),
+            (
+                "connecting/003.png",
+                include_bytes!("../icons/tray/connecting/003.png"),
+                50,
+            ),
+            (
+                "connecting/004.png",
+                include_bytes!("../icons/tray/connecting/004.png"),
+                50,
+            ),
+            (
+                "connecting/005.png",
+                include_bytes!("../icons/tray/connecting/005.png"),
+                50,
+            ),
+            (
+                "connecting/006.png",
+                include_bytes!("../icons/tray/connecting/006.png"),
+                50,
+            ),
+            (
+                "connecting/007.png",
+                include_bytes!("../icons/tray/connecting/007.png"),
+                50,
+            ),
+            (
+                "connecting/008.png",
+                include_bytes!("../icons/tray/connecting/008.png"),
+                50,
+            ),
         ])?;
 
         Ok(Self {
@@ -429,7 +685,8 @@ impl AnimatorCore {
                 TrayMode::Sleeping => self.set_static_frame(StaticIcon::Sleep),
                 TrayMode::Alert => {
                     self.set_static_frame(StaticIcon::Alert);
-                    self.next_alert_reminder_at = Some(now + Duration::from_secs(ALERT_REMINDER_SECS));
+                    self.next_alert_reminder_at =
+                        Some(now + Duration::from_secs(ALERT_REMINDER_SECS));
                 }
                 TrayMode::Active => {
                     self.set_static_frame(StaticIcon::Idle);
@@ -484,10 +741,9 @@ impl AnimatorCore {
         {
             return None;
         }
-        if self
-            .last_ears_at
-            .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_secs(EARS_COOLDOWN_SECS))
-        {
+        if self.last_ears_at.is_some_and(|prev| {
+            now.saturating_duration_since(prev) < Duration::from_secs(EARS_COOLDOWN_SECS)
+        }) {
             return None;
         }
         let blocked_by_priority = self
@@ -544,9 +800,7 @@ impl AnimatorCore {
         if self.playing.is_none() {
             match self.mode {
                 TrayMode::Active => {
-                    let traffic_active = self
-                        .traffic_active_until
-                        .is_some_and(|until| now < until);
+                    let traffic_active = self.traffic_active_until.is_some_and(|until| now < until);
                     if !traffic_active {
                         self.traffic_active_until = None;
                         self.next_wag_at = None;
@@ -655,8 +909,7 @@ impl AnimatorCore {
             TrayMode::Alert => {
                 self.clear_ambient_timers();
                 self.start_clip(AnimationClip::Alert, now);
-                self.next_alert_reminder_at =
-                    Some(now + Duration::from_secs(ALERT_REMINDER_SECS));
+                self.next_alert_reminder_at = Some(now + Duration::from_secs(ALERT_REMINDER_SECS));
             }
             TrayMode::Active => {
                 self.next_alert_reminder_at = None;
@@ -721,10 +974,7 @@ const fn static_icon_for_mode(mode: TrayMode) -> StaticIcon {
 }
 
 enum AnimatorCmd {
-    SyncState {
-        mode: TrayMode,
-        reduce_motion: bool,
-    },
+    SyncState { mode: TrayMode, reduce_motion: bool },
     SetVisible(bool),
     NotifyTraffic,
     NotifyEvent(String),
@@ -836,12 +1086,7 @@ impl TrayAnimator {
     }
 }
 
-fn apply_frame(
-    app: &tauri::AppHandle,
-    tray_id: &str,
-    store: &FrameStore,
-    frame_ref: FrameRef,
-) {
+fn apply_frame(app: &tauri::AppHandle, tray_id: &str, store: &FrameStore, frame_ref: FrameRef) {
     let Some(tray) = app.tray_by_id(tray_id) else {
         return;
     };
@@ -855,7 +1100,11 @@ fn apply_frame(
 mod tests {
     use super::*;
 
-    fn advance_clip_to_end(core: &mut AnimatorCore, mut now: Instant, step_limit: usize) -> Instant {
+    fn advance_clip_to_end(
+        core: &mut AnimatorCore,
+        mut now: Instant,
+        step_limit: usize,
+    ) -> Instant {
         for _ in 0..step_limit {
             if core.playing_clip().is_none() {
                 break;
@@ -1049,13 +1298,25 @@ mod tests {
 
         // Ears 播完后 5 秒冷却内普通事件不再触发，且普通请求主题不触发
         let t2 = advance_clip_to_end(&mut core, t + Duration::from_millis(20), 20);
-        assert_eq!(core.on_event("request.started", t2 + Duration::from_secs(1)), None);
-        assert_eq!(core.on_event("rules.updated", t2 + Duration::from_secs(2)), None);
+        assert_eq!(
+            core.on_event("request.started", t2 + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            core.on_event("rules.updated", t2 + Duration::from_secs(2)),
+            None
+        );
 
         // 超过 5 秒冷却后能再次触发 Ears，且 Wag 播放中也会被 Ears 抢占
         let t3 = t + Duration::from_secs(6);
         let _ = core.tick(t3);
-        assert_eq!(core.on_traffic(t3), Some(FrameRef::ClipFrame { clip: AnimationClip::Wag, index: 0 }));
+        assert_eq!(
+            core.on_traffic(t3),
+            Some(FrameRef::ClipFrame {
+                clip: AnimationClip::Wag,
+                index: 0
+            })
+        );
         assert_eq!(
             core.on_event("rules.updated", t3 + Duration::from_millis(20)),
             Some(FrameRef::ClipFrame {

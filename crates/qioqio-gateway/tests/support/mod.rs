@@ -276,6 +276,7 @@ impl TestEcosystem {
                 fingerprints: None,
                 middleware: None,
                 hooks: None,
+                capability_bridge: None,
             });
             let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps)
                 .await

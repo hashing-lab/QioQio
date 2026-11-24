@@ -136,8 +136,8 @@ import type {
   UsageQuality,
 } from "@/lib/api/schema";
 
-export type AgentKind = "app" | "cli" | "custom" | "unknown";
-export type Discovery = "installed-app" | "cli-found" | "manual" | "unattributed";
+export type AgentKind = "app" | "cli" | "web" | "custom" | "unknown";
+export type Discovery = "installed-app" | "cli-found" | "web-site" | "manual" | "unattributed";
 export type Attribution = "high" | "medium" | "unknown";
 
 export type Agent = {
@@ -179,6 +179,13 @@ export type Agent = {
   accessNote?: string;
   instances?: import("@/lib/api/schema").AgentInstance[];
   observedEndpoints?: import("@/lib/api/schema").ObservedEndpoint[];
+  siteUrl?: string;
+  siteDomains?: string[];
+  faviconUrl?: string;
+  siteAdapterId?: string;
+  protocolCapability?: import("@/lib/api/schema").WebProtocolCapability;
+  mitmAuthorized?: boolean;
+  capabilityPolicy?: string;
 };
 
 export type Rule = {
@@ -384,6 +391,7 @@ export type Settings = {
   concurrency: number;
   telemetry: boolean;
   httpsInspection: boolean;
+  trafficMode: import("@/lib/api/schema").GlobalTrafficMode;
   /** 服务端口分项（00-port-map.md §3）：frontend/mitm(只读)/gateway/control(只读)/socks/launchPool/upstream。 */
   ports: PortsConfig;
   /** 多接入开关状态（可并存；network_extension 本轮只读展示）。 */

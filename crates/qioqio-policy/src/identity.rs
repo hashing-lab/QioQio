@@ -49,6 +49,9 @@ pub struct AppIdentity {
     /// 解释器运行的脚本路径：脚本是 Agent 的稳定身份（stage-6 task B）。
     #[serde(default)]
     pub script_path: String,
+    /// Web Agent 的规范化主域名（Phase 2：`web:<canonical_host>`）。
+    #[serde(default)]
+    pub web_domain: String,
 }
 
 fn default_name() -> String {
@@ -68,6 +71,7 @@ impl Default for AppIdentity {
             source: IdentitySource::Unknown,
             confidence: AttributionConfidence::Unknown,
             script_path: String::new(),
+            web_domain: String::new(),
         }
     }
 }
@@ -77,6 +81,9 @@ impl AppIdentity {
     pub fn stable_key(&self) -> String {
         if is_launch_source(self.source) && !self.launch_session_id.is_empty() {
             return format!("launch:{}:{}", self.executable, self.name);
+        }
+        if !self.web_domain.is_empty() {
+            return format!("web:{}", self.web_domain);
         }
         if !self.script_path.is_empty() {
             // 脚本是 Agent；解释器的 signing/bundle 归解释器，不能合并不同脚本。
@@ -153,6 +160,19 @@ pub fn validate_rule_key(stable_key: &str) -> Result<(), PolicyError> {
 pub fn app_from_stable_key(stable_key: &str, name: &str) -> AppIdentity {
     let key = stable_key.trim();
     let fallback_name = if name.is_empty() { "unknown" } else { name };
+    if let Some(rest) = key.strip_prefix("web:") {
+        return AppIdentity {
+            name: if name.is_empty() {
+                rest.to_string()
+            } else {
+                name.to_string()
+            },
+            web_domain: rest.to_ascii_lowercase(),
+            source: IdentitySource::SiteAdapter,
+            confidence: AttributionConfidence::BestEffort,
+            ..AppIdentity::default()
+        };
+    }
     if let Some(rest) = key.strip_prefix("signing:") {
         return AppIdentity {
             name: fallback_name.to_string(),
@@ -358,6 +378,23 @@ mod tests {
         let rebuilt = app_from_stable_key(&launch.stable_key(), "x");
         assert_eq!(rebuilt.stable_key(), launch.stable_key());
         assert_eq!(rebuilt.source, IdentitySource::ConsoleLaunch);
+
+        let web = app_from_stable_key("web:chat.deepseek.com", "DeepSeek Web");
+        assert_eq!(web.stable_key(), "web:chat.deepseek.com");
+        assert_eq!(web.source, IdentitySource::SiteAdapter);
+        assert_eq!(web.confidence, AttributionConfidence::BestEffort);
+        assert!(validate_rule_key(&web.stable_key()).is_ok());
+
+        let browser_with_web = AppIdentity {
+            name: "DeepSeek Web".into(),
+            bundle_id: "com.google.Chrome".into(),
+            executable: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into(),
+            web_domain: "chat.deepseek.com".into(),
+            source: IdentitySource::SiteAdapter,
+            confidence: AttributionConfidence::BestEffort,
+            ..AppIdentity::default()
+        };
+        assert_eq!(browser_with_web.stable_key(), "web:chat.deepseek.com");
     }
 
     #[test]

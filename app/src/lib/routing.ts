@@ -97,23 +97,56 @@ export function defaultRule(rules: Rule[]) {
   return rules.find((r) => r.origin === "default") ?? FALLBACK_DEFAULT_RULE;
 }
 
-export function agentStrategy(agentId: string, rules: Rule[]): Strategy {
-  const r = rules.find((x) => x.id === agentRuleId(agentId));
+export function findAgentRule(
+  agentOrId: string | Pick<Agent, "id" | "stableKey">,
+  rules: Rule[],
+): Rule | undefined {
+  const id = typeof agentOrId === "string" ? agentOrId : agentOrId.id;
+  const stableKey = typeof agentOrId === "string" ? undefined : agentOrId.stableKey;
+  return rules.find(
+    (x) =>
+      x.id === agentRuleId(id) ||
+      (x.origin === "agent" &&
+        ((stableKey != null && x.match.app === stableKey) || x.match.app === id)),
+  );
+}
+
+export function agentStrategy(
+  agentOrId: string | Pick<Agent, "id" | "stableKey">,
+  rules: Rule[],
+): Strategy {
+  const r = findAgentRule(agentOrId, rules);
   return r ? r.action : { kind: "inherit" };
 }
 
-export function effectiveAction(agentId: string, rules: Rule[]): RuleAction {
-  const r = rules.find((x) => x.id === agentRuleId(agentId) && x.enabled);
-  return r ? r.action : defaultRule(rules).action;
+export function effectiveAction(
+  agentOrId: string | Pick<Agent, "id" | "stableKey">,
+  rules: Rule[],
+): RuleAction {
+  const r = findAgentRule(agentOrId, rules);
+  return r && r.enabled ? r.action : defaultRule(rules).action;
 }
 
 /** Enabled custom rules evaluated before this agent's own rule that can capture some of its requests. */
-export function overridingRules(agentId: string, rules: Rule[]) {
-  const own = rules.findIndex((x) => x.id === agentRuleId(agentId));
+export function overridingRules(
+  agentOrId: string | Pick<Agent, "id" | "stableKey">,
+  rules: Rule[],
+) {
+  const id = typeof agentOrId === "string" ? agentOrId : agentOrId.id;
+  const stableKey = typeof agentOrId === "string" ? undefined : agentOrId.stableKey;
+  const matched = findAgentRule(agentOrId, rules);
+  const own = matched ? rules.findIndex((x) => x.id === matched.id) : -1;
   const limit = own === -1 ? rules.findIndex((x) => x.origin === "default") : own;
   return rules
     .slice(0, limit)
-    .filter((r) => r.enabled && r.origin === "custom" && (!r.match.app || r.match.app === agentId));
+    .filter(
+      (r) =>
+        r.enabled &&
+        r.origin === "custom" &&
+        (!r.match.app ||
+          r.match.app === id ||
+          (stableKey != null && r.match.app === stableKey)),
+    );
 }
 
 export function describeMatch(m: RuleMatch, agents: Agent[]) {
@@ -200,6 +233,11 @@ export function bypassAvailability(
     return {
       ok: false,
       reason: "未知来源无法单独绕过：系统代理不支持按进程设置例外。可按域名加入绕过列表。",
+    };
+  if (agent.kind === "web")
+    return {
+      ok: false,
+      reason: `${agent.name} 通过浏览器接入系统代理，不支持按进程设置例外；可按域名加入绕过列表或调整站点策略。`,
     };
   const access = agentAccess(agent, settings);
   if (access === "env-proxy") return { ok: true };

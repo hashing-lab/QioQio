@@ -597,4 +597,5 @@ export const DEFAULT_SETTINGS = {
   concurrency: 16,
   telemetry: false,
   httpsInspection: true,
+  trafficMode: "normal_routing" as const,
 };

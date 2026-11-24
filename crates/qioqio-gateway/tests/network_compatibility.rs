@@ -761,6 +761,7 @@ async fn stage08_tls_wire_impersonation_observed_ingress_and_pinning_passthrough
             fingerprints: None,
             middleware: None,
             hooks: None,
+            capability_bridge: None,
         }),
     )
     .await

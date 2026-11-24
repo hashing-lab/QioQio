@@ -165,6 +165,7 @@ async fn start_gateway_pair(
         fingerprints: Some(Arc::clone(&fingerprints)),
         middleware: None,
         hooks: None,
+        capability_bridge: None,
     });
     let mitm = MitmServer::bind(Arc::new(cfg.clone()), mitm_deps)
         .await

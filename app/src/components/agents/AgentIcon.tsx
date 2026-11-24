@@ -144,13 +144,58 @@ const ART: Record<string, Art> = {
   pi: terminal("PI", "#38bdf8"),
   aider: terminal("A", "#4ade80"),
   crush: terminal("C", "#f472b6"),
+  "deepseek-web": {
+    bg: ["#4f6ef7", "#2e46c7"],
+    glyph: (
+      <g fill="none" stroke="#ffffff" strokeWidth="3.6" strokeLinecap="round" strokeLinejoin="round">
+        <circle cx="32" cy="32" r="17" opacity="0.28" />
+        <path d="M21 26 C26 18 39 18 44 27 C46 32 42 44 31 44 C22 44 19 36 22 30" />
+        <circle cx="35" cy="30" r="2.6" fill="#fff" stroke="none" />
+      </g>
+    ),
+  },
+  "doubao-web": {
+    bg: ["#2bb673", "#12804c"],
+    glyph: (
+      <g fill="none" stroke="#ffffff" strokeWidth="3.4">
+        <circle cx="32" cy="32" r="16" />
+        <path d="M24 31 c3 -5 13 -5 16 0" strokeLinecap="round" />
+        <circle cx="26" cy="28" r="2" fill="#fff" stroke="none" />
+        <circle cx="38" cy="28" r="2" fill="#fff" stroke="none" />
+      </g>
+    ),
+  },
 };
 
-function resolveAgentArt(agent: Pick<Agent, "id" | "name" | "kind">): Art | undefined {
+const webTile = (letter: string, bg: [string, string]): Art => ({
+  bg,
+  glyph: (
+    <g>
+      <circle cx="32" cy="32" r="18" fill="none" stroke="#ffffff" strokeOpacity="0.28" strokeWidth="2.5" />
+      <ellipse cx="32" cy="32" rx="9" ry="18" fill="none" stroke="#ffffff" strokeOpacity="0.22" strokeWidth="2" />
+      <line x1="14" y1="32" x2="50" y2="32" stroke="#ffffff" strokeOpacity="0.22" strokeWidth="2" />
+      <text
+        x="32"
+        y="40"
+        textAnchor="middle"
+        fontSize="22"
+        fontWeight="700"
+        fill="#fff"
+        fontFamily="-apple-system, system-ui"
+      >
+        {letter}
+      </text>
+    </g>
+  ),
+});
+
+function resolveAgentArt(agent: Pick<Agent, "id" | "name" | "kind" | "siteAdapterId">): Art | undefined {
   if (ART[agent.id]) return ART[agent.id];
-  const lower = `${agent.id} ${agent.name}`.toLowerCase();
+  const lower = `${agent.id} ${agent.name} ${agent.siteAdapterId ?? ""}`.toLowerCase();
+  if (lower.includes("deepseek")) return ART["deepseek-web"];
+  if (lower.includes("doubao") || lower.includes("豆包")) return ART["doubao-web"];
   if (lower.includes("claude")) return ART["claude-code"];
-  if (lower.includes("codex")) return ART["codex"];
+  if (lower.includes("codex") || lower.includes("chatgpt")) return ART["codex"];
   if (lower.includes("cursor")) return ART["cursor"];
   if (lower.includes("gemini")) return ART["gemini-cli"];
   if (lower.includes("zed")) return ART["zed"];
@@ -159,6 +204,7 @@ function resolveAgentArt(agent: Pick<Agent, "id" | "name" | "kind">): Art | unde
   if (/\bpi\b/.test(lower) || lower.includes("pi cli")) return ART["pi"];
   if (lower.includes("aider")) return ART["aider"];
   if (lower.includes("crush")) return ART["crush"];
+  if (agent.kind === "web") return webTile(agent.name.slice(0, 1).toUpperCase() || "W", ["#3b82f6", "#1d4ed8"]);
   return undefined;
 }
 
@@ -167,7 +213,7 @@ export function AgentIcon({
   size = 52,
   className,
 }: {
-  agent: Pick<Agent, "id" | "name" | "kind">;
+  agent: Pick<Agent, "id" | "name" | "kind" | "siteAdapterId">;
   size?: number;
   className?: string;
 }) {

@@ -15,20 +15,25 @@ import { QioLogo } from "@/components/agents/AgentIcon";
 import { Switch } from "@/components/ui/controls";
 import { SegmentedControl } from "@/components/ui/Primitives";
 import {
-  defaultActionForTrafficPolicy,
   deriveMenuBarSnapshot,
   deriveTrayMode,
   type GlobalTrafficPolicy,
   type MenuBarTone,
 } from "@/core/menuBarState";
+import { api, ApiError } from "@/lib/api/client";
 import {
+  emergencyRestoreProxyLocalFromHost,
+  hasTauriRuntime,
   hideMenubarPopoverFromHost,
+  inspectLocalProxyRecoveryFromHost,
   quitAppFromHost,
   refreshBridgeFromHost,
   resizeMenubarPopoverFromHost,
   showMainWindowFromHost,
   syncTrayStateFromHost,
   updateTrayTooltipFromHost,
+  type LocalEmergencyRestoreResult,
+  type LocalRecoverySnapshot,
 } from "@/lib/api/bridge";
 import { DEMO_MODE } from "@/lib/demo/demoMode";
 import { cn } from "@/lib/cn";
@@ -102,13 +107,19 @@ export function NativeMenuBarApp() {
   const providers = useQio((s) => s.providers);
   const agents = useQio((s) => s.agents);
   const rules = useQio((s) => s.rules);
+  const settings = useQio((s) => s.settings);
   const checks = useQio((s) => s.checks);
   const setTakeover = useQio((s) => s.setTakeover);
-  const restoreProxy = useQio((s) => s.restoreProxy);
-  const setDefaultAction = useQio((s) => s.setDefaultAction);
+  const setGlobalTrafficMode = useQio((s) => s.setGlobalTrafficMode);
   const runChecks = useQio((s) => s.runChecks);
 
   const [reconnecting, setReconnecting] = React.useState(false);
+  const [restoring, setRestoring] = React.useState(false);
+  const [localRecovery, setLocalRecovery] = React.useState<LocalRecoverySnapshot | null>(null);
+  const [restoreFeedback, setRestoreFeedback] = React.useState<{
+    tone: "ok" | "warn" | "err";
+    text: string;
+  } | null>(null);
   const rootRef = React.useRef<HTMLDivElement>(null);
 
   React.useLayoutEffect(() => {
@@ -147,6 +158,46 @@ export function NativeMenuBarApp() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  React.useEffect(() => {
+    let active = true;
+    const pollLocal = () => {
+      void inspectLocalProxyRecoveryFromHost().then((snap) => {
+        if (active && snap) setLocalRecovery(snap);
+      });
+    };
+    pollLocal();
+    const ms = connection !== "open" || proxy.status === "conflict" ? 3000 : 12000;
+    const id = window.setInterval(pollLocal, ms);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [connection, proxy.status]);
+
+  React.useEffect(() => {
+    if (!hasTauriRuntime()) return;
+    let unlisten: (() => void) | null = null;
+    void import("@tauri-apps/api/event").then(async ({ listen }) => {
+      unlisten = await listen<LocalEmergencyRestoreResult>("qioqio://local-recovery", (ev) => {
+        const res = ev.payload;
+        if (!res) return;
+        setRestoreFeedback({
+          tone:
+            res.status === "restored" || res.status === "already_clean"
+              ? "ok"
+              : res.status === "conflict"
+                ? "warn"
+                : "err",
+          text: res.detail,
+        });
+        void inspectLocalProxyRecoveryFromHost().then((snap) => {
+          if (snap) setLocalRecovery(snap);
+        });
+      });
+    });
+    return () => unlisten?.();
+  }, []);
+
   const snapshot = React.useMemo(
     () =>
       deriveMenuBarSnapshot({
@@ -157,8 +208,10 @@ export function NativeMenuBarApp() {
         providers,
         agents,
         rules,
+        trafficMode: settings.trafficMode,
+        localRecovery,
       }),
-    [connection, gateway, proxy, runtime, providers, agents, rules],
+    [connection, gateway, proxy, runtime, providers, agents, rules, settings.trafficMode, localRecovery],
   );
 
   const trayMode = React.useMemo(
@@ -169,11 +222,12 @@ export function NativeMenuBarApp() {
         proxy,
         runtime,
         rules,
+        trafficMode: settings.trafficMode,
         ingress,
         agents,
         reconnecting,
       }),
-    [connection, gateway, proxy, runtime, rules, ingress, agents, reconnecting],
+    [connection, gateway, proxy, runtime, rules, settings.trafficMode, ingress, agents, reconnecting],
   );
 
   React.useEffect(() => {
@@ -196,18 +250,71 @@ export function NativeMenuBarApp() {
     const ro = new ResizeObserver(syncSize);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [snapshot.incident]);
+  }, [snapshot.incident, restoreFeedback]);
 
-  const isTransitioning = snapshot.iconState === "transitioning" || reconnecting;
+  const isTransitioning = snapshot.iconState === "transitioning" || reconnecting || restoring;
   const proxySwitchDisabled =
-    !snapshot.proxyTakenOver && (connection !== "open" || gateway.status === "starting");
-  const hasDefaultRule = rules.some((r) => r.origin === "default");
+    connection !== "open" || gateway.status === "starting" || restoring;
 
   const handleProxySwitch = (nextChecked: boolean) => {
-    if (nextChecked) {
-      setTakeover(true);
-    } else {
-      restoreProxy();
+    setTakeover(nextChecked);
+  };
+
+  const applyLocalOutcomeFeedback = (res: LocalEmergencyRestoreResult) => {
+    setRestoreFeedback({
+      tone:
+        res.status === "restored" || res.status === "already_clean"
+          ? "ok"
+          : res.status === "conflict"
+            ? "warn"
+            : "err",
+      text: res.detail,
+    });
+  };
+
+  const handleEmergencyRestore = async () => {
+    if (restoring) return;
+    setRestoring(true);
+    setRestoreFeedback(null);
+    try {
+      if (connection === "open") {
+        try {
+          const r = await api.proxyRestore();
+          if (r.restored) {
+            await api.patchIngress("system_proxy", false).catch(() => undefined);
+          }
+          await refreshAll();
+          setRestoreFeedback({
+            tone: r.restored ? "ok" : "warn",
+            text: r.restored
+              ? r.network.length > 0
+                ? `已通过 Daemon 恢复 ${r.network.join("、")}（Gateway 保持运行）`
+                : "系统代理已恢复，无需额外变更"
+              : "未执行恢复：请检查系统代理或尝试离线本地恢复",
+          });
+          return;
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 409) {
+            setRestoreFeedback({
+              tone: "warn",
+              text: err.userMessage || "检测到系统代理冲突，已保留当前用户设置",
+            });
+            return;
+          }
+          // Daemon 不可达/超时/失败时自动降级到不依赖 Daemon 的本地恢复通道
+        }
+      }
+      const localRes = await emergencyRestoreProxyLocalFromHost(true);
+      applyLocalOutcomeFeedback(localRes);
+      const snap = await inspectLocalProxyRecoveryFromHost();
+      if (snap) setLocalRecovery(snap);
+    } catch (err) {
+      setRestoreFeedback({
+        tone: "err",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setRestoring(false);
     }
   };
 
@@ -295,11 +402,12 @@ export function NativeMenuBarApp() {
                     {snapshot.incident.canIndependentRestore && (
                       <button
                         type="button"
-                        onClick={() => restoreProxy()}
-                        className="inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-md bg-amber-600 px-2 text-[11px] font-medium text-white transition-colors hover:bg-amber-700 dark:bg-amber-500 dark:text-zinc-950 dark:hover:bg-amber-400"
+                        disabled={restoring}
+                        onClick={() => void handleEmergencyRestore()}
+                        className="inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-md bg-amber-600 px-2 text-[11px] font-medium text-white transition-colors hover:bg-amber-700 disabled:opacity-50 dark:bg-amber-500 dark:text-zinc-950 dark:hover:bg-amber-400"
                       >
-                        <RotateCcw className="size-3" />
-                        <span>紧急恢复代理</span>
+                        <RotateCcw className={cn("size-3", restoring && "animate-spin")} />
+                        <span>{restoring ? "恢复中..." : "紧急恢复代理"}</span>
                       </button>
                     )}
 
@@ -333,6 +441,22 @@ export function NativeMenuBarApp() {
             </div>
           )}
 
+          {restoreFeedback && (
+            <div
+              role="status"
+              className={cn(
+                "mx-1 mb-1.5 rounded-lg px-2.5 py-1.5 text-[11px] leading-snug",
+                restoreFeedback.tone === "ok"
+                  ? "bg-emerald-500/10 text-emerald-800 dark:text-emerald-300"
+                  : restoreFeedback.tone === "warn"
+                    ? "bg-amber-500/12 text-amber-900 dark:text-amber-200"
+                    : "bg-red-500/12 text-red-700 dark:text-red-300",
+              )}
+            >
+              {restoreFeedback.text}
+            </div>
+          )}
+
           <div className="my-1 border-t border-zinc-200/80 dark:border-white/[0.08]" />
 
           {/* 3. System Proxy Takeover Switch */}
@@ -355,10 +479,11 @@ export function NativeMenuBarApp() {
               ariaLabel="全局流量策略"
               compact
               fullWidth
+              disabled={connection !== "open"}
               value={snapshot.trafficPolicy}
               onChange={(next) => {
-                if (!hasDefaultRule || connection !== "open") return;
-                setDefaultAction(defaultActionForTrafficPolicy(next));
+                if (connection !== "open") return;
+                void setGlobalTrafficMode(next);
               }}
               options={[
                 { value: "normal_routing", label: "正常路由" },

@@ -10,7 +10,7 @@ export function strategyTag(
 ): { text: string; tone: Tone | "plain"; title: string } {
   if (agent.kind !== "unknown" && agentAccess(agent, settings) === "none")
     return { text: "未接入", tone: "off", title: "仅 CLI 模式下，应用流量不经过 QioQio" };
-  const s = agentStrategy(agent.id, rules);
+  const s = agentStrategy(agent, rules);
   switch (s.kind) {
     case "inherit": {
       const d = defaultRule(rules).action;

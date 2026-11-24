@@ -1271,6 +1271,7 @@ async fn config_rejects_empty_internal_token() {
             fingerprints: None,
             middleware: None,
             hooks: None,
+            capability_bridge: None,
         }),
     )
     .await;

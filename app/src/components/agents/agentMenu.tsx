@@ -17,13 +17,15 @@ import {
   actionLabel,
   bypassAvailability,
   defaultRule,
+  findAgentRule,
   modelName,
   UNKNOWN_ID,
 } from "@/lib/routing";
 
 /** One menu definition for both right-click and the ··· button. */
 export function buildAgentMenu(agent: Agent, s: Store): MenuEntry[] {
-  const current = agentStrategy(agent.id, s.rules);
+  const matchedRule = findAgentRule(agent, s.rules);
+  const current = agentStrategy(agent, s.rules);
   const def = defaultRule(s.rules).action;
   const set = (st: Strategy) => s.setAgentStrategy(agent.id, st);
   const bp = bypassAvailability(agent, s.settings);
@@ -120,7 +122,8 @@ export function buildAgentMenu(agent: Agent, s: Store): MenuEntry[] {
       type: "item",
       label: current.kind === "inherit" ? "在路由规则中查看（默认规则）" : "在路由规则中查看",
       icon: <ArrowUpRight />,
-      onSelect: () => s.showRule(current.kind === "inherit" ? "r-default" : agentRuleId(agent.id)),
+      onSelect: () =>
+        s.showRule(current.kind === "inherit" ? "r-default" : (matchedRule?.id ?? agentRuleId(agent.id))),
     },
     { type: "separator" },
   );

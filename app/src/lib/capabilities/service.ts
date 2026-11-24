@@ -46,13 +46,26 @@ export async function triggerCapabilityScan(
 export async function persistCapabilityGovernance(
   governance: CapabilityGovernanceState,
   event?: CapabilityActivityEvent,
-): Promise<{ governance: CapabilityGovernanceState; dataSource: CapabilityDataSource }> {
+  expectedRevision?: number,
+): Promise<{
+  governance: CapabilityGovernanceState;
+  dataSource: CapabilityDataSource;
+  capabilityRevision?: number;
+}> {
   if (DEMO_MODE) {
     return {
       governance: updateMockGovernance(governance, event),
       dataSource: "demo",
     };
   }
-  const res = await api.putCapabilitiesGovernance(governance, event);
-  return { governance: res.governance, dataSource: "daemon" };
+  const res = await api.putCapabilitiesGovernance(
+    governance,
+    event,
+    expectedRevision ?? governance.revision,
+  );
+  return {
+    governance: res.governance,
+    dataSource: "daemon",
+    capabilityRevision: res.capabilityRevision,
+  };
 }

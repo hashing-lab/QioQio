@@ -26,6 +26,8 @@ import {
   bypassAvailability,
   defaultRule,
   describeMatch,
+  findAgentRule,
+  overridingRules,
   UNKNOWN_ID,
 } from "@/lib/routing";
 import { ago, clock } from "@/lib/format";
@@ -34,13 +36,21 @@ import { StrategyPicker } from "./StrategyPicker";
 import { buildAgentMenu } from "./agentMenu";
 import { DropdownMenu } from "@/components/ui/menu";
 import { Button } from "@/components/ui/button";
-import { Chip, Select, Spinner, Tip } from "@/components/ui/controls";
+import { Chip, Select, Spinner, Switch, Tip } from "@/components/ui/controls";
 
 const DISCOVERY: Record<Agent["discovery"], string> = {
   "installed-app": "已安装应用",
   "cli-found": "已发现 CLI",
+  "web-site": "Web 站点",
   manual: "手动添加",
   unattributed: "无法确认来源",
+};
+
+const WEB_CAP_LABEL: Record<NonNullable<Agent["protocolCapability"]>, { label: string; tone: "ok" | "info" | "neutral" }> = {
+  site_adapter_enhanced: { label: "Site Adapter 已适配", tone: "ok" },
+  site_adapter_read_only: { label: "只读站点适配", tone: "info" },
+  observed_traffic_only: { label: "仅流量观察", tone: "neutral" },
+  registration_only: { label: "仅支持站点注册", tone: "neutral" },
 };
 
 export function AgentInspector({ onClose }: { onClose?: () => void }) {
@@ -49,16 +59,13 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
   if (!agent) return null;
   const isUnknown = agent.id === UNKNOWN_ID;
   const t = trafficOf(agent.id, s.requests, s.now);
-  const strategy = agentStrategy(agent.id, s.rules);
+  const matchedRule = findAgentRule(agent, s.rules);
+  const strategy = agentStrategy(agent, s.rules);
   const def = defaultRule(s.rules).action;
   const ruleIndex = s.rules.findIndex(
-    (r) => r.id === (strategy.kind === "inherit" ? "r-default" : agentRuleId(agent.id)),
+    (r) => r.id === (strategy.kind === "inherit" ? "r-default" : (matchedRule?.id ?? agentRuleId(agent.id))),
   );
-  const overriding = s.rules
-    .slice(0, ruleIndex)
-    .filter(
-      (r) => r.enabled && r.origin === "custom" && (!r.match.app || r.match.app === agent.id),
-    );
+  const overriding = overridingRules(agent, s.rules);
   const bypass = bypassAvailability(agent, s.settings);
   const access = agentAccess(agent, s.settings);
   const unknownProcs = s.unknown.filter((u) => !u.ignored);
@@ -125,6 +132,17 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
                   : "没有未归因进程"
               }
             />
+          ) : agent.kind === "web" ? (
+            <StatusRow
+              icon={<Cpu />}
+              k="站点识别"
+              tone="on"
+              v={
+                agent.siteDomains?.length
+                  ? `${agent.siteDomains.slice(0, 2).join(" / ")}${agent.siteDomains.length > 2 ? ` 等 ${agent.siteDomains.length} 个域名` : ""}`
+                  : (agent.siteUrl ?? agent.path)
+              }
+            />
           ) : (
             <StatusRow
               icon={<Cpu />}
@@ -185,6 +203,45 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
           <Notice tone="info" className="mt-3">
             {agent.accessNote}
           </Notice>
+        )}
+
+        {agent.kind === "web" && (
+          <div className="mt-3 rounded-[10px] border border-line bg-black/[0.02] px-3 py-2.5 text-[11.5px] dark:bg-white/[0.025]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-fg">Web Agent 站点与协议能力</span>
+              {agent.protocolCapability && (
+                <Chip tone={WEB_CAP_LABEL[agent.protocolCapability].tone}>
+                  {WEB_CAP_LABEL[agent.protocolCapability].label}
+                </Chip>
+              )}
+            </div>
+            {agent.siteDomains && agent.siteDomains.length > 0 && (
+              <div className="mt-1.5 flex flex-wrap gap-1">
+                {agent.siteDomains.map((d) => (
+                  <span
+                    key={d}
+                    className="rounded bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10.5px] text-fg-2 dark:bg-white/[0.07]"
+                  >
+                    {d}
+                  </span>
+                ))}
+              </div>
+            )}
+            <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-line pt-2">
+              <div className="min-w-0">
+                <div className="text-[11.5px] font-medium text-fg">授权该站点 MITM 与内容适配</div>
+                <div className="text-[10.5px] text-fg-3">
+                  默认关闭：注册网站绝不自动允许全部域名 MITM 或改写
+                </div>
+              </div>
+              <Switch
+                size="sm"
+                checked={Boolean(agent.mitmAuthorized)}
+                onChange={(v) => s.updateAgent(agent.id, { mitmAuthorized: v })}
+                label={`授权 ${agent.name} MITM`}
+              />
+            </div>
+          </div>
         )}
 
         {access === "none" && (
@@ -398,8 +455,26 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
                     策略：{clientPol.skillPolicy}/{clientPol.toolPolicy}/{clientPol.mcpPolicy}
                   </Chip>
                 ) : (
-                  <Chip>遵循全局 Capability 策略</Chip>
+                  <Chip>
+                    策略：
+                    {agent.capabilityPolicy === "enabled"
+                      ? "独立启用"
+                      : agent.capabilityPolicy === "disabled"
+                        ? "已禁用"
+                        : "继承全局"}
+                  </Chip>
                 )}
+                <Select
+                  ariaLabel="Agent Capability Policy"
+                  value={agent.capabilityPolicy ?? "inherit"}
+                  onChange={(v) => s.updateAgent(agent.id, { capabilityPolicy: v })}
+                  options={[
+                    { value: "inherit", label: "Capability：继承全局" },
+                    { value: "enabled", label: "Capability：启用注入" },
+                    { value: "disabled", label: "Capability：禁用注入" },
+                  ]}
+                  className="ml-auto w-[160px]"
+                />
               </div>
             </div>
           );

@@ -132,6 +132,7 @@ impl IdentityResolver for LaunchIdentityResolver {
             source: AttributionSource::ConsoleLaunch,
             confidence: AttributionConfidence::Authoritative,
             script_path: String::new(),
+            web_domain: String::new(),
         }
     }
 }

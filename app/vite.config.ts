@@ -8,6 +8,17 @@ import { fileURLToPath, URL } from "node:url";
 // Tauri 前端：固定端口与 tauri.conf.json 的 devUrl 对齐
 const host = process.env.TAURI_DEV_HOST;
 
+function readExpectedApiRevision(): number {
+  try {
+    const coreLib = readFileSync(new URL("../crates/qioqio-core/src/lib.rs", import.meta.url), "utf8");
+    const m = coreLib.match(/pub const DAEMON_API_REVISION:\s*u32\s*=\s*(\d+);/);
+    if (m) return Number(m[1]);
+  } catch {
+    /* ignore */
+  }
+  return 13;
+}
+
 function readAppBuildMeta() {
   let version = "0.1.0";
   try {
@@ -31,7 +42,7 @@ function readAppBuildMeta() {
   }
   const profile = process.env.TAURI_ENV_DEBUG ? "debug" : "release";
   const buildId = `${version}+${gitSha}.${profile}`;
-  return { version, gitSha, buildId, expectedApiRevision: 12 };
+  return { version, gitSha, buildId, expectedApiRevision: readExpectedApiRevision() };
 }
 
 const buildMeta = readAppBuildMeta();

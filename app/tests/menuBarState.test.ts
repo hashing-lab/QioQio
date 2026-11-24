@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
-  defaultActionForTrafficPolicy,
   deriveMenuBarSnapshot,
   deriveTrayMode,
-  trafficPolicyFromDefaultRule,
+  resolveTrafficPolicy,
+  trafficPolicyLabel,
   type MenuBarDerivationInput,
 } from "../src/core/menuBarState";
 import type { Agent, Rule } from "../src/data/types";
@@ -41,24 +41,33 @@ function baseInput(overrides: Partial<MenuBarDerivationInput> = {}): MenuBarDeri
     providers: [],
     agents: [],
     rules: [DEFAULT_KEEP_RULE],
+    trafficMode: "normal_routing",
     ...overrides,
   };
 }
 
 describe("menuBarState", () => {
-  test("maps default rule action cleanly to/from GlobalTrafficPolicy", () => {
-    expect(trafficPolicyFromDefaultRule([])).toBe("normal_routing");
-    expect(trafficPolicyFromDefaultRule([DEFAULT_KEEP_RULE])).toBe("normal_routing");
-    expect(
-      trafficPolicyFromDefaultRule([{ ...DEFAULT_KEEP_RULE, action: { kind: "passthrough" } }]),
-    ).toBe("llm_passthrough");
-    expect(
-      trafficPolicyFromDefaultRule([{ ...DEFAULT_KEEP_RULE, action: { kind: "bypass" } }]),
-    ).toBe("full_bypass");
+  test("resolves GlobalTrafficPolicy independently of persisted rules", () => {
+    expect(resolveTrafficPolicy(undefined)).toBe("normal_routing");
+    expect(resolveTrafficPolicy("normal_routing")).toBe("normal_routing");
+    expect(resolveTrafficPolicy("llm_passthrough")).toBe("llm_passthrough");
+    expect(resolveTrafficPolicy("full_bypass")).toBe("full_bypass");
+    expect(trafficPolicyLabel("llm_passthrough")).toBe("LLM 流量直通");
 
-    expect(defaultActionForTrafficPolicy("normal_routing")).toEqual({ kind: "keep" });
-    expect(defaultActionForTrafficPolicy("llm_passthrough")).toEqual({ kind: "passthrough" });
-    expect(defaultActionForTrafficPolicy("full_bypass")).toEqual({ kind: "bypass" });
+    // 即使 default rule 是 route，全局 trafficMode 依然决定当前 MenuBar 策略且不破坏规则
+    const snap = deriveMenuBarSnapshot(
+      baseInput({
+        trafficMode: "llm_passthrough",
+        rules: [
+          {
+            ...DEFAULT_KEEP_RULE,
+            action: { kind: "route", model: "claude-3-7-sonnet", provider: "anthropic" },
+          },
+        ],
+      }),
+    );
+    expect(snap.trafficPolicy).toBe("llm_passthrough");
+    expect(snap.trafficPolicyLabel).toBe("LLM 流量直通");
   });
 
   test("derives healthy emerald snapshot when gateway running and proxy active", () => {
@@ -70,17 +79,30 @@ describe("menuBarState", () => {
     expect(snap.incident).toBeNull();
   });
 
-  test("derives offline incident when daemon disconnected", () => {
+  test("derives offline incident with local recovery fallback when daemon disconnected on cold start", () => {
     const snap = deriveMenuBarSnapshot(
       baseInput({
         connection: "offline",
         gateway: { status: "stopped" },
         runtime: null,
-        proxy: { status: "active" },
+        proxy: { status: "inactive" },
+        localRecovery: {
+          exists: true,
+          phase: "active",
+          active: true,
+          ownerAlive: false,
+          staleReason: "owner_dead",
+          services: ["Wi-Fi"],
+          conflictingServices: [],
+          externalChange: false,
+          helperAvailable: true,
+          journalPath: "/tmp/recovery.json",
+        },
       }),
     );
     expect(snap.iconState).toBe("daemon_offline");
     expect(snap.compactStatusTone).toBe("zinc");
+    expect(snap.proxyTakenOver).toBe(true);
     expect(snap.incident?.isOffline).toBe(true);
     expect(snap.incident?.canIndependentRestore).toBe(true);
   });
@@ -148,7 +170,7 @@ describe("menuBarState", () => {
     ).toBe("sleeping");
     expect(
       deriveTrayMode({
-        ...baseInput({ rules: [{ ...DEFAULT_KEEP_RULE, action: { kind: "bypass" } }] }),
+        ...baseInput({ trafficMode: "full_bypass" }),
         ingress: okIngress,
       }),
     ).toBe("sleeping");

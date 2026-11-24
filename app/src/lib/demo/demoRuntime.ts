@@ -610,9 +610,10 @@ function resetDemo() {
 
 function setAgentStrategy(id: string, strategy: Strategy, opts?: { silent?: boolean }) {
   const s = useQio.getState();
-  const prev = agentStrategy(id, s.rules);
+  const agentObj = s.agents.find((a) => a.id === id);
+  const prev = agentStrategy(agentObj ?? id, s.rules);
   const rid = agentRuleId(id);
-  const name = id === UNKNOWN_ID ? "未知来源" : (s.agents.find((a) => a.id === id)?.name ?? id);
+  const name = id === UNKNOWN_ID ? "未知来源" : (agentObj?.name ?? id);
   let rules = s.rules;
   if (strategy.kind === "inherit") rules = rules.filter((r) => r.id !== rid);
   else if (rules.some((r) => r.id === rid))

@@ -233,6 +233,12 @@ impl Paths {
         self.policy_dir.join("capabilities.json")
     }
 
+    /// MCP Server 私有凭据与覆盖配置（`<home>/config/mcp-secrets.json`，0600，绝不进入快照或事件）。
+    #[must_use]
+    pub fn mcp_secrets_file(&self) -> PathBuf {
+        self.policy_dir.join("mcp-secrets.json")
+    }
+
     /// QioQio 自有本地 Skills 目录（`<home>/skills`）。
     #[must_use]
     pub fn skills_dir(&self) -> PathBuf {

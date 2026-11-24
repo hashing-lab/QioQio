@@ -27,11 +27,18 @@
 pub mod tray_animator;
 
 use crate::tray_animator::{TrayAnimator, TrayMode};
+use qioqio_platform::backend::SystemProxyBackend;
+use qioqio_platform::{
+    RecoveryJournal, RecoveryOptions, ScProxySystemProxyBackend, StaleReason, SystemContext,
+    recover_journal,
+};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{Manager, RunEvent, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 /// 与 daemon `settings.json` 的 `closeBehavior` 对齐（hide|quit）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
@@ -55,6 +62,7 @@ pub const MENUBAR_BLUR_DEBOUNCE_MS: u64 = 220;
 
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/tray/idle.png");
 static LAST_MENUBAR_BLUR_MS: AtomicU64 = AtomicU64::new(0);
+static LOCAL_RECOVERY_MUTEX: Mutex<()> = Mutex::new(());
 
 /// 解析 QioQio 数据根目录（与 `crates/qioqio-daemon/src/paths.rs::Paths::resolve` 严格一致）：
 /// `QIOQIO_HOME` > `QIOQIO_APP_SUPPORT` > `$HOME/Library/Application Support/QioQio`。
@@ -592,9 +600,7 @@ fn resize_menubar_popover(app: tauri::AppHandle, height: f64) -> Result<(), Stri
 
 #[tauri::command]
 fn set_tray_visible(app: tauri::AppHandle, visible: bool) -> Result<(), String> {
-    if !visible
-        && let Some(window) = app.get_webview_window(MENUBAR_WINDOW_LABEL)
-    {
+    if !visible && let Some(window) = app.get_webview_window(MENUBAR_WINDOW_LABEL) {
         let _ = window.hide();
     }
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
@@ -615,11 +621,7 @@ fn update_tray_tooltip(app: tauri::AppHandle, tooltip: String) -> Result<(), Str
 }
 
 #[tauri::command]
-fn tray_sync_state(
-    animator: tauri::State<'_, TrayAnimator>,
-    mode: TrayMode,
-    reduce_motion: bool,
-) {
+fn tray_sync_state(animator: tauri::State<'_, TrayAnimator>, mode: TrayMode, reduce_motion: bool) {
     animator.sync_state(mode, reduce_motion);
 }
 
@@ -640,6 +642,496 @@ fn quit_app(app: tauri::AppHandle) {
     app.exit(0);
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalRecoverySnapshot {
+    pub exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    pub active: bool,
+    pub owner_alive: bool,
+    pub stale_reason: String,
+    pub services: Vec<String>,
+    pub conflicting_services: Vec<String>,
+    pub external_change: bool,
+    pub helper_available: bool,
+    pub journal_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalEmergencyRestoreResult {
+    pub status: String,
+    pub recovered: bool,
+    pub external_change: bool,
+    pub proxy_restored: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    pub reason: String,
+    pub detail: String,
+    pub restored_services: Vec<String>,
+    pub conflicting_services: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+fn resolve_recovery_journal_path() -> PathBuf {
+    for dir in runtime_state_dirs() {
+        let candidate = dir.join("recovery.json");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    app_home_dir()
+        .join("runtime")
+        .join("router")
+        .join("state")
+        .join("recovery.json")
+}
+
+fn find_existing_scproxy_helper() -> Option<PathBuf> {
+    let bin_dir = app_home_dir().join("runtime").join("bin");
+    let resolved = ScProxySystemProxyBackend::resolve_helper_path(&bin_dir);
+    if resolved.is_file() {
+        return Some(resolved);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let installed = PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("qioqio")
+            .join("bin")
+            .join("scproxy");
+        if installed.is_file() {
+            return Some(installed);
+        }
+    }
+    None
+}
+
+fn resolve_scproxy_backend_for_restore() -> Result<Arc<dyn SystemProxyBackend>, String> {
+    if let Some(helper) = find_existing_scproxy_helper() {
+        return Ok(Arc::new(ScProxySystemProxyBackend::new(helper)));
+    }
+    let bin_dir = app_home_dir().join("runtime").join("bin");
+    let built = ScProxySystemProxyBackend::ensure_embedded_helper(&bin_dir)
+        .map_err(|e| format!("无法准备系统代理恢复组件 scproxy: {e}"))?;
+    Ok(Arc::new(ScProxySystemProxyBackend::new(built)))
+}
+
+fn stale_reason_label(reason: &StaleReason) -> String {
+    match reason {
+        StaleReason::NoJournal => "no_journal".to_string(),
+        StaleReason::TerminalPhase(p) => format!("terminal:{p}"),
+        StaleReason::OwnerDead => "owner_dead".to_string(),
+        StaleReason::PidReused => "pid_reused".to_string(),
+        StaleReason::HeartbeatStale => "heartbeat_stale".to_string(),
+        StaleReason::OwnerAlive => "owner_alive".to_string(),
+    }
+}
+
+pub fn inspect_recovery_with(
+    journal_path: &Path,
+    backend: Option<&dyn SystemProxyBackend>,
+    ctx: &SystemContext,
+) -> Result<LocalRecoverySnapshot, String> {
+    let journal = RecoveryJournal::new(journal_path.to_path_buf());
+    let now = ctx.clock.now();
+    let payload = journal
+        .load(now)
+        .map_err(|e| format!("读取恢复日志失败: {e}"))?;
+    let Some(payload) = payload else {
+        return Ok(LocalRecoverySnapshot {
+            exists: false,
+            phase: None,
+            active: false,
+            owner_alive: false,
+            stale_reason: "no_journal".to_string(),
+            services: Vec::new(),
+            conflicting_services: Vec::new(),
+            external_change: false,
+            helper_available: backend.is_some(),
+            journal_path: journal_path.display().to_string(),
+        });
+    };
+
+    let stale = journal.staleness(ctx.clock.as_ref(), ctx.process.as_ref());
+    let services = if payload.applied_services.is_empty() {
+        payload.selected_services.clone()
+    } else {
+        payload.applied_services.clone()
+    };
+    let mut conflicting_services = Vec::new();
+    let mut external_change = payload.phase == "external_change";
+    if !payload.is_terminal()
+        && let (Some(backend), Some(fp)) = (backend, payload.applied_fingerprint.as_ref())
+        && let Ok(snap) = backend.read_snapshot()
+    {
+        let svc_map: BTreeMap<String, qioqio_platform::model::JsonMap> = snap
+            .services
+            .into_iter()
+            .map(|s| (s.name, s.config))
+            .collect();
+        if !fp.matches_current(&snap.active, &svc_map) {
+            external_change = true;
+            conflicting_services = fp.externally_changed_services(&svc_map);
+        }
+    }
+
+    Ok(LocalRecoverySnapshot {
+        exists: true,
+        phase: Some(payload.phase.clone()),
+        active: !payload.is_terminal(),
+        owner_alive: stale == StaleReason::OwnerAlive,
+        stale_reason: stale_reason_label(&stale),
+        services,
+        conflicting_services,
+        external_change,
+        helper_available: backend.is_some(),
+        journal_path: journal_path.display().to_string(),
+    })
+}
+
+pub fn emergency_restore_with(
+    journal_path: &Path,
+    backend: Arc<dyn SystemProxyBackend>,
+    ctx: &SystemContext,
+    force: bool,
+) -> Result<LocalEmergencyRestoreResult, String> {
+    let journal = RecoveryJournal::new(journal_path.to_path_buf());
+    let now = ctx.clock.now();
+    let before = journal
+        .load(now)
+        .map_err(|e| format!("读取恢复日志失败: {e}"))?;
+    let Some(before_payload) = before else {
+        return Ok(LocalEmergencyRestoreResult {
+            status: "already_clean".to_string(),
+            recovered: false,
+            external_change: false,
+            proxy_restored: true,
+            phase: None,
+            reason: "no_journal".to_string(),
+            detail: "未检测到正在接管的系统代理记录，无需恢复。".to_string(),
+            restored_services: Vec::new(),
+            conflicting_services: Vec::new(),
+            errors: Vec::new(),
+        });
+    };
+
+    if before_payload.is_terminal() {
+        if before_payload.phase == "external_change" {
+            return Ok(LocalEmergencyRestoreResult {
+                status: "conflict".to_string(),
+                recovered: false,
+                external_change: true,
+                proxy_restored: false,
+                phase: Some(before_payload.phase),
+                reason: "external_proxy_change_not_overwritten".to_string(),
+                detail: "检测到系统代理已被外部程序修改，已保留当前系统配置。".to_string(),
+                restored_services: Vec::new(),
+                conflicting_services: Vec::new(),
+                errors: Vec::new(),
+            });
+        }
+        return Ok(LocalEmergencyRestoreResult {
+            status: "already_clean".to_string(),
+            recovered: false,
+            external_change: false,
+            proxy_restored: true,
+            phase: Some(before_payload.phase),
+            reason: "already_restored".to_string(),
+            detail: "系统代理先前已恢复，无需重复操作。".to_string(),
+            restored_services: Vec::new(),
+            conflicting_services: Vec::new(),
+            errors: Vec::new(),
+        });
+    }
+
+    let report = recover_journal(
+        &journal,
+        Arc::clone(&backend),
+        ctx,
+        RecoveryOptions { force },
+    )
+    .map_err(|e| format!("执行本地代理恢复失败: {e}"))?;
+
+    let mut conflicting_services = Vec::new();
+    if report.external_change
+        && let Some(fp) = before_payload.applied_fingerprint.as_ref()
+        && let Ok(snap) = backend.read_snapshot()
+    {
+        let svc_map: BTreeMap<String, qioqio_platform::model::JsonMap> = snap
+            .services
+            .into_iter()
+            .map(|s| (s.name, s.config))
+            .collect();
+        conflicting_services = fp.externally_changed_services(&svc_map);
+    }
+
+    let after_phase = journal
+        .load(ctx.clock.now())
+        .ok()
+        .flatten()
+        .map(|p| p.phase);
+
+    if report.external_change {
+        let conflict_list = if conflicting_services.is_empty() {
+            "当前活跃网络服务".to_string()
+        } else {
+            conflicting_services.join("、")
+        };
+        return Ok(LocalEmergencyRestoreResult {
+            status: "conflict".to_string(),
+            recovered: false,
+            external_change: true,
+            proxy_restored: false,
+            phase: after_phase,
+            reason: report.reason,
+            detail: format!(
+                "检测到系统代理冲突（{conflict_list}），已安全让出且未覆盖你的手动代理设置。"
+            ),
+            restored_services: report.restored_services,
+            conflicting_services,
+            errors: report.errors,
+        });
+    }
+
+    if report.reason == "owner_alive" {
+        return Ok(LocalEmergencyRestoreResult {
+            status: "owner_alive".to_string(),
+            recovered: false,
+            external_change: false,
+            proxy_restored: false,
+            phase: after_phase,
+            reason: report.reason,
+            detail: "接管进程仍在运行；若确认后台已无响应，请使用强制本地恢复。".to_string(),
+            restored_services: Vec::new(),
+            conflicting_services: Vec::new(),
+            errors: report.errors,
+        });
+    }
+
+    if report.recovered {
+        let svc_text = if report.restored_services.is_empty() {
+            "系统代理状态已清理".to_string()
+        } else {
+            format!(
+                "已恢复 {} 的原始代理设置",
+                report.restored_services.join("、")
+            )
+        };
+        return Ok(LocalEmergencyRestoreResult {
+            status: "restored".to_string(),
+            recovered: true,
+            external_change: false,
+            proxy_restored: report.proxy_restored,
+            phase: after_phase,
+            reason: report.reason,
+            detail: svc_text,
+            restored_services: report.restored_services,
+            conflicting_services: Vec::new(),
+            errors: report.errors,
+        });
+    }
+
+    Ok(LocalEmergencyRestoreResult {
+        status: "failed".to_string(),
+        recovered: false,
+        external_change: false,
+        proxy_restored: report.proxy_restored,
+        phase: after_phase,
+        reason: report.reason,
+        detail: if report.errors.is_empty() {
+            "本地系统代理恢复失败，请检查网络设置。".to_string()
+        } else {
+            report.errors.join("; ")
+        },
+        restored_services: report.restored_services,
+        conflicting_services: Vec::new(),
+        errors: report.errors,
+    })
+}
+
+fn emergency_restore_local_guarded(force: bool) -> Result<LocalEmergencyRestoreResult, String> {
+    let _guard = LOCAL_RECOVERY_MUTEX
+        .lock()
+        .map_err(|_| "本地恢复锁异常".to_string())?;
+    let journal_path = resolve_recovery_journal_path();
+    let backend = resolve_scproxy_backend_for_restore()?;
+    let ctx = SystemContext::real();
+    emergency_restore_with(&journal_path, backend, &ctx, force)
+}
+
+#[tauri::command]
+async fn inspect_local_proxy_recovery() -> Result<LocalRecoverySnapshot, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let journal_path = resolve_recovery_journal_path();
+        let backend = find_existing_scproxy_helper()
+            .map(|p| Arc::new(ScProxySystemProxyBackend::new(p)) as Arc<dyn SystemProxyBackend>);
+        let ctx = SystemContext::real();
+        inspect_recovery_with(&journal_path, backend.as_deref(), &ctx)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PickedAgentPath {
+    cancelled: bool,
+    path: Option<String>,
+    name: Option<String>,
+    kind: Option<String>,
+    bundle_id: Option<String>,
+    error: Option<String>,
+}
+
+fn inspect_bundle_plist_meta(app_path: &Path) -> (Option<String>, Option<String>) {
+    let plist = app_path.join("Contents").join("Info.plist");
+    if !plist.is_file() {
+        return (None, None);
+    }
+    let Ok(out) = std::process::Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(&plist)
+        .output()
+    else {
+        return (None, None);
+    };
+    if !out.status.success() {
+        return (None, None);
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return (None, None);
+    };
+    let bundle_id = val
+        .get("CFBundleIdentifier")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let name = val
+        .get("CFBundleDisplayName")
+        .or_else(|| val.get("CFBundleName"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    (bundle_id, name)
+}
+
+#[cfg(target_os = "macos")]
+fn pick_agent_path_blocking(preferred_kind: Option<String>) -> PickedAgentPath {
+    let want_app = preferred_kind.as_deref() == Some("app");
+    let default_dir = if want_app && Path::new("/Applications").is_dir() {
+        Some("/Applications")
+    } else if Path::new("/opt/homebrew/bin").is_dir() {
+        Some("/opt/homebrew/bin")
+    } else if Path::new("/usr/local/bin").is_dir() {
+        Some("/usr/local/bin")
+    } else {
+        None
+    };
+    let loc_clause = default_dir
+        .map(|d| format!(" default location POSIX file \"{d}\""))
+        .unwrap_or_default();
+    let script = if want_app {
+        format!(
+            "try\nPOSIX path of (choose file of type {{\"com.apple.application-bundle\"}} with prompt \"选择桌面应用 (.app)\"{loc_clause})\non error number -128\nreturn \"__QIO_CANCELLED__\"\nend try"
+        )
+    } else {
+        format!(
+            "try\nPOSIX path of (choose file with prompt \"选择 CLI 可执行文件或桌面应用\"{loc_clause})\non error number -128\nreturn \"__QIO_CANCELLED__\"\nend try"
+        )
+    };
+    let output = match std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => {
+            return PickedAgentPath {
+                cancelled: false,
+                path: None,
+                name: None,
+                kind: None,
+                bundle_id: None,
+                error: Some(format!("调用系统文件选择器失败：{err}")),
+            };
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return PickedAgentPath {
+            cancelled: false,
+            path: None,
+            name: None,
+            kind: None,
+            bundle_id: None,
+            error: Some(if stderr.is_empty() {
+                "系统文件选择器未返回结果".to_string()
+            } else {
+                stderr
+            }),
+        };
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if raw.is_empty() || raw == "__QIO_CANCELLED__" {
+        return PickedAgentPath {
+            cancelled: true,
+            path: None,
+            name: None,
+            kind: None,
+            bundle_id: None,
+            error: None,
+        };
+    }
+    let clean = raw.trim_end_matches('/').to_string();
+    let p = Path::new(&clean);
+    let is_app = clean.to_ascii_lowercase().ends_with(".app") && p.is_dir();
+    let (bundle_id, plist_name) = if is_app {
+        inspect_bundle_plist_meta(p)
+    } else {
+        (None, None)
+    };
+    let name = plist_name.or_else(|| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim_end_matches(".app").to_string())
+    });
+    PickedAgentPath {
+        cancelled: false,
+        path: Some(clean),
+        name,
+        kind: Some(if is_app { "app" } else { "cli" }.to_string()),
+        bundle_id,
+        error: None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pick_agent_path_blocking(_preferred_kind: Option<String>) -> PickedAgentPath {
+    PickedAgentPath {
+        cancelled: false,
+        path: None,
+        name: None,
+        kind: None,
+        bundle_id: None,
+        error: Some("仅 macOS 支持原生文件选择器".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn pick_agent_path(kind: Option<String>) -> Result<PickedAgentPath, String> {
+    tauri::async_runtime::spawn_blocking(move || pick_agent_path_blocking(kind))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn emergency_restore_proxy_local(force: bool) -> Result<LocalEmergencyRestoreResult, String> {
+    tauri::async_runtime::spawn_blocking(move || emergency_restore_local_guarded(force))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -657,6 +1149,9 @@ pub fn run() {
             tray_sync_state,
             tray_notify_traffic,
             tray_notify_event,
+            inspect_local_proxy_recovery,
+            emergency_restore_proxy_local,
+            pick_agent_path,
             quit_app
         ])
         .setup(|app| {
@@ -712,6 +1207,7 @@ pub fn run() {
             let tray_menu = tauri::menu::MenuBuilder::new(app)
                 .text("open", "打开 QioQio")
                 .text("settings", "偏好设置...")
+                .text("emergency_restore", "紧急恢复系统代理")
                 .separator()
                 .text("quit", "退出 QioQio")
                 .build()?;
@@ -729,6 +1225,18 @@ pub fn run() {
                     }
                     "settings" => {
                         let _ = show_main_window_internal(app, Some("settings"));
+                    }
+                    "emergency_restore" => {
+                        let app_handle = app.clone();
+                        std::thread::spawn(move || {
+                            if let Ok(result) = emergency_restore_local_guarded(true) {
+                                let _ = app_handle.emit("qioqio://local-recovery", &result);
+                                if let Some(tray) = app_handle.tray_by_id(TRAY_ID) {
+                                    let _ = tray
+                                        .set_tooltip(Some(format!("QioQio — {}", result.detail)));
+                                }
+                            }
+                        });
                     }
                     "quit" => {
                         app.exit(0);
@@ -1028,5 +1536,113 @@ mod tests {
         assert!(!should_suppress_reopen_after_blur(1000, 0));
         assert!(should_suppress_reopen_after_blur(1100, 1000));
         assert!(!should_suppress_reopen_after_blur(1300, 1000));
+    }
+
+    #[test]
+    fn local_emergency_recovery_is_idempotent_and_preserves_conflicts() {
+        use qioqio_platform::journal::ExpectedProxy;
+        use qioqio_platform::{
+            BeginPlan, FakeClock, FakeProcessControl, FakeProcessInfo, FakeSystemProxyBackend,
+            SystemProxyTransaction,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "qioqio-shell-recover-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let journal_path = dir.join("recovery.json");
+
+        let backend = Arc::new(FakeSystemProxyBackend::with_services(&["Wi-Fi"]));
+        backend.set_active("HTTPEnable", serde_json::json!(0));
+        let proc_info = Arc::new(FakeProcessInfo::new());
+        let ctx = SystemContext {
+            clock: Arc::new(FakeClock::new(200.0)),
+            process: proc_info.clone(),
+            control: Arc::new(FakeProcessControl::new()),
+        };
+
+        // 1. 干净状态 -> already_clean
+        let clean_snap =
+            inspect_recovery_with(&journal_path, Some(backend.as_ref()), &ctx).unwrap();
+        assert!(!clean_snap.exists);
+        assert!(!clean_snap.active);
+        let clean_res =
+            emergency_restore_with(&journal_path, backend.clone(), &ctx, false).unwrap();
+        assert_eq!(clean_res.status, "already_clean");
+
+        // 2. 启动接管事务（模拟存活 owner）
+        let self_pid = std::process::id();
+        proc_info.alive(self_pid, 100.0);
+        let mut txn =
+            SystemProxyTransaction::open(&journal_path, backend.clone(), ctx.clone()).unwrap();
+        txn.begin(BeginPlan {
+            expected: ExpectedProxy {
+                host: "127.0.0.1".into(),
+                http_port: 18080,
+                socks_port: None,
+            },
+            selected_services: vec!["Wi-Fi".into()],
+            ..BeginPlan::default()
+        })
+        .unwrap();
+        txn.apply().unwrap();
+        txn.activate(None).unwrap();
+        drop(txn);
+
+        let active_snap =
+            inspect_recovery_with(&journal_path, Some(backend.as_ref()), &ctx).unwrap();
+        assert!(active_snap.active);
+        assert!(active_snap.owner_alive);
+
+        // 非强制模式尊重 owner_alive；强制模式（如 Daemon 卡死）可执行 CAS 恢复
+        let owner_res =
+            emergency_restore_with(&journal_path, backend.clone(), &ctx, false).unwrap();
+        assert_eq!(owner_res.status, "owner_alive");
+
+        let restored = emergency_restore_with(&journal_path, backend.clone(), &ctx, true).unwrap();
+        assert_eq!(restored.status, "restored");
+        assert!(restored.recovered);
+        assert_eq!(restored.restored_services, vec!["Wi-Fi".to_string()]);
+
+        // 幂等性：再次执行返回 already_clean
+        let idempotent =
+            emergency_restore_with(&journal_path, backend.clone(), &ctx, true).unwrap();
+        assert_eq!(idempotent.status, "already_clean");
+
+        // 3. 外部用户更改代理 -> 恢复绝不覆盖且准确报告 conflict
+        let mut txn2 =
+            SystemProxyTransaction::open(&journal_path, backend.clone(), ctx.clone()).unwrap();
+        txn2.begin(BeginPlan {
+            expected: ExpectedProxy {
+                host: "127.0.0.1".into(),
+                http_port: 18080,
+                socks_port: None,
+            },
+            selected_services: vec!["Wi-Fi".into()],
+            ..BeginPlan::default()
+        })
+        .unwrap();
+        txn2.apply().unwrap();
+        txn2.activate(None).unwrap();
+        drop(txn2);
+
+        backend.set_active("HTTPEnable", serde_json::json!(1));
+        backend.set_active("HTTPProxy", serde_json::json!("127.0.0.1"));
+        backend.set_active("HTTPPort", serde_json::json!(7890));
+
+        let conflict_snap =
+            inspect_recovery_with(&journal_path, Some(backend.as_ref()), &ctx).unwrap();
+        assert!(conflict_snap.external_change);
+        let conflict = emergency_restore_with(&journal_path, backend.clone(), &ctx, true).unwrap();
+        assert_eq!(conflict.status, "conflict");
+        assert!(conflict.external_change);
+        assert_eq!(
+            backend.read_active().unwrap()["HTTPPort"],
+            serde_json::json!(7890)
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

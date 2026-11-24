@@ -35,7 +35,7 @@ export function getStaticAppBuildInfo(): AppBuildInfo {
   const buildId =
     typeof __APP_BUILD_ID__ !== "undefined" ? __APP_BUILD_ID__ : `${version}+${gitSha}`;
   const expectedApiRevision =
-    typeof __EXPECTED_API_REVISION__ !== "undefined" ? __EXPECTED_API_REVISION__ : 12;
+    typeof __EXPECTED_API_REVISION__ !== "undefined" ? __EXPECTED_API_REVISION__ : 13;
   return {
     name: "qioqio",
     version,

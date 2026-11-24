@@ -27,6 +27,7 @@ import { useLayout } from "@/components/shell/layout";
 const DISCOVERY_LABEL: Record<Agent["discovery"], string> = {
   "installed-app": "已安装应用",
   "cli-found": "已发现 CLI",
+  "web-site": "Web 站点",
   manual: "手动添加",
   unattributed: "无法确认来源",
 };
@@ -288,7 +289,7 @@ function DockTile({
   const selected = s.selectedAgentId === agent.id;
   const isUnknown = agent.kind === "unknown";
   const t = trafficOf(agent.id, s.requests, s.now);
-  const strategy = agentStrategy(agent.id, s.rules);
+  const strategy = agentStrategy(agent, s.rules);
   const bypassed = strategy.kind === "bypass";
   const tag = strategyTag(agent, s.rules, s.models, s.settings);
   const entries = buildAgentMenu(agent, s);

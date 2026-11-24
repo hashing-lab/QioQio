@@ -550,6 +550,18 @@ impl SystemProxyTransaction {
         })
     }
 
+    /// 刷新活跃事务心跳（避免长运行期间被判定为 `HeartbeatStale`）。
+    ///
+    /// # Errors
+    /// phase 不处于活跃态或 journal 写失败。
+    pub fn heartbeat(&mut self) -> Result<()> {
+        self.require_phase(&[Phase::Prepared, Phase::Applied, Phase::Active])?;
+        let now = self.now();
+        self.update(|payload| {
+            payload.heartbeat_at = Some(now);
+        })
+    }
+
     /// restore 的服务顺序：applyingService 优先，appliedServices 逆序。
     fn restore_order(&self) -> Vec<String> {
         let mut order: Vec<String> = Vec::new();
@@ -1035,6 +1047,47 @@ mod plan_tests {
             backend.calls()
         );
         assert!(!journal_path.exists(), "journal must not be created");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn heartbeat_keeps_active_owner_fresh_across_ticks() {
+        let dir = temp_dir("heartbeat-fresh");
+        let journal_path = dir.join("recovery.json");
+        let backend = Arc::new(crate::fake::FakeSystemProxyBackend::with_services(&[
+            "Wi-Fi",
+        ]));
+        let clock = Arc::new(FakeClock::new(100.0));
+        let proc_info = Arc::new(FakeProcessInfo::new());
+        let pid = std::process::id();
+        proc_info.alive(pid, 90.0);
+        let ctx = SystemContext {
+            clock: clock.clone(),
+            process: proc_info.clone(),
+            control: Arc::new(FakeProcessControl::new()),
+        };
+        let mut tx = SystemProxyTransaction::open(journal_path.clone(), backend, ctx).unwrap();
+        tx.begin(BeginPlan {
+            expected: ExpectedProxy {
+                host: BIND_HOST.to_string(),
+                http_port: 18_080,
+                socks_port: None,
+            },
+            selected_services: vec!["Wi-Fi".into()],
+            ..BeginPlan::default()
+        })
+        .unwrap();
+        tx.apply().unwrap();
+        tx.activate(None).unwrap();
+
+        clock.advance(8.0);
+        tx.heartbeat().unwrap();
+        clock.advance(8.0);
+        // 总经过 16s（> 10s），因在 108s 续了心跳，仍为 OwnerAlive。
+        assert_eq!(
+            tx.journal().staleness(clock.as_ref(), proc_info.as_ref()),
+            crate::journal::StaleReason::OwnerAlive
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

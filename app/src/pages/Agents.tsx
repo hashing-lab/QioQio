@@ -49,6 +49,7 @@ const UNKNOWN_VERIFY_LABEL: Record<
 const KIND_LABEL: Record<AgentKind, string> = {
   cli: "CLI",
   app: "桌面端",
+  web: "Web",
   custom: "自定义",
   unknown: "未知",
 };
@@ -56,7 +57,7 @@ const KIND_LABEL: Record<AgentKind, string> = {
 export function Agents() {
   const s = useQio();
   const [search, setSearch] = React.useState("");
-  const [kindFilter, setKindFilter] = React.useState<"all" | "cli" | "app" | "custom">("all");
+  const [kindFilter, setKindFilter] = React.useState<"all" | "cli" | "app" | "web" | "custom">("all");
   const [statusFilter, setStatusFilter] = React.useState<"all" | "running" | "taken" | "bypassed">("all");
   const [sortBy, setSortBy] = React.useState<"recent" | "name" | "status">("recent");
   const [showHidden, setShowHidden] = React.useState(false);
@@ -80,13 +81,15 @@ export function Agents() {
     const list = s.agents.filter((a) => {
       if (!showHidden && a.hiddenFromDock) return false;
       if (kindFilter !== "all" && a.kind !== kindFilter) return false;
-      const strat = agentStrategy(a.id, s.rules);
+      const strat = agentStrategy(a, s.rules);
       const takenOver = strat.kind !== "bypass";
       if (statusFilter === "running" && !a.running) return false;
       if (statusFilter === "taken" && !takenOver) return false;
       if (statusFilter === "bypassed" && takenOver) return false;
       if (!q) return true;
-      return `${a.name} ${a.path} ${a.endpoint}`.toLowerCase().includes(q);
+      return `${a.name} ${a.path} ${a.endpoint} ${a.siteUrl ?? ""} ${(a.siteDomains ?? []).join(" ")}`
+        .toLowerCase()
+        .includes(q);
     });
     return [...list].sort((a, b) => {
       if (sortBy === "name") return a.name.localeCompare(b.name);
@@ -134,8 +137,9 @@ export function Agents() {
               onChange={(v) => setKindFilter(v as typeof kindFilter)}
               options={[
                 { value: "all", label: `全部 · ${s.agents.length}` },
-                { value: "cli", label: "CLI" },
-                { value: "app", label: "桌面端" },
+                { value: "cli", label: `CLI · ${s.agents.filter((x) => x.kind === "cli").length}` },
+                { value: "app", label: `桌面端 · ${s.agents.filter((x) => x.kind === "app").length}` },
+                { value: "web", label: `Web · ${s.agents.filter((x) => x.kind === "web").length}` },
                 { value: "custom", label: "自定义" },
               ]}
             />
@@ -215,7 +219,7 @@ export function Agents() {
                 <tbody className="divide-y divide-line">
                   {filteredAgents.map((a) => {
                     const tag = strategyTag(a, s.rules, s.models, s.settings);
-                    const strat = agentStrategy(a.id, s.rules);
+                    const strat = agentStrategy(a, s.rules);
                     const t = trafficOf(a.id, s.requests, s.now);
                     const attrMeta = ATTR_LABEL[a.attribution];
                     const takenOver = strat.kind !== "bypass";
@@ -245,17 +249,19 @@ export function Agents() {
                                           ? "amber"
                                           : "zinc"
                                   }
-                                  label={
-                                    a.running
-                                      ? "运行中"
-                                      : a.installState === "config_only"
-                                        ? "仅配置目录"
-                                        : a.installState === "missing"
-                                          ? "路径已失效"
-                                          : a.installState === "manual"
-                                            ? "手动配置"
-                                            : "已安装"
-                                  }
+                                    label={
+                                      a.running
+                                        ? "运行中"
+                                        : a.installState === "web" || a.kind === "web"
+                                          ? "Web 站点"
+                                          : a.installState === "config_only"
+                                            ? "仅配置目录"
+                                            : a.installState === "missing"
+                                              ? "路径已失效"
+                                              : a.installState === "manual"
+                                                ? "手动配置"
+                                                : "已安装"
+                                    }
                                   compact
                                 />
                                 {a.hiddenFromDock && <Chip>已隐藏</Chip>}

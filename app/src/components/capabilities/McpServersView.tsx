@@ -1,8 +1,21 @@
 import * as React from "react";
-import { ChevronDown, ChevronRight, Lock, Pencil, Plug, Plus, RefreshCw, Trash2 } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Lock,
+  Pencil,
+  Plug,
+  PlugZap,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Unplug,
+} from "lucide-react";
 import type { ExternalMcpServerConfig } from "@/lib/api/schema";
 import { useQio } from "@/store/useQio";
-import { effectiveMcpState, effectiveToolState } from "@/lib/capabilities/selectors";
+import { effectiveMcpState, effectiveToolState, stageLabel, stageTone } from "@/lib/capabilities/selectors";
+import { DEMO_MODE } from "@/lib/demo/demoMode";
 import { Button } from "@/components/ui/button";
 import { Chip, Input, Select, Switch } from "@/components/ui/controls";
 import { Sheet } from "@/components/ui/dialog";
@@ -18,6 +31,13 @@ export function McpServersView() {
   const [expanded, setExpanded] = React.useState<Record<string, boolean>>({});
   const [sheetOpen, setSheetOpen] = React.useState(false);
   const [editingOwn, setEditingOwn] = React.useState<ExternalMcpServerConfig | null>(null);
+  const [busyServerId, setBusyServerId] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (!DEMO_MODE && !s.mcpClientSnippets) {
+      void s.fetchMcpClientSnippets();
+    }
+  }, [s.mcpClientSnippets]);
 
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -146,10 +166,27 @@ export function McpServersView() {
                         ) : (
                           <Chip tone="ok">QioQio 自有</Chip>
                         )}
-                        <Chip>
-                          {srv.connectionStatus === "config_only"
-                            ? "纯配置元数据"
-                            : "外部只读配置"}
+                        {srv.stage && (
+                          <Chip tone={stageTone(srv.stage)}>{stageLabel(srv.stage)}</Chip>
+                        )}
+                        <Chip
+                          tone={
+                            srv.connectionStatus === "connected"
+                              ? "ok"
+                              : srv.connectionStatus === "error"
+                                ? "warn"
+                                : "neutral"
+                          }
+                        >
+                          {srv.connectionStatus === "connected"
+                            ? "实时已连接"
+                            : srv.connectionStatus === "connecting"
+                              ? "连接中"
+                              : srv.connectionStatus === "error"
+                                ? "连接错误"
+                                : srv.connectionStatus === "config_only"
+                                  ? "纯配置元数据"
+                                  : "外部只读配置"}
                         </Chip>
                       </div>
                       <div className="mt-1 font-mono text-[11px] text-fg-2 break-all">
@@ -166,14 +203,78 @@ export function McpServersView() {
                           <span className="text-warn">· {srvEff.reason}</span>
                         )}
                       </div>
+                      {srv.lastError && (
+                        <div className="mt-1 text-[11px] text-err">错误：{srv.lastError}</div>
+                      )}
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
                       <StatusIndicator
                         tone={srvEff.enabled ? "emerald" : "zinc"}
                         label={srvEff.enabled ? "已启用" : "已禁用"}
                         compact
                       />
+                      <div className="flex items-center gap-1 text-[11px] text-fg-2">
+                        <span>授权</span>
+                        <Switch
+                          size="sm"
+                          checked={Boolean(srv.authorized)}
+                          onChange={(v) => void s.authorizeMcpServer(srv.id, v)}
+                          label={`授权连接 ${srv.name}`}
+                        />
+                      </div>
+                      {srv.connectionStatus === "connected" ? (
+                        <>
+                          <Button
+                            size="xs"
+                            disabled={busyServerId === srv.id}
+                            onClick={async () => {
+                              setBusyServerId(srv.id);
+                              try {
+                                await s.refreshMcpServer(srv.id);
+                              } finally {
+                                setBusyServerId(null);
+                              }
+                            }}
+                          >
+                            <RefreshCw className="size-3" /> 刷新工具
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={busyServerId === srv.id}
+                            onClick={async () => {
+                              setBusyServerId(srv.id);
+                              try {
+                                await s.disconnectMcpServer(srv.id);
+                              } finally {
+                                setBusyServerId(null);
+                              }
+                            }}
+                          >
+                            <Unplug className="size-3" /> 断开
+                          </Button>
+                        </>
+                      ) : (
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          disabled={
+                            busyServerId === srv.id || !srv.authorized || !srvEff.enabled
+                          }
+                          onClick={async () => {
+                            setBusyServerId(srv.id);
+                            try {
+                              await s.connectMcpServer(srv.id);
+                            } finally {
+                              setBusyServerId(null);
+                            }
+                          }}
+                        >
+                          <PlugZap className="size-3" />{" "}
+                          {busyServerId === srv.id ? "连接中…" : "连接并拉取工具"}
+                        </Button>
+                      )}
                       <Button
                         size="xs"
                         variant="ghost"
@@ -298,6 +399,50 @@ export function McpServersView() {
         )}
       </SectionCard>
 
+      <SectionCard
+        title="本地 Agent 统一能力接入片段（QioQio MCP Server）"
+        subtitle="为 Claude Code / Codex / Pi 等本地 Agent 提供只读接入配置片段，绝不自动写入任何外部配置文件"
+        action={
+          !DEMO_MODE ? (
+            <Button size="xs" variant="ghost" onClick={() => void s.fetchMcpClientSnippets()}>
+              <RefreshCw className="size-3" /> 刷新配置片段
+            </Button>
+          ) : undefined
+        }
+      >
+        {!s.mcpClientSnippets ? (
+          <div className="p-4 text-[12px] text-fg-3">
+            {DEMO_MODE
+              ? "Demo 模式下不启动本地 MCP Server。"
+              : "连接 Daemon 后可获取只读 stdio / Streamable HTTP 接入配置片段。"}
+          </div>
+        ) : (
+          <div className="space-y-3 p-4 text-[12px]">
+            <div className="text-[11.5px] text-fg-2">{s.mcpClientSnippets.note}</div>
+            <div className="grid gap-3 lg:grid-cols-2">
+              {s.mcpClientSnippets.snippets.claudeCode && (
+                <SnippetCard
+                  title={`Claude Code (${s.mcpClientSnippets.snippets.claudeCode.targetFile})`}
+                  code={JSON.stringify(s.mcpClientSnippets.snippets.claudeCode.config, null, 2)}
+                />
+              )}
+              {s.mcpClientSnippets.snippets.codex && (
+                <SnippetCard
+                  title={`Codex (${s.mcpClientSnippets.snippets.codex.targetFile})`}
+                  code={s.mcpClientSnippets.snippets.codex.toml}
+                />
+              )}
+            </div>
+            {s.mcpClientSnippets.snippets.streamableHttp && (
+              <SnippetCard
+                title={`Streamable HTTP (${s.mcpClientSnippets.mcpEndpoint})`}
+                code={JSON.stringify(s.mcpClientSnippets.snippets.streamableHttp, null, 2)}
+              />
+            )}
+          </div>
+        )}
+      </SectionCard>
+
       <OwnMcpSheet
         open={sheetOpen}
         initial={editingOwn}
@@ -306,6 +451,26 @@ export function McpServersView() {
           if (!v) setEditingOwn(null);
         }}
       />
+    </div>
+  );
+}
+
+function SnippetCard({ title, code }: { title: string; code: string }) {
+  return (
+    <div className="rounded-lg border border-line bg-surface p-3">
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <span className="font-mono text-[11.5px] font-semibold text-fg">{title}</span>
+        <Button
+          size="xs"
+          variant="ghost"
+          onClick={() => void navigator.clipboard?.writeText(code)}
+        >
+          <Copy className="size-3" /> 复制
+        </Button>
+      </div>
+      <pre className="thin-scroll overflow-x-auto rounded border border-line bg-black/[0.025] p-2 font-mono text-[11px] dark:bg-white/[0.03]">
+        {code}
+      </pre>
     </div>
   );
 }

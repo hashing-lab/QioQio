@@ -101,6 +101,8 @@ pub struct MitmDeps {
     pub middleware: Option<Arc<MiddlewarePipeline>>,
     /// Stage 06：生命周期 Hook 总线（None = 关闭 Hook 派发）。
     pub hooks: Option<Arc<HookBus>>,
+    /// Stage 12：Capability Runtime Tool Loop 桥接器（None = 不执行 Prompt Tool 增强循环）。
+    pub capability_bridge: Option<Arc<dyn crate::capability_bridge::CapabilityLoopBridge>>,
 }
 
 /// 已绑定的内部 MITM 监听。
@@ -1095,6 +1097,19 @@ async fn forward_http_request(
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
     let request_mime = normalized_mime(content_type.as_deref());
+    let header_provenance = extract_header_provenance(&headers);
+    let resolved_web_identity = deps.policy.resolve_web_identity(
+        identity,
+        origin.host(),
+        header_provenance.origin_host.as_deref(),
+        header_provenance.referer_host.as_deref(),
+        header_provenance.user_agent_family.as_deref(),
+    );
+    let effective_identity = resolved_web_identity
+        .as_ref()
+        .map(|(resolved, _)| resolved.clone())
+        .unwrap_or_else(|| identity.clone());
+    let identity = &effective_identity;
     let content_length = headers
         .get(http::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
@@ -1137,7 +1152,10 @@ async fn forward_http_request(
         .max_inspect_body_bytes
         .min(config.limits.max_request_body_bytes);
     let over_inspect_cap = content_length.is_some_and(|len| len > inspect_cap);
-    let needs_body_inspection = adapter.is_some()
+    let capability_possible = deps.capability_bridge.is_some()
+        && deps.policy.traffic_mode() == qioqio_contract::GlobalTrafficMode::NormalRouting
+        && crate::site_adapter::supports_protocol_enhancement(origin.host(), &path);
+    let needs_body_inspection = (adapter.is_some() || capability_possible)
         && is_json_content_type(content_type.as_deref())
         && matches!(method.as_str(), "POST" | "PUT" | "PATCH")
         && !over_inspect_cap;
@@ -1217,7 +1235,8 @@ async fn forward_http_request(
                 content_type: request_mime,
                 dev,
                 ..RequestCapture::default()
-            };
+            }
+            .with_provenance(&header_provenance);
             emit_hook(
                 deps,
                 GatewayHookEvent::RequestFailed,
@@ -1269,7 +1288,11 @@ async fn forward_http_request(
 
         let mut fast_req_modified = decision.request_modified;
         let mut fast_mw_trace = Vec::new();
-        if let (Some(mw_pipe), Some(snap)) = (deps.middleware.as_ref(), mw_snap.as_ref()) {
+        let traffic_normal =
+            deps.policy.traffic_mode() == qioqio_contract::GlobalTrafficMode::NormalRouting;
+        if traffic_normal
+            && let (Some(mw_pipe), Some(snap)) = (deps.middleware.as_ref(), mw_snap.as_ref())
+        {
             let mw_out = mw_pipe
                 .apply_request(snap, adapter, &mut headers, None)
                 .await;
@@ -1283,7 +1306,8 @@ async fn forward_http_request(
                     dev,
                     middleware_trace: fast_mw_trace,
                     ..RequestCapture::default()
-                };
+                }
+                .with_provenance(&header_provenance);
                 emit_hook(
                     deps,
                     GatewayHookEvent::RequestFailed,
@@ -1389,7 +1413,9 @@ async fn forward_http_request(
                     dev,
                     egress_tls_profile,
                     middleware_trace: fast_mw_trace,
-                };
+                    ..RequestCapture::default()
+                }
+                .with_provenance(&header_provenance);
                 emit_upstream_error(&deps.sink, connection_id, origin, &err);
                 emit_hook(
                     deps,
@@ -1438,7 +1464,8 @@ async fn forward_http_request(
             egress_tls_profile,
             middleware_trace: fast_mw_trace,
             ..RequestCapture::default()
-        };
+        }
+        .with_provenance(&header_provenance);
         return finish_tapped_response(
             deps,
             config,
@@ -1498,7 +1525,9 @@ async fn forward_http_request(
         dev,
         egress_tls_profile: None,
         middleware_trace: Vec::new(),
-    };
+        ..RequestCapture::default()
+    }
+    .with_provenance(&header_provenance);
 
     emit_hook(
         deps,
@@ -1613,8 +1642,12 @@ async fn forward_http_request(
         _ => None,
     };
 
+    let traffic_normal =
+        deps.policy.traffic_mode() == qioqio_contract::GlobalTrafficMode::NormalRouting;
     let mut mw_body_override: Option<Bytes> = None;
-    if let (Some(mw_pipe), Some(snap)) = (deps.middleware.as_ref(), mw_snap.as_ref()) {
+    if traffic_normal
+        && let (Some(mw_pipe), Some(snap)) = (deps.middleware.as_ref(), mw_snap.as_ref())
+    {
         let mw_out = mw_pipe
             .apply_request(
                 snap,
@@ -1674,7 +1707,7 @@ async fn forward_http_request(
     }
 
     // 在请求开始时快照 Agent 对应的实验性 BabelTele 模式，确保配置变更不影响在途请求。
-    let bt_mode = if decision.to_gateway() {
+    let bt_mode = if traffic_normal && decision.to_gateway() {
         deps.babeltele
             .as_ref()
             .map_or(BabelTeleMode::Off, |opt| opt.mode_for(identity))
@@ -1693,7 +1726,8 @@ async fn forward_http_request(
     let mut babel_tele_metrics: Option<BabelTeleMetrics> = None;
     let mut mode_b_ctx: Option<ModeBDecodeContext> = None;
 
-    let (out_body, out_len, body_rewritten) = if bt_mode != BabelTeleMode::Off
+    let (mut out_body, mut out_len, mut body_rewritten, enhance_candidate) = if bt_mode
+        != BabelTeleMode::Off
         && let Some(optimizer) = deps.babeltele.as_ref()
         && let Some(adapter_kind) = adapter
     {
@@ -1755,13 +1789,17 @@ async fn forward_http_request(
             }
             if let Some(modified_bytes) = opt.modified_body {
                 let len = modified_bytes.len() as u64;
-                let body = full_body(modified_bytes);
-                (body, len, true)
+                let body = full_body(modified_bytes.clone());
+                (body, len, true, Some(Bytes::from(modified_bytes)))
             } else if let Some(mw_bytes) = mw_body_override {
                 let len = mw_bytes.len() as u64;
-                (full_body(mw_bytes), len, true)
+                (full_body(mw_bytes.clone()), len, true, Some(mw_bytes))
             } else {
-                inspected.into_forward_body(rewrite_model.as_deref())
+                let cap = inspected
+                    .memory_bytes()
+                    .map(|b| Bytes::copy_from_slice(b.as_ref()));
+                let (b, l, r) = inspected.into_forward_body(rewrite_model.as_deref());
+                (b, l, r, cap)
             }
         } else {
             babel_tele_metrics = Some(BabelTeleMetrics {
@@ -1774,14 +1812,47 @@ async fn forward_http_request(
                 decoder_status: "not_applicable".to_string(),
                 ..BabelTeleMetrics::default()
             });
-            inspected.into_forward_body(rewrite_model.as_deref())
+            let (b, l, r) = inspected.into_forward_body(rewrite_model.as_deref());
+            (b, l, r, None)
         }
     } else if let Some(mw_bytes) = mw_body_override {
         let len = mw_bytes.len() as u64;
-        (full_body(mw_bytes), len, true)
+        (full_body(mw_bytes.clone()), len, true, Some(mw_bytes))
     } else {
-        inspected.into_forward_body(rewrite_model.as_deref())
+        let cap = inspected
+            .memory_bytes()
+            .map(|b| Bytes::copy_from_slice(b.as_ref()));
+        let (b, l, r) = inspected.into_forward_body(rewrite_model.as_deref());
+        (b, l, r, cap)
     };
+
+    let mut prepared_cap_loop = None;
+    if mode_b_ctx.is_none()
+        && let Some(raw_cap) = enhance_candidate.as_deref()
+        && let Some((enhanced_bytes, params)) = crate::tool_loop::try_prepare_enhancement(
+            deps.capability_bridge.as_ref(),
+            traffic_normal,
+            decision.to_gateway(),
+            identity,
+            header_provenance.origin_host.as_deref(),
+            header_provenance.referer_host.as_deref(),
+            target.host(),
+            &path,
+            &req_method(&method),
+            &headers,
+            raw_cap,
+            &session_key,
+        )
+    {
+        headers.insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        out_len = enhanced_bytes.len() as u64;
+        out_body = full_body(enhanced_bytes.clone());
+        body_rewritten = true;
+        prepared_cap_loop = Some((enhanced_bytes, params));
+    }
 
     if body_rewritten {
         request_modified = true;
@@ -1790,6 +1861,31 @@ async fn forward_http_request(
             headers.insert(http::header::CONTENT_LENGTH, len_value);
         }
     }
+
+    let cap_loop_ctx =
+        prepared_cap_loop.map(
+            |(enhanced_bytes, params)| crate::tool_loop::CapabilityLoopContext {
+                bridge: params.bridge,
+                adapter_id: params.adapter_id,
+                session_id: params.session_id,
+                agent_id: params.agent_id,
+                site_domain: params.site_domain,
+                current_req_body: enhanced_bytes,
+                req_headers: headers.clone(),
+                method: req_method(&method),
+                target: target.clone(),
+                use_tls,
+                path_and_query: path_and_query.clone(),
+                handshake_timeout: config.timeouts.mitm_handshake,
+                provider: provider.clone(),
+                endpoint_id: decision.endpoint_id.clone().unwrap_or_default(),
+                upstream: Arc::clone(&deps.upstream),
+                upstream_tls: Arc::clone(&deps.upstream_tls),
+                egress: deps.egress.clone(),
+                fingerprints: deps.fingerprints.clone(),
+                connection_id: connection_id.to_string(),
+            },
+        );
 
     request.dev = finalize_dev_upstream(
         request.dev,
@@ -1946,6 +2042,10 @@ async fn forward_http_request(
                 "compressed_response_encoding".to_string()
             });
         }
+    }
+
+    if let Some(cctx) = cap_loop_ctx {
+        response = crate::tool_loop::maybe_run_tool_loop(cctx, response).await;
     }
 
     finish_tapped_response(
@@ -2132,6 +2232,9 @@ fn finish_tapped_response(
         base.request_body_truncated = request.truncated;
         base.request_binary_omitted = request.binary_omitted;
         base.dev = request.dev;
+        base.origin_host = request.origin_host;
+        base.referer_host = request.referer_host;
+        base.user_agent_family = request.user_agent_family;
         base.ingress_tls = deps
             .fingerprints
             .as_ref()
@@ -2546,6 +2649,9 @@ fn emit_mode_b_flow(
     record.request_body_truncated = request.truncated;
     record.request_binary_omitted = request.binary_omitted;
     record.dev = request.dev.clone();
+    record.origin_host = request.origin_host.clone();
+    record.referer_host = request.referer_host.clone();
+    record.user_agent_family = request.user_agent_family.clone();
     record.response_content_type = normalized_mime(response_content_type.as_deref());
     if let Some((resp_body, truncated)) = response_preview {
         record.response_body = Some(resp_body);
@@ -2567,6 +2673,102 @@ fn emit_mode_b_flow(
 /// 开发模式采集（devMode；route 计划之后补齐上游 URL/上游请求头）。成功行
 /// 经 tap `base`、失败行经 [`record_flow`] 落到同一条 FlowRecord。
 #[derive(Debug, Clone, Default)]
+struct HeaderProvenance {
+    origin_host: Option<String>,
+    referer_host: Option<String>,
+    user_agent_family: Option<String>,
+}
+
+fn extract_host_from_header_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host_no_user = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if host_no_user.starts_with('[') {
+        host_no_user
+            .split(']')
+            .next()
+            .map(|h| h.trim_start_matches('['))
+            .unwrap_or("")
+    } else {
+        host_no_user.split(':').next().unwrap_or("")
+    }
+    .trim()
+    .trim_end_matches('.')
+    .to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+fn classify_user_agent_family(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let family = if lower.contains("claude-cli") || lower.contains("claude-code") {
+        "claude-cli"
+    } else if lower.contains("codex") {
+        "codex"
+    } else if lower.contains("edg/") || lower.contains("edge/") {
+        "edge"
+    } else if lower.contains("arc/") || lower.contains("arcbrowser") {
+        "arc"
+    } else if lower.contains("brave") {
+        "brave"
+    } else if lower.contains("opr/") || lower.contains("opera") {
+        "opera"
+    } else if lower.contains("vivaldi") {
+        "vivaldi"
+    } else if lower.contains("firefox/") {
+        "firefox"
+    } else if lower.contains("chrome/") || lower.contains("crios/") || lower.contains("chromium") {
+        "chrome"
+    } else if lower.contains("safari/") && !lower.contains("chrome/") {
+        "safari"
+    } else if lower.contains("curl/") {
+        "curl"
+    } else if lower.contains("python") || lower.contains("httpx") || lower.contains("aiohttp") {
+        "python"
+    } else if lower.contains("node") || lower.contains("undici") || lower.contains("axios") {
+        "node"
+    } else if lower.contains("mozilla/") || lower.contains("webkit/") {
+        "browser"
+    } else {
+        return None;
+    };
+    Some(family.to_string())
+}
+
+fn extract_header_provenance(headers: &HeaderMap) -> HeaderProvenance {
+    let origin_host = headers
+        .get(http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_host_from_header_value);
+    let referer_host = headers
+        .get(http::header::REFERER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_host_from_header_value);
+    let user_agent_family = headers
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .and_then(classify_user_agent_family);
+    HeaderProvenance {
+        origin_host,
+        referer_host,
+        user_agent_family,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct RequestCapture {
     body: Option<String>,
     content_type: Option<String>,
@@ -2575,6 +2777,18 @@ struct RequestCapture {
     dev: Option<DevCapture>,
     egress_tls_profile: Option<qioqio_contract::EgressTlsExecutionInfo>,
     middleware_trace: Vec<MiddlewareTraceEntry>,
+    origin_host: Option<String>,
+    referer_host: Option<String>,
+    user_agent_family: Option<String>,
+}
+
+impl RequestCapture {
+    fn with_provenance(mut self, p: &HeaderProvenance) -> Self {
+        self.origin_host.clone_from(&p.origin_host);
+        self.referer_host.clone_from(&p.referer_host);
+        self.user_agent_family.clone_from(&p.user_agent_family);
+        self
+    }
 }
 
 async fn emit_hook(
@@ -2678,6 +2892,9 @@ fn record_flow(
     record.request_body_truncated = request.truncated;
     record.request_binary_omitted = request.binary_omitted;
     record.dev = request.dev.clone();
+    record.origin_host = request.origin_host.clone();
+    record.referer_host = request.referer_host.clone();
+    record.user_agent_family = request.user_agent_family.clone();
     record.ingress_tls = deps
         .fingerprints
         .as_ref()

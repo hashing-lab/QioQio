@@ -310,6 +310,16 @@ pub struct DaemonRuntime {
     pub plugins: Arc<crate::plugins::PluginHost>,
     /// Capability Center 外部能力只读扫描与治理策略存储。
     pub capabilities: Arc<crate::capabilities::CapabilityStore>,
+    /// Stage 12：按需 Skill 发现、包资产读取与缓存撤销 Runtime。
+    pub skill_runtime: Arc<crate::skill_runtime::SkillRuntime>,
+    /// Stage 12：统一动态 Tool Registry & Executor。
+    pub tool_runtime: Arc<crate::tool_runtime::ToolRuntime>,
+    /// Stage 12：真实 MCP Client 连接生命周期管理（绝不扫描自动连接）。
+    pub mcp_client: Arc<crate::mcp_client::McpClientManager>,
+    /// Stage 12：有界动态能力同步与级联撤销协调器。
+    pub capability_sync: Arc<crate::capability_sync::CapabilitySyncService>,
+    /// Stage 12：QioQio Streamable HTTP MCP Server (`/api/mcp`)。
+    pub mcp_server: Arc<crate::mcp_server::McpServerState>,
     /// Stage 08：防抖 System Proxy Watchdog（瞬态 RPC 免疫、外部修改绝不覆盖）。
     pub watchdog: Mutex<qioqio_platform::SystemProxyWatchdog>,
     /// Stage 08：UDP/QUIC 安全透传与被动 Initial JA4 观测器。
@@ -439,6 +449,7 @@ impl StartedRuntime {
         // 汇流到同一路径），再停监听。restore 失败绝不阻塞退出——journal
         // 留非终态给启动期恢复（t-takeover-restore）。
         shutdown_restore(&runtime).await;
+        runtime.mcp_client.disconnect_all().await;
         runtime.launch.shutdown_all();
         runtime.stop_listeners();
         runtime.requests.flush();
@@ -1103,7 +1114,7 @@ impl DaemonRuntime {
     }
 
     /// 只读扫描本机 Claude Code / Pi / Codex 能力并与 QioQio 插件/MCP 归并。
-    pub fn scan_capabilities(&self) -> crate::capabilities::CapabilitySnapshot {
+    pub fn scan_capabilities_checked(&self) -> crate::capabilities::CapabilityScanOutcome {
         let path_env = if self.scan_home_override.is_some() {
             None
         } else {
@@ -1136,7 +1147,7 @@ impl DaemonRuntime {
         let plugins = self.plugins.list_plugins();
         let own_mcp = self.plugins.list_external_mcp();
         let qioqio_skills_dir = self.paths.skills_dir();
-        self.capabilities.scan_with_dirs(
+        self.capabilities.scan_with_dirs_checked(
             home_dir.as_deref(),
             &search_dirs,
             shim_dir.as_deref(),
@@ -1145,6 +1156,18 @@ impl DaemonRuntime {
             Some(qioqio_skills_dir.as_path()),
             crate::events::now_unix_ms(),
         )
+    }
+
+    /// 只读扫描本机 Claude Code / Pi / Codex 能力并与 QioQio 插件/MCP 归并。
+    pub fn scan_capabilities(&self) -> crate::capabilities::CapabilitySnapshot {
+        self.scan_capabilities_checked().snapshot
+    }
+
+    /// 扫描本机能力并级联触发动态同步（失效缓存、取消/断开被禁用能力、推送 `capabilities.delta`）。
+    pub async fn scan_and_sync_capabilities(&self) -> crate::capabilities::CapabilityScanOutcome {
+        let outcome = self.scan_capabilities_checked();
+        self.capability_sync.on_capability_outcome(&outcome).await;
+        outcome
     }
 
     /// 返回可用的 System Proxy 后端（若为生产 macOS 路径且内嵌 `scproxy` 尚未编译，则按需编译缓存）。
@@ -1516,6 +1539,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
     // 策略平面。
     let stores = load_policy_stores(&paths, &logger, &diagnostics);
     stores.plane.set_https_inspection(settings.https_inspection);
+    stores.plane.set_traffic_mode(settings.traffic_mode);
 
     // CA。
     let ca: Option<Arc<LeafCertAuthority>> = match crate::ca::ensure_ca(&paths.ca_store()) {
@@ -1739,6 +1763,47 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         paths.agents_file(),
         paths.agent_profiles_file(),
     ));
+    stores
+        .plane
+        .update_web_targets(agents.registered_web_targets());
+    let skill_runtime = Arc::new(crate::skill_runtime::SkillRuntime::new(
+        Arc::clone(&capabilities),
+        paths.skills_dir(),
+    ));
+    let tool_runtime =
+        crate::tool_runtime::ToolRuntime::new(crate::tool_runtime::ToolRuntimeDeps {
+            capabilities: Arc::clone(&capabilities),
+            skills: Arc::clone(&skill_runtime),
+            plane: Arc::clone(&stores.plane),
+            agents: Arc::clone(&agents),
+            requests: Arc::clone(&requests),
+            process: Arc::clone(&system_proxy_context.process),
+            bus: Arc::clone(&bus),
+        });
+    let mcp_client = crate::mcp_client::McpClientManager::new(
+        paths.mcp_secrets_file(),
+        Arc::clone(&capabilities),
+        Arc::clone(&tool_runtime),
+    );
+    let capability_sync = crate::capability_sync::CapabilitySyncService::new(
+        Arc::clone(&capabilities),
+        Arc::clone(&skill_runtime),
+        Arc::clone(&tool_runtime),
+        Arc::clone(&bus),
+    );
+    capability_sync.attach_mcp_client(Arc::downgrade(&mcp_client));
+    let mcp_server = crate::mcp_server::McpServerState::new(
+        Arc::clone(&capabilities),
+        Arc::clone(&skill_runtime),
+        Arc::clone(&tool_runtime),
+        Arc::clone(&capability_sync),
+    );
+    let capability_bridge = crate::capability_bridge::DaemonCapabilityBridge::new(
+        Arc::clone(&capabilities),
+        Arc::clone(&tool_runtime),
+        Arc::clone(&capability_sync),
+        Arc::clone(&agents),
+    );
     let launch = Arc::new(crate::launch::LaunchManager::new());
 
     // MITM + Frontend 绑定（任一失败 → control-only 降级 + 诊断，进程存活）。
@@ -1772,6 +1837,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         &attribution,
         &agents,
         &extensions,
+        &capability_bridge,
         &system_proxy_context.process,
         &socket_process,
         &frontend_listener_port,
@@ -1874,6 +1940,11 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         extensions,
         plugins,
         capabilities,
+        skill_runtime,
+        tool_runtime,
+        mcp_client,
+        capability_sync,
+        mcp_server,
         watchdog: Mutex::new(qioqio_platform::SystemProxyWatchdog::default()),
         quic_observer,
         tls_compat,
@@ -1903,6 +1974,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
     // 的事件与诊断 store，Control accept loop 到 run_until_shutdown 才启动，
     // 任何请求都不可能观察到恢复前的状态。
     runtime.scan_local_agents();
+    let _ = runtime.scan_capabilities();
     startup_recover(&runtime, system_proxy_backend.clone()).await;
 
     if options.takeover {
@@ -1987,6 +2059,7 @@ async fn bind_gateway(
     attribution: &Arc<crate::attribution::FingerprintAttributionStore>,
     agents: &Arc<crate::agents::AgentRegistry>,
     extensions: &Arc<crate::extensions::ExtensionStore>,
+    capability_bridge: &Arc<crate::capability_bridge::DaemonCapabilityBridge>,
     process_info: &Arc<dyn qioqio_platform::process::ProcessInfo>,
     socket_process: &Arc<dyn qioqio_platform::SocketProcessResolver>,
     frontend_listener_port: &Arc<AtomicU16>,
@@ -2024,6 +2097,8 @@ async fn bind_gateway(
         fingerprints: Some(Arc::clone(fingerprints)),
         middleware: Some(extensions.pipeline()),
         hooks: Some(extensions.hooks()),
+        capability_bridge: Some(Arc::clone(capability_bridge)
+            as Arc<dyn qioqio_gateway::capability_bridge::CapabilityLoopBridge>),
     });
     let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps.clone()).await?;
     let mut service_config = config.clone();
@@ -2124,6 +2199,7 @@ pub async fn run_supervision(runtime: Arc<DaemonRuntime>) {
             last_maintenance = Instant::now();
             let _ = runtime.requests.expire_old();
         }
+        renew_takeover_heartbeat(&runtime).await;
         let ports = runtime.resolved_ports_snapshot();
         let frontend_alive = probe_port(ports.frontend).await;
         let mitm_alive = probe_port(ports.mitm).await;
@@ -2156,6 +2232,20 @@ pub async fn run_supervision(runtime: Arc<DaemonRuntime>) {
             }
         }
     }
+}
+
+/// 当槽内存在活跃的系统代理接管事务时，刷新 Recovery Journal 心跳，避免运行中 Daemon 被误判为 HeartbeatStale。
+pub async fn renew_takeover_heartbeat(runtime: &Arc<DaemonRuntime>) -> bool {
+    let Some((journal_path, generation)) = runtime.proxy_transaction.active_heartbeat_target()
+    else {
+        return false;
+    };
+    let now_secs = runtime.system_proxy_context.clock.now();
+    let joined = tokio::task::spawn_blocking(move || {
+        qioqio_platform::RecoveryJournal::new(journal_path).heartbeat_active(generation, now_secs)
+    })
+    .await;
+    matches!(joined, Ok(Ok(true)))
 }
 
 /// Stage 08：在 Supervision 或集成验证中运行单次防抖 Watchdog 评估（瞬态 RPC 错误不抖动、外部修改绝不覆盖）。

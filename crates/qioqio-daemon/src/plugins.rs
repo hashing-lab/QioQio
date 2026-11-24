@@ -35,6 +35,7 @@ const ALLOWED_CAPABILITIES: &[&str] = &[
     "usage_analytics_slot",
     "external_mcp_config",
     "skill_pack",
+    "executable_tool",
 ];
 
 const ALLOWED_PERMISSIONS: &[&str] = &[
@@ -45,6 +46,7 @@ const ALLOWED_PERMISSIONS: &[&str] = &[
     "manage_external_mcp_config",
     "provide_skill_guidance",
     "register_ui_slot",
+    "execute_plugin_tool",
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

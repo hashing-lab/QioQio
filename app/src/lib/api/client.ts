@@ -10,6 +10,7 @@ import { buildRequest, getBridge, refreshBridgeFromHost } from "./bridge";
 import {
   CONTRACT_VERSION,
   type AgentProfile,
+  type AgentTemplateRecord,
   type ApiErrorBody,
   type CanonicalAgent,
   type AppConfig,
@@ -27,7 +28,9 @@ import {
   type LaunchSession,
   type LegacyHealth,
   type Model,
+  type ObservedSiteCandidate,
   type OnboardingBackupResult,
+  type PathInspectResult,
   type PolicyDecision,
   type ProxySnapshot,
   type Provider,
@@ -43,6 +46,7 @@ import {
   type UnknownProcess,
   type UsageQuery,
   type UsageReport,
+  type WebProtocolCapability,
 } from "./schema";
 
 export type ApiErrorKind =
@@ -274,19 +278,51 @@ export const api = {
   discovery: (signal?: AbortSignal) =>
     apiRequest<{ applications: CanonicalAgent[] }>("/api/discovery", { signal, retry: 1 }),
 
-  createApplication: (body: { name: string; kind: "app" | "cli" | "custom"; path: string; bundleId?: string; endpoint?: string }) =>
-    apiRequest<{ application: CanonicalAgent }>("/api/applications", { method: "POST", body }),
+  agentTemplates: (signal?: AbortSignal) =>
+    apiRequest<{ templates: AgentTemplateRecord[] }>("/api/agents/templates", { signal, retry: 1 }),
+
+  observedSites: (signal?: AbortSignal) =>
+    apiRequest<{ sites: ObservedSiteCandidate[] }>("/api/agents/observed-sites", { signal, retry: 1 }),
+
+  inspectAgentPath: (path: string) =>
+    apiRequest<PathInspectResult>("/api/agents/inspect-path", { method: "POST", body: { path } }),
+
+  createApplication: (body: {
+    name: string;
+    kind: "app" | "cli" | "web" | "custom";
+    path: string;
+    bundleId?: string;
+    endpoint?: string;
+    siteUrl?: string;
+    siteDomains?: string[];
+    faviconUrl?: string;
+    siteAdapterId?: string;
+    protocolCapability?: WebProtocolCapability;
+    mitmAuthorized?: boolean;
+    capabilityPolicy?: string;
+    templateId?: string;
+  }) => apiRequest<{ application: CanonicalAgent }>("/api/applications", { method: "POST", body }),
 
   application: (id: string) => apiRequest<{ application: CanonicalAgent }>(`/api/applications/${encodeURIComponent(id)}`),
 
   /**
    * 契约请求体为 `{strategy}`（canonical）；迁移期也接受 legacy `{policy}`。
-   * `pinned` / `hiddenFromDock` / `name` 为 UI 追加字段（契约外扩展，待后端确认）。
+   * `pinned` / `hiddenFromDock` / `name` / `capabilityPolicy` / `mitmAuthorized` 等为 Agent 扩展字段。
    */
   patchApplication: (
     id: string,
-    patch: { strategy?: import("./schema").Strategy; policy?: "inherit" | "bypass_llm" | "bypass_all"; pinned?: boolean; hiddenFromDock?: boolean; name?: string },
-    ) => apiRequest<{ application: CanonicalAgent }>(`/api/applications/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
+    patch: {
+      strategy?: import("./schema").Strategy;
+      policy?: "inherit" | "bypass_llm" | "bypass_all";
+      pinned?: boolean;
+      hiddenFromDock?: boolean;
+      name?: string;
+      capabilityPolicy?: string;
+      mitmAuthorized?: boolean;
+      siteUrl?: string;
+      siteDomains?: string[];
+    },
+  ) => apiRequest<{ application: CanonicalAgent }>(`/api/applications/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
 
   deleteApplication: (id: string) =>
     apiRequest<{ deleted: boolean }>(`/api/applications/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -870,7 +906,7 @@ export const api = {
       timeoutMs: 15_000,
     }),
 
-  /* Capability Center 只读外部扫描与治理策略 */
+  /* Capability Center 扫描、治理与 Stage 12 Dynamic Runtime */
 
   capabilitiesSnapshot: (signal?: AbortSignal) =>
     apiRequest<import("@/lib/capabilities/types").CapabilitySnapshot>("/api/capabilities/snapshot", {
@@ -887,12 +923,203 @@ export const api = {
   putCapabilitiesGovernance: (
     governance: import("@/lib/capabilities/types").CapabilityGovernanceState,
     event?: import("@/lib/capabilities/types").CapabilityActivityEvent,
+    expectedRevision?: number,
   ) =>
-    apiRequest<{ governance: import("@/lib/capabilities/types").CapabilityGovernanceState }>(
-      "/api/capabilities/governance",
+    apiRequest<{
+      governance: import("@/lib/capabilities/types").CapabilityGovernanceState;
+      capabilityRevision?: number;
+      catalogChanged?: boolean;
+    }>("/api/capabilities/governance", {
+      method: "PUT",
+      body: {
+        governance,
+        ...(event ? { event } : {}),
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+      },
+    }),
+
+  toggleCapabilityItem: (kind: string, id: string, enabled: boolean) =>
+    apiRequest<{
+      governance: import("@/lib/capabilities/types").CapabilityGovernanceState;
+      capabilityRevision: number;
+      catalogChanged: boolean;
+      snapshot: import("@/lib/capabilities/types").CapabilitySnapshot;
+    }>("/api/capabilities/toggle", {
+      method: "POST",
+      body: { kind, id, enabled },
+    }),
+
+  capabilityDeltas: (since = 0) =>
+    apiRequest<{
+      capabilityRevision: number;
+      deltas: import("@/lib/capabilities/types").CapabilityDelta[];
+    }>("/api/capabilities/deltas", {
+      query: { since },
+    }),
+
+  searchSkills: (input: { query?: string; limit?: number; callableOnly?: boolean }) =>
+    apiRequest<{ skills: import("@/lib/capabilities/types").DiscoveredSkillRecord[] }>(
+      "/api/capabilities/skills/search",
       {
-        method: "PUT",
-        body: { governance, event },
+        method: "POST",
+        body: input,
       },
     ),
+
+  describeSkill: (skillId: string) =>
+    apiRequest<{ skill: import("@/lib/capabilities/types").SkillDescription }>(
+      "/api/capabilities/skills/describe",
+      {
+        method: "POST",
+        body: { skillId },
+      },
+    ),
+
+  loadSkill: (input: {
+    skillId: string;
+    referencePath?: string;
+    agentId?: string;
+    siteDomain?: string;
+  }) =>
+    apiRequest<{ loaded: import("@/lib/capabilities/types").LoadedSkillResult }>(
+      "/api/capabilities/skills/load",
+      {
+        method: "POST",
+        body: input,
+      },
+    ),
+
+  upsertQioqioSkill: (input: import("@/lib/capabilities/types").QioqioSkillWriteInput) =>
+    apiRequest<{
+      ok: true;
+      path: string;
+      snapshot: import("@/lib/capabilities/types").CapabilitySnapshot;
+    }>("/api/capabilities/skills/qioqio", {
+      method: "POST",
+      body: input,
+    }),
+
+  deleteQioqioSkill: (slug: string) =>
+    apiRequest<{
+      ok: true;
+      snapshot: import("@/lib/capabilities/types").CapabilitySnapshot;
+    }>(`/api/capabilities/skills/qioqio/${encodeURIComponent(slug)}`, {
+      method: "DELETE",
+    }),
+
+  searchTools: (input: { query?: string; callableOnly?: boolean; limit?: number }) =>
+    apiRequest<{ tools: import("@/lib/capabilities/types").DiscoveredToolRecord[] }>(
+      "/api/capabilities/tools/search",
+      {
+        method: "POST",
+        body: input,
+      },
+    ),
+
+  toolSchema: (toolId: string) =>
+    apiRequest<{ tool: import("@/lib/capabilities/types").DiscoveredToolRecord }>(
+      "/api/capabilities/tools/schema",
+      {
+        method: "POST",
+        body: { toolId },
+      },
+    ),
+
+  executeTool: (input: {
+    toolId: string;
+    args?: unknown;
+    sessionId?: string;
+    agentId?: string;
+    siteDomain?: string;
+    timeoutMs?: number;
+  }) =>
+    apiRequest<{ result: import("@/lib/capabilities/types").ToolExecutionResult }>(
+      "/api/capabilities/tools/execute",
+      {
+        method: "POST",
+        body: input,
+        timeoutMs: 35_000,
+      },
+    ),
+
+  cancelToolExecution: (executionId: string) =>
+    apiRequest<{ cancelled: boolean }>("/api/capabilities/tools/cancel", {
+      method: "POST",
+      body: { executionId },
+    }),
+
+  toolExecutions: (limit = 50) =>
+    apiRequest<{
+      active: import("@/lib/capabilities/types").ActiveToolSummary[];
+      recent: import("@/lib/capabilities/types").ToolExecutionRecord[];
+    }>("/api/capabilities/tools/executions", {
+      query: { limit },
+    }),
+
+  authorizeMcpServer: (serverId: string, authorized: boolean) =>
+    apiRequest<{
+      ok: true;
+      authorized: boolean;
+      capabilityRevision: number;
+      snapshot: import("@/lib/capabilities/types").CapabilitySnapshot;
+    }>(`/api/capabilities/mcp/${encodeURIComponent(serverId)}/authorize`, {
+      method: "POST",
+      body: { authorized },
+    }),
+
+  connectMcpServer: (serverId: string) =>
+    apiRequest<{
+      ok: true;
+      server: import("@/lib/capabilities/types").DiscoveredMcpRecord;
+      snapshot: import("@/lib/capabilities/types").CapabilitySnapshot;
+    }>(`/api/capabilities/mcp/${encodeURIComponent(serverId)}/connect`, {
+      method: "POST",
+      body: {},
+      timeoutMs: 35_000,
+    }),
+
+  disconnectMcpServer: (serverId: string) =>
+    apiRequest<{
+      ok: true;
+      snapshot: import("@/lib/capabilities/types").CapabilitySnapshot;
+    }>(`/api/capabilities/mcp/${encodeURIComponent(serverId)}/disconnect`, {
+      method: "POST",
+      body: {},
+    }),
+
+  refreshMcpServer: (serverId: string) =>
+    apiRequest<{
+      ok: true;
+      server: import("@/lib/capabilities/types").DiscoveredMcpRecord;
+      snapshot: import("@/lib/capabilities/types").CapabilitySnapshot;
+    }>(`/api/capabilities/mcp/${encodeURIComponent(serverId)}/refresh`, {
+      method: "POST",
+      body: {},
+      timeoutMs: 35_000,
+    }),
+
+  getMcpSecrets: (serverId: string) =>
+    apiRequest<{ summary: import("@/lib/capabilities/types").McpSecretsSummary }>(
+      `/api/capabilities/mcp/${encodeURIComponent(serverId)}/secrets`,
+    ),
+
+  putMcpSecrets: (
+    serverId: string,
+    entry: {
+      env?: Record<string, string>;
+      headers?: Record<string, string>;
+      urlOverride?: string;
+      argsOverride?: string[];
+    },
+  ) =>
+    apiRequest<{ summary: import("@/lib/capabilities/types").McpSecretsSummary }>(
+      `/api/capabilities/mcp/${encodeURIComponent(serverId)}/secrets`,
+      {
+        method: "PUT",
+        body: entry,
+      },
+    ),
+
+  mcpClientSnippets: () =>
+    apiRequest<import("@/lib/capabilities/types").McpClientSnippets>("/api/mcp/client-snippets"),
 };

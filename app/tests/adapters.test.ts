@@ -3,7 +3,7 @@ import {
   agentFromCanonical,
   hostEntriesToBypass,
 } from "../src/lib/api/adapters";
-import { actionLabel } from "../src/lib/routing";
+import { actionLabel, agentStrategy, findAgentRule } from "../src/lib/routing";
 
 describe("adapters & routing helpers", () => {
   test("agentFromCanonical preserves installState, executableExists, configHealth", () => {
@@ -88,5 +88,56 @@ describe("adapters & routing helpers", () => {
     expect(
       actionLabel({ kind: "route", model: "", provider: "intent:auto" }, [], []),
     ).toBe("自动意图路由 (intent:auto)");
+  });
+
+  test("agentFromCanonical maps Web Agent and findAgentRule matches daemon stableKey agent rules", () => {
+    const webAgent = agentFromCanonical({
+      id: "app-deepseek1234",
+      stableKey: "web:chat.deepseek.com",
+      name: "DeepSeek Web",
+      kind: "web",
+      path: "https://chat.deepseek.com",
+      running: false,
+      pids: [],
+      attribution: { confidence: "best_effort", source: "site_adapter" },
+      pinned: false,
+      hiddenFromDock: false,
+      ingressSources: ["system_proxy"],
+      installState: "web",
+      siteUrl: "https://chat.deepseek.com",
+      siteDomains: ["chat.deepseek.com", "api.deepseek.com"],
+      siteAdapterId: "deepseek_web",
+      protocolCapability: "site_adapter_enhanced",
+      mitmAuthorized: false,
+      capabilityPolicy: "inherit",
+    });
+
+    expect(webAgent.kind).toBe("web");
+    expect(webAgent.discovery).toBe("web-site");
+    expect(webAgent.mitmAuthorized).toBe(false);
+    expect(webAgent.protocolCapability).toBe("site_adapter_enhanced");
+
+    const daemonRules = [
+      {
+        id: "agent:998877665544",
+        name: "Agent DeepSeek Web",
+        enabled: true,
+        origin: "agent" as const,
+        match: { app: "web:chat.deepseek.com" },
+        action: { kind: "keep" as const },
+        hits24h: 3,
+      },
+      {
+        id: "r-default",
+        name: "默认",
+        enabled: true,
+        origin: "default" as const,
+        match: {},
+        action: { kind: "keep" as const },
+        hits24h: 0,
+      },
+    ];
+    expect(findAgentRule(webAgent, daemonRules)?.id).toBe("agent:998877665544");
+    expect(agentStrategy(webAgent, daemonRules)).toEqual({ kind: "keep" });
   });
 });

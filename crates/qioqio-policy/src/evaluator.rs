@@ -16,8 +16,8 @@
 //!   8. default 规则 → keep（首次接触默认，ARCH §9）
 
 use qioqio_contract::{
-    DryRunInput, DryRunPhases, DryRunResponse, FallbackInfo, IngressMode, PolicyDecision, Strategy,
-    StrategyKind, TraceStep,
+    DryRunInput, DryRunPhases, DryRunResponse, FallbackInfo, GlobalTrafficMode, IngressMode,
+    PolicyDecision, Strategy, StrategyKind, TraceStep,
 };
 
 use crate::bypass::{
@@ -124,6 +124,7 @@ pub struct PolicyEvaluator<'a> {
     bypass: &'a BypassConfig,
     rules: &'a OrderedRuleStore,
     providers: Option<&'a ProviderRegistry>,
+    traffic_mode: GlobalTrafficMode,
 }
 
 impl<'a> PolicyEvaluator<'a> {
@@ -137,7 +138,15 @@ impl<'a> PolicyEvaluator<'a> {
             bypass,
             rules,
             providers,
+            traffic_mode: GlobalTrafficMode::NormalRouting,
         }
+    }
+
+    /// 附带全局流量模式（默认 `NormalRouting`）。
+    #[must_use]
+    pub fn with_traffic_mode(mut self, traffic_mode: GlobalTrafficMode) -> Self {
+        self.traffic_mode = traffic_mode;
+        self
     }
 
     /// 附加 provider 解析（contract §4.2：控制面与数据面一致）。
@@ -170,6 +179,26 @@ impl<'a> PolicyEvaluator<'a> {
             .to_string();
         let normalized_host = crate::bypass::normalize_host(input.host);
         let original_model = input.original_model.to_string();
+
+        // 0. 全局完全绕过模式（最高优先级，不改写用户持久化 rules.json）
+        if self.traffic_mode == GlobalTrafficMode::FullBypass {
+            let note =
+                "global traffic mode is full_bypass; bypassing QioQio MITM and content processing"
+                    .to_string();
+            return hard_gate(
+                "global-traffic-mode",
+                "Global traffic mode (full_bypass)",
+                "bypass",
+                "global_full_bypass",
+                note,
+                input,
+                &endpoint_id,
+                &adapter,
+                &original_model,
+                legacy_policy.as_str(),
+                &mut trace,
+            );
+        }
 
         // 1. global bypass host（pre-TLS 硬门禁，ARCH §6）
         if self.bypass.global_bypass(&normalized_host) {
@@ -435,6 +464,37 @@ impl<'a> PolicyEvaluator<'a> {
                 request_modified: false,
                 app_policy_legacy: legacy_policy.as_str().to_string(),
                 detail: format!("adapter '{adapter}' has no implemented gateway support"),
+                trace: std::mem::take(&mut trace),
+                routing_explanation: None,
+            };
+        }
+
+        // 6.5. 全局 LLM 直通模式：优先于所有 Agent / Custom / Default 路由规则，
+        // 停止模型/供应商改写与能力增强，保持兼容代理转发（不修改用户持久化规则）。
+        if self.traffic_mode == GlobalTrafficMode::LlmPassthrough {
+            trace.push(TraceStep {
+                rule_id: "global-traffic-mode".to_string(),
+                name: "Global traffic mode (llm_passthrough)".to_string(),
+                matched: true,
+                note: "global traffic mode is llm_passthrough; overriding agent/custom/default rules with compatible keep forwarding".to_string(),
+            });
+            return PolicyDecision {
+                decision: "keep".to_string(),
+                strategy: Strategy::Passthrough,
+                reason: "global_llm_passthrough".to_string(),
+                phase: input.phase,
+                selected_rule_id: Some("global-traffic-mode".to_string()),
+                rule_name: Some("全局 LLM 直通模式".to_string()),
+                endpoint_id: non_none(&endpoint_id),
+                adapter: non_none(&adapter),
+                original_model: non_none(&original_model),
+                actual_model: non_none(&original_model),
+                provider: None,
+                fallback_provider: None,
+                fallback: None,
+                request_modified: false,
+                app_policy_legacy: legacy_policy.as_str().to_string(),
+                detail: "global_llm_passthrough: compatible proxy forwarding without LLM rewriting or capability enhancement".to_string(),
                 trace: std::mem::take(&mut trace),
                 routing_explanation: None,
             };
@@ -1491,5 +1551,76 @@ mod tests {
                 .match_request("api.openai.com", 443, "GET", "/v1/responses", false)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn global_traffic_mode_overrides_agent_custom_and_default_rules_without_mutating() {
+        let bypass = BypassConfig::empty();
+        let mut rules = OrderedRuleStore::new();
+        let app_key = "exec:/usr/local/bin/claude";
+        rules
+            .set_default_action(qioqio_contract::RuleAction::Route {
+                model: "default-model".into(),
+                provider: "mock".into(),
+                fallback_provider: None,
+            })
+            .unwrap();
+        rules
+            .upsert_agent_rule(
+                app_key,
+                qioqio_contract::RuleAction::Route {
+                    model: "agent-model".into(),
+                    provider: "mock".into(),
+                    fallback_provider: None,
+                },
+                1.0,
+            )
+            .unwrap();
+        let registry = EndpointRegistry::builtin();
+        let input = DryRunInput {
+            app_stable_key: Some(app_key.into()),
+            host: "api.anthropic.com".into(),
+            port: 443,
+            path: Some("/v1/messages".into()),
+            method: Some("POST".into()),
+            ingress_mode: IngressMode::SystemProxy,
+        };
+
+        // 1. NormalRouting: 命中独立 Agent route 规则
+        let normal = PolicyEvaluator::new(&bypass, &rules, None)
+            .with_traffic_mode(GlobalTrafficMode::NormalRouting)
+            .dry_run(&registry, &input, "claude-3-7-sonnet", false);
+        assert_eq!(normal.primary.decision, "route");
+        assert_eq!(normal.primary.actual_model.as_deref(), Some("agent-model"));
+
+        // 2. LlmPassthrough: 覆盖 Agent/Custom/Default 规则，保留原始模型且不改写
+        let pt = PolicyEvaluator::new(&bypass, &rules, None)
+            .with_traffic_mode(GlobalTrafficMode::LlmPassthrough)
+            .dry_run(&registry, &input, "claude-3-7-sonnet", false);
+        assert_eq!(pt.primary.decision, "keep");
+        assert_eq!(pt.primary.reason, "global_llm_passthrough");
+        assert!(!pt.primary.request_modified);
+        assert_eq!(pt.primary.provider, None);
+        assert_eq!(pt.phases.pre_tls.decision, "keep");
+
+        // 3. FullBypass: pre-TLS 与 request 均安全绕过（to_gateway() == false）
+        let fb = PolicyEvaluator::new(&bypass, &rules, None)
+            .with_traffic_mode(GlobalTrafficMode::FullBypass)
+            .dry_run(&registry, &input, "claude-3-7-sonnet", false);
+        assert_eq!(fb.primary.decision, "bypass");
+        assert_eq!(fb.primary.reason, "global_full_bypass");
+        assert!(!fb.phases.pre_tls.to_gateway());
+        assert!(!fb.phases.request.to_gateway());
+
+        // 4. 切回 NormalRouting：原规则完整未受损
+        let back = PolicyEvaluator::new(&bypass, &rules, None)
+            .with_traffic_mode(GlobalTrafficMode::NormalRouting)
+            .dry_run(&registry, &input, "claude-3-7-sonnet", false);
+        assert_eq!(back.primary.decision, "route");
+        assert_eq!(back.primary.actual_model.as_deref(), Some("agent-model"));
+        assert!(matches!(
+            rules.default_action(),
+            qioqio_contract::RuleAction::Route { model, .. } if model == "default-model"
+        ));
     }
 }

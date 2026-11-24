@@ -46,11 +46,13 @@ const ATTRIBUTION_SOURCE_LABEL: Record<string, string> = {
   network_extension: "Network Extension",
   network_extension_audit_token: "Network Extension 审计",
   socket_attribution: "连接四元组归因（尽力）",
+  site_adapter: "站点域名归因（尽力）",
   manual: "手动登记",
   unknown: "无可靠信号",
 };
 
 function discoveryOf(a: CanonicalAgent): Discovery {
+  if (a.kind === "web") return "web-site";
   if (a.attribution.source === "manual" || a.kind === "custom") return "manual";
   if (a.kind === "unknown") return "unattributed";
   if (a.kind === "app") return "installed-app";
@@ -101,6 +103,13 @@ export function agentFromCanonical(a: CanonicalAgent): Agent {
     accessNote: a.accessNote,
     instances: a.instances,
     observedEndpoints: a.observedEndpoints,
+    siteUrl: a.siteUrl,
+    siteDomains: a.siteDomains,
+    faviconUrl: a.faviconUrl,
+    siteAdapterId: a.siteAdapterId,
+    protocolCapability: a.protocolCapability,
+    mitmAuthorized: a.mitmAuthorized,
+    capabilityPolicy: a.capabilityPolicy,
   };
 }
 
@@ -355,6 +364,7 @@ export const LEGACY_DEFAULT_SETTINGS: Omit<
   concurrency: 16,
   telemetry: false,
   httpsInspection: true,
+  trafficMode: "normal_routing" as const,
 };
 
 /** canonical AppSettings → UI 兼容 Settings（accessMode/port 为派生的 deprecated 字段）。 */
@@ -379,6 +389,7 @@ export function settingsFromCanonical(s: AppSettings | null): Settings {
           concurrency: s.concurrency,
           telemetry: s.telemetry,
           httpsInspection: s.httpsInspection,
+          trafficMode: s.trafficMode ?? "normal_routing",
         }
       : LEGACY_DEFAULT_SETTINGS),
     // deprecated 兼容派生：接入方式可并存，单选值仅供旧页面展示。

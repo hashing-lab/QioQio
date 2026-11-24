@@ -5490,3 +5490,1165 @@ async fn discovery_endpoints_bypass_ingress_onboarding_and_live_group_routing_wo
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }
+
+#[tokio::test]
+async fn global_traffic_mode_switches_without_mutating_agent_or_default_rules() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let running = boot("traffic-modes").await;
+    let seen_upstream: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_upstream);
+    let origin_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = origin_listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_clone);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut target_len: Option<usize> = None;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if target_len.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let hdr_end = pos + 4;
+                        let hdrs = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let cl = hdrs
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        target_len = Some(hdr_end + cl);
+                    }
+                    if let Some(total) = target_len
+                        && raw.len() >= total
+                    {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).to_string();
+                seen.lock().unwrap().push(text);
+                let resp =
+                    r#"{"id":"m1","choices":[{"message":{"role":"assistant","content":"ok"}}]}"#;
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    // 注册自定义 Provider 与 80 端口 Endpoint，确保可在 HTTP 上直测 route / keep / bypass
+    let add_ep = http_request(
+        running.port(),
+        "POST",
+        "/api/endpoints",
+        Some(running.token()),
+        Some(&format!(
+            r#"{{"id":"ep-mode-test","provider":"custom","hosts":["127.0.0.1"],"ports":[{origin_port}],"protocols":["https"],"adapter":"openai_chat","routes":[{{"path":"/v1/chat/completions","methods":["POST"],"protocols":["https"]}}],"enabled":true}}"#
+        )),
+    )
+    .await;
+    assert_eq!(add_ep.status, 201, "{}", add_ep.body);
+
+    let add_prov = http_request(
+        running.port(),
+        "POST",
+        "/api/providers",
+        Some(running.token()),
+        Some(&format!(
+            r#"{{"id":"prov-mode","name":"ModeTest","baseUrl":"http://127.0.0.1:{origin_port}","protocol":"openai-chat","local":true,"enabled":true}}"#
+        )),
+    )
+    .await;
+    assert_eq!(add_prov.status, 201, "{}", add_prov.body);
+    let set_key = http_request(
+        running.port(),
+        "PUT",
+        "/api/providers/prov-mode/key",
+        Some(running.token()),
+        Some(r#"{"key":"sk-mode-secret"}"#),
+    )
+    .await;
+    assert_eq!(set_key.status, 204, "{}", set_key.body);
+
+    // 创建一个独立 Agent 与专属 Agent 路由规则，验证全局模式切换同样约束并保留独立 Agent 规则
+    let create_agent = http_request(
+        running.port(),
+        "POST",
+        "/api/applications",
+        Some(running.token()),
+        Some(r#"{"name":"ModeTestCli","kind":"cli","path":"/usr/local/bin/mode-test-cli"}"#),
+    )
+    .await;
+    assert_eq!(create_agent.status, 201, "{}", create_agent.body);
+    let mode_agent_id = create_agent.json()["application"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let patch_agent = http_request(
+        running.port(),
+        "PATCH",
+        &format!("/api/applications/{mode_agent_id}"),
+        Some(running.token()),
+        Some(r#"{"strategy":{"kind":"route","model":"rewritten-agent-model","provider":"prov-mode"}}"#),
+    )
+    .await;
+    assert_eq!(patch_agent.status, 200, "{}", patch_agent.body);
+
+    // 设置 Default 规则为 route，同时添加一条 custom rule 与 SystemPromptInject middleware
+    let patch_def = http_request(
+        running.port(),
+        "PATCH",
+        "/api/rules/default",
+        Some(running.token()),
+        Some(r#"{"action":{"kind":"route","model":"rewritten-default-model","provider":"prov-mode"}}"#),
+    )
+    .await;
+    assert_eq!(patch_def.status, 200, "{}", patch_def.body);
+
+    let add_custom = http_request(
+        running.port(),
+        "POST",
+        "/api/rules",
+        Some(running.token()),
+        Some(r#"{"id":"r-mode-custom","name":"ModeCustom","enabled":true,"origin":"custom","match":{"endpoint":"ep-mode-test"},"action":{"kind":"route","model":"rewritten-custom-model","provider":"prov-mode"}}"#),
+    )
+    .await;
+    assert_eq!(add_custom.status, 201, "{}", add_custom.body);
+
+    let add_mw = http_request(
+        running.port(),
+        "POST",
+        "/api/middleware",
+        Some(running.token()),
+        Some(r#"{"id":"mw-mode-inject","name":"ModeInject","enabled":true,"phase":"request","kind":"system_prompt_inject","order":10,"errorPolicy":"fail_open","timeoutMs":500,"config":{"prompt":"MODE_INJECTED_MARKER","position":"prepend"}}"#),
+    )
+    .await;
+    assert_eq!(add_mw.status, 201, "{}", add_mw.body);
+
+    let send_via_proxy = |fe_port: u16| async move {
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", fe_port))
+            .await
+            .unwrap();
+        let payload =
+            r#"{"model":"orig-client-model","messages":[{"role":"user","content":"hello"}]}"#;
+        let raw_req = format!(
+            "POST http://127.0.0.1:{origin_port}/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nAuthorization: Bearer client-origin-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        sock.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut raw_resp = Vec::new();
+        sock.read_to_end(&mut raw_resp).await.unwrap();
+        String::from_utf8_lossy(&raw_resp).to_string()
+    };
+
+    // 1) NormalRouting：应命中 custom rule 改写模型、注入 provider key，且注入 middleware marker
+    let r1 = send_via_proxy(running.ports.frontend).await;
+    assert!(r1.starts_with("HTTP/1.1 200"), "{r1}");
+    {
+        let cap = seen_upstream.lock().unwrap();
+        assert_eq!(cap.len(), 1);
+        assert!(cap[0].contains("rewritten-custom-model"), "{}", cap[0]);
+        assert!(cap[0].contains("sk-mode-secret"), "{}", cap[0]);
+        assert!(cap[0].contains("MODE_INJECTED_MARKER"), "{}", cap[0]);
+    }
+
+    // 2) LlmPassthrough：停止路由改写与能力增强，保持兼容代理转发
+    let set_pt = http_request(
+        running.port(),
+        "PATCH",
+        "/api/settings",
+        Some(running.token()),
+        Some(r#"{"trafficMode":"llm_passthrough"}"#),
+    )
+    .await;
+    assert_eq!(set_pt.status, 200, "{}", set_pt.body);
+    assert_eq!(set_pt.json()["trafficMode"], "llm_passthrough");
+
+    let dry_agent_pt = http_request(
+        running.port(),
+        "POST",
+        "/api/rules/dry-run",
+        Some(running.token()),
+        Some(r#"{"appStableKey":"exec:/usr/local/bin/mode-test-cli","host":"api.openai.com","port":443,"path":"/v1/chat/completions","method":"POST","ingressMode":"system_proxy"}"#),
+    )
+    .await;
+    assert_eq!(dry_agent_pt.status, 200, "{}", dry_agent_pt.body);
+    assert_eq!(
+        dry_agent_pt.json()["decision"],
+        "keep",
+        "{}",
+        dry_agent_pt.body
+    );
+    assert_eq!(
+        dry_agent_pt.json()["reason"],
+        "global_llm_passthrough",
+        "{}",
+        dry_agent_pt.body
+    );
+
+    let r2 = send_via_proxy(running.ports.frontend).await;
+    assert!(r2.starts_with("HTTP/1.1 200"), "{r2}");
+    {
+        let cap = seen_upstream.lock().unwrap();
+        assert_eq!(cap.len(), 2);
+        assert!(
+            cap[1].contains("orig-client-model"),
+            "must keep original model: {}",
+            cap[1]
+        );
+        assert!(
+            cap[1].contains("client-origin-token"),
+            "must keep original auth: {}",
+            cap[1]
+        );
+        assert!(!cap[1].contains("rewritten-custom-model"));
+        assert!(!cap[1].contains("MODE_INJECTED_MARKER"));
+    }
+
+    // 3) FullBypass：完全绕过 MITM/内容处理（pre-TLS 与 request 皆 bypass）
+    let set_fb = http_request(
+        running.port(),
+        "PATCH",
+        "/api/settings",
+        Some(running.token()),
+        Some(r#"{"trafficMode":"full_bypass"}"#),
+    )
+    .await;
+    assert_eq!(set_fb.status, 200, "{}", set_fb.body);
+    let dry_fb = http_request(
+        running.port(),
+        "POST",
+        "/api/rules/dry-run",
+        Some(running.token()),
+        Some(&format!(
+            r#"{{"host":"127.0.0.1","port":{origin_port},"path":"/v1/chat/completions","method":"POST","ingressMode":"system_proxy"}}"#
+        )),
+    )
+    .await;
+    assert_eq!(dry_fb.status, 200, "{}", dry_fb.body);
+    assert_eq!(
+        dry_fb.json()["phases"]["pre_tls"]["decision"],
+        "bypass",
+        "{}",
+        dry_fb.body
+    );
+    assert_eq!(dry_fb.json()["decision"], "bypass", "{}", dry_fb.body);
+
+    let r3 = send_via_proxy(running.ports.frontend).await;
+    assert!(r3.starts_with("HTTP/1.1 200"), "{r3}");
+    {
+        let cap = seen_upstream.lock().unwrap();
+        assert_eq!(cap.len(), 3);
+        assert!(cap[2].contains("orig-client-model"), "{}", cap[2]);
+        assert!(!cap[2].contains("MODE_INJECTED_MARKER"));
+    }
+
+    // 4) 切回 NormalRouting：所有持久化规则（default + custom）完整恢复！
+    let set_norm = http_request(
+        running.port(),
+        "PATCH",
+        "/api/settings",
+        Some(running.token()),
+        Some(r#"{"trafficMode":"normal_routing"}"#),
+    )
+    .await;
+    assert_eq!(set_norm.status, 200, "{}", set_norm.body);
+
+    let rules_after = http_request(
+        running.port(),
+        "GET",
+        "/api/rules",
+        Some(running.token()),
+        None,
+    )
+    .await
+    .json();
+    let def_rule = rules_after["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["origin"] == "default")
+        .unwrap();
+    assert_eq!(def_rule["action"]["kind"], "route");
+    assert_eq!(def_rule["action"]["model"], "rewritten-default-model");
+    let agent_rule = rules_after["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r["origin"] == "agent" && r["match"]["app"] == "exec:/usr/local/bin/mode-test-cli"
+        })
+        .unwrap();
+    assert_eq!(agent_rule["action"]["kind"], "route");
+    assert_eq!(agent_rule["action"]["model"], "rewritten-agent-model");
+
+    let dry_agent_norm = http_request(
+        running.port(),
+        "POST",
+        "/api/rules/dry-run",
+        Some(running.token()),
+        Some(r#"{"appStableKey":"exec:/usr/local/bin/mode-test-cli","host":"api.openai.com","port":443,"path":"/v1/chat/completions","method":"POST","ingressMode":"system_proxy"}"#),
+    )
+    .await;
+    assert_eq!(dry_agent_norm.status, 200, "{}", dry_agent_norm.body);
+    assert_eq!(
+        dry_agent_norm.json()["decision"],
+        "route",
+        "{}",
+        dry_agent_norm.body
+    );
+    assert_eq!(
+        dry_agent_norm.json()["actualModel"],
+        "rewritten-agent-model",
+        "{}",
+        dry_agent_norm.body
+    );
+
+    let r4 = send_via_proxy(running.ports.frontend).await;
+    assert!(r4.starts_with("HTTP/1.1 200"), "{r4}");
+    {
+        let cap = seen_upstream.lock().unwrap();
+        assert_eq!(cap.len(), 4);
+        assert!(cap[3].contains("rewritten-custom-model"), "{}", cap[3]);
+        assert!(cap[3].contains("MODE_INJECTED_MARKER"), "{}", cap[3]);
+    }
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn web_agent_templates_observed_sites_inspect_path_and_routing_work_end_to_end() {
+    let running = boot("web-agent-e2e").await;
+
+    // 1. 列出内置模板（必须包含 5 个第一批 Web 模板且明确区分能力级别）
+    let tpls = http_request(
+        running.port(),
+        "GET",
+        "/api/agents/templates",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(tpls.status, 200, "{}", tpls.body);
+    let tpl_arr = tpls.json()["templates"].as_array().unwrap().clone();
+    let web_tpls: Vec<_> = tpl_arr.iter().filter(|t| t["kind"] == "web").collect();
+    assert_eq!(web_tpls.len(), 5);
+    assert!(web_tpls.iter().any(|t| t["id"] == "deepseek-web"));
+    assert!(web_tpls.iter().any(|t| t["id"] == "doubao-web"));
+    assert!(web_tpls.iter().any(|t| t["id"] == "chatgpt-web"));
+    assert!(web_tpls.iter().any(|t| t["id"] == "claude-web"));
+    assert!(web_tpls.iter().any(|t| t["id"] == "gemini-web"));
+
+    // 2. 通过模板创建 DeepSeek Web Agent：默认 mitmAuthorized=false，capabilityPolicy=inherit，不自动启用 MITM
+    let create_ds = http_request(
+        running.port(),
+        "POST",
+        "/api/applications",
+        Some(running.token()),
+        Some(r#"{"name":"DeepSeek Web","kind":"web","templateId":"deepseek-web","siteUrl":"https://chat.deepseek.com"}"#),
+    )
+    .await;
+    assert_eq!(create_ds.status, 201, "{}", create_ds.body);
+    let ds_app = create_ds.json()["application"].clone();
+    let ds_id = ds_app["id"].as_str().unwrap().to_string();
+    assert_eq!(ds_app["kind"], "web");
+    assert_eq!(ds_app["stableKey"], "web:chat.deepseek.com");
+    assert_eq!(ds_app["mitmAuthorized"], false);
+    assert_eq!(ds_app["capabilityPolicy"], "inherit");
+    assert_eq!(ds_app["installState"], "web");
+
+    // 重复添加同一网站 URL 自动去重，不创建第二个 Agent
+    let create_ds_dup = http_request(
+        running.port(),
+        "POST",
+        "/api/applications",
+        Some(running.token()),
+        Some(r#"{"name":"DeepSeek Other Tab","kind":"web","path":"https://chat.deepseek.com/a/chat/s/99"}"#),
+    )
+    .await;
+    assert_eq!(create_ds_dup.status, 201, "{}", create_ds_dup.body);
+    assert_eq!(create_ds_dup.json()["application"]["id"], ds_id);
+
+    // 3. 更新策略 & capabilityPolicy，验证独立规则与 /api/rules/dry-run 生效
+    let patch_ds = http_request(
+        running.port(),
+        "PATCH",
+        &format!("/api/applications/{ds_id}"),
+        Some(running.token()),
+        Some(r#"{"capabilityPolicy":"enabled","strategy":{"kind":"keep"}}"#),
+    )
+    .await;
+    assert_eq!(patch_ds.status, 200, "{}", patch_ds.body);
+    assert_eq!(
+        patch_ds.json()["application"]["capabilityPolicy"],
+        "enabled"
+    );
+    assert_eq!(patch_ds.json()["application"]["strategyOverride"], "keep");
+
+    // 4. 校验 /api/agents/inspect-path 与 /api/agents/observed-sites 可正常响应
+    let inspect_missing = http_request(
+        running.port(),
+        "POST",
+        "/api/agents/inspect-path",
+        Some(running.token()),
+        Some(r#"{"path":"/tmp/definitely-missing-agent-bin"}"#),
+    )
+    .await;
+    assert_eq!(inspect_missing.status, 200, "{}", inspect_missing.body);
+    assert_eq!(inspect_missing.json()["exists"], false);
+
+    let inspect_sh = http_request(
+        running.port(),
+        "POST",
+        "/api/agents/inspect-path",
+        Some(running.token()),
+        Some(r#"{"path":"/bin/sh"}"#),
+    )
+    .await;
+    assert_eq!(inspect_sh.status, 200, "{}", inspect_sh.body);
+    assert_eq!(inspect_sh.json()["exists"], true);
+    assert_eq!(inspect_sh.json()["kind"], "cli");
+
+    let observed = http_request(
+        running.port(),
+        "GET",
+        "/api/agents/observed-sites",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(observed.status, 200, "{}", observed.body);
+    assert!(observed.json()["sites"].is_array());
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn mcp_server_and_streamable_http_client_end_to_end_with_revocation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Start local loopback Streamable HTTP mock MCP server (returning SSE on tools/call)
+    let mock_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = mock_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut target_len: Option<usize> = None;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if target_len.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let hdr_end = pos + 4;
+                        let hdrs = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let cl = hdrs
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        target_len = Some(hdr_end + cl);
+                    }
+                    if let Some(total) = target_len
+                        && raw.len() >= total
+                    {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw);
+                let body_part = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                if text.starts_with("DELETE ") {
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                let req: serde_json::Value =
+                    serde_json::from_str(body_part).unwrap_or(serde_json::json!({}));
+                let method = req["method"].as_str().unwrap_or("");
+                let id = req["id"].clone();
+                let http = match method {
+                    "initialize" => {
+                        let b = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "mock-http-mcp", "version": "1.0" }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: remote-sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            b.len(),
+                            b
+                        )
+                    }
+                    "notifications/initialized" => {
+                        "HTTP/1.1 202 Accepted\r\nMcp-Session-Id: remote-sess-1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    }
+                    "tools/list" => {
+                        let b = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "remote_ping",
+                                    "description": "Ping remote HTTP MCP",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": { "msg": { "type": "string" } },
+                                        "required": ["msg"]
+                                    }
+                                }]
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: remote-sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            b.len(),
+                            b
+                        )
+                    }
+                    "tools/call" => {
+                        let msg = req["params"]["arguments"]["msg"].as_str().unwrap_or("");
+                        let rpc = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "pong": msg }
+                        })
+                        .to_string();
+                        let sse = format!("event: message\ndata: {rpc}\n\n");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: remote-sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                let _ = sock.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    let running = boot("mcp-http-e2e").await;
+
+    // 1. Snippets endpoint returns read-only snippets without modifying external files
+    let snippets = http_request(
+        running.port(),
+        "GET",
+        "/api/mcp/client-snippets",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(snippets.status, 200, "{}", snippets.body);
+    assert_eq!(snippets.json()["readOnlyExternalConfigs"], true);
+
+    // 2. Register Streamable HTTP MCP in QioQio own config & connect real MCP Client
+    let mcp_cfg = serde_json::json!({
+        "id": "http-mock",
+        "name": "http_mock",
+        "transport": "streamable_http",
+        "commandOrUrl": format!("http://127.0.0.1:{mock_port}/mcp"),
+        "args": [],
+        "envKeys": [],
+        "targetAgents": [],
+        "enabled": true
+    })
+    .to_string();
+    let add_mcp = http_request(
+        running.port(),
+        "POST",
+        "/api/plugins/external-mcp",
+        Some(running.token()),
+        Some(&mcp_cfg),
+    )
+    .await;
+    assert_eq!(add_mcp.status, 201, "{}", add_mcp.body);
+
+    let connected = running
+        .runtime
+        .0
+        .mcp_client
+        .connect("http-mock")
+        .await
+        .unwrap();
+    assert_eq!(connected.connection_status, "connected");
+    assert_eq!(connected.declared_tools.len(), 1);
+
+    // 3. Call remote_ping via QioQio's Streamable HTTP MCP Server `/api/mcp`
+    let call_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": {
+            "name": "remote_ping",
+            "arguments": { "msg": "hello-stage12" }
+        }
+    })
+    .to_string();
+    let call_res = http_request(
+        running.port(),
+        "POST",
+        "/api/mcp",
+        Some(running.token()),
+        Some(&call_body),
+    )
+    .await;
+    assert_eq!(call_res.status, 200, "{}", call_res.body);
+    let call_json = call_res.json();
+    assert_eq!(call_json["result"]["isError"], false, "{}", call_res.body);
+    assert_eq!(
+        call_json["result"]["structuredContent"]["pong"],
+        "hello-stage12"
+    );
+
+    // 4. Disable server -> sync cascades disconnect & revocation -> next /api/mcp tools/call fails
+    let (_gov, outcome) = running
+        .runtime
+        .0
+        .capabilities
+        .set_item_enabled("mcp_server", "http-mock", false, 99_000)
+        .unwrap();
+    running
+        .runtime
+        .0
+        .capability_sync
+        .on_capability_outcome(&outcome)
+        .await;
+
+    let blocked_call = http_request(
+        running.port(),
+        "POST",
+        "/api/mcp",
+        Some(running.token()),
+        Some(&call_body),
+    )
+    .await;
+    assert_eq!(blocked_call.status, 200);
+    assert_eq!(blocked_call.json()["result"]["isError"], true);
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn gateway_capability_tool_loop_executes_real_tools_and_respects_traffic_mode() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let seen_upstream: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_upstream);
+    let origin_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = origin_listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_clone);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut target_len: Option<usize> = None;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if target_len.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let hdr_end = pos + 4;
+                        let hdrs = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let cl = hdrs
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        target_len = Some(hdr_end + cl);
+                    }
+                    if let Some(total) = target_len
+                        && raw.len() >= total
+                    {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).to_string();
+                let turn_idx = {
+                    let mut g = seen.lock().unwrap();
+                    g.push(text.clone());
+                    g.len()
+                };
+                let resp_json = if turn_idx == 1 {
+                    assert!(text.contains("qioqio.tool.v1"), "missing preamble: {text}");
+                    serde_json::json!({
+                        "id": "chatcmpl-1",
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Checking status... <<<QIOQIO_TOOL_CALL>>>{\"protocol\":\"qioqio.tool.v1\",\"id\":\"c1\",\"name\":\"qioqio.runtime.status\",\"arguments\":{}}<<<END_QIOQIO_TOOL_CALL>>>"
+                            }
+                        }]
+                    })
+                    .to_string()
+                } else if turn_idx == 2 {
+                    assert!(
+                        text.contains("QIOQIO_TOOL_RESULT"),
+                        "missing tool result: {text}"
+                    );
+                    assert!(
+                        text.contains("callableToolCount"),
+                        "missing real runtime status output: {text}"
+                    );
+                    serde_json::json!({
+                        "id": "chatcmpl-2",
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Gateway tool loop completed cleanly."
+                            }
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    // Turn 3 is under LlmPassthrough -> must NOT have preamble!
+                    assert!(
+                        !text.contains("qioqio.tool.v1"),
+                        "passthrough leaked preamble: {text}"
+                    );
+                    serde_json::json!({
+                        "id": "chatcmpl-3",
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Passthrough response ok."
+                            }
+                        }]
+                    })
+                    .to_string()
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    let running = boot("cap-loop-e2e").await;
+
+    let add_ep = http_request(
+        running.port(),
+        "POST",
+        "/api/endpoints",
+        Some(running.token()),
+        Some(&format!(
+            r#"{{"id":"ep-cap-loop","provider":"custom","hosts":["127.0.0.1"],"ports":[{origin_port}],"protocols":["https"],"adapter":"openai_chat","routes":[{{"path":"/v1/chat/completions","methods":["POST"],"protocols":["https"]}}],"enabled":true}}"#
+        )),
+    )
+    .await;
+    assert_eq!(add_ep.status, 201, "{}", add_ep.body);
+
+    let send_chat = |fe_port: u16| async move {
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", fe_port))
+            .await
+            .unwrap();
+        let payload =
+            r#"{"model":"gpt-test","messages":[{"role":"user","content":"Check QioQio status"}]}"#;
+        let raw_req = format!(
+            "POST http://127.0.0.1:{origin_port}/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nX-QioQio-Capability-Enhance: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        sock.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut raw_resp = Vec::new();
+        sock.read_to_end(&mut raw_resp).await.unwrap();
+        String::from_utf8_lossy(&raw_resp).to_string()
+    };
+
+    // NormalRouting: Turn 1 (preamble + tool call) -> real ToolRuntime execution -> Turn 2 clean text!
+    let r1 = send_chat(running.ports.frontend).await;
+    assert!(r1.starts_with("HTTP/1.1 200"), "{r1}");
+    assert!(r1.contains("Gateway tool loop completed cleanly."), "{r1}");
+    assert!(!r1.contains("QIOQIO_TOOL_CALL"), "{r1}");
+    assert_eq!(seen_upstream.lock().unwrap().len(), 2);
+
+    // Verify real execution was recorded in ToolRuntime
+    let recent = running.runtime.0.tool_runtime.recent_executions(10);
+    assert!(
+        recent
+            .iter()
+            .any(|e| e.tool_name == "qioqio.runtime.status" && e.ok)
+    );
+
+    // Switch GlobalTrafficMode -> LlmPassthrough: must skip enhancement completely
+    let set_pt = http_request(
+        running.port(),
+        "PATCH",
+        "/api/settings",
+        Some(running.token()),
+        Some(r#"{"trafficMode":"llm_passthrough"}"#),
+    )
+    .await;
+    assert_eq!(set_pt.status, 200, "{}", set_pt.body);
+
+    let r2 = send_chat(running.ports.frontend).await;
+    assert!(r2.contains("Passthrough response ok."), "{r2}");
+    assert_eq!(seen_upstream.lock().unwrap().len(), 3);
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn stage12_capability_runtime_control_api_e2e() {
+    let running = boot("cap-runtime-ctrl").await;
+    let tok = Some(running.token());
+
+    // 1. Initial snapshot + 409 Conflict on stale expectedRevision
+    let snap_resp = http_request(
+        running.port(),
+        "GET",
+        "/api/capabilities/snapshot",
+        tok,
+        None,
+    )
+    .await;
+    assert_eq!(snap_resp.status, 200, "{}", snap_resp.body);
+    let snap_json: serde_json::Value = serde_json::from_str(&snap_resp.body).unwrap();
+    let gov = snap_json["governance"].clone();
+    let conflict_payload = serde_json::json!({
+        "governance": gov,
+        "expectedRevision": 999_999u64
+    })
+    .to_string();
+    let conflict_resp = http_request(
+        running.port(),
+        "PUT",
+        "/api/capabilities/governance",
+        tok,
+        Some(&conflict_payload),
+    )
+    .await;
+    assert_eq!(conflict_resp.status, 409, "{}", conflict_resp.body);
+
+    // 2. QioQio Skill CRUD isolated under temp <home>/skills + search/describe/load/toggle/delete
+    let create_skill_body = serde_json::json!({
+        "slug": "stage12-live-skill",
+        "name": "Stage 12 Live Skill",
+        "description": "Stage 12 real skill runtime test",
+        "version": "1.2.3",
+        "body": "# Stage 12 Live Skill\n\nFollow the verified guide carefully.",
+        "references": {
+            "references/guide.md": "Guide Line 42"
+        }
+    })
+    .to_string();
+    let create_resp = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/skills/qioqio",
+        tok,
+        Some(&create_skill_body),
+    )
+    .await;
+    assert_eq!(create_resp.status, 200, "{}", create_resp.body);
+    let create_json: serde_json::Value = serde_json::from_str(&create_resp.body).unwrap();
+    let skill_path = create_json["path"].as_str().unwrap();
+    let canon_home = std::fs::canonicalize(running.runtime.0.paths.home())
+        .unwrap()
+        .display()
+        .to_string();
+    assert!(
+        skill_path.starts_with(&canon_home),
+        "skill must be isolated inside daemon home ({canon_home}), got {skill_path}"
+    );
+
+    let search_resp = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/skills/search",
+        tok,
+        Some(r#"{"query":"Stage 12 Live","limit":10,"callableOnly":true}"#),
+    )
+    .await;
+    assert_eq!(search_resp.status, 200, "{}", search_resp.body);
+    let search_json: serde_json::Value = serde_json::from_str(&search_resp.body).unwrap();
+    let skill_id = search_json["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Stage 12 Live Skill")
+        .expect("created skill should be searchable")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let describe_resp = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/skills/describe",
+        tok,
+        Some(&serde_json::json!({ "skillId": skill_id }).to_string()),
+    )
+    .await;
+    assert_eq!(describe_resp.status, 200, "{}", describe_resp.body);
+    let describe_json: serde_json::Value = serde_json::from_str(&describe_resp.body).unwrap();
+    assert_eq!(describe_json["skill"]["scriptsExecutable"], false);
+    assert!(
+        describe_json["skill"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "references/guide.md")
+    );
+
+    let load_resp = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/skills/load",
+        tok,
+        Some(
+            &serde_json::json!({
+                "skillId": skill_id,
+                "referencePath": "references/guide.md"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(load_resp.status, 200, "{}", load_resp.body);
+    let load_json: serde_json::Value = serde_json::from_str(&load_resp.body).unwrap();
+    assert_eq!(load_json["loaded"]["scriptsExecutable"], false);
+    assert!(
+        load_json["loaded"]["referenceContent"]
+            .as_str()
+            .unwrap()
+            .contains("Guide Line 42")
+    );
+
+    let traversal_resp = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/skills/load",
+        tok,
+        Some(
+            &serde_json::json!({
+                "skillId": skill_id,
+                "referencePath": "../escape.txt"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(traversal_resp.status, 400, "{}", traversal_resp.body);
+
+    // Disable skill -> live load immediately blocked (403) + deltas recorded
+    let toggle_resp = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/toggle",
+        tok,
+        Some(
+            &serde_json::json!({
+                "kind": "skill",
+                "id": skill_id,
+                "enabled": false
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(toggle_resp.status, 200, "{}", toggle_resp.body);
+
+    let blocked_load_resp = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/skills/load",
+        tok,
+        Some(&serde_json::json!({ "skillId": skill_id }).to_string()),
+    )
+    .await;
+    assert_eq!(blocked_load_resp.status, 403, "{}", blocked_load_resp.body);
+
+    let deltas_resp = http_request(
+        running.port(),
+        "GET",
+        "/api/capabilities/deltas?since=0",
+        tok,
+        None,
+    )
+    .await;
+    assert_eq!(deltas_resp.status, 200, "{}", deltas_resp.body);
+    let deltas_json: serde_json::Value = serde_json::from_str(&deltas_resp.body).unwrap();
+    assert!(deltas_json["capabilityRevision"].as_u64().unwrap() > 0);
+    assert!(!deltas_json["deltas"].as_array().unwrap().is_empty());
+
+    let delete_resp = http_request(
+        running.port(),
+        "DELETE",
+        "/api/capabilities/skills/qioqio/stage12-live-skill",
+        tok,
+        None,
+    )
+    .await;
+    assert_eq!(delete_resp.status, 200, "{}", delete_resp.body);
+
+    // 3. Tool search/schema/execute/executions
+    let tool_search = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/tools/search",
+        tok,
+        Some(r#"{"query":"runtime.status","callableOnly":true}"#),
+    )
+    .await;
+    assert_eq!(tool_search.status, 200, "{}", tool_search.body);
+    assert!(tool_search.body.contains("qioqio.runtime.status"));
+
+    let tool_schema = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/tools/schema",
+        tok,
+        Some(r#"{"toolId":"qioqio.runtime.status"}"#),
+    )
+    .await;
+    assert_eq!(tool_schema.status, 200, "{}", tool_schema.body);
+
+    for tool_id in ["qioqio.runtime.status", "qioqio.capabilities.list"] {
+        let exec_resp = http_request(
+            running.port(),
+            "POST",
+            "/api/capabilities/tools/execute",
+            tok,
+            Some(&serde_json::json!({ "toolId": tool_id, "args": {} }).to_string()),
+        )
+        .await;
+        assert_eq!(exec_resp.status, 200, "{}", exec_resp.body);
+        let exec_json: serde_json::Value = serde_json::from_str(&exec_resp.body).unwrap();
+        assert_eq!(exec_json["result"]["ok"], true, "{}", exec_resp.body);
+    }
+
+    let exec_list_resp = http_request(
+        running.port(),
+        "GET",
+        "/api/capabilities/tools/executions?limit=20",
+        tok,
+        None,
+    )
+    .await;
+    assert_eq!(exec_list_resp.status, 200, "{}", exec_list_resp.body);
+    let exec_list_json: serde_json::Value = serde_json::from_str(&exec_list_resp.body).unwrap();
+    let recent = exec_list_json["recent"].as_array().unwrap();
+    assert!(
+        recent
+            .iter()
+            .any(|r| r["toolName"] == "qioqio.runtime.status" && r["ok"] == true)
+    );
+    assert!(
+        recent
+            .iter()
+            .any(|r| r["toolName"] == "qioqio.capabilities.list" && r["ok"] == true)
+    );
+
+    // 4. MCP secrets isolation (0600 file + summary redacts values)
+    let put_secrets = http_request(
+        running.port(),
+        "PUT",
+        "/api/capabilities/mcp/test-mcp-1/secrets",
+        tok,
+        Some(r#"{"env":{"MY_SECRET":"super-secret-value-123"},"headers":{"Authorization":"Bearer top-secret"}}"#),
+    )
+    .await;
+    assert_eq!(put_secrets.status, 200, "{}", put_secrets.body);
+    assert!(!put_secrets.body.contains("super-secret-value-123"));
+    assert!(!put_secrets.body.contains("top-secret"));
+
+    let get_secrets = http_request(
+        running.port(),
+        "GET",
+        "/api/capabilities/mcp/test-mcp-1/secrets",
+        tok,
+        None,
+    )
+    .await;
+    assert_eq!(get_secrets.status, 200, "{}", get_secrets.body);
+    assert!(!get_secrets.body.contains("super-secret-value-123"));
+    assert!(!get_secrets.body.contains("top-secret"));
+    let sec_json: serde_json::Value = serde_json::from_str(&get_secrets.body).unwrap();
+    assert_eq!(
+        sec_json["summary"]["envKeys"],
+        serde_json::json!(["MY_SECRET"])
+    );
+    assert_eq!(
+        sec_json["summary"]["headerKeys"],
+        serde_json::json!(["Authorization"])
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(running.runtime.0.paths.mcp_secrets_file())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}

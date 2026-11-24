@@ -243,6 +243,7 @@ async fn streaming_middleware_order_hooks_and_disable_rollback() {
         fingerprints: None,
         middleware: Some(Arc::clone(&middleware)),
         hooks: Some(Arc::clone(&hooks)),
+        capability_bridge: None,
     });
     let mitm = MitmServer::bind(Arc::new(cfg.clone()), mitm_deps)
         .await

@@ -183,6 +183,62 @@ export async function notifyTrayEventFromHost(kind: string): Promise<void> {
   }
 }
 
+export type LocalRecoverySnapshot = {
+  exists: boolean;
+  phase?: string;
+  active: boolean;
+  ownerAlive: boolean;
+  staleReason: string;
+  services: string[];
+  conflictingServices: string[];
+  externalChange: boolean;
+  helperAvailable: boolean;
+  journalPath: string;
+};
+
+export type LocalEmergencyRestoreResult = {
+  status: "restored" | "already_clean" | "conflict" | "owner_alive" | "failed";
+  recovered: boolean;
+  externalChange: boolean;
+  proxyRestored: boolean;
+  phase?: string;
+  reason: string;
+  detail: string;
+  restoredServices: string[];
+  conflictingServices: string[];
+  errors: string[];
+};
+
+export async function inspectLocalProxyRecoveryFromHost(): Promise<LocalRecoverySnapshot | null> {
+  if (!hasTauriRuntime()) return null;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<LocalRecoverySnapshot>("inspect_local_proxy_recovery");
+  } catch {
+    return null;
+  }
+}
+
+export async function emergencyRestoreProxyLocalFromHost(
+  force: boolean,
+): Promise<LocalEmergencyRestoreResult> {
+  if (!hasTauriRuntime()) {
+    return {
+      status: "failed",
+      recovered: false,
+      externalChange: false,
+      proxyRestored: false,
+      reason: "no_tauri_host",
+      detail: "当前运行在浏览器预览模式，请通过命令行 `qioqio recover` 执行独立恢复。",
+      restoredServices: [],
+      conflictingServices: [],
+      errors: ["no tauri host"],
+    };
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return await invoke<LocalEmergencyRestoreResult>("emergency_restore_proxy_local", { force });
+}
+
 export async function quitAppFromHost(): Promise<void> {
   if (!hasTauriRuntime()) return;
   try {
@@ -191,6 +247,26 @@ export async function quitAppFromHost(): Promise<void> {
   } catch {
     /* ignore */
   }
+}
+
+export type PickedAgentPath = {
+  cancelled: boolean;
+  path?: string;
+  name?: string;
+  kind?: "app" | "cli";
+  bundleId?: string;
+  error?: string;
+};
+
+export async function pickAgentPathFromHost(kind?: "app" | "cli"): Promise<PickedAgentPath> {
+  if (!hasTauriRuntime()) {
+    return {
+      cancelled: false,
+      error: "当前运行在浏览器预览模式，请手动填写路径或改用内置模板。",
+    };
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return await invoke<PickedAgentPath>("pick_agent_path", { kind: kind ?? null });
 }
 
 export function controlOrigin(): string {

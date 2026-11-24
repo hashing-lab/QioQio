@@ -692,6 +692,23 @@ impl RecoveryJournal {
         Ok(())
     }
 
+    /// 仅当 journal 仍处于非终态且 generation 匹配时更新心跳（终态/过期返回 `Ok(false)`）。
+    ///
+    /// # Errors
+    /// journal 损坏或读写失败。
+    pub fn heartbeat_active(&self, expected_generation: u64, now: f64) -> Result<bool> {
+        let Some(mut payload) = self.load(now)? else {
+            return Ok(false);
+        };
+        if payload.generation != expected_generation || payload.is_terminal() {
+            return Ok(false);
+        }
+        payload.heartbeat_at = Some(now);
+        payload.updated_at = now;
+        self.write(&payload)?;
+        Ok(true)
+    }
+
     /// CAS 获取 watchdog 租约：仅当无租约、租约过期或同一 generation 的
     /// 旧 watchdog 已死（§5.3.4）。
     ///

@@ -6,6 +6,8 @@ import {
   effectiveSkillState,
   effectiveToolState,
   emptyCapabilitySnapshot,
+  stageLabel,
+  stageTone,
   summarizeCapabilities,
   unresolvedConflicts,
 } from "../src/lib/capabilities/selectors";
@@ -381,5 +383,97 @@ describe("capabilities selectors", () => {
       },
     ];
     expect(unresolvedConflicts(conflictSnap).length).toBe(1);
+  });
+
+  test("stageLabel, stageTone, and summarizeCapabilities distinguish runtime stages", () => {
+    expect(stageLabel("callable")).toBe("可执行");
+    expect(stageLabel("registered")).toBe("已注册执行器");
+    expect(stageTone("callable")).toBe("ok");
+    expect(stageTone("parsed")).toBe("warn");
+
+    const snap = emptyCapabilitySnapshot();
+    snap.capabilityRevision = 7;
+    snap.skills = [
+      {
+        id: "sk-1",
+        name: "runbook",
+        normalizedName: "runbook",
+        description: "ops",
+        source: "qioqio",
+        sourceLabel: "QioQio",
+        readOnly: false,
+        version: "1.0.0",
+        contentHash: "h1",
+        filePath: "/tmp/skills/runbook/SKILL.md",
+        canonicalPath: "/tmp/skills/runbook/SKILL.md",
+        content: "body",
+        truncated: false,
+        updatedAt: 1,
+        tags: [],
+        stage: "callable",
+        callable: true,
+      },
+    ];
+    snap.tools = [
+      {
+        id: "tool-1",
+        name: "qioqio.runtime.status",
+        description: "status",
+        origin: "native",
+        source: "qioqio",
+        sourceLabel: "QioQio",
+        executionSource: "qioqio::ToolRuntime",
+        runtimeStatus: "native_runtime",
+        readOnly: false,
+        schema: {},
+        stage: "callable",
+        hasHandler: true,
+        callable: true,
+      },
+      {
+        id: "tool-2",
+        name: "unwired.tool",
+        description: "metadata",
+        origin: "plugin",
+        source: "qioqio",
+        sourceLabel: "Plugin",
+        executionSource: "plugin",
+        runtimeStatus: "declarative_plugin",
+        readOnly: false,
+        schema: {},
+        stage: "parsed",
+        hasHandler: false,
+        callable: false,
+      },
+    ];
+    snap.mcpServers = [
+      {
+        id: "mcp-1",
+        name: "live-mcp",
+        source: "qioqio",
+        sourceLabel: "QioQio",
+        readOnly: false,
+        scope: "qioqio",
+        configPath: "config",
+        transport: "stdio",
+        commandOrUrl: "npx",
+        args: [],
+        envKeys: [],
+        connectionStatus: "connected",
+        configEnabled: true,
+        declaredTools: [],
+        declaredResources: [],
+        declaredPrompts: [],
+        stage: "callable",
+        authorized: true,
+      },
+    ];
+
+    const summary = summarizeCapabilities(snap, []);
+    expect(summary.callableSkills).toBe(1);
+    expect(summary.callableTools).toBe(1);
+    expect(summary.enabledTools).toBe(2);
+    expect(summary.connectedMcpServers).toBe(1);
+    expect(summary.capabilityRevision).toBe(7);
   });
 });

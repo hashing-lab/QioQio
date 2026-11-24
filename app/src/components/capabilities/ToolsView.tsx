@@ -1,10 +1,10 @@
 import * as React from "react";
-import { Code2, Lock, Wrench, X } from "lucide-react";
+import { Code2, Lock, Play, Wrench, X } from "lucide-react";
 import { useQio } from "@/store/useQio";
-import { effectiveToolState } from "@/lib/capabilities/selectors";
-import type { DiscoveredToolRecord } from "@/lib/capabilities/types";
+import { effectiveToolState, stageLabel, stageTone } from "@/lib/capabilities/selectors";
+import type { DiscoveredToolRecord, ToolExecutionResult } from "@/lib/capabilities/types";
 import { Button } from "@/components/ui/button";
-import { Chip, Select, Switch } from "@/components/ui/controls";
+import { Chip, Input, Select, Switch } from "@/components/ui/controls";
 import { DialogClose, DialogTitle, Drawer } from "@/components/ui/dialog";
 import { EmptyState, SearchInput, SectionCard } from "@/components/ui/Primitives";
 import { StatusIndicator } from "@/components/ui/StatusIndicator";
@@ -18,6 +18,17 @@ export function ToolsView() {
   >("all");
   const [statusFilter, setStatusFilter] = React.useState<"all" | "enabled" | "disabled">("all");
   const [inspectTool, setInspectTool] = React.useState<DiscoveredToolRecord | null>(null);
+  const [argsJson, setArgsJson] = React.useState("{}");
+  const [runSiteDomain, setRunSiteDomain] = React.useState("");
+  const [runningTool, setRunningTool] = React.useState(false);
+  const [runResult, setRunResult] = React.useState<ToolExecutionResult | null>(null);
+  const [runJsonError, setRunJsonError] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    setArgsJson("{}");
+    setRunResult(null);
+    setRunJsonError(null);
+  }, [inspectTool?.id]);
 
   const enriched = React.useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -39,10 +50,16 @@ export function ToolsView() {
 
   const runtimeLabel = (st: string) => {
     switch (st) {
+      case "native_runtime":
+        return "Native Runtime";
+      case "plugin_executable":
+        return "可执行 Plugin";
+      case "mcp_connected":
+        return "已连接 MCP Tool";
       case "gateway_builtin":
         return "Gateway 内置";
       case "declarative_plugin":
-        return "声明式插件";
+        return "仅声明配置（无执行器）";
       default:
         return "仅元数据声明";
     }
@@ -111,6 +128,11 @@ export function ToolsView() {
                     <Chip>{tool.origin}</Chip>
                     <Chip tone="info">{tool.sourceLabel}</Chip>
                     <Chip>{runtimeLabel(tool.runtimeStatus)}</Chip>
+                    {tool.stage && (
+                      <Chip tone={stageTone(tool.stage)}>{stageLabel(tool.stage)}</Chip>
+                    )}
+                    {tool.hasHandler === false && <Chip tone="warn">无真实执行器</Chip>}
+                    {tool.version && <Chip mono>v{tool.version}</Chip>}
                     {tool.readOnly && (
                       <Chip>
                         <Lock className="mr-1 inline size-2.5" /> 外部只读
@@ -122,19 +144,29 @@ export function ToolsView() {
                   </p>
                   <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-fg-3">
                     <span>执行来源：{tool.executionSource}</span>
-                    {eff.reason && (
-                      <span className="font-sans text-warn">· 原因：{eff.reason}</span>
+                    {(tool.blockedReason || eff.reason) && (
+                      <span className="font-sans text-warn">
+                        · 原因：{tool.blockedReason || eff.reason}
+                      </span>
                     )}
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-2.5">
                   <StatusIndicator
-                    tone={eff.enabled ? "emerald" : "zinc"}
-                    label={eff.enabled ? "已启用" : "已禁用"}
+                    tone={eff.enabled && tool.callable !== false ? "emerald" : "zinc"}
+                    label={
+                      tool.callable !== undefined
+                        ? tool.callable
+                          ? "可执行"
+                          : "不可调用"
+                        : eff.enabled
+                          ? "已启用"
+                          : "已禁用"
+                    }
                     compact
                   />
                   <Button size="xs" onClick={() => setInspectTool(tool)}>
-                    <Code2 className="size-3" /> 参数 Schema
+                    <Code2 className="size-3" /> Schema 与运行测试
                   </Button>
                   <Switch
                     size="sm"
@@ -181,10 +213,90 @@ export function ToolsView() {
             </div>
             <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[12px]">
               <p className="mb-3 text-fg-2">{inspectTool.description || "无描述"}</p>
+              <div className="mb-3 flex flex-wrap items-center gap-1.5">
+                {inspectTool.stage && (
+                  <Chip tone={stageTone(inspectTool.stage)}>{stageLabel(inspectTool.stage)}</Chip>
+                )}
+                <Chip>{inspectTool.hasHandler ? "已注册真实执行器" : "无执行器"}</Chip>
+                {inspectTool.blockedReason && (
+                  <Chip tone="warn">{inspectTool.blockedReason}</Chip>
+                )}
+              </div>
               <div className="mb-1.5 text-[11px] font-semibold text-fg-3">参数 JSON Schema</div>
-              <pre className="thin-scroll overflow-x-auto rounded-lg border border-line bg-black/[0.025] p-3 font-mono text-[11.5px] leading-relaxed text-fg dark:bg-white/[0.03]">
+              <pre className="thin-scroll mb-4 overflow-x-auto rounded-lg border border-line bg-black/[0.025] p-3 font-mono text-[11.5px] leading-relaxed text-fg dark:bg-white/[0.03]">
                 {JSON.stringify(inspectTool.schema ?? {}, null, 2)}
               </pre>
+
+              <div className="space-y-2 rounded-lg border border-line bg-surface p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-fg">ToolRuntime 实时调用测试</span>
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    disabled={
+                      runningTool ||
+                      inspectTool.hasHandler === false ||
+                      inspectTool.callable === false
+                    }
+                    onClick={async () => {
+                      let parsed: unknown;
+                      try {
+                        parsed = argsJson.trim() ? JSON.parse(argsJson) : {};
+                        setRunJsonError(null);
+                      } catch (err) {
+                        setRunJsonError(`JSON 解析错误: ${String(err)}`);
+                        return;
+                      }
+                      setRunningTool(true);
+                      try {
+                        const res = await s.executeToolLive({
+                          toolId: inspectTool.id,
+                          args: parsed,
+                          siteDomain: runSiteDomain.trim() || undefined,
+                        });
+                        if (res) setRunResult(res);
+                      } finally {
+                        setRunningTool(false);
+                      }
+                    }}
+                  >
+                    <Play className="size-3" /> {runningTool ? "执行中…" : "执行 Tool"}
+                  </Button>
+                </div>
+                <Input
+                  value={runSiteDomain}
+                  onChange={(e) => setRunSiteDomain(e.target.value)}
+                  placeholder="可选策略作用域站点域名，如 chat.deepseek.com"
+                  className="h-7 font-mono text-[11px]"
+                />
+                <textarea
+                  value={argsJson}
+                  onChange={(e) => setArgsJson(e.target.value)}
+                  rows={4}
+                  placeholder="{}"
+                  className="w-full rounded-md border border-line bg-raised px-2.5 py-1.5 font-mono text-[11.5px] text-fg focus:border-accent focus:outline-none"
+                />
+                {runJsonError && <div className="text-[11px] text-err">{runJsonError}</div>}
+                {runResult && (
+                  <div className="space-y-1.5 rounded border border-line bg-raised p-2.5 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <StatusIndicator
+                        tone={runResult.ok ? "emerald" : "red"}
+                        label={runResult.ok ? "执行成功" : "执行失败"}
+                        compact
+                      />
+                      <Chip mono>{runResult.durationMs} ms</Chip>
+                      {runResult.truncated && <Chip tone="warn">64KiB 截断</Chip>}
+                      {runResult.cancelled && <Chip tone="warn">已取消</Chip>}
+                      {runResult.timedOut && <Chip tone="warn">超时</Chip>}
+                    </div>
+                    {runResult.error && <div className="text-err">{runResult.error}</div>}
+                    <pre className="thin-scroll max-h-56 overflow-auto rounded border border-line bg-black/[0.025] p-2 font-mono text-[11px] dark:bg-white/[0.03]">
+                      {JSON.stringify(runResult.output, null, 2)}
+                    </pre>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         )}

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use qioqio_contract::{
     AppSettings, Appearance, BabelTeleMode, BabelTeleOptions, CloseBehavior,
-    DEFAULT_LOG_STORAGE_LIMIT_MB, IngressMode, IngressState, PortsConfig,
+    DEFAULT_LOG_STORAGE_LIMIT_MB, GlobalTrafficMode, IngressMode, IngressState, PortsConfig,
 };
 
 use crate::error::Result;
@@ -58,6 +58,9 @@ pub struct SettingsDocument {
     pub telemetry: bool,
     /// HTTPS 检查（MITM）意图。
     pub https_inspection: bool,
+    /// 全局流量运行模式（立即热生效，独立于持久化路由规则）。
+    #[serde(default)]
+    pub traffic_mode: GlobalTrafficMode,
     /// 各接入方式用户意图（canonical `IngressState[]`）。
     pub ingress: Vec<IngressState>,
     /// 实验性 BabelTele 上下文优化按 Agent 配置（默认空 = 全部关闭）。
@@ -118,6 +121,7 @@ impl Default for SettingsDocument {
             concurrency: 8,
             telemetry: false,
             https_inspection: true,
+            traffic_mode: GlobalTrafficMode::NormalRouting,
             ingress: default_ingress(),
             babel_tele_agents: BTreeMap::new(),
             babel_tele_options: BabelTeleOptions::default(),
@@ -171,6 +175,7 @@ impl SettingsDocument {
             concurrency: self.concurrency,
             telemetry: self.telemetry,
             https_inspection: self.https_inspection,
+            traffic_mode: self.traffic_mode,
             babel_tele_agents: self.babel_tele_agents.clone(),
             babel_tele_options: self.babel_tele_options.clone(),
             egress_tls_profiles: self.egress_tls_profiles.clone(),
@@ -203,6 +208,7 @@ impl SettingsDocument {
         set!(concurrency);
         set!(telemetry);
         set!(https_inspection);
+        set!(traffic_mode);
         if let Some(agents) = &patch.babel_tele_agents {
             let mut normalized = BTreeMap::new();
             for (k, v) in agents {

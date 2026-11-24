@@ -33,20 +33,22 @@ export function OverviewView() {
     <div className="flex flex-col gap-4">
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <StatPill
-          label="已启用 Skills"
-          value={`${summary.enabledSkills} / ${summary.totalSkills}`}
-          hint={`含外部发现 ${summary.externalSkills} 个`}
-          tone={summary.enabledSkills > 0 ? "ok" : "neutral"}
+          label="可调用 Skills"
+          value={`${summary.callableSkills} / ${summary.totalSkills}`}
+          hint={`已启用 ${summary.enabledSkills} · 外部 ${summary.externalSkills} · rev v${summary.capabilityRevision}`}
+          tone={summary.callableSkills > 0 ? "ok" : "neutral"}
         />
         <StatPill
-          label="Tools 治理"
-          value={`${summary.enabledTools} / ${summary.totalTools}`}
-          hint="Native · Plugin · MCP · External"
+          label="可执行 Tools"
+          value={`${summary.callableTools} / ${summary.totalTools}`}
+          hint={`治理启用 ${summary.enabledTools} · 需注册真实执行器`}
+          tone={summary.callableTools > 0 ? "ok" : "neutral"}
         />
         <StatPill
           label="MCP Servers"
           value={`${summary.enabledMcpServers} / ${summary.totalMcpServers}`}
-          hint={`外部来源已发现 ${summary.detectedExternalSources} 个 Agent`}
+          hint={`实时已连接 ${summary.connectedMcpServers} · ${summary.detectedExternalSources} 外部 Agent`}
+          tone={summary.connectedMcpServers > 0 ? "ok" : "neutral"}
         />
         <StatPill
           label="插件 / 未处理冲突"
@@ -78,12 +80,39 @@ export function OverviewView() {
       <div className="flex items-start gap-2.5 rounded-xl border border-line bg-surface px-4 py-3 text-[12px]">
         <ShieldCheck className="mt-0.5 size-4 shrink-0 text-ok" />
         <div>
-          <div className="font-medium text-fg">只读扫描外部配置 · 非 Tool Calling Runtime</div>
+          <div className="font-medium text-fg">
+            Stage 12 Dynamic Capability Runtime · 外部来源严格只读
+          </div>
           <div className="mt-0.5 text-fg-3">
-            所有外部 Agent（Claude Code / Pi / Codex）目录均为严格只读发现，QioQio 绝不改写外部源文件，也不提取任何环境变量密钥值（仅保留键名）；所有启停与策略均在 QioQio 治理层持久化。
+            Skills 按需目录发现与安全边界加载（脚本默认不可执行）；Native / 可执行插件 / 已连接 MCP Tool 统一注册并在每次调用前实时校验治理策略。所有外部 Agent（Claude Code / Pi / Codex）配置文件与技能目录均为只读扫描，绝不写回原文件。
           </div>
         </div>
       </div>
+
+      {(snap.deltas?.length ?? 0) > 0 && (
+        <SectionCard
+          title={`最近能力目录增量变更（${snap.deltas!.length} · rev v${summary.capabilityRevision}）`}
+          subtitle="单调递增 Revision 记录，仅真实有效变更触发动态同步通知"
+        >
+          <div className="divide-y divide-line">
+            {snap.deltas!.slice(-5).reverse().map((d) => (
+              <div
+                key={`${d.revision}-${d.capabilityId}-${d.kind}`}
+                className="flex flex-wrap items-center gap-2 px-4 py-2 text-[11.5px]"
+              >
+                <Chip mono>v{d.revision}</Chip>
+                <Chip tone="info">{d.kind}</Chip>
+                <Chip>{d.capabilityType}</Chip>
+                <span className="font-medium text-fg">{d.name}</span>
+                {d.detail && <span className="text-fg-3">· {d.detail}</span>}
+                <span className="ml-auto font-mono text-[10.5px] text-fg-3 tabular">
+                  {clock(d.at)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </SectionCard>
+      )}
 
       <div className="grid gap-4 lg:grid-cols-2">
         <SectionCard

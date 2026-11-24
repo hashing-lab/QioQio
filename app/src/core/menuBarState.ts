@@ -1,10 +1,11 @@
-import type { Agent, GatewayHookSpec, Model, Provider, Rule, RuleAction } from "@/data/types";
-import type { IngressState, RuntimeStatus } from "@/lib/api/schema";
+import type { Agent, GatewayHookSpec, Model, Provider, Rule } from "@/data/types";
+import type { LocalRecoverySnapshot } from "@/lib/api/bridge";
+import type { GlobalTrafficMode, IngressState, RuntimeStatus } from "@/lib/api/schema";
 import type { ConnectionState } from "@/store/useQio";
 
 export type TrayAnimationMode = "active" | "sleeping" | "alert" | "connecting";
 
-export type GlobalTrafficPolicy = "normal_routing" | "llm_passthrough" | "full_bypass";
+export type GlobalTrafficPolicy = GlobalTrafficMode;
 
 export type MenuBarIconState =
   | "gateway_ok_proxy_on"
@@ -44,6 +45,8 @@ export interface MenuBarDerivationInput {
   providers: Provider[];
   agents: Agent[];
   rules: Rule[];
+  trafficMode?: GlobalTrafficPolicy;
+  localRecovery?: LocalRecoverySnapshot | null;
   models?: Model[];
   hooks?: GatewayHookSpec[];
 }
@@ -54,6 +57,7 @@ export interface TrayModeDerivationInput {
   proxy: { status: "active" | "inactive" | "conflict" | "temp-restored"; backupAt?: number };
   runtime: RuntimeStatus | null;
   rules: Pick<Rule, "origin" | "action">[];
+  trafficMode?: GlobalTrafficPolicy;
   ingress?: IngressState[];
   agents: Agent[];
   reconnecting?: boolean;
@@ -68,7 +72,7 @@ export interface TrayModeDerivationInput {
  * - 活跃（Active）：捕获/接管服务正常待命中（即使当前 0 流量也保持睁眼与自然眨眼）。
  */
 export function deriveTrayMode(input: TrayModeDerivationInput): TrayAnimationMode {
-  const { connection, gateway, proxy, runtime, rules, ingress, agents, reconnecting } = input;
+  const { connection, gateway, proxy, runtime, trafficMode, ingress, agents, reconnecting } = input;
 
   if (
     reconnecting ||
@@ -97,7 +101,7 @@ export function deriveTrayMode(input: TrayModeDerivationInput): TrayAnimationMod
     return "alert";
   }
 
-  const trafficPolicy = trafficPolicyFromDefaultRule(rules);
+  const trafficPolicy = resolveTrafficPolicy(trafficMode);
   const proxyTakenOver = proxy.status === "active";
   const hasActiveIngress =
     (ingress ?? []).some((i) => i.active || i.enabled) || agents.some((a) => a.running);
@@ -115,24 +119,8 @@ export function deriveTrayMode(input: TrayModeDerivationInput): TrayAnimationMod
   return "active";
 }
 
-export function trafficPolicyFromDefaultRule(rules: Pick<Rule, "origin" | "action">[]): GlobalTrafficPolicy {
-  const def = rules.find((r) => r.origin === "default");
-  if (!def) return "normal_routing";
-  if (def.action.kind === "bypass") return "full_bypass";
-  if (def.action.kind === "passthrough") return "llm_passthrough";
-  return "normal_routing";
-}
-
-export function defaultActionForTrafficPolicy(policy: GlobalTrafficPolicy): RuleAction {
-  switch (policy) {
-    case "llm_passthrough":
-      return { kind: "passthrough" };
-    case "full_bypass":
-      return { kind: "bypass" };
-    case "normal_routing":
-    default:
-      return { kind: "keep" };
-  }
+export function resolveTrafficPolicy(trafficMode?: GlobalTrafficPolicy): GlobalTrafficPolicy {
+  return trafficMode ?? "normal_routing";
 }
 
 export function trafficPolicyLabel(policy: GlobalTrafficPolicy): string {
@@ -147,11 +135,16 @@ export function trafficPolicyLabel(policy: GlobalTrafficPolicy): string {
 }
 
 export function deriveMenuBarSnapshot(input: MenuBarDerivationInput): MenuBarRuntimeSnapshot {
-  const { connection, gateway, proxy, runtime, providers, agents, rules } = input;
+  const { connection, gateway, proxy, runtime, providers, agents, trafficMode, localRecovery } = input;
 
-  const trafficPolicy = trafficPolicyFromDefaultRule(rules);
+  const trafficPolicy = resolveTrafficPolicy(trafficMode);
   const policyLabel = trafficPolicyLabel(trafficPolicy);
-  const proxyTakenOver = proxy.status === "active" || proxy.status === "conflict";
+  const proxyTakenOver =
+    proxy.status === "active" ||
+    proxy.status === "conflict" ||
+    Boolean(localRecovery?.active);
+  const hasIndependentJournal =
+    Boolean(localRecovery?.active) || Boolean(localRecovery?.externalChange);
   const activeAgentsCount = agents.filter((a) => a.running).length;
   const totalAgentsCount = agents.length;
 
@@ -207,8 +200,12 @@ export function deriveMenuBarSnapshot(input: MenuBarDerivationInput): MenuBarRun
     incident = {
       severity: "error",
       title: gateway.status === "stopped" && connection === "open" ? "Gateway 未运行" : "Daemon 未连接",
-      detail: "后台服务当前不可达，点击重新连接或在必要时恢复系统代理。",
-      canIndependentRestore: proxyTakenOver,
+      detail: localRecovery?.externalChange
+        ? "检测到离线代理冲突，可尝试本地安全核验或查看原始备份。"
+        : localRecovery?.active
+          ? "检测到未恢复的系统代理接管状态，可直接执行不依赖 Daemon 的紧急恢复。"
+          : "后台服务当前不可达，点击重新连接或在必要时恢复系统代理。",
+      canIndependentRestore: proxyTakenOver || hasIndependentJournal,
       isOffline: true,
     };
   } else if (hasAnomaly) {

@@ -190,6 +190,66 @@ export function ConflictsView() {
         )}
       </SectionCard>
 
+      {/* 1b. Cross-source MCP Server & Tool conflicts */}
+      {((snap.mcpConflicts?.length ?? 0) > 0 || (snap.toolConflicts?.length ?? 0) > 0) && (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <SectionCard
+            title={`MCP Server 跨来源重叠（${snap.mcpConflicts?.length ?? 0}）`}
+            subtitle="不同来源声明了同名或同目标 MCP Server"
+          >
+            {(snap.mcpConflicts?.length ?? 0) === 0 ? (
+              <div className="p-4 text-[12px] text-fg-3">暂无 MCP Server 命名或目标重叠。</div>
+            ) : (
+              <div className="divide-y divide-line">
+                {snap.mcpConflicts!.map((mc) => (
+                  <div key={mc.conflictKey} className="px-4 py-2.5 text-[12px]">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium text-fg">{mc.name}</span>
+                      <Chip tone={mc.sameTarget ? "ok" : "warn"}>
+                        {mc.sameTarget ? "同目标定义" : "定义不一致"}
+                      </Chip>
+                      {mc.sources.map((src) => (
+                        <Chip key={src}>{src}</Chip>
+                      ))}
+                    </div>
+                    <div className="mt-1 font-mono text-[10.5px] text-fg-3">
+                      {mc.serverIds.join(", ")}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </SectionCard>
+
+          <SectionCard
+            title={`Tool 跨来源同名冲突（${snap.toolConflicts?.length ?? 0}）`}
+            subtitle="存在同名工具时，MCP 服务与网关会自动使用唯一 Tool ID 消除歧义"
+          >
+            {(snap.toolConflicts?.length ?? 0) === 0 ? (
+              <div className="p-4 text-[12px] text-fg-3">暂无同名 Tool 冲突。</div>
+            ) : (
+              <div className="divide-y divide-line">
+                {snap.toolConflicts!.map((tc) => (
+                  <div key={tc.toolName} className="px-4 py-2.5 text-[12px]">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono font-medium text-fg">{tc.toolName}</span>
+                      {tc.sources.map((src) => (
+                        <Chip key={src} tone="warn">
+                          {src}
+                        </Chip>
+                      ))}
+                    </div>
+                    <div className="mt-1 font-mono text-[10.5px] text-fg-3">
+                      {tc.toolIds.join(", ")}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </SectionCard>
+        </div>
+      )}
+
       {/* 2. Exact duplicates auto-merged */}
       <SectionCard
         title={`完全重复能力自动归并（${snap.exactDuplicates.length} 组）`}

@@ -8,13 +8,13 @@
 //! [`MitmAppPayload`] 是 Frontend→MITM 的 `X-Agent-Router-App` 身份
 //! payload（b64url JSON，键名保持 archive snake_case 以兼容归档形状）。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 
 use base64::Engine as _;
 use qioqio_contract::{
-    AttributionConfidence, AttributionSource, IngressMode, PolicyDecision, PolicyPhase, Strategy,
-    TraceStep,
+    AttributionConfidence, AttributionSource, GlobalTrafficMode, IngressMode, PolicyDecision,
+    PolicyPhase, Strategy, TraceStep,
 };
 use qioqio_policy::{
     AppIdentity, BypassConfig, EndpointRegistry, EvaluateInput, OrderedRuleStore, PolicyEvaluator,
@@ -23,6 +23,95 @@ use qioqio_policy::{
 
 use crate::events::now_unix;
 
+fn encode_traffic_mode(mode: GlobalTrafficMode) -> u8 {
+    match mode {
+        GlobalTrafficMode::NormalRouting => 0,
+        GlobalTrafficMode::LlmPassthrough => 1,
+        GlobalTrafficMode::FullBypass => 2,
+    }
+}
+
+fn decode_traffic_mode(raw: u8) -> GlobalTrafficMode {
+    match raw {
+        1 => GlobalTrafficMode::LlmPassthrough,
+        2 => GlobalTrafficMode::FullBypass,
+        _ => GlobalTrafficMode::NormalRouting,
+    }
+}
+
+/// 已注册 Web Agent 的域名映射（由 Daemon `AgentRegistry` 同步，仅用于站点级归因与策略匹配，绝不自动放开 MITM）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredWebTarget {
+    pub canonical_host: String,
+    pub name: String,
+    pub domains: Vec<String>,
+    pub mitm_authorized: bool,
+    pub site_adapter_id: Option<String>,
+}
+
+fn normalize_web_host(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn host_matches_domain(candidate: &str, domain: &str) -> bool {
+    let c = normalize_web_host(candidate);
+    let d = normalize_web_host(domain);
+    if c.is_empty() || d.is_empty() {
+        return false;
+    }
+    c == d || c.ends_with(&format!(".{d}"))
+}
+
+fn is_browser_ua_family(family: &str) -> bool {
+    matches!(
+        family,
+        "chrome"
+            | "safari"
+            | "arc"
+            | "edge"
+            | "brave"
+            | "firefox"
+            | "opera"
+            | "vivaldi"
+            | "browser"
+    )
+}
+
+#[must_use]
+pub fn is_browser_identity(app: &AppIdentity, ua_family: Option<&str>) -> bool {
+    if ua_family.is_some_and(is_browser_ua_family) {
+        return true;
+    }
+    let hay = format!(
+        "{} {} {} {}",
+        app.name, app.executable, app.bundle_id, app.signing_identifier
+    )
+    .to_ascii_lowercase();
+    [
+        "google chrome",
+        "com.google.chrome",
+        "safari",
+        "com.apple.safari",
+        "com.apple.webkit",
+        "company.thebrowser.browser",
+        "/arc.app",
+        "microsoft edge",
+        "com.microsoft.edgemac",
+        "brave browser",
+        "com.brave.browser",
+        "firefox",
+        "org.mozilla.firefox",
+        "chromium",
+        "vivaldi",
+        "opera",
+        "orion",
+        "comet",
+        "/dia.app",
+    ]
+    .iter()
+    .any(|needle| hay.contains(needle))
+}
+
 /// 策略输入快照（每次请求开始按 `Arc` 原子取出并冻结，控制面写入永不撕裂在途请求）。
 #[derive(Clone)]
 pub struct PolicySnapshot {
@@ -30,6 +119,7 @@ pub struct PolicySnapshot {
     pub rules: Arc<OrderedRuleStore>,
     pub endpoints: Arc<EndpointRegistry>,
     pub providers: Option<Arc<ProviderRegistry>>,
+    pub web_targets: Arc<Vec<RegisteredWebTarget>>,
 }
 
 /// 策略输入平面（stores 由 daemon 装配；支持运行期热切换，gateway 只消费不可变快照）。
@@ -37,6 +127,7 @@ pub struct PolicySnapshot {
 pub struct PolicyPlane {
     inner: Arc<RwLock<Arc<PolicySnapshot>>>,
     https_inspection: Arc<AtomicBool>,
+    traffic_mode: Arc<AtomicU8>,
 }
 
 impl PolicyPlane {
@@ -48,11 +139,34 @@ impl PolicyPlane {
             rules: Arc::new(rules),
             endpoints: Arc::new(endpoints),
             providers: None,
+            web_targets: Arc::new(Vec::new()),
         });
         Self {
             inner: Arc::new(RwLock::new(snapshot)),
             https_inspection: Arc::new(AtomicBool::new(true)),
+            traffic_mode: Arc::new(AtomicU8::new(encode_traffic_mode(
+                GlobalTrafficMode::NormalRouting,
+            ))),
         }
+    }
+
+    /// 初始化全局流量模式（与 `settings.traffic_mode` 对齐）。
+    #[must_use]
+    pub fn with_traffic_mode(self, mode: GlobalTrafficMode) -> Self {
+        self.set_traffic_mode(mode);
+        self
+    }
+
+    /// 热更新全局流量模式（独立于持久化路由规则，立即生效于后续新请求）。
+    pub fn set_traffic_mode(&self, mode: GlobalTrafficMode) {
+        self.traffic_mode
+            .store(encode_traffic_mode(mode), Ordering::Release);
+    }
+
+    /// 查询当前全局流量模式。
+    #[must_use]
+    pub fn traffic_mode(&self) -> GlobalTrafficMode {
+        decode_traffic_mode(self.traffic_mode.load(Ordering::Acquire))
     }
 
     /// 初始化 HTTPS 检查开关（与 `settings.https_inspection` 对齐）。
@@ -154,6 +268,83 @@ impl PolicyPlane {
         *guard = Arc::new(next);
     }
 
+    /// 原子更新已注册 Web Agent 域名表（控制面增删改 Web Agent 时同步）。
+    pub fn update_web_targets(&self, targets: Vec<RegisteredWebTarget>) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = (**guard).clone();
+        next.web_targets = Arc::new(targets);
+        *guard = Arc::new(next);
+    }
+
+    /// 若当前请求属于浏览器或无明确 CLI/Launcher 身份且匹配已注册 Web Agent，则返回站点身份与是否允许 MITM。
+    #[must_use]
+    pub fn resolve_web_identity(
+        &self,
+        app: &AppIdentity,
+        host: &str,
+        origin_host: Option<&str>,
+        referer_host: Option<&str>,
+        ua_family: Option<&str>,
+    ) -> Option<(AppIdentity, bool)> {
+        if app.is_launch_controlled()
+            || !app.script_path.is_empty()
+            || app.source == AttributionSource::CliWrapper
+        {
+            return None;
+        }
+        if !app.web_domain.is_empty() {
+            let snap = self.snapshot();
+            let mitm_ok = snap
+                .web_targets
+                .iter()
+                .find(|t| host_matches_domain(&app.web_domain, &t.canonical_host))
+                .is_some_and(|t| t.mitm_authorized);
+            return Some((app.clone(), mitm_ok));
+        }
+        let browser_or_unknown =
+            app.source == AttributionSource::Unknown || is_browser_identity(app, ua_family);
+        if !browser_or_unknown {
+            return None;
+        }
+        let snap = self.snapshot();
+        if snap.web_targets.is_empty() {
+            return None;
+        }
+        let candidates = [
+            origin_host,
+            referer_host,
+            (!host.is_empty()).then_some(host),
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            if let Some(target) = snap.web_targets.iter().find(|target| {
+                host_matches_domain(candidate, &target.canonical_host)
+                    || target
+                        .domains
+                        .iter()
+                        .any(|d| host_matches_domain(candidate, d))
+            }) {
+                let resolved = AppIdentity {
+                    name: target.name.clone(),
+                    executable: app.executable.clone(),
+                    bundle_id: app.bundle_id.clone(),
+                    signing_identifier: app.signing_identifier.clone(),
+                    pid: app.pid,
+                    process_start_time: app.process_start_time,
+                    launch_session_id: String::new(),
+                    source: AttributionSource::SiteAdapter,
+                    confidence: AttributionConfidence::BestEffort,
+                    script_path: String::new(),
+                    web_domain: target.canonical_host.clone(),
+                };
+                return Some((resolved, target.mitm_authorized));
+            }
+        }
+        None
+    }
+
     /// 原子更新规则与 bypass（如未知进程转正为 Agent 并设 bypass 时保证两份视图同步）。
     pub fn update_rules_and_bypass(&self, rules: OrderedRuleStore, bypass: BypassConfig) {
         let mut guard = self
@@ -166,7 +357,7 @@ impl PolicyPlane {
         *guard = Arc::new(next);
     }
 
-    /// pre-TLS（CONNECT）决策：Endpoint-first（unknown → passthrough）；当 `https_inspection` 关闭时统一 Passthrough。
+    /// pre-TLS（CONNECT）决策：Endpoint-first（unknown → passthrough）；当全局模式为 `FullBypass` 或 `https_inspection` 关闭时走安全透传隧道。
     pub fn pre_tls_decision(
         &self,
         app: &AppIdentity,
@@ -174,10 +365,20 @@ impl PolicyPlane {
         port: u16,
         ingress_mode: IngressMode,
     ) -> PolicyDecision {
+        let web_resolved = self.resolve_web_identity(app, host, None, None, None);
+        let effective_app = web_resolved
+            .as_ref()
+            .map(|(resolved, _)| resolved)
+            .unwrap_or(app);
         let snap = self.snapshot();
+        let mode = self.traffic_mode();
         let endpoint_rule = snap.endpoints.host_match(host, port);
-        if !self.https_inspection() {
-            let legacy_policy = snap.bypass.application_policy(app).as_str().to_string();
+        if mode != GlobalTrafficMode::FullBypass && !self.https_inspection() {
+            let legacy_policy = snap
+                .bypass
+                .application_policy(effective_app)
+                .as_str()
+                .to_string();
             return PolicyDecision {
                 decision: "passthrough".to_string(),
                 strategy: Strategy::Passthrough,
@@ -196,9 +397,42 @@ impl PolicyPlane {
                 ..PolicyDecision::empty(PolicyPhase::PreTls)
             };
         }
-        let evaluator = PolicyEvaluator::new(&snap.bypass, &snap.rules, snap.providers.as_deref());
+        if mode != GlobalTrafficMode::FullBypass
+            && let Some((resolved, mitm_authorized)) = &web_resolved
+            && !mitm_authorized
+            && endpoint_rule.is_some()
+        {
+            let legacy_policy = snap
+                .bypass
+                .application_policy(resolved)
+                .as_str()
+                .to_string();
+            return PolicyDecision {
+                decision: "passthrough".to_string(),
+                strategy: Strategy::Passthrough,
+                reason: "web_agent_mitm_not_authorized".to_string(),
+                phase: PolicyPhase::PreTls,
+                endpoint_id: endpoint_rule.map(|ep| ep.id.clone()),
+                adapter: endpoint_rule.map(|ep| ep.adapter.clone()),
+                app_policy_legacy: legacy_policy,
+                detail: format!(
+                    "Web Agent '{}' registered without MITM authorization; raw TLS passthrough",
+                    resolved.stable_key()
+                ),
+                trace: vec![TraceStep {
+                    rule_id: "web-agent-mitm-guard".to_string(),
+                    name: "Web Agent MITM guard".to_string(),
+                    matched: true,
+                    note: "registering a Web Agent does not auto-enable MITM or content rewriting"
+                        .to_string(),
+                }],
+                ..PolicyDecision::empty(PolicyPhase::PreTls)
+            };
+        }
+        let evaluator = PolicyEvaluator::new(&snap.bypass, &snap.rules, snap.providers.as_deref())
+            .with_traffic_mode(mode);
         let frozen = evaluator.freeze(now_unix());
-        let input = EvaluateInput::connect(app, host, port, endpoint_rule, ingress_mode)
+        let input = EvaluateInput::connect(effective_app, host, port, endpoint_rule, ingress_mode)
             .with_frozen(&frozen);
         evaluator.evaluate(&input)
     }
@@ -232,10 +466,12 @@ impl PolicyPlane {
         ingress_mode: IngressMode,
     ) -> PolicyDecision {
         let snap = self.snapshot();
+        let mode = self.traffic_mode();
         let endpoint_match = snap
             .endpoints
             .match_request(host, port, method, path, websocket);
-        let evaluator = PolicyEvaluator::new(&snap.bypass, &snap.rules, snap.providers.as_deref());
+        let evaluator = PolicyEvaluator::new(&snap.bypass, &snap.rules, snap.providers.as_deref())
+            .with_traffic_mode(mode);
         let frozen = evaluator.freeze(now_unix());
         let input = EvaluateInput::request(
             app,
@@ -276,6 +512,8 @@ pub struct MitmAppPayload {
     pub source: String,
     pub confidence: String,
     pub endpoint_id: String,
+    #[serde(default)]
+    pub web_domain: String,
 }
 
 impl MitmAppPayload {
@@ -298,6 +536,7 @@ impl MitmAppPayload {
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_else(|| "unknown".to_string()),
             endpoint_id: endpoint_id.to_string(),
+            web_domain: app.web_domain.clone(),
         }
     }
 
@@ -338,6 +577,7 @@ impl MitmAppPayload {
             source,
             confidence,
             script_path: String::new(),
+            web_domain: self.web_domain.clone(),
         }
     }
 }
@@ -478,5 +718,147 @@ mod tests {
             IngressMode::SystemProxy,
         );
         assert_ne!(d2.decision, "passthrough");
+    }
+
+    #[test]
+    fn traffic_mode_hot_toggle_respects_all_three_modes() {
+        let mut rules = OrderedRuleStore::new();
+        rules
+            .set_default_action(qioqio_contract::RuleAction::Route {
+                model: "custom-route".into(),
+                provider: "mock".into(),
+                fallback_provider: None,
+            })
+            .unwrap();
+        let plane = PolicyPlane::new(BypassConfig::empty(), rules, EndpointRegistry::builtin());
+
+        // Normal -> route
+        let d_normal = plane.request_decision(
+            &AppIdentity::default(),
+            "api.openai.com",
+            443,
+            "POST",
+            "/v1/responses",
+            false,
+            IngressMode::SystemProxy,
+        );
+        assert_eq!(d_normal.decision, "route");
+
+        // LlmPassthrough -> keep (no rewrite)
+        plane.set_traffic_mode(GlobalTrafficMode::LlmPassthrough);
+        let d_pt = plane.request_decision(
+            &AppIdentity::default(),
+            "api.openai.com",
+            443,
+            "POST",
+            "/v1/responses",
+            false,
+            IngressMode::SystemProxy,
+        );
+        assert_eq!(d_pt.decision, "keep");
+        assert_eq!(d_pt.reason, "global_llm_passthrough");
+
+        // FullBypass -> bypass pre-TLS (to_gateway = false)
+        plane.set_traffic_mode(GlobalTrafficMode::FullBypass);
+        let d_fb = plane.pre_tls_decision(
+            &AppIdentity::default(),
+            "api.openai.com",
+            443,
+            IngressMode::SystemProxy,
+        );
+        assert_eq!(d_fb.decision, "bypass");
+        assert!(!d_fb.to_gateway());
+
+        // Normal -> restored
+        plane.set_traffic_mode(GlobalTrafficMode::NormalRouting);
+        let d_back = plane.request_decision(
+            &AppIdentity::default(),
+            "api.openai.com",
+            443,
+            "POST",
+            "/v1/responses",
+            false,
+            IngressMode::SystemProxy,
+        );
+        assert_eq!(d_back.decision, "route");
+    }
+
+    #[test]
+    fn web_targets_separate_sites_in_same_browser_merge_across_browsers_and_guard_mitm() {
+        let plane = PolicyPlane::new(
+            BypassConfig::empty(),
+            OrderedRuleStore::new(),
+            EndpointRegistry::builtin(),
+        );
+        plane.update_web_targets(vec![
+            RegisteredWebTarget {
+                canonical_host: "chatgpt.com".into(),
+                name: "ChatGPT Web".into(),
+                domains: vec!["chatgpt.com".into(), "api.openai.com".into()],
+                mitm_authorized: false,
+                site_adapter_id: Some("chatgpt_web".into()),
+            },
+            RegisteredWebTarget {
+                canonical_host: "claude.ai".into(),
+                name: "Claude Web".into(),
+                domains: vec!["claude.ai".into(), "api.anthropic.com".into()],
+                mitm_authorized: true,
+                site_adapter_id: Some("claude_web".into()),
+            },
+        ]);
+
+        let chrome = AppIdentity {
+            name: "Google Chrome".into(),
+            bundle_id: "com.google.Chrome".into(),
+            executable: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into(),
+            source: AttributionSource::SocketAttribution,
+            confidence: AttributionConfidence::BestEffort,
+            ..AppIdentity::default()
+        };
+        let safari = AppIdentity {
+            name: "Safari".into(),
+            bundle_id: "com.apple.Safari".into(),
+            executable: "/Applications/Safari.app/Contents/MacOS/Safari".into(),
+            source: AttributionSource::SocketAttribution,
+            confidence: AttributionConfidence::BestEffort,
+            ..AppIdentity::default()
+        };
+
+        // 同一 Chrome 中不同 Web Agent 分别归因
+        let (c_gpt, gpt_mitm) = plane
+            .resolve_web_identity(&chrome, "chatgpt.com", None, None, Some("chrome"))
+            .unwrap();
+        let (c_claude, claude_mitm) = plane
+            .resolve_web_identity(&chrome, "claude.ai", None, None, Some("chrome"))
+            .unwrap();
+        assert_eq!(c_gpt.stable_key(), "web:chatgpt.com");
+        assert_eq!(c_claude.stable_key(), "web:claude.ai");
+        assert!(!gpt_mitm);
+        assert!(claude_mitm);
+
+        // 不同浏览器访问同一站点合并为同一个稳定站点身份
+        let (s_gpt, _) = plane
+            .resolve_web_identity(&safari, "chatgpt.com", None, None, Some("safari"))
+            .unwrap();
+        assert_eq!(s_gpt.stable_key(), c_gpt.stable_key());
+
+        // 注册但未授权 MITM 的 Web Agent 不允许对 api.openai.com 自动执行 MITM
+        let pre = plane.pre_tls_decision(&chrome, "api.openai.com", 443, IngressMode::SystemProxy);
+        assert_eq!(pre.decision, "passthrough");
+        assert_eq!(pre.reason, "web_agent_mitm_not_authorized");
+
+        // CLI 工具（如 Claude Code）绝不会被浏览器规则劫持
+        let cli = AppIdentity {
+            name: "claude".into(),
+            executable: "/opt/homebrew/bin/claude".into(),
+            source: AttributionSource::CliWrapper,
+            confidence: AttributionConfidence::Authoritative,
+            ..AppIdentity::default()
+        };
+        assert!(
+            plane
+                .resolve_web_identity(&cli, "api.anthropic.com", None, None, None)
+                .is_none()
+        );
     }
 }

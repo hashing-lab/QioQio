@@ -2,6 +2,7 @@ import type { PluginRecord } from "@/lib/api/schema";
 import type {
   CapabilityGovernanceState,
   CapabilitySnapshot,
+  CapabilityStage,
   ConflictGroup,
   ConflictResolutionRecord,
   DiscoveredMcpRecord,
@@ -9,6 +10,39 @@ import type {
   DiscoveredToolRecord,
   DuplicateGroup,
 } from "./types";
+
+export function stageLabel(stage?: CapabilityStage | string): string {
+  switch (stage) {
+    case "callable":
+      return "可执行";
+    case "allowed":
+      return "已授权";
+    case "registered":
+      return "已注册执行器";
+    case "parsed":
+      return "已解析";
+    case "discovered":
+      return "仅发现";
+    default:
+      return "未知阶段";
+  }
+}
+
+export function stageTone(
+  stage?: CapabilityStage | string,
+): "ok" | "info" | "warn" | "neutral" {
+  switch (stage) {
+    case "callable":
+      return "ok";
+    case "allowed":
+    case "registered":
+      return "info";
+    case "parsed":
+      return "warn";
+    default:
+      return "neutral";
+  }
+}
 
 export function defaultGovernanceState(): CapabilityGovernanceState {
   return {
@@ -18,6 +52,7 @@ export function defaultGovernanceState(): CapabilityGovernanceState {
     toolEnabled: {},
     mcpServerEnabled: {},
     mcpToolEnabled: {},
+    mcpAuthorized: {},
     policies: {
       global: {
         skillsEnabled: true,
@@ -42,6 +77,8 @@ export function defaultGovernanceState(): CapabilityGovernanceState {
 export function emptyCapabilitySnapshot(): CapabilitySnapshot {
   return {
     lastScannedAt: 0,
+    capabilityRevision: 0,
+    effectiveCatalogHash: "",
     sources: [],
     skills: [],
     mcpServers: [],
@@ -49,6 +86,9 @@ export function emptyCapabilitySnapshot(): CapabilitySnapshot {
     exactDuplicates: [],
     conflicts: [],
     similarCandidates: [],
+    mcpConflicts: [],
+    toolConflicts: [],
+    deltas: [],
     governance: defaultGovernanceState(),
   };
 }
@@ -239,11 +279,26 @@ export function summarizeCapabilities(snapshot: CapabilitySnapshot, plugins: Plu
       effectiveSkillState(sk, snapshot.exactDuplicates, snapshot.conflicts, snapshot.governance)
         .enabled,
   ).length;
+  const callableSkills = snapshot.skills.filter((sk) =>
+    sk.callable !== undefined
+      ? sk.callable
+      : effectiveSkillState(sk, snapshot.exactDuplicates, snapshot.conflicts, snapshot.governance)
+          .enabled,
+  ).length;
   const enabledTools = snapshot.tools.filter(
     (t) => effectiveToolState(t, snapshot.mcpServers, plugins, snapshot.governance).enabled,
   ).length;
+  const callableTools = snapshot.tools.filter((t) =>
+    t.callable !== undefined
+      ? t.callable
+      : Boolean(t.hasHandler) &&
+        effectiveToolState(t, snapshot.mcpServers, plugins, snapshot.governance).enabled,
+  ).length;
   const enabledMcpServers = snapshot.mcpServers.filter(
     (srv) => effectiveMcpState(srv, snapshot.governance).enabled,
+  ).length;
+  const connectedMcpServers = snapshot.mcpServers.filter(
+    (srv) => srv.connectionStatus === "connected",
   ).length;
   const detectedExternalSources = snapshot.sources.filter(
     (s) => s.id !== "qioqio" && s.detected,
@@ -253,11 +308,15 @@ export function summarizeCapabilities(snapshot: CapabilitySnapshot, plugins: Plu
   return {
     totalSkills: snapshot.skills.length,
     enabledSkills,
+    callableSkills,
     externalSkills: snapshot.skills.filter((s) => s.source !== "qioqio").length,
     totalTools: snapshot.tools.length,
     enabledTools,
+    callableTools,
     totalMcpServers: snapshot.mcpServers.length,
     enabledMcpServers,
+    connectedMcpServers,
+    capabilityRevision: snapshot.capabilityRevision ?? snapshot.governance.revision ?? 0,
     detectedExternalSources,
     exactDuplicatesCount: snapshot.exactDuplicates.length,
     totalConflictsCount: snapshot.conflicts.length,

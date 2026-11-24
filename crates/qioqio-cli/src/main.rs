@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 use qioqio_cli::client::{ControlClient, Response};
 use qioqio_cli::error::CliError;
-use qioqio_cli::{ca, paths, shim};
+use qioqio_cli::{ca, mcp, paths, recover, shim};
 use serde_json::{Value, json};
 
 fn main() -> ExitCode {
@@ -114,6 +114,10 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
         ca_command(command_args, &options)?;
         return Ok(ExitCode::SUCCESS);
     }
+    if command == "recover" {
+        recover_command(command_args, &options)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if command == "shim" {
         shim_command(command_args, &options)?;
         return Ok(ExitCode::SUCCESS);
@@ -137,6 +141,7 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
         "diagnostics" => diagnostics_command(command_args, &client)?,
         "dry-run" => dry_run_command(command_args, &client)?,
         "events" => events_command(command_args, &client)?,
+        "mcp" => mcp_command(command_args, &client)?,
         "shutdown" => {
             let response = client.call("POST", "/api/shutdown", None)?;
             print_json(response)?;
@@ -167,6 +172,43 @@ fn ca_command(args: &[String], options: &GlobalOptions) -> Result<(), CliError> 
         }
         other => Err(CliError::Usage(format!("unknown ca subcommand {other}"))),
     }
+}
+
+fn recover_command(args: &[String], options: &GlobalOptions) -> Result<(), CliError> {
+    let mut status_only = false;
+    let mut force = false;
+    for arg in args {
+        match arg.as_str() {
+            "--status" => status_only = true,
+            "--force" => force = true,
+            "--json" => {}
+            other => return Err(CliError::Usage(format!("unknown recover flag {other}"))),
+        }
+    }
+    let home = options.home();
+    if status_only {
+        let info = recover::inspect_local_recovery(&home)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&info).map_err(|e| CliError::Local(e.to_string()))?
+        );
+        return Ok(());
+    }
+    let journal_path = recover::journal_path_for(&home);
+    let backend = recover::resolve_scproxy_backend(&home)?;
+    let ctx = qioqio_platform::SystemContext::real();
+    let outcome = recover::run_local_recovery(&journal_path, backend, &ctx, force)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&outcome).map_err(|e| CliError::Local(e.to_string()))?
+    );
+    if outcome.status == "failed" || outcome.status == "owner_alive" {
+        return Err(CliError::Local(format!(
+            "recovery status={}: {}",
+            outcome.status, outcome.reason
+        )));
+    }
+    Ok(())
 }
 
 fn shim_command(args: &[String], options: &GlobalOptions) -> Result<(), CliError> {
@@ -396,6 +438,10 @@ fn settings_command(args: &[String], client: &ControlClient) -> Result<(), CliEr
                         patch["closeBehavior"] = Value::String(string_arg(args, index)?);
                         index += 1;
                     }
+                    "--traffic-mode" => {
+                        patch["trafficMode"] = Value::String(string_arg(args, index)?);
+                        index += 1;
+                    }
                     other => {
                         return Err(CliError::Usage(format!(
                             "unknown settings set flag {other}"
@@ -594,6 +640,39 @@ fn events_command(args: &[String], client: &ControlClient) -> Result<(), CliErro
     Ok(())
 }
 
+fn mcp_command(args: &[String], client: &ControlClient) -> Result<(), CliError> {
+    let sub = args.first().map(String::as_str).unwrap_or("serve");
+    let rest = args.get(1..).unwrap_or(&[]);
+    match sub {
+        "serve" => {
+            let mut agent_id: Option<String> = None;
+            let mut idx = 0;
+            while idx < rest.len() {
+                match rest[idx].as_str() {
+                    "--agent" => {
+                        agent_id = Some(string_arg(rest, idx)?);
+                        idx += 1;
+                    }
+                    other => {
+                        return Err(CliError::Usage(format!("unknown mcp serve flag {other}")));
+                    }
+                }
+                idx += 1;
+            }
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            mcp::serve_mcp_stdio(client, stdin.lock(), stdout.lock(), agent_id.as_deref())
+        }
+        "snippets" => {
+            let resp = client.call("GET", "/api/mcp/client-snippets", None)?;
+            print_json(resp)
+        }
+        other => Err(CliError::Usage(format!(
+            "unknown mcp subcommand {other} (expected serve|snippets)"
+        ))),
+    }
+}
+
 fn bool_arg(args: &[String], index: usize) -> Result<bool, CliError> {
     let value = args
         .get(index + 1)
@@ -666,6 +745,8 @@ fn print_help() {
     println!("  status                    GET /api/status");
     println!("  diagnostics [--checks a,b] POST /api/diagnostics/checks");
     println!("  events [--types t1,t2]    SSE 事件流 tail（Ctrl-C 结束）");
+    println!("  mcp serve [--agent ID]    stdio NDJSON <-> Daemon /api/mcp 统一能力桥接");
+    println!("  mcp snippets              获取各客户端 MCP 只读配置片段");
     println!("  shutdown                  POST /api/shutdown");
     println!("配置:");
     println!("  config get|set            GET/PATCH /api/config");
@@ -690,6 +771,8 @@ fn print_help() {
     println!("  ingress                   GET /api/ingress");
     println!("本地（daemon 停止时可用）:");
     println!("  ca init|info              生成本地 CA 材料（0600；不自动信任）");
+    println!("  recover [--status] [--force]");
+    println!("                            本地系统代理紧急恢复（不依赖运行中的 Daemon）");
     println!("  shim install|uninstall|status|path-block [--dir DIR] [--rc-file FILE] [TOOLS...]");
     println!("  launch [--proxy-url URL] [--] <cmd> [args...]");
     println!("  --version                 打印版本");

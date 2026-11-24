@@ -103,8 +103,60 @@ export type AgentAttributionSource =
   | "cli_wrapper"
   | "network_extension"
   | "socket_attribution"
+  | "site_adapter"
   | "manual"
   | "unknown";
+
+export type WebProtocolCapability =
+  | "registration_only"
+  | "observed_traffic_only"
+  | "site_adapter_read_only"
+  | "site_adapter_enhanced";
+
+export type AgentTemplateRecord = {
+  id: string;
+  name: string;
+  kind: "app" | "cli" | "web" | "custom" | "unknown";
+  description: string;
+  defaultPath?: string;
+  bundleId?: string;
+  siteUrl?: string;
+  siteDomains?: string[];
+  faviconUrl?: string;
+  siteAdapterId?: string;
+  protocolCapability?: WebProtocolCapability;
+  alreadyRegistered: boolean;
+  existingAgentId?: string;
+};
+
+export type ObservedSiteCandidate = {
+  host: string;
+  canonicalHost: string;
+  name: string;
+  siteUrl: string;
+  siteDomains: string[];
+  faviconUrl?: string;
+  siteAdapterId?: string;
+  protocolCapability: WebProtocolCapability;
+  requests: number;
+  lastSeenAt: number;
+  browsers: string[];
+  alreadyRegistered: boolean;
+  existingAgentId?: string;
+};
+
+export type PathInspectResult = {
+  valid: boolean;
+  exists: boolean;
+  kind: "app" | "cli" | "web" | "custom" | "unknown";
+  name: string;
+  normalizedPath: string;
+  bundleId?: string;
+  adapterId?: string;
+  alreadyRegistered: boolean;
+  existingAgentId?: string;
+  error?: string;
+};
 
 export type AgentInstance = {
   pid: number;
@@ -138,10 +190,10 @@ export type AgentProfile = {
 export type CanonicalAgent = {
   /** applicationId："app-" + sha1(stableKey)[:16]。 */
   id: string;
-  /** launch:|signing:|bundle:|exec:|pid: 前缀。 */
+  /** launch:|web:|signing:|bundle:|exec:|pid: 前缀。 */
   stableKey: string;
   name: string;
-  kind: "app" | "cli" | "custom" | "unknown";
+  kind: "app" | "cli" | "web" | "custom" | "unknown";
   path: string;
   bundleId?: string;
   signingIdentifier?: string;
@@ -167,6 +219,13 @@ export type CanonicalAgent = {
   accessNote?: string;
   instances?: AgentInstance[];
   observedEndpoints?: ObservedEndpoint[];
+  siteUrl?: string;
+  siteDomains?: string[];
+  faviconUrl?: string;
+  siteAdapterId?: string;
+  protocolCapability?: WebProtocolCapability;
+  mitmAuthorized?: boolean;
+  capabilityPolicy?: string;
 };
 
 export type LaunchSessionStatus = "running" | "exited" | "stopped";
@@ -1432,6 +1491,8 @@ export type LegacyHealth = {
   daemon?: DaemonBuildInfo;
 };
 
+export type GlobalTrafficMode = "normal_routing" | "llm_passthrough" | "full_bypass";
+
 export type AppSettings = {
   launchAtLogin: boolean;
   closeBehavior: "hide" | "quit";
@@ -1451,6 +1512,7 @@ export type AppSettings = {
   concurrency: number;
   telemetry: boolean;
   httpsInspection: boolean;
+  trafficMode?: GlobalTrafficMode;
   babelTeleAgents?: Record<string, BabelTeleMode>;
   babelTeleOptions?: BabelTeleOptions;
   egressTlsProfiles?: Record<string, EgressTlsProfileBinding>;

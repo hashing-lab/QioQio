@@ -2,6 +2,139 @@ export type CapabilitySourceId = "qioqio" | "claude-code" | "pi" | "codex";
 
 export type PolicyDecisionMode = "allow" | "ask" | "deny";
 
+export type CapabilityStage = "discovered" | "parsed" | "registered" | "allowed" | "callable";
+
+export type CapabilityDelta = {
+  revision: number;
+  at: number;
+  kind: string;
+  capabilityType: string;
+  capabilityId: string;
+  name: string;
+  detail?: string;
+};
+
+export type McpConflictGroup = {
+  conflictKey: string;
+  name: string;
+  serverIds: string[];
+  sources: string[];
+  sameTarget: boolean;
+};
+
+export type ToolConflictGroup = {
+  toolName: string;
+  toolIds: string[];
+  sources: string[];
+};
+
+export type ToolExecutionResult = {
+  executionId: string;
+  toolId: string;
+  toolName: string;
+  ok: boolean;
+  output: unknown;
+  error?: string;
+  truncated: boolean;
+  cancelled: boolean;
+  timedOut: boolean;
+  durationMs: number;
+};
+
+export type ToolExecutionRecord = {
+  executionId: string;
+  toolId: string;
+  toolName: string;
+  parentMcpId?: string;
+  sessionId?: string;
+  agentId?: string;
+  siteDomain?: string;
+  ok: boolean;
+  error?: string;
+  truncated: boolean;
+  cancelled: boolean;
+  timedOut: boolean;
+  startedAt: number;
+  durationMs: number;
+};
+
+export type ActiveToolSummary = {
+  executionId: string;
+  toolId: string;
+  toolName: string;
+  parentMcpId?: string;
+  sessionId?: string;
+  startedAt: number;
+};
+
+export type SkillDescription = {
+  id: string;
+  name: string;
+  description: string;
+  source: string;
+  sourceLabel: string;
+  readOnly: boolean;
+  version: string;
+  stage: CapabilityStage | string;
+  callable: boolean;
+  blockedReason?: string;
+  packageHash: string;
+  contentHash: string;
+  references: string[];
+  resources: string[];
+  scripts: string[];
+  hasScripts: boolean;
+  scriptsExecutable: boolean;
+  tags: string[];
+};
+
+export type LoadedSkillResult = {
+  skillId: string;
+  name: string;
+  source: string;
+  version: string;
+  packageHash: string;
+  content: string;
+  referencePath?: string;
+  referenceContent?: string;
+  truncated: boolean;
+  scripts: string[];
+  scriptsExecutable: boolean;
+  fromCache: boolean;
+  historicalContextNotice: string;
+};
+
+export type QioqioSkillWriteInput = {
+  slug: string;
+  name: string;
+  description?: string;
+  version?: string;
+  body: string;
+  references?: Record<string, string>;
+};
+
+export type McpSecretsSummary = {
+  serverId: string;
+  envKeys: string[];
+  headerKeys: string[];
+  hasUrlOverride: boolean;
+  hasArgsOverride: boolean;
+};
+
+export type McpClientSnippets = {
+  mcpEndpoint: string;
+  controlPort: number;
+  readOnlyExternalConfigs: boolean;
+  note: string;
+  snippets: {
+    claudeCode?: { targetFile: string; transport: string; config: unknown };
+    codex?: { targetFile: string; transport: string; toml: string };
+    pi?: { targetFile: string; transport: string; config: unknown };
+    cursor?: { targetFile: string; transport: string; config: unknown };
+    streamableHttp?: { url: string; headers: Record<string, string> };
+  };
+};
+
 export type AgentSourceRecord = {
   id: CapabilitySourceId | string;
   label: string;
@@ -34,6 +167,15 @@ export type DiscoveredSkillRecord = {
   truncated: boolean;
   updatedAt: number;
   tags: string[];
+  stage?: CapabilityStage;
+  callable?: boolean;
+  blockedReason?: string;
+  packageHash?: string;
+  packageRoot?: string;
+  references?: string[];
+  resources?: string[];
+  scripts?: string[];
+  hasScripts?: boolean;
 };
 
 export type McpDeclaredItem = {
@@ -56,11 +198,21 @@ export type DiscoveredMcpRecord = {
   commandOrUrl: string;
   args: string[];
   envKeys: string[];
-  connectionStatus: "config_only" | "external_readonly" | string;
+  connectionStatus:
+    | "connected"
+    | "connecting"
+    | "disconnected"
+    | "error"
+    | "config_only"
+    | "external_readonly"
+    | string;
   configEnabled: boolean;
   declaredTools: McpDeclaredItem[];
   declaredResources: McpDeclaredItem[];
   declaredPrompts: McpDeclaredItem[];
+  stage?: CapabilityStage;
+  authorized?: boolean;
+  lastError?: string;
 };
 
 export type DiscoveredToolRecord = {
@@ -71,11 +223,23 @@ export type DiscoveredToolRecord = {
   source: string;
   sourceLabel: string;
   executionSource: string;
-  runtimeStatus: "gateway_builtin" | "declarative_plugin" | "metadata_only" | string;
+  runtimeStatus:
+    | "native_runtime"
+    | "plugin_executable"
+    | "mcp_connected"
+    | "gateway_builtin"
+    | "declarative_plugin"
+    | "metadata_only"
+    | string;
   parentMcpId?: string;
   parentPluginId?: string;
   readOnly: boolean;
   schema: Record<string, unknown>;
+  stage?: CapabilityStage;
+  callable?: boolean;
+  hasHandler?: boolean;
+  version?: string;
+  blockedReason?: string;
 };
 
 export type DuplicateGroup = {
@@ -176,6 +340,7 @@ export type ConflictResolutionRecord = {
   note?: string;
   resolvedAt: number;
   resolvedVariantHashes?: Record<string, string>;
+  resolvedVariantPackageHashes?: Record<string, string>;
   stale?: boolean;
   staleReason?: string;
 };
@@ -184,6 +349,7 @@ export type CapabilityActivityKind =
   | "discovery"
   | "update"
   | "toggle"
+  | "mcp"
   | "mcp_status"
   | "dedup"
   | "conflict"
@@ -208,6 +374,7 @@ export type CapabilityGovernanceState = {
   toolEnabled: Record<string, boolean>;
   mcpServerEnabled: Record<string, boolean>;
   mcpToolEnabled: Record<string, boolean>;
+  mcpAuthorized?: Record<string, boolean>;
   policies: CapabilityPolicies;
   resolutions: ConflictResolutionRecord[];
   dismissedSimilarIds: string[];
@@ -216,6 +383,8 @@ export type CapabilityGovernanceState = {
 
 export type CapabilitySnapshot = {
   lastScannedAt: number;
+  capabilityRevision?: number;
+  effectiveCatalogHash?: string;
   sources: AgentSourceRecord[];
   skills: DiscoveredSkillRecord[];
   mcpServers: DiscoveredMcpRecord[];
@@ -223,6 +392,9 @@ export type CapabilitySnapshot = {
   exactDuplicates: DuplicateGroup[];
   conflicts: ConflictGroup[];
   similarCandidates: SimilarCandidate[];
+  mcpConflicts?: McpConflictGroup[];
+  toolConflicts?: ToolConflictGroup[];
+  deltas?: CapabilityDelta[];
   governance: CapabilityGovernanceState;
 };
 

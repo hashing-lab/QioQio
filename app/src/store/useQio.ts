@@ -57,6 +57,7 @@ import type {
   BypassSnapshot,
   ConflictAction,
   Endpoint,
+  GlobalTrafficMode,
   IngressMode,
   IngressState,
   LaunchSession,
@@ -89,6 +90,7 @@ import {
   refreshExtensions,
   refreshPlugins,
   refreshCapabilities,
+  refreshToolExecutions,
   refreshSubscriptions,
   refreshSettings,
   refreshStatus,
@@ -105,13 +107,20 @@ import type {
   TrafficTab,
 } from "@/core/hashRouting";
 import type {
+  ActiveToolSummary,
   CapabilityActivityEvent,
   CapabilityDataSource,
   CapabilityGovernanceState,
   CapabilityPolicies,
   CapabilitySnapshot,
   ConflictResolutionStrategy,
+  LoadedSkillResult,
+  McpClientSnippets,
+  QioqioSkillWriteInput,
+  ToolExecutionRecord,
+  ToolExecutionResult,
 } from "@/lib/capabilities/types";
+import { DEMO_MODE } from "@/lib/demo/demoMode";
 import { emptyCapabilitySnapshot } from "@/lib/capabilities/selectors";
 import {
   persistCapabilityGovernance,
@@ -226,6 +235,8 @@ export type Data = {
   capabilities: CapabilitySnapshot;
   capabilitiesSource: CapabilityDataSource;
   capabilitiesScanning: boolean;
+  toolExecutions: { active: ActiveToolSummary[]; recent: ToolExecutionRecord[] };
+  mcpClientSnippets: McpClientSnippets | null;
   endpoints: HostEntry[];
   bypass: HostEntry[];
   requests: RequestLog[];
@@ -271,7 +282,21 @@ type Actions = {
   setAgentStrategy: (id: string, s: Strategy, opts?: { silent?: boolean }) => void;
   togglePin: (id: string) => void;
   setHidden: (id: string, hidden: boolean) => void;
-  addAgent: (a: Pick<Agent, "name" | "kind" | "path"> & { match: string; bundleId?: string }) => void;
+  addAgent: (
+    a: Pick<Agent, "name" | "kind" | "path"> & {
+      match?: string;
+      bundleId?: string;
+      endpoint?: string;
+      siteUrl?: string;
+      siteDomains?: string[];
+      faviconUrl?: string;
+      siteAdapterId?: string;
+      protocolCapability?: import("@/lib/api/schema").WebProtocolCapability;
+      mitmAuthorized?: boolean;
+      capabilityPolicy?: string;
+      templateId?: string;
+    },
+  ) => void;
   updateAgent: (id: string, patch: Partial<Agent>) => void;
   removeAgent: (id: string) => void;
   refreshAgentDiscovery: () => Promise<boolean>;
@@ -292,6 +317,7 @@ type Actions = {
   saveRule: (r: Rule) => void;
   deleteRule: (id: string) => void;
   setDefaultAction: (a: RuleAction) => void;
+  setGlobalTrafficMode: (mode: GlobalTrafficMode) => Promise<void>;
   updateSettings: (p: Partial<Settings>) => void;
   /** 多接入开关（可并存）：PATCH /api/ingress/{mode}。 */
   setIngressMode: (mode: IngressMode, enabled: boolean) => void;
@@ -439,6 +465,30 @@ type Actions = {
   toggleToolEnabled: (toolId: string, enabled: boolean) => Promise<void>;
   toggleMcpServerEnabled: (serverId: string, enabled: boolean) => Promise<void>;
   toggleMcpToolEnabled: (toolId: string, enabled: boolean) => Promise<void>;
+  toggleCapabilityItem: (kind: string, id: string, enabled: boolean, toastTitle?: string) => Promise<void>;
+  saveQioqioSkill: (input: QioqioSkillWriteInput) => Promise<boolean>;
+  deleteQioqioSkill: (slug: string) => Promise<boolean>;
+  loadSkillLive: (input: {
+    skillId: string;
+    referencePath?: string;
+    agentId?: string;
+    siteDomain?: string;
+  }) => Promise<LoadedSkillResult | null>;
+  executeToolLive: (input: {
+    toolId: string;
+    args?: unknown;
+    sessionId?: string;
+    agentId?: string;
+    siteDomain?: string;
+    timeoutMs?: number;
+  }) => Promise<ToolExecutionResult | null>;
+  cancelToolExecution: (executionId: string) => Promise<boolean>;
+  refreshToolExecutions: () => Promise<void>;
+  authorizeMcpServer: (serverId: string, authorized: boolean) => Promise<void>;
+  connectMcpServer: (serverId: string) => Promise<void>;
+  disconnectMcpServer: (serverId: string) => Promise<void>;
+  refreshMcpServer: (serverId: string) => Promise<void>;
+  fetchMcpClientSnippets: () => Promise<McpClientSnippets | null>;
   resolveCapabilityConflict: (
     conflictKey: string,
     strategy: ConflictResolutionStrategy,
@@ -525,6 +575,8 @@ function initialData(): Data {
     capabilities: emptyCapabilitySnapshot(),
     capabilitiesSource: "none",
     capabilitiesScanning: false,
+    toolExecutions: { active: [], recent: [] },
+    mcpClientSnippets: null,
     endpoints: [],
     bypass: [],
     requests: [],
@@ -699,9 +751,9 @@ export const useQio = create<Store>()(
         const demo = demoImpl();
         if (demo) return demo.setAgentStrategy(id, strategy, opts);
         const s = get();
-        const prev = agentStrategy(id, s.rules);
-        const name =
-          id === UNKNOWN_ID ? "未知来源" : (s.agents.find((a) => a.id === id)?.name ?? id);
+        const agentObj = s.agents.find((a) => a.id === id);
+        const prev = agentStrategy(agentObj ?? id, s.rules);
+        const name = id === UNKNOWN_ID ? "未知来源" : (agentObj?.name ?? id);
         const inFlight = s.requests.filter((r) => r.app === id && r.status === "streaming").length;
         const recentModels =
           strategy.kind === "route"
@@ -762,13 +814,22 @@ export const useQio = create<Store>()(
 
       addAgent: (a) => {
         const demo = demoImpl();
-        if (demo) return demo.addAgent(a);
+        if (demo) return demo.addAgent({ ...a, match: a.match ?? "" });
         api
           .createApplication({
             name: a.name,
             kind: a.kind === "unknown" ? "custom" : a.kind,
             path: a.path,
             ...(a.bundleId ? { bundleId: a.bundleId } : {}),
+            ...(a.endpoint ? { endpoint: a.endpoint } : {}),
+            ...(a.siteUrl ? { siteUrl: a.siteUrl } : {}),
+            ...(a.siteDomains?.length ? { siteDomains: a.siteDomains } : {}),
+            ...(a.faviconUrl ? { faviconUrl: a.faviconUrl } : {}),
+            ...(a.siteAdapterId ? { siteAdapterId: a.siteAdapterId } : {}),
+            ...(a.protocolCapability ? { protocolCapability: a.protocolCapability } : {}),
+            ...(a.mitmAuthorized !== undefined ? { mitmAuthorized: a.mitmAuthorized } : {}),
+            ...(a.capabilityPolicy ? { capabilityPolicy: a.capabilityPolicy } : {}),
+            ...(a.templateId ? { templateId: a.templateId } : {}),
           })
           .then(async ({ application }) => {
             await refreshDiscovery();
@@ -780,10 +841,15 @@ export const useQio = create<Store>()(
       updateAgent: (id, patch) => {
         const demo = demoImpl();
         if (demo) return demo.updateAgent(id, patch);
-        // canonical Agent 仅 name 可改（其余为观测/身份字段，只读）。
-        if (patch.name === undefined) return;
+        const apiPatch: Parameters<typeof api.patchApplication>[1] = {};
+        if (patch.name !== undefined) apiPatch.name = patch.name;
+        if (patch.capabilityPolicy !== undefined) apiPatch.capabilityPolicy = patch.capabilityPolicy;
+        if (patch.mitmAuthorized !== undefined) apiPatch.mitmAuthorized = patch.mitmAuthorized;
+        if (patch.siteUrl !== undefined) apiPatch.siteUrl = patch.siteUrl;
+        if (patch.siteDomains !== undefined) apiPatch.siteDomains = patch.siteDomains;
+        if (Object.keys(apiPatch).length === 0) return;
         api
-          .patchApplication(id, { name: patch.name })
+          .patchApplication(id, apiPatch)
           .then(async () => {
             await refreshDiscovery();
             get().toast({ tone: "ok", title: "已保存 Agent" });
@@ -1128,6 +1194,33 @@ export const useQio = create<Store>()(
             });
           })
           .catch((e: unknown) => toastApiError(get, e));
+      },
+
+      setGlobalTrafficMode: async (mode) => {
+        const demo = demoImpl();
+        if (demo) {
+          demo.updateSettings({ trafficMode: mode });
+          return;
+        }
+        try {
+          const next = await api.patchSettings({ trafficMode: mode });
+          set({ settingsApi: next, settings: settingsFromCanonical(next) });
+          const label =
+            mode === "normal_routing"
+              ? "正常路由"
+              : mode === "llm_passthrough"
+                ? "LLM 流量直通"
+                : "完全绕过";
+          const detail =
+            mode === "normal_routing"
+              ? "已恢复既有路由规则、模型选择与 Agent 策略"
+              : mode === "llm_passthrough"
+                ? "已暂停路由改写与能力增强（原有规则保留不变）"
+                : "已切换为安全透传路径（原有规则保留不变）";
+          get().toast({ tone: "ok", title: `全局流量模式 → ${label}`, detail });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        }
       },
 
       /* ---------------- 设置 / 端口 / 接入（API-backed） ---------------- */
@@ -1925,6 +2018,16 @@ export const useQio = create<Store>()(
         }
       },
       toggleSkillEnabled: async (skillId, enabled) => {
+        if (!DEMO_MODE) {
+          const skill = get().capabilities.skills.find((x) => x.id === skillId);
+          await get().toggleCapabilityItem(
+            "skill",
+            skillId,
+            enabled,
+            `${enabled ? "启用" : "禁用"} Skill「${skill?.name ?? skillId}」`,
+          );
+          return;
+        }
         const cur = get().capabilities;
         const skill = cur.skills.find((x) => x.id === skillId);
         const nextGov: CapabilityGovernanceState = {
@@ -1947,6 +2050,16 @@ export const useQio = create<Store>()(
         );
       },
       toggleToolEnabled: async (toolId, enabled) => {
+        if (!DEMO_MODE) {
+          const tool = get().capabilities.tools.find((x) => x.id === toolId);
+          await get().toggleCapabilityItem(
+            "tool",
+            toolId,
+            enabled,
+            `${enabled ? "启用" : "禁用"} Tool「${tool?.name ?? toolId}」`,
+          );
+          return;
+        }
         const cur = get().capabilities;
         const tool = cur.tools.find((x) => x.id === toolId);
         const nextGov: CapabilityGovernanceState = {
@@ -1968,6 +2081,16 @@ export const useQio = create<Store>()(
         );
       },
       toggleMcpServerEnabled: async (serverId, enabled) => {
+        if (!DEMO_MODE) {
+          const srv = get().capabilities.mcpServers.find((x) => x.id === serverId);
+          await get().toggleCapabilityItem(
+            "mcp_server",
+            serverId,
+            enabled,
+            `${enabled ? "启用" : "禁用"} MCP Server「${srv?.name ?? serverId}」`,
+          );
+          return;
+        }
         const cur = get().capabilities;
         const srv = cur.mcpServers.find((x) => x.id === serverId);
         const nextGov: CapabilityGovernanceState = {
@@ -1992,6 +2115,16 @@ export const useQio = create<Store>()(
         );
       },
       toggleMcpToolEnabled: async (toolId, enabled) => {
+        if (!DEMO_MODE) {
+          const tool = get().capabilities.tools.find((x) => x.id === toolId);
+          await get().toggleCapabilityItem(
+            "mcp_tool",
+            toolId,
+            enabled,
+            `${enabled ? "启用" : "禁用"} MCP Tool「${tool?.name ?? toolId}」`,
+          );
+          return;
+        }
         const cur = get().capabilities;
         const tool = cur.tools.find((x) => x.id === toolId);
         const nextGov: CapabilityGovernanceState = {
@@ -2011,6 +2144,157 @@ export const useQio = create<Store>()(
             level: "info",
           },
         );
+      },
+      toggleCapabilityItem: async (kind, id, enabled, toastTitle) => {
+        if (DEMO_MODE) return;
+        try {
+          const res = await api.toggleCapabilityItem(kind, id, enabled);
+          set({
+            capabilities: res.snapshot,
+            capabilitiesSource: "daemon",
+          });
+          if (toastTitle) {
+            get().toast({ tone: enabled ? "ok" : "warn", title: toastTitle });
+          }
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        }
+      },
+      saveQioqioSkill: async (input) => {
+        if (DEMO_MODE) {
+          get().toast({ tone: "warn", title: "Demo 模式不支持写入 QioQio Skill 文件" });
+          return false;
+        }
+        try {
+          const res = await api.upsertQioqioSkill(input);
+          set({ capabilities: res.snapshot, capabilitiesSource: "daemon" });
+          get().toast({ tone: "ok", title: `已保存 Skill「${input.name}」`, detail: res.path });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      deleteQioqioSkill: async (slug) => {
+        if (DEMO_MODE) return false;
+        try {
+          const res = await api.deleteQioqioSkill(slug);
+          set({ capabilities: res.snapshot, capabilitiesSource: "daemon" });
+          get().toast({ tone: "ok", title: `已删除 QioQio Skill「${slug}」` });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      loadSkillLive: async (input) => {
+        if (DEMO_MODE) {
+          get().toast({ tone: "warn", title: "Demo 模式不支持在线 SkillRuntime 加载" });
+          return null;
+        }
+        try {
+          const res = await api.loadSkill(input);
+          return res.loaded;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return null;
+        }
+      },
+      executeToolLive: async (input) => {
+        if (DEMO_MODE) {
+          get().toast({ tone: "warn", title: "Demo 模式不支持实时工具执行" });
+          return null;
+        }
+        try {
+          const res = await api.executeTool(input);
+          await refreshToolExecutions();
+          return res.result;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return null;
+        }
+      },
+      cancelToolExecution: async (executionId) => {
+        if (DEMO_MODE) return false;
+        try {
+          const res = await api.cancelToolExecution(executionId);
+          await refreshToolExecutions();
+          get().toast({
+            tone: res.cancelled ? "ok" : "info",
+            title: res.cancelled ? `已取消执行 ${executionId}` : `执行 ${executionId} 已结束`,
+          });
+          return res.cancelled;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      refreshToolExecutions: async () => {
+        await refreshToolExecutions();
+      },
+      authorizeMcpServer: async (serverId, authorized) => {
+        if (DEMO_MODE) return;
+        try {
+          const res = await api.authorizeMcpServer(serverId, authorized);
+          set({ capabilities: res.snapshot, capabilitiesSource: "daemon" });
+          get().toast({
+            tone: authorized ? "ok" : "warn",
+            title: authorized ? "已授权连接 MCP Server" : "已撤销 MCP Server 连接授权并断开",
+          });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        }
+      },
+      connectMcpServer: async (serverId) => {
+        if (DEMO_MODE) return;
+        try {
+          const res = await api.connectMcpServer(serverId);
+          set({ capabilities: res.snapshot, capabilitiesSource: "daemon" });
+          get().toast({
+            tone: "ok",
+            title: `MCP「${res.server.name}」已连接`,
+            detail: `${res.server.declaredTools.length} 个可执行 Tool 已同步`,
+          });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          await refreshCapabilities();
+        }
+      },
+      disconnectMcpServer: async (serverId) => {
+        if (DEMO_MODE) return;
+        try {
+          const res = await api.disconnectMcpServer(serverId);
+          set({ capabilities: res.snapshot, capabilitiesSource: "daemon" });
+          get().toast({ tone: "info", title: "已断开 MCP Server 连接" });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        }
+      },
+      refreshMcpServer: async (serverId) => {
+        if (DEMO_MODE) return;
+        try {
+          const res = await api.refreshMcpServer(serverId);
+          set({ capabilities: res.snapshot, capabilitiesSource: "daemon" });
+          get().toast({
+            tone: "ok",
+            title: `已刷新「${res.server.name}」能力列表`,
+            detail: `${res.server.declaredTools.length} Tools`,
+          });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          await refreshCapabilities();
+        }
+      },
+      fetchMcpClientSnippets: async () => {
+        if (DEMO_MODE) return null;
+        try {
+          const res = await api.mcpClientSnippets();
+          set({ mcpClientSnippets: res });
+          return res;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return null;
+        }
       },
       resolveCapabilityConflict: async (conflictKey, strategy, canonicalSkillId, note) => {
         const cur = get().capabilities;
@@ -2248,15 +2532,34 @@ async function commitCapabilityGovernance(
   toastTitle?: string,
 ) {
   try {
-    const res = await persistCapabilityGovernance(nextGov, event);
+    const res = await persistCapabilityGovernance(
+      nextGov,
+      event,
+      get().capabilities.capabilityRevision ?? get().capabilities.governance.revision,
+    );
     set((prev) => ({
-      capabilities: { ...prev.capabilities, governance: res.governance },
+      capabilities: {
+        ...prev.capabilities,
+        governance: res.governance,
+        ...(res.capabilityRevision !== undefined
+          ? { capabilityRevision: res.capabilityRevision }
+          : {}),
+      },
       capabilitiesSource: res.dataSource,
     }));
     if (toastTitle) {
       get().toast({ tone: "ok", title: toastTitle });
     }
   } catch (e: unknown) {
+    if (e instanceof ApiError && e.status === 409) {
+      await refreshCapabilities();
+      get().toast({
+        tone: "warn",
+        title: "治理配置版本冲突（409）",
+        detail: "后台能力版本已更新，已重新同步最新快照，请重试操作。",
+      });
+      return;
+    }
     toastApiError(get, e);
   }
 }

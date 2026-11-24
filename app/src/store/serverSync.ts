@@ -33,6 +33,7 @@ import {
 } from "@/lib/api/adapters";
 import type { ProxySnapshot, RuntimeEvent } from "@/lib/api/schema";
 import { RuntimeEventChannel, type EventChannelState } from "@/lib/api/sse";
+import { DEMO_MODE } from "@/lib/demo/demoMode";
 import { fetchCapabilitySnapshot } from "@/lib/capabilities/service";
 import { agentRuleId } from "@/lib/routing";
 import { useQio } from "./useQio";
@@ -245,6 +246,14 @@ export function refreshCapabilities(): Promise<boolean> {
   });
 }
 
+export function refreshToolExecutions(): Promise<boolean> {
+  if (DEMO_MODE) return Promise.resolve(true);
+  return swallow("toolExecutions", async () => {
+    const res = await api.toolExecutions(50);
+    useQio.setState({ toolExecutions: res });
+  });
+}
+
 export function refreshProviders(): Promise<boolean> {
   return swallow("providers", async () => {
     const { providers } = await api.providers();
@@ -345,6 +354,7 @@ export async function refreshAll(): Promise<void> {
     refreshRouting(),
     refreshExtensions(),
     refreshPlugins().then(() => refreshCapabilities()),
+    refreshToolExecutions(),
     refreshProviders(),
     refreshModels(),
     refreshSubscriptions(),
@@ -466,7 +476,11 @@ export function connectRuntime(): () => void {
         schedule("extensions", refreshExtensions);
         break;
       case "capabilities.updated":
+      case "capabilities.delta":
         schedule("capabilities", refreshCapabilities);
+        break;
+      case "capability.tool_executed":
+        schedule("toolExecutions", refreshToolExecutions);
         break;
       case "endpoints.updated":
         schedule("endpoints", refreshEndpoints);

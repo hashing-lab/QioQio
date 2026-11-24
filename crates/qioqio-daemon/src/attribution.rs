@@ -79,6 +79,7 @@ impl IdentityResolver for SocketIdentityResolver {
             source,
             confidence,
             script_path: proc.script_path,
+            web_domain: String::new(),
         }
     }
 }

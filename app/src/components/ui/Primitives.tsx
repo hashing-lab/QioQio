@@ -189,6 +189,7 @@ export function SegmentedControl<T extends string>({
   ariaLabel,
   compact = false,
   fullWidth = false,
+  disabled = false,
   className,
 }: {
   value: T;
@@ -197,15 +198,18 @@ export function SegmentedControl<T extends string>({
   ariaLabel?: string;
   compact?: boolean;
   fullWidth?: boolean;
+  disabled?: boolean;
   className?: string;
 }) {
   return (
     <div
       role="tablist"
       aria-label={ariaLabel}
+      aria-disabled={disabled || undefined}
       className={cn(
         fullWidth ? "flex w-full" : "inline-flex flex-wrap",
         "items-center gap-0.5 rounded-lg border border-zinc-300/60 bg-zinc-200/70 p-0.5 dark:border-white/[0.06] dark:bg-[#1B1E24]",
+        disabled && "opacity-55",
         className,
       )}
     >
@@ -216,10 +220,14 @@ export function SegmentedControl<T extends string>({
             key={opt.value}
             type="button"
             role="tab"
+            disabled={disabled}
             aria-selected={active}
-            onClick={() => onChange(opt.value)}
+            onClick={() => {
+              if (!disabled) onChange(opt.value);
+            }}
             className={cn(
-              "inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap transition-colors duration-150",
+              "inline-flex items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap transition-colors duration-150",
+              disabled ? "cursor-not-allowed" : "cursor-pointer",
               fullWidth && "flex-1",
               compact ? "h-[24px] px-2 text-[11px]" : "h-[26px] px-2.5 text-[12px]",
               active

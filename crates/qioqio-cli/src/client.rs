@@ -90,7 +90,28 @@ impl ControlClient {
         body: Option<&serde_json::Value>,
     ) -> Result<Response, ClientError> {
         let body_text = body.map(serde_json::Value::to_string);
-        self.send(method, path, body_text.as_deref(), body.is_some())
+        self.send_with_headers(method, path, &[], body_text.as_deref(), body.is_some())
+    }
+
+    /// 发送带额外请求头的 JSON API 请求（用于 Streamable HTTP MCP 会话头与 Agent 标识）。
+    ///
+    /// # Errors
+    /// [`ClientError`]。
+    pub fn call_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<Response, ClientError> {
+        let body_text = body.map(serde_json::Value::to_string);
+        self.send_with_headers(
+            method,
+            path,
+            extra_headers,
+            body_text.as_deref(),
+            body.is_some(),
+        )
     }
 
     /// SSE 连接并逐帧回调（返回即连接关闭/出错）。
@@ -143,10 +164,11 @@ impl ControlClient {
         TcpStream::connect(&addr).map_err(|err| ClientError::Unreachable(err.to_string()))
     }
 
-    fn send(
+    fn send_with_headers(
         &self,
         method: &str,
         path: &str,
+        extra_headers: &[(&str, &str)],
         body: Option<&str>,
         with_content_type: bool,
     ) -> Result<Response, ClientError> {
@@ -159,6 +181,11 @@ impl ControlClient {
         );
         if let Some(token) = &self.token {
             request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        for (name, val) in extra_headers {
+            if !name.contains(['\r', '\n']) && !val.contains(['\r', '\n']) {
+                request.push_str(&format!("{name}: {val}\r\n"));
+            }
         }
         if let Some(text) = body {
             if with_content_type {

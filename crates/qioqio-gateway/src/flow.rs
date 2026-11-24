@@ -145,6 +145,15 @@ pub struct FlowRecord {
     /// Stage 08：请求/连接创建时所属的上游配置 Epoch（上游切换不溯及已有连接）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_epoch: Option<u64>,
+    /// Phase 2：Web 流量轻量 Origin 主机（仅 host，不含路径/查询/凭据）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_host: Option<String>,
+    /// Phase 2：Web 流量轻量 Referer 主机（仅 host，不含路径/查询/凭据）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referer_host: Option<String>,
+    /// Phase 2：轻量客户端 User-Agent 家族（如 chrome / safari / arc / curl）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent_family: Option<String>,
 }
 
 /// 从强身份构造随 `FlowRecord` 传递的稳定键（`"unknown"` 折为空串）。
@@ -208,6 +217,9 @@ impl Default for FlowRecord {
             middleware_trace: Vec::new(),
             upstream_path: None,
             upstream_epoch: None,
+            origin_host: None,
+            referer_host: None,
+            user_agent_family: None,
         }
     }
 }

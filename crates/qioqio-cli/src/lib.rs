@@ -11,7 +11,9 @@
 pub mod ca;
 pub mod client;
 pub mod error;
+pub mod mcp;
 pub mod paths;
+pub mod recover;
 pub mod shim;
 
 pub use error::CliError;

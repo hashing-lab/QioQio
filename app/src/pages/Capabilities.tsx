@@ -69,6 +69,7 @@ export function Capabilities() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
             {sourceChip}
+            <Chip mono>rev v{summary.capabilityRevision}</Chip>
             <span className="hidden text-[11.5px] text-fg-3 lg:inline">{TAB_HINT[tab]}</span>
           </div>
           <Button

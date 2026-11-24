@@ -287,6 +287,7 @@ pub enum AttributionSource {
     CliWrapper,
     NetworkExtension,
     SocketAttribution,
+    SiteAdapter,
     Manual,
     #[default]
     Unknown,
@@ -298,8 +299,19 @@ pub enum AttributionSource {
 pub enum AgentKind {
     App,
     Cli,
+    Web,
     Custom,
     Unknown,
+}
+
+/// Web Agent 协议支持级别（严格区分「已支持注册」与「已具备协议增强能力」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebProtocolCapability {
+    RegistrationOnly,
+    ObservedTrafficOnly,
+    SiteAdapterReadOnly,
+    SiteAdapterEnhanced,
 }
 
 /// canonical Agent（契约 §1.3；`id = "app-" + sha1(stableKey)[:16]`）。
@@ -361,6 +373,27 @@ pub struct Agent {
     /// 该 Agent 访问过的 LLM Endpoint 观测汇总。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_endpoints: Option<Vec<ObservedEndpoint>>,
+    /// Web Agent 规范入口 URL（仅 `kind = web` 时使用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_url: Option<String>,
+    /// Web Agent 关联的真实业务域名及 API Host 集合。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_domains: Option<Vec<String>>,
+    /// Web Agent Favicon URL（仅作图标元数据）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favicon_url: Option<String>,
+    /// 匹配的 Builtin Site Adapter ID（如 `deepseek_web` / `chatgpt_web`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_adapter_id: Option<String>,
+    /// Web Agent 协议能力等级：显式区分模板注册、被动观测与协议增强。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_capability: Option<WebProtocolCapability>,
+    /// 是否显式授权 MITM 与内容增强（注册 Web Agent 默认 false，绝不自动放开全部域名）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mitm_authorized: Option<bool>,
+    /// Capability Center 联动策略（如 `inherit` / `enabled` / `disabled`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_policy: Option<String>,
 }
 
 /// Agent 进程实例（Process Identity 级观测，PID + start_time 共同标识）。
@@ -3523,6 +3556,19 @@ pub enum Appearance {
     Dark,
 }
 
+/// 全局流量运行模式（独立于持久化路由规则，切回 `normal_routing` 后完整恢复用户配置）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlobalTrafficMode {
+    /// 正常执行既有 Agent / Custom / Default 路由规则与能力增强。
+    #[default]
+    NormalRouting,
+    /// 全局 LLM 直通：停止路由改写与能力增强，保持兼容代理转发。
+    LlmPassthrough,
+    /// 全局完全绕过：通过安全透传路径绕过 QioQio 内容处理与 MITM。
+    FullBypass,
+}
+
 /// `GET /api/settings` 响应（契约 §3.11；无 `accessMode`、无单一 `port` 字段）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3550,6 +3596,9 @@ pub struct AppSettings {
     pub concurrency: u32,
     pub telemetry: bool,
     pub https_inspection: bool,
+    /// 全局流量运行模式（立即热生效，不修改 rules.json）。
+    #[serde(default)]
+    pub traffic_mode: GlobalTrafficMode,
     /// 实验性 BabelTele 按 Agent 模式配置（默认空 = 全部关闭）。
     #[serde(default)]
     pub babel_tele_agents: BTreeMap<String, BabelTeleMode>,
@@ -3597,6 +3646,8 @@ pub struct SettingsPatch {
     pub telemetry: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub https_inspection: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_mode: Option<GlobalTrafficMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub babel_tele_agents: Option<BTreeMap<String, BabelTeleMode>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3757,6 +3808,77 @@ pub struct GatewayTestRequestResult {
     pub ok: bool,
     pub ttft_ms: f64,
     pub marker: String,
+}
+
+/// 内置 Agent 模板（CLI / Desktop / 第一批 Web 站点模板）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTemplateRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: AgentKind,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub site_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favicon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_adapter_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_capability: Option<WebProtocolCapability>,
+    pub already_registered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_agent_id: Option<String>,
+}
+
+/// 从已观察流量中聚合出的候选 AI 网站（用于 Add Agent -> 从已观察网站流量选择）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservedSiteCandidate {
+    pub host: String,
+    pub canonical_host: String,
+    pub name: String,
+    pub site_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub site_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favicon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_adapter_id: Option<String>,
+    pub protocol_capability: WebProtocolCapability,
+    pub requests: u64,
+    pub last_seen_at: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browsers: Vec<String>,
+    pub already_registered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_agent_id: Option<String>,
+}
+
+/// `POST /api/agents/inspect-path` 本机 CLI / .app 路径解析与查重结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathInspectResult {
+    pub valid: bool,
+    pub exists: bool,
+    pub kind: AgentKind,
+    pub name: String,
+    pub normalized_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_id: Option<String>,
+    pub already_registered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /* ------------------------------------------------------------------ */
@@ -4343,11 +4465,64 @@ mod tests {
                 requests: 5,
                 last_seen_at: 1_795_000_000_000.0,
             }]),
+            site_url: None,
+            site_domains: None,
+            favicon_url: None,
+            site_adapter_id: None,
+            protocol_capability: None,
+            mitm_authorized: None,
+            capability_policy: None,
         };
         let a_json = serde_json::to_value(&agent).unwrap();
         assert_eq!(a_json["activeProfileId"], "prof-1");
         assert_eq!(a_json["instances"][0]["processStartTime"], 1_795_000_000.0);
         assert_eq!(serde_json::from_value::<Agent>(a_json).unwrap(), agent);
+
+        let web_agent = Agent {
+            id: "app-web123".into(),
+            stable_key: "web:chat.deepseek.com".into(),
+            name: "DeepSeek Web".into(),
+            kind: AgentKind::Web,
+            path: "https://chat.deepseek.com".into(),
+            bundle_id: None,
+            signing_identifier: None,
+            running: false,
+            pids: vec![],
+            ingress_sources: vec![IngressMode::SystemProxy],
+            attribution: Attribution {
+                source: AttributionSource::SiteAdapter,
+                confidence: AttributionConfidence::BestEffort,
+            },
+            pinned: false,
+            hidden_from_dock: false,
+            last_seen_at: None,
+            last_used_at: None,
+            strategy_override: StrategyKind::Inherit,
+            endpoint: Some("chat.deepseek.com".into()),
+            api_path: None,
+            native_models: None,
+            active_profile_id: None,
+            config_source: Some("web_template".into()),
+            config_health: Some("ok".into()),
+            executable_exists: None,
+            install_state: Some("web".into()),
+            access_note: None,
+            instances: None,
+            observed_endpoints: None,
+            site_url: Some("https://chat.deepseek.com".into()),
+            site_domains: Some(vec!["chat.deepseek.com".into(), "api.deepseek.com".into()]),
+            favicon_url: Some("https://chat.deepseek.com/favicon.ico".into()),
+            site_adapter_id: Some("deepseek_web".into()),
+            protocol_capability: Some(WebProtocolCapability::SiteAdapterEnhanced),
+            mitm_authorized: Some(false),
+            capability_policy: Some("inherit".into()),
+        };
+        let w_json = serde_json::to_value(&web_agent).unwrap();
+        assert_eq!(w_json["kind"], "web");
+        assert_eq!(w_json["attribution"]["source"], "site_adapter");
+        assert_eq!(w_json["protocolCapability"], "site_adapter_enhanced");
+        assert_eq!(w_json["mitmAuthorized"], false);
+        assert_eq!(serde_json::from_value::<Agent>(w_json).unwrap(), web_agent);
 
         let profile = AgentProfile {
             id: "prof-1".into(),

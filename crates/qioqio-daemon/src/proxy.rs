@@ -137,6 +137,23 @@ impl TransactionSlot {
         })
     }
 
+    /// 返回活跃事务的 `(journal_path, generation)`，供监督循环在锁外刷新心跳。
+    #[must_use]
+    pub fn active_heartbeat_target(&self) -> Option<(PathBuf, u64)> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let txn = guard.as_ref()?;
+        if !matches!(
+            txn.phase(),
+            Phase::Prepared | Phase::Applied | Phase::Active
+        ) {
+            return None;
+        }
+        Some((txn.journal().path().to_path_buf(), txn.payload().generation))
+    }
+
     /// 存入成功事务。槽已满 → `Some(原事务)`（绝不覆盖仍持有 journal 文件
     /// 锁的对象，调用方决定保留或丢弃）；成功存入 → `None`。
     pub fn store(&self, transaction: SystemProxyTransaction) -> Option<SystemProxyTransaction> {
