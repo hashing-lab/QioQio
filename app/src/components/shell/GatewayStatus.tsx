@@ -69,7 +69,7 @@ export function StatusPills({ compact }: { compact: boolean }) {
   const p = proxyStatus(s);
   const n = networkStatus(s);
   const pillCls =
-    "flex h-[26px] items-center gap-3 rounded-[7px] px-2.5 text-[12px] hover:bg-hover data-popup-open:bg-hover outline-none";
+    "flex h-full cursor-pointer items-center gap-2.5 rounded-[7px] px-2.5 text-[12px] transition-colors hover:bg-zinc-100 data-popup-open:bg-zinc-100 dark:hover:bg-white/[0.06] dark:data-popup-open:bg-white/[0.08] outline-none";
   if (compact)
     return (
       <Pop
@@ -77,7 +77,9 @@ export function StatusPills({ compact }: { compact: boolean }) {
         className="w-[340px]"
         trigger={
           <button
-            className={pillCls}
+            className={cn(
+              "flex h-[30px] cursor-pointer items-center gap-2 rounded-lg border border-zinc-200/90 bg-zinc-50/80 px-2.5 text-[12px] transition-colors hover:bg-zinc-100 data-popup-open:border-zinc-300 data-popup-open:bg-zinc-100 dark:border-white/[0.08] dark:bg-white/[0.03] dark:hover:bg-white/[0.06] dark:data-popup-open:border-white/[0.16] dark:data-popup-open:bg-white/[0.08] outline-none",
+            )}
             aria-label={`状态：Gateway ${g.label}，系统代理 ${p.label}，网络 ${n.label}`}
           >
             <span className="flex items-center gap-1">
@@ -93,7 +95,7 @@ export function StatusPills({ compact }: { compact: boolean }) {
       </Pop>
     );
   return (
-    <div className="flex items-center rounded-[8px] bg-black/[0.035] p-[2px] dark:bg-white/[0.05]">
+    <div className="flex h-[30px] items-center rounded-lg border border-zinc-200/90 bg-zinc-50/80 p-0.5 dark:border-white/[0.08] dark:bg-white/[0.03]">
       {(
         [
           ["gateway", "Gateway", g],

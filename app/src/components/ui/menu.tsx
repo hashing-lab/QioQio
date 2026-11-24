@@ -36,9 +36,9 @@ export type MenuEntry =
   | { type: "sub"; label: React.ReactNode; icon?: React.ReactNode; entries: MenuEntry[] };
 
 export const popupCls =
-  "shadow-pop min-w-[220px] origin-[var(--transform-origin)] rounded-[9px] bg-raised/92 p-[5px] text-[13px] text-fg outline-none backdrop-blur-xl transition-[opacity,scale] duration-100 data-ending-style:opacity-0 data-starting-style:scale-[0.98] data-starting-style:opacity-0";
+  "min-w-[220px] origin-[var(--transform-origin)] rounded-xl border border-zinc-200/95 bg-white/98 p-1.5 text-[12.5px] text-fg shadow-[0_14px_36px_-10px_rgba(0,0,0,0.16),0_3px_10px_-3px_rgba(0,0,0,0.06)] outline-none backdrop-blur-md transition-[opacity,scale] duration-100 data-ending-style:opacity-0 data-starting-style:scale-[0.98] data-starting-style:opacity-0 dark:border-white/[0.11] dark:bg-[#181C23]/98 dark:shadow-[0_18px_46px_-10px_rgba(0,0,0,0.65)]";
 const itemCls =
-  "flex h-[24px] cursor-default items-center gap-2 rounded-[5px] pr-2.5 pl-2 outline-none select-none data-disabled:opacity-40 data-highlighted:bg-accent data-highlighted:text-white data-popup-open:bg-black/[0.06] dark:data-popup-open:bg-white/10";
+  "flex h-7 cursor-pointer items-center gap-2 rounded-lg pr-2.5 pl-2 text-[12px] text-zinc-700 transition-colors duration-120 outline-none select-none data-disabled:cursor-not-allowed data-disabled:opacity-40 data-highlighted:bg-zinc-100/95 data-highlighted:text-zinc-950 data-popup-open:bg-zinc-100/90 dark:text-zinc-300 dark:data-highlighted:bg-white/[0.07] dark:data-highlighted:text-white dark:data-popup-open:bg-white/[0.07]";
 
 type Kit = typeof Menu | typeof ContextMenu;
 
@@ -60,7 +60,11 @@ function Entries({ kit: K, entries }: { kit: Kit; entries: MenuEntry[] }) {
               key={i}
               disabled={e.disabled}
               onClick={e.onSelect}
-              className={cn(itemCls, e.danger && "text-err data-highlighted:bg-err")}
+              className={cn(
+                itemCls,
+                e.danger &&
+                  "text-red-600 data-highlighted:bg-red-500/10 data-highlighted:text-red-600 dark:text-red-400 dark:data-highlighted:text-red-400",
+              )}
             >
               <span className="flex w-4 justify-center opacity-80 [&_svg]:size-[14px]">
                 {e.icon}

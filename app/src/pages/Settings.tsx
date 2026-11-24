@@ -470,7 +470,7 @@ export function Settings() {
               />
               <Button
                 size="sm"
-                className="text-err"
+                variant="danger"
                 disabled={offline}
                 onClick={() => {
                   if (window.confirm("停止 qioqio-daemon 后台服务？停止前将自动恢复已接管的系统代理。")) {
@@ -652,8 +652,7 @@ function StorageQuotaItem({
           </Button>
           <Button
             size="xs"
-            variant="ghost"
-            className="text-err"
+            variant="danger"
             disabled={!connected || busy || totalBytes === 0}
             onClick={() => void clearAll()}
           >

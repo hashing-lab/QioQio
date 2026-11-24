@@ -89,7 +89,7 @@ export function SearchInput({
         placeholder={placeholder}
         aria-label={ariaLabel ?? placeholder}
         className={cn(
-          "h-7.5 w-full rounded-lg border border-line-strong bg-raised text-[12px] text-fg placeholder:text-fg-3 focus:border-accent focus:outline-none",
+          "h-[30px] w-full rounded-lg border border-zinc-200/95 bg-white text-[12px] text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition-colors duration-150 outline-none placeholder:text-zinc-400 hover:border-zinc-300 focus:border-zinc-400 focus:ring-2 focus:ring-zinc-900/[0.06] dark:border-white/[0.09] dark:bg-[#101216] dark:text-zinc-100 dark:shadow-none dark:hover:border-white/[0.16] dark:focus:border-white/[0.22] dark:focus:ring-white/[0.08]",
           value ? "pr-7 pl-8" : "pr-2.5 pl-8",
         )}
       />
@@ -98,7 +98,7 @@ export function SearchInput({
           type="button"
           onClick={() => onChange("")}
           aria-label="清除搜索"
-          className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-fg-3 hover:text-fg"
+          className="absolute top-1/2 right-1.5 -translate-y-1/2 cursor-pointer rounded p-0.5 text-fg-3 hover:bg-zinc-100 hover:text-fg dark:hover:bg-white/[0.08]"
         >
           <X className="size-3" />
         </button>
@@ -200,7 +200,7 @@ export function SegmentedControl<T extends string>({
       role="tablist"
       aria-label={ariaLabel}
       className={cn(
-        "inline-flex flex-wrap items-center gap-0.5 rounded-[9px] bg-black/[0.05] p-[3px] dark:bg-white/[0.06]",
+        "inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-zinc-300/60 bg-zinc-200/70 p-0.5 dark:border-white/[0.06] dark:bg-[#1B1E24]",
         className,
       )}
     >
@@ -214,10 +214,10 @@ export function SegmentedControl<T extends string>({
             aria-selected={active}
             onClick={() => onChange(opt.value)}
             className={cn(
-              "inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] font-medium whitespace-nowrap transition-all duration-150",
+              "inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors duration-150",
               active
-                ? "bg-raised text-fg shadow-[0_1px_2px_rgba(15,23,42,0.08)] dark:bg-white/[0.11]"
-                : "text-fg-2 hover:text-fg",
+                ? "bg-white text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,0.06)] dark:bg-[#272B33] dark:text-zinc-100 dark:shadow-none"
+                : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200",
             )}
           >
             <span>{opt.label}</span>
@@ -226,8 +226,8 @@ export function SegmentedControl<T extends string>({
                 className={cn(
                   "rounded-full px-1.5 py-[1px] font-mono text-[10.5px] tabular",
                   active
-                    ? "bg-black/[0.06] text-fg dark:bg-white/[0.12]"
-                    : "bg-black/[0.04] text-fg-3 dark:bg-white/[0.06]",
+                    ? "bg-zinc-900/[0.06] text-zinc-800 dark:bg-white/[0.12] dark:text-zinc-100"
+                    : "bg-zinc-900/[0.045] text-zinc-500 dark:bg-white/[0.06] dark:text-zinc-400",
                 )}
               >
                 {opt.count}

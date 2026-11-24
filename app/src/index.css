@@ -117,8 +117,11 @@
   ::selection {
     background: var(--qq-accent-soft);
   }
-  button {
-    cursor: default;
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
   }
   :focus-visible {
     outline: 2px solid color-mix(in srgb, var(--qq-accent) 70%, transparent);

@@ -71,24 +71,24 @@ export function Toolbar({
         >
           <Button
             variant="ghost"
-            size="md"
+            size="sm"
             icon
             onClick={() => s.setPalette(true)}
             aria-label="快速跳转"
           >
-            <Search className="size-4" />
+            <Search className="size-3.5" />
           </Button>
         </Tip>
         <Tip content={dark ? "切换到浅色" : "切换到深色"} side="bottom">
           <Button
             variant="ghost"
-            size="md"
+            size="sm"
             icon
             onClick={() => s.updateSettings({ appearance: dark ? "light" : "dark" })}
             aria-label="切换外观"
           >
             <span key={dark ? "dark" : "light"} className="qio-anim-check inline-flex">
-              {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
+              {dark ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
             </span>
           </Button>
         </Tip>
@@ -102,13 +102,17 @@ export function Toolbar({
         >
           <Button
             variant="ghost"
-            size="md"
+            size="sm"
             icon
-            className={s.page === "settings" ? "bg-hover text-fg" : undefined}
+            className={
+              s.page === "settings"
+                ? "bg-zinc-100 text-zinc-950 dark:bg-white/[0.08] dark:text-white"
+                : undefined
+            }
             onClick={() => s.setPage("settings")}
             aria-label="偏好设置"
           >
-            <Settings className="size-4" />
+            <Settings className="size-3.5" />
           </Button>
         </Tip>
       </div>
