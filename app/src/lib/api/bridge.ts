@@ -133,11 +133,51 @@ export async function setTrayVisibleFromHost(visible: boolean): Promise<void> {
   }
 }
 
+export type TrayMode = "active" | "sleeping" | "alert" | "connecting";
+
+export function isMenubarWindow(): boolean {
+  if (typeof window === "undefined") return false;
+  return new URLSearchParams(window.location.search).get("window") === "menubar";
+}
+
 export async function updateTrayTooltipFromHost(tooltip: string): Promise<void> {
   if (!hasTauriRuntime()) return;
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     await invoke("update_tray_tooltip", { tooltip });
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function syncTrayStateFromHost(
+  mode: TrayMode,
+  reduceMotion: boolean,
+): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("tray_sync_state", { mode, reduceMotion });
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function notifyTrayTrafficFromHost(): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("tray_notify_traffic");
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function notifyTrayEventFromHost(kind: string): Promise<void> {
+  if (!hasTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("tray_notify_event", { kind });
   } catch {
     /* ignore */
   }

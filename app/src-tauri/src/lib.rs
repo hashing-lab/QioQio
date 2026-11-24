@@ -13,7 +13,8 @@
 //!
 //! 原生桥接暴露：`app_info`、`refresh_bridge`、`close_behavior`、`hide_main_window`、
 //! `show_main_window`、`hide_menubar_popover`、`resize_menubar_popover`、
-//! `set_tray_visible`、`update_tray_tooltip`、`quit_app`。`quit_app` 仅退出 UI 进程。
+//! `set_tray_visible`、`update_tray_tooltip`、`tray_sync_state`、
+//! `tray_notify_traffic`、`tray_notify_event`、`quit_app`。`quit_app` 仅退出 UI 进程。
 //!
 //! Control API 认证桥（00-port-map.md §4 方案 2 / KNOWN-LIMITATIONS #26）：
 //! 宿主进程读取 0600 的 capability token（`state/control-api-token`）与
@@ -23,6 +24,9 @@
 //! 无竞态。token 文件缺失/不可读时注入空 token——daemon 按 §4 只放行
 //! GET /api/health，UI 显示真实离线态（无假绿灯）。
 
+pub mod tray_animator;
+
+use crate::tray_animator::{TrayAnimator, TrayMode};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,7 +53,7 @@ pub const MENUBAR_POPOVER_WIDTH: f64 = 324.0;
 pub const MENUBAR_POPOVER_DEFAULT_HEIGHT: f64 = 276.0;
 pub const MENUBAR_BLUR_DEBOUNCE_MS: u64 = 220;
 
-const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/tray-template.png");
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/tray/idle.png");
 static LAST_MENUBAR_BLUR_MS: AtomicU64 = AtomicU64::new(0);
 
 /// 解析 QioQio 数据根目录（与 `crates/qioqio-daemon/src/paths.rs::Paths::resolve` 严格一致）：
@@ -596,6 +600,9 @@ fn set_tray_visible(app: tauri::AppHandle, visible: bool) -> Result<(), String> 
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         tray.set_visible(visible).map_err(|e| e.to_string())?;
     }
+    if let Some(animator) = app.try_state::<TrayAnimator>() {
+        animator.set_visible(visible);
+    }
     Ok(())
 }
 
@@ -605,6 +612,25 @@ fn update_tray_tooltip(app: tauri::AppHandle, tooltip: String) -> Result<(), Str
         tray.set_tooltip(Some(tooltip)).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[tauri::command]
+fn tray_sync_state(
+    animator: tauri::State<'_, TrayAnimator>,
+    mode: TrayMode,
+    reduce_motion: bool,
+) {
+    animator.sync_state(mode, reduce_motion);
+}
+
+#[tauri::command]
+fn tray_notify_traffic(animator: tauri::State<'_, TrayAnimator>) {
+    animator.notify_traffic();
+}
+
+#[tauri::command]
+fn tray_notify_event(animator: tauri::State<'_, TrayAnimator>, kind: String) {
+    animator.notify_event(kind);
 }
 
 /// 退出 UI 进程。daemon 由 launchd 继续托管，绝不经此停止 daemon；
@@ -628,6 +654,9 @@ pub fn run() {
             resize_menubar_popover,
             set_tray_visible,
             update_tray_tooltip,
+            tray_sync_state,
+            tray_notify_traffic,
+            tray_notify_event,
             quit_app
         ])
         .setup(|app| {
@@ -714,14 +743,21 @@ pub fn run() {
                         ..
                     } = event
                     {
+                        if let Some(animator) = tray.app_handle().try_state::<TrayAnimator>() {
+                            animator.on_tray_click();
+                        }
                         toggle_menubar_popover(tray.app_handle(), rect);
                     }
                 })
                 .build(app)?;
 
-            if !load_menubar_icon_enabled() {
+            let tray_visible = load_menubar_icon_enabled();
+            if !tray_visible {
                 let _ = tray.set_visible(false);
             }
+            let animator = TrayAnimator::start(app.handle().clone(), TRAY_ID, tray_visible)
+                .map_err(std::io::Error::other)?;
+            app.manage(animator);
 
             spawn_gui_automation_loop(app.handle().clone());
             Ok(())
@@ -953,8 +989,8 @@ mod tests {
     #[test]
     fn tray_template_png_decodes_cleanly() {
         let img = tauri::image::Image::from_bytes(TRAY_ICON_PNG).expect("valid tray template png");
-        assert_eq!(img.width(), 88);
-        assert_eq!(img.height(), 88);
+        assert_eq!(img.width(), 36);
+        assert_eq!(img.height(), 36);
     }
 
     #[test]

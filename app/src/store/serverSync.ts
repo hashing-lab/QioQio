@@ -12,6 +12,9 @@ import { ApiError, api } from "@/lib/api/client";
 import {
   controlOrigin,
   fetchAppInfoFromHost,
+  isMenubarWindow,
+  notifyTrayEventFromHost,
+  notifyTrayTrafficFromHost,
   refreshBridgeFromHost,
 } from "@/lib/api/bridge";
 import {
@@ -369,10 +372,13 @@ export function reconnectRuntime(): void {
 /* ------------------------------------------------------------------ */
 
 const BATCH_MS = 250;
+const TRAY_TRAFFIC_THROTTLE_MS = 1_500;
 
 export function connectRuntime(): () => void {
   const pending = new Map<string, () => Promise<unknown>>();
   let timer: number | undefined;
+  let lastTrayTrafficAt = 0;
+  const emitTraySignals = isMenubarWindow();
   const schedule = (topic: string, run: () => Promise<unknown>) => {
     pending.set(topic, run);
     if (timer !== undefined) return;
@@ -386,6 +392,25 @@ export function connectRuntime(): () => void {
 
   const handle = (ev: RuntimeEvent) => {
     const s = useQio.getState();
+    if (emitTraySignals) {
+      if (ev.type === "request.started" || ev.type === "request.completed") {
+        const now = Date.now();
+        if (now - lastTrayTrafficAt >= TRAY_TRAFFIC_THROTTLE_MS) {
+          lastTrayTrafficAt = now;
+          void notifyTrayTrafficFromHost();
+        }
+      } else if (
+        ev.type === "agent.seen" ||
+        ev.type === "launch.updated" ||
+        ev.type === "rules.updated" ||
+        ev.type === "routing.updated" ||
+        ev.type === "endpoints.updated" ||
+        ev.type === "capabilities.updated" ||
+        ev.type === "ingress.updated"
+      ) {
+        void notifyTrayEventFromHost(ev.type);
+      }
+    }
     switch (ev.type) {
       case "request.started":
       case "request.completed":

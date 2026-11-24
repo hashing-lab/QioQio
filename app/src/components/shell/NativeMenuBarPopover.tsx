@@ -17,6 +17,7 @@ import { SegmentedControl } from "@/components/ui/Primitives";
 import {
   defaultActionForTrafficPolicy,
   deriveMenuBarSnapshot,
+  deriveTrayMode,
   type GlobalTrafficPolicy,
   type MenuBarTone,
 } from "@/core/menuBarState";
@@ -26,6 +27,7 @@ import {
   refreshBridgeFromHost,
   resizeMenubarPopoverFromHost,
   showMainWindowFromHost,
+  syncTrayStateFromHost,
   updateTrayTooltipFromHost,
 } from "@/lib/api/bridge";
 import { DEMO_MODE } from "@/lib/demo/demoMode";
@@ -48,6 +50,20 @@ function usePopoverDarkMode() {
     document.documentElement.classList.toggle("dark", dark);
   }, [dark]);
   return dark;
+}
+
+function useReduceMotionPreference(): boolean {
+  const [reduceMotion, setReduceMotion] = React.useState(
+    () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false,
+  );
+  React.useEffect(() => {
+    const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    if (!mq) return;
+    const onChange = () => setReduceMotion(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return reduceMotion;
 }
 
 function toneDot(tone: MenuBarTone): string {
@@ -76,11 +92,13 @@ function toneText(tone: MenuBarTone): string {
 
 export function NativeMenuBarApp() {
   usePopoverDarkMode();
+  const reduceMotion = useReduceMotionPreference();
 
   const connection = useQio((s) => s.connection);
   const gateway = useQio((s) => s.gateway);
   const proxy = useQio((s) => s.proxy);
   const runtime = useQio((s) => s.runtime);
+  const ingress = useQio((s) => s.ingress);
   const providers = useQio((s) => s.providers);
   const agents = useQio((s) => s.agents);
   const rules = useQio((s) => s.rules);
@@ -143,9 +161,28 @@ export function NativeMenuBarApp() {
     [connection, gateway, proxy, runtime, providers, agents, rules],
   );
 
+  const trayMode = React.useMemo(
+    () =>
+      deriveTrayMode({
+        connection,
+        gateway,
+        proxy,
+        runtime,
+        rules,
+        ingress,
+        agents,
+        reconnecting,
+      }),
+    [connection, gateway, proxy, runtime, rules, ingress, agents, reconnecting],
+  );
+
   React.useEffect(() => {
     void updateTrayTooltipFromHost(snapshot.tooltip);
   }, [snapshot.tooltip]);
+
+  React.useEffect(() => {
+    void syncTrayStateFromHost(trayMode, reduceMotion);
+  }, [trayMode, reduceMotion]);
 
   React.useEffect(() => {
     const el = rootRef.current;

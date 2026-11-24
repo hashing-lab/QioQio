@@ -1,6 +1,8 @@
 import type { Agent, GatewayHookSpec, Model, Provider, Rule, RuleAction } from "@/data/types";
-import type { RuntimeStatus } from "@/lib/api/schema";
+import type { IngressState, RuntimeStatus } from "@/lib/api/schema";
 import type { ConnectionState } from "@/store/useQio";
+
+export type TrayAnimationMode = "active" | "sleeping" | "alert" | "connecting";
 
 export type GlobalTrafficPolicy = "normal_routing" | "llm_passthrough" | "full_bypass";
 
@@ -44,6 +46,73 @@ export interface MenuBarDerivationInput {
   rules: Rule[];
   models?: Model[];
   hooks?: GatewayHookSpec[];
+}
+
+export interface TrayModeDerivationInput {
+  connection: ConnectionState;
+  gateway: { status: "running" | "starting" | "unresponsive" | "stopped"; step?: string };
+  proxy: { status: "active" | "inactive" | "conflict" | "temp-restored"; backupAt?: number };
+  runtime: RuntimeStatus | null;
+  rules: Pick<Rule, "origin" | "action">[];
+  ingress?: IngressState[];
+  agents: Agent[];
+  reconnecting?: boolean;
+}
+
+/**
+ * 推导原生菜单栏托盘动画主状态（connecting > alert > sleeping > active）：
+ * - 连接中（Connecting）：初始化代理、正在重连或临时恢复系统中；
+ * - 警觉（Alert）：Daemon 离线、Gateway/Frontend/MITM 不可用、代理冲突/被外部篡改、上游或外网不可达
+ *   （普通 HTTP 404/500 或单个供应商超时不触发 Alert，避免误报）；
+ * - 休眠（Sleeping）：Gateway 停止、全绕过策略、或全部接管/接入入口均已停用的待机态；
+ * - 活跃（Active）：捕获/接管服务正常待命中（即使当前 0 流量也保持睁眼与自然眨眼）。
+ */
+export function deriveTrayMode(input: TrayModeDerivationInput): TrayAnimationMode {
+  const { connection, gateway, proxy, runtime, rules, ingress, agents, reconnecting } = input;
+
+  if (
+    reconnecting ||
+    connection === "connecting" ||
+    connection === "reconnecting" ||
+    gateway.status === "starting" ||
+    proxy.status === "temp-restored" ||
+    runtime?.phase === "applied"
+  ) {
+    return "connecting";
+  }
+
+  if (
+    connection === "offline" ||
+    gateway.status === "unresponsive" ||
+    runtime?.gateway.state === "down" ||
+    runtime?.frontend.state === "down" ||
+    runtime?.mitm.state === "down" ||
+    proxy.status === "conflict" ||
+    Boolean(runtime?.systemProxy.externalChange) ||
+    runtime?.phase === "external_change" ||
+    runtime?.phase === "failed" ||
+    runtime?.upstream.state === "down" ||
+    runtime?.internet.state === "down"
+  ) {
+    return "alert";
+  }
+
+  const trafficPolicy = trafficPolicyFromDefaultRule(rules);
+  const proxyTakenOver = proxy.status === "active";
+  const hasActiveIngress =
+    (ingress ?? []).some((i) => i.active || i.enabled) || agents.some((a) => a.running);
+
+  if (
+    gateway.status === "stopped" ||
+    runtime?.phase === "stopped" ||
+    runtime?.phase === "stopping" ||
+    trafficPolicy === "full_bypass" ||
+    (!proxyTakenOver && !hasActiveIngress)
+  ) {
+    return "sleeping";
+  }
+
+  return "active";
 }
 
 export function trafficPolicyFromDefaultRule(rules: Pick<Rule, "origin" | "action">[]): GlobalTrafficPolicy {
