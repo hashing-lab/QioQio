@@ -6,7 +6,7 @@
  * 后端是唯一事实来源：本 client 不做任何本地推断，不缓存权威状态。
  */
 
-import { buildRequest, getBridge } from "./bridge";
+import { buildRequest, getBridge, refreshBridgeFromHost } from "./bridge";
 import {
   CONTRACT_VERSION,
   type AgentProfile,
@@ -123,11 +123,15 @@ export async function apiRequest<T = unknown>(path: string, opts: RequestOptions
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   let lastError: ApiError | undefined;
+  let bridgeRefreshedOn401 = false;
   for (let attempt = 0; attempt <= maxRetry; attempt++) {
-    const timeout = new AbortController();
-    const timer = setTimeout(() => timeout.abort(), timeoutMs);
     const composite = new AbortController();
+    const timer = setTimeout(() => composite.abort(), timeoutMs);
     const onOuterAbort = () => composite.abort();
+    if (opts.signal?.aborted) {
+      clearTimeout(timer);
+      throw new ApiError("aborted", "请求已取消");
+    }
     opts.signal?.addEventListener("abort", onOuterAbort, { once: true });
     try {
       const { url, init } = buildRequest(buildUrl(path, opts.query), {
@@ -142,6 +146,13 @@ export async function apiRequest<T = unknown>(path: string, opts: RequestOptions
         : await fetch(url, init);
 
       if (!res.ok) {
+        if (res.status === 401 && !bridgeRefreshedOn401) {
+          bridgeRefreshedOn401 = true;
+          if (await refreshBridgeFromHost()) {
+            attempt--;
+            continue;
+          }
+        }
         let errBody: ApiErrorBody = {};
         try {
           errBody = (await res.json()) as ApiErrorBody;
@@ -251,8 +262,12 @@ export const api = {
     return payload.backup ?? null;
   },
 
-  resolveConflict: (action: ConflictAction) =>
-    apiRequest<{ ok: boolean }>("/api/proxy/conflict/resolve", { method: "POST", body: { action }, timeoutMs: 30_000 }),
+  resolveConflict: (action: ConflictAction, confirm?: boolean) =>
+    apiRequest<{ ok: boolean }>("/api/proxy/conflict/resolve", {
+      method: "POST",
+      body: confirm === undefined ? { action } : { action, confirm },
+      timeoutMs: 30_000,
+    }),
 
   /* §3.3 Agent / 发现 / 应用 */
 
@@ -338,12 +353,9 @@ export const api = {
 
   createBypassRule: (rule: BypassRule) => apiRequest<BypassRule>("/api/bypass", { method: "POST", body: rule }),
 
-  /** 后端未实现（bypass id 目前为内容派生、不持久化）：调用返回 409 not_implemented。
-   *  保留以对齐契约 §3.6，等待稳定 id 存储后接入（KNOWN-LIMITATIONS）。 */
   patchBypass: (id: string, patch: Partial<BypassRule>) =>
     apiRequest<BypassRule>(`/api/bypass/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
 
-  /** 同 patchBypass：后端未实现，调用返回 409 not_implemented。 */
   deleteBypass: (id: string) =>
     apiRequest<unknown>(`/api/bypass/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
@@ -790,8 +802,14 @@ export const api = {
   onboardingProvider: (body: { provider: Provider; key?: string }) =>
     apiRequest<Provider>("/api/onboarding/provider", { method: "POST", body, timeoutMs: 30_000 }),
 
-  gatewayTestRequest: (model?: string) =>
-    apiRequest<GatewayTestRequestResult>("/api/gateway/test-request", { method: "POST", body: { model }, timeoutMs: 60_000 }),
+  gatewayTestRequest: (
+    opts?: string | { model?: string; providerId?: string; dryRun?: boolean },
+  ) =>
+    apiRequest<GatewayTestRequestResult>("/api/gateway/test-request", {
+      method: "POST",
+      body: typeof opts === "string" ? { model: opts } : (opts ?? {}),
+      timeoutMs: 60_000,
+    }),
 
   /* 实验性 BabelTele 上下文优化（默认 Off） */
 

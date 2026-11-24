@@ -9,7 +9,7 @@
  * 只分发「真实可观测」事件；不区分事件真伪的责任在 daemon（前端不伪造事件）。
  */
 
-import { eventStreamFactory, controlOrigin } from "./bridge";
+import { eventStreamFactory, controlOrigin, refreshBridgeFromHost } from "./bridge";
 import type { RuntimeEvent } from "./schema";
 
 export type EventChannelState = "idle" | "connecting" | "open" | "reconnecting" | "offline";
@@ -34,6 +34,7 @@ export class RuntimeEventChannel {
   private attempt = 0;
   private reconnectTimer?: number;
   private watchdogTimer?: number;
+  private watchdogTimedOut = false;
 
   constructor(opts: RuntimeEventChannelOptions) {
     this.opts = opts;
@@ -67,6 +68,18 @@ export class RuntimeEventChannel {
     this.setState("idle");
   }
 
+  reconnectNow() {
+    if (this.stopped) {
+      this.start();
+      return;
+    }
+    this.attempt = 0;
+    if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
+    if (this.watchdogTimer) window.clearTimeout(this.watchdogTimer);
+    this.abort.abort();
+    void this.loop();
+  }
+
   private scheduleReconnect() {
     if (this.stopped) return;
     const base = Math.min(RECONNECT_MAX_MS, 1000 * 2 ** this.attempt);
@@ -79,8 +92,11 @@ export class RuntimeEventChannel {
   private async loop(): Promise<void> {
     if (this.stopped) return;
     this.abort = new AbortController();
+    this.watchdogTimedOut = false;
     const signal = this.abort.signal;
     this.setState("connecting");
+    await refreshBridgeFromHost();
+    if (this.stopped || signal.aborted) return;
     const read = eventStreamFactory();
     const url = `${controlOrigin()}/api/events${this.opts.types?.length ? `?types=${this.opts.types.map(encodeURIComponent).join(",")}` : ""}`;
     try {
@@ -91,7 +107,8 @@ export class RuntimeEventChannel {
       // pump 正常返回 = 服务端关闭流 → 重连。
       this.scheduleReconnect();
     } catch (e) {
-      if (this.stopped || signal.aborted) return;
+      if (this.stopped) return;
+      if (signal.aborted && !this.watchdogTimedOut) return;
       if (e instanceof DOMException && e.name === "AbortError") {
         this.scheduleReconnect();
         return;
@@ -109,6 +126,7 @@ export class RuntimeEventChannel {
       if (this.watchdogTimer) window.clearTimeout(this.watchdogTimer);
       this.watchdogTimer = window.setTimeout(() => {
         // 心跳超时：断流重连（否则半开连接会永远挂着假在线）。
+        this.watchdogTimedOut = true;
         this.abort.abort();
       }, HEARTBEAT_TIMEOUT_MS);
     };

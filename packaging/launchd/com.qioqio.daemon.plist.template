@@ -25,11 +25,10 @@
     ServeOptions::takeover 默认 false；--takeover 属显式动作且本阶段如实
     记录 takeover_not_implemented 后仍 services_only）。launchd 侧永不
     自动接管系统代理；接管只能是 UI 内用户显式动作；
-  - 不再设置 PYTHONPATH/PYTHONUNBUFFERED/AGENT_ROUTER_* 环境变量：
-    Rust daemon 无解释器，路径只走默认解析
-    （QIOQIO_HOME > QIOQIO_APP_SUPPORT > ~/Library/Application Support/QioQio，
-     crates/qioqio-daemon/src/paths.rs Paths::resolve），
-    与桌面壳 token/端口读取路径天然一致，避免环境变量漂移；
+  - 显式设置最小可靠 PATH 与 QIOQIO_HOME：
+    macOS launchd 默认仅提供 /usr/bin:/bin:/usr/sbin:/sbin，缺少 Homebrew
+    与用户命令行前缀；同时固定 QIOQIO_HOME=@QIOQIO_APP_DIR@ 保证与桌面壳
+    token/端口/数据路径完全一致（仍不传 PYTHONPATH 或任何密钥）；
   - 本 plist 不含任何 token/密钥/秘密（token 由 daemon 启动生成、0600 落盘于
     <QIOQIO_APP_DIR>/runtime/router/state/control-api-token）；
   - 所有路径都在用户目录内，gui 域加载，无需 root。
@@ -52,6 +51,14 @@
 
     <key>WorkingDirectory</key>
     <string>@QIOQIO_APP_DIR@</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>QIOQIO_HOME</key>
+        <string>@QIOQIO_APP_DIR@</string>
+    </dict>
 
     <key>RunAtLoad</key>
     <true/>

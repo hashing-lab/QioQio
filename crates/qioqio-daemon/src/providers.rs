@@ -311,7 +311,7 @@ pub fn create_provider(
     let mut reg = plane
         .providers()
         .map(|p| (*p).clone())
-        .unwrap_or_else(ProviderRegistry::with_defaults);
+        .unwrap_or_else(ProviderRegistry::empty);
     if reg.get(&meta.id).is_some() {
         return Err(format!("provider '{}' already exists", meta.id));
     }
@@ -335,7 +335,7 @@ pub fn patch_provider(
     let mut reg = plane
         .providers()
         .map(|p| (*p).clone())
-        .unwrap_or_else(ProviderRegistry::with_defaults);
+        .unwrap_or_else(ProviderRegistry::empty);
     let Some(updated) = reg.patch_in_place(provider_id, |meta| {
         if let Some(ref name) = patch.name
             && !name.trim().is_empty()
@@ -389,7 +389,7 @@ pub fn delete_provider(
     let mut reg = plane
         .providers()
         .map(|p| (*p).clone())
-        .unwrap_or_else(ProviderRegistry::with_defaults);
+        .unwrap_or_else(ProviderRegistry::empty);
     if reg.get(provider_id).is_none() {
         return Err(ProviderDeleteError::NotFound);
     }
@@ -470,7 +470,7 @@ pub async fn probe_provider(
     let mut reg = plane
         .providers()
         .map(|p| (*p).clone())
-        .unwrap_or_else(ProviderRegistry::with_defaults);
+        .unwrap_or_else(ProviderRegistry::empty);
     let Some(meta) = reg.get(provider_id).cloned() else {
         return Err(format!("provider '{provider_id}' not found"));
     };

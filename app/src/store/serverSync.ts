@@ -7,7 +7,13 @@
  * - `pausedAt` 时暂停 requests 刷新（页面「暂停实时」语义）。
  */
 
+import { evaluateDaemonCompatibility } from "@/core/versionCompat";
 import { ApiError, api } from "@/lib/api/client";
+import {
+  controlOrigin,
+  fetchAppInfoFromHost,
+  refreshBridgeFromHost,
+} from "@/lib/api/bridge";
 import {
   bypassToHostEntries,
   diagFromCanonical,
@@ -56,13 +62,39 @@ async function swallow(label: string, fn: () => Promise<void>): Promise<boolean>
   }
 }
 
-export function refreshStatus(): Promise<boolean> {
-  return swallow("status", async () => {
+export async function refreshStatus(): Promise<boolean> {
+  const prev = useQio.getState();
+  const [hostInfo, healthRes] = await Promise.all([
+    fetchAppInfoFromHost().catch(() => null),
+    api.health().catch((e) => e),
+  ]);
+  const appBuildInfo = hostInfo
+    ? {
+        ...prev.appBuildInfo,
+        name: hostInfo.name,
+        version: hostInfo.version,
+        gitSha: hostInfo.gitSha,
+        buildId: hostInfo.buildId,
+        buildProfile: hostInfo.buildProfile,
+        expectedApiRevision: hostInfo.apiRevision,
+        controlPort: hostInfo.controlPort,
+        hasToken: hostInfo.hasToken,
+        appHomeDir: hostInfo.appHomeDir,
+      }
+    : prev.appBuildInfo;
+  const daemonHealth =
+    healthRes && !(healthRes instanceof Error) ? healthRes : prev.daemonHealth;
+  const healthContractErr =
+    healthRes instanceof ApiError && healthRes.kind === "contract"
+      ? healthRes.userMessage
+      : null;
+
+  try {
     const rt = await api.status();
-    const prev = useQio.getState();
-    let current: ProxySnapshot | null = prev.proxyCurrentSnapshot;
-    let backup: ProxySnapshot | null = prev.proxyBackupSnapshot;
-    // current/backup 是可选增强：MVP 可能没有这两个端点，失败不阻塞状态。
+    const curState = useQio.getState();
+    let current: ProxySnapshot | null = curState.proxyCurrentSnapshot;
+    let backup: ProxySnapshot | null = curState.proxyBackupSnapshot;
+    // current/backup 是可选增强：失败不阻塞状态。
     await swallow("proxy/current", async () => {
       current = await api.proxyCurrent();
     });
@@ -71,21 +103,63 @@ export function refreshStatus(): Promise<boolean> {
       if (backup) {
         useQio.setState({
           proxyBackupSnapshot: backup,
-          proxyBackupAt: Date.parse(backup.capturedAt) || prev.proxyBackupAt,
+          proxyBackupAt: Date.parse(backup.capturedAt) || curState.proxyBackupAt,
         });
       }
     });
-    useQio.setState({
+    const compat = evaluateDaemonCompatibility({
+      app: appBuildInfo,
+      health: daemonHealth,
       runtime: rt,
-      gateway: gatewayFromRuntime(rt, prev.gatewayRunningAt),
-      proxy: proxyFromRuntime(rt, proxyRows(current), proxyRows(backup), prev.proxyBackupAt),
+      controlOrigin: controlOrigin(),
+      authRejected: false,
+      contractError: healthContractErr,
+    });
+    useQio.setState((s) => ({
+      runtime: rt,
+      daemonHealth,
+      appBuildInfo,
+      daemonCompatibility: compat,
+      gateway: gatewayFromRuntime(rt, s.gatewayRunningAt),
+      proxy: proxyFromRuntime(rt, proxyRows(current), proxyRows(backup), s.proxyBackupAt),
       proxyCurrentSnapshot: current,
       proxyBackupSnapshot: backup,
-    });
-    if (rt.gateway.state === "ok" && prev.gatewayRunningAt === 0) {
+      apiCapabilities:
+        s.apiCapabilities["status"] === "ok"
+          ? s.apiCapabilities
+          : { ...s.apiCapabilities, status: "ok" },
+    }));
+    if (rt.gateway.state === "ok" && curState.gatewayRunningAt === 0) {
       useQio.setState({ gatewayRunningAt: Date.now() });
     }
-  });
+    return true;
+  } catch (e) {
+    if (e instanceof ApiError && e.kind === "aborted") return true;
+    const capState = e instanceof ApiError && e.status === 501 ? "not_implemented" : "error";
+    const authRejected = e instanceof ApiError && e.status === 401;
+    const contractError =
+      e instanceof ApiError && e.kind === "contract" ? e.userMessage : healthContractErr;
+    const clearHealth = !(healthRes instanceof Error) ? healthRes : null;
+    const compat = evaluateDaemonCompatibility({
+      app: appBuildInfo,
+      health: clearHealth,
+      runtime: null,
+      controlOrigin: controlOrigin(),
+      authRejected,
+      contractError,
+    });
+    useQio.setState((s) => ({
+      daemonHealth: clearHealth,
+      appBuildInfo,
+      daemonCompatibility: compat,
+      apiCapabilities:
+        s.apiCapabilities["status"] === capState
+          ? s.apiCapabilities
+          : { ...s.apiCapabilities, status: capState },
+    }));
+    console.warn("[qioqio] refresh status failed:", e);
+    return false;
+  }
 }
 
 export function refreshDiscovery(): Promise<boolean> {
@@ -258,6 +332,7 @@ export function refreshIngress(): Promise<boolean> {
 }
 
 export async function refreshAll(): Promise<void> {
+  await refreshBridgeFromHost();
   await Promise.allSettled([
     refreshStatus(),
     refreshDiscovery(),
@@ -278,6 +353,15 @@ export async function refreshAll(): Promise<void> {
     refreshSettings(),
     refreshIngress(),
   ]);
+}
+
+let activeChannel: RuntimeEventChannel | null = null;
+
+export function reconnectRuntime(): void {
+  void refreshBridgeFromHost().then(() => {
+    activeChannel?.reconnectNow();
+    void refreshAll();
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -359,6 +443,23 @@ export function connectRuntime(): () => void {
       case "capabilities.updated":
         schedule("capabilities", refreshCapabilities);
         break;
+      case "endpoints.updated":
+        schedule("endpoints", refreshEndpoints);
+        break;
+      case "bypass.updated":
+        schedule("bypass", refreshBypass);
+        break;
+      case "ingress.updated":
+        schedule("ingress", refreshIngress);
+        schedule("status", refreshStatus);
+        break;
+      case "settings.updated":
+        schedule("settings", refreshSettings);
+        break;
+      case "fingerprint_binding_updated":
+      case "fingerprint_binding_removed":
+        schedule("events", refreshEvents);
+        break;
       case "recovery.phase":
         schedule("status", refreshStatus);
         schedule("events", refreshEvents);
@@ -377,6 +478,7 @@ export function connectRuntime(): () => void {
   };
 
   const channel = new RuntimeEventChannel({ onEvent: handle, onState });
+  activeChannel = channel;
   channel.start();
   void refreshAll();
 
@@ -384,8 +486,10 @@ export function connectRuntime(): () => void {
   const poll = window.setInterval(() => {
     const st = useQio.getState().connection;
     if (st === "open") return;
-    void refreshStatus();
-    void refreshRequests();
+    void refreshBridgeFromHost().then(() => {
+      void refreshStatus();
+      void refreshRequests();
+    });
   }, POLL_MS);
   const fullPoll = window.setInterval(() => {
     if (useQio.getState().connection === "open") return;
@@ -393,6 +497,7 @@ export function connectRuntime(): () => void {
   }, FULL_POLL_MS);
 
   return () => {
+    if (activeChannel === channel) activeChannel = null;
     channel.stop();
     window.clearInterval(poll);
     window.clearInterval(fullPoll);

@@ -597,13 +597,16 @@ impl PluginHost {
         Ok(())
     }
 
+    /// 列出已保存的外部 MCP Server 元数据（返回前对 URL/CLI 参数执行密钥脱敏）。
     #[must_use]
     pub fn list_external_mcp(&self) -> Vec<ExternalMcpServerConfig> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .external_mcp
-            .clone()
+            .iter()
+            .map(sanitize_external_mcp)
+            .collect()
     }
 
     /// 新增或更新外部 MCP Server 配置（仅配置元数据；严禁写入环境变量密钥值）。
@@ -636,6 +639,8 @@ impl PluginHost {
                 ));
             }
         }
+        cfg.command_or_url = crate::capabilities::sanitize_mcp_command_or_url(&cfg.command_or_url);
+        cfg.args = crate::capabilities::sanitize_mcp_args(&cfg.args);
         cfg.updated_at = Some(now_secs);
         let mut guard = self
             .inner
@@ -691,6 +696,13 @@ impl PluginHost {
         }
         Ok(())
     }
+}
+
+fn sanitize_external_mcp(cfg: &ExternalMcpServerConfig) -> ExternalMcpServerConfig {
+    let mut out = cfg.clone();
+    out.command_or_url = crate::capabilities::sanitize_mcp_command_or_url(&cfg.command_or_url);
+    out.args = crate::capabilities::sanitize_mcp_args(&cfg.args);
+    out
 }
 
 /// 严格校验 PluginManifest（默认拒绝未知 API 版本、未知 Capability 与越权 Permission）。

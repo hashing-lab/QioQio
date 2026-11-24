@@ -8,10 +8,14 @@
 //! [`MitmAppPayload`] 是 Frontend→MITM 的 `X-Agent-Router-App` 身份
 //! payload（b64url JSON，键名保持 archive snake_case 以兼容归档形状）。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use base64::Engine as _;
-use qioqio_contract::{AttributionConfidence, AttributionSource, IngressMode, PolicyDecision};
+use qioqio_contract::{
+    AttributionConfidence, AttributionSource, IngressMode, PolicyDecision, PolicyPhase, Strategy,
+    TraceStep,
+};
 use qioqio_policy::{
     AppIdentity, BypassConfig, EndpointRegistry, EvaluateInput, OrderedRuleStore, PolicyEvaluator,
     ProviderRegistry,
@@ -32,6 +36,7 @@ pub struct PolicySnapshot {
 #[derive(Clone)]
 pub struct PolicyPlane {
     inner: Arc<RwLock<Arc<PolicySnapshot>>>,
+    https_inspection: Arc<AtomicBool>,
 }
 
 impl PolicyPlane {
@@ -46,7 +51,26 @@ impl PolicyPlane {
         });
         Self {
             inner: Arc::new(RwLock::new(snapshot)),
+            https_inspection: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// 初始化 HTTPS 检查开关（与 `settings.https_inspection` 对齐）。
+    #[must_use]
+    pub fn with_https_inspection(self, enabled: bool) -> Self {
+        self.set_https_inspection(enabled);
+        self
+    }
+
+    /// 热更新 HTTPS 检查开关（关闭后 CONNECT 阶段直接 Passthrough，不执行 TLS MITM）。
+    pub fn set_https_inspection(&self, enabled: bool) {
+        self.https_inspection.store(enabled, Ordering::Release);
+    }
+
+    /// 查询当前是否开启 HTTPS MITM 检查。
+    #[must_use]
+    pub fn https_inspection(&self) -> bool {
+        self.https_inspection.load(Ordering::Acquire)
     }
 
     /// 附加 provider 解析（契约 §4.2：控制面与数据面一致）。
@@ -142,7 +166,7 @@ impl PolicyPlane {
         *guard = Arc::new(next);
     }
 
-    /// pre-TLS（CONNECT）决策：Endpoint-first（unknown → passthrough）。
+    /// pre-TLS（CONNECT）决策：Endpoint-first（unknown → passthrough）；当 `https_inspection` 关闭时统一 Passthrough。
     pub fn pre_tls_decision(
         &self,
         app: &AppIdentity,
@@ -152,6 +176,26 @@ impl PolicyPlane {
     ) -> PolicyDecision {
         let snap = self.snapshot();
         let endpoint_rule = snap.endpoints.host_match(host, port);
+        if !self.https_inspection() {
+            let legacy_policy = snap.bypass.application_policy(app).as_str().to_string();
+            return PolicyDecision {
+                decision: "passthrough".to_string(),
+                strategy: Strategy::Passthrough,
+                reason: "https_inspection_disabled".to_string(),
+                phase: PolicyPhase::PreTls,
+                endpoint_id: endpoint_rule.map(|ep| ep.id.clone()),
+                adapter: endpoint_rule.map(|ep| ep.adapter.clone()),
+                app_policy_legacy: legacy_policy,
+                detail: "HTTPS inspection disabled in settings; raw TLS tunnel".to_string(),
+                trace: vec![TraceStep {
+                    rule_id: "settings-https-inspection".to_string(),
+                    name: "HTTPS inspection toggle".to_string(),
+                    matched: true,
+                    note: "https_inspection=false; bypassing TLS MITM".to_string(),
+                }],
+                ..PolicyDecision::empty(PolicyPhase::PreTls)
+            };
+        }
         let evaluator = PolicyEvaluator::new(&snap.bypass, &snap.rules, snap.providers.as_deref());
         let frozen = evaluator.freeze(now_unix());
         let input = EvaluateInput::connect(app, host, port, endpoint_rule, ingress_mode)
@@ -407,5 +451,32 @@ mod tests {
     fn garbage_payload_decodes_to_none() {
         assert!(MitmAppPayload::decode("!!!not-base64!!!").is_none());
         assert!(MitmAppPayload::decode("").is_none());
+    }
+
+    #[test]
+    fn https_inspection_disabled_forces_pre_tls_passthrough() {
+        let plane = PolicyPlane::new(
+            BypassConfig::empty(),
+            OrderedRuleStore::new(),
+            EndpointRegistry::builtin(),
+        )
+        .with_https_inspection(false);
+        let d = plane.pre_tls_decision(
+            &AppIdentity::default(),
+            "api.openai.com",
+            443,
+            IngressMode::SystemProxy,
+        );
+        assert_eq!(d.decision, "passthrough");
+        assert_eq!(d.reason, "https_inspection_disabled");
+
+        plane.set_https_inspection(true);
+        let d2 = plane.pre_tls_decision(
+            &AppIdentity::default(),
+            "api.openai.com",
+            443,
+            IngressMode::SystemProxy,
+        );
+        assert_ne!(d2.decision, "passthrough");
     }
 }

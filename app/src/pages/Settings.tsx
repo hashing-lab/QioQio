@@ -1,5 +1,5 @@
 import * as React from "react";
-import { AlertTriangle, ArrowRight, Download, Power, RotateCcw } from "lucide-react";
+import { AlertTriangle, ArrowRight, Download, Power, RefreshCw, RotateCcw } from "lucide-react";
 import type { BabelTeleCompressionBackend, StorageStats } from "@/lib/api/schema";
 import { LEGACY_DEFAULT_SETTINGS } from "@/lib/api/adapters";
 import { SETTINGS_META, type SettingMetaEntry } from "@/core/settingsMeta";
@@ -394,6 +394,59 @@ export function Settings() {
             </div>
           </div>
         </DisclosureSection>
+
+        <Group
+          title="版本与运行态一致性"
+          footer={`Control API: ${s.daemonCompatibility.controlOrigin}${s.appBuildInfo.appHomeDir ? ` · QIOQIO_HOME: ${s.appBuildInfo.appHomeDir}` : ""}`}
+        >
+          {(() => {
+            const daemonInfo = s.runtime?.daemon ?? s.daemonHealth?.daemon;
+            const compat = s.daemonCompatibility;
+            const daemonRev = daemonInfo?.apiRevision ?? "未知";
+            const daemonBuild = daemonInfo?.buildId ?? "旧版 Daemon（无构建元数据）";
+            const daemonPid = s.runtime?.gateway.pid ?? s.runtime?.frontend.pid ?? "—";
+            const daemonBin = daemonInfo?.binaryPath ?? "未上报";
+            return (
+              <>
+                <Item
+                  label="版本兼容状态"
+                  desc={compat.detail}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Chip
+                      tone={
+                        compat.status === "compatible"
+                          ? "ok"
+                          : compat.status === "build_skew"
+                            ? "warn"
+                            : compat.status === "unknown"
+                              ? "neutral"
+                              : "err"
+                      }
+                    >
+                      {compat.headline}
+                    </Chip>
+                    <Button size="xs" onClick={() => s.retryConnection()}>
+                      <RefreshCw className="size-3" /> 重新检测
+                    </Button>
+                  </div>
+                </Item>
+                <Item
+                  label="QioQio App 构建"
+                  desc={`Version ${s.appBuildInfo.version} · Git ${s.appBuildInfo.gitSha} · Profile ${s.appBuildInfo.buildProfile} · 期望 API rev ${s.appBuildInfo.expectedApiRevision}`}
+                >
+                  <span className="font-mono text-[11.5px] text-fg-2">{s.appBuildInfo.buildId}</span>
+                </Item>
+                <Item
+                  label="运行中 Daemon 构建"
+                  desc={`PID ${daemonPid} · API rev ${String(daemonRev)} · 路径：${daemonBin}`}
+                >
+                  <span className="font-mono text-[11.5px] text-fg-2">{daemonBuild}</span>
+                </Item>
+              </>
+            );
+          })()}
+        </Group>
 
         <Group title="配置与服务控制">
           <Item

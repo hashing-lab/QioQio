@@ -426,33 +426,8 @@ fn bad_request(detail: &str, cors: Option<Vec<(&'static str, String)>>) -> Respo
 /// `POST /api/proxy/conflict/resolve`、`GET /api/recovery` 不在此表：
 /// 正式链已接线（t-takeover-apply / t-takeover-restore ④），仅 backend
 /// 未接线时在入口返回 501）。
-fn known_unimplemented(method: &Method, path: &str) -> Option<&'static str> {
-    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
-    let (_, rest) = segments.split_first()?;
-    match (method, rest) {
-        (&Method::PATCH, ["ingress", _mode]) => {
-            Some("ingress enable/disable requires the system proxy transaction (stage-5)")
-        }
-        (&Method::GET, ["endpoints"])
-        | (&Method::PUT, ["endpoints"])
-        | (&Method::POST, ["endpoints"])
-        | (&Method::PATCH, ["endpoints", _])
-        | (&Method::DELETE, ["endpoints", _]) => {
-            Some("endpoint registry CRUD is planned for the registry wiring stage")
-        }
-        (&Method::GET, ["bypass"])
-        | (&Method::PUT, ["bypass"])
-        | (&Method::POST, ["bypass"])
-        | (&Method::PATCH, ["bypass", _])
-        | (&Method::DELETE, ["bypass", _]) => {
-            Some("bypass CRUD is planned with the policy registry wiring")
-        }
-        (&Method::POST, ["onboarding", "env-check" | "backup" | "provider"])
-        | (&Method::POST, ["gateway", "test-request"]) => {
-            Some("onboarding helpers are implemented in stage-7/8")
-        }
-        _ => None,
-    }
+fn known_unimplemented(_method: &Method, _path: &str) -> Option<&'static str> {
+    None
 }
 
 /// 路由分发（已通过认证）。
@@ -572,11 +547,24 @@ async fn route(
         (&Method::GET, ["launch", id]) => launch_get(rt, id, cors),
         (&Method::POST, ["launch", id, "stop"]) => launch_stop(rt, id, cors),
         (&Method::GET, ["policy"]) => policy_snapshot(rt, cors),
-        (&Method::GET, ["rules"]) => json_response(
-            StatusCode::OK,
-            json!({ "rules": crate::routing::list_canonical_rules(&rt.plane) }),
-            cors,
-        ),
+        (&Method::GET, ["endpoints"]) => list_endpoints_handler(rt, cors),
+        (&Method::PUT, ["endpoints"]) => put_endpoints_handler(rt, body, cors),
+        (&Method::POST, ["endpoints"]) => create_endpoint_handler(rt, body, cors),
+        (&Method::PATCH, ["endpoints", id]) => patch_endpoint_handler(rt, id, body, cors),
+        (&Method::DELETE, ["endpoints", id]) => delete_endpoint_handler(rt, id, cors),
+        (&Method::GET, ["bypass"]) => list_bypass_handler(rt, cors),
+        (&Method::PUT, ["bypass"]) => put_bypass_handler(rt, body, cors),
+        (&Method::POST, ["bypass"]) => create_bypass_handler(rt, body, cors),
+        (&Method::PATCH, ["bypass", id]) => patch_bypass_handler(rt, id, body, cors),
+        (&Method::DELETE, ["bypass", id]) => delete_bypass_handler(rt, id, cors),
+        (&Method::GET, ["rules"]) => {
+            let hits = rt.requests.rule_hit_stats_24h(crate::events::now_unix_ms());
+            json_response(
+                StatusCode::OK,
+                json!({ "rules": crate::routing::list_canonical_rules_with_hits(&rt.plane, &hits) }),
+                cors,
+            )
+        }
         (&Method::POST, ["rules"]) => create_rule_handler(rt, body, cors),
         (&Method::PATCH, ["rules", id]) => patch_rule_handler(rt, id, body, cors),
         (&Method::DELETE, ["rules", id]) => delete_rule_handler(rt, id, cors),
@@ -686,11 +674,18 @@ async fn route(
         (&Method::POST, ["subscriptions", id, "quota", "refresh"]) => {
             refresh_subscription_quota_handler(rt, id, cors).await
         }
-        (&Method::GET, ["ingress"]) => json_response(
-            StatusCode::OK,
-            json!({"ingress": rt.settings.read().await.ingress}),
-            cors,
-        ),
+        (&Method::GET, ["ingress"]) => get_ingress_handler(rt, cors).await,
+        (&Method::PATCH, ["ingress", mode]) => patch_ingress_handler(rt, mode, body, cors).await,
+        (&Method::POST, ["onboarding", "env-check"]) => {
+            onboarding_env_check_handler(rt, cors).await
+        }
+        (&Method::POST, ["onboarding", "backup"]) => onboarding_backup_handler(rt, cors).await,
+        (&Method::POST, ["onboarding", "provider"]) => {
+            onboarding_provider_handler(rt, body, cors).await
+        }
+        (&Method::POST, ["gateway", "test-request"]) => {
+            gateway_test_request_handler(rt, body, cors).await
+        }
         (&Method::GET, ["proxy", "current"]) => proxy_current(rt, cors),
         (&Method::GET, ["proxy", "backup"]) => proxy_backup(rt, cors),
         (&Method::POST, ["takeover"]) => takeover(rt, body, cors).await,
@@ -848,17 +843,27 @@ async fn proxy_restore(
     rt: &Arc<DaemonRuntime>,
     cors: Option<Vec<(&'static str, String)>>,
 ) -> Response<BoxBody> {
-    let Some(backend) = rt.proxy.backend() else {
-        return not_implemented(
-            "system proxy backend is not wired in this daemon stage",
-            cors,
-        );
+    let backend = match rt.active_proxy_backend().await {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return not_implemented(
+                "system proxy backend is not wired in this daemon stage",
+                cors,
+            );
+        }
+        Err(err) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &ApiError::new("scproxy_failed").with_detail(err.to_string()),
+                cors,
+            );
+        }
     };
     // 槽内事务优先（本进程自己的接管）。
     if let Some(transaction) = rt.proxy_transaction.take() {
         return restore_via_transaction(rt, transaction, cors).await;
     }
-    restore_from_journal(rt, Arc::clone(backend), cors).await
+    restore_from_journal(rt, backend, cors).await
 }
 
 /// 槽内事务路径：取出 → `begin_stop`（stopping）→ `restore`（CAS）。
@@ -1158,14 +1163,24 @@ async fn proxy_retake(
     rt: &Arc<DaemonRuntime>,
     cors: Option<Vec<(&'static str, String)>>,
 ) -> Response<BoxBody> {
-    let Some(backend) = rt.proxy.backend() else {
-        return not_implemented(
-            "system proxy backend is not wired in this daemon stage",
-            cors,
-        );
+    let backend = match rt.active_proxy_backend().await {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return not_implemented(
+                "system proxy backend is not wired in this daemon stage",
+                cors,
+            );
+        }
+        Err(err) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &ApiError::new("scproxy_failed").with_detail(err.to_string()),
+                cors,
+            );
+        }
     };
     rt.logger.info("proxy_retake_requested", json!({}));
-    takeover_apply(rt, Arc::clone(backend), false, cors).await
+    takeover_apply(rt, backend, false, cors).await
 }
 
 /// `POST /api/proxy/conflict/resolve`（t-takeover-restore ④）：external_change
@@ -1184,11 +1199,21 @@ async fn proxy_conflict_resolve(
     body: Option<Value>,
     cors: Option<Vec<(&'static str, String)>>,
 ) -> Response<BoxBody> {
-    let Some(backend) = rt.proxy.backend() else {
-        return not_implemented(
-            "system proxy backend is not wired in this daemon stage",
-            cors,
-        );
+    let backend = match rt.active_proxy_backend().await {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return not_implemented(
+                "system proxy backend is not wired in this daemon stage",
+                cors,
+            );
+        }
+        Err(err) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &ApiError::new("scproxy_failed").with_detail(err.to_string()),
+                cors,
+            );
+        }
     };
     let Some(body) = body else {
         return bad_request(
@@ -1234,7 +1259,7 @@ async fn proxy_conflict_resolve(
         ConflictAction::Retake => {
             // 重跑 takeover 链；事后按盘上 journal 记 recovery 事件（响应即
             // takeover 的 Applied/错误形状）。
-            let response = takeover_apply(rt, Arc::clone(backend), false, cors).await;
+            let response = takeover_apply(rt, backend, false, cors).await;
             let phase = rt
                 .proxy
                 .journal_payload()
@@ -1265,7 +1290,7 @@ async fn proxy_conflict_resolve(
                     cors,
                 );
             }
-            resolve_restore_backup(rt, Arc::clone(backend), payload.generation, cors).await
+            resolve_restore_backup(rt, backend, payload.generation, cors).await
         }
     }
 }
@@ -1519,16 +1544,26 @@ async fn takeover(
         .and_then(|value| value.get("takeoverSocks"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let Some(backend) = rt.proxy.backend() else {
-        return not_implemented(
-            "system proxy backend is not wired in this daemon stage",
-            cors,
-        );
+    let backend = match rt.active_proxy_backend().await {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return not_implemented(
+                "system proxy backend is not wired in this daemon stage",
+                cors,
+            );
+        }
+        Err(err) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &ApiError::new("scproxy_failed").with_detail(err.to_string()),
+                cors,
+            );
+        }
     };
     if dry_run == Some(true) {
-        return takeover_dry_run(rt, Arc::clone(backend), socks_taken_over, cors).await;
+        return takeover_dry_run(rt, backend, socks_taken_over, cors).await;
     }
-    takeover_apply(rt, Arc::clone(backend), socks_taken_over, cors).await
+    takeover_apply(rt, backend, socks_taken_over, cors).await
 }
 
 /// `POST /api/takeover` 正式链（t-takeover-apply）：前置守卫（零写入）→
@@ -1831,6 +1866,7 @@ async fn health(
             phase: Some(snapshot.phase),
         },
         contract_version: qioqio_contract::CONTRACT_VERSION,
+        daemon: Some(rt.build_info(false)),
     };
     respond_with(
         StatusCode::OK,
@@ -1946,6 +1982,7 @@ async fn runtime_status(rt: &Arc<DaemonRuntime>) -> RuntimeStatus {
             },
         },
         phase: snapshot.phase,
+        daemon: Some(rt.build_info(true)),
     }
 }
 
@@ -2010,9 +2047,12 @@ async fn patch_config(
     let Some(body) = body else {
         return bad_request("missing JSON body", cors);
     };
+    let mut config = rt.config.write().await;
+    let body = merge_partial_ports_body(body, &config.ports);
     let patch: ConfigPatch = match serde_json::from_value(body) {
         Ok(patch) => patch,
         Err(err) => {
+            drop(config);
             return error_response(
                 StatusCode::BAD_REQUEST,
                 &ApiError::new(codes::INVALID_CONFIG).with_detail(format!("invalid patch: {err}")),
@@ -2023,13 +2063,13 @@ async fn patch_config(
     if let Some(ports) = &patch.ports
         && let Err(violations) = ports.validate()
     {
+        drop(config);
         return error_response(
             StatusCode::BAD_REQUEST,
             &ApiError::new(codes::INVALID_CONFIG).with_detail(violations_detail(&violations)),
             cors,
         );
     }
-    let mut config = rt.config.write().await;
     let mut ports_changed = false;
     let mut upstream_changed = false;
     if let Some(ports) = &patch.ports
@@ -2407,6 +2447,8 @@ async fn patch_settings(
     let Some(body) = body else {
         return bad_request("missing JSON body", cors);
     };
+    let current_ports = rt.config.read().await.ports.clone();
+    let body = merge_partial_ports_body(body, &current_ports);
     let patch: SettingsPatch = match serde_json::from_value(body) {
         Ok(patch) => patch,
         Err(err) => {
@@ -2461,6 +2503,9 @@ async fn patch_settings(
     if patch.log_storage_limit_mb.is_some() || patch.log_retention.is_some() {
         rt.requests.update_limits(new_limit_mb, new_retention);
     }
+    if let Some(enabled) = patch.https_inspection {
+        rt.plane.set_https_inspection(enabled);
+    }
     // t-settings-wire：gateway 侧参数（timeout / storeBodies / devMode /
     // redact）都是 supervisor 启动快照，PATCH 后下次 daemon 启动生效
     // （无热重载）；披露进日志 metadata。
@@ -2469,11 +2514,13 @@ async fn patch_settings(
         || patch.dev_mode.is_some()
         || patch.redact.is_some();
     let mut restart_required = false;
+    let mut upstream_changed = false;
     if patch.ports.is_some() || patch.launch_at_login.is_some() {
         let mut config = rt.config.write().await;
         if let Some(ports) = &patch.ports
             && *ports != config.ports
         {
+            upstream_changed = ports.upstream != config.ports.upstream;
             config.ports = ports.clone();
             restart_required = true;
         }
@@ -2488,6 +2535,27 @@ async fn patch_settings(
             );
         }
     }
+    if upstream_changed {
+        let new_epoch = rt.upstream_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        rt.diagnostics.push(
+            DiagnosticLevel::Warn,
+            qioqio_contract::DiagnosticKind::Incident,
+            "upstream proxy configuration updated; established connections keep previous path",
+            Some(format!(
+                "upstream epoch incremented to {new_epoch}; restart daemon to bind new connections to updated upstream"
+            )),
+            Some(qioqio_contract::DiagnosticComponent::Upstream),
+        );
+    }
+    rt.bus.publish(
+        "settings.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({
+            "restartRequired": restart_required,
+            "httpsInspection": patch.https_inspection,
+        }),
+    );
     rt.logger.info(
         "settings_patched",
         json!({
@@ -3454,7 +3522,7 @@ fn policy_snapshot(
         "endpoints": {"version": 1, "endpoints": endpoints},
         "providers": {"version": 1, "providers": providers},
         "bypass": serde_json::to_value(snap.bypass.bypass_snapshot()).unwrap_or_default(),
-        "models": "(model selection snapshot omitted: stored in the LLM gateway)"
+        "models": rt.models.selection_snapshot()
     });
     json_response(StatusCode::OK, snapshot, cors)
 }
@@ -5477,6 +5545,13 @@ fn publish_plugin_change(rt: &Arc<DaemonRuntime>, plugin_id: &str, action: &str)
         qioqio_contract::RuntimeEventScope::System,
         json!({ "source": "plugin", "pluginId": plugin_id }),
     );
+    let _ = rt.scan_capabilities();
+    rt.bus.publish(
+        "capabilities.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "source": "plugin", "pluginId": plugin_id, "action": action }),
+    );
 }
 
 fn list_plugins_handler(
@@ -5738,6 +5813,13 @@ fn upsert_external_mcp_handler(
                 qioqio_contract::RuntimeEventScope::System,
                 json!({ "externalMcpId": saved.id, "action": "upserted" }),
             );
+            let _ = rt.scan_capabilities();
+            rt.bus.publish(
+                "capabilities.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "externalMcpId": saved.id, "action": "upserted" }),
+            );
             json_response(StatusCode::CREATED, json!({ "server": saved }), cors)
         }
         Err(detail) => bad_request(&detail, cors),
@@ -5754,6 +5836,13 @@ fn delete_external_mcp_handler(
         Ok(true) => {
             rt.bus.publish(
                 "plugins.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "externalMcpId": id, "action": "deleted" }),
+            );
+            let _ = rt.scan_capabilities();
+            rt.bus.publish(
+                "capabilities.updated",
                 qioqio_contract::RuntimeEventSource::Control,
                 qioqio_contract::RuntimeEventScope::System,
                 json!({ "externalMcpId": id, "action": "deleted" }),
@@ -5846,11 +5935,7 @@ fn put_capabilities_governance_handler(
                 qioqio_contract::RuntimeEventScope::System,
                 json!({ "action": "governance_updated" }),
             );
-            json_response(
-                StatusCode::OK,
-                json!({ "governance": saved }),
-                cors,
-            )
+            json_response(StatusCode::OK, json!({ "governance": saved }), cors)
         }
         Err(detail) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -5858,6 +5943,965 @@ fn put_capabilities_governance_handler(
             cors,
         ),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 端口部分合并 / Endpoints CRUD / Bypass CRUD / Ingress / Onboarding / Test Request
+// ---------------------------------------------------------------------------
+
+fn merge_partial_ports_body(
+    mut body: Value,
+    current_ports: &qioqio_contract::PortsConfig,
+) -> Value {
+    let Some(body_obj) = body.as_object_mut() else {
+        return body;
+    };
+    let Some(ports_val) = body_obj.get("ports") else {
+        return body;
+    };
+    let Some(patch_obj) = ports_val.as_object() else {
+        return body;
+    };
+    let mut base = serde_json::to_value(current_ports).unwrap_or(Value::Null);
+    if let Some(base_obj) = base.as_object_mut() {
+        for (k, v) in patch_obj {
+            base_obj.insert(k.clone(), v.clone());
+        }
+        body_obj.insert("ports".to_string(), Value::Object(base_obj.clone()));
+    }
+    body
+}
+
+fn persist_endpoints_doc(
+    rt: &Arc<DaemonRuntime>,
+    reg: &qioqio_policy::EndpointRegistry,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(&reg.to_document())
+        .map_err(|err| format!("serialize endpoints failed: {err}"))?;
+    crate::paths::write_private_atomic(&rt.paths.endpoints_file(), &bytes)
+        .map_err(|err| format!("persist endpoints failed: {err}"))
+}
+
+fn list_endpoints_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let reg = rt.plane.endpoints();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "version": 1,
+            "endpoints": reg.to_contract(),
+        }),
+        cors,
+    )
+}
+
+fn put_endpoints_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let raw_list = body.get("endpoints").cloned().unwrap_or(body);
+    let items: Vec<qioqio_contract::EndpointConfig> = match serde_json::from_value(raw_list) {
+        Ok(list) => list,
+        Err(err) => return bad_request(&format!("invalid endpoints array: {err}"), cors),
+    };
+    let mut next = (*rt.plane.endpoints()).clone();
+    if let Err(err) = next.replace_from_contract(&items) {
+        return bad_request(&err.to_string(), cors);
+    }
+    if let Err(detail) = persist_endpoints_doc(rt, &next) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        );
+    }
+    let out = next.to_contract();
+    rt.plane.update_endpoints(next);
+    rt.bus.publish(
+        "endpoints.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "action": "replaced", "count": out.len() }),
+    );
+    json_response(
+        StatusCode::OK,
+        json!({ "version": 1, "endpoints": out }),
+        cors,
+    )
+}
+
+fn create_endpoint_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let payload = body.get("endpoint").cloned().unwrap_or(body);
+    let mut cfg: qioqio_contract::EndpointConfig = match serde_json::from_value(payload) {
+        Ok(c) => c,
+        Err(err) => return bad_request(&format!("invalid endpoint payload: {err}"), cors),
+    };
+    cfg.custom = true;
+    let mut next = (*rt.plane.endpoints()).clone();
+    let created = match next.upsert_from_contract(&cfg) {
+        Ok(c) => c,
+        Err(err) => return bad_request(&err.to_string(), cors),
+    };
+    if let Err(detail) = persist_endpoints_doc(rt, &next) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        );
+    }
+    rt.plane.update_endpoints(next);
+    rt.bus.publish(
+        "endpoints.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "endpointId": created.id, "action": "upserted" }),
+    );
+    json_response(
+        StatusCode::CREATED,
+        serde_json::to_value(created).unwrap_or_default(),
+        cors,
+    )
+}
+
+fn patch_endpoint_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let mut next = (*rt.plane.endpoints()).clone();
+    match next.patch_from_value(&id, &body) {
+        Ok(Some(updated)) => {
+            if let Err(detail) = persist_endpoints_doc(rt, &next) {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &ApiError::new(codes::INTERNAL).with_detail(detail),
+                    cors,
+                );
+            }
+            rt.plane.update_endpoints(next);
+            rt.bus.publish(
+                "endpoints.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "endpointId": id, "action": "patched" }),
+            );
+            json_response(
+                StatusCode::OK,
+                serde_json::to_value(updated).unwrap_or_default(),
+                cors,
+            )
+        }
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("endpoint '{id}' not found")),
+            cors,
+        ),
+        Err(err) => bad_request(&err.to_string(), cors),
+    }
+}
+
+fn delete_endpoint_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let mut next = (*rt.plane.endpoints()).clone();
+    match next.delete_custom(&id) {
+        Ok(true) => {
+            if let Err(detail) = persist_endpoints_doc(rt, &next) {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &ApiError::new(codes::INTERNAL).with_detail(detail),
+                    cors,
+                );
+            }
+            rt.plane.update_endpoints(next);
+            rt.bus.publish(
+                "endpoints.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "endpointId": id, "action": "deleted" }),
+            );
+            json_response(StatusCode::OK, json!({ "deleted": true }), cors)
+        }
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("endpoint '{id}' not found")),
+            cors,
+        ),
+        Err(err) => error_response(
+            StatusCode::CONFLICT,
+            &ApiError::new(codes::INVALID_CONFIG).with_detail(err.to_string()),
+            cors,
+        ),
+    }
+}
+
+fn persist_bypass_docs(
+    rt: &Arc<DaemonRuntime>,
+    bypass: &qioqio_policy::BypassConfig,
+) -> Result<(), String> {
+    let policy_bytes = serde_json::to_vec_pretty(&bypass.to_policy_document())
+        .map_err(|err| format!("serialize policy.json failed: {err}"))?;
+    crate::paths::write_private_atomic(&rt.paths.policy_file(), &policy_bytes)
+        .map_err(|err| format!("persist policy.json failed: {err}"))?;
+    let overrides_bytes = serde_json::to_vec_pretty(bypass.overrides())
+        .map_err(|err| format!("serialize overrides.json failed: {err}"))?;
+    crate::paths::write_private_atomic(&rt.paths.overrides_file(), &overrides_bytes)
+        .map_err(|err| format!("persist overrides.json failed: {err}"))
+}
+
+fn list_bypass_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let snap = rt.plane.bypass().bypass_snapshot();
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(snap).unwrap_or_default(),
+        cors,
+    )
+}
+
+fn put_bypass_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let snap: qioqio_contract::BypassSnapshot = match serde_json::from_value(body) {
+        Ok(s) => s,
+        Err(err) => return bad_request(&format!("invalid bypass snapshot: {err}"), cors),
+    };
+    let mut next = (*rt.plane.bypass()).clone();
+    if let Err(err) = next.replace_snapshot(&snap) {
+        return bad_request(&err.to_string(), cors);
+    }
+    if let Err(detail) = persist_bypass_docs(rt, &next) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        );
+    }
+    let out = next.bypass_snapshot();
+    rt.plane.update_bypass(next);
+    rt.bus.publish(
+        "bypass.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "action": "replaced" }),
+    );
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(out).unwrap_or_default(),
+        cors,
+    )
+}
+
+fn create_bypass_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let rule: qioqio_contract::BypassRule = match serde_json::from_value(body) {
+        Ok(r) => r,
+        Err(err) => return bad_request(&format!("invalid bypass rule: {err}"), cors),
+    };
+    let mut next = (*rt.plane.bypass()).clone();
+    let saved = match next.upsert_rule(&rule) {
+        Ok(r) => r,
+        Err(err) => return bad_request(&err.to_string(), cors),
+    };
+    if let Err(detail) = persist_bypass_docs(rt, &next) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        );
+    }
+    rt.plane.update_bypass(next);
+    rt.bus.publish(
+        "bypass.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "ruleId": saved.id, "action": "upserted" }),
+    );
+    json_response(
+        StatusCode::CREATED,
+        serde_json::to_value(saved).unwrap_or_default(),
+        cors,
+    )
+}
+
+fn patch_bypass_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let mut next = (*rt.plane.bypass()).clone();
+    match next.patch_rule(&id, &body) {
+        Ok(Some(updated)) => {
+            if let Err(detail) = persist_bypass_docs(rt, &next) {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &ApiError::new(codes::INTERNAL).with_detail(detail),
+                    cors,
+                );
+            }
+            rt.plane.update_bypass(next);
+            rt.bus.publish(
+                "bypass.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "ruleId": id, "action": "patched" }),
+            );
+            json_response(
+                StatusCode::OK,
+                serde_json::to_value(updated).unwrap_or_default(),
+                cors,
+            )
+        }
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("bypass rule '{id}' not found")),
+            cors,
+        ),
+        Err(err) => bad_request(&err.to_string(), cors),
+    }
+}
+
+fn delete_bypass_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let mut next = (*rt.plane.bypass()).clone();
+    if !next.delete_rule(&id) {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("bypass rule '{id}' not found")),
+            cors,
+        );
+    }
+    if let Err(detail) = persist_bypass_docs(rt, &next) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        );
+    }
+    rt.plane.update_bypass(next);
+    rt.bus.publish(
+        "bypass.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "ruleId": id, "action": "deleted" }),
+    );
+    json_response(StatusCode::OK, json!({ "deleted": true }), cors)
+}
+
+async fn build_live_ingress_states(rt: &Arc<DaemonRuntime>) -> Vec<qioqio_contract::IngressState> {
+    let configured = rt.settings.read().await.ingress.clone();
+    let active_takeover = rt.proxy_transaction.active_summary();
+    let launch_sessions = rt.launch.list(rt.system_proxy_context.process.as_ref());
+    let running_launches = launch_sessions
+        .iter()
+        .filter(|s| s.status == qioqio_contract::LaunchSessionStatus::Running)
+        .count();
+    let frontend_port = rt.resolved_ports_snapshot().frontend;
+    let shim_dir = std::env::var("QIOQIO_SHIM_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".local/share/qioqio/bin"))
+        });
+    let shim_count = shim_dir
+        .as_deref()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .map(|rd| {
+            rd.filter_map(std::result::Result::ok)
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name != "qioqio-daemon"
+                        && name != "qioqio-cli"
+                        && name != "scproxy"
+                        && e.path().is_file()
+                })
+                .count()
+        })
+        .unwrap_or(0);
+
+    let pref_for = |mode: qioqio_contract::IngressMode, default_enabled: bool| -> bool {
+        configured
+            .iter()
+            .find(|i| i.mode == mode)
+            .map_or(default_enabled, |i| i.enabled)
+    };
+
+    vec![
+        qioqio_contract::IngressState {
+            mode: qioqio_contract::IngressMode::SystemProxy,
+            enabled: pref_for(
+                qioqio_contract::IngressMode::SystemProxy,
+                active_takeover.is_some(),
+            ),
+            active: active_takeover.is_some(),
+            detail: Some(match active_takeover {
+                Some(ref summary) => format!(
+                    "已接管 {} 个网络服务 ({})",
+                    summary.applied_services.len(),
+                    summary.applied_services.join(", ")
+                ),
+                None => "未接管系统代理（services_only；请使用接管/恢复流程显式操作）".into(),
+            }),
+        },
+        qioqio_contract::IngressState {
+            mode: qioqio_contract::IngressMode::CliWrapper,
+            enabled: pref_for(qioqio_contract::IngressMode::CliWrapper, shim_count > 0),
+            active: shim_count > 0 && frontend_port > 0,
+            detail: Some(if shim_count > 0 {
+                format!("已安装 {shim_count} 个 CLI shim（经 HTTP_PROXY 注入）")
+            } else {
+                "未检测到 CLI shim；可运行 install-cli-shim.sh 安装".into()
+            }),
+        },
+        qioqio_contract::IngressState {
+            mode: qioqio_contract::IngressMode::ConsoleLaunch,
+            enabled: pref_for(qioqio_contract::IngressMode::ConsoleLaunch, true),
+            active: frontend_port > 0,
+            detail: Some(if running_launches > 0 {
+                format!("已就绪（当前 {running_launches} 个运行中 Launch 会话）")
+            } else {
+                format!("已就绪（Frontend 127.0.0.1:{frontend_port}）")
+            }),
+        },
+        qioqio_contract::IngressState {
+            mode: qioqio_contract::IngressMode::NetworkExtension,
+            enabled: false,
+            active: false,
+            detail: Some(
+                "macOS Network Extension（Redirector）尚未启用：需要独立签名 System Extension"
+                    .into(),
+            ),
+        },
+    ]
+}
+
+async fn get_ingress_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let ingress = build_live_ingress_states(rt).await;
+    json_response(StatusCode::OK, json!({ "ingress": ingress }), cors)
+}
+
+async fn patch_ingress_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_mode: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let mode_str = percent_decode(raw_mode);
+    let mode: qioqio_contract::IngressMode =
+        match serde_json::from_value(Value::String(mode_str.clone())) {
+            Ok(m) => m,
+            Err(_) => {
+                return bad_request(&format!("unknown ingress mode '{mode_str}'"), cors);
+            }
+        };
+    let Some(enabled) = body
+        .as_ref()
+        .and_then(|v| v.get("enabled"))
+        .and_then(Value::as_bool)
+    else {
+        return bad_request("missing boolean 'enabled' in body", cors);
+    };
+
+    if mode == qioqio_contract::IngressMode::NetworkExtension && enabled {
+        return error_response(
+            StatusCode::CONFLICT,
+            &ApiError::new(codes::INVALID_CONFIG).with_detail(
+                "network_extension requires a signed macOS System Extension and cannot be enabled dynamically",
+            ),
+            cors,
+        );
+    }
+
+    if mode == qioqio_contract::IngressMode::SystemProxy {
+        let is_active = rt.proxy_transaction.active_summary().is_some();
+        if enabled != is_active {
+            return error_response(
+                StatusCode::CONFLICT,
+                &ApiError::new(codes::INVALID_CONFIG).with_detail(
+                    "changing live macOS system proxy requires explicit POST /api/takeover or POST /api/proxy/restore",
+                ),
+                cors,
+            );
+        }
+    }
+
+    {
+        let mut settings = rt.settings.write().await;
+        if let Some(entry) = settings.ingress.iter_mut().find(|i| i.mode == mode) {
+            entry.enabled = enabled;
+        } else {
+            settings.ingress.push(qioqio_contract::IngressState {
+                mode,
+                enabled,
+                active: false,
+                detail: None,
+            });
+        }
+        if let Err(err) = settings.save(&rt.paths.settings_file()) {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &ApiError::new(codes::INTERNAL).with_detail(err.to_string()),
+                cors,
+            );
+        }
+    }
+
+    let live = build_live_ingress_states(rt).await;
+    rt.bus.publish(
+        "ingress.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "mode": mode, "enabled": enabled }),
+    );
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(live).unwrap_or_default(),
+        cors,
+    )
+}
+
+async fn onboarding_env_check_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let macos_ver = if cfg!(target_os = "macos") {
+        tokio::task::spawn_blocking(|| {
+            std::process::Command::new("/usr/bin/sw_vers")
+                .arg("-productVersion")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| std::env::consts::OS.to_string())
+    } else {
+        std::env::consts::OS.to_string()
+    };
+
+    let networksetup_available = std::path::Path::new("/usr/sbin/networksetup").is_file();
+    let existing_proxy = match rt.proxy.backend() {
+        Some(backend) => {
+            let backend = Arc::clone(backend);
+            tokio::task::spawn_blocking(move || backend.read_active())
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+                .and_then(|map| serde_json::to_value(map).ok())
+                .unwrap_or_else(|| json!({}))
+        }
+        None => json!({}),
+    };
+
+    let (ports, resolved) = {
+        let cfg = rt.config.read().await;
+        (cfg.ports.clone(), rt.resolved_ports_snapshot())
+    };
+    let mut conflict_ports = Vec::new();
+    for (name, configured_port, live_port) in [
+        ("frontend", ports.frontend, resolved.frontend),
+        ("mitm", ports.mitm, resolved.mitm),
+        ("control", ports.control, resolved.control),
+    ] {
+        if configured_port > 0
+            && live_port != configured_port
+            && std::net::TcpListener::bind((qioqio_contract::ports::BIND_HOST, configured_port))
+                .is_err()
+        {
+            conflict_ports.push(json!({
+                "port": configured_port,
+                "holder": format!("{name} listener port occupied by another process"),
+            }));
+        }
+    }
+
+    json_response(
+        StatusCode::OK,
+        json!({
+            "macOS": macos_ver,
+            "networksetupAvailable": networksetup_available,
+            "existingProxy": existing_proxy,
+            "conflictPorts": conflict_ports,
+        }),
+        cors,
+    )
+}
+
+async fn onboarding_backup_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let backup_dir = rt.paths.backups_dir();
+    if let Err(err) = std::fs::create_dir_all(&backup_dir) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL)
+                .with_detail(format!("create backups dir failed: {err}")),
+            cors,
+        );
+    }
+    let existing_proxy = match rt.proxy.backend() {
+        Some(backend) => {
+            let backend = Arc::clone(backend);
+            tokio::task::spawn_blocking(move || backend.read_snapshot())
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+                .and_then(|s| serde_json::to_value(s).ok())
+        }
+        None => None,
+    };
+    let config_raw = std::fs::read_to_string(rt.paths.config_file()).ok();
+    let settings_raw = std::fs::read_to_string(rt.paths.settings_file()).ok();
+    let ts_ms = crate::events::now_unix_ms();
+    let out_path = backup_dir.join(format!("onboarding-{ts_ms}.json"));
+    let payload = json!({
+        "capturedAtMs": ts_ms,
+        "homeDir": rt.paths.home().display().to_string(),
+        "systemProxySnapshot": existing_proxy,
+        "configJson": config_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+        "settingsJson": settings_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+    });
+    let bytes = serde_json::to_vec_pretty(&payload).unwrap_or_default();
+    if let Err(err) = crate::paths::write_private_atomic(&out_path, &bytes) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL)
+                .with_detail(format!("write onboarding backup failed: {err}")),
+            cors,
+        );
+    }
+    json_response(
+        StatusCode::OK,
+        json!({ "snapshotPath": out_path.display().to_string() }),
+        cors,
+    )
+}
+
+async fn onboarding_provider_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let provider_val = body
+        .get("provider")
+        .cloned()
+        .unwrap_or_else(|| body.clone());
+    let key_str = body
+        .get("key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let id = provider_val
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("onboarding-custom")
+        .to_string();
+    let name = provider_val
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&id)
+        .to_string();
+    let base_url = provider_val
+        .get("baseUrl")
+        .or_else(|| provider_val.get("base_url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://api.openai.com/v1")
+        .to_string();
+    let protocol: qioqio_contract::ProviderProtocol = provider_val
+        .get("protocol")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or(qioqio_contract::ProviderProtocol::OpenaiCompat);
+    let hosts: Vec<String> = provider_val
+        .get("hosts")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let enabled = provider_val
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let local = provider_val
+        .get("local")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let meta = qioqio_policy::providers::ProviderMeta {
+        id: id.clone(),
+        name,
+        base_url,
+        protocol,
+        hosts,
+        enabled,
+        local,
+        config_source: Some("onboarding".to_string()),
+        ..qioqio_policy::providers::ProviderMeta::default()
+    };
+    let now_ms = crate::events::now_unix_ms() as f64;
+    let saved = match crate::providers::create_provider(
+        meta.clone(),
+        &rt.plane,
+        &rt.paths.providers_file(),
+        now_ms,
+    ) {
+        Ok(p) => p,
+        Err(detail) if detail.contains("already exists") => {
+            match crate::providers::patch_provider(
+                &id,
+                crate::providers::ProviderPatchInput {
+                    name: Some(meta.name),
+                    base_url: Some(meta.base_url),
+                    protocol: Some(meta.protocol),
+                    hosts: Some(meta.hosts),
+                    enabled: Some(meta.enabled),
+                    local: Some(meta.local),
+                    price: None,
+                    auth_type: None,
+                    health: None,
+                },
+                &rt.plane,
+                &rt.paths.providers_file(),
+                now_ms,
+            ) {
+                Ok(Some(p)) => p,
+                Ok(None) => return bad_request("provider disappeared during update", cors),
+                Err(e) => return bad_request(&e, cors),
+            }
+        }
+        Err(detail) => return bad_request(&detail, cors),
+    };
+    if let Some(raw_key) = key_str
+        && let Err(detail) = rt.key_store.set_key(&saved.id, &raw_key, unix_seconds())
+    {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        );
+    }
+    let view = rt
+        .plane
+        .providers()
+        .map(|reg| serde_json::to_value(reg.to_contract(&saved)).unwrap_or_default())
+        .unwrap_or_default();
+    rt.bus.publish(
+        "provider.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "providerId": saved.id, "action": "onboarding_upserted" }),
+    );
+    json_response(StatusCode::OK, view, cors)
+}
+
+async fn gateway_test_request_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let started = std::time::Instant::now();
+    let requested_model = body
+        .as_ref()
+        .and_then(|v| v.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let requested_provider = body
+        .as_ref()
+        .and_then(|v| v.get("providerId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let dry_run = body
+        .as_ref()
+        .and_then(|v| v.get("dryRun"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let resolved = rt.resolved_ports_snapshot();
+    if resolved.frontend == 0 || resolved.mitm == 0 {
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "ok": false,
+                "ttftMs": (started.elapsed().as_secs_f64() * 1000.0).round(),
+                "marker": format!("gw-offline-{}", crate::events::now_unix_ms()),
+                "detail": "frontend or mitm listener is not bound",
+            }),
+            cors,
+        );
+    }
+
+    let frontend_reachable =
+        tokio::net::TcpStream::connect((qioqio_contract::ports::BIND_HOST, resolved.frontend))
+            .await
+            .is_ok();
+    let mitm_reachable =
+        tokio::net::TcpStream::connect((qioqio_contract::ports::BIND_HOST, resolved.mitm))
+            .await
+            .is_ok();
+
+    let model =
+        requested_model.unwrap_or_else(|| rt.models.choose_selection("openai-responses", "", "").0);
+    let snap = rt.plane.snapshot();
+    let evaluator =
+        qioqio_policy::PolicyEvaluator::new(&snap.bypass, &snap.rules, snap.providers.as_deref());
+    let dry_input = qioqio_contract::DryRunInput {
+        host: "api.openai.com".to_string(),
+        port: 443,
+        method: Some("POST".to_string()),
+        path: Some("/v1/responses".to_string()),
+        app_stable_key: None,
+        ingress_mode: qioqio_contract::IngressMode::ConsoleLaunch,
+    };
+    let eval_res = evaluator.dry_run(&snap.endpoints, &dry_input, &model, false);
+
+    let target_provider = requested_provider
+        .or_else(|| {
+            eval_res
+                .primary
+                .provider
+                .clone()
+                .filter(|p| !p.starts_with("group:") && p != "intent:auto")
+        })
+        .or_else(|| {
+            snap.providers.as_deref().and_then(|reg| {
+                reg.list()
+                    .into_iter()
+                    .find(|p| p.enabled && (p.local || reg.key_stored(&p.id)))
+                    .map(|p| p.id.clone())
+            })
+        });
+
+    let mut probe_detail = String::new();
+    let mut probe_ok = true;
+    if !dry_run
+        && let Some(ref pid) = target_provider
+        && let Some(reg) = snap.providers.as_deref()
+        && let Some(meta) = reg.get(pid)
+        && (meta.local || reg.key_stored(pid))
+    {
+        match crate::providers::probe_provider(
+            pid,
+            &rt.plane,
+            &rt.key_store,
+            &rt.paths.providers_file(),
+        )
+        .await
+        {
+            Ok(res) => {
+                probe_ok = res.ok;
+                probe_detail = if res.ok {
+                    format!("upstream {pid} probed ok")
+                } else {
+                    res.error
+                        .unwrap_or_else(|| format!("upstream {pid} probe failed"))
+                };
+            }
+            Err(err) => {
+                probe_ok = false;
+                probe_detail = err;
+            }
+        }
+    }
+
+    let elapsed_ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    let ok = frontend_reachable && mitm_reachable && probe_ok;
+    let marker = format!("qioqio-test-{}", crate::events::now_unix_ms());
+    let detail = if !frontend_reachable || !mitm_reachable {
+        format!(
+            "loopback listener unreachable (frontend={frontend_reachable}, mitm={mitm_reachable})"
+        )
+    } else if !probe_detail.is_empty() {
+        probe_detail
+    } else {
+        format!(
+            "Frontend 127.0.0.1:{} + MITM 127.0.0.1:{} ready; decision={}",
+            resolved.frontend, resolved.mitm, eval_res.primary.decision
+        )
+    };
+
+    json_response(
+        StatusCode::OK,
+        json!({
+            "ok": ok,
+            "ttftMs": elapsed_ms,
+            "marker": marker,
+            "decision": eval_res.primary.decision,
+            "provider": target_provider,
+            "model": model,
+            "frontendPort": resolved.frontend,
+            "mitmPort": resolved.mitm,
+            "detail": detail,
+        }),
+        cors,
+    )
 }
 
 // ---------------------------------------------------------------------------

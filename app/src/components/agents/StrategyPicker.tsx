@@ -86,9 +86,13 @@ export function StrategyPicker({
   const choose = (k: StrategyKind) => {
     if (k === value.kind) return;
     if (k === "route") {
-      const mid = recentModel ?? "claude-sonnet-4.5";
+      const mid = recentModel ?? models.find((x) => x.enabled)?.id ?? models[0]?.id ?? "";
       const m = models.find((x) => x.id === mid);
-      onChange({ kind: "route", model: mid, provider: m?.providers[0] ?? "anthropic" });
+      onChange({
+        kind: "route",
+        model: mid,
+        provider: m?.providers[0] ?? providers.find((p) => p.enabled)?.id ?? providers[0]?.id ?? "",
+      });
     } else onChange({ kind: k } as Strategy);
   };
   const onKey = (e: React.KeyboardEvent) => {

@@ -611,7 +611,7 @@ impl<'a> PolicyEvaluator<'a> {
         original_model: &str,
     ) -> PolicyDecision {
         if let qioqio_contract::RuleAction::Route { provider, .. } = action
-            && provider.starts_with("group:")
+            && (provider.starts_with("group:") || provider == "intent:auto")
         {
             return decision;
         }

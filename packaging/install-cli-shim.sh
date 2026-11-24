@@ -14,13 +14,18 @@ find_qioqio_bin() {
     printf '%s\n' "${QIOQIO_BIN}"
     return 0
   fi
-  if command -v qioqio >/dev/null 2>&1; then
-    command -v qioqio
-    return 0
-  fi
+  for name in qioqio-cli qioqio; do
+    if command -v "$name" >/dev/null 2>&1; then
+      command -v "$name"
+      return 0
+    fi
+  done
   for cand in \
+    "${HOME}/.local/share/qioqio/bin/qioqio-cli" \
     "${HOME}/.local/share/qioqio/bin/qioqio" \
+    "${ROOT_DIR}/target/release/qioqio-cli" \
     "${ROOT_DIR}/target/release/qioqio" \
+    "${ROOT_DIR}/target/debug/qioqio-cli" \
     "${ROOT_DIR}/target/debug/qioqio"; do
     if [[ -x "${cand}" ]]; then
       printf '%s\n' "${cand}"
@@ -31,7 +36,7 @@ find_qioqio_bin() {
 }
 
 if ! BIN="$(find_qioqio_bin)"; then
-  echo "qioqio binary not found; build with 'cargo build --release -p qioqio-cli --offline' or set QIOQIO_BIN" >&2
+  echo "qioqio-cli binary not found; build with 'RUSTC_WRAPPER= cargo build --release -p qioqio-cli --offline' or set QIOQIO_BIN" >&2
   exit 1
 fi
 

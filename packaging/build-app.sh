@@ -90,8 +90,11 @@ APP_PATH="$(find "$SRC_BUNDLE" -maxdepth 1 -name '*.app' | head -1)"
 cp -R "$APP_PATH" "$OUT_DIR/"
 
 {
-  echo "buildKind=unsigned-dev-build"
-  [[ -n "$IDENTITY" ]] && echo "buildKind=signed-dev-build (not notarized)"
+  if [[ -n "$IDENTITY" ]]; then
+    echo "buildKind=signed-dev-build (not notarized)"
+  else
+    echo "buildKind=unsigned-dev-build"
+  fi
   echo "target=$TARGET"
   echo "hostArch=$ARCH"
   echo "appBundle=$(basename "$APP_PATH")"

@@ -78,6 +78,10 @@ pub struct ServeOptions {
     pub supervision: Option<SupervisionConfig>,
     /// 测试注入：覆盖 home 目录（绕过进程级 env，允许并行测试隔离）。
     pub home_override: Option<std::path::PathBuf>,
+    /// 测试注入：覆盖本地 Agent 扫描 Home 目录（允许 ephemeral 测试验证 /api/discovery）。
+    pub scan_home_override: Option<std::path::PathBuf>,
+    /// 测试注入：覆盖本地 Agent 扫描 Applications 目录。
+    pub scan_applications_override: Option<std::path::PathBuf>,
     /// 测试注入：SSE 心跳间隔（生产恒 15s）。
     pub sse_heartbeat: Option<Duration>,
     /// 测试注入：显式 System Proxy backend（预置 active/失败注入用）。
@@ -330,6 +334,9 @@ pub struct DaemonRuntime {
     pub supervision: SupervisionConfig,
     /// ephemeral 测试模式（禁用监督重启——重启会换临时端口，探测语义不成立）。
     pub ephemeral: bool,
+    /// 可选测试覆盖：Agent 扫描 Home 与 Applications 目录。
+    pub scan_home_override: Option<std::path::PathBuf>,
+    pub scan_applications_override: Option<std::path::PathBuf>,
     /// SSE 心跳间隔（生产 15s；测试可调短）。
     pub sse_heartbeat: Duration,
     /// 关机信号。
@@ -340,6 +347,8 @@ pub struct DaemonRuntime {
     pub control_port: AtomicU16,
     /// 进程启动时刻。
     pub started_at: Instant,
+    /// 进程启动 UNIX 毫秒时间戳。
+    pub started_unix_ms: u64,
     /// 单实例锁（持有至进程结束）。
     _instance_lock: InstanceLock,
 }
@@ -1048,39 +1057,58 @@ impl DaemonRuntime {
         })
     }
 
-    /// 扫描本机已安装的常见 CLI / Desktop 应用（ephemeral 测试模式默认跳过以保证确定性）。
+    /// 扫描本机已安装的常见 CLI / Desktop 应用（ephemeral 测试模式默认跳过，除非显式注入 scan_home_override）。
     pub fn scan_local_agents(&self) {
-        if self.ephemeral {
+        if self.ephemeral && self.scan_home_override.is_none() {
             return;
         }
-        let path_env = std::env::var("PATH").ok();
-        let home_dir = std::env::var("HOME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(std::path::PathBuf::from);
+        let path_env = if self.scan_home_override.is_some() {
+            None
+        } else {
+            std::env::var("PATH").ok()
+        };
+        let home_dir = self.scan_home_override.clone().or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+        });
         let shim_dir = std::env::var("QIOQIO_SHIM_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(std::path::PathBuf::from)
-            .or_else(|| {
-                home_dir
-                    .as_ref()
-                    .map(|h| h.join(".local/share/qioqio/bin"))
-            });
-        let app_dir = std::path::Path::new("/Applications");
-        self.agents.scan_local_installations_with_home(
+            .or_else(|| home_dir.as_ref().map(|h| h.join(".local/share/qioqio/bin")));
+        let fallback_app_dir = std::path::Path::new("/Applications");
+        let app_dir = if let Some(ref custom) = self.scan_applications_override {
+            custom.exists().then_some(custom.as_path())
+        } else if self.scan_home_override.is_none() && fallback_app_dir.exists() {
+            Some(fallback_app_dir)
+        } else {
+            None
+        };
+        let now_ms = crate::events::now_unix_ms() as f64;
+        let rules_path = self.paths.rules_file();
+        self.agents.scan_local_installations_reconcile(
             path_env.as_deref(),
             shim_dir.as_deref(),
-            app_dir.exists().then_some(app_dir),
+            app_dir,
             home_dir.as_deref(),
-            true,
-            crate::events::now_unix_ms() as f64,
+            self.scan_home_override.is_none(),
+            Some((&self.plane, &rules_path)),
+            Some(self.system_proxy_context.process.as_ref()),
+            now_ms,
         );
+        self.agents
+            .sync_running_processes(self.system_proxy_context.process.as_ref(), now_ms);
     }
 
     /// 只读扫描本机 Claude Code / Pi / Codex 能力并与 QioQio 插件/MCP 归并。
     pub fn scan_capabilities(&self) -> crate::capabilities::CapabilitySnapshot {
-        let path_env = std::env::var("PATH").ok();
+        let path_env = if self.scan_home_override.is_some() {
+            None
+        } else {
+            std::env::var("PATH").ok()
+        };
         let override_home = std::env::var("QIOQIO_CAPABILITIES_HOME")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -1099,11 +1127,7 @@ impl DaemonRuntime {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(std::path::PathBuf::from)
-            .or_else(|| {
-                home_dir
-                    .as_ref()
-                    .map(|h| h.join(".local/share/qioqio/bin"))
-            });
+            .or_else(|| home_dir.as_ref().map(|h| h.join(".local/share/qioqio/bin")));
         let search_dirs = crate::agents::build_augmented_search_paths(
             path_env.as_deref(),
             home_dir.as_deref(),
@@ -1121,6 +1145,65 @@ impl DaemonRuntime {
             Some(qioqio_skills_dir.as_path()),
             crate::events::now_unix_ms(),
         )
+    }
+
+    /// 返回可用的 System Proxy 后端（若为生产 macOS 路径且内嵌 `scproxy` 尚未编译，则按需编译缓存）。
+    pub async fn active_proxy_backend(
+        &self,
+    ) -> std::result::Result<
+        Option<Arc<dyn qioqio_platform::backend::SystemProxyBackend>>,
+        qioqio_platform::PlatformError,
+    > {
+        let Some(backend) = self.proxy.backend() else {
+            return Ok(None);
+        };
+        if !self.proxy_ensure_embedded_helper {
+            return Ok(Some(Arc::clone(backend)));
+        }
+        let bin_dir = self.paths.runtime_bin_dir();
+        let compiled = tokio::task::spawn_blocking(move || {
+            qioqio_platform::ScProxySystemProxyBackend::ensure_embedded_helper(&bin_dir).map(
+                |helper| {
+                    Arc::new(qioqio_platform::ScProxySystemProxyBackend::new(helper))
+                        as Arc<dyn qioqio_platform::backend::SystemProxyBackend>
+                },
+            )
+        })
+        .await
+        .map_err(|err| {
+            qioqio_platform::PlatformError::ScProxy(format!("join helper task: {err}"))
+        })?;
+        compiled.map(Some)
+    }
+
+    /// 构造当前 Daemon 构建与运行态版本信息（`include_local_paths=false` 时不暴露本机文件系统路径）。
+    #[must_use]
+    pub fn build_info(&self, include_local_paths: bool) -> qioqio_contract::DaemonBuildInfo {
+        let control_port = self.control_port.load(Ordering::SeqCst);
+        let binary_path = if include_local_paths {
+            std::env::current_exe()
+                .ok()
+                .map(|p| p.display().to_string())
+        } else {
+            None
+        };
+        let home_dir = if include_local_paths {
+            Some(self.paths.home().display().to_string())
+        } else {
+            None
+        };
+        qioqio_contract::DaemonBuildInfo {
+            version: qioqio_core::VERSION.to_string(),
+            git_sha: qioqio_core::GIT_SHA.to_string(),
+            build_id: qioqio_core::build_id(),
+            build_profile: qioqio_core::BUILD_PROFILE.to_string(),
+            build_timestamp: qioqio_core::build_timestamp_secs(),
+            api_revision: qioqio_core::DAEMON_API_REVISION,
+            started_at: Some(self.started_unix_ms),
+            binary_path,
+            home_dir,
+            control_addr: Some(format!("127.0.0.1:{control_port}")),
+        }
     }
 
     /// 当前解析端口快照。
@@ -1190,6 +1273,11 @@ fn load_policy_stores(
         "endpoints",
     );
     let bypass_text = read_policy_file(&policy_dir.join("policy.json"), &mut degraded, "policy");
+    let overrides_text = read_policy_file(
+        &policy_dir.join("overrides.json"),
+        &mut degraded,
+        "overrides",
+    );
     let providers_text = read_policy_file(
         &policy_dir.join("providers.json"),
         &mut degraded,
@@ -1211,30 +1299,47 @@ fn load_policy_stores(
             EndpointRegistry::builtin()
         }),
     };
+    let overrides_value = overrides_text.and_then(|text| {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+        if parsed.is_null() && !text.trim().is_empty() {
+            degraded.push("overrides: parse error".to_string());
+        }
+        (!parsed.is_null()).then_some(parsed)
+    });
     let bypass = match bypass_text {
-        None => BypassConfig::builtin(),
+        None => {
+            if overrides_value.is_some() {
+                let policy_val =
+                    serde_json::from_str(qioqio_policy::defaults::POLICY_JSON).unwrap_or_default();
+                BypassConfig::from_json(&policy_val, overrides_value.as_ref())
+                    .unwrap_or_else(|_| BypassConfig::builtin())
+            } else {
+                BypassConfig::builtin()
+            }
+        }
         Some(text) => {
             let value: serde_json::Value =
                 serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
             if value.is_null() && !text.trim().is_empty() {
                 degraded.push("policy: parse error".to_string());
             }
-            BypassConfig::from_json(&value, None).unwrap_or_else(|err| {
+            BypassConfig::from_json(&value, overrides_value.as_ref()).unwrap_or_else(|err| {
                 degraded.push(format!("policy: invalid document: {err}"));
                 BypassConfig::builtin()
             })
         }
     };
     let providers_registry = match providers_text {
-        None => ProviderRegistry::with_defaults(),
+        None => ProviderRegistry::empty(),
         Some(text) => match serde_json::from_str::<qioqio_policy::ProvidersDocument>(&text) {
             Ok(doc) => ProviderRegistry::from_document(&doc).unwrap_or_else(|err| {
                 degraded.push(format!("providers: invalid document: {err}"));
-                ProviderRegistry::with_defaults()
+                ProviderRegistry::empty()
             }),
             Err(err) => {
                 degraded.push(format!("providers: parse error: {err}"));
-                ProviderRegistry::with_defaults()
+                ProviderRegistry::empty()
             }
         },
     };
@@ -1410,6 +1515,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
 
     // 策略平面。
     let stores = load_policy_stores(&paths, &logger, &diagnostics);
+    stores.plane.set_https_inspection(settings.https_inspection);
 
     // CA。
     let ca: Option<Arc<LeafCertAuthority>> = match crate::ca::ensure_ca(&paths.ca_store()) {
@@ -1521,15 +1627,11 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         .plane
         .providers()
         .map(|reg| (*reg).clone())
-        .unwrap_or_else(ProviderRegistry::with_defaults)
+        .unwrap_or_else(ProviderRegistry::empty)
         .with_keystore(qioqio_policy::providers::KeyStoreHandle::new(
             Arc::clone(&key_store) as Arc<dyn qioqio_policy::providers::KeyStore>,
         ));
     stores.plane.update_providers(updated_reg);
-    let llm = Arc::new(
-        LlmGateway::new(KeyResolver::new(Arc::clone(&keychain_backend)))
-            .with_selection(stores.selection.clone()),
-    );
     let models = Arc::new(crate::models::ModelCatalogStore::load_or_init(
         paths.models_catalog_file(),
         paths.models_file(),
@@ -1543,6 +1645,22 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         paths.routing_groups_file(),
         paths.intent_routing_file(),
     ));
+    let key_resolver = KeyResolver::new(Arc::clone(&keychain_backend));
+    let live_route_resolver: Arc<dyn qioqio_gateway::llm::LiveRouteResolver> =
+        Arc::new(crate::routing::DaemonLiveRouteResolver::new(
+            Arc::clone(&routing),
+            Arc::clone(&models),
+            Arc::clone(&subscriptions),
+            Arc::clone(&key_store),
+            Arc::clone(&keychain_backend),
+            key_resolver.clone(),
+            Arc::clone(&stores.plane),
+        ));
+    let llm = Arc::new(
+        LlmGateway::new(key_resolver)
+            .with_selection(stores.selection.clone())
+            .with_live_resolver(live_route_resolver),
+    );
     let extensions = Arc::new(crate::extensions::ExtensionStore::load_or_init(
         paths.middleware_file(),
         paths.hooks_file(),
@@ -1768,11 +1886,14 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         control_listener: Arc::new(control_listener),
         supervision,
         ephemeral: options.ephemeral_ports,
+        scan_home_override: options.scan_home_override.clone(),
+        scan_applications_override: options.scan_applications_override.clone(),
         sse_heartbeat: options.sse_heartbeat.unwrap_or(Duration::from_secs(15)),
         shutdown_tx,
         shutting_down: AtomicBool::new(false),
         control_port: AtomicU16::new(control_port),
         started_at: Instant::now(),
+        started_unix_ms: crate::events::now_unix_ms(),
         _instance_lock: instance_lock,
     });
 
@@ -1946,12 +2067,20 @@ fn runtimeless_log(logger: &Logger, diagnostics: &DiagnosticStore, error: String
     );
 }
 
-/// 写 daemon-state.json（0600；仅元数据：pid/phase/端口）。
+/// 写 daemon-state.json（0600；仅元数据：pid/phase/端口/版本）。
 fn write_daemon_state(runtime: &DaemonRuntime, phase: RuntimePhase) {
     let ports = runtime.resolved_ports_snapshot();
+    let info = runtime.build_info(true);
     let body = serde_json::json!({
         "pid": std::process::id(),
         "phase": phase,
+        "version": info.version,
+        "gitSha": info.git_sha,
+        "buildId": info.build_id,
+        "buildProfile": info.build_profile,
+        "apiRevision": info.api_revision,
+        "startedAt": info.started_at,
+        "binaryPath": info.binary_path,
         "ports": {
             "control": ports.control,
             "frontend": ports.frontend,

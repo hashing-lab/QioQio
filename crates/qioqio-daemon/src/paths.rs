@@ -137,6 +137,30 @@ impl Paths {
         self.policy_dir.join("rules.json")
     }
 
+    /// Endpoint 注册表持久化文件（`<home>/config/endpoints.json`，0600）。
+    #[must_use]
+    pub fn endpoints_file(&self) -> PathBuf {
+        self.policy_dir.join("endpoints.json")
+    }
+
+    /// 全局与 Endpoint Bypass 规则持久化文件（`<home>/config/policy.json`，0600）。
+    #[must_use]
+    pub fn policy_file(&self) -> PathBuf {
+        self.policy_dir.join("policy.json")
+    }
+
+    /// 应用级 Legacy Bypass 覆盖文件（`<home>/config/overrides.json`，0600）。
+    #[must_use]
+    pub fn overrides_file(&self) -> PathBuf {
+        self.policy_dir.join("overrides.json")
+    }
+
+    /// Onboarding 代理/配置快照备份目录（`<home>/backups`）。
+    #[must_use]
+    pub fn backups_dir(&self) -> PathBuf {
+        self.home.join("backups")
+    }
+
     /// Provider 注册表持久化文件（`<home>/config/providers.json`，0600，绝无密钥）。
     #[must_use]
     pub fn providers_file(&self) -> PathBuf {

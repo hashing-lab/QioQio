@@ -177,6 +177,13 @@ export function shortModel(id: string, models: Model[]) {
 export function actionLabel(a: Strategy, models: Model[], providers: Provider[]) {
   switch (a.kind) {
     case "route": {
+      if (a.provider === "intent:auto") {
+        return a.model ? `${modelName(a.model, models)} · 自动意图路由` : "自动意图路由 (intent:auto)";
+      }
+      if (a.provider.startsWith("group:")) {
+        const gid = a.provider.slice("group:".length);
+        return a.model ? `${modelName(a.model, models)} · 路由组 ${gid}` : `路由组 ${gid}`;
+      }
       const p = providers.find((x) => x.id === a.provider)?.name ?? a.provider;
       return `${modelName(a.model, models)} · ${p}`;
     }

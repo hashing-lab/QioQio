@@ -7,19 +7,24 @@
 //! - Intent Classifier 与主候选路由解耦且可选：超时、HTTP 失败、无效 JSON 或模型不可用均确定性回退，绝不丢请求。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use http::Method;
 use qioqio_contract::{
-    AffinityMode, AttemptRecord, FailoverPolicy, FailureKind, IntentDecisionTrace,
-    IntentRouterConfig, Model, ProviderCircuitSnapshot, ProviderProtocol, RoutingCandidate,
-    RoutingExplanation, RoutingGroup, RoutingStrategy, Rule, RuleAction, RuleMatch, RuleOrigin,
-    Strategy, SubscriptionAccount,
+    AffinityMode, AttemptRecord, FailoverPolicy, FailureKind, FallbackInfo, IntentDecisionTrace,
+    IntentRouterConfig, Model, PolicyDecision, ProviderCircuitSnapshot, ProviderHealth,
+    ProviderProtocol, RoutingCandidate, RoutingExplanation, RoutingGroup, RoutingStrategy, Rule,
+    RuleAction, RuleMatch, RuleOrigin, Strategy, SubscriptionAccount,
 };
 use qioqio_gateway::PolicyPlane;
-use qioqio_policy::ProviderRegistry;
+use qioqio_gateway::llm::{
+    KeyResolver, LiveRouteResolver, RouteOutcome, RoutePlan, adapter_kind_or_error, parse_base_url,
+};
+use qioqio_platform::keychain::KeychainBackend;
 use qioqio_policy::failover::{
     CircuitAccess, CircuitBreakerRegistry, check_protocol_failover_compatibility,
     classify_retry_decision, resolve_session_key,
@@ -30,12 +35,14 @@ use qioqio_policy::routing_engine::{
     parse_classifier_json_output, resolve_group, validate_routing_group,
 };
 use qioqio_policy::rules::{OrderedRuleStore, RoutingRule, RulePatch, RuleUpdate};
+use qioqio_policy::{AppIdentity, ProviderRegistry};
 use serde::{Deserialize, Serialize};
 
+use crate::events::now_unix_ms;
 use crate::models::ModelCatalogStore;
 use crate::paths::write_private_atomic;
 use crate::providers::{KeychainKeyStore, http_request_bytes, scrub_secrets};
-use crate::subscriptions::SubscriptionStore;
+use crate::subscriptions::{ScopedSubscriptionCredentialReader, SubscriptionStore};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -656,6 +663,76 @@ impl RoutingStore {
         let active_sessions = guard.state.session_affinity.len();
         let circuits = guard.circuits.snapshots(now_secs);
         (circuits, active_sessions)
+    }
+
+    /// 占用或确认一个实时熔断槽位（用于 HalfOpen 限流探测）。
+    pub fn try_acquire_circuit_slot(
+        &self,
+        provider_id: &str,
+        now_secs: f64,
+        half_open_probe_limit: u32,
+    ) -> CircuitAccess {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .circuits
+            .check_access(provider_id, now_secs, half_open_probe_limit.max(1))
+    }
+
+    /// 依据真实上游 HTTP / 传输结果更新熔断器（仅影响后续请求，不重试当前已提交请求）。
+    pub fn record_upstream_outcome(
+        &self,
+        provider_id: &str,
+        group_id: Option<&str>,
+        status: Option<u16>,
+        transport_err: bool,
+        now_secs: f64,
+    ) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cooldown_secs = group_id
+            .and_then(|gid| guard.config.groups.get(gid))
+            .map_or(30, |g| g.failover_policy.cooldown_secs.max(1));
+        if transport_err {
+            guard.circuits.record_failure(
+                provider_id,
+                FailureKind::ConnectFailed,
+                now_secs,
+                cooldown_secs,
+            );
+            return;
+        }
+        match status {
+            Some(429) => guard.circuits.record_failure(
+                provider_id,
+                FailureKind::HttpRateLimited,
+                now_secs,
+                cooldown_secs,
+            ),
+            Some(401 | 403) => guard.circuits.record_failure(
+                provider_id,
+                FailureKind::HttpAuthError,
+                now_secs,
+                cooldown_secs,
+            ),
+            Some(s) if s >= 500 => guard.circuits.record_failure(
+                provider_id,
+                FailureKind::HttpServerError,
+                now_secs,
+                cooldown_secs,
+            ),
+            Some(s) if s >= 400 => guard.circuits.record_failure(
+                provider_id,
+                FailureKind::HttpClientError,
+                now_secs,
+                cooldown_secs,
+            ),
+            _ => guard.circuits.record_success(provider_id),
+        }
     }
 
     /// 清理会话粘性状态（指定 `session_id` 时按显式/前缀变体精确清理；为 `None` 时全部清空），返回清理条数。
@@ -1400,10 +1477,33 @@ fn extract_classifier_message_text(bytes: &[u8]) -> Option<String> {
 /// 列出全部规则（含末尾合成的 `default` 规则视图，与前端 `Routing.tsx` 对齐）。
 #[must_use]
 pub fn list_canonical_rules(plane: &PolicyPlane) -> Vec<Rule> {
+    list_canonical_rules_with_hits(plane, &BTreeMap::new())
+}
+
+/// 列出全部规则并融合过去 24 小时真实请求命中统计 (`hits24h`, `lastHitAt`)。
+#[must_use]
+pub fn list_canonical_rules_with_hits(
+    plane: &PolicyPlane,
+    hits: &BTreeMap<String, (u64, f64)>,
+) -> Vec<Rule> {
     let store = plane.rules();
     let ordered = store.ordered_rules();
-    let mut out: Vec<Rule> = ordered.iter().map(RoutingRule::to_contract).collect();
+    let mut out: Vec<Rule> = ordered
+        .iter()
+        .map(|r| {
+            let mut item = r.to_contract();
+            if let Some((count, last_ts)) = hits.get(&item.id) {
+                item.hits24h = *count;
+                item.last_hit_at = (*last_ts > 0.0).then_some(*last_ts);
+            }
+            item
+        })
+        .collect();
     let max_order = out.iter().map(|r| r.order).max().unwrap_or(0);
+    let (def_hits, def_last) = hits
+        .get("default")
+        .map(|(c, ts)| (*c, (*ts > 0.0).then_some(*ts)))
+        .unwrap_or((0, None));
     out.push(Rule {
         id: "default".to_string(),
         name: "Default".to_string(),
@@ -1412,11 +1512,380 @@ pub fn list_canonical_rules(plane: &PolicyPlane) -> Vec<Rule> {
         order: max_order + 100,
         match_: RuleMatch::default(),
         action: store.default_action().clone(),
-        hits24h: 0,
-        last_hit_at: None,
+        hits24h: def_hits,
+        last_hit_at: def_last,
         updated_at: None,
     });
     out
+}
+
+/// 真实数据面动态路由解析器（连接 Routing Group / Intent / Model Catalog / Subscription Credentials / 熔断反馈）。
+pub struct DaemonLiveRouteResolver {
+    routing: Arc<RoutingStore>,
+    models: Arc<ModelCatalogStore>,
+    subscriptions: Arc<SubscriptionStore>,
+    key_store: Arc<KeychainKeyStore>,
+    keychain: Arc<dyn KeychainBackend>,
+    keys: KeyResolver,
+    plane: Arc<PolicyPlane>,
+}
+
+struct PlanProviderRequest<'a> {
+    provider_id: &'a str,
+    logical_model: &'a str,
+    model_source: String,
+    routing_group_id: Option<String>,
+    account_id: Option<String>,
+    fallback: Option<FallbackInfo>,
+}
+
+impl DaemonLiveRouteResolver {
+    /// 组装运行期动态路由解析器。
+    #[must_use]
+    pub fn new(
+        routing: Arc<RoutingStore>,
+        models: Arc<ModelCatalogStore>,
+        subscriptions: Arc<SubscriptionStore>,
+        key_store: Arc<KeychainKeyStore>,
+        keychain: Arc<dyn KeychainBackend>,
+        keys: KeyResolver,
+        plane: Arc<PolicyPlane>,
+    ) -> Self {
+        Self {
+            routing,
+            models,
+            subscriptions,
+            key_store,
+            keychain,
+            keys,
+            plane,
+        }
+    }
+
+    fn resolve_plan_for_provider(
+        &self,
+        plane: &PolicyPlane,
+        req: PlanProviderRequest<'_>,
+    ) -> RouteOutcome {
+        let PlanProviderRequest {
+            provider_id,
+            logical_model,
+            model_source,
+            routing_group_id,
+            account_id,
+            fallback,
+        } = req;
+        let mut effective_model = logical_model.to_string();
+        if !logical_model.is_empty()
+            && let Some(cat) = self.models.get_model(logical_model)
+        {
+            if !cat.enabled {
+                return RouteOutcome::DegradeKeep {
+                    detail: format!("model '{}' is disabled in Model Catalog", cat.id),
+                };
+            }
+            if let Some(entries) = &cat.provider_entries
+                && let Some(entry) = entries.iter().find(|e| e.provider_id == provider_id)
+            {
+                if !entry.enabled {
+                    return RouteOutcome::DegradeKeep {
+                        detail: format!(
+                            "model '{}' is disabled for provider '{}' in Model Catalog",
+                            cat.id, provider_id
+                        ),
+                    };
+                }
+                if !entry.provider_model_id.trim().is_empty() {
+                    effective_model = entry.provider_model_id.trim().to_string();
+                }
+            }
+        }
+
+        let providers = plane.providers();
+        let Some(meta) = providers
+            .as_deref()
+            .and_then(|registry| registry.get(provider_id))
+        else {
+            return RouteOutcome::DegradeKeep {
+                detail: format!("route provider '{provider_id}' not in registry; degraded to keep"),
+            };
+        };
+        if !meta.usable() {
+            return RouteOutcome::DegradeKeep {
+                detail: format!("route provider '{provider_id}' unavailable or disabled"),
+            };
+        }
+        let (authority, use_tls, base_path) = match parse_base_url(&meta.base_url) {
+            Ok(parts) => parts,
+            Err(detail) => {
+                return RouteOutcome::DegradeKeep {
+                    detail: format!("provider base_url invalid: {detail}"),
+                };
+            }
+        };
+
+        let (authorization, api_key_header, anthropic_version) = if let Some(ref sub_id) =
+            account_id
+        {
+            let reader =
+                ScopedSubscriptionCredentialReader::new(sub_id, Arc::clone(&self.keychain));
+            match reader.read_token_set(sub_id) {
+                Ok(Some(tokens)) => (
+                    Some(format!("Bearer {}", tokens.access_token)),
+                    None,
+                    (meta.protocol == ProviderProtocol::Anthropic)
+                        .then(|| "2023-06-01".to_string()),
+                ),
+                Ok(None) => {
+                    return RouteOutcome::DegradeKeep {
+                        detail: format!("subscription account '{sub_id}' has no stored token"),
+                    };
+                }
+                Err(err) => {
+                    return RouteOutcome::DegradeKeep {
+                        detail: format!("subscription token unavailable: {err}"),
+                    };
+                }
+            }
+        } else {
+            match meta.protocol {
+                ProviderProtocol::Anthropic => match self.keys.raw_key_for(provider_id) {
+                    Ok(raw) => (
+                        None,
+                        raw.map(|k| ("x-api-key".to_string(), k)),
+                        Some("2023-06-01".to_string()),
+                    ),
+                    Err(err) => {
+                        return RouteOutcome::DegradeKeep {
+                            detail: format!("provider key unavailable: {err}; degraded to keep"),
+                        };
+                    }
+                },
+                _ => match self.keys.bearer_for(provider_id) {
+                    Ok(bearer) => (bearer, None, None),
+                    Err(err) => {
+                        return RouteOutcome::DegradeKeep {
+                            detail: format!("provider key unavailable: {err}; degraded to keep"),
+                        };
+                    }
+                },
+            }
+        };
+
+        RouteOutcome::Route(Box::new(RoutePlan {
+            provider: provider_id.to_string(),
+            model: effective_model,
+            model_source,
+            authority,
+            use_tls,
+            base_path,
+            authorization,
+            api_key_header,
+            anthropic_version,
+            routing_group_id,
+            account_id,
+            fallback,
+        }))
+    }
+}
+
+impl LiveRouteResolver for DaemonLiveRouteResolver {
+    fn resolve_route<'a>(
+        &'a self,
+        plane: &'a PolicyPlane,
+        decision: &'a PolicyDecision,
+        identity: &'a AppIdentity,
+        session_id: &'a str,
+        requested_model: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Option<RouteOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            let adapter = decision.adapter.as_deref().unwrap_or("");
+            if let Err(err) = adapter_kind_or_error(adapter) {
+                return Some(RouteOutcome::Unsupported {
+                    detail: err.to_string(),
+                });
+            }
+
+            let raw_provider = decision.provider.as_deref().unwrap_or("").trim();
+            if raw_provider.is_empty() {
+                return Some(RouteOutcome::DegradeKeep {
+                    detail: "route without provider degraded to keep".to_string(),
+                });
+            }
+
+            if raw_provider.starts_with("group:") || raw_provider == "intent:auto" {
+                let explicit_group = raw_provider
+                    .strip_prefix("group:")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let now_secs = now_unix_ms() as f64 / 1000.0;
+                let intent_enabled = self.routing.intent_snapshot().1.enabled;
+                let req_model = requested_model
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| decision.actual_model.clone())
+                    .or_else(|| decision.original_model.clone());
+                let required_api_family = adapter_kind_or_error(adapter).ok().map(|k| match k {
+                    qioqio_gateway::llm::AdapterKind::AnthropicMessages => "anthropic".to_string(),
+                    qioqio_gateway::llm::AdapterKind::OpenAiChat
+                    | qioqio_gateway::llm::AdapterKind::OpenAiResponses => "openai".to_string(),
+                });
+
+                let exp = self
+                    .routing
+                    .explain_route(
+                        ExplainRouteInput {
+                            group_id: explicit_group.clone(),
+                            matched_rule_id: decision.selected_rule_id.clone(),
+                            agent_id: (!identity.stable_key().is_empty())
+                                .then(|| identity.stable_key()),
+                            endpoint_id: decision.endpoint_id.clone(),
+                            requested_model: req_model,
+                            required_api_family,
+                            session_id: (!session_id.is_empty()).then(|| session_id.to_string()),
+                            launch_session_id: (!identity.launch_session_id.is_empty())
+                                .then(|| identity.launch_session_id.clone()),
+                            use_intent: Some(explicit_group.is_none() || intent_enabled),
+                            ..ExplainRouteInput::default()
+                        },
+                        plane,
+                        &self.models,
+                        &self.subscriptions,
+                        &self.key_store,
+                        now_secs,
+                    )
+                    .await;
+
+                let Some(selected_provider) = exp.selected_provider else {
+                    return Some(RouteOutcome::DegradeKeep {
+                        detail: exp
+                            .strict_error
+                            .or(exp.fallback_reason)
+                            .unwrap_or_else(|| "routing_group_no_candidate".to_string()),
+                    });
+                };
+
+                let probe_limit = exp
+                    .group_id
+                    .as_deref()
+                    .and_then(|gid| {
+                        self.routing
+                            .freeze_snapshot()
+                            .groups
+                            .get(gid)
+                            .map(|g| g.failover_policy.half_open_probe_limit)
+                    })
+                    .unwrap_or(1);
+                let _ = self.routing.try_acquire_circuit_slot(
+                    &selected_provider,
+                    now_secs,
+                    probe_limit,
+                );
+
+                let (logical_model, model_source) = if let Some(m) = exp
+                    .selected_model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    (m.to_string(), "group".to_string())
+                } else if let Some(m) = decision
+                    .actual_model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    (m.to_string(), "rule".to_string())
+                } else {
+                    self.models.choose_selection(
+                        decision.endpoint_id.as_deref().unwrap_or(""),
+                        &identity.stable_key(),
+                        session_id,
+                    )
+                };
+
+                let outcome = self.resolve_plan_for_provider(
+                    plane,
+                    PlanProviderRequest {
+                        provider_id: &selected_provider,
+                        logical_model: &logical_model,
+                        model_source,
+                        routing_group_id: exp.group_id.or(explicit_group),
+                        account_id: exp.selected_account_id,
+                        fallback: decision.fallback.clone(),
+                    },
+                );
+                return Some(outcome);
+            }
+
+            let (logical_model, model_source) = if let Some(m) = decision
+                .actual_model
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                (m.to_string(), "rule".to_string())
+            } else {
+                self.models.choose_selection(
+                    decision.endpoint_id.as_deref().unwrap_or(""),
+                    &identity.stable_key(),
+                    session_id,
+                )
+            };
+
+            Some(self.resolve_plan_for_provider(
+                plane,
+                PlanProviderRequest {
+                    provider_id: raw_provider,
+                    logical_model: &logical_model,
+                    model_source,
+                    routing_group_id: None,
+                    account_id: None,
+                    fallback: decision.fallback.clone(),
+                },
+            ))
+        })
+    }
+
+    fn on_upstream_result(
+        &self,
+        provider: &str,
+        group_id: Option<&str>,
+        _account_id: Option<&str>,
+        status: Option<u16>,
+        latency_ms: f64,
+        transport_err: bool,
+    ) {
+        let now_ms = now_unix_ms() as f64;
+        let now_secs = now_ms / 1000.0;
+        self.routing
+            .record_upstream_outcome(provider, group_id, status, transport_err, now_secs);
+
+        if let Some(reg_arc) = self.plane.providers() {
+            let mut reg = (*reg_arc).clone();
+            let modified = reg
+                .patch_in_place(provider, |m| {
+                    if transport_err || status.is_some_and(|s| s == 429 || s >= 500) {
+                        if m.health != ProviderHealth::Down {
+                            m.health = ProviderHealth::Degraded;
+                        }
+                    } else if status.is_some_and(|s| s < 400) {
+                        m.health = ProviderHealth::Ok;
+                    }
+                    if !transport_err && latency_ms.is_finite() && latency_ms >= 0.0 {
+                        let next_p50 = match m.p50 {
+                            Some(prev) if prev > 0.0 => prev * 0.7 + latency_ms * 0.3,
+                            _ => latency_ms,
+                        };
+                        m.p50 = Some((next_p50 * 10.0).round() / 10.0);
+                    }
+                    m.last_check_at = Some(now_ms);
+                })
+                .is_some();
+            if modified {
+                self.plane.update_providers(reg);
+            }
+        }
+    }
 }
 
 /// 创建规则并热更新至 `PolicyPlane`。

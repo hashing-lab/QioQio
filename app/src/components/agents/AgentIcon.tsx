@@ -140,9 +140,26 @@ const ART: Record<string, Art> = {
     ),
   },
   opencode: terminal("OC", "#7ee0a1"),
+  pi: terminal("PI", "#38bdf8"),
   aider: terminal("A", "#4ade80"),
   crush: terminal("C", "#f472b6"),
 };
+
+function resolveAgentArt(agent: Pick<Agent, "id" | "name" | "kind">): Art | undefined {
+  if (ART[agent.id]) return ART[agent.id];
+  const lower = `${agent.id} ${agent.name}`.toLowerCase();
+  if (lower.includes("claude")) return ART["claude-code"];
+  if (lower.includes("codex")) return ART["codex"];
+  if (lower.includes("cursor")) return ART["cursor"];
+  if (lower.includes("gemini")) return ART["gemini-cli"];
+  if (lower.includes("zed")) return ART["zed"];
+  if (lower.includes("windsurf")) return ART["windsurf"];
+  if (lower.includes("opencode")) return ART["opencode"];
+  if (/\bpi\b/.test(lower) || lower.includes("pi cli")) return ART["pi"];
+  if (lower.includes("aider")) return ART["aider"];
+  if (lower.includes("crush")) return ART["crush"];
+  return undefined;
+}
 
 export function AgentIcon({
   agent,
@@ -190,7 +207,7 @@ export function AgentIcon({
       </svg>
     );
   const art: Art =
-    ART[agent.id] ??
+    resolveAgentArt(agent) ??
     (agent.kind === "cli" || agent.kind === "custom"
       ? terminal(agent.name.slice(0, 1).toUpperCase(), "#93c5fd")
       : {

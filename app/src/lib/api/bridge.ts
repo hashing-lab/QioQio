@@ -43,8 +43,54 @@ declare global {
   }
 }
 
+export type HostAppInfo = {
+  name: string;
+  version: string;
+  gitSha: string;
+  buildId: string;
+  buildProfile: string;
+  apiRevision: number;
+  controlPort: number;
+  hasToken: boolean;
+  appHomeDir: string;
+};
+
+export function hasTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
 export function getBridge(): BridgeConfig {
   return (typeof window !== "undefined" && window.__QIOQIO_BRIDGE__) || {};
+}
+
+export async function refreshBridgeFromHost(): Promise<boolean> {
+  if (!hasTauriRuntime()) return false;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const next = await invoke<{
+      controlPort: number;
+      token: string;
+      platform: string;
+      overlayTitlebar: boolean;
+    }>("refresh_bridge");
+    if (typeof window !== "undefined" && next && typeof next.controlPort === "number") {
+      window.__QIOQIO_BRIDGE__ = Object.assign(window.__QIOQIO_BRIDGE__ || {}, next);
+      return true;
+    }
+  } catch {
+    /* ignore when running outside Tauri */
+  }
+  return false;
+}
+
+export async function fetchAppInfoFromHost(): Promise<HostAppInfo | null> {
+  if (!hasTauriRuntime()) return null;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<HostAppInfo>("app_info");
+  } catch {
+    return null;
+  }
 }
 
 export function controlOrigin(): string {

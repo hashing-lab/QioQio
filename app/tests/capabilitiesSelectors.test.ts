@@ -292,4 +292,94 @@ describe("capabilities selectors", () => {
       { kind: "same", line: "line3" },
     ]);
   });
+
+  test("honors externalDiscoveryEnabled, defaultMcpPolicy, defaultToolPolicy, and stale conflict hashes", () => {
+    const extSkill = {
+      id: "ext-1",
+      name: "ext-skill",
+      normalizedName: "ext-skill",
+      source: "codex" as const,
+      sourceLabel: "Codex",
+      readOnly: true,
+      filePath: "/Users/test/.codex/skills/ext-skill/SKILL.md",
+      content: "hello",
+      contentHash: "hash-a",
+      updatedAt: 1,
+    };
+    const extMcp = {
+      id: "mcp-ext",
+      name: "ext-mcp",
+      source: "claude-code" as const,
+      sourceLabel: "Claude Code",
+      readOnly: true,
+      transport: "stdio" as const,
+      configEnabled: true,
+      configPath: "/Users/test/.claude.json",
+      toolNames: ["t1"],
+    };
+    const extTool = {
+      id: "mcp-ext:t1",
+      name: "t1",
+      source: "claude-code" as const,
+      sourceLabel: "Claude Code",
+      readOnly: true,
+      category: "mcp" as const,
+      parentMcpId: "mcp-ext",
+      status: "ok" as const,
+    };
+
+    const gov = defaultGovernanceState();
+    gov.policies.global.externalDiscoveryEnabled = false;
+    expect(effectiveSkillState(extSkill, [], [], gov).enabled).toBe(false);
+    expect(effectiveMcpState(extMcp, gov).enabled).toBe(false);
+    expect(effectiveToolState(extTool, [extMcp], [], gov).enabled).toBe(false);
+
+    gov.policies.global.externalDiscoveryEnabled = true;
+    gov.policies.global.defaultMcpPolicy = "deny";
+    expect(effectiveMcpState(extMcp, gov).enabled).toBe(false);
+
+    gov.policies.global.defaultMcpPolicy = "allow";
+    gov.policies.global.defaultToolPolicy = "deny";
+    expect(effectiveToolState(extTool, [extMcp], [], gov).enabled).toBe(false);
+
+    const conflictSnap = emptyCapabilitySnapshot();
+    conflictSnap.conflicts = [
+      {
+        conflictKey: "shared",
+        name: "shared",
+        variants: [
+          {
+            skillId: "s1",
+            source: "claude-code",
+            sourceLabel: "Claude Code",
+            version: "1.0.0",
+            contentHash: "hash-new",
+            filePath: "/a/SKILL.md",
+            content: "new",
+            readOnly: true,
+          },
+          {
+            skillId: "s2",
+            source: "codex",
+            sourceLabel: "Codex",
+            version: "1.0.0",
+            contentHash: "hash-2",
+            filePath: "/b/SKILL.md",
+            content: "b",
+            readOnly: true,
+          },
+        ],
+      },
+    ];
+    conflictSnap.governance.resolutions = [
+      {
+        conflictKey: "shared",
+        strategy: "canonical",
+        canonicalSkillId: "s1",
+        resolvedAt: 100,
+        resolvedVariantHashes: { s1: "hash-old", s2: "hash-2" },
+      },
+    ];
+    expect(unresolvedConflicts(conflictSnap).length).toBe(1);
+  });
 });

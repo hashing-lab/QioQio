@@ -889,10 +889,20 @@ async fn llm_route_rewrites_model_and_injects_provider_key() {
         record.body["model"]
     );
     assert_eq!(record.body["max_tokens"], 64, "non-model fields preserved");
+    assert!(
+        record.authorization.is_none(),
+        "origin Authorization must be stripped on Anthropic API key route: {:?}",
+        record.authorization
+    );
     assert_eq!(
-        record.authorization.as_deref(),
-        Some("Bearer sk-mock-secret"),
-        "provider key injected; origin key stripped"
+        record.x_api_key.as_deref(),
+        Some("sk-mock-secret"),
+        "Anthropic provider key injected via x-api-key"
+    );
+    assert_eq!(
+        record.anthropic_version.as_deref(),
+        Some("2023-06-01"),
+        "anthropic-version injected if missing"
     );
     assert_eq!(
         record.host.as_deref(),
@@ -1833,10 +1843,14 @@ async fn dev_mode_route_records_masked_injected_key_and_provider_url() {
         Some(provider_authority.as_str()),
         "上游请求头是换过 Host 的那一份"
     );
+    assert!(
+        header(&dev.upstream_request_headers, "authorization").is_none(),
+        "origin Authorization stripped on Anthropic route"
+    );
     assert_eq!(
-        header(&dev.upstream_request_headers, "authorization"),
-        Some("Bearer sk…et"),
-        "注入的 provider key 掩码"
+        header(&dev.upstream_request_headers, "x-api-key"),
+        Some("sk…et"),
+        "注入的 provider key 掩码 (x-api-key)"
     );
     // 上游（mock provider）的 SSE 响应头。
     let content_type = header(&dev.response_headers, "content-type").expect("content-type");
@@ -1941,9 +1955,10 @@ async fn upstream_failure_row_carries_full_request() {
         header(&dev.request_headers, "authorization"),
         Some("Bearer or…et")
     );
+    assert!(header(&dev.upstream_request_headers, "authorization").is_none());
     assert_eq!(
-        header(&dev.upstream_request_headers, "authorization"),
-        Some("Bearer sk…et")
+        header(&dev.upstream_request_headers, "x-api-key"),
+        Some("sk…et")
     );
     assert!(dev.response_headers.is_empty(), "{dev:?}");
     let json = serde_json::to_string(&flow).unwrap();

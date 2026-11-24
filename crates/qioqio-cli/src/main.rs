@@ -91,7 +91,12 @@ impl GlobalOptions {
 
 fn run(args: &[String]) -> Result<ExitCode, CliError> {
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("{} {}", qioqio_core::APP_NAME, qioqio_core::VERSION);
+        println!(
+            "{} {} (api-rev {})",
+            qioqio_core::APP_NAME,
+            qioqio_core::build_id(),
+            qioqio_core::DAEMON_API_REVISION
+        );
         return Ok(ExitCode::SUCCESS);
     }
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {

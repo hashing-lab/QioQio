@@ -175,6 +175,9 @@ export type ConflictResolutionRecord = {
   canonicalSkillId?: string;
   note?: string;
   resolvedAt: number;
+  resolvedVariantHashes?: Record<string, string>;
+  stale?: boolean;
+  staleReason?: string;
 };
 
 export type CapabilityActivityKind =
@@ -200,6 +203,7 @@ export type CapabilityActivityEvent = {
 
 export type CapabilityGovernanceState = {
   version: number;
+  revision?: number;
   skillEnabled: Record<string, boolean>;
   toolEnabled: Record<string, boolean>;
   mcpServerEnabled: Record<string, boolean>;

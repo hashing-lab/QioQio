@@ -13,9 +13,10 @@
 #     绑 127.0.0.1 契约默认端口；绝不触碰系统代理、真实 Keychain、真实 CA。
 #
 # 用法：
-#   ./packaging/dev-stack.sh start    # health 门 → 按需 build+start（默认）
-#   ./packaging/dev-stack.sh stop     # 优雅停止本脚本启动的 dev daemon
-#   ./packaging/dev-stack.sh status   # 只打印 health 现状
+#   ./packaging/dev-stack.sh start [--rebuild]    # health 门 → 按需 build+start（默认）
+#   ./packaging/dev-stack.sh restart [--rebuild]  # 停止本脚本启动的 dev daemon 后重新拉起
+#   ./packaging/dev-stack.sh stop                 # 优雅停止本脚本启动的 dev daemon
+#   ./packaging/dev-stack.sh status               # 只打印 health 与版本现状
 #
 # dev daemon 就绪后，另开终端运行 UI：
 #   export QIOQIO_APP_SUPPORT="$PWD/.runtime-dev"
@@ -27,6 +28,17 @@ DEV_HOME="$REPO_ROOT/.runtime-dev"
 CONTROL_PORT="${QIOQIO_DEV_CONTROL_PORT:-18082}"
 HEALTH_URL="http://127.0.0.1:${CONTROL_PORT}/api/health"
 PID_FILE="$DEV_HOME/dev-daemon.pid"
+
+REBUILD=0
+ACTION="start"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    start|stop|status|restart) ACTION="$1"; shift ;;
+    --rebuild) REBUILD=1; shift ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    *) echo "unknown arg: $1（start|stop|restart|status [--rebuild]）" >&2; exit 2 ;;
+  esac
+done
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -70,12 +82,19 @@ cmd_start() {
     exit 0
   fi
 
+  if [[ "$REBUILD" -eq 1 ]]; then
+    echo "== rebuilding dev daemon (RUSTC_WRAPPER= cargo build --release -p qioqio-daemon --offline) =="
+    (cd "$REPO_ROOT" && RUSTC_WRAPPER= cargo build --release -p qioqio-daemon --offline)
+  fi
   BIN="$(daemon_bin)" || {
-    echo "== building daemon (cargo build --release -p qioqio-daemon) =="
-    (cd "$REPO_ROOT" && cargo build --release -p qioqio-daemon)
+    echo "== building daemon (RUSTC_WRAPPER= cargo build --release -p qioqio-daemon --offline) =="
+    (cd "$REPO_ROOT" && RUSTC_WRAPPER= cargo build --release -p qioqio-daemon --offline)
     BIN="$(daemon_bin)" || die "daemon binary still missing after build"
   }
   echo "   binary: $BIN"
+  if [[ -n "$(find "$REPO_ROOT/crates" -newer "$BIN" -name '*.rs' -print -quit 2>/dev/null)" ]]; then
+    echo "   WARN: Rust 源码存在比 $BIN 更新的改动，建议加 --rebuild 重新构建！"
+  fi
 
   mkdir -p "$DEV_HOME"
   chmod 700 "$DEV_HOME"
@@ -139,10 +158,17 @@ cmd_stop() {
   fi
 }
 
-case "${1:-start}" in
+cmd_restart() {
+  if health_ok && [[ ! -f "$PID_FILE" ]]; then
+    die "control port $CONTROL_PORT is held by an external daemon not started by dev-stack.sh; upgrade via ./packaging/install-daemon.sh --apply --upgrade instead"
+  fi
+  cmd_stop
+  cmd_start
+}
+
+case "$ACTION" in
   start) cmd_start ;;
+  restart) cmd_restart ;;
   stop) cmd_stop ;;
   status) cmd_status ;;
-  -h|--help) sed -n '2,27p' "$0" ;;
-  *) echo "unknown arg: $1（start|stop|status）" >&2; exit 2 ;;
 esac

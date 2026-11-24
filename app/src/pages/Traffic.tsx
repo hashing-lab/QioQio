@@ -227,7 +227,12 @@ function RequestsTab() {
         if (protocolFilter === "tunnel" && r.status !== "tunnel" && r.action !== "passthrough" && r.protocol !== "tunnel") {
           return false;
         }
-        if (protocolFilter === "ws" && r.protocol !== "ws" && r.method?.toUpperCase() !== "GET" && !r.path.includes("realtime")) {
+        if (
+          protocolFilter === "ws" &&
+          r.protocol !== "ws" &&
+          !r.path.includes("realtime") &&
+          !r.path.includes("/ws")
+        ) {
           return false;
         }
         if (protocolFilter === "http" && (r.status === "tunnel" || r.protocol === "tunnel")) return false;
@@ -852,10 +857,13 @@ function SessionsTab() {
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [detail, setDetail] = React.useState<SessionDetail | null>(null);
   const [loading, setLoading] = React.useState(true);
+  const [sessionsError, setSessionsError] = React.useState<string | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
+  const [detailError, setDetailError] = React.useState<string | null>(null);
 
   const loadList = React.useCallback(async () => {
     setLoading(true);
+    setSessionsError(null);
     try {
       const from =
         range === "all"
@@ -873,9 +881,10 @@ function SessionsTab() {
         if (res.sessions.length === 0) return null;
         return res.sessions.some((x) => x.sessionId === prev) ? prev : res.sessions[0].sessionId;
       });
-    } catch {
+    } catch (e) {
       setSessions([]);
       setTotal(0);
+      setSessionsError(e instanceof ApiError ? e.userMessage : String(e));
     } finally {
       setLoading(false);
     }
@@ -888,16 +897,19 @@ function SessionsTab() {
   React.useEffect(() => {
     if (!selectedId) {
       setDetail(null);
+      setDetailError(null);
       return;
     }
     const ac = new AbortController();
     setDetailLoading(true);
+    setDetailError(null);
     api
       .session(selectedId, ac.signal)
       .then((res) => setDetail(res))
       .catch((e) => {
         if (!(e instanceof ApiError && e.kind === "aborted")) {
           setDetail(null);
+          setDetailError(e instanceof ApiError ? e.userMessage : String(e));
         }
       })
       .finally(() => setDetailLoading(false));
@@ -948,6 +960,13 @@ function SessionsTab() {
             <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-fg-3">
               <Spinner className="size-3.5" /> 正在聚合会话…
             </div>
+          ) : sessionsError ? (
+            <div className="flex flex-col items-center gap-2 py-12 text-center text-[12px] text-err">
+              <span>加载会话列表失败：{sessionsError}</span>
+              <Button size="xs" onClick={() => void loadList()}>
+                重试
+              </Button>
+            </div>
           ) : sessions.length === 0 ? (
             <div className="py-12 text-center text-[12px] text-fg-3">当前范围内暂无会话记录</div>
           ) : (
@@ -987,9 +1006,13 @@ function SessionsTab() {
         <div className="thin-scroll overflow-y-auto rounded-xl border border-line bg-raised p-4">
           {!selectedId ? (
             <div className="py-12 text-center text-[12px] text-fg-3">选择左侧会话查看时间线</div>
-          ) : detailLoading || !detail ? (
+          ) : detailLoading ? (
             <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-fg-3">
               <Spinner className="size-3.5" /> 加载会话时间线…
+            </div>
+          ) : detailError || !detail ? (
+            <div className="py-12 text-center text-[12px] text-err">
+              {detailError ? `加载会话详情失败：${detailError}` : "会话详情不可用"}
             </div>
           ) : (
             <div className="flex flex-col gap-3 text-[12px]">

@@ -232,7 +232,6 @@ export function EditAgentDialog() {
             onClick={() => {
               s.updateAgent(a.id, { name: name.trim() || a.name });
               s.setEditAgent(null);
-              s.toast({ tone: "ok", title: "已保存 Agent" });
             }}
           >
             保存

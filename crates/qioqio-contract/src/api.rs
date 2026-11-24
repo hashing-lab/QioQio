@@ -107,6 +107,26 @@ pub enum RuntimePhase {
     ExternalChange,
 }
 
+/// Daemon 构建与运行态身份信息（用于前后端版本一致性和旧版 Daemon 识别）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBuildInfo {
+    pub version: String,
+    pub git_sha: String,
+    pub build_id: String,
+    pub build_profile: String,
+    pub build_timestamp: u64,
+    pub api_revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_addr: Option<String>,
+}
+
 /// 运行时各组件独立状态（契约 §1.1 canonical RuntimeStatus）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +144,8 @@ pub struct RuntimeStatus {
     pub internet: InternetHealth,
     pub watchdog: WatchdogHealth,
     pub phase: RuntimePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon: Option<DaemonBuildInfo>,
 }
 
 impl RuntimeStatus {
@@ -157,6 +179,7 @@ impl RuntimeStatus {
                 pid: None,
             },
             phase,
+            daemon: None,
         }
     }
 }
@@ -203,6 +226,9 @@ pub struct LegacyHealth {
     /// 契约 §0：legacy 响应追加 contractVersion。
     #[serde(rename = "contractVersion", default = "default_contract_version")]
     pub contract_version: u32,
+    /// 构建与版本信息（匿名接口只暴露非敏感版本/构建信息与 loopback 控制端口）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon: Option<DaemonBuildInfo>,
 }
 
 /// legacy health 顶层状态。
@@ -317,9 +343,15 @@ pub struct Agent {
     /// 配置来源（如 builtin_adapter / manual / converted_unknown / cli_shim）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_source: Option<String>,
-    /// 配置健康状态（ok / degraded / unconfigured / unknown）。
+    /// 配置健康状态（ok / config_only / missing / degraded / unconfigured / unknown）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_health: Option<String>,
+    /// 真实可执行文件或应用包是否存在（区分真实可执行文件与仅配置目录发现）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_exists: Option<bool>,
+    /// 安装状态（installed / config_only / missing / manual）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_state: Option<String>,
     /// 接入识别粒度与边界披露（例如 Desktop System Proxy 说明）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_note: Option<String>,
@@ -631,7 +663,9 @@ pub struct EndpointConfig {
     /// `openai_responses | openai_chat | anthropic | …`
     pub adapter: String,
     pub routes: Vec<EndpointRoute>,
+    #[serde(default = "default_true_bool")]
     pub enabled: bool,
+    #[serde(default = "default_true_bool")]
     pub custom: bool,
 }
 
@@ -652,6 +686,7 @@ pub enum BypassScope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BypassRule {
+    #[serde(default)]
     pub id: String,
     pub scope: BypassScope,
     /// global/endpoint：fnmatch 通配。
@@ -665,6 +700,7 @@ pub struct BypassRule {
     pub app_stable_key: Option<String>,
     /// scope=app 时可用策略。
     pub policy: BypassPolicyKind,
+    #[serde(default = "default_true_bool")]
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -3821,6 +3857,7 @@ mod tests {
                 ..HealthSummary::default()
             },
             contract_version: 1,
+            daemon: None,
         };
         let json = serde_json::to_value(&health).unwrap();
         assert!(
@@ -4286,6 +4323,8 @@ mod tests {
             active_profile_id: Some("prof-1".into()),
             config_source: Some("builtin_adapter".into()),
             config_health: Some("ok".into()),
+            executable_exists: Some(true),
+            install_state: Some("installed".into()),
             access_note: Some("CLI wrapper active".into()),
             instances: Some(vec![AgentInstance {
                 pid: 1234,

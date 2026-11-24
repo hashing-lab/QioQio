@@ -42,6 +42,21 @@ impl KeyResolver {
         }
     }
 
+    /// 读取 provider 原始 API Key（供 Anthropic `x-api-key` 等非 Bearer 协议头使用）。
+    ///
+    /// # Errors
+    /// Keychain 后端读取失败（调用方 fail-safe 降级 keep）。
+    pub fn raw_key_for(
+        &self,
+        provider_id: &str,
+    ) -> Result<Option<String>, qioqio_platform::PlatformError> {
+        let key_ref = KeyRef::provider(provider_id);
+        Ok(self
+            .backend
+            .load(&key_ref)?
+            .map(|secret| secret.expose_secret().to_string()))
+    }
+
     /// provider 是否已存密钥（测试/诊断用）。
     ///
     /// # Errors

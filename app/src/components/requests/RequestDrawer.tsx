@@ -58,7 +58,34 @@ export function RequestDrawer() {
   };
 
   return (
-    <Drawer open={!!r} onOpenChange={(v) => !v && s.openRequest(null)} label="请求详情" width={580}>
+    <Drawer open={!!s.drawerReqId} onOpenChange={(v) => !v && s.openRequest(null)} label="请求详情" width={580}>
+      {!r && s.drawerReqId && (
+        <div className="flex h-full flex-col">
+          <div className="flex items-center justify-between border-b border-line px-5 pt-4 pb-3">
+            <DialogTitle className="font-mono text-[13px] font-semibold">
+              {s.drawerReqId}
+            </DialogTitle>
+            <DialogClose
+              aria-label="关闭"
+              className="flex size-6 items-center justify-center rounded-[6px] text-fg-2 hover:bg-hover hover:text-fg"
+            >
+              <X className="size-4" />
+            </DialogClose>
+          </div>
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-[12px] text-fg-3">
+            {detail?.state === "failed" ? (
+              <>
+                <span className="text-err">加载请求详情失败</span>
+                <Button size="xs" onClick={() => s.drawerReqId && s.openRequest(s.drawerReqId)}>
+                  重试
+                </Button>
+              </>
+            ) : (
+              <span>正在加载请求详情…</span>
+            )}
+          </div>
+        </div>
+      )}
       {r && (
         <>
           <div className="flex items-start gap-3 border-b border-line px-5 pt-4 pb-3">
@@ -108,6 +135,19 @@ export function RequestDrawer() {
             />
           </div>
           <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[12.5px]">
+            {detail?.state === "loading" && (
+              <div className="mb-3 rounded-lg bg-black/[0.03] px-3 py-1.5 text-[11.5px] text-fg-3 dark:bg-white/[0.04]">
+                正在加载完整请求/响应正文与协议头详情…
+              </div>
+            )}
+            {detail?.state === "failed" && (
+              <div className="mb-3 flex items-center justify-between rounded-lg bg-warn-soft px-3 py-1.5 text-[11.5px] text-fg">
+                <span>完整详情拉取失败，当前仅展示列表缓存摘要。</span>
+                <Button size="xs" variant="ghost" onClick={() => r.id && s.openRequest(r.id)}>
+                  重试
+                </Button>
+              </div>
+            )}
             {tab === "overview" && (
               <div className="flex flex-col gap-4">
                 {isConnectionOnly ? (

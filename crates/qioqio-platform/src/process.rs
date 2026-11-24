@@ -14,10 +14,23 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
 
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
 use crate::error::{PlatformError, Result};
 
 /// start time 比对容差（recovery.py:162 `abs(recorded - actual) > 2`）。
 pub const START_TIME_TOLERANCE_SECS: f64 = 2.0;
+
+/// 运行中进程的只读快照条目（用于 Agent 运行态核对与进程表关联）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessEntry {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub name: String,
+    pub executable: Option<String>,
+    pub args: Vec<String>,
+    pub start_time: Option<f64>,
+}
 
 /// 进程信息查询（存活 + 稳定 start time）。
 pub trait ProcessInfo: Send + Sync {
@@ -25,6 +38,10 @@ pub trait ProcessInfo: Send + Sync {
     fn is_alive(&self, pid: u32) -> bool;
     /// 进程 start time（epoch 秒）；未知返回 `None`（不编造）。
     fn start_time(&self, pid: u32) -> Option<f64>;
+    /// 枚举当前进程列表（默认返回空；支持进程表探测的实现返回快照）。
+    fn list_processes(&self) -> Vec<ProcessEntry> {
+        Vec::new()
+    }
     /// 记录值与实际值是否指向同一进程实例。
     fn matches_start_time(&self, pid: u32, recorded: Option<f64>) -> bool {
         match (recorded, self.start_time(pid)) {
@@ -84,6 +101,36 @@ impl ProcessInfo for PsProcessInfo {
         }
         let text = self.run_ps(pid, "lstart=")?;
         parse_lstart(&text)
+    }
+
+    fn list_processes(&self) -> Vec<ProcessEntry> {
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .without_tasks()
+                .with_exe(UpdateKind::Always)
+                .with_cmd(UpdateKind::Always),
+        );
+        sys.processes()
+            .iter()
+            .map(|(pid, proc)| {
+                let start_secs = proc.start_time();
+                ProcessEntry {
+                    pid: pid.as_u32(),
+                    parent_pid: proc.parent().map(Pid::as_u32),
+                    name: proc.name().to_string_lossy().into_owned(),
+                    executable: proc.exe().map(|p| p.to_string_lossy().into_owned()),
+                    args: proc
+                        .cmd()
+                        .iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect(),
+                    start_time: (start_secs > 0).then_some(start_secs as f64),
+                }
+            })
+            .collect()
     }
 }
 
@@ -167,6 +214,7 @@ pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 #[derive(Debug, Default)]
 pub struct FakeProcessInfo {
     entries: Mutex<HashMap<u32, Option<f64>>>,
+    process_details: Mutex<HashMap<u32, ProcessEntry>>,
 }
 
 impl FakeProcessInfo {
@@ -183,6 +231,20 @@ impl FakeProcessInfo {
             .insert(pid, Some(start_time));
     }
 
+    /// 注入包含可执行路径与参数行的完整进程条目（供 Agent 运行态识别测试）。
+    pub fn spawn_entry(&self, entry: ProcessEntry) {
+        let pid = entry.pid;
+        let start_time = entry.start_time;
+        self.entries
+            .lock()
+            .expect("fake process table lock")
+            .insert(pid, start_time);
+        self.process_details
+            .lock()
+            .expect("fake process details lock")
+            .insert(pid, entry);
+    }
+
     /// 标记进程存活但 start time 未知。
     pub fn alive_unknown_start(&self, pid: u32) {
         self.entries
@@ -196,6 +258,10 @@ impl FakeProcessInfo {
         self.entries
             .lock()
             .expect("fake process table lock")
+            .remove(&pid);
+        self.process_details
+            .lock()
+            .expect("fake process details lock")
             .remove(&pid);
     }
 
@@ -219,6 +285,15 @@ impl ProcessInfo for FakeProcessInfo {
             .expect("fake process table lock")
             .get(&pid)
             .and_then(|entry| *entry)
+    }
+
+    fn list_processes(&self) -> Vec<ProcessEntry> {
+        self.process_details
+            .lock()
+            .expect("fake process details lock")
+            .values()
+            .cloned()
+            .collect()
     }
 }
 
@@ -326,5 +401,30 @@ mod tests {
         );
         // macOS pid 上限 99999：该 pid 不可能存活。
         assert!(!info.is_alive(99_999_999));
+
+        let procs = info.list_processes();
+        assert!(
+            procs.iter().any(|p| p.pid == pid),
+            "sysinfo list_processes must find current test process {pid}"
+        );
+    }
+
+    #[test]
+    fn fake_spawn_entry_populates_and_cleans_list_processes() {
+        let fake = FakeProcessInfo::new();
+        fake.spawn_entry(ProcessEntry {
+            pid: 4242,
+            parent_pid: Some(1),
+            name: "ChatGPT".to_string(),
+            executable: Some("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT".to_string()),
+            args: vec!["/Applications/ChatGPT.app/Contents/MacOS/ChatGPT".to_string()],
+            start_time: Some(1_700_000_000.0),
+        });
+        assert!(fake.is_alive(4242));
+        let listed = fake.list_processes();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].pid, 4242);
+        fake.kill(4242);
+        assert!(fake.list_processes().is_empty());
     }
 }

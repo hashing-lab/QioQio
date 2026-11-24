@@ -31,6 +31,19 @@ export type RuntimePhase =
   | "failed"
   | "external_change";
 
+export type DaemonBuildInfo = {
+  version: string;
+  gitSha: string;
+  buildId: string;
+  buildProfile: string;
+  buildTimestamp: number;
+  apiRevision: number;
+  startedAt?: number;
+  binaryPath?: string;
+  homeDir?: string;
+  controlAddr?: string;
+};
+
 export type RuntimeStatus = {
   contractVersion: typeof CONTRACT_VERSION;
   gateway: ComponentHealth;
@@ -46,6 +59,7 @@ export type RuntimeStatus = {
   internet: { state: HealthState };
   watchdog: { state: HealthState; pid?: number };
   phase: RuntimePhase;
+  daemon?: DaemonBuildInfo;
 };
 
 /* ------------------------------------------------------------------ */
@@ -148,6 +162,8 @@ export type CanonicalAgent = {
   activeProfileId?: string;
   configSource?: string;
   configHealth?: string;
+  executableExists?: boolean;
+  installState?: "installed" | "config_only" | "missing" | "manual" | string;
   accessNote?: string;
   instances?: AgentInstance[];
   observedEndpoints?: ObservedEndpoint[];
@@ -1412,6 +1428,8 @@ export type LegacyHealth = {
   /** legacy 端点（control.py）报 unix 秒浮点数；新端点一律 unix ms。 */
   checked_at: number;
   summary: unknown;
+  contractVersion?: number;
+  daemon?: DaemonBuildInfo;
 };
 
 export type AppSettings = {
@@ -1516,7 +1534,7 @@ export type TakeoverResult =
 
 export type ProxyRestoreResult = { restored: boolean; network: string[] };
 
-export type ConflictAction = "keep-user" | "retake" | "restore-backup";
+export type ConflictAction = "keep_user" | "retake" | "restore_backup";
 
 export type EnvCheckResult = {
   macOS: string;
@@ -1527,7 +1545,7 @@ export type EnvCheckResult = {
 
 export type OnboardingBackupResult = { snapshotPath: string };
 
-export type GatewayTestRequestResult = { ok: boolean; ttftMs: number; marker: string };
+export type GatewayTestRequestResult = { ok: boolean; ttftMs: number; marker: string; detail?: string };
 
 /** 统一错误体（00-api-contract.md §0；409 专用于端口冲突/外部变更）。error 为机器码。 */
 export type ApiErrorBody = { error?: string; detail?: string; contractVersion?: number };

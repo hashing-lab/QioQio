@@ -44,7 +44,11 @@ fn run(args: Vec<String>) -> Result<u8, String> {
                 log_level = Some(parse_log_level(value)?);
             }
             "--version" | "-V" => {
-                println!("qioqio-daemon {}", qioqio_daemon::VERSION);
+                println!(
+                    "qioqio-daemon {} (api-rev {})",
+                    qioqio_core::build_id(),
+                    qioqio_core::DAEMON_API_REVISION
+                );
                 return Ok(0);
             }
             "--help" | "-h" => {

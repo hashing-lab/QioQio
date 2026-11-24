@@ -859,6 +859,8 @@ pub struct MockRequestRecord {
     pub path: String,
     pub host: Option<String>,
     pub authorization: Option<String>,
+    pub x_api_key: Option<String>,
+    pub anthropic_version: Option<String>,
     pub body: serde_json::Value,
     pub stream: bool,
 }
@@ -935,6 +937,16 @@ async fn mock_provider_respond(
         .get(http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    let x_api_key = req
+        .headers()
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let anthropic_version = req
+        .headers()
+        .get("anthropic-version")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     let body_bytes = req
         .into_body()
         .collect()
@@ -951,6 +963,8 @@ async fn mock_provider_respond(
         path: path.clone(),
         host,
         authorization,
+        x_api_key,
+        anthropic_version,
         body: body.clone(),
         stream,
     });

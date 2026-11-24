@@ -159,7 +159,11 @@ export function Home() {
             <span className="h-3.5 w-px bg-line" />
             <StatusIndicator
               tone={n.tone === "ok" ? "emerald" : n.tone === "warn" ? "amber" : n.tone === "err" ? "red" : "zinc"}
-              label={`上游: ${rt?.upstream.url ?? (s.settings.ports.upstream || "auto")}`}
+              label={
+                rt?.upstream.state === "disabled"
+                  ? "上游: 直连（未启用上游代理）"
+                  : `上游: ${rt?.upstream.url ?? (s.settings.ports.upstream || "auto")}`
+              }
             />
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -253,8 +257,8 @@ export function Home() {
           subtitle={
             s.capabilitiesSource === "daemon"
               ? `来自 Daemon 实时扫描 · 仅只读读取外部 Agent 配置`
-              : s.capabilitiesSource === "mock_fallback"
-                ? "当前显示 Mock 回退快照（Daemon 未提供扫描端点）"
+              : s.capabilitiesSource === "demo"
+                ? "当前处于 Demo 演示模式"
                 : "连接 Daemon 后自动扫描 Claude Code / Pi / Codex 等本机能力"
           }
           action={

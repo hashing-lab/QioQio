@@ -114,6 +114,12 @@ export function networkStatus(s: Store): Status {
     return { tone: "warn", label: "降级", detail: `${down.map((d) => d.name).join("、")} 超时` };
   if (rt?.upstream.state === "degraded" || rt?.internet.state === "degraded")
     return { tone: "warn", label: "降级", detail: "上游或网络质量下降" };
+  if (rt?.upstream.state === "disabled")
+    return {
+      tone: "ok",
+      label: "直连",
+      detail: total > 0 ? `直连互联网 · 上游 Provider ${total - down.length}/${total} 健康` : "直连互联网（未启用上游代理）",
+    };
   if (rt && total > 0)
     return { tone: "ok", label: "正常", detail: `上游 ${total - down.length}/${total} 健康` };
   if (rt) return { tone: "ok", label: "正常", detail: "上游链路健康" };

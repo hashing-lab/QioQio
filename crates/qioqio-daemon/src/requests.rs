@@ -429,6 +429,28 @@ impl RequestStore {
             .map(|(_, log)| log.clone())
     }
 
+    /// 统计过去 24 小时每条规则的真实命中次数与最近命中时间戳（UNIX ms）。
+    #[must_use]
+    pub fn rule_hit_stats_24h(&self, now_ms: u64) -> BTreeMap<String, (u64, f64)> {
+        let cutoff = now_ms.saturating_sub(86_400_000);
+        let mut stats: BTreeMap<String, (u64, f64)> = BTreeMap::new();
+        for (_, log) in self.collect_all_metadata() {
+            let Some(ref rule_id) = log.rule_id else {
+                continue;
+            };
+            if log.ts < cutoff {
+                continue;
+            }
+            let ts_f = log.ts as f64;
+            let entry = stats.entry(rule_id.clone()).or_insert((0, 0.0));
+            entry.0 = entry.0.saturating_add(1);
+            if ts_f > entry.1 {
+                entry.1 = ts_f;
+            }
+        }
+        stats
+    }
+
     /// usage 聚合（`GET /api/usage`；from/to 为 unix ms 含端点）。
     #[must_use]
     pub fn usage(

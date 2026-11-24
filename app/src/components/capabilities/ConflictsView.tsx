@@ -1,7 +1,7 @@
 import * as React from "react";
 import { Check, CheckCircle2, CopyCheck, GitCompare, History, RotateCcw } from "lucide-react";
 import { useQio } from "@/store/useQio";
-import { computeLineDiff, resolutionForConflict } from "@/lib/capabilities/selectors";
+import { computeLineDiff, isResolutionValid, resolutionForConflict } from "@/lib/capabilities/selectors";
 import { clock } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
@@ -42,6 +42,7 @@ export function ConflictsView() {
           <div className="divide-y divide-line">
             {snap.conflicts.map((conflict) => {
               const res = resolutionForConflict(conflict.conflictKey, snap.governance.resolutions);
+              const resValid = isResolutionValid(res, conflict);
               const leftId = selectedLeft[conflict.conflictKey] ?? conflict.variants[0]?.skillId;
               const rightId =
                 selectedRight[conflict.conflictKey] ??
@@ -62,12 +63,16 @@ export function ConflictsView() {
                       <GitCompare className="size-4 text-warn" />
                       <span className="text-[13.5px] font-semibold text-fg">{conflict.name}</span>
                       <Chip>{conflict.variants.length} 个变体</Chip>
-                      {res ? (
+                      {res && resValid ? (
                         <Chip tone="ok">
                           已处理：
                           {res.strategy === "canonical"
                             ? `规范版本 ${res.canonicalSkillId}`
                             : "保留多个版本"}
+                        </Chip>
+                      ) : res && !resValid ? (
+                        <Chip tone="warn">
+                          {res.staleReason || "原裁决已失效（来源内容已变化）"}
                         </Chip>
                       ) : (
                         <Chip tone="warn">待处理</Chip>
@@ -87,7 +92,9 @@ export function ConflictsView() {
                   <div className="grid gap-2 md:grid-cols-2">
                     {conflict.variants.map((v) => {
                       const isCanonical =
-                        res?.strategy === "canonical" && res.canonicalSkillId === v.skillId;
+                        resValid &&
+                        res?.strategy === "canonical" &&
+                        res.canonicalSkillId === v.skillId;
                       return (
                         <div
                           key={v.skillId}
@@ -283,9 +290,12 @@ export function ConflictsView() {
               >
                 <History className="size-3.5 text-fg-3" />
                 <span className="font-medium text-fg">{rec.conflictKey}</span>
-                <Chip tone="ok">{rec.strategy}</Chip>
+                <Chip tone={rec.stale ? "warn" : "ok"}>{rec.strategy}</Chip>
+                {rec.stale && <Chip tone="warn">已失效</Chip>}
                 {rec.canonicalSkillId && <Chip mono>{rec.canonicalSkillId}</Chip>}
-                {rec.note && <span className="text-fg-3">{rec.note}</span>}
+                {(rec.staleReason || rec.note) && (
+                  <span className="text-fg-3">{rec.staleReason || rec.note}</span>
+                )}
                 <span className="ml-auto font-mono text-[11px] text-fg-3 tabular">
                   {clock(rec.resolvedAt)}
                 </span>

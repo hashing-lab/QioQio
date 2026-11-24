@@ -507,6 +507,31 @@ impl AgentRegistry {
         include_system_fallbacks: bool,
         now_ms: f64,
     ) {
+        self.scan_local_installations_reconcile(
+            path_env,
+            shim_dir,
+            applications_dir,
+            home_dir,
+            include_system_fallbacks,
+            None,
+            None,
+            now_ms,
+        );
+    }
+
+    /// 扫描并和解本机已安装的 CLI 与桌面应用（支持路径迁移规则同步、去重、卸载降级/清理）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_local_installations_reconcile(
+        &self,
+        path_env: Option<&str>,
+        shim_dir: Option<&Path>,
+        applications_dir: Option<&Path>,
+        home_dir: Option<&Path>,
+        include_system_fallbacks: bool,
+        plane_and_rules: Option<(&PolicyPlane, &Path)>,
+        process_info: Option<&dyn ProcessInfo>,
+        now_ms: f64,
+    ) {
         let search_dirs =
             build_augmented_search_paths(path_env, home_dir, include_system_fallbacks);
         let user_apps_dir = home_dir.map(|h| h.join("Applications"));
@@ -527,47 +552,151 @@ impl AgentRegistry {
             {
                 let sys_cand = applications_dir.map(|d| d.join(bundle_name));
                 let user_cand = user_apps_dir.as_ref().map(|d| d.join(bundle_name));
-                if let Some(cand) = sys_cand.filter(|p| p.exists()).or_else(|| user_cand.filter(|p| p.exists())) {
+                if let Some(cand) = sys_cand
+                    .filter(|p| p.is_dir())
+                    .or_else(|| user_cand.filter(|p| p.is_dir()))
+                {
                     discovered.push((spec, cand.display().to_string(), "builtin_adapter"));
                 }
             }
         }
-        if discovered.is_empty() {
-            return;
-        }
+
+        let current_rules = plane_and_rules.map(|(plane, _)| plane.rules());
+        let discovered_ids: BTreeSet<&'static str> =
+            discovered.iter().map(|(spec, _, _)| spec.id).collect();
+        let mut migrated_rules: Vec<(String, String)> = Vec::new();
+
         let doc_to_save = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pi) = process_info {
+                reap_exited_instances_locked(&mut guard.instances, pi);
+            }
             let mut dirty = false;
+
             for (spec, path, config_source) in discovered {
-                let stable_key = if let Some(bundle) = spec.bundle_ids.first() {
+                let target_stable_key = if let Some(bundle) = spec.bundle_ids.first() {
                     format!("bundle:{bundle}")
                 } else {
                     format!("exec:{path}")
                 };
-                // 若同 adapter 或同 stable_key 已登记，保留用户自定义名称与持久化偏好；
-                // 若原先仅靠 config_dir_detected 发现而现已找到真实可执行文件，升级 path。
-                if let Some(existing) = guard.agents_doc.agents.values_mut().find(|a| {
-                    a.stable_key == stable_key
-                        || a.adapter_id.as_deref() == Some(spec.id)
-                        || (!path.is_empty() && a.path == path)
-                }) {
-                    if existing.config_source == "config_dir_detected"
-                        && config_source == "builtin_adapter"
-                        && existing.path != path
-                    {
-                        existing.path = path;
-                        existing.config_source = config_source.to_string();
-                        dirty = true;
+
+                let mut matched_ids: Vec<String> = guard
+                    .agents_doc
+                    .agents
+                    .iter()
+                    .filter(|(_, a)| {
+                        a.stable_key == target_stable_key
+                            || (a.adapter_id.as_deref() == Some(spec.id)
+                                && a.config_source != "manual")
+                            || (!path.is_empty() && a.path == path)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+
+                if !matched_ids.is_empty() {
+                    matched_ids.sort_by(|a_id, b_id| {
+                        let a = &guard.agents_doc.agents[a_id];
+                        let b = &guard.agents_doc.agents[b_id];
+                        let a_rule = current_rules
+                            .as_ref()
+                            .is_some_and(|r| r.agent_rule(&a.stable_key).is_some());
+                        let b_rule = current_rules
+                            .as_ref()
+                            .is_some_and(|r| r.agent_rule(&b.stable_key).is_some());
+                        b.pinned
+                            .cmp(&a.pinned)
+                            .then_with(|| {
+                                b.active_profile_id
+                                    .is_some()
+                                    .cmp(&a.active_profile_id.is_some())
+                            })
+                            .then_with(|| b_rule.cmp(&a_rule))
+                            .then_with(|| {
+                                (b.config_source != "config_dir_detected")
+                                    .cmp(&(a.config_source != "config_dir_detected"))
+                            })
+                            .then_with(|| {
+                                b.last_used_at
+                                    .unwrap_or(0.0)
+                                    .total_cmp(&a.last_used_at.unwrap_or(0.0))
+                            })
+                            .then_with(|| a_id.cmp(b_id))
+                    });
+
+                    let winner_id = matched_ids.remove(0);
+                    for dup_id in matched_ids {
+                        if let Some(dup) = guard.agents_doc.agents.remove(&dup_id) {
+                            let dup_key = dup.stable_key.clone();
+                            for inst in guard.instances.values_mut() {
+                                if inst.agent_id == dup_id {
+                                    inst.agent_id = winner_id.clone();
+                                }
+                            }
+                            if let Some(winner) = guard.agents_doc.agents.get_mut(&winner_id) {
+                                winner.pinned |= dup.pinned;
+                                if winner.active_profile_id.is_none() {
+                                    winner.active_profile_id = dup.active_profile_id;
+                                }
+                                if confidence_rank(dup.attribution.confidence)
+                                    > confidence_rank(winner.attribution.confidence)
+                                {
+                                    winner.attribution = dup.attribution;
+                                }
+                                for src in dup.ingress_sources {
+                                    if !winner.ingress_sources.contains(&src) {
+                                        winner.ingress_sources.push(src);
+                                    }
+                                }
+                                for (host, ep) in dup.observed_endpoints {
+                                    winner.observed_endpoints.entry(host).or_insert(ep);
+                                }
+                                if winner.last_used_at.is_none() {
+                                    winner.last_used_at = dup.last_used_at;
+                                }
+                                if dup_key != winner.stable_key {
+                                    migrated_rules.push((dup_key, winner.stable_key.clone()));
+                                }
+                            }
+                            dirty = true;
+                        }
+                    }
+
+                    if let Some(existing) = guard.agents_doc.agents.get_mut(&winner_id) {
+                        if existing.adapter_id.is_none() {
+                            existing.adapter_id = Some(spec.id.to_string());
+                            dirty = true;
+                        }
+                        if existing.path != path
+                            || (existing.config_source == "config_dir_detected"
+                                && config_source == "builtin_adapter")
+                            || (existing.config_source == "builtin_adapter"
+                                && config_source == "config_dir_detected")
+                        {
+                            let old_key = existing.stable_key.clone();
+                            existing.path = path;
+                            if config_source != "config_dir_detected"
+                                || existing.config_source != "manual"
+                            {
+                                existing.config_source = config_source.to_string();
+                            }
+                            if spec.bundle_ids.is_empty() && old_key != target_stable_key {
+                                existing.stable_key = target_stable_key.clone();
+                                migrated_rules.push((old_key, target_stable_key));
+                            }
+                            dirty = true;
+                        }
+                        existing.last_seen_at = Some(now_ms);
                     }
                     continue;
                 }
+
                 if guard.agents_doc.agents.len() >= MAX_AGENTS {
                     break;
                 }
-                let id = application_id_for(&stable_key);
+                let id = application_id_for(&target_stable_key);
                 let default_ingress = match spec.kind {
                     AgentKind::Cli => vec![IngressMode::CliWrapper],
                     AgentKind::App => vec![IngressMode::SystemProxy],
@@ -575,7 +704,7 @@ impl AgentRegistry {
                 };
                 let def = StoredAgentDef {
                     id: id.clone(),
-                    stable_key,
+                    stable_key: target_stable_key,
                     name: spec.display_name.to_string(),
                     kind: spec.kind,
                     path,
@@ -609,12 +738,82 @@ impl AgentRegistry {
                 guard.agents_doc.agents.insert(id, def);
                 dirty = true;
             }
+
+            let stale_remove_ids: Vec<String> = guard
+                .agents_doc
+                .agents
+                .iter()
+                .filter_map(|(id, def)| {
+                    let adapter_id = def.adapter_id.as_deref()?;
+                    if !BUILTIN_ADAPTERS.iter().any(|s| s.id == adapter_id)
+                        || discovered_ids.contains(adapter_id)
+                    {
+                        return None;
+                    }
+                    if !matches!(
+                        def.config_source.as_str(),
+                        "builtin_adapter" | "config_dir_detected" | "console_launch"
+                    ) {
+                        return None;
+                    }
+                    if def.path.is_empty() || Path::new(&def.path).exists() {
+                        return None;
+                    }
+                    let is_running = guard
+                        .instances
+                        .values()
+                        .any(|inst| inst.agent_id == *id && inst.alive);
+                    let has_rule = current_rules
+                        .as_ref()
+                        .is_some_and(|r| r.agent_rule(&def.stable_key).is_some());
+                    if !def.pinned
+                        && def.active_profile_id.is_none()
+                        && def.observed_endpoints.is_empty()
+                        && !is_running
+                        && !has_rule
+                    {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            for id in stale_remove_ids {
+                guard.agents_doc.agents.remove(&id);
+                guard.instances.retain(|_, inst| inst.agent_id != id);
+                dirty = true;
+            }
+
             if dirty {
                 Some(guard.agents_doc.clone())
             } else {
                 None
             }
         };
+
+        if !migrated_rules.is_empty()
+            && let Some((plane, rules_path)) = plane_and_rules
+        {
+            let mut next_rules = (*plane.rules()).clone();
+            let mut rules_dirty = false;
+            for (old_key, new_key) in migrated_rules {
+                if old_key != new_key
+                    && let Some(old_rule) = next_rules.delete_agent_rule(&old_key)
+                    && validate_rule_key(&new_key).is_ok()
+                    && next_rules.agent_rule(&new_key).is_none()
+                    && next_rules
+                        .upsert_agent_rule(&new_key, old_rule.action, now_ms / 1000.0)
+                        .is_ok()
+                {
+                    rules_dirty = true;
+                }
+            }
+            if rules_dirty && persist_rules_strict(rules_path, &next_rules).is_ok() {
+                plane.update_rules(next_rules);
+            }
+        }
+
         if let (Some(path), Some(doc)) = (self.agents_path.as_deref(), doc_to_save) {
             persist_agents_quiet(path, &doc);
         }
@@ -640,24 +839,58 @@ impl AgentRegistry {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let agent_id = resolve_or_create_agent_id(
-                &mut guard.agents_doc.agents,
-                &stable_key,
-                &session.name,
-                &session.executable,
-                None,
-                None,
-                kind,
-                adapter,
-                Attribution {
-                    source: AttributionSource::ConsoleLaunch,
-                    confidence: AttributionConfidence::Authoritative,
-                },
-                IngressMode::ConsoleLaunch,
-                now_ms,
-                true,
-                "console_launch",
-            );
+            let existing_id = guard
+                .agents_doc
+                .agents
+                .iter()
+                .find(|(_, a)| {
+                    a.stable_key == stable_key
+                        || (!session.executable.is_empty() && a.path == session.executable)
+                        || (adapter.is_some()
+                            && a.adapter_id.as_deref() == adapter.map(|s| s.id)
+                            && a.config_source != "manual")
+                })
+                .map(|(id, _)| id.clone());
+
+            let agent_id = if let Some(id) = existing_id {
+                if let Some(def) = guard.agents_doc.agents.get_mut(&id) {
+                    if !def.ingress_sources.contains(&IngressMode::ConsoleLaunch) {
+                        def.ingress_sources.push(IngressMode::ConsoleLaunch);
+                    }
+                    def.attribution = Attribution {
+                        source: AttributionSource::ConsoleLaunch,
+                        confidence: AttributionConfidence::Authoritative,
+                    };
+                    if !session.executable.is_empty()
+                        && (def.path.is_empty() || def.config_source == "config_dir_detected")
+                    {
+                        def.path = session.executable.clone();
+                        def.config_source = "console_launch".to_string();
+                    }
+                    def.last_seen_at = Some(now_ms);
+                    def.last_used_at = Some(now_ms);
+                }
+                id
+            } else {
+                resolve_or_create_agent_id(
+                    &mut guard.agents_doc.agents,
+                    &stable_key,
+                    &session.name,
+                    &session.executable,
+                    None,
+                    None,
+                    kind,
+                    adapter,
+                    Attribution {
+                        source: AttributionSource::ConsoleLaunch,
+                        confidence: AttributionConfidence::Authoritative,
+                    },
+                    IngressMode::ConsoleLaunch,
+                    now_ms,
+                    true,
+                    "console_launch",
+                )
+            };
             let inst_key = (
                 session.root_pid,
                 quantize_start_time(session.process_start_time),
@@ -719,23 +952,104 @@ impl AgentRegistry {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for inst in guard.instances.values_mut() {
-            if !inst.alive {
+        reap_exited_instances_locked(&mut guard.instances, process_info);
+    }
+
+    /// 结合 OS 进程表实时刷新已登记 Agent 的运行中实例（仅标记 BestEffort，绝不冒充 Authoritative）。
+    pub fn sync_running_processes(&self, process_info: &dyn ProcessInfo, now_ms: f64) {
+        let procs = process_info.list_processes();
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reap_exited_instances_locked(&mut guard.instances, process_info);
+
+        if procs.is_empty() {
+            return;
+        }
+
+        let agent_matchers: Vec<(String, AgentKind, String, Option<String>)> = guard
+            .agents_doc
+            .agents
+            .iter()
+            .map(|(id, def)| {
+                (
+                    id.clone(),
+                    def.kind,
+                    def.path.clone(),
+                    def.adapter_id.clone(),
+                )
+            })
+            .collect();
+
+        for proc in procs {
+            let exec = proc.executable.as_deref().unwrap_or("");
+            if exec.contains("/Contents/Frameworks/") {
                 continue;
             }
-            if !process_info.is_alive(inst.pid) {
-                inst.alive = false;
+            let app_root = extract_top_app_bundle_root(exec);
+            let script_path = extract_interpreter_script(exec, &proc.args);
+            let matched_spec =
+                match_adapter(exec, &proc.name, "", script_path.as_deref().unwrap_or(""));
+
+            let matched_agent_id =
+                agent_matchers
+                    .iter()
+                    .find_map(|(id, _kind, def_path, adapter_id)| {
+                        if !def_path.is_empty()
+                            && (def_path == exec
+                                || app_root.as_deref() == Some(def_path.as_str())
+                                || script_path.as_deref() == Some(def_path.as_str()))
+                        {
+                            return Some(id.clone());
+                        }
+                        if let (Some(aid), Some(spec)) = (adapter_id.as_deref(), matched_spec)
+                            && aid == spec.id
+                        {
+                            return Some(id.clone());
+                        }
+                        None
+                    });
+
+            let Some(agent_id) = matched_agent_id else {
                 continue;
-            }
-            if let Some(recorded) = inst.process_start_time
-                && !process_info.matches_start_time(inst.pid, Some(recorded))
-            {
-                // PID 已被另一个新进程复用：必须终止旧实例并加上明确证据标记。
-                inst.alive = false;
-                let tag = "pid_reused_mismatch".to_string();
-                if !inst.evidence.contains(&tag) {
-                    inst.evidence.push(tag);
+            };
+
+            let inst_key = (proc.pid, quantize_start_time(proc.start_time));
+            match guard.instances.get_mut(&inst_key) {
+                Some(inst) => {
+                    inst.alive = true;
+                    inst.last_seen_at = now_ms;
+                    let tag = "process_table".to_string();
+                    if !inst.evidence.contains(&tag) {
+                        inst.evidence.push(tag);
+                    }
                 }
+                None => {
+                    let display_exec = script_path
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| (!exec.is_empty()).then(|| exec.to_string()))
+                        .unwrap_or_else(|| proc.name.clone());
+                    guard.instances.insert(
+                        inst_key,
+                        TrackedInstance {
+                            agent_id: agent_id.clone(),
+                            pid: proc.pid,
+                            process_start_time: proc.start_time,
+                            parent_pid: proc.parent_pid,
+                            executable: display_exec,
+                            ingress: IngressMode::SystemProxy,
+                            launch_session_id: None,
+                            alive: true,
+                            last_seen_at: now_ms,
+                            evidence: vec!["process_table".to_string()],
+                        },
+                    );
+                    trim_instances_if_needed(&mut guard.instances, &agent_id);
+                }
+            }
+            if let Some(def) = guard.agents_doc.agents.get_mut(&agent_id) {
+                def.last_seen_at = Some(now_ms);
             }
         }
     }
@@ -1049,14 +1363,14 @@ impl AgentRegistry {
         matched_agent_id
     }
 
-    /// 列出全部已知 Agent（先回收已退出/PID 复用实例，再融合当前规则策略覆盖）。
+    /// 列出全部已知 Agent（先同步进程表并回收已退出/PID 复用实例，再融合当前规则策略覆盖）。
     #[must_use]
     pub fn list_agents(
         &self,
         rules: &OrderedRuleStore,
         process_info: &dyn ProcessInfo,
     ) -> Vec<Agent> {
-        self.reap_exited_instances(process_info);
+        self.sync_running_processes(process_info, registry_now_ms());
         let guard = self
             .state
             .lock()
@@ -1089,7 +1403,7 @@ impl AgentRegistry {
         rules: &OrderedRuleStore,
         process_info: &dyn ProcessInfo,
     ) -> Option<Agent> {
-        self.reap_exited_instances(process_info);
+        self.sync_running_processes(process_info, registry_now_ms());
         let guard = self
             .state
             .lock()
@@ -1923,7 +2237,7 @@ fn materialize_agent(
     let observed_endpoints: Vec<ObservedEndpoint> =
         def.observed_endpoints.values().cloned().collect();
 
-    let config_health = evaluate_config_health(def);
+    let (config_health, executable_exists, install_state) = evaluate_install_state(def);
 
     Agent {
         id: def.id.clone(),
@@ -1948,26 +2262,130 @@ fn materialize_agent(
         active_profile_id: def.active_profile_id.clone(),
         config_source: Some(def.config_source.clone()),
         config_health: Some(config_health),
+        executable_exists,
+        install_state: Some(install_state),
         access_note: def.access_note.clone(),
         instances: (!agent_instances.is_empty()).then_some(agent_instances),
         observed_endpoints: (!observed_endpoints.is_empty()).then_some(observed_endpoints),
     }
 }
 
-fn evaluate_config_health(def: &StoredAgentDef) -> String {
-    if def.path.is_empty() {
-        return "unconfigured".to_string();
+fn evaluate_install_state(def: &StoredAgentDef) -> (String, Option<bool>, String) {
+    if def.path.trim().is_empty() {
+        let install = if def.config_source == "manual" {
+            "manual"
+        } else {
+            "missing"
+        };
+        return ("unconfigured".to_string(), None, install.to_string());
     }
     let p = Path::new(&def.path);
-    if p.is_absolute() {
+    if def.config_source == "config_dir_detected" {
         if p.exists() {
-            "ok".to_string()
-        } else {
-            "degraded".to_string()
+            return (
+                "config_only".to_string(),
+                Some(false),
+                "config_only".to_string(),
+            );
         }
-    } else {
-        "ok".to_string()
+        return ("missing".to_string(), Some(false), "missing".to_string());
     }
+    if !p.is_absolute() {
+        return ("ok".to_string(), None, "manual".to_string());
+    }
+    let is_app_bundle = p
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    if is_app_bundle {
+        if p.is_dir() {
+            let install = if def.config_source == "manual" {
+                "manual"
+            } else {
+                "installed"
+            };
+            return ("ok".to_string(), Some(true), install.to_string());
+        }
+        return ("missing".to_string(), Some(false), "missing".to_string());
+    }
+    if p.is_file() {
+        let install = if def.config_source == "manual" {
+            "manual"
+        } else {
+            "installed"
+        };
+        return ("ok".to_string(), Some(true), install.to_string());
+    }
+    if p.is_dir() {
+        return (
+            "config_only".to_string(),
+            Some(false),
+            "config_only".to_string(),
+        );
+    }
+    ("missing".to_string(), Some(false), "missing".to_string())
+}
+
+fn reap_exited_instances_locked(
+    instances: &mut BTreeMap<(u32, Option<u64>), TrackedInstance>,
+    process_info: &dyn ProcessInfo,
+) {
+    for inst in instances.values_mut() {
+        if !inst.alive {
+            continue;
+        }
+        if !process_info.is_alive(inst.pid) {
+            inst.alive = false;
+            continue;
+        }
+        if let Some(recorded) = inst.process_start_time
+            && !process_info.matches_start_time(inst.pid, Some(recorded))
+        {
+            // PID 已被另一个新进程复用：必须终止旧实例并加上明确证据标记。
+            inst.alive = false;
+            let tag = "pid_reused_mismatch".to_string();
+            if !inst.evidence.contains(&tag) {
+                inst.evidence.push(tag);
+            }
+        }
+    }
+}
+
+fn extract_top_app_bundle_root(exec: &str) -> Option<String> {
+    if exec.is_empty() || exec.contains("/Contents/Frameworks/") {
+        return None;
+    }
+    let idx = exec.find(".app/Contents/")?;
+    Some(exec[..idx + 4].to_string())
+}
+
+fn extract_interpreter_script(exec: &str, args: &[String]) -> Option<String> {
+    let base = path_basename(exec).to_ascii_lowercase();
+    let is_interpreter = matches!(
+        base.as_str(),
+        "node"
+            | "nodejs"
+            | "bun"
+            | "deno"
+            | "python"
+            | "python3"
+            | "tsx"
+            | "uv"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "env"
+    );
+    if !is_interpreter {
+        return None;
+    }
+    for arg in args.iter().skip(1).take(5) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        return Some(trimmed.to_string());
+    }
+    None
 }
 
 fn trim_instances_if_needed(
@@ -2028,6 +2446,25 @@ fn parse_identity_key(key: &str) -> ParsedKey {
     out
 }
 
+fn parse_semver_tuple(name: &str) -> (u64, u64, u64) {
+    let trimmed = name.trim().trim_start_matches(['v', 'V']);
+    let mut parts = trimmed.split('.');
+    let major = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|p| p.split('-').next())
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    (major, minor, patch)
+}
+
 /// 汇总 `PATH` 与 macOS / 家目录常见 CLI 安装目录（去重保序），解决 GUI / launchd 最小 PATH 问题。
 #[must_use]
 pub fn build_augmented_search_paths(
@@ -2047,7 +2484,15 @@ pub fn build_augmented_search_paths(
         }
     }
     if include_system_fallbacks {
-        for sys in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
+        for sys in [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ] {
             push_unique(PathBuf::from(sys));
         }
     }
@@ -2058,22 +2503,45 @@ pub fn build_augmented_search_paths(
             ".cargo/bin",
             ".opencode/bin",
             "Library/pnpm",
+            ".local/share/pnpm",
             ".npm-global/bin",
             ".volta/bin",
             ".codebuddy/bin",
+            ".yarn/bin",
+            ".local/share/mise/shims",
+            ".asdf/shims",
+            ".pyenv/shims",
+            "Library/Application Support/fnm/aliases/default/bin",
         ] {
             push_unique(home.join(rel));
         }
         let nvm_dir = home.join(".nvm/versions/node");
         if let Ok(entries) = std::fs::read_dir(&nvm_dir) {
-            let mut nvm_bins: Vec<PathBuf> = entries
+            let mut nvm_bins: Vec<((u64, u64, u64), PathBuf)> = entries
                 .filter_map(std::result::Result::ok)
-                .map(|e| e.path().join("bin"))
-                .filter(|p| p.is_dir())
+                .filter_map(|e| {
+                    let bin = e.path().join("bin");
+                    bin.is_dir()
+                        .then(|| (parse_semver_tuple(&e.file_name().to_string_lossy()), bin))
+                })
                 .collect();
-            nvm_bins.sort();
-            nvm_bins.reverse();
-            for bin_dir in nvm_bins {
+            nvm_bins.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for (_, bin_dir) in nvm_bins {
+                push_unique(bin_dir);
+            }
+        }
+        let fnm_dir = home.join(".local/share/fnm/node-versions");
+        if let Ok(entries) = std::fs::read_dir(&fnm_dir) {
+            let mut fnm_bins: Vec<((u64, u64, u64), PathBuf)> = entries
+                .filter_map(std::result::Result::ok)
+                .filter_map(|e| {
+                    let bin = e.path().join("installation/bin");
+                    bin.is_dir()
+                        .then(|| (parse_semver_tuple(&e.file_name().to_string_lossy()), bin))
+                })
+                .collect();
+            fnm_bins.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for (_, bin_dir) in fnm_bins {
                 push_unique(bin_dir);
             }
         }
@@ -2491,10 +2959,195 @@ mod tests {
             "Pi CLI must be discovered from ~/.bun/bin even with minimal PATH: {apps:?}"
         );
         assert!(
-            apps.iter()
-                .any(|a| a.name == "Codex CLI" && a.config_source.as_deref() == Some("config_dir_detected")),
+            apps.iter().any(|a| a.name == "Codex CLI"
+                && a.config_source.as_deref() == Some("config_dir_detected")),
             "Codex CLI should fall back to ~/.codex config dir when binary missing: {apps:?}"
         );
+
+        let codex = apps.iter().find(|a| a.name == "Codex CLI").unwrap();
+        assert_eq!(codex.install_state.as_deref(), Some("config_only"));
+        assert_eq!(codex.executable_exists, Some(false));
+        assert_eq!(codex.config_health.as_deref(), Some("config_only"));
+
+        let claude = apps.iter().find(|a| a.name == "Claude Code").unwrap();
+        assert_eq!(claude.install_state.as_deref(), Some("installed"));
+        assert_eq!(claude.executable_exists, Some(true));
+        assert_eq!(claude.config_health.as_deref(), Some("ok"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reconcile_handles_nvm_semver_moved_binary_uninstalled_and_running_processes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("qioqio-reconcile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let fake_home = tmp.join("home");
+        let nvm_v8 = fake_home.join(".nvm/versions/node/v8.17.0/bin");
+        let nvm_v22 = fake_home.join(".nvm/versions/node/v22.11.0/bin");
+        let local_bin = fake_home.join(".local/bin");
+        let apps_dir = tmp.join("Applications");
+        std::fs::create_dir_all(&nvm_v8).unwrap();
+        std::fs::create_dir_all(&nvm_v22).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(apps_dir.join("ChatGPT.app/Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
+
+        let write_exec = |p: &Path| {
+            std::fs::write(p, "#!/bin/sh\necho ok\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let old_claude = nvm_v8.join("claude");
+        let new_claude = nvm_v22.join("claude");
+        let moved_claude = local_bin.join("claude");
+        write_exec(&old_claude);
+        write_exec(&new_claude);
+
+        let rules_path = tmp.join("rules.json");
+        let plane = PolicyPlane::new(
+            BypassConfig::empty(),
+            OrderedRuleStore::new(),
+            EndpointRegistry::builtin(),
+        );
+        let reg = AgentRegistry::load_or_init(tmp.join("agents.json"), tmp.join("profiles.json"));
+
+        // 1. Semver sorting picks v22.11.0 over v8.17.0 even though "v8" > "v22" lexicographically.
+        let proc_info = FakeProcessInfo::new();
+        reg.scan_local_installations_reconcile(
+            Some("/usr/bin:/bin"),
+            None,
+            Some(&apps_dir),
+            Some(&fake_home),
+            false,
+            Some((&plane, &rules_path)),
+            Some(&proc_info),
+            1_000.0,
+        );
+        let initial = reg.list_agents(&plane.rules(), &proc_info);
+        let claude_v22 = initial.iter().find(|a| a.name == "Claude Code").unwrap();
+        assert_eq!(claude_v22.path, new_claude.display().to_string());
+        assert!(
+            initial
+                .iter()
+                .any(|a| a.name == "ChatGPT" && a.install_state.as_deref() == Some("installed"))
+        );
+
+        // Apply a Keep rule on Claude Code so we can verify rule migration when binary moves.
+        reg.patch_agent(
+            &claude_v22.id,
+            AgentPatchInput {
+                strategy: Some(Strategy::Keep),
+                ..AgentPatchInput::default()
+            },
+            &plane,
+            &rules_path,
+            &proc_info,
+            1_500.0,
+        )
+        .unwrap();
+
+        // 2. Move binary to ~/.local/bin and remove ~/.nvm binaries; ChatGPT.app stays.
+        std::fs::remove_file(&old_claude).unwrap();
+        std::fs::remove_file(&new_claude).unwrap();
+        write_exec(&moved_claude);
+        reg.scan_local_installations_reconcile(
+            Some("/usr/bin:/bin"),
+            None,
+            Some(&apps_dir),
+            Some(&fake_home),
+            false,
+            Some((&plane, &rules_path)),
+            Some(&proc_info),
+            2_000.0,
+        );
+        let after_move = reg.list_agents(&plane.rules(), &proc_info);
+        let claude_moved = after_move.iter().find(|a| a.name == "Claude Code").unwrap();
+        assert_eq!(claude_moved.path, moved_claude.display().to_string());
+        assert_eq!(
+            claude_moved.stable_key,
+            format!("exec:{}", moved_claude.display())
+        );
+        assert_eq!(claude_moved.strategy_override, StrategyKind::Keep);
+
+        // 3. Console Launch dedup reuses the existing Claude Code agent instead of creating a duplicate.
+        let session = qioqio_contract::LaunchSession {
+            id: "launch-1".into(),
+            name: "Claude Code".into(),
+            executable: moved_claude.display().to_string(),
+            args: None,
+            cwd: None,
+            root_pid: 4100,
+            process_start_time: Some(500.0),
+            descendants: vec![],
+            source: qioqio_contract::LaunchSource::ConsoleLaunch,
+            confidence: AttributionConfidence::Authoritative,
+            proxy_port: 18100,
+            port_source: Some(qioqio_contract::LaunchPortSource::Pool),
+            started_at: "2026-11-24T00:00:00Z".into(),
+            stopped_at: None,
+            status: qioqio_contract::LaunchSessionStatus::Running,
+        };
+        proc_info.alive(4100, 500.0);
+        let launch_agent_id = reg.register_launch_session(&session, 2_500.0, None);
+        assert_eq!(launch_agent_id, claude_moved.id);
+
+        // 4. Process table matching detects running ChatGPT.app while keeping BestEffort honesty.
+        proc_info.spawn_entry(qioqio_platform::process::ProcessEntry {
+            pid: 8888,
+            parent_pid: Some(1),
+            name: "ChatGPT".into(),
+            executable: Some(
+                apps_dir
+                    .join("ChatGPT.app/Contents/MacOS/ChatGPT")
+                    .display()
+                    .to_string(),
+            ),
+            args: vec![],
+            start_time: Some(700.0),
+        });
+        let with_procs = reg.list_agents(&plane.rules(), &proc_info);
+        let chatgpt = with_procs.iter().find(|a| a.name == "ChatGPT").unwrap();
+        assert!(chatgpt.running);
+        assert_eq!(chatgpt.pids, vec![8888]);
+        assert_ne!(
+            chatgpt.attribution.confidence,
+            AttributionConfidence::Authoritative
+        );
+
+        // 5. Uninstall claude binary while ~/.claude still exists -> downgrades to config_only;
+        // remove ~/.claude + kill 4100 -> retains missing if rule exists; remove ChatGPT.app -> prunes uncustomized ghost.
+        proc_info.kill(4100);
+        std::fs::remove_file(&moved_claude).unwrap();
+        reg.scan_local_installations_reconcile(
+            Some("/usr/bin:/bin"),
+            None,
+            Some(&apps_dir),
+            Some(&fake_home),
+            false,
+            Some((&plane, &rules_path)),
+            Some(&proc_info),
+            3_000.0,
+        );
+        let downgraded = reg.list_agents(&plane.rules(), &proc_info);
+        let claude_cfg = downgraded.iter().find(|a| a.name == "Claude Code").unwrap();
+        assert_eq!(claude_cfg.install_state.as_deref(), Some("config_only"));
+        assert_eq!(claude_cfg.executable_exists, Some(false));
+
+        proc_info.kill(8888);
+        std::fs::remove_dir_all(apps_dir.join("ChatGPT.app")).unwrap();
+        reg.scan_local_installations_reconcile(
+            Some("/usr/bin:/bin"),
+            None,
+            Some(&apps_dir),
+            Some(&fake_home),
+            false,
+            Some((&plane, &rules_path)),
+            Some(&proc_info),
+            4_000.0,
+        );
+        let after_uninstall = reg.list_agents(&plane.rules(), &proc_info);
+        assert!(!after_uninstall.iter().any(|a| a.name == "ChatGPT"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

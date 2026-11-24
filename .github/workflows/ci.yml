@@ -13,8 +13,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.0"
           components: rustfmt, clippy
       - name: Cache Cargo registry & target
         uses: actions/cache@v4
@@ -45,14 +46,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: app/package-lock.json
+          cache: "pnpm"
+          cache-dependency-path: app/pnpm-lock.yaml
       - name: Install frontend dependencies
-        run: npm --prefix app ci
+        run: pnpm --dir app install --frozen-lockfile
       - name: Run frontend unit tests
         run: cd app && bun test
       - name: Type-check and build frontend
-        run: npm --prefix app run build
+        run: pnpm --dir app run build

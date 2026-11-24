@@ -128,14 +128,24 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
           ) : (
             <StatusRow
               icon={<Cpu />}
-              k="进程"
-              tone={agent.running ? "on" : "off"}
+              k="进程与安装"
+              tone={
+                agent.running
+                  ? "on"
+                  : agent.installState === "missing" || agent.installState === "config_only"
+                    ? "warn"
+                    : "off"
+              }
               v={
                 agent.running
                   ? `运行中 · PID ${agent.pids[0]}${agent.pids.length > 1 ? ` 等 ${agent.pids.length} 个` : ""}`
-                  : agent.lastUsedAt
-                    ? `未运行 · 最近使用 ${ago(agent.lastUsedAt, s.now)}`
-                    : "未运行 · 已发现但从未使用"
+                  : agent.installState === "config_only"
+                    ? "仅检测到配置目录 · 缺少可执行文件"
+                    : agent.installState === "missing"
+                      ? "可执行路径已失效 · 请重新安装或刷新发现"
+                      : agent.lastUsedAt
+                        ? `${agent.installState === "manual" ? "手动配置" : "已安装"} · 未运行 · 最近使用 ${ago(agent.lastUsedAt, s.now)}`
+                        : `${agent.installState === "manual" ? "手动配置" : "已安装"} · 未运行 · 从未使用`
               }
             />
           )}

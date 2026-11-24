@@ -12,7 +12,6 @@ import {
 import type { AgentKind } from "@/data/types";
 import { useQio } from "@/store/useQio";
 import { trafficOf, UNKNOWN_AGENT } from "@/store/selectors";
-import { refreshDiscovery, refreshUnknown } from "@/store/serverSync";
 import { agentIngressText, agentStrategy } from "@/lib/routing";
 import { ago, clock } from "@/lib/format";
 import { cn } from "@/lib/cn";
@@ -104,14 +103,11 @@ export function Agents() {
 
   const scan = async () => {
     setScanning(true);
-    await Promise.all([refreshDiscovery(), refreshUnknown(), s.scanCapabilities()]);
-    const st = useQio.getState();
-    setScanning(false);
-    st.toast({
-      tone: "info",
-      title: "已刷新发现结果",
-      detail: `当前 ${st.agents.length} 个 Agent · ${st.unknown.filter((u) => !u.ignored).length} 个未归因进程`,
-    });
+    try {
+      await s.refreshAgentDiscovery();
+    } finally {
+      setScanning(false);
+    }
   };
 
   return (
@@ -240,8 +236,26 @@ export function Agents() {
                               <div className="flex items-center gap-1.5">
                                 <span className="truncate font-medium text-fg">{a.name}</span>
                                 <StatusIndicator
-                                  tone={a.running ? "emerald" : "zinc"}
-                                  label={a.running ? "运行中" : "离线"}
+                                  tone={
+                                    a.running
+                                      ? "emerald"
+                                      : a.installState === "missing"
+                                        ? "red"
+                                        : a.installState === "config_only"
+                                          ? "amber"
+                                          : "zinc"
+                                  }
+                                  label={
+                                    a.running
+                                      ? "运行中"
+                                      : a.installState === "config_only"
+                                        ? "仅配置目录"
+                                        : a.installState === "missing"
+                                          ? "路径已失效"
+                                          : a.installState === "manual"
+                                            ? "手动配置"
+                                            : "已安装"
+                                  }
                                   compact
                                 />
                                 {a.hiddenFromDock && <Chip>已隐藏</Chip>}
@@ -470,7 +484,14 @@ function LaunchPanel() {
   const cliPresets = React.useMemo(() => {
     const out: { label: string; path: string }[] = [];
     for (const a of s.agents) {
-      if (a.kind === "cli" && a.path && !out.some((x) => x.path === a.path)) {
+      if (
+        a.kind === "cli" &&
+        a.path &&
+        a.executableExists !== false &&
+        a.installState !== "config_only" &&
+        a.installState !== "missing" &&
+        !out.some((x) => x.path === a.path)
+      ) {
         out.push({ label: a.name, path: a.path });
       }
     }
@@ -481,6 +502,20 @@ function LaunchPanel() {
     }
     return out.slice(0, 6);
   }, [s.agents, s.capabilities.sources]);
+
+  const blockedLaunchAgent = React.useMemo(() => {
+    const trimmed = exe.trim();
+    if (!trimmed) return null;
+    return (
+      s.agents.find(
+        (a) =>
+          a.path === trimmed &&
+          (a.executableExists === false ||
+            a.installState === "config_only" ||
+            a.installState === "missing"),
+      ) ?? null
+    );
+  }, [exe, s.agents]);
 
   return (
     <div className="flex flex-col gap-3">
@@ -513,6 +548,17 @@ function LaunchPanel() {
         onSubmit={(e) => {
           e.preventDefault();
           if (!exe.trim()) return;
+          if (blockedLaunchAgent) {
+            s.toast({
+              tone: "warn",
+              title: "无法启动该 Agent",
+              detail:
+                blockedLaunchAgent.installState === "config_only"
+                  ? "仅发现配置目录，未找到真实可执行文件"
+                  : "可执行文件路径已失效，请刷新发现或更新路径",
+            });
+            return;
+          }
           s.launchStart({ executable: exe.trim(), name: name.trim() || undefined });
           setExe("");
           setName("");
@@ -532,7 +578,7 @@ function LaunchPanel() {
           className="h-7.5 w-[160px]"
           aria-label="启动名称"
         />
-        <Button size="sm" type="submit" disabled={!exe.trim() || offline}>
+        <Button size="sm" type="submit" disabled={!exe.trim() || offline || Boolean(blockedLaunchAgent)}>
           <Play className="size-3" /> 启动
         </Button>
       </form>

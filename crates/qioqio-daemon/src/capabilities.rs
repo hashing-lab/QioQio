@@ -259,7 +259,7 @@ pub struct CapabilityPolicies {
     pub mcp_tools: Vec<McpToolCapabilityPolicy>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConflictResolutionRecord {
     pub conflict_key: String,
@@ -269,6 +269,14 @@ pub struct ConflictResolutionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub resolved_at: u64,
+    /// 裁决时各冲突变体的 `skillId -> contentHash` 指纹，用于检测来源变更后旧裁决是否失效。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resolved_variant_hashes: BTreeMap<String, String>,
+    /// 当任一冲突来源内容变化、增删变体或原规范 Skill 消失时标记为 true。
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +298,8 @@ pub struct CapabilityActivityEvent {
 #[serde(rename_all = "camelCase", default)]
 pub struct CapabilityGovernanceState {
     pub version: u32,
+    #[serde(default)]
+    pub revision: u64,
     pub skill_enabled: BTreeMap<String, bool>,
     pub tool_enabled: BTreeMap<String, bool>,
     pub mcp_server_enabled: BTreeMap<String, bool>,
@@ -304,6 +314,7 @@ impl Default for CapabilityGovernanceState {
     fn default() -> Self {
         Self {
             version: SCHEMA_VERSION,
+            revision: 0,
             skill_enabled: BTreeMap::new(),
             tool_enabled: BTreeMap::new(),
             mcp_server_enabled: BTreeMap::new(),
@@ -339,6 +350,7 @@ struct CapabilityStateInner {
 /// 线程安全 Capability Center 存储与只读外部扫描器。
 pub struct CapabilityStore {
     governance_path: Option<PathBuf>,
+    write_lock: Mutex<()>,
     inner: Mutex<CapabilityStateInner>,
 }
 
@@ -347,6 +359,7 @@ impl CapabilityStore {
     pub fn in_memory() -> Self {
         Self {
             governance_path: None,
+            write_lock: Mutex::new(()),
             inner: Mutex::new(CapabilityStateInner::default()),
         }
     }
@@ -359,6 +372,7 @@ impl CapabilityStore {
             .unwrap_or_default();
         Self {
             governance_path: Some(governance_path),
+            write_lock: Mutex::new(()),
             inner: Mutex::new(CapabilityStateInner {
                 snapshot: CapabilitySnapshot {
                     governance,
@@ -378,6 +392,9 @@ impl CapabilityStore {
     }
 
     /// 扫描指定家目录中的外部 Agent 能力并与 QioQio 自有 Plugins/MCP 归并。
+    ///
+    /// 先无锁执行文件系统扫描，再在 `write_lock -> inner` 下与最新 `governance` 合并并原子落盘，
+    /// 彻底避免并发扫描使用旧 Governance 覆盖用户最新配置。
     #[allow(clippy::too_many_arguments)]
     pub fn scan_with_dirs(
         &self,
@@ -389,26 +406,35 @@ impl CapabilityStore {
         qioqio_skills_dir: Option<&Path>,
         now_ms: u64,
     ) -> CapabilitySnapshot {
-        let existing_gov = {
-            self.inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .snapshot
-                .governance
-                .clone()
-        };
-        let mut next = build_capability_snapshot(
+        let mut scanned = build_capability_snapshot(
             home_dir,
             search_dirs,
             shim_dir,
             plugins,
             own_mcp,
             qioqio_skills_dir,
-            existing_gov,
+            CapabilityGovernanceState::default(),
             now_ms,
         );
+
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let mut live_gov = guard.snapshot.governance.clone();
+        live_gov.version = SCHEMA_VERSION;
+        validate_conflict_resolutions(
+            &scanned.conflicts,
+            &scanned.skills,
+            &mut live_gov.resolutions,
+        );
         push_activity(
-            &mut next.governance.activity,
+            &mut live_gov.activity,
             CapabilityActivityEvent {
                 id: format!("cap-scan-{now_ms}"),
                 at: now_ms,
@@ -416,26 +442,24 @@ impl CapabilityStore {
                 title: "完成本机 Agent 与能力扫描".into(),
                 detail: Some(format!(
                     "{} 个来源 · {} Skills · {} MCP · {} 冲突",
-                    next.sources.iter().filter(|s| s.detected).count(),
-                    next.skills.len(),
-                    next.mcp_servers.len(),
-                    next.conflicts.len(),
+                    scanned.sources.iter().filter(|s| s.detected).count(),
+                    scanned.skills.len(),
+                    scanned.mcp_servers.len(),
+                    scanned.conflicts.len(),
                 )),
                 source: Some("qioqio".into()),
-                level: if next.conflicts.is_empty() {
+                level: if scanned.conflicts.is_empty() {
                     "ok".into()
                 } else {
                     "warn".into()
                 },
             },
         );
-        self.persist_governance(&next.governance);
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.snapshot = next.clone();
-        next
+        live_gov.revision = live_gov.revision.saturating_add(1);
+        self.persist_governance(&live_gov);
+        scanned.governance = live_gov;
+        guard.snapshot = scanned.clone();
+        scanned
     }
 
     /// 更新并持久化治理配置（启停开关、冲突裁决、策略规则、活动记录）。
@@ -447,7 +471,66 @@ impl CapabilityStore {
         mut next_gov: CapabilityGovernanceState,
         event: Option<CapabilityActivityEvent>,
     ) -> Result<CapabilityGovernanceState, String> {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
         next_gov.version = SCHEMA_VERSION;
+        let cur_gov = &guard.snapshot.governance;
+        if next_gov.revision > 0 && next_gov.revision < cur_gov.revision {
+            // 保留并发期间服务器端新增的扫描/变更活动记录，避免被旧快照抹掉。
+            let existing_ids: BTreeSet<String> =
+                next_gov.activity.iter().map(|e| e.id.clone()).collect();
+            let mut merged_activity = Vec::new();
+            for ev in &cur_gov.activity {
+                if !existing_ids.contains(&ev.id) {
+                    merged_activity.push(ev.clone());
+                }
+            }
+            merged_activity.extend(next_gov.activity);
+            next_gov.activity = merged_activity;
+        }
+        next_gov.revision = cur_gov.revision.saturating_add(1);
+
+        let conflicts_by_key: BTreeMap<&str, &ConflictGroup> = guard
+            .snapshot
+            .conflicts
+            .iter()
+            .map(|c| (c.conflict_key.as_str(), c))
+            .collect();
+        let prev_res_by_key: BTreeMap<&str, &ConflictResolutionRecord> = cur_gov
+            .resolutions
+            .iter()
+            .map(|r| (r.conflict_key.as_str(), r))
+            .collect();
+        for res in &mut next_gov.resolutions {
+            if res.resolved_variant_hashes.is_empty()
+                && !res.stale
+                && let Some(group) = conflicts_by_key.get(res.conflict_key.as_str())
+            {
+                let unchanged_legacy = prev_res_by_key
+                    .get(res.conflict_key.as_str())
+                    .is_some_and(|prev| prev.resolved_at == res.resolved_at && prev.stale);
+                if !unchanged_legacy {
+                    res.resolved_variant_hashes = group
+                        .variants
+                        .iter()
+                        .map(|v| (v.skill_id.clone(), v.content_hash.clone()))
+                        .collect();
+                }
+            }
+        }
+        validate_conflict_resolutions(
+            &guard.snapshot.conflicts,
+            &guard.snapshot.skills,
+            &mut next_gov.resolutions,
+        );
+
         if let Some(ev) = event {
             push_activity(&mut next_gov.activity, ev);
         }
@@ -455,10 +538,6 @@ impl CapabilityStore {
             next_gov.activity.truncate(MAX_ACTIVITY_EVENTS);
         }
         self.persist_governance_strict(&next_gov)?;
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.snapshot.governance = next_gov.clone();
         Ok(next_gov)
     }
@@ -549,8 +628,8 @@ fn build_capability_snapshot(
             project_path: None,
             config_path: "<home>/config/external-mcp.json".into(),
             transport: m.transport.clone(),
-            command_or_url: m.command_or_url.clone(),
-            args: m.args.clone(),
+            command_or_url: sanitize_mcp_command_or_url(&m.command_or_url),
+            args: sanitize_mcp_args(&m.args),
             env_keys: m.env_keys.clone(),
             connection_status: "config_only".into(),
             config_enabled: m.enabled,
@@ -734,16 +813,16 @@ fn scan_claude_code(
         detected,
         read_only: true,
         binary_path: bin,
-        config_dir: claude_dir.is_dir().then(|| claude_dir.display().to_string()),
+        config_dir: claude_dir
+            .is_dir()
+            .then(|| claude_dir.display().to_string()),
         skill_scan_status: skill_status,
         mcp_scan_status: mcp_status,
         skill_count: skills.len(),
         mcp_count: mcps.len(),
         plugin_count,
         last_scanned_at: now_ms,
-        notes: Some(
-            "只读扫描 ~/.claude/skills、~/.claude/settings.json 与 ~/.claude.json".into(),
-        ),
+        notes: Some("只读扫描 ~/.claude/skills、~/.claude/settings.json 与 ~/.claude.json".into()),
     };
     (record, skills, mcps)
 }
@@ -826,13 +905,7 @@ fn scan_pi(
                         if let Some(map) = doc.get("mcpServers").and_then(Value::as_object) {
                             for (name, val) in map {
                                 if let Some(rec) = parse_json_mcp_entry(
-                                    name,
-                                    val,
-                                    "pi",
-                                    "Pi",
-                                    "global",
-                                    None,
-                                    &mcp_file,
+                                    name, val, "pi", "Pi", "global", None, &mcp_file,
                                 ) {
                                     mcps.push(rec);
                                 }
@@ -877,9 +950,8 @@ fn scan_pi(
         mcp_count: mcps.len(),
         plugin_count: 0,
         last_scanned_at: now_ms,
-        notes: settings_note.or_else(|| {
-            Some("只读扫描 ~/.pi/agent/settings.json 与 ~/.agents/skills".into())
-        }),
+        notes: settings_note
+            .or_else(|| Some("只读扫描 ~/.pi/agent/settings.json 与 ~/.agents/skills".into())),
     };
     (record, skills, mcps)
 }
@@ -1089,10 +1161,16 @@ struct SkillFrontmatter {
 fn parse_skill_frontmatter(content: &str) -> SkillFrontmatter {
     let mut fm = SkillFrontmatter::default();
     let trimmed = content.trim_start_matches('\u{feff}');
-    let Some(rest) = trimmed.strip_prefix("---\n").or_else(|| trimmed.strip_prefix("---\r\n")) else {
+    let Some(rest) = trimmed
+        .strip_prefix("---\n")
+        .or_else(|| trimmed.strip_prefix("---\r\n"))
+    else {
         return fm;
     };
-    let Some((yaml_block, _)) = rest.split_once("\n---").or_else(|| rest.split_once("\r\n---")) else {
+    let Some((yaml_block, _)) = rest
+        .split_once("\n---")
+        .or_else(|| rest.split_once("\r\n---"))
+    else {
         return fm;
     };
     for line in yaml_block.lines() {
@@ -1117,8 +1195,7 @@ fn parse_skill_frontmatter(content: &str) -> SkillFrontmatter {
 
 fn extract_first_prose_line(content: &str) -> String {
     let body = if let Some(rest) = content.trim_start().strip_prefix("---") {
-        rest.split_once("\n---")
-            .map_or(content, |(_, after)| after)
+        rest.split_once("\n---").map_or(content, |(_, after)| after)
     } else {
         content
     };
@@ -1154,19 +1231,22 @@ fn parse_json_mcp_entry(
         .trim();
     let transport = if raw_type == "sse" {
         "sse"
-    } else if raw_type == "http" || raw_type == "streamable_http" || (!url.is_empty() && cmd.is_empty()) {
+    } else if raw_type == "http"
+        || raw_type == "streamable_http"
+        || (!url.is_empty() && cmd.is_empty())
+    {
         "streamable_http"
     } else {
         "stdio"
     };
     let command_or_url = if !cmd.is_empty() {
-        cmd.to_string()
+        sanitize_mcp_command_or_url(cmd)
     } else if !url.is_empty() {
-        url.to_string()
+        sanitize_mcp_command_or_url(url)
     } else {
         return None;
     };
-    let args = obj
+    let raw_args: Vec<String> = obj
         .get("args")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -1176,6 +1256,7 @@ fn parse_json_mcp_entry(
                 .collect()
         })
         .unwrap_or_default();
+    let args = sanitize_mcp_args(&raw_args);
     // 严格只提取键名，绝不读取值。
     let mut env_keys: Vec<String> = obj
         .get("env")
@@ -1242,10 +1323,12 @@ fn parse_codex_config_toml(raw: &str, config_path: &Path) -> (Vec<DiscoveredMcpR
                     .trim_matches('"')
                     .trim_matches('\'');
                 if !server_name.is_empty() {
-                    servers.entry(server_name.to_string()).or_insert_with(|| RawCodexMcp {
-                        enabled: true,
-                        ..RawCodexMcp::default()
-                    });
+                    servers
+                        .entry(server_name.to_string())
+                        .or_insert_with(|| RawCodexMcp {
+                            enabled: true,
+                            ..RawCodexMcp::default()
+                        });
                 }
             }
             continue;
@@ -1298,9 +1381,9 @@ fn parse_codex_config_toml(raw: &str, config_path: &Path) -> (Vec<DiscoveredMcpR
             "stdio"
         };
         let command_or_url = if !item.command.is_empty() {
-            item.command
+            sanitize_mcp_command_or_url(&item.command)
         } else {
-            item.url
+            sanitize_mcp_command_or_url(&item.url)
         };
         if command_or_url.is_empty() {
             continue;
@@ -1320,7 +1403,7 @@ fn parse_codex_config_toml(raw: &str, config_path: &Path) -> (Vec<DiscoveredMcpR
             config_path: config_path.display().to_string(),
             transport: transport.into(),
             command_or_url,
-            args: item.args,
+            args: sanitize_mcp_args(&item.args),
             env_keys: item.env_keys.into_iter().collect(),
             connection_status: "external_readonly".into(),
             config_enabled: item.enabled,
@@ -1332,22 +1415,375 @@ fn parse_codex_config_toml(raw: &str, config_path: &Path) -> (Vec<DiscoveredMcpR
     (out, plugins_count)
 }
 
+fn strip_toml_comment(raw: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '#' && !in_single && !in_double {
+            return &raw[..idx];
+        }
+    }
+    raw
+}
+
 fn strip_toml_string(raw: &str) -> String {
-    let s = raw.split('#').next().unwrap_or(raw).trim();
-    s.trim_matches('"').trim_matches('\'').to_string()
+    let s = strip_toml_comment(raw).trim();
+    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+    {
+        return s[1..s.len() - 1].to_string();
+    }
+    s.to_string()
 }
 
 fn parse_toml_string_array(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
+    let trimmed = strip_toml_comment(raw).trim();
     let inner = trimmed
         .strip_prefix('[')
         .and_then(|s| s.rsplit_once(']').map(|(a, _)| a))
         .unwrap_or(trimmed);
-    inner
-        .split(',')
-        .map(strip_toml_string)
-        .filter(|s| !s.is_empty())
-        .collect()
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(ch);
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(ch);
+        } else if ch == ',' && !in_single && !in_double {
+            let val = strip_toml_string(&cur);
+            if !val.is_empty() {
+                items.push(val);
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let tail = strip_toml_string(&cur);
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    items
+}
+
+fn is_sensitive_key_name(key: &str) -> bool {
+    let norm: String = key
+        .trim()
+        .trim_start_matches('-')
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    matches!(
+        norm.as_str(),
+        "key"
+            | "apikey"
+            | "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "sessiontoken"
+            | "secret"
+            | "clientsecret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "auth"
+            | "authorization"
+            | "bearer"
+            | "credential"
+            | "credentials"
+            | "sig"
+            | "signature"
+            | "privatekey"
+            | "xapikey"
+            | "dsn"
+            | "connectionstring"
+    ) || norm.ends_with("apikey")
+        || norm.ends_with("token")
+        || norm.ends_with("secret")
+        || norm.ends_with("password")
+        || norm.ends_with("passwd")
+}
+
+fn looks_like_secret_value(raw: &str) -> bool {
+    let v = raw.trim().trim_matches('"').trim_matches('\'');
+    if v.is_empty() || v == "<REDACTED>" {
+        return false;
+    }
+    let prefixes = [
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "AIza",
+        "AKIA",
+        "ASIA",
+        "Bearer ",
+        "bearer ",
+        "Basic ",
+        "basic ",
+    ];
+    if prefixes.iter().any(|p| v.starts_with(p)) {
+        return true;
+    }
+    v.starts_with("eyJ") && v.matches('.').count() >= 2 && v.len() > 24
+}
+
+fn sanitize_url_like(raw: &str) -> String {
+    let Some(scheme_pos) = raw.find("://") else {
+        return raw.to_string();
+    };
+    let scheme = &raw[..scheme_pos];
+    if !scheme
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return raw.to_string();
+    }
+    let after_scheme = &raw[scheme_pos + 3..];
+    let tail_idx = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..tail_idx];
+    let tail = &after_scheme[tail_idx..];
+
+    let sanitized_auth = if let Some((userinfo, hostport)) = authority.rsplit_once('@') {
+        if let Some((user, _pass)) = userinfo.split_once(':') {
+            format!("{user}:<REDACTED>@{hostport}")
+        } else {
+            format!("<REDACTED>@{hostport}")
+        }
+    } else {
+        authority.to_string()
+    };
+
+    let (path_and_query, fragment) = match tail.split_once('#') {
+        Some((pq, frag)) => (pq, Some(frag)),
+        None => (tail, None),
+    };
+    let sanitized_pq = match path_and_query.split_once('?') {
+        Some((path, query)) => {
+            let pairs: Vec<String> = query
+                .split('&')
+                .map(|part| match part.split_once('=') {
+                    Some((k, v)) if is_sensitive_key_name(k) || looks_like_secret_value(v) => {
+                        format!("{k}=<REDACTED>")
+                    }
+                    Some((k, v)) => format!("{k}={v}"),
+                    None => part.to_string(),
+                })
+                .collect();
+            format!("{path}?{}", pairs.join("&"))
+        }
+        None => path_and_query.to_string(),
+    };
+    let sanitized_frag = match fragment {
+        Some(frag) if looks_like_secret_value(frag) || frag.contains("token=") => {
+            "#<REDACTED>".to_string()
+        }
+        Some(frag) => format!("#{frag}"),
+        None => String::new(),
+    };
+    format!("{scheme}://{sanitized_auth}{sanitized_pq}{sanitized_frag}")
+}
+
+/// 脱敏 MCP 命令或 URL（剥离 URL userinfo 密码、敏感 query 参数与内联密钥）。
+#[must_use]
+pub(crate) fn sanitize_mcp_command_or_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        return sanitize_url_like(trimmed);
+    }
+    if looks_like_secret_value(trimmed) {
+        return "<REDACTED>".to_string();
+    }
+    trimmed.to_string()
+}
+
+fn is_header_flag(arg: &str) -> bool {
+    matches!(arg.trim(), "-H" | "--header")
+}
+
+fn is_secret_value_flag(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    if trimmed.contains('=') {
+        return false;
+    }
+    if matches!(trimmed, "-u" | "--user" | "-k") {
+        return true;
+    }
+    trimmed.starts_with("--") && is_sensitive_key_name(trimmed)
+}
+
+fn sanitize_header_pair(val: &str) -> String {
+    if let Some((hdr_name, hdr_val)) = val.split_once(':') {
+        let name_norm = hdr_name.trim().to_ascii_lowercase();
+        if matches!(
+            name_norm.as_str(),
+            "authorization"
+                | "proxy-authorization"
+                | "x-api-key"
+                | "api-key"
+                | "x-auth-token"
+                | "cookie"
+                | "set-cookie"
+        ) || is_sensitive_key_name(&name_norm)
+            || looks_like_secret_value(hdr_val.trim())
+        {
+            return format!("{hdr_name}: <REDACTED>");
+        }
+    }
+    if looks_like_secret_value(val) {
+        return "<REDACTED>".to_string();
+    }
+    sanitize_url_like(val)
+}
+
+/// 脱敏 MCP CLI 参数（覆盖 `--api-key xxx`、`--token=xxx`、`--header Authorization: ...`、`KEY=val` 与 DSN）。
+#[must_use]
+pub(crate) fn sanitize_mcp_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next_secret = false;
+    let mut redact_next_header = false;
+    for arg in args {
+        if redact_next_secret {
+            out.push("<REDACTED>".to_string());
+            redact_next_secret = false;
+            continue;
+        }
+        if redact_next_header {
+            out.push(sanitize_header_pair(arg));
+            redact_next_header = false;
+            continue;
+        }
+        if let Some((lhs, rhs)) = arg.split_once('=') {
+            if is_header_flag(lhs) {
+                out.push(format!("{lhs}={}", sanitize_header_pair(rhs)));
+                continue;
+            }
+            if is_sensitive_key_name(lhs) || looks_like_secret_value(rhs) {
+                out.push(format!("{lhs}=<REDACTED>"));
+                continue;
+            }
+            out.push(format!("{lhs}={}", sanitize_mcp_command_or_url(rhs)));
+            continue;
+        }
+        if is_header_flag(arg) {
+            out.push(arg.clone());
+            redact_next_header = true;
+            continue;
+        }
+        if is_secret_value_flag(arg) {
+            out.push(arg.clone());
+            redact_next_secret = true;
+            continue;
+        }
+        let header_sanitized = sanitize_header_pair(arg);
+        if header_sanitized != arg.as_str() {
+            out.push(header_sanitized);
+            continue;
+        }
+        out.push(sanitize_mcp_command_or_url(arg));
+    }
+    out
+}
+
+fn validate_conflict_resolutions(
+    conflicts: &[ConflictGroup],
+    skills: &[DiscoveredSkillRecord],
+    resolutions: &mut [ConflictResolutionRecord],
+) {
+    let conflict_map: BTreeMap<&str, &ConflictGroup> = conflicts
+        .iter()
+        .map(|c| (c.conflict_key.as_str(), c))
+        .collect();
+    let skill_map: BTreeMap<&str, &DiscoveredSkillRecord> =
+        skills.iter().map(|s| (s.id.as_str(), s)).collect();
+
+    for res in resolutions {
+        if let Some(group) = conflict_map.get(res.conflict_key.as_str()) {
+            let current_hashes: BTreeMap<String, String> = group
+                .variants
+                .iter()
+                .map(|v| (v.skill_id.clone(), v.content_hash.clone()))
+                .collect();
+            if res.strategy == "canonical"
+                && !res
+                    .canonical_skill_id
+                    .as_deref()
+                    .is_some_and(|cid| current_hashes.contains_key(cid))
+            {
+                res.stale = true;
+                res.stale_reason = Some("原选定的规范版本已不存在，请重新选择".into());
+                continue;
+            }
+            if !res.resolved_variant_hashes.is_empty() {
+                if res.resolved_variant_hashes != current_hashes {
+                    res.stale = true;
+                    res.stale_reason =
+                        Some("冲突来源的内容或变体集合已更新，请重新确认裁决".into());
+                } else {
+                    res.stale = false;
+                    res.stale_reason = None;
+                }
+            } else if res.resolved_at > 0
+                && group
+                    .variants
+                    .iter()
+                    .filter_map(|v| skill_map.get(v.skill_id.as_str()))
+                    .any(|s| s.updated_at > res.resolved_at)
+            {
+                res.stale = true;
+                res.stale_reason = Some("冲突来源文件在裁决后发生变化，请重新确认裁决".into());
+            }
+        } else if !res.resolved_variant_hashes.is_empty() {
+            // 若原冲突中的某一变体被删改导致冲突状态解除，检查原变体内容是否仍原样存在。
+            let all_unchanged = res.resolved_variant_hashes.iter().all(|(sid, hash)| {
+                skill_map
+                    .get(sid.as_str())
+                    .is_some_and(|s| &s.content_hash == hash)
+            });
+            if !all_unchanged {
+                res.stale = true;
+                res.stale_reason = Some("原冲突变体来源已被修改或移除".into());
+            }
+        }
+    }
 }
 
 fn build_tools_catalog(
@@ -1427,7 +1863,11 @@ fn build_tools_catalog(
             description: format!(
                 "{}（{}）",
                 p.manifest.description,
-                if enabled { "插件已启用" } else { "插件未启用" }
+                if enabled {
+                    "插件已启用"
+                } else {
+                    "插件未启用"
+                }
             ),
             origin: "plugin".into(),
             source: p.manifest.plugin_id.clone(),
@@ -1664,7 +2104,8 @@ mod tests {
         fs::set_permissions(&pi_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
         // Shared skill (identical hash -> exact duplicate across Claude & Pi)
-        let shared_md = "---\nname: code-review\ndescription: Review code\nversion: 1.0.0\n---\nBody A\n";
+        let shared_md =
+            "---\nname: code-review\ndescription: Review code\nversion: 1.0.0\n---\nBody A\n";
         fs::create_dir_all(fake_home.join(".claude/skills/code-review")).unwrap();
         fs::write(
             fake_home.join(".claude/skills/code-review/SKILL.md"),
@@ -1723,15 +2164,7 @@ CODEX_SECRET_TOKEN = "sk-should-never-appear-in-snapshot"
         .unwrap();
 
         let store = CapabilityStore::load_or_init(tmp.join("capabilities.json"));
-        let snap = store.scan_with_dirs(
-            Some(&fake_home),
-            &[bin_dir],
-            None,
-            &[],
-            &[],
-            None,
-            10_000,
-        );
+        let snap = store.scan_with_dirs(Some(&fake_home), &[bin_dir], None, &[], &[], None, 10_000);
 
         let pi_src = snap.sources.iter().find(|s| s.id == "pi").unwrap();
         assert!(pi_src.detected);
@@ -1772,8 +2205,183 @@ CODEX_SECRET_TOKEN = "sk-should-never-appear-in-snapshot"
         store.update_governance(gov, None).unwrap();
         let reloaded = CapabilityStore::load_or_init(tmp.join("capabilities.json"));
         assert_eq!(
-            reloaded.snapshot().governance.policies.global.default_tool_policy,
+            reloaded
+                .snapshot()
+                .governance
+                .policies
+                .global
+                .default_tool_policy,
             "deny"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn redacts_mcp_url_and_cli_arg_secrets_across_sources_and_tools() {
+        let tmp = std::env::temp_dir().join(format!("qioqio-cap-redact-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_home = tmp.join("home");
+        fs::create_dir_all(fake_home.join(".codex")).unwrap();
+
+        fs::write(
+            fake_home.join(".claude.json"),
+            serde_json::to_string(&json!({
+                "mcpServers": {
+                    "remote": {
+                        "type": "streamable_http",
+                        "url": "https://user:ghp_URL_USERINFO_SECRET@mcp.example.com/sse?apiKey=sk-QUERY_SECRET&mode=ro"
+                    },
+                    "cli_secret": {
+                        "command": "npx",
+                        "args": [
+                            "@org/mcp-srv",
+                            "--api-key", "sk-CLI_ARG_SECRET",
+                            "--token=ghp_EQ_SECRET",
+                            "--header", "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+                            "postgres://dbadmin:pg_pass_secret@localhost:5432/prod"
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            fake_home.join(".codex/config.toml"),
+            r#"
+[mcp_servers.http_srv]
+url = "https://mcp.codex.local/rpc?access_token=tok_TOML_SECRET&v=1#frag"
+args = ["--secret", "codex_arg_secret"]
+"#,
+        )
+        .unwrap();
+
+        let own_mcp = vec![ExternalMcpServerConfig {
+            id: "own-1".into(),
+            name: "OwnRemote".into(),
+            transport: "streamable_http".into(),
+            command_or_url: "https://mcp.own.local/mcp?token=own_url_secret".into(),
+            args: vec!["--password=own_arg_secret".into()],
+            env_keys: vec!["SAFE_KEY_NAME".into()],
+            target_agents: vec![],
+            enabled: true,
+            note: None,
+            updated_at: None,
+        }];
+
+        let store = CapabilityStore::load_or_init(tmp.join("capabilities.json"));
+        let snap = store.scan_with_dirs(Some(&fake_home), &[], None, &[], &own_mcp, None, 20_000);
+        let json_str = serde_json::to_string(&snap).unwrap();
+
+        for secret in [
+            "ghp_URL_USERINFO_SECRET",
+            "sk-QUERY_SECRET",
+            "sk-CLI_ARG_SECRET",
+            "ghp_EQ_SECRET",
+            "eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            "pg_pass_secret",
+            "tok_TOML_SECRET",
+            "codex_arg_secret",
+            "own_url_secret",
+            "own_arg_secret",
+        ] {
+            assert!(
+                !json_str.contains(secret),
+                "secret '{secret}' leaked into serialized snapshot: {json_str}"
+            );
+        }
+        assert!(json_str.contains("<REDACTED>"));
+        assert!(json_str.contains("mode=ro"));
+        assert!(json_str.contains("SAFE_KEY_NAME"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn concurrent_scan_does_not_clobber_newer_governance_and_marks_stale_resolutions() {
+        let tmp = std::env::temp_dir().join(format!("qioqio-cap-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_home = tmp.join("home");
+        fs::create_dir_all(fake_home.join(".claude/skills/deploy")).unwrap();
+        fs::create_dir_all(fake_home.join(".codex/skills/deploy")).unwrap();
+        fs::write(
+            fake_home.join(".claude/skills/deploy/SKILL.md"),
+            "---\nname: deploy\nversion: 1.0.0\n---\nClaude v1\n",
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join(".codex/skills/deploy/SKILL.md"),
+            "---\nname: deploy\nversion: 2.0.0\n---\nCodex v2\n",
+        )
+        .unwrap();
+
+        let store =
+            std::sync::Arc::new(CapabilityStore::load_or_init(tmp.join("capabilities.json")));
+        let snap1 = store.scan_with_dirs(Some(&fake_home), &[], None, &[], &[], None, 1_000);
+        assert_eq!(snap1.conflicts.len(), 1);
+        let conflict = &snap1.conflicts[0];
+        let claude_var = conflict
+            .variants
+            .iter()
+            .find(|v| v.source == "claude-code")
+            .unwrap();
+
+        // 提交裁决（保存时自动记录 resolvedVariantHashes）。
+        let mut gov = snap1.governance.clone();
+        gov.policies.global.default_mcp_policy = "deny".into();
+        gov.resolutions.push(ConflictResolutionRecord {
+            conflict_key: conflict.conflict_key.clone(),
+            strategy: "canonical".into(),
+            canonical_skill_id: Some(claude_var.skill_id.clone()),
+            note: Some("choose claude v1".into()),
+            resolved_at: 2_000,
+            resolved_variant_hashes: BTreeMap::new(),
+            stale: false,
+            stale_reason: None,
+        });
+        let saved = store.update_governance(gov, None).unwrap();
+        assert!(!saved.resolutions[0].stale);
+        assert_eq!(saved.resolutions[0].resolved_variant_hashes.len(), 2);
+
+        // 并发执行多次 scan 与 governance 更新，验证不会互相覆盖。
+        let s1 = std::sync::Arc::clone(&store);
+        let h1 = fake_home.clone();
+        let t_scan = std::thread::spawn(move || {
+            for i in 0..8 {
+                s1.scan_with_dirs(Some(&h1), &[], None, &[], &[], None, 3_000 + i);
+            }
+        });
+        let mut gov2 = saved.clone();
+        gov2.policies.global.default_tool_policy = "deny".into();
+        store.update_governance(gov2, None).unwrap();
+        t_scan.join().unwrap();
+
+        let after_race = store.snapshot();
+        assert_eq!(
+            after_race.governance.policies.global.default_tool_policy,
+            "deny"
+        );
+        assert_eq!(
+            after_race.governance.policies.global.default_mcp_policy,
+            "deny"
+        );
+        assert!(!after_race.governance.resolutions[0].stale);
+
+        // 修改来源文件内容后再次扫描 -> 原裁决必须自动标为 stale！
+        fs::write(
+            fake_home.join(".claude/skills/deploy/SKILL.md"),
+            "---\nname: deploy\nversion: 1.1.0\n---\nClaude v1.1 UPDATED\n",
+        )
+        .unwrap();
+        let after_source_edit =
+            store.scan_with_dirs(Some(&fake_home), &[], None, &[], &[], None, 9_000);
+        assert!(after_source_edit.governance.resolutions[0].stale);
+        assert!(
+            after_source_edit.governance.resolutions[0]
+                .stale_reason
+                .is_some()
         );
 
         let _ = fs::remove_dir_all(&tmp);

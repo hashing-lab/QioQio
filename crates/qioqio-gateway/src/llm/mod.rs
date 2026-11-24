@@ -13,9 +13,11 @@
 pub mod keys;
 pub mod protocol;
 
-use std::sync::Mutex;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
-use qioqio_contract::{FallbackInfo, PolicyDecision};
+use qioqio_contract::{FallbackInfo, PolicyDecision, ProviderProtocol};
 use qioqio_policy::{AppIdentity, ChooseInput, ModelSelectionStrategy, SelectionSource};
 
 use crate::authority::Authority;
@@ -25,6 +27,31 @@ pub use keys::{KeyResolver, store_provider_key};
 pub use protocol::{
     AdapterKind, LlmError, UsageAccumulator, adapter_kind_for, adapter_kind_or_error,
 };
+
+/// 动态运行期路由解析回调（由 daemon 装配 `RoutingStore` / `ModelCatalogStore` / `SubscriptionStore`）。
+pub trait LiveRouteResolver: Send + Sync {
+    /// 解析 `group:<id>`、Intent Routing、Model Catalog 映射与官方订阅凭据；返回 `None` 时回退到静态 provider 规划。
+    fn resolve_route<'a>(
+        &'a self,
+        plane: &'a PolicyPlane,
+        decision: &'a PolicyDecision,
+        identity: &'a AppIdentity,
+        session_id: &'a str,
+        requested_model: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Option<RouteOutcome>> + Send + 'a>>;
+
+    /// 上游提交结果反馈（更新熔断器状态与运行期健康/延迟快照）。
+    fn on_upstream_result(
+        &self,
+        _provider: &str,
+        _group_id: Option<&str>,
+        _account_id: Option<&str>,
+        _status: Option<u16>,
+        _latency_ms: f64,
+        _transport_err: bool,
+    ) {
+    }
+}
 
 /// route 解析结果（提交上游前的最终计划）。
 #[derive(Debug, Clone)]
@@ -46,7 +73,7 @@ pub enum RouteOutcome {
 pub struct RoutePlan {
     pub provider: String,
     pub model: String,
-    /// 模型来源词（rule|manual|session|application|endpoint|default）。
+    /// 模型来源词（rule|manual|session|application|endpoint|default|group）。
     pub model_source: String,
     /// provider base_url 的 authority（含端口）。
     pub authority: Authority,
@@ -54,9 +81,16 @@ pub struct RoutePlan {
     pub use_tls: bool,
     /// base_url 携带的路径前缀（无尾斜杠；可为空）。
     pub base_path: String,
-    /// `Authorization` 头完整值；`None` = provider 未存密钥（原 Authorization
-    /// 仍然剥离——宁可 401 也不泄凭据）。
+    /// `Authorization` 头完整值；`None` = 不注入 Bearer（如 Anthropic `x-api-key` 或未存密钥）。
     pub authorization: Option<String>,
+    /// 自定义 API Key 请求头（如 Anthropic 协议 `("x-api-key", key)`）。
+    pub api_key_header: Option<(String, String)>,
+    /// Anthropic 协议版本头默认值（如 `"2023-06-01"`，若原请求缺失则补齐）。
+    pub anthropic_version: Option<String>,
+    /// 若来自 Routing Group，记录所属 `group_id` 供熔断器按组归因。
+    pub routing_group_id: Option<String>,
+    /// 若使用官方订阅账号，记录 `account_id` 供健康度跟踪。
+    pub account_id: Option<String>,
     /// 已在解析期发生的 fallback（请求级只此一次，提交后不再重试）。
     pub fallback: Option<FallbackInfo>,
 }
@@ -65,6 +99,7 @@ pub struct RoutePlan {
 pub struct LlmGateway {
     keys: KeyResolver,
     selection: Mutex<ModelSelectionStrategy>,
+    live_resolver: Option<Arc<dyn LiveRouteResolver>>,
 }
 
 impl std::fmt::Debug for LlmGateway {
@@ -79,7 +114,15 @@ impl LlmGateway {
         Self {
             keys,
             selection: Mutex::new(ModelSelectionStrategy::builtin()),
+            live_resolver: None,
         }
+    }
+
+    /// 注入运行期动态路由解析器（`RoutingStore` + `ModelCatalogStore` + `SubscriptionStore`）。
+    #[must_use]
+    pub fn with_live_resolver(mut self, resolver: Arc<dyn LiveRouteResolver>) -> Self {
+        self.live_resolver = Some(resolver);
+        self
     }
 
     /// 替换模型选择配置（models.json 快照恢复路径）。
@@ -92,6 +135,72 @@ impl LlmGateway {
     /// 运行期原子更新模型选择配置（PUT /api/models 热生效）。
     pub fn update_selection(&self, selection: ModelSelectionStrategy) {
         *self.selection.lock().expect("model selection lock") = selection;
+    }
+
+    /// 只读访问 KeyResolver（供运行期动态路由解析器复用）。
+    #[must_use]
+    pub fn keys(&self) -> &KeyResolver {
+        &self.keys
+    }
+
+    /// 从 `ModelSelectionStrategy` 按优先级挑选模型与来源词。
+    #[must_use]
+    pub fn choose_model(
+        &self,
+        endpoint_id: &str,
+        application_key: &str,
+        session_id: &str,
+    ) -> (String, String) {
+        let mut selection = self.selection.lock().expect("model selection lock");
+        let chosen = selection.choose(&ChooseInput {
+            endpoint_id,
+            application_key,
+            session_id,
+            manual: None,
+        });
+        (chosen.model, selection_source_word(chosen.source))
+    }
+
+    /// 异步提交前解析：优先交由运行期 `LiveRouteResolver`（Routing Group / Intent / Model Catalog / Subscription），未命中时回退静态规划。
+    pub async fn plan_async(
+        &self,
+        plane: &PolicyPlane,
+        decision: &PolicyDecision,
+        identity: &AppIdentity,
+        session_id: &str,
+        requested_model: Option<&str>,
+    ) -> RouteOutcome {
+        if decision.decision != "route" {
+            return RouteOutcome::Keep;
+        }
+        if let Some(resolver) = self.live_resolver.as_ref()
+            && let Some(outcome) = resolver
+                .resolve_route(plane, decision, identity, session_id, requested_model)
+                .await
+        {
+            return outcome;
+        }
+        self.plan(plane, decision, identity, session_id)
+    }
+
+    /// 向上游请求结束后上报结果给动态路由熔断器与健康跟踪器。
+    pub fn on_upstream_result(
+        &self,
+        plan: &RoutePlan,
+        status: Option<u16>,
+        latency_ms: f64,
+        transport_err: bool,
+    ) {
+        if let Some(resolver) = self.live_resolver.as_ref() {
+            resolver.on_upstream_result(
+                &plan.provider,
+                plan.routing_group_id.as_deref(),
+                plan.account_id.as_deref(),
+                status,
+                latency_ms,
+                transport_err,
+            );
+        }
     }
 
     /// 提交前解析（route-time only）。
@@ -125,15 +234,13 @@ impl LlmGateway {
         let mut model_source = "rule".to_string();
         let mut model = decision.actual_model.clone().unwrap_or_default();
         if model.is_empty() {
-            let mut selection = self.selection.lock().expect("model selection lock");
-            let chosen = selection.choose(&ChooseInput {
-                endpoint_id: decision.endpoint_id.as_deref().unwrap_or(""),
-                application_key: &identity.stable_key(),
+            let (chosen_model, chosen_source) = self.choose_model(
+                decision.endpoint_id.as_deref().unwrap_or(""),
+                &identity.stable_key(),
                 session_id,
-                manual: None,
-            });
-            model = chosen.model;
-            model_source = selection_source_word(chosen.source);
+            );
+            model = chosen_model;
+            model_source = chosen_source;
         }
 
         let Some(provider) = decision.provider.as_deref().filter(|p| !p.is_empty()) else {
@@ -159,13 +266,27 @@ impl LlmGateway {
             }
         };
         // Keychain 失败 → fail-safe keep（不改写、不换 provider）。
-        let authorization = match self.keys.bearer_for(provider) {
-            Ok(bearer) => bearer,
-            Err(err) => {
-                return RouteOutcome::DegradeKeep {
-                    detail: format!("provider key unavailable: {err}; degraded to keep"),
-                };
-            }
+        let (authorization, api_key_header, anthropic_version) = match meta.protocol {
+            ProviderProtocol::Anthropic => match self.keys.raw_key_for(provider) {
+                Ok(raw) => (
+                    None,
+                    raw.map(|k| ("x-api-key".to_string(), k)),
+                    Some("2023-06-01".to_string()),
+                ),
+                Err(err) => {
+                    return RouteOutcome::DegradeKeep {
+                        detail: format!("provider key unavailable: {err}; degraded to keep"),
+                    };
+                }
+            },
+            _ => match self.keys.bearer_for(provider) {
+                Ok(bearer) => (bearer, None, None),
+                Err(err) => {
+                    return RouteOutcome::DegradeKeep {
+                        detail: format!("provider key unavailable: {err}; degraded to keep"),
+                    };
+                }
+            },
         };
         RouteOutcome::Route(Box::new(RoutePlan {
             provider: provider.to_string(),
@@ -175,6 +296,10 @@ impl LlmGateway {
             use_tls,
             base_path,
             authorization,
+            api_key_header,
+            anthropic_version,
+            routing_group_id: None,
+            account_id: None,
             fallback: decision.fallback.clone(),
         }))
     }
@@ -196,7 +321,7 @@ pub fn selection_source_word(source: SelectionSource) -> String {
 ///
 /// # Errors
 /// 非 http(s) scheme 或 authority 非法（返回说明文本）。
-fn parse_base_url(base_url: &str) -> Result<(Authority, bool, String), String> {
+pub fn parse_base_url(base_url: &str) -> Result<(Authority, bool, String), String> {
     let (scheme, rest) = base_url
         .split_once("://")
         .ok_or_else(|| format!("missing scheme in {base_url:?}"))?;
@@ -305,7 +430,46 @@ mod tests {
         assert_eq!(plan.base_path, "/v1");
         assert_eq!(plan.model, "mock-strong");
         assert_eq!(plan.model_source, "rule");
-        assert_eq!(plan.authorization.as_deref(), Some("Bearer sk-mock"));
+        assert!(plan.authorization.is_none());
+        assert_eq!(
+            plan.api_key_header,
+            Some(("x-api-key".to_string(), "sk-mock".to_string()))
+        );
+        assert_eq!(plan.anthropic_version.as_deref(), Some("2023-06-01"));
+    }
+
+    #[test]
+    fn plan_openai_provider_uses_bearer_auth() {
+        let mut registry = ProviderRegistry::empty();
+        registry
+            .upsert(ProviderMeta {
+                id: "openai-p".to_string(),
+                name: "OpenAI".to_string(),
+                base_url: "https://api.openai.com/v1".to_string(),
+                protocol: ProviderProtocol::OpenaiChat,
+                hosts: vec![],
+                enabled: true,
+                local: false,
+                health: ProviderHealth::Ok,
+                ..ProviderMeta::default()
+            })
+            .unwrap();
+        let plane = PolicyPlane::new(
+            BypassConfig::empty(),
+            OrderedRuleStore::new(),
+            EndpointRegistry::builtin(),
+        )
+        .with_providers(registry);
+        let fake = FakeKeychain::new();
+        store_provider_key(&fake, "openai-p", "sk-oa-1").unwrap();
+        let gw = LlmGateway::new(KeyResolver::new(std::sync::Arc::new(fake)));
+        let decision = route_decision("openai-p", "gpt-4o", "openai_chat");
+        let RouteOutcome::Route(plan) = gw.plan(&plane, &decision, &identity(), "s1") else {
+            panic!("expected route");
+        };
+        assert_eq!(plan.authorization.as_deref(), Some("Bearer sk-oa-1"));
+        assert!(plan.api_key_header.is_none());
+        assert!(plan.anthropic_version.is_none());
     }
 
     #[test]

@@ -88,6 +88,7 @@ export function Routing() {
   >("all");
   const rules = s.rules.filter((r) => r.origin !== "default");
   const def = defaultRule(s.rules);
+  const isFiltered = ruleSearch.trim() !== "" || ruleActionFilter !== "all";
 
   const filteredRules = React.useMemo(() => {
     const q = ruleSearch.trim().toLowerCase();
@@ -195,14 +196,19 @@ export function Routing() {
                         rule={r}
                         index={i}
                         last={i === filteredRules.length - 1}
+                        reorderDisabled={isFiltered}
                         focused={s.focusRuleId === r.id}
                         dragging={dragId === r.id}
                         dropTarget={overIdx === i && dragId !== r.id}
                         onEdit={() => setEditing(r)}
-                        onDragStart={() => setDragId(r.id)}
-                        onDragOver={() => setOverIdx(i)}
+                        onDragStart={() => {
+                          if (!isFiltered) setDragId(r.id);
+                        }}
+                        onDragOver={() => {
+                          if (!isFiltered) setOverIdx(i);
+                        }}
                         onDrop={() => {
-                          if (dragId)
+                          if (dragId && !isFiltered)
                             s.reorderRule(
                               dragId,
                               s.rules.findIndex((x) => x.id === r.id),
@@ -222,7 +228,9 @@ export function Routing() {
               </SectionCard>
 
               <p className="text-[11.5px] text-fg-3">
-                拖动行或使用上下箭头调整优先级。全局默认规则固定在最后，不可禁用（停止接管请使用工具栏开关）。
+                {isFiltered
+                  ? "已启用搜索/筛选：清除筛选条件后可拖拽或调整规则优先级。全局默认规则固定在最后。"
+                  : "拖动行或使用上下箭头调整优先级。全局默认规则固定在最后，不可禁用（停止接管请使用工具栏开关）。"}
               </p>
             </>
           )}
@@ -243,6 +251,7 @@ function RuleRow({
   rule,
   index,
   last,
+  reorderDisabled,
   focused,
   dragging,
   dropTarget,
@@ -255,6 +264,7 @@ function RuleRow({
   rule: Rule;
   index: number;
   last: boolean;
+  reorderDisabled: boolean;
   focused: boolean;
   dragging: boolean;
   dropTarget: boolean;
@@ -273,16 +283,20 @@ function RuleRow({
   return (
     <div
       data-rule={rule.id}
-      draggable
+      draggable={!reorderDisabled}
       onDragStart={(e) => {
+        if (reorderDisabled) return;
         e.dataTransfer.effectAllowed = "move";
         onDragStart();
       }}
       onDragOver={(e) => {
+        if (reorderDisabled) return;
         e.preventDefault();
         onDragOver();
       }}
-      onDrop={onDrop}
+      onDrop={() => {
+        if (!reorderDisabled) onDrop();
+      }}
       onDragEnd={onDragEnd}
       onDoubleClick={onEdit}
       className={cn(
@@ -294,12 +308,18 @@ function RuleRow({
       )}
     >
       <span className="flex items-center gap-0.5 text-fg-3">
-        <GripVertical className="size-3.5 cursor-grab opacity-50 group-hover:opacity-100" aria-hidden />
+        <GripVertical
+          className={cn(
+            "size-3.5 opacity-50",
+            reorderDisabled ? "cursor-not-allowed opacity-25" : "cursor-grab group-hover:opacity-100",
+          )}
+          aria-hidden
+        />
         <span className="w-4 font-mono text-[11px] tabular">{index + 1}</span>
         <span className="flex flex-col opacity-0 group-hover:opacity-100 focus-within:opacity-100">
           <button
             aria-label="上移"
-            disabled={index === 0}
+            disabled={reorderDisabled || index === 0}
             onClick={() => s.moveRule(rule.id, -1)}
             className="disabled:opacity-30"
           >
@@ -307,7 +327,7 @@ function RuleRow({
           </button>
           <button
             aria-label="下移"
-            disabled={last}
+            disabled={reorderDisabled || last}
             onClick={() => s.moveRule(rule.id, 1)}
             className="disabled:opacity-30"
           >
@@ -356,9 +376,9 @@ function RuleRow({
             type: "item",
             label: "上移",
             onSelect: () => s.moveRule(rule.id, -1),
-            disabled: index === 0,
+            disabled: reorderDisabled || index === 0,
           },
-          { type: "item", label: "下移", onSelect: () => s.moveRule(rule.id, 1), disabled: last },
+          { type: "item", label: "下移", onSelect: () => s.moveRule(rule.id, 1), disabled: reorderDisabled || last },
           { type: "separator" },
           {
             type: "item",
@@ -396,7 +416,9 @@ function ActionTag({ action }: { action: RuleAction }) {
           : "neutral";
   let warnReason: string | null = null;
   if (action.kind === "route") {
-    if (action.provider.startsWith("group:")) {
+    if (action.provider === "intent:auto") {
+      if (!s.intentConfig.enabled) warnReason = "Intent Routing 当前未开启";
+    } else if (action.provider.startsWith("group:")) {
       const gid = action.provider.slice("group:".length);
       const grp = s.routingGroups.find((g) => g.id === gid);
       if (!grp) warnReason = `引用路由组 ${gid} 不存在`;
@@ -640,28 +662,59 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
               bypass={bypass}
               recentModel={s.recentModels[0]}
             />
-            {draft.action.kind === "route" && s.routingGroups.length > 0 && (
-              <div className="mt-2.5 flex items-center gap-2 rounded-lg border border-line px-2.5 py-2 text-[11.5px]">
-                <span className="text-fg-2">绑定路由组</span>
-                <Select
-                  ariaLabel="选择路由组"
-                  value={draft.action.provider.startsWith("group:") ? draft.action.provider : ""}
-                  onChange={(val) => {
-                    if (draft.action.kind !== "route" || !val) return;
-                    setDraft({
-                      ...draft,
-                      action: { ...draft.action, provider: val },
-                    });
-                  }}
-                  options={[
-                    { value: "", label: "使用直连 Provider" },
-                    ...s.routingGroups.map((g) => ({
-                      value: `group:${g.id}`,
-                      label: `${g.name} (${g.strategy})`,
-                    })),
-                  ]}
-                  className="flex-1"
-                />
+            {draft.action.kind === "route" && (s.routingGroups.length > 0 || s.intentConfig.enabled) && (
+              <div className="mt-2.5 flex flex-col gap-1.5 rounded-lg border border-line px-2.5 py-2 text-[11.5px]">
+                <div className="flex items-center gap-2">
+                  <span className="text-fg-2">绑定路由组 / 意图</span>
+                  <Select
+                    ariaLabel="选择路由组"
+                    value={
+                      draft.action.provider.startsWith("group:") || draft.action.provider === "intent:auto"
+                        ? draft.action.provider
+                        : ""
+                    }
+                    onChange={(val) => {
+                      if (draft.action.kind !== "route") return;
+                      if (!val) {
+                        const firstModel = s.models.find((m) => m.enabled) ?? s.models[0];
+                        const directProvider =
+                          firstModel?.providers.find((pid) => s.providers.some((p) => p.id === pid && p.enabled)) ??
+                          firstModel?.providers[0] ??
+                          s.providers.find((p) => p.enabled)?.id ??
+                          s.providers[0]?.id ??
+                          "";
+                        setDraft({
+                          ...draft,
+                          action: {
+                            ...draft.action,
+                            provider: directProvider,
+                            model: draft.action.model || firstModel?.id || "",
+                          },
+                        });
+                        return;
+                      }
+                      setDraft({
+                        ...draft,
+                        action: { ...draft.action, provider: val },
+                      });
+                    }}
+                    options={[
+                      { value: "", label: "使用直连 Provider" },
+                      { value: "intent:auto", label: "自动意图路由 (intent:auto)" },
+                      ...s.routingGroups.map((g) => ({
+                        value: `group:${g.id}`,
+                        label: `${g.name} (${g.strategy})`,
+                      })),
+                    ]}
+                    className="flex-1"
+                  />
+                </div>
+                {(draft.action.provider.startsWith("group:") ||
+                  draft.action.provider === "intent:auto") && (
+                  <div className="text-[11px] text-fg-3">
+                    已绑定动态调度池：运行时将由所选路由组 / Intent Classifier 选择具体模型与 Provider。
+                  </div>
+                )}
               </div>
             )}
           </>
@@ -1399,6 +1452,11 @@ function IntentRoutingTab() {
     setCatKeywords("");
   };
 
+  const isDirty = React.useMemo(
+    () => JSON.stringify(draft) !== JSON.stringify(s.intentConfig),
+    [draft, s.intentConfig],
+  );
+
   return (
     <div className="flex flex-col gap-4">
       <div className="flex items-start gap-2.5 rounded-xl border border-line bg-surface px-4 py-3 text-[12px]">
@@ -1416,9 +1474,12 @@ function IntentRoutingTab() {
       <SectionCard
         title="Intent Router 全局策略"
         action={
-          <Button size="sm" variant="primary" onClick={() => void s.saveIntentConfig(draft)}>
-            保存配置
-          </Button>
+          <div className="flex items-center gap-2">
+            {isDirty && <Chip tone="warn">有未保存更改</Chip>}
+            <Button size="sm" variant="primary" onClick={() => void s.saveIntentConfig(draft)}>
+              保存配置
+            </Button>
+          </div>
         }
       >
         <div className="grid grid-cols-[160px_1fr] items-center gap-x-4 gap-y-3 p-4 text-[12.5px]">

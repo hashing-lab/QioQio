@@ -379,6 +379,244 @@ impl BypassConfig {
             apps,
         }
     }
+
+    /// 导出可落盘到 `policy.json` 的 文档。
+    pub fn to_policy_document(&self) -> BypassDocument {
+        BypassDocument {
+            version: 1,
+            global_bypass_hosts: self.global_hosts.clone(),
+            bypass_endpoints: self.endpoints.clone(),
+            applications: self.applications.clone(),
+        }
+    }
+
+    /// 按 canonical `BypassSnapshot` 整表替换 global / endpoints / overrides。
+    pub fn replace_snapshot(&mut self, snap: &BypassSnapshot) -> Result<(), PolicyError> {
+        let mut next_global = Vec::new();
+        for h in &snap.global {
+            let norm = normalize_host(h);
+            if !norm.is_empty() && !next_global.contains(&norm) {
+                next_global.push(norm);
+            }
+        }
+        let mut next_endpoints = Vec::new();
+        for ep in &snap.endpoints {
+            let Some(ref raw_host) = ep.host else {
+                continue;
+            };
+            let norm = normalize_host(raw_host);
+            if norm.is_empty() || !ep.enabled {
+                continue;
+            }
+            next_endpoints.push(EndpointBypass {
+                host: norm,
+                paths: ep.paths.clone().unwrap_or_default(),
+            });
+        }
+        let mut next_overrides = OverridesDocument::new();
+        for app in &snap.apps {
+            let Some(ref key) = app.app_stable_key else {
+                continue;
+            };
+            crate::identity::validate_rule_key(key)?;
+            if !app.enabled || app.policy != BypassPolicyKind::Bypass {
+                continue;
+            }
+            next_overrides.insert(key.clone(), LegacyPolicy::BypassAll);
+        }
+        self.global_hosts = next_global;
+        self.endpoints = next_endpoints;
+        self.overrides = next_overrides;
+        Ok(())
+    }
+
+    /// 新增或更新单条 Bypass 规则，返回带稳定 ID 的 canonical `BypassRule`。
+    pub fn upsert_rule(&mut self, rule: &BypassRule) -> Result<BypassRule, PolicyError> {
+        match rule.scope {
+            BypassScope::Global => {
+                let raw_host = rule.host.as_deref().unwrap_or("").trim();
+                let norm = normalize_host(raw_host);
+                if norm.is_empty() {
+                    return Err(PolicyError::InvalidDocument(
+                        "global bypass rule requires non-empty host".into(),
+                    ));
+                }
+                if rule.enabled {
+                    if !self.global_hosts.contains(&norm) {
+                        self.global_hosts.push(norm.clone());
+                    }
+                } else {
+                    self.global_hosts.retain(|h| h != &norm);
+                }
+                Ok(BypassRule {
+                    id: format!("global:{norm}"),
+                    scope: BypassScope::Global,
+                    host: Some(norm),
+                    paths: None,
+                    app_stable_key: None,
+                    policy: BypassPolicyKind::Bypass,
+                    enabled: rule.enabled,
+                    reason: rule.reason.clone(),
+                })
+            }
+            BypassScope::Endpoint => {
+                let raw_host = rule.host.as_deref().unwrap_or("").trim();
+                let norm = normalize_host(raw_host);
+                if norm.is_empty() {
+                    return Err(PolicyError::InvalidDocument(
+                        "endpoint bypass rule requires non-empty host".into(),
+                    ));
+                }
+                let paths = rule.paths.clone().unwrap_or_default();
+                if let Some(pos) = self.endpoints.iter().position(|e| e.host == norm) {
+                    if rule.enabled {
+                        self.endpoints[pos].paths = paths.clone();
+                    } else {
+                        self.endpoints.remove(pos);
+                    }
+                } else if rule.enabled {
+                    self.endpoints.push(EndpointBypass {
+                        host: norm.clone(),
+                        paths: paths.clone(),
+                    });
+                }
+                let digest = sha1_hex(format!("{norm}|{}", paths.join(",")).as_bytes());
+                Ok(BypassRule {
+                    id: format!("bep-{}", &digest[..10]),
+                    scope: BypassScope::Endpoint,
+                    host: Some(norm),
+                    paths: (!paths.is_empty()).then_some(paths),
+                    app_stable_key: None,
+                    policy: BypassPolicyKind::Bypass,
+                    enabled: rule.enabled,
+                    reason: rule.reason.clone(),
+                })
+            }
+            BypassScope::App => {
+                let key = rule.app_stable_key.as_deref().unwrap_or("").trim();
+                crate::identity::validate_rule_key(key)?;
+                if !rule.enabled || rule.policy != BypassPolicyKind::Bypass {
+                    self.overrides.remove(key);
+                } else {
+                    self.overrides
+                        .insert(key.to_string(), LegacyPolicy::BypassAll);
+                }
+                let digest = sha1_hex(key.as_bytes());
+                Ok(BypassRule {
+                    id: format!("bapp-{}", &digest[..10]),
+                    scope: BypassScope::App,
+                    host: None,
+                    paths: None,
+                    app_stable_key: Some(key.to_string()),
+                    policy: rule.policy,
+                    enabled: rule.enabled,
+                    reason: rule.reason.clone(),
+                })
+            }
+        }
+    }
+
+    /// 按 `id` 局部分补丁更新单条规则（支持 `bep-*` / `bapp-*` / `global:<host>`）。
+    pub fn patch_rule(
+        &mut self,
+        id: &str,
+        patch: &Value,
+    ) -> Result<Option<BypassRule>, PolicyError> {
+        let snap = self.bypass_snapshot();
+        if let Some(mut rule) = snap.endpoints.into_iter().find(|r| r.id == id) {
+            if let Some(h) = patch.get("host").and_then(Value::as_str) {
+                let norm = normalize_host(h);
+                if norm.is_empty() {
+                    return Err(PolicyError::InvalidDocument("empty host".into()));
+                }
+                // Remove old entry when renaming host.
+                self.endpoints.retain(|e| {
+                    let digest = sha1_hex(format!("{}|{}", e.host, e.paths.join(",")).as_bytes());
+                    format!("bep-{}", &digest[..10]) != id
+                });
+                rule.host = Some(norm);
+            }
+            if let Some(paths_val) = patch.get("paths") {
+                if paths_val.is_null() {
+                    rule.paths = None;
+                } else if let Ok(paths) = serde_json::from_value::<Vec<String>>(paths_val.clone()) {
+                    rule.paths = (!paths.is_empty()).then_some(paths);
+                }
+            }
+            if let Some(en) = patch.get("enabled").and_then(Value::as_bool) {
+                rule.enabled = en;
+            }
+            return self.upsert_rule(&rule).map(Some);
+        }
+        if let Some(mut rule) = snap.apps.into_iter().find(|r| r.id == id) {
+            if let Some(en) = patch.get("enabled").and_then(Value::as_bool) {
+                rule.enabled = en;
+            }
+            if let Some(pol_val) = patch.get("policy")
+                && let Ok(pol) = serde_json::from_value::<BypassPolicyKind>(pol_val.clone())
+            {
+                rule.policy = pol;
+            }
+            return self.upsert_rule(&rule).map(Some);
+        }
+        let raw_global = id.strip_prefix("global:").unwrap_or(id);
+        let norm_global = normalize_host(raw_global);
+        if self.global_hosts.iter().any(|h| h == &norm_global) {
+            let next_host = patch
+                .get("host")
+                .and_then(Value::as_str)
+                .map(normalize_host)
+                .unwrap_or_else(|| norm_global.clone());
+            if next_host.is_empty() {
+                return Err(PolicyError::InvalidDocument("empty host".into()));
+            }
+            let enabled = patch
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            self.global_hosts.retain(|h| h != &norm_global);
+            if enabled && !self.global_hosts.contains(&next_host) {
+                self.global_hosts.push(next_host.clone());
+            }
+            return Ok(Some(BypassRule {
+                id: format!("global:{next_host}"),
+                scope: BypassScope::Global,
+                host: Some(next_host),
+                paths: None,
+                app_stable_key: None,
+                policy: BypassPolicyKind::Bypass,
+                enabled,
+                reason: None,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// 按 ID 删除规则（`bep-*` / `bapp-*` / `global:<host>` / host 字符串）。
+    pub fn delete_rule(&mut self, id: &str) -> bool {
+        let ep_len = self.endpoints.len();
+        self.endpoints.retain(|e| {
+            let digest = sha1_hex(format!("{}|{}", e.host, e.paths.join(",")).as_bytes());
+            format!("bep-{}", &digest[..10]) != id
+        });
+        if self.endpoints.len() != ep_len {
+            return true;
+        }
+        let app_key = self
+            .overrides
+            .keys()
+            .find(|k| format!("bapp-{}", &sha1_hex(k.as_bytes())[..10]) == id)
+            .cloned();
+        if let Some(k) = app_key {
+            self.overrides.remove(&k);
+            return true;
+        }
+        let raw_global = id.strip_prefix("global:").unwrap_or(id);
+        let norm_global = normalize_host(raw_global);
+        let gh_len = self.global_hosts.len();
+        self.global_hosts.retain(|h| h != &norm_global);
+        self.global_hosts.len() != gh_len
+    }
 }
 
 /// host 归一：trim + lower + 去尾点（archive `str(item).lower().rstrip(".")`）。

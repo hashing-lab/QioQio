@@ -206,7 +206,7 @@ export function Sidebar({
         aria-current={active ? "page" : undefined}
         aria-label={n.label}
         className={cn(
-          "group relative flex h-8.5 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13px] font-medium transition-colors outline-none",
+          "group relative flex h-8.5 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13px] font-medium outline-none",
           active
             ? "bg-raised text-fg shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:shadow-none"
             : "text-fg-2 hover:bg-hover hover:text-fg",

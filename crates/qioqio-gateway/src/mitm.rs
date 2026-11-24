@@ -1204,10 +1204,14 @@ async fn forward_http_request(
             json!({"decision": &decision.decision, "fastPath": true}),
         )
         .await;
-        let plan = deps
-            .llm
-            .as_ref()
-            .map(|llm| llm.plan(&deps.policy, &decision, identity, &session_key));
+        let plan = if let Some(llm) = deps.llm.as_ref() {
+            Some(
+                llm.plan_async(&deps.policy, &decision, identity, &session_key, None)
+                    .await,
+            )
+        } else {
+            None
+        };
         if let Some(RouteOutcome::Unsupported { detail }) = &plan {
             let empty_req = RequestCapture {
                 content_type: request_mime,
@@ -1247,17 +1251,21 @@ async fn forward_http_request(
         let mut use_tls = use_tls_origin;
         let mut provider = String::new();
         let mut model_source = String::new();
-        if let Some(RouteOutcome::Route(plan)) = &plan {
-            apply_route_plan(
-                plan,
-                &mut target,
-                &mut use_tls,
-                &mut provider,
-                &mut model_source,
-                &mut headers,
-                &mut path_and_query,
-            );
-        }
+        let active_plan = match &plan {
+            Some(RouteOutcome::Route(plan)) => {
+                apply_route_plan(
+                    plan,
+                    &mut target,
+                    &mut use_tls,
+                    &mut provider,
+                    &mut model_source,
+                    &mut headers,
+                    &mut path_and_query,
+                );
+                Some(plan.as_ref())
+            }
+            _ => None,
+        };
 
         let mut fast_req_modified = decision.request_modified;
         let mut fast_mw_trace = Vec::new();
@@ -1352,8 +1360,26 @@ async fn forward_http_request(
             egress_tls_profile,
         } = dispatch_forward(deps, connection_id, spec, egress_target).await;
         let mut response = match forwarded {
-            Ok(response) => response,
+            Ok(response) => {
+                if let (Some(llm), Some(rp)) = (deps.llm.as_ref(), active_plan) {
+                    llm.on_upstream_result(
+                        rp,
+                        Some(response.status().as_u16()),
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        false,
+                    );
+                }
+                response
+            }
             Err(err) => {
+                if let (Some(llm), Some(rp)) = (deps.llm.as_ref(), active_plan) {
+                    llm.on_upstream_result(
+                        rp,
+                        Some(err.status().as_u16()),
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        true,
+                    );
+                }
                 let snap = request_tap.snapshot();
                 let capture = RequestCapture {
                     body: snap.body,
@@ -1520,10 +1546,20 @@ async fn forward_http_request(
     .await;
 
     // route 计划（提交上游之前一次性完成，含 fallback）。
-    let plan = deps
-        .llm
-        .as_ref()
-        .map(|llm| llm.plan(&deps.policy, &decision, identity, &session_key));
+    let plan = if let Some(llm) = deps.llm.as_ref() {
+        Some(
+            llm.plan_async(
+                &deps.policy,
+                &decision,
+                identity,
+                &session_key,
+                (!original_model.is_empty()).then_some(original_model.as_str()),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     if let Some(RouteOutcome::Unsupported { detail }) = &plan {
         emit_hook(
             deps,
@@ -1560,18 +1596,22 @@ async fn forward_http_request(
     let mut model_source = String::new();
     let mut request_modified = decision.request_modified;
     let mut rewrite_model: Option<String> = None;
-    if let Some(RouteOutcome::Route(plan)) = &plan {
-        apply_route_plan(
-            plan,
-            &mut target,
-            &mut use_tls,
-            &mut provider,
-            &mut model_source,
-            &mut headers,
-            &mut path_and_query,
-        );
-        rewrite_model = Some(plan.model.clone());
-    }
+    let active_plan = match &plan {
+        Some(RouteOutcome::Route(plan)) => {
+            apply_route_plan(
+                plan,
+                &mut target,
+                &mut use_tls,
+                &mut provider,
+                &mut model_source,
+                &mut headers,
+                &mut path_and_query,
+            );
+            rewrite_model = Some(plan.model.clone());
+            Some(plan.as_ref())
+        }
+        _ => None,
+    };
 
     let mut mw_body_override: Option<Bytes> = None;
     if let (Some(mw_pipe), Some(snap)) = (deps.middleware.as_ref(), mw_snap.as_ref()) {
@@ -1795,8 +1835,26 @@ async fn forward_http_request(
     } = dispatch_forward(deps, connection_id, spec, egress_target).await;
     request.egress_tls_profile = egress_tls_profile;
     let mut response = match forwarded {
-        Ok(response) => response,
+        Ok(response) => {
+            if let (Some(llm), Some(rp)) = (deps.llm.as_ref(), active_plan) {
+                llm.on_upstream_result(
+                    rp,
+                    Some(response.status().as_u16()),
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    false,
+                );
+            }
+            response
+        }
         Err(err) => {
+            if let (Some(llm), Some(rp)) = (deps.llm.as_ref(), active_plan) {
+                llm.on_upstream_result(
+                    rp,
+                    Some(err.status().as_u16()),
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    true,
+                );
+            }
             emit_upstream_error(&deps.sink, connection_id, origin, &err);
             emit_hook(
                 deps,
@@ -1969,17 +2027,35 @@ fn apply_route_plan(
     *use_tls = plan.use_tls;
     *provider = plan.provider.clone();
     *model_source = plan.model_source.clone();
-    // Host 换 provider；原 Authorization 一律剥离（绝不能把 origin
-    // 凭据带给其他 host）；provider key 注入（未存密钥 → 无凭据提交，
+    // Host 换 provider；原 Authorization 与 x-api-key 一律剥离（绝不能把 origin
+    // 凭据带给其他 host）；按协议注入 provider 凭据（未存密钥 → 无凭据提交，
     // 宁可上游 401 也不泄 origin 凭据）。
     if let Ok(host_value) = HeaderValue::from_str(&target.authority_value()) {
         headers.insert(http::header::HOST, host_value);
     }
     headers.remove(http::header::AUTHORIZATION);
+    headers.remove("x-api-key");
     if let Some(auth) = &plan.authorization
         && let Ok(value) = HeaderValue::from_str(auth)
     {
         headers.insert(http::header::AUTHORIZATION, value);
+    }
+    if let Some((hdr_name, hdr_val)) = &plan.api_key_header
+        && let (Ok(name), Ok(value)) = (
+            http::header::HeaderName::from_bytes(hdr_name.as_bytes()),
+            HeaderValue::from_str(hdr_val),
+        )
+    {
+        headers.insert(name, value);
+    }
+    if let Some(ver) = &plan.anthropic_version
+        && !headers.contains_key("anthropic-version")
+        && let Ok(value) = HeaderValue::from_str(ver)
+    {
+        headers.insert(
+            http::header::HeaderName::from_static("anthropic-version"),
+            value,
+        );
     }
     *path_and_query = join_path_and_query(&plan.base_path, path_and_query.as_ref());
 }

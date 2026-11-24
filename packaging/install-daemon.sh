@@ -21,6 +21,7 @@
 # 用法：
 #   ./packaging/install-daemon.sh                 # 打印计划（dry-run）
 #   ./packaging/install-daemon.sh --apply         # 安装 binary + plist 并启动
+#   ./packaging/install-daemon.sh --apply --build --upgrade # 从当前源码重新 release 构建并升级 LaunchAgent
 #   ./packaging/install-daemon.sh --apply --no-start        # 安装但不 launchctl
 #   ./packaging/install-daemon.sh --apply --upgrade         # 允许替换我们装过但漂移的 plist
 #   ./packaging/install-daemon.sh --binary /path/to/qioqio-daemon
@@ -36,22 +37,24 @@ MANAGED_MARKER="installed-by=packaging/install-daemon.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMPLATE="$REPO_ROOT/packaging/launchd/com.qioqio.daemon.plist.template"
-APP_DIR="$HOME/Library/Application Support/QioQio"
+SCPROXY_SRC="$REPO_ROOT/crates/qioqio-platform/resources/scproxy.swift"
+APP_DIR="${QIOQIO_HOME:-$HOME/Library/Application Support/QioQio}"
 LOG_DIR="$APP_DIR/runtime/router/logs"
 # 稳定安装位置（全仓唯一约定；改动需同步 build-release.sh / uninstall-daemon.sh / 文档）
 DAEMON_DIR="${QIOQIO_DAEMON_DIR_OVERRIDE:-$HOME/.local/share/qioqio/bin}"
 DAEMON_BIN="$DAEMON_DIR/qioqio-daemon"
 
-APPLY=0; NO_START=0; UPGRADE=0
+APPLY=0; NO_START=0; UPGRADE=0; BUILD=0
 BINARY_SRC="${QIOQIO_DAEMON_BIN:-}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --apply|--yes) APPLY=1; shift ;;
     --no-start) NO_START=1; shift ;;
     --upgrade) UPGRADE=1; shift ;;
+    --build) BUILD=1; shift ;;
     --binary) BINARY_SRC="$2"; shift 2 ;;
     --daemon-dir) DAEMON_DIR="$2"; DAEMON_BIN="$2/qioqio-daemon"; shift 2 ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -61,6 +64,12 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 # --- 环境检测 ---
 [[ "$(uname)" == "Darwin" ]] || die "launchd is macOS-only"
 [[ -f "$TEMPLATE" ]] || die "template not found: $TEMPLATE"
+
+if [[ "$BUILD" -eq 1 ]]; then
+  echo "== building release qioqio-daemon =="
+  (cd "$REPO_ROOT" && RUSTC_WRAPPER= cargo build --release -p qioqio-daemon --offline)
+  BINARY_SRC="$REPO_ROOT/target/release/qioqio-daemon"
+fi
 
 # --- 定位待安装的 Rust binary ---
 # 搜索顺序：--binary / QIOQIO_DAEMON_BIN → workspace release → workspace debug。
@@ -167,6 +176,19 @@ chmod 755 "$TMP_BIN"
 mv -f "$TMP_BIN" "$DAEMON_BIN"
 echo "installed binary: $DAEMON_BIN ($SRC_VER)"
 
+if [[ -f "$SCPROXY_SRC" ]] && command -v swiftc >/dev/null 2>&1; then
+  SCPROXY_DST="$DAEMON_DIR/scproxy"
+  SCPROXY_TMP="$DAEMON_DIR/.scproxy.tmp-$$"
+  if swiftc -O "$SCPROXY_SRC" -o "$SCPROXY_TMP"; then
+    chmod 755 "$SCPROXY_TMP"
+    mv -f "$SCPROXY_TMP" "$SCPROXY_DST"
+    echo "compiled sibling scproxy helper: $SCPROXY_DST"
+  else
+    rm -f "$SCPROXY_TMP"
+    echo "WARN: failed to pre-compile sibling scproxy helper; daemon will compile on demand if takeover is requested" >&2
+  fi
+fi
+
 # --- 2) 渲染 + 安装 plist ---
 mkdir -p "$LAUNCH_AGENTS"
 if [[ "$PLIST_ACTION" == "upgrade" ]]; then
@@ -192,16 +214,81 @@ if [[ "$NO_START" -eq 1 ]]; then
   exit 0
 fi
 
-# --- 4) 加载（gui 域，无需 root）---
+# --- 4) 停止任何未受 LaunchAgent 托管却占用 Control API 端口的旧 qioqio-daemon ---
+CONTROL_PORT="$(sed -n 's/.*"control"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$APP_DIR/config.json" 2>/dev/null | head -n 1 || true)"
+[[ -n "$CONTROL_PORT" ]] || CONTROL_PORT=18082
+
+stop_unmanaged_control_holder() {
+  local holders pid cmd token_file token
+  command -v lsof >/dev/null 2>&1 || return 0
+  holders="$(lsof -nP -t -iTCP:"$CONTROL_PORT" -sTCP:LISTEN 2>/dev/null || true)"
+  [[ -n "$holders" ]] || return 0
+  token_file="$APP_DIR/runtime/router/state/control-api-token"
+  for pid in $holders; do
+    cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+    case "$cmd" in
+      *qioqio-daemon*)
+        echo "stopping existing qioqio-daemon on control port $CONTROL_PORT (pid $pid)"
+        if [[ -f "$token_file" ]]; then
+          token="$(head -c 256 "$token_file" 2>/dev/null || true)"
+          /usr/bin/curl --max-time 5 -fsS -o /dev/null \
+            -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+            --data '{}' "http://127.0.0.1:${CONTROL_PORT}/api/shutdown" >/dev/null 2>&1 || true
+        fi
+        for _ in $(seq 1 20); do
+          kill -0 "$pid" 2>/dev/null || break
+          sleep 0.25
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+          kill -TERM "$pid" 2>/dev/null || true
+          for _ in $(seq 1 12); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.25
+          done
+        fi
+        ;;
+      *)
+        die "port $CONTROL_PORT is held by non-qioqio process (pid $pid: $cmd)"
+        ;;
+    esac
+  done
+}
+
+# --- 5) 加载并验证新版本 LaunchAgent（gui 域，无需 root）---
 UID_="$(id -u)"
 if launchctl print "gui/$UID_/$LABEL" >/dev/null 2>&1; then
-  launchctl kickstart -k "gui/$UID_/$LABEL"
-  echo "restarted existing job: gui/$UID_/$LABEL"
-else
-  launchctl bootstrap "gui/$UID_" "$PLIST_OUT"
-  echo "bootstrapped: gui/$UID_/$LABEL"
+  launchctl bootout "gui/$UID_/$LABEL" >/dev/null 2>&1 || true
+  for _ in $(seq 1 12); do
+    launchctl print "gui/$UID_/$LABEL" >/dev/null 2>&1 || break
+    sleep 0.25
+  done
 fi
+stop_unmanaged_control_holder
+launchctl bootstrap "gui/$UID_" "$PLIST_OUT"
+launchctl kickstart -k "gui/$UID_/$LABEL"
+echo "bootstrapped and kickstarted: gui/$UID_/$LABEL"
+
+EXPECTED_BUILD_ID="$(printf '%s' "$SRC_VER" | sed -n 's/^qioqio-daemon \([^ ]*\) .*/\1/p')"
+EXPECTED_REV="$(printf '%s' "$SRC_VER" | sed -n 's/.*(api-rev \([0-9][0-9]*\)).*/\1/p')"
+HEALTH_URL="http://127.0.0.1:${CONTROL_PORT}/api/health"
+HEALTH_BODY=""
+for _ in $(seq 1 30); do
+  if HEALTH_BODY="$(/usr/bin/curl -fsS --max-time 2 "$HEALTH_URL" 2>/dev/null)"; then
+    break
+  fi
+  sleep 0.5
+done
+[[ -n "$HEALTH_BODY" ]] || die "launchd job started but $HEALTH_URL did not become reachable; check $LOG_DIR/daemon.launchd.err.log"
+if [[ -n "$EXPECTED_BUILD_ID" ]] && ! printf '%s' "$HEALTH_BODY" | grep -q "\"buildId\":\"$EXPECTED_BUILD_ID\""; then
+  if ! printf '%s' "$HEALTH_BODY" | grep -q "\"buildId\"[[:space:]]*:[[:space:]]*\"$EXPECTED_BUILD_ID\""; then
+    die "running daemon buildId does not match installed $EXPECTED_BUILD_ID: $HEALTH_BODY"
+  fi
+fi
+if [[ -n "$EXPECTED_REV" ]] && ! printf '%s' "$HEALTH_BODY" | grep -q "\"apiRevision\"[[:space:]]*:[[:space:]]*$EXPECTED_REV"; then
+  die "running daemon apiRevision does not match installed $EXPECTED_REV: $HEALTH_BODY"
+fi
+echo "verified health: $HEALTH_BODY"
 
 echo
 echo "verify: launchctl print gui/$UID_/$LABEL"
-echo "        curl -s http://127.0.0.1:18082/api/health   # 仅 health 免 token"
+echo "        curl -s $HEALTH_URL   # 仅 health 免 token"

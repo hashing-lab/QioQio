@@ -587,18 +587,11 @@ async fn unimplemented_contract_routes_return_501_envelope() {
     options.disable_system_proxy_backend = true;
     let running = boot_with(home, options).await;
     let cases: Vec<(&str, &str, Option<&str>)> = vec![
-        ("GET", "/api/endpoints", None),
-        ("PUT", "/api/endpoints", Some("{}")),
-        ("PATCH", "/api/endpoints/ep-1", Some("{}")),
-        ("DELETE", "/api/endpoints/ep-1", None),
+        ("GET", "/api/proxy/current", None),
         ("POST", "/api/takeover", Some("{}")),
-        (
-            "PATCH",
-            "/api/ingress/system_proxy",
-            Some(r#"{"enabled":true}"#),
-        ),
-        ("POST", "/api/onboarding/backup", None),
-        ("POST", "/api/gateway/test-request", Some("{}")),
+        ("POST", "/api/proxy/restore", Some("{}")),
+        ("POST", "/api/proxy/retake", Some("{}")),
+        ("POST", "/api/proxy/conflict/resolve", Some("{}")),
     ];
     for (method, path, body) in cases {
         let response =
@@ -5126,6 +5119,373 @@ async fn capabilities_snapshot_scan_and_governance_roundtrip() {
             .iter()
             .any(|e| e["id"] == "evt-test-1")
     );
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
+
+#[tokio::test]
+async fn discovery_endpoints_bypass_ingress_onboarding_and_live_group_routing_work_end_to_end() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let home = temp_home("phase4-e2e");
+    let fake_scan_home = home.join("scan-home");
+    let fake_bin = fake_scan_home.join(".local/bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    std::fs::create_dir_all(fake_scan_home.join(".codex")).unwrap();
+    let claude_bin = fake_bin.join("claude");
+    std::fs::write(&claude_bin, "#!/bin/sh\necho ok\n").unwrap();
+    std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut options = support::test_options(&home);
+    options.scan_home_override = Some(fake_scan_home);
+    let running = boot_with(home.clone(), options).await;
+
+    // 1. GET /api/discovery returns discovered CLI + config_only Codex + build info in /api/status
+    let disc = http_request(
+        running.port(),
+        "GET",
+        "/api/discovery",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(disc.status, 200, "{}", disc.body);
+    let disc_json = disc.json();
+    let agents = disc_json["applications"].as_array().unwrap();
+    let claude = agents.iter().find(|a| a["name"] == "Claude Code").unwrap();
+    assert_eq!(claude["installState"], "installed");
+    assert_eq!(claude["executableExists"], true);
+    let codex = agents.iter().find(|a| a["name"] == "Codex CLI").unwrap();
+    assert_eq!(codex["installState"], "config_only");
+    assert_eq!(codex["executableExists"], false);
+
+    let status_res = http_request(
+        running.port(),
+        "GET",
+        "/api/status",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(status_res.status, 200);
+    assert_eq!(
+        status_res.json()["daemon"]["apiRevision"],
+        qioqio_core::DAEMON_API_REVISION
+    );
+
+    // 2. /api/endpoints CRUD + builtin delete guard (keep custom-e2e on port 80 for plain HTTP proxy test below)
+    let eps = http_request(
+        running.port(),
+        "GET",
+        "/api/endpoints",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(eps.status, 200);
+    let create_ep = http_request(
+        running.port(),
+        "POST",
+        "/api/endpoints",
+        Some(running.token()),
+        Some(r#"{"id":"custom-e2e","provider":"custom","hosts":["e2e.local"],"ports":[80,443],"protocols":["https"],"adapter":"openai_chat","routes":[{"path":"/v1/chat/completions","methods":["POST"],"protocols":["https"]}],"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(create_ep.status, 201, "{}", create_ep.body);
+    let patch_ep = http_request(
+        running.port(),
+        "PATCH",
+        "/api/endpoints/custom-e2e",
+        Some(running.token()),
+        Some(r#"{"enabled":false}"#),
+    )
+    .await;
+    assert_eq!(patch_ep.status, 200, "{}", patch_ep.body);
+    assert_eq!(patch_ep.json()["enabled"], false);
+    let del_builtin = http_request(
+        running.port(),
+        "DELETE",
+        "/api/endpoints/openai-chat",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        del_builtin.status, 409,
+        "builtin delete must be rejected: {}",
+        del_builtin.body
+    );
+    // Re-enable custom-e2e for live proxy test below, plus verify delete works on another custom endpoint.
+    let _ = http_request(
+        running.port(),
+        "PATCH",
+        "/api/endpoints/custom-e2e",
+        Some(running.token()),
+        Some(r#"{"enabled":true}"#),
+    )
+    .await;
+    let create_tmp = http_request(
+        running.port(),
+        "POST",
+        "/api/endpoints",
+        Some(running.token()),
+        Some(r#"{"id":"custom-del","provider":"custom","hosts":["del.local"],"ports":[443],"protocols":["https"],"adapter":"openai_chat","routes":[{"path":"/v1/chat/completions","methods":["POST"],"protocols":["https"]}],"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(create_tmp.status, 201, "{}", create_tmp.body);
+    let del_custom = http_request(
+        running.port(),
+        "DELETE",
+        "/api/endpoints/custom-del",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(del_custom.status, 200, "{}", del_custom.body);
+
+    // 3. /api/bypass CRUD + overrides persistence
+    let add_bp = http_request(
+        running.port(),
+        "POST",
+        "/api/bypass",
+        Some(running.token()),
+        Some(r#"{"id":"new","scope":"global","host":"internal.corp.local","policy":"bypass","enabled":true}"#),
+    )
+    .await;
+    assert_eq!(add_bp.status, 201, "{}", add_bp.body);
+    let bp_id = add_bp.json()["id"].as_str().unwrap().to_string();
+    let list_bp = http_request(
+        running.port(),
+        "GET",
+        "/api/bypass",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert!(
+        list_bp.json()["global"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h == "internal.corp.local")
+    );
+    let del_bp = http_request(
+        running.port(),
+        "DELETE",
+        &format!("/api/bypass/{bp_id}"),
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(del_bp.status, 200, "{}", del_bp.body);
+
+    // 4. /api/ingress & /api/onboarding/*
+    let patch_cli_ing = http_request(
+        running.port(),
+        "PATCH",
+        "/api/ingress/cli_wrapper",
+        Some(running.token()),
+        Some(r#"{"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(patch_cli_ing.status, 200, "{}", patch_cli_ing.body);
+    let patch_sys_ing = http_request(
+        running.port(),
+        "PATCH",
+        "/api/ingress/system_proxy",
+        Some(running.token()),
+        Some(r#"{"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(
+        patch_sys_ing.status, 409,
+        "system_proxy toggle without takeover must return 409"
+    );
+
+    let env_check = http_request(
+        running.port(),
+        "POST",
+        "/api/onboarding/env-check",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(env_check.status, 200, "{}", env_check.body);
+    let backup = http_request(
+        running.port(),
+        "POST",
+        "/api/onboarding/backup",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(backup.status, 200, "{}", backup.body);
+    assert!(std::path::Path::new(backup.json()["snapshotPath"].as_str().unwrap()).is_file());
+
+    // 5. Live Gateway Routing Group + ModelCatalog remap + live rule hits
+    let upstream_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let seen_upstream = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_clone = std::sync::Arc::clone(&seen_upstream);
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = upstream_listener.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            seen_clone
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let body = r#"{"id":"chatcmpl-1","model":"provider-gpt4o-mapped","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let ob_prov = http_request(
+        running.port(),
+        "POST",
+        "/api/onboarding/provider",
+        Some(running.token()),
+        Some(&format!(
+            r#"{{"provider":{{"id":"mock-group-oa","name":"Mock Group OA","baseUrl":"http://127.0.0.1:{upstream_port}","protocol":"openai_chat","enabled":true,"local":true}},"key":"sk-group-secret"}}"#
+        )),
+    )
+    .await;
+    assert_eq!(ob_prov.status, 200, "{}", ob_prov.body);
+
+    let add_cat = http_request(
+        running.port(),
+        "POST",
+        "/api/models/catalog",
+        Some(running.token()),
+        Some(r#"{"id":"logical-fast","label":"Logical Fast","enabled":true,"providers":["mock-group-oa"],"providerEntries":[{"providerId":"mock-group-oa","providerModelId":"provider-gpt4o-mapped","enabled":true}]}"#),
+    )
+    .await;
+    assert_eq!(add_cat.status, 201, "{}", add_cat.body);
+
+    let add_grp = http_request(
+        running.port(),
+        "POST",
+        "/api/routing/groups",
+        Some(running.token()),
+        Some(r#"{"id":"grp-live","name":"Live Group","enabled":true,"strategy":"in_order","candidates":[{"id":"c1","providerId":"mock-group-oa","modelId":"logical-fast","priority":10,"weight":1,"enabled":true}]}"#),
+    )
+    .await;
+    assert_eq!(add_grp.status, 201, "{}", add_grp.body);
+
+    let add_rule = http_request(
+        running.port(),
+        "POST",
+        "/api/rules",
+        Some(running.token()),
+        Some(r#"{"id":"r-live-grp","name":"Live Group Rule","enabled":true,"origin":"custom","order":1,"match":{"endpoint":"custom-e2e"},"action":{"kind":"route","model":"","provider":"group:grp-live"}}"#),
+    )
+    .await;
+    assert_eq!(add_rule.status, 201, "{}", add_rule.body);
+
+    let gw_test = http_request(
+        running.port(),
+        "POST",
+        "/api/gateway/test-request",
+        Some(running.token()),
+        Some(r#"{"providerId":"mock-group-oa","dryRun":true}"#),
+    )
+    .await;
+    assert_eq!(gw_test.status, 200, "{}", gw_test.body);
+    assert_eq!(gw_test.json()["ok"], true);
+
+    // Send real HTTP proxy request via live frontend listener -> group:grp-live -> mock upstream!
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", running.ports.frontend))
+        .await
+        .unwrap();
+    let payload = r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
+    let raw_req = format!(
+        "POST http://e2e.local/v1/chat/completions HTTP/1.1\r\nHost: e2e.local\r\nAuthorization: Bearer origin-must-not-leak\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    sock.write_all(raw_req.as_bytes()).await.unwrap();
+    let mut raw_resp = Vec::new();
+    sock.read_to_end(&mut raw_resp).await.unwrap();
+    let resp_text = String::from_utf8_lossy(&raw_resp);
+    assert!(
+        resp_text.starts_with("HTTP/1.1 200"),
+        "unexpected proxy response: {resp_text}"
+    );
+    let captured = seen_upstream.lock().unwrap().clone();
+    assert_eq!(captured.len(), 1);
+    assert!(
+        captured[0].contains("provider-gpt4o-mapped"),
+        "must rewrite to providerModelId: {}",
+        captured[0]
+    );
+    assert!(
+        captured[0].contains("Bearer sk-group-secret"),
+        "must inject group provider key: {}",
+        captured[0]
+    );
+    assert!(!captured[0].contains("origin-must-not-leak"));
+
+    // Verify /api/rules now reflects hits24h >= 1 for r-live-grp
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let rules_after = http_request(
+        running.port(),
+        "GET",
+        "/api/rules",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    let hit_rule = rules_after.json()["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "r-live-grp")
+        .unwrap()
+        .clone();
+    assert!(
+        hit_rule["hits24h"].as_u64().unwrap() >= 1,
+        "expected hit stats: {hit_rule}"
+    );
+
+    // Partial PATCH /api/config preserves omitted ports + https_inspection toggle updates PolicyPlane
+    let before_fe = running.runtime.0.config.read().await.ports.frontend;
+    let cfg_patch = http_request(
+        running.port(),
+        "PATCH",
+        "/api/config",
+        Some(running.token()),
+        Some(r#"{"ports":{"upstream":"http://127.0.0.1:19999"}}"#),
+    )
+    .await;
+    assert_eq!(
+        cfg_patch.status, 409,
+        "port change must return 409 restart_required: {}",
+        cfg_patch.body
+    );
+    assert_eq!(
+        running.runtime.0.config.read().await.ports.frontend,
+        before_fe
+    );
+
+    let set_https_off = http_request(
+        running.port(),
+        "PATCH",
+        "/api/settings",
+        Some(running.token()),
+        Some(r#"{"httpsInspection":false}"#),
+    )
+    .await;
+    assert_eq!(set_https_off.status, 200, "{}", set_https_off.body);
+    assert!(!running.runtime.0.plane.https_inspection());
 
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");

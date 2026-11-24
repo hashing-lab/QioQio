@@ -578,7 +578,9 @@ async fn stage10_cross_cutting_e2e_acceptance_scenarios_a_through_h() {
     assert_eq!(st_sse, 200, "proxied SSE response: {body_sse}");
     assert!(body_sse.contains("data: [DONE]"));
     assert!(
-        sse_first_chunk < Duration::from_millis(90) && sse_total >= Duration::from_millis(100),
+        sse_total.saturating_sub(sse_first_chunk) >= Duration::from_millis(80)
+            && sse_first_chunk < Duration::from_millis(500)
+            && sse_total >= Duration::from_millis(100),
         "SSE first chunk must stream immediately without full buffering: ttft={sse_first_chunk:?} total={sse_total:?}"
     );
 

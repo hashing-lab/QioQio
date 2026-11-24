@@ -40,27 +40,45 @@ pub const MACOS_TRAFFIC_LIGHT_Y: f64 = 20.0;
 pub const DEFAULT_WINDOW_WIDTH: f64 = 1040.0;
 pub const DEFAULT_WINDOW_HEIGHT: f64 = 680.0;
 
-/// daemon 侧 settings.json 路径；`QIOQIO_APP_SUPPORT` 为隔离/测试覆盖
-/// （与 router/config.py::app_support_dir 同语义）。壳只读不写。
+/// 解析 QioQio 数据根目录（与 `crates/qioqio-daemon/src/paths.rs::Paths::resolve` 严格一致）：
+/// `QIOQIO_HOME` > `QIOQIO_APP_SUPPORT` > `$HOME/Library/Application Support/QioQio`。
+pub fn app_home_dir() -> PathBuf {
+    let qioqio_home = std::env::var("QIOQIO_HOME").ok();
+    let app_support = std::env::var("QIOQIO_APP_SUPPORT").ok();
+    let home = std::env::var("HOME").ok();
+    app_home_dir_from(
+        qioqio_home.as_deref(),
+        app_support.as_deref(),
+        home.as_deref(),
+    )
+}
+
+fn app_home_dir_from(
+    qioqio_home: Option<&str>,
+    app_support: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    if let Some(base) = qioqio_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(base);
+    }
+    if let Some(base) = app_support.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(base);
+    }
+    let home_dir = home.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(".");
+    PathBuf::from(home_dir)
+        .join("Library")
+        .join("Application Support")
+        .join("QioQio")
+}
+
+/// daemon 侧 settings.json 路径；壳只读不写。
 pub fn settings_file() -> PathBuf {
-    let base = match std::env::var("QIOQIO_APP_SUPPORT") {
-        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
-        _ => {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("QioQio")
-        }
-    };
-    base.join("settings.json")
+    app_home_dir().join("settings.json")
 }
 
 /// daemon 侧 config.json 路径（与 settings_file 同一目录）。
 pub fn config_file() -> PathBuf {
-    let mut path = settings_file();
-    path.set_file_name("config.json");
-    path
+    app_home_dir().join("config.json")
 }
 
 /// 从 config.json 文本解析 `ports.control`；缺失/非法时返回 None。
@@ -74,8 +92,33 @@ pub fn parse_control_port(config_text: &str) -> Option<u16> {
     }
 }
 
-/// 读取 control 端口；读取失败回退契约默认 18082。
+/// 从 runtime-ports.json 文本解析 `control`；缺失/非法时返回 None。
+pub fn parse_runtime_control_port(runtime_ports_text: &str) -> Option<u16> {
+    let value: serde_json::Value = serde_json::from_str(runtime_ports_text).ok()?;
+    let port = value.get("control")?.as_i64()?;
+    if (1024..=65535).contains(&port) {
+        Some(port as u16)
+    } else {
+        None
+    }
+}
+
+/// 读取 control 端口：QIOQIO_CONTROL_PORT -> runtime-ports.json -> config.json -> 18082。
 pub fn resolve_control_port() -> u16 {
+    if let Ok(raw) = std::env::var("QIOQIO_CONTROL_PORT")
+        && let Ok(port) = raw.trim().parse::<u16>()
+        && port >= 1024
+    {
+        return port;
+    }
+    for dir in runtime_state_dirs() {
+        let rt_ports = dir.join("runtime-ports.json");
+        if let Ok(text) = std::fs::read_to_string(&rt_ports)
+            && let Some(port) = parse_runtime_control_port(&text)
+        {
+            return port;
+        }
+    }
     match std::fs::read_to_string(config_file()) {
         Ok(text) => parse_control_port(&text).unwrap_or(18082),
         Err(_) => 18082,
@@ -208,13 +251,30 @@ pub fn load_close_behavior_from(path: &std::path::Path) -> CloseBehavior {
     parse_close_behavior(value.get("closeBehavior").and_then(|v| v.as_str()))
 }
 
-/// 展示用的应用信息：演示 tauri 命令调用 qioqio-core。
+/// 展示用的应用信息：暴露构建 SHA、API 代次与运行态桥接信息。
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppInfo {
     pub name: String,
     pub version: String,
+    pub git_sha: String,
+    pub build_id: String,
+    pub build_profile: String,
+    pub api_revision: u32,
+    pub control_port: u16,
+    pub has_token: bool,
+    pub app_home_dir: String,
     pub log_level: String,
     pub capture_loopback: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeStatePayload {
+    pub control_port: u16,
+    pub token: String,
+    pub platform: &'static str,
+    pub overlay_titlebar: bool,
 }
 
 #[tauri::command]
@@ -223,9 +283,112 @@ fn app_info() -> AppInfo {
     AppInfo {
         name: qioqio_core::APP_NAME.to_string(),
         version: qioqio_core::VERSION.to_string(),
+        git_sha: qioqio_core::GIT_SHA.to_string(),
+        build_id: qioqio_core::build_id(),
+        build_profile: qioqio_core::BUILD_PROFILE.to_string(),
+        api_revision: qioqio_core::DAEMON_API_REVISION,
+        control_port: resolve_control_port(),
+        has_token: read_control_token().is_some(),
+        app_home_dir: app_home_dir().display().to_string(),
         log_level: config.log_level.to_string(),
         capture_loopback: config.capture_loopback,
     }
+}
+
+/// 动态刷新桥接参数（解决 App 先于 Daemon 启动、Daemon 重启换端口或轮换 Token 时的永久 401）。
+#[tauri::command]
+fn refresh_bridge() -> BridgeStatePayload {
+    BridgeStatePayload {
+        control_port: resolve_control_port(),
+        token: read_control_token().unwrap_or_default(),
+        platform: std::env::consts::OS,
+        overlay_titlebar: cfg!(target_os = "macos"),
+    }
+}
+
+fn automation_dir_from_env() -> Option<PathBuf> {
+    std::env::var("QIOQIO_GUI_AUTOMATION_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+fn is_safe_automation_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// 仅在显式设置 `QIOQIO_GUI_AUTOMATION_DIR` 时接收真实 WebView 脚本执行回报（普通用户运行完全禁用）。
+#[tauri::command]
+fn e2e_report(id: String, ok: bool, data: serde_json::Value) -> Result<(), String> {
+    let Some(dir) = automation_dir_from_env() else {
+        return Err("automation disabled".to_string());
+    };
+    if !is_safe_automation_id(&id) {
+        return Err("invalid automation command id".to_string());
+    }
+    let out_path = dir.join(format!("res-{id}.json"));
+    let tmp_path = dir.join(format!(".res-{id}.tmp"));
+    let body = serde_json::json!({ "id": id, "ok": ok, "data": data });
+    let bytes = serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp_path, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp_path, &out_path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn spawn_gui_automation_loop(app_handle: tauri::AppHandle) {
+    let Some(dir) = automation_dir_from_env() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let cmd_path = dir.join("cmd.json");
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let Ok(raw) = std::fs::read_to_string(&cmd_path) else {
+                continue;
+            };
+            let _ = std::fs::remove_file(&cmd_path);
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let id = val
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let script = val
+                .get("script")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !is_safe_automation_id(&id) || script.is_empty() {
+                continue;
+            }
+            let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) else {
+                let _ = e2e_report(
+                    id,
+                    false,
+                    serde_json::json!("main webview window not available"),
+                );
+                continue;
+            };
+            let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".to_string());
+            let wrapped = format!(
+                "(async () => {{ try {{ const __res = await (async () => {{ {script} }})(); \
+                 await window.__TAURI_INTERNALS__.invoke('e2e_report', {{ id: {id_json}, ok: true, data: __res === undefined ? null : __res }}); \
+                 }} catch (err) {{ \
+                 await window.__TAURI_INTERNALS__.invoke('e2e_report', {{ id: {id_json}, ok: false, data: String(err && err.stack ? err.stack : err) }}); \
+                 }} }})();"
+            );
+            if let Err(err) = window.eval(&wrapped) {
+                let _ = e2e_report(id, false, serde_json::json!(err.to_string()));
+            }
+        }
+    });
 }
 
 /// 当前生效的关窗行为（只读；修改走 daemon PATCH /api/settings）。
@@ -258,6 +421,8 @@ pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             app_info,
+            refresh_bridge,
+            e2e_report,
             close_behavior,
             hide_main_window,
             quit_app
@@ -293,6 +458,7 @@ pub fn run() {
                     MACOS_TRAFFIC_LIGHT_Y,
                 ));
             builder.build()?;
+            spawn_gui_automation_loop(app.handle().clone());
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -448,6 +614,38 @@ mod tests {
             dirs.iter()
                 .all(|p| !p.to_string_lossy().contains("macos-agent-router-mvp"))
         );
+    }
+
+    #[test]
+    fn app_home_dir_prioritizes_qioqio_home_like_daemon() {
+        assert_eq!(
+            app_home_dir_from(
+                Some("/tmp/custom-home"),
+                Some("/tmp/app-support"),
+                Some("/Users/demo")
+            ),
+            PathBuf::from("/tmp/custom-home")
+        );
+        assert_eq!(
+            app_home_dir_from(None, Some("/tmp/app-support"), Some("/Users/demo")),
+            PathBuf::from("/tmp/app-support")
+        );
+        assert_eq!(
+            app_home_dir_from(None, None, Some("/Users/demo")),
+            PathBuf::from("/Users/demo/Library/Application Support/QioQio")
+        );
+    }
+
+    #[test]
+    fn runtime_control_port_and_automation_id_guards() {
+        assert_eq!(
+            parse_runtime_control_port(r#"{"control":18982,"frontend":18980}"#),
+            Some(18982)
+        );
+        assert_eq!(parse_runtime_control_port(r#"{"control":80}"#), None);
+        assert!(is_safe_automation_id("step-1_ok"));
+        assert!(!is_safe_automation_id("../escape"));
+        assert!(!is_safe_automation_id(""));
     }
 
     #[test]

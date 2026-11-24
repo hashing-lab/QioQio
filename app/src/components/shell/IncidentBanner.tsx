@@ -1,5 +1,6 @@
 import { AlertOctagon, AlertTriangle, RotateCcw } from "lucide-react";
 import { useQio } from "@/store/useQio";
+import { DEMO_MODE } from "@/lib/demo/demoMode";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/controls";
 import { clock } from "@/lib/format";
@@ -18,9 +19,8 @@ export function IncidentBanner() {
   const down = s.providers.filter((p) => p.health === "down");
   // 真实差异：当前系统代理 vs 原始备份的第一处不同（无快照时退回服务名列表）。
   const conflictDetail = (() => {
-    for (let i = 0; i < s.proxy.current.length; i++) {
-      const c = s.proxy.current[i];
-      const b = s.proxy.backup[i];
+    for (const c of s.proxy.current) {
+      const b = s.proxy.backup.find((x) => x.name === c.name);
       if (b && (c.https !== b.https || c.http !== b.http)) {
         return `${c.name} 当前 ${c.https}，备份 ${b.https}`;
       }
@@ -29,7 +29,37 @@ export function IncidentBanner() {
     return services.length ? `涉及网络服务：${services.join("、")}` : undefined;
   })();
 
-  if (s.gateway.status === "unresponsive" || s.proxy.status === "temp-restored") {
+  const compatMismatch =
+    !DEMO_MODE &&
+    s.daemonCompatibility.status !== "unknown" &&
+    (!s.daemonCompatibility.compatible || s.daemonCompatibility.status === "build_skew");
+
+  if (compatMismatch) {
+    const compat = s.daemonCompatibility;
+    const daemonBinary = s.runtime?.daemon?.binaryPath ?? s.daemonHealth?.daemon?.binaryPath;
+    tone = compat.status === "build_skew" ? "warn" : "err";
+    text = (
+      <span>
+        <b>{compat.headline}</b> · {compat.detail}
+        {daemonBinary ? `（Daemon: ${daemonBinary}）` : ""}
+      </span>
+    );
+    actions = (
+      <>
+        <Button size="xs" variant="ghost" onClick={() => s.retryConnection()}>
+          <RotateCcw className="size-3" /> 重新连接检测
+        </Button>
+        <Button
+          size="xs"
+          onClick={() => {
+            s.setPage("settings");
+          }}
+        >
+          查看版本详情
+        </Button>
+      </>
+    );
+  } else if (s.gateway.status === "unresponsive" || s.proxy.status === "temp-restored") {
     tone =
       s.gateway.status === "unresponsive" && s.proxy.status !== "temp-restored" ? "err" : "warn";
     text = (
@@ -81,7 +111,7 @@ export function IncidentBanner() {
         <Button size="xs" onClick={() => s.resolveConflict("retake")}>
           基于新设置重新接管
         </Button>
-        <Button size="xs" variant="primary" onClick={() => s.resolveConflict("keep-user")}>
+        <Button size="xs" variant="primary" onClick={() => s.resolveConflict("keep_user")}>
           保留新设置
         </Button>
       </>

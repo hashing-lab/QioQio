@@ -25,6 +25,7 @@ import type {
   SubscriptionAuthMethod,
 } from "@/data/types";
 import { useQio } from "@/store/useQio";
+import { DEMO_MODE } from "@/lib/demo/demoMode";
 import { PROTOCOL_LABEL } from "@/lib/routing";
 import { ago, ms } from "@/lib/format";
 import {
@@ -270,6 +271,7 @@ function ProviderDetail({ p, onViewModels }: { p: Provider; onViewModels: (id: s
   const [nameDraft, setNameDraft] = React.useState(p.name);
   const [urlDraft, setUrlDraft] = React.useState(p.baseUrl);
   const [testing, setTesting] = React.useState(false);
+  const [discovering, setDiscovering] = React.useState(false);
   const [result, setResult] = React.useState<{
     ok: boolean;
     latency: number;
@@ -295,7 +297,14 @@ function ProviderDetail({ p, onViewModels }: { p: Provider; onViewModels: (id: s
 
   const saveMeta = () => {
     if (!nameDraft.trim() || !urlValid) return;
-    s.updateProvider(p.id, { name: nameDraft.trim(), baseUrl: urlDraft.trim() });
+    let hosts = p.hosts;
+    try {
+      const h = new URL(urlDraft.trim()).host;
+      if (h) hosts = [h];
+    } catch {
+      /* urlValid checked above */
+    }
+    s.updateProvider(p.id, { name: nameDraft.trim(), baseUrl: urlDraft.trim(), hosts });
     s.toast({ tone: "ok", title: `已保存 Provider「${nameDraft.trim()}」配置` });
   };
 
@@ -313,7 +322,7 @@ function ProviderDetail({ p, onViewModels }: { p: Provider; onViewModels: (id: s
           />
           <Button
             size="sm"
-            disabled={testing}
+            disabled={testing || discovering}
             onClick={async () => {
               setTesting(true);
               setResult(null);
@@ -322,7 +331,18 @@ function ProviderDetail({ p, onViewModels }: { p: Provider; onViewModels: (id: s
               setTesting(false);
             }}
           >
-            {testing ? <Spinner /> : <Zap className="size-3" />} 探测与发现模型
+            {testing ? <Spinner /> : <Zap className="size-3" />} 探测连通性
+          </Button>
+          <Button
+            size="sm"
+            disabled={discovering || testing}
+            onClick={async () => {
+              setDiscovering(true);
+              await s.discoverProviderModels(p.id);
+              setDiscovering(false);
+            }}
+          >
+            {discovering ? <Spinner /> : <RefreshCw className="size-3" />} 发现模型
           </Button>
           <Button
             size="sm"
@@ -937,7 +957,17 @@ function ModelFormSheet({
         <label className="text-right text-fg-2">所属 Provider</label>
         <Select
           value={providerId}
-          onChange={setProviderId}
+          onChange={(nextPid) => {
+            setProviderId(nextPid);
+            if (initialModel) {
+              const matched = initialModel.providerEntries?.find((e) => e.providerId === nextPid);
+              setProviderModelId(matched?.providerModelId ?? "");
+              setContextWindow(matched?.contextWindow != null ? String(matched.contextWindow) : "");
+              setPriceIn(matched?.priceInPer1m != null ? String(matched.priceInPer1m) : "");
+              setPriceOut(matched?.priceOutPer1m != null ? String(matched.priceOutPer1m) : "");
+              setVerifiedCaps(Boolean(matched?.capabilities?.verified));
+            }
+          }}
           options={s.providers.map((p) => ({ value: p.id, label: p.name }))}
           className="w-[240px]"
         />
@@ -1028,6 +1058,7 @@ function SubscriptionsTab() {
     "all",
   );
   const [adding, setAdding] = React.useState(false);
+  const [editingSub, setEditingSub] = React.useState<SubscriptionAccount | null>(null);
   const [authChallenge, setAuthChallenge] = React.useState<DeviceAuthStartResponse | null>(null);
   const [authCode, setAuthCode] = React.useState("");
   const [issuedClientId, setIssuedClientId] = React.useState("");
@@ -1369,6 +1400,13 @@ function SubscriptionsTab() {
                     <Button
                       size="xs"
                       disabled={busyId === acc.id}
+                      onClick={() => setEditingSub(acc)}
+                    >
+                      <Pencil className="size-3" /> 编辑
+                    </Button>
+                    <Button
+                      size="xs"
+                      disabled={busyId === acc.id}
                       onClick={async () => {
                         setBusyId(acc.id);
                         await s.toggleSubscriptionEnabled(acc.id, !acc.enabled);
@@ -1398,6 +1436,12 @@ function SubscriptionsTab() {
       )}
 
       <AddSubscriptionSheet open={adding} onOpenChange={setAdding} />
+      <EditSubscriptionSheet
+        account={editingSub}
+        onOpenChange={(v) => {
+          if (!v) setEditingSub(null);
+        }}
+      />
     </div>
   );
 }
@@ -1454,14 +1498,26 @@ function AddSubscriptionSheet({
 }) {
   const s = useQio();
   const adapters =
-    s.subscriptionAdapters.length > 0 ? s.subscriptionAdapters : FALLBACK_ADAPTERS;
-  const [adapterId, setAdapterId] = React.useState(adapters[0]?.adapterId ?? "github_copilot");
+    s.subscriptionAdapters.length > 0
+      ? s.subscriptionAdapters
+      : DEMO_MODE
+        ? FALLBACK_ADAPTERS
+        : [];
+  const [adapterId, setAdapterId] = React.useState(adapters[0]?.adapterId ?? "");
   const selectedDescriptor = React.useMemo(
     () => adapters.find((a) => a.adapterId === adapterId) ?? adapters[0],
     [adapters, adapterId],
   );
+  React.useEffect(() => {
+    if (!adapterId && adapters[0]) {
+      setAdapterId(adapters[0].adapterId);
+      setProviderId(adapters[0].providerId);
+      setAuthMethod(adapters[0].authMethods[0] ?? "device_auth");
+      setAdapterConfig(buildDefaultAdapterConfig(adapters[0]));
+    }
+  }, [adapterId, adapters]);
   const [providerId, setProviderId] = React.useState(
-    selectedDescriptor?.providerId ?? "copilot",
+    selectedDescriptor?.providerId ?? "",
   );
   const [label, setLabel] = React.useState("");
   const [authMethod, setAuthMethod] = React.useState<SubscriptionAuthMethod>(
@@ -1488,10 +1544,11 @@ function AddSubscriptionSheet({
   };
 
   const submit = async () => {
+    if (!selectedDescriptor) return;
     const cleanConfig = filterNonSecretConfig(adapterConfig);
     const created = await s.addSubscription({
       adapterId,
-      providerId: providerId.trim() || selectedDescriptor?.providerId || "openai",
+      providerId: providerId.trim() || selectedDescriptor.providerId,
       label: label.trim(),
       authMethod,
       adapterConfig: Object.keys(cleanConfig).length > 0 ? cleanConfig : undefined,
@@ -1529,20 +1586,33 @@ function AddSubscriptionSheet({
           <Button size="md" onClick={() => onOpenChange(false)}>
             取消
           </Button>
-          <Button size="md" variant="primary" disabled={!label.trim()} onClick={() => void submit()}>
+          <Button
+            size="md"
+            variant="primary"
+            disabled={!label.trim() || adapters.length === 0}
+            onClick={() => void submit()}
+          >
             创建账号
           </Button>
         </>
       }
     >
       <div className="grid grid-cols-[132px_1fr] items-center gap-x-3 gap-y-3 px-5 py-3 text-[12.5px]">
-        <label className="text-right text-fg-2">官方适配器</label>
-        <Select
-          value={adapterId}
-          onChange={handleAdapterChange}
-          options={adapters.map((a) => ({ value: a.adapterId, label: a.displayName }))}
-          className="w-[260px]"
-        />
+        {adapters.length === 0 ? (
+          <div className="col-span-2 rounded-lg border border-warn/30 bg-warn-soft px-3 py-2 text-[12px] text-fg">
+            Daemon 尚未返回官方订阅适配器列表，请检查与 Daemon 的连接后再试。
+          </div>
+        ) : (
+          <>
+            <label className="text-right text-fg-2">官方适配器</label>
+            <Select
+              value={adapterId}
+              onChange={handleAdapterChange}
+              options={adapters.map((a) => ({ value: a.adapterId, label: a.displayName }))}
+              className="w-[260px]"
+            />
+          </>
+        )}
         <label className="text-right text-fg-2">账号标签</label>
         <Input
           value={label}
@@ -1800,12 +1870,18 @@ function AddProvider({
       (name || "custom").toLowerCase().replace(/[^a-z0-9]+/g, "-") +
       "-" +
       Date.now().toString(36).slice(-3);
+    let parsedHost = "";
+    try {
+      parsedHost = new URL(url).host;
+    } catch {
+      parsedHost = url.replace(/^https?:\/\//, "").split("/")[0] ?? "";
+    }
     const created = await s.addProvider({
       id,
       name: name || "自定义",
       baseUrl: url,
       protocol,
-      hosts: [url.replace(/^https?:\/\//, "").split("/")[0]],
+      hosts: parsedHost ? [parsedHost] : [],
       keyStored: false,
       enabled: true,
       health: "unknown",
@@ -1865,6 +1941,96 @@ function AddProvider({
           value={key}
           onChange={(e) => setKey(e.target.value)}
           placeholder="sk-…"
+          className="h-7 font-mono"
+        />
+      </div>
+    </Sheet>
+  );
+}
+
+function EditSubscriptionSheet({
+  account,
+  onOpenChange,
+}: {
+  account: SubscriptionAccount | null;
+  onOpenChange: (v: boolean) => void;
+}) {
+  const s = useQio();
+  const [label, setLabel] = React.useState("");
+  const [identity, setIdentity] = React.useState("");
+  const [planType, setPlanType] = React.useState("");
+  const [modelsText, setModelsText] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!account) return;
+    setLabel(account.label);
+    setIdentity(account.accountIdentity ?? "");
+    setPlanType(account.planType ?? "");
+    setModelsText(account.availableModels.join(", "));
+  }, [account]);
+
+  const submit = async () => {
+    if (!account || !label.trim()) return;
+    setSaving(true);
+    const models = modelsText
+      .split(",")
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const ok = await s.patchSubscription(account.id, {
+      label: label.trim(),
+      accountIdentity: identity.trim() || undefined,
+      planType: planType.trim() || undefined,
+      availableModels: models,
+    });
+    setSaving(false);
+    if (ok) onOpenChange(false);
+  };
+
+  return (
+    <Sheet
+      open={Boolean(account)}
+      onOpenChange={onOpenChange}
+      title={account ? `编辑订阅账号 · ${account.label}` : "编辑订阅账号"}
+      description="仅更新本地订阅展示信息与可用模型清单，不影响 Keychain 中已存 OAuth Token。"
+      footer={
+        <>
+          <Button size="md" onClick={() => onOpenChange(false)}>
+            取消
+          </Button>
+          <Button
+            size="md"
+            variant="primary"
+            disabled={!label.trim() || saving}
+            onClick={() => void submit()}
+          >
+            {saving ? <Spinner /> : null} 保存
+          </Button>
+        </>
+      }
+    >
+      <div className="grid grid-cols-[110px_1fr] items-center gap-x-3 gap-y-3 px-5 py-3 text-[12.5px]">
+        <label className="text-right text-fg-2">账号标签</label>
+        <Input value={label} onChange={(e) => setLabel(e.target.value)} className="h-7" />
+        <label className="text-right text-fg-2">账号标识</label>
+        <Input
+          value={identity}
+          onChange={(e) => setIdentity(e.target.value)}
+          placeholder="可选，如 user@example.com"
+          className="h-7"
+        />
+        <label className="text-right text-fg-2">套餐档位</label>
+        <Input
+          value={planType}
+          onChange={(e) => setPlanType(e.target.value)}
+          placeholder="可选，如 pro / team"
+          className="h-7"
+        />
+        <label className="text-right text-fg-2">可用模型</label>
+        <Input
+          value={modelsText}
+          onChange={(e) => setModelsText(e.target.value)}
+          placeholder="逗号分隔模型 ID"
           className="h-7 font-mono"
         />
       </div>

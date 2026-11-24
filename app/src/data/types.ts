@@ -174,6 +174,8 @@ export type Agent = {
   activeProfileId?: string;
   configSource?: string;
   configHealth?: string;
+  executableExists?: boolean;
+  installState?: "installed" | "config_only" | "missing" | "manual" | string;
   accessNote?: string;
   instances?: import("@/lib/api/schema").AgentInstance[];
   observedEndpoints?: import("@/lib/api/schema").ObservedEndpoint[];

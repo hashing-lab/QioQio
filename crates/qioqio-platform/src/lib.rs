@@ -71,7 +71,7 @@ pub use keychain::{
 };
 pub use model::{PROXY_KEYS, ProxySnapshot, ServiceSnapshot};
 pub use process::{
-    FakeProcessControl, FakeProcessInfo, ProcessControl, ProcessInfo, PsProcessInfo,
+    FakeProcessControl, FakeProcessInfo, ProcessControl, ProcessEntry, ProcessInfo, PsProcessInfo,
 };
 pub use recover::{RecoveryOptions, RecoveryReport, owner_alive, recover_journal};
 pub use scproxy::ScProxySystemProxyBackend;

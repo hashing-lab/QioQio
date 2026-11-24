@@ -140,7 +140,7 @@ export function PoliciesView() {
     <div className="flex flex-col gap-4">
       <NotImplementedBanner
         title="五层治理边界：全局 · 网站 · Agent Client · MCP Server · MCP Tool"
-        detail="策略变更即时持久化并在 Skills / Tools / MCP Server 视图中级联生效；本页面不提供 Session 级人工干预。"
+        detail="策略变更即时持久化并在 Skills / Tools / MCP Server 视图中级联生效；外部目录保持只读。当前阶段保存的是治理授权策略，Gateway 侧完整 Tool Calling Loop / 实时 MCP 执行运行时属于下一阶段（Stage 12），不会把策略存储伪装为运行时执行。"
       />
 
       {/* 1. Global policy */}

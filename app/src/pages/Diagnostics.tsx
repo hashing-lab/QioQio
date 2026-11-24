@@ -584,7 +584,7 @@ function NetworkDiagnosticsTab() {
                     title="保留新设置，停止接管系统代理"
                     desc="推荐。另一程序的代理继续生效；Gateway 仍服务 CLI Agent。"
                     primary
-                    onClick={() => s.resolveConflict("keep-user")}
+                    onClick={() => s.resolveConflict("keep_user")}
                   />
                   <Choice
                     title="基于新设置重新接管"
@@ -594,7 +594,7 @@ function NetworkDiagnosticsTab() {
                   <Choice
                     title="恢复到旧备份"
                     desc="会替换另一程序写入的代理设置。"
-                    onClick={() => s.resolveConflict("restore-backup")}
+                    onClick={() => s.resolveConflict("restore_backup")}
                   />
                 </div>
               ) : (
@@ -670,6 +670,8 @@ function NetworkDiagnosticsTab() {
       </div>
 
       <NetworkCompatibilityPanel connected={s.connection === "open"} onToast={s.toast} />
+
+      <GatewaySmokeTestPanel connected={s.connection === "open"} />
 
       {/* 高级网络诊断（TLS / QUIC / JA4 指纹 / Egress Profile）：按需展开，避免污染日常视图 */}
       <DisclosureSection
@@ -1353,16 +1355,34 @@ function LaunchPoolInput({
 function UpstreamInput({ value, onSubmit }: { value: string; onSubmit: (v: string) => void }) {
   const [v, setV] = React.useState(value);
   React.useEffect(() => setV(value), [value]);
-  const syntaxOk =
-    v === "auto" || v === "none" || /^(https?|socks5h?):\/\/.+:\d+$/.test(v.trim());
-  const valid = syntaxOk && v !== value;
+  const trimmed = v.trim();
+  let syntaxOk = trimmed === "auto" || trimmed === "none";
+  if (!syntaxOk) {
+    try {
+      const parsed = new URL(trimmed);
+      const portNum = Number(parsed.port);
+      syntaxOk =
+        (parsed.protocol === "http:" ||
+          parsed.protocol === "https:" ||
+          parsed.protocol === "socks5:" ||
+          parsed.protocol === "socks5h:") &&
+        Boolean(parsed.hostname) &&
+        Number.isInteger(portNum) &&
+        portNum >= 1 &&
+        portNum <= 65535 &&
+        (parsed.pathname === "/" || parsed.pathname === "");
+    } catch {
+      syntaxOk = false;
+    }
+  }
+  const valid = syntaxOk && trimmed !== value;
   return (
     <div className="flex flex-col items-end gap-0.5">
       <form
         className="flex gap-1.5"
         onSubmit={(e) => {
           e.preventDefault();
-          if (valid) onSubmit(v.trim());
+          if (valid) onSubmit(trimmed);
         }}
       >
         <Input
@@ -1376,7 +1396,7 @@ function UpstreamInput({ value, onSubmit }: { value: string; onSubmit: (v: strin
         </Button>
       </form>
       {!syntaxOk && (
-        <span className="text-[10.5px] text-err">应为 auto、none 或 http/socks5://host:port</span>
+        <span className="text-[10.5px] text-err">应为 auto、none 或 http/https/socks5(h)://host:port</span>
       )}
     </div>
   );
@@ -1442,9 +1462,10 @@ function ProxyDiff({
           </tr>
         </thead>
         <tbody>
-          {current.map((c, i) =>
-            fields.map((f, j) => {
-              const b = backup[i]?.[f] ?? "—";
+          {current.map((c) => {
+            const bRow = backup.find((x) => x.name === c.name);
+            return fields.map((f, j) => {
+              const b = bRow?.[f] ?? "—";
               const diff = c[f] !== b;
               return (
                 <tr key={c.name + f} className={cn(j === 0 && "border-t border-line")}>
@@ -1468,8 +1489,8 @@ function ProxyDiff({
                   </td>
                 </tr>
               );
-            }),
-          )}
+            });
+          })}
         </tbody>
       </table>
     </div>
@@ -1536,5 +1557,101 @@ function Timeline({
         </li>
       ))}
     </ol>
+  );
+}
+
+function GatewaySmokeTestPanel({ connected }: { connected: boolean }) {
+  const s = useQio();
+  const [busy, setBusy] = React.useState(false);
+  const [probeLive, setProbeLive] = React.useState(false);
+  const [result, setResult] = React.useState<{
+    ok: boolean;
+    ttftMs: number;
+    marker: string;
+    detail?: string;
+    error?: string;
+  } | null>(null);
+
+  const daemonInfo = s.runtime?.daemon ?? s.daemonHealth?.daemon;
+  const runSmoke = async () => {
+    setBusy(true);
+    try {
+      const res = await api.gatewayTestRequest({ dryRun: !probeLive });
+      setResult(res);
+    } catch (e: unknown) {
+      setResult({
+        ok: false,
+        ttftMs: 0,
+        marker: "error",
+        error: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <SectionCard
+      title="Gateway 链路自检与版本摘要"
+      subtitle={`App ${s.appBuildInfo.buildId} · Daemon ${daemonInfo?.buildId ?? "未上报"} · API rev ${daemonInfo?.apiRevision ?? "未知"}`}
+      action={
+        <div className="flex items-center gap-3">
+          <label className="flex items-center gap-1.5 text-[11.5px] text-fg-2">
+            <Switch
+              size="sm"
+              checked={probeLive}
+              onChange={setProbeLive}
+              label="同时探测真实上游 Provider"
+            />
+            附带真实上游探测
+          </label>
+          <Button size="sm" disabled={!connected || busy} onClick={() => void runSmoke()}>
+            {busy ? <Spinner /> : <Stethoscope className="size-3" />} 测试 Gateway
+          </Button>
+        </div>
+      }
+    >
+      <div className="flex flex-col gap-2 p-4 text-[12px]">
+        <div className="flex flex-wrap items-center gap-2 text-fg-2">
+          <Chip
+            tone={
+              s.daemonCompatibility.status === "compatible"
+                ? "ok"
+                : s.daemonCompatibility.status === "build_skew"
+                  ? "warn"
+                  : "err"
+            }
+          >
+            {s.daemonCompatibility.headline}
+          </Chip>
+          <span className="font-mono text-[11px] text-fg-3">
+            {s.daemonCompatibility.controlOrigin}
+            {daemonInfo?.binaryPath ? ` · ${daemonInfo.binaryPath}` : ""}
+          </span>
+          <Button size="xs" variant="ghost" onClick={() => s.setPage("settings")}>
+            前往版本详情
+          </Button>
+        </div>
+        {result && (
+          <div
+            className={cn(
+              "mt-1 flex flex-wrap items-center gap-2 rounded-lg px-3 py-2",
+              result.ok ? "bg-ok-soft text-fg" : "bg-err-soft text-fg",
+            )}
+          >
+            {result.ok ? (
+              <CheckCircle2 className="size-4 shrink-0 text-ok" />
+            ) : (
+              <XCircle className="size-4 shrink-0 text-err" />
+            )}
+            <span className="font-medium">
+              {result.ok ? `自检通过 · ${result.ttftMs}ms` : "自检失败"}
+            </span>
+            <Chip mono>{result.marker}</Chip>
+            <span className="text-fg-2">{result.detail ?? result.error ?? "无详细信息"}</span>
+          </div>
+        )}
+      </div>
+    </SectionCard>
   );
 }

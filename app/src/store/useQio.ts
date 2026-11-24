@@ -55,15 +55,24 @@ import type {
   BabelTeleMode,
   BabelTeleOptions,
   BypassSnapshot,
+  ConflictAction,
   Endpoint,
   IngressMode,
   IngressState,
   LaunchSession,
+  LegacyHealth,
   PortsConfig,
   ProxySnapshot,
   RuntimeStatus,
   DeviceAuthStartResponse,
 } from "@/lib/api/schema";
+import {
+  evaluateDaemonCompatibility,
+  getStaticAppBuildInfo,
+  type AppBuildInfo,
+  type DaemonCompatibilityReport,
+} from "@/core/versionCompat";
+import { controlOrigin } from "@/lib/api/bridge";
 import {
   refreshIngress,
   refreshRequests,
@@ -85,6 +94,7 @@ import {
   refreshStatus,
   refreshUnknown,
   refreshAll,
+  reconnectRuntime,
 } from "./serverSync";
 import type {
   AgentsTab,
@@ -228,6 +238,12 @@ export type Data = {
   settings: Settings;
   /** RuntimeStatus（00-api-contract.md §1.1）：分项健康，三胶囊/诊断页数据源。 */
   runtime: RuntimeStatus | null;
+  /** Daemon 匿名健康与构建元数据（用于判断旧版 Daemon / 401 鉴权失败）。 */
+  daemonHealth: LegacyHealth | null;
+  /** 当前 App 构建元数据（Vite define + Tauri app_info）。 */
+  appBuildInfo: AppBuildInfo;
+  /** App ↔ Daemon 兼容性诊断。 */
+  daemonCompatibility: DaemonCompatibilityReport;
   launchSessions: LaunchSession[];
   ingress: IngressState[];
   checks: { running: boolean; at?: number; items: CheckItem[] };
@@ -258,6 +274,7 @@ type Actions = {
   addAgent: (a: Pick<Agent, "name" | "kind" | "path"> & { match: string; bundleId?: string }) => void;
   updateAgent: (id: string, patch: Partial<Agent>) => void;
   removeAgent: (id: string) => void;
+  refreshAgentDiscovery: () => Promise<boolean>;
   createAgentFromUnknown: (uid: string) => void;
   bypassUnknown: (uid: string) => void;
   ignoreUnknown: (uid: string) => void;
@@ -307,6 +324,16 @@ type Actions = {
     availableModels?: string[];
   }) => Promise<SubscriptionAccount | null>;
   toggleSubscriptionEnabled: (id: string, enabled: boolean) => Promise<void>;
+  patchSubscription: (
+    id: string,
+    patch: {
+      label?: string;
+      enabled?: boolean;
+      availableModels?: string[];
+      planType?: string;
+      accountIdentity?: string;
+    },
+  ) => Promise<boolean>;
   removeSubscription: (id: string) => void;
   startSubscriptionAuth: (id: string) => Promise<DeviceAuthStartResponse | null>;
   completeSubscriptionAuth: (
@@ -384,7 +411,7 @@ type Actions = {
   runChecks: () => void;
   restoreProxy: () => void;
   retakeProxy: () => void;
-  resolveConflict: (c: "keep-user" | "retake" | "restore-backup") => void;
+  resolveConflict: (c: ConflictAction) => void;
   setWindow: (w: Data["windowState"]) => void;
   setMaximized: (v: boolean) => void;
   setPalette: (v: boolean) => void;
@@ -407,7 +434,7 @@ type Actions = {
   setNetworkTab: (t: NetworkTab) => void;
   setFocusProvider: (id: string | null) => void;
   setFocusCapabilityAgent: (sourceId: string | null) => void;
-  scanCapabilities: () => Promise<void>;
+  scanCapabilities: (opts?: { silent?: boolean }) => Promise<void>;
   toggleSkillEnabled: (skillId: string, enabled: boolean) => Promise<void>;
   toggleToolEnabled: (toolId: string, enabled: boolean) => Promise<void>;
   toggleMcpServerEnabled: (serverId: string, enabled: boolean) => Promise<void>;
@@ -506,6 +533,14 @@ function initialData(): Data {
     events: [],
     settings: settingsFromCanonical(null),
     runtime: null,
+    daemonHealth: null,
+    appBuildInfo: getStaticAppBuildInfo(),
+    daemonCompatibility: evaluateDaemonCompatibility({
+      app: getStaticAppBuildInfo(),
+      health: null,
+      runtime: null,
+      controlOrigin: controlOrigin(),
+    }),
     launchSessions: [],
     ingress: [],
     checks: { running: false, items: [] },
@@ -749,7 +784,10 @@ export const useQio = create<Store>()(
         if (patch.name === undefined) return;
         api
           .patchApplication(id, { name: patch.name })
-          .then(() => refreshDiscovery())
+          .then(async () => {
+            await refreshDiscovery();
+            get().toast({ tone: "ok", title: "已保存 Agent" });
+          })
           .catch((e: unknown) => toastApiError(get, e));
       },
       removeAgent: (id) => {
@@ -847,19 +885,46 @@ export const useQio = create<Store>()(
           .catch((e: unknown) => toastApiError(get, e));
       },
 
-      /* ---------------- 接管 / 系统代理（API-backed） ---------------- */
+      refreshAgentDiscovery: async () => {
+        if (demoImpl()) return true;
+        const [discOk, unknownOk] = await Promise.all([
+          refreshDiscovery(),
+          refreshUnknown(),
+          get().scanCapabilities({ silent: true }),
+        ]);
+        const st = get();
+        if (!discOk) {
+          const cap = st.apiCapabilities["discovery"];
+          st.toast({
+            tone: "err",
+            title:
+              cap === "not_implemented"
+                ? "Daemon 尚未支持 /api/discovery (501)"
+                : "Agent 发现刷新失败",
+            detail:
+              cap === "not_implemented"
+                ? "当前连接的可能是旧版 Daemon，请前往设置页检查版本一致性"
+                : "请确认 Daemon 正在运行且 Control API 可达",
+          });
+          return false;
+        }
+        st.toast({
+          tone: unknownOk ? "ok" : "warn",
+          title: "已刷新发现结果",
+          detail: `当前 ${st.agents.length} 个 Agent · ${st.unknown.filter((u) => !u.ignored).length} 个未归因进程`,
+        });
+        return true;
+      },
 
       setTakeover: (on) => {
         const demo = demoImpl();
         if (demo) return demo.setTakeover(on);
-        const s = get();
         if (on) {
-          set({ gateway: { ...s.gateway, status: "starting", step: "备份系统代理并接管…" } });
           api
             .takeover(false)
             .then(async () => {
-              await refreshStatus();
-              await refreshEvents();
+              await api.patchIngress("system_proxy", true).catch(() => undefined);
+              await Promise.all([refreshStatus(), refreshIngress(), refreshEvents()]);
               const g = get();
               get().toast({
                 tone: "ok",
@@ -868,26 +933,27 @@ export const useQio = create<Store>()(
               });
             })
             .catch((e: unknown) => {
-              set({ gateway: { status: "stopped", startedAt: 0 } });
+              void refreshStatus();
               toastApiError(get, e);
             });
         } else {
-          set({ gateway: { ...s.gateway, status: "starting", step: "恢复原始系统代理…" } });
           api
             .proxyRestore()
             .then(async (r) => {
-              await refreshStatus();
-              await refreshEvents();
+              if (r.restored) {
+                await api.patchIngress("system_proxy", false).catch(() => undefined);
+              }
+              await Promise.all([refreshStatus(), refreshIngress(), refreshEvents()]);
               get().toast({
-                tone: "ok",
-                title: "已停止接管",
+                tone: r.restored ? "ok" : "warn",
+                title: r.restored ? "已停止接管" : "停止接管未完全恢复系统代理",
                 detail: r.restored
                   ? "系统代理已恢复为原始配置"
-                  : "已停止接管；恢复结果见网络诊断页",
+                  : "恢复结果见网络诊断页",
               });
             })
             .catch((e: unknown) => {
-              set({ gateway: { ...get().gateway, status: "unresponsive", step: "恢复失败，详见网络诊断" } });
+              void refreshStatus();
               toastApiError(get, e);
             });
         }
@@ -920,12 +986,11 @@ export const useQio = create<Store>()(
         const demo = demoImpl();
         if (demo) return demo.resolveConflict(c);
         api
-          .resolveConflict(c)
+          .resolveConflict(c, c === "restore_backup" ? true : undefined)
           .then(async () => {
-            await refreshStatus();
-            await refreshEvents();
+            await Promise.all([refreshStatus(), refreshIngress(), refreshEvents()]);
             const title =
-              c === "keep-user"
+              c === "keep_user"
                 ? "已保留你的新代理设置"
                 : c === "retake"
                   ? "已基于新设置重新接管"
@@ -1080,20 +1145,35 @@ export const useQio = create<Store>()(
             })
             .catch((e: unknown) => toastApiError(get, e));
         }
-        // deprecated 单端口写入 → 服务端口分项（PATCH /api/config；后端校验冲突，409 返回详情）。
+        // deprecated 单端口写入 → 服务端口分项（PATCH /api/config；后端校验冲突，409 restart_required 时配置已落盘）。
         if (port !== undefined && port !== s.settings.port) {
+          const cur = s.settings.ports;
           api
-            .patchPorts({ frontend: port })
+            .patchPorts({
+              frontend: port,
+              gateway: cur.gateway,
+              socks: cur.socks,
+              launchPool: cur.launchPool,
+              upstream: cur.upstream,
+            })
             .then(async () => {
-              await refreshSettings();
-              await refreshStatus();
+              await Promise.all([refreshSettings(), refreshStatus()]);
               get().toast({
                 tone: "ok",
                 title: `Frontend 端口已改为 ${port}`,
                 detail: "由服务端口配置管理；系统代理需重新接管后生效",
               });
             })
-            .catch((e: unknown) => {
+            .catch(async (e: unknown) => {
+              if (e instanceof ApiError && (e.status === 409 || e.code === "restart_required")) {
+                await Promise.all([refreshSettings(), refreshStatus()]);
+                get().toast({
+                  tone: "warn",
+                  title: "Frontend 端口配置已保存，需重启 Daemon 生效",
+                  detail: e.userMessage,
+                });
+                return;
+              }
               const msg = e instanceof ApiError ? e.userMessage : String(e);
               get().toast({
                 tone: "err",
@@ -1102,13 +1182,9 @@ export const useQio = create<Store>()(
               });
             });
         }
-        // deprecated 单选接入 → 多接入开关（system_proxy 开关；cli_wrapper 并存不强制）。
+        // 系统代理切换不得通过 updateSettings 隐式写 ingress（避免未接管触发 409）。
         if (accessMode !== undefined && accessMode !== s.settings.accessMode) {
-          api
-            .patchIngress("system_proxy", accessMode === "system")
-            .then(() => refreshIngress())
-            .then(() => refreshStatus())
-            .catch((e: unknown) => toastApiError(get, e));
+          get().setTakeover(accessMode === "system");
         }
       },
       setIngressMode: (mode, enabled) => {
@@ -1117,23 +1193,44 @@ export const useQio = create<Store>()(
           get().toast({ tone: "info", title: "Network Extension 本轮仅只读展示" });
           return;
         }
+        if (mode === "system_proxy") {
+          get().setTakeover(enabled);
+          return;
+        }
         api
           .patchIngress(mode, enabled)
           .then(async () => {
             await refreshIngress();
-            if (mode === "system_proxy") await refreshStatus();
           })
           .catch((e: unknown) => toastApiError(get, e));
       },
       setPorts: (p) => {
+        const cur = get().settings.ports;
         api
-          .patchPorts(p)
-          .then(async () => {
-            await refreshSettings();
-            await refreshStatus();
-            get().toast({ tone: "ok", title: "服务端口配置已更新", detail: "涉及监听变更时后端会要求重启服务" });
+          .patchPorts({
+            frontend: cur.frontend,
+            gateway: cur.gateway,
+            socks: cur.socks,
+            launchPool: cur.launchPool,
+            upstream: cur.upstream,
+            ...p,
           })
-          .catch((e: unknown) => toastApiError(get, e));
+          .then(async () => {
+            await Promise.all([refreshSettings(), refreshStatus()]);
+            get().toast({ tone: "ok", title: "服务端口配置已更新" });
+          })
+          .catch(async (e: unknown) => {
+            if (e instanceof ApiError && (e.status === 409 || e.code === "restart_required")) {
+              await Promise.all([refreshSettings(), refreshStatus()]);
+              get().toast({
+                tone: "warn",
+                title: "服务端口配置已保存，需重启 Daemon 生效",
+                detail: e.userMessage,
+              });
+              return;
+            }
+            toastApiError(get, e);
+          });
       },
       setAgentBabelTele: (agentKey, mode) => {
         const demo = demoImpl();
@@ -1453,6 +1550,18 @@ export const useQio = create<Store>()(
           get().toast({ tone: "ok", title: enabled ? "已启用订阅账号" : "已禁用订阅账号" });
         } catch (e: unknown) {
           toastApiError(get, e);
+        }
+      },
+      patchSubscription: async (id, patch) => {
+        if (demoImpl()) return false;
+        try {
+          await api.patchSubscription(id, patch);
+          await Promise.all([refreshSubscriptions(), refreshModels(), refreshRouting()]);
+          get().toast({ tone: "ok", title: "订阅账号配置已更新" });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
         }
       },
       discoverSubscriptionModels: async (id) => {
@@ -1788,7 +1897,7 @@ export const useQio = create<Store>()(
           })
           .catch((e: unknown) => toastApiError(get, e));
       },
-      scanCapabilities: async () => {
+      scanCapabilities: async (opts) => {
         set({ capabilitiesScanning: true });
         try {
           await Promise.allSettled([refreshDiscovery(), refreshPlugins()]);
@@ -1798,17 +1907,19 @@ export const useQio = create<Store>()(
             capabilities: res.snapshot,
             capabilitiesSource: res.dataSource,
           });
-          const detected = res.snapshot.sources.filter((src) => src.id !== "qioqio" && src.detected);
-          get().toast({
-            tone: res.dataSource === "daemon" ? "ok" : "warn",
-            title:
-              res.dataSource === "daemon"
-                ? `能力扫描完成：发现 ${detected.length} 个外部 Agent`
-                : "能力扫描使用本地 Mock 回退（Daemon 暂未提供扫描端点）",
-            detail: `${res.snapshot.skills.length} Skills · ${res.snapshot.mcpServers.length} MCP · ${res.snapshot.conflicts.length} 冲突`,
-          });
+          if (!opts?.silent) {
+            const detected = res.snapshot.sources.filter((src) => src.id !== "qioqio" && src.detected);
+            get().toast({
+              tone: "ok",
+              title:
+                res.dataSource === "demo"
+                  ? `能力扫描完成（演示模式）：${detected.length} 个外部 Agent`
+                  : `能力扫描完成：发现 ${detected.length} 个外部 Agent`,
+              detail: `${res.snapshot.skills.length} Skills · ${res.snapshot.mcpServers.length} MCP · ${res.snapshot.conflicts.length} 冲突`,
+            });
+          }
         } catch (e: unknown) {
-          toastApiError(get, e);
+          if (!opts?.silent) toastApiError(get, e);
         } finally {
           set({ capabilitiesScanning: false });
         }
@@ -1903,6 +2014,10 @@ export const useQio = create<Store>()(
       },
       resolveCapabilityConflict: async (conflictKey, strategy, canonicalSkillId, note) => {
         const cur = get().capabilities;
+        const group = cur.conflicts.find((c) => c.conflictKey === conflictKey);
+        const resolvedVariantHashes = group
+          ? Object.fromEntries(group.variants.map((v) => [v.skillId, v.contentHash]))
+          : undefined;
         const nextRes = [
           ...cur.governance.resolutions.filter((r) => r.conflictKey !== conflictKey),
           {
@@ -1911,6 +2026,8 @@ export const useQio = create<Store>()(
             canonicalSkillId,
             note,
             resolvedAt: Date.now(),
+            resolvedVariantHashes,
+            stale: false,
           },
         ];
         const nextGov: CapabilityGovernanceState = {
@@ -2091,18 +2208,10 @@ export const useQio = create<Store>()(
 
       finishOnboarding: () => {
         set({ onboarded: true, onboardingOpen: false });
-        if (demoImpl()) return;
-        const g = get();
-        if (g.gateway.status !== "running") {
-          api
-            .takeover(false)
-            .then(() => refreshStatus())
-            .catch((e: unknown) => toastApiError(get, e));
-        }
       },
       retryConnection: () => {
         set({ connection: "connecting" });
-        void refreshAll();
+        reconnectRuntime();
       },
     }),
     {

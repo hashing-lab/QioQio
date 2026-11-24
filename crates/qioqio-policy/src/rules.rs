@@ -474,10 +474,14 @@ pub fn strategy_to_action(strategy: &Strategy) -> Result<RuleAction, PolicyError
     }
 }
 
-/// 动作校验：route 必须携带 model。
+/// 动作校验：普通直连 route 必须携带 model；`group:<id>` / `intent:auto` 可由候选池动态选型。
 pub fn validate_action(action: &RuleAction) -> Result<(), PolicyError> {
     match action {
-        RuleAction::Route { model, .. } if model.is_empty() => Err(PolicyError::RouteNeedsModel),
+        RuleAction::Route {
+            model, provider, ..
+        } if model.is_empty() && !provider.starts_with("group:") && provider != "intent:auto" => {
+            Err(PolicyError::RouteNeedsModel)
+        }
         _ => Ok(()),
     }
 }

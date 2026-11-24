@@ -203,8 +203,7 @@
 }
 @keyframes qio-view-in {
   from {
-    opacity: 0;
-    transform: translate3d(0, 6px, 0);
+    transform: translate3d(0, 4px, 0);
   }
   to {
     opacity: 1;

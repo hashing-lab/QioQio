@@ -96,6 +96,8 @@ export function agentFromCanonical(a: CanonicalAgent): Agent {
     activeProfileId: a.activeProfileId,
     configSource: a.configSource,
     configHealth: a.configHealth,
+    executableExists: a.executableExists,
+    installState: a.installState,
     accessNote: a.accessNote,
     instances: a.instances,
     observedEndpoints: a.observedEndpoints,
@@ -281,16 +283,21 @@ export function hostEntriesToBypass(entries: HostEntry[], previous: BypassSnapsh
   const endpointEntries = entries.filter((e) => !e.id.startsWith(GLOBAL_BYPASS_PREFIX));
   const endpoints: BypassRule[] = endpointEntries.map((e) => {
     const prev = previous.endpoints.find((p) => p.id === e.id);
-    return (
-      prev ?? {
-        id: e.id,
-        scope: "endpoint" as const,
-        host: e.host,
-        policy: "bypass" as const,
-        enabled: e.enabled,
-        reason: e.note,
-      }
-    );
+    return prev
+      ? {
+          ...prev,
+          host: e.host,
+          enabled: e.enabled,
+          reason: e.note ?? prev.reason,
+        }
+      : {
+          id: e.id,
+          scope: "endpoint" as const,
+          host: e.host,
+          policy: "bypass" as const,
+          enabled: e.enabled,
+          reason: e.note,
+        };
   });
   return {
     global: [...new Set([...globals, ...previous.global.filter((h) => seenGlobal.has(h))])],

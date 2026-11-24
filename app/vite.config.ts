@@ -1,14 +1,50 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { execSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath, URL } from "node:url";
 
 // Tauri 前端：固定端口与 tauri.conf.json 的 devUrl 对齐
 const host = process.env.TAURI_DEV_HOST;
 
+function readAppBuildMeta() {
+  let version = "0.1.0";
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")) as {
+      version?: string;
+    };
+    if (pkg.version) version = pkg.version;
+  } catch {
+    /* ignore */
+  }
+  let gitSha = "unknown";
+  try {
+    gitSha = execSync("git rev-parse --short=12 HEAD", {
+      cwd: fileURLToPath(new URL("..", import.meta.url)),
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+      .toString("utf8")
+      .trim() || "unknown";
+  } catch {
+    /* ignore */
+  }
+  const profile = process.env.TAURI_ENV_DEBUG ? "debug" : "release";
+  const buildId = `${version}+${gitSha}.${profile}`;
+  return { version, gitSha, buildId, expectedApiRevision: 12 };
+}
+
+const buildMeta = readAppBuildMeta();
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
+  define: {
+    __APP_VERSION__: JSON.stringify(buildMeta.version),
+    __APP_GIT_SHA__: JSON.stringify(buildMeta.gitSha),
+    __APP_BUILD_ID__: JSON.stringify(buildMeta.buildId),
+    __EXPECTED_API_REVISION__: JSON.stringify(buildMeta.expectedApiRevision),
+  },
 
   // vite 会自动清屏，开发时想同时看 Rust 输出就关掉
   clearScreen: false,

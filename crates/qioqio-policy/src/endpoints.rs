@@ -530,6 +530,174 @@ impl EndpointRegistry {
             .map(|endpoint| endpoint.to_contract(&builtin_ids))
             .collect()
     }
+
+    /// 导出可持久化的 `EndpointDocument`。
+    pub fn to_document(&self) -> EndpointDocument {
+        EndpointDocument {
+            version: 1,
+            endpoints: Some(self.endpoints.clone()),
+        }
+    }
+
+    /// 将 contract `EndpointConfig` 转为内部校验通过的 `EndpointRule`。
+    pub fn rule_from_contract(
+        cfg: &qioqio_contract::EndpointConfig,
+    ) -> Result<EndpointRule, PolicyError> {
+        let id = cfg.id.trim().to_string();
+        if id.is_empty() {
+            return Err(PolicyError::InvalidDocument(
+                "endpoint id cannot be empty".into(),
+            ));
+        }
+        let adapter = cfg.adapter.trim().to_string();
+        let protocols: Vec<String> = if cfg.protocols.is_empty() {
+            default_protocols()
+        } else {
+            cfg.protocols
+                .iter()
+                .filter_map(|p| serde_json::to_value(p).ok()?.as_str().map(str::to_string))
+                .collect()
+        };
+        let routes: Vec<EndpointRouteDef> = cfg
+            .routes
+            .iter()
+            .map(|r| EndpointRouteDef {
+                path: r.path.clone(),
+                methods: if r.methods.is_empty() {
+                    default_methods()
+                } else {
+                    r.methods.clone()
+                },
+                protocols: if r.protocols.is_empty() {
+                    protocols.clone()
+                } else {
+                    r.protocols
+                        .iter()
+                        .filter_map(|p| serde_json::to_value(p).ok()?.as_str().map(str::to_string))
+                        .collect()
+                },
+                enabled: true,
+            })
+            .collect();
+        let rule = EndpointRule {
+            id,
+            provider: cfg
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("custom")
+                .to_string(),
+            hosts: cfg.hosts.clone(),
+            ports: if cfg.ports.is_empty() {
+                default_ports()
+            } else {
+                cfg.ports.clone()
+            },
+            protocols,
+            adapter,
+            routes,
+            enabled: cfg.enabled,
+        };
+        rule.validate()?;
+        Ok(rule)
+    }
+
+    /// 整表替换（`PUT /api/endpoints`）。
+    pub fn replace_from_contract(
+        &mut self,
+        items: &[qioqio_contract::EndpointConfig],
+    ) -> Result<(), PolicyError> {
+        let mut next = Vec::with_capacity(items.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for item in items {
+            let rule = Self::rule_from_contract(item)?;
+            if !seen.insert(rule.id.clone()) {
+                return Err(PolicyError::InvalidDocument(format!(
+                    "duplicate endpoint id '{}'",
+                    rule.id
+                )));
+            }
+            next.push(rule);
+        }
+        self.endpoints = next;
+        Ok(())
+    }
+
+    /// 新增或更新自定义 Endpoint，返回 canonical 视图。
+    pub fn upsert_from_contract(
+        &mut self,
+        cfg: &qioqio_contract::EndpointConfig,
+    ) -> Result<qioqio_contract::EndpointConfig, PolicyError> {
+        let rule = Self::rule_from_contract(cfg)?;
+        let builtin_ids = self.builtin_ids();
+        if let Some(pos) = self.endpoints.iter().position(|e| e.id == rule.id) {
+            self.endpoints[pos] = rule.clone();
+        } else {
+            self.endpoints.push(rule.clone());
+        }
+        Ok(rule.to_contract(&builtin_ids))
+    }
+
+    /// 局部分补丁更新 Endpoint（内置 Endpoint 仅允许修改 enabled / hosts / ports / routes；adapter 受保护或校验）。
+    pub fn patch_from_value(
+        &mut self,
+        id: &str,
+        patch: &Value,
+    ) -> Result<Option<qioqio_contract::EndpointConfig>, PolicyError> {
+        let builtin_ids = self.builtin_ids();
+        let Some(pos) = self.endpoints.iter().position(|e| e.id == id) else {
+            return Ok(None);
+        };
+        let mut updated = self.endpoints[pos].clone();
+        let mut merged_contract = updated.to_contract(&builtin_ids);
+        if let Some(en) = patch.get("enabled").and_then(Value::as_bool) {
+            merged_contract.enabled = en;
+        }
+        if let Some(p) = patch.get("provider").and_then(Value::as_str) {
+            merged_contract.provider = (!p.trim().is_empty()).then(|| p.trim().to_string());
+        }
+        if let Some(h) = patch.get("hosts")
+            && let Ok(hosts) = serde_json::from_value::<Vec<String>>(h.clone())
+        {
+            merged_contract.hosts = hosts;
+        }
+        if let Some(ports_val) = patch.get("ports")
+            && let Ok(ports) = serde_json::from_value::<Vec<u16>>(ports_val.clone())
+        {
+            merged_contract.ports = ports;
+        }
+        if let Some(a) = patch.get("adapter").and_then(Value::as_str) {
+            merged_contract.adapter = a.to_string();
+        }
+        if let Some(r) = patch.get("routes")
+            && let Ok(routes) =
+                serde_json::from_value::<Vec<qioqio_contract::EndpointRoute>>(r.clone())
+        {
+            merged_contract.routes = routes;
+        }
+        if let Some(p) = patch.get("protocols")
+            && let Ok(protocols) =
+                serde_json::from_value::<Vec<qioqio_contract::EndpointProtocol>>(p.clone())
+        {
+            merged_contract.protocols = protocols;
+        }
+        updated = Self::rule_from_contract(&merged_contract)?;
+        self.endpoints[pos] = updated.clone();
+        Ok(Some(updated.to_contract(&builtin_ids)))
+    }
+
+    /// 删除自定义 Endpoint；内置 Endpoint 禁止删除。
+    pub fn delete_custom(&mut self, id: &str) -> Result<bool, PolicyError> {
+        if self.builtin_ids().contains(&id) {
+            return Err(PolicyError::InvalidDocument(format!(
+                "builtin endpoint '{id}' cannot be deleted (disable it instead)"
+            )));
+        }
+        let before = self.endpoints.len();
+        self.endpoints.retain(|e| e.id != id);
+        Ok(self.endpoints.len() != before)
+    }
 }
 
 #[cfg(test)]

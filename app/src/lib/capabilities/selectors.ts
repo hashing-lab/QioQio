@@ -13,6 +13,7 @@ import type {
 export function defaultGovernanceState(): CapabilityGovernanceState {
   return {
     version: 1,
+    revision: 0,
     skillEnabled: {},
     toolEnabled: {},
     mcpServerEnabled: {},
@@ -59,6 +60,9 @@ export function effectiveMcpState(
   if (!governance.policies.global.mcpEnabled) {
     return { enabled: false, reason: "全局 MCP 策略已禁用" };
   }
+  if (!governance.policies.global.externalDiscoveryEnabled && server.source !== "qioqio") {
+    return { enabled: false, reason: "已关闭外部 Agent MCP 复用" };
+  }
   const serverPolicy = governance.policies.mcpServers.find((p) => p.serverId === server.id);
   if (serverPolicy?.mode === "deny") {
     return { enabled: false, reason: "MCP Server 策略设为 Deny" };
@@ -66,6 +70,9 @@ export function effectiveMcpState(
   const explicit = governance.mcpServerEnabled[server.id];
   if (explicit === false) {
     return { enabled: false, reason: "Server 级开关已禁用" };
+  }
+  if (governance.policies.global.defaultMcpPolicy === "deny" && !serverPolicy?.mode && explicit !== true) {
+    return { enabled: false, reason: "全局默认 MCP 策略为 Deny" };
   }
   if (explicit === undefined && !server.configEnabled) {
     return { enabled: false, reason: "原始配置已禁用" };
@@ -82,12 +89,16 @@ export function effectiveToolState(
   if (!governance.policies.global.toolsEnabled) {
     return { enabled: false, reason: "全局 Tools 策略已禁用" };
   }
+  if (!governance.policies.global.externalDiscoveryEnabled && tool.source !== "qioqio") {
+    return { enabled: false, reason: "已关闭外部 Agent 能力复用" };
+  }
   if (tool.parentPluginId) {
     const plugin = plugins.find((p) => p.manifest.pluginId === tool.parentPluginId);
     if (plugin && plugin.state !== "enabled") {
       return { enabled: false, reason: `所属插件「${plugin.manifest.name}」未启用` };
     }
   }
+  let hasExplicitMcpToolPol = false;
   if (tool.parentMcpId) {
     const server = mcpServers.find((s) => s.id === tool.parentMcpId);
     if (server) {
@@ -97,6 +108,7 @@ export function effectiveToolState(
       }
     }
     const mcpToolPol = governance.policies.mcpTools.find((p) => p.toolId === tool.id);
+    if (mcpToolPol) hasExplicitMcpToolPol = true;
     if (mcpToolPol?.mode === "deny") {
       return { enabled: false, reason: "单个 MCP Tool 策略设为 Deny" };
     }
@@ -107,7 +119,40 @@ export function effectiveToolState(
   if (governance.toolEnabled[tool.id] === false) {
     return { enabled: false, reason: "工具已手动禁用" };
   }
+  if (
+    governance.policies.global.defaultToolPolicy === "deny" &&
+    !hasExplicitMcpToolPol &&
+    governance.toolEnabled[tool.id] !== true &&
+    governance.mcpToolEnabled[tool.id] !== true
+  ) {
+    return { enabled: false, reason: "全局默认 Tool 策略为 Deny" };
+  }
   return { enabled: true };
+}
+
+export function isResolutionValid(
+  res: ConflictResolutionRecord | undefined,
+  conflict: ConflictGroup,
+): boolean {
+  if (!res || res.stale) return false;
+  if (
+    res.strategy === "canonical" &&
+    (!res.canonicalSkillId || !conflict.variants.some((v) => v.skillId === res.canonicalSkillId))
+  ) {
+    return false;
+  }
+  const hashes = res.resolvedVariantHashes;
+  if (hashes && Object.keys(hashes).length > 0) {
+    if (Object.keys(hashes).length !== conflict.variants.length) {
+      return false;
+    }
+    for (const v of conflict.variants) {
+      if (hashes[v.skillId] !== v.contentHash) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 export function resolutionForConflict(
@@ -136,6 +181,9 @@ export function effectiveSkillState(
   if (!governance.policies.global.skillsEnabled) {
     return { enabled: false, canonicalStatus: "disabled", reason: "全局 Skills 策略已禁用" };
   }
+  if (!governance.policies.global.externalDiscoveryEnabled && skill.source !== "qioqio") {
+    return { enabled: false, canonicalStatus: "disabled", reason: "已关闭外部 Agent 能力复用" };
+  }
   if (governance.policies.global.defaultSkillPolicy === "deny" && governance.skillEnabled[skill.id] !== true) {
     return { enabled: false, canonicalStatus: "disabled", reason: "全局默认 Skill 策略为 Deny" };
   }
@@ -146,8 +194,12 @@ export function effectiveSkillState(
   const conflict = conflicts.find((c) => c.conflictKey === skill.normalizedName);
   if (conflict) {
     const res = resolutionForConflict(conflict.conflictKey, governance.resolutions);
-    if (!res) {
-      return { enabled: true, canonicalStatus: "conflict_unresolved", reason: "存在同名内容冲突" };
+    if (!res || !isResolutionValid(res, conflict)) {
+      return {
+        enabled: true,
+        canonicalStatus: "conflict_unresolved",
+        reason: res?.stale ? res.staleReason || "原裁决已失效，来源内容已变更" : "存在同名内容冲突",
+      };
     }
     if (res.strategy === "canonical") {
       if (res.canonicalSkillId === skill.id) {
@@ -174,8 +226,10 @@ export function effectiveSkillState(
 }
 
 export function unresolvedConflicts(snapshot: CapabilitySnapshot): ConflictGroup[] {
-  const resolvedKeys = new Set(snapshot.governance.resolutions.map((r) => r.conflictKey));
-  return snapshot.conflicts.filter((c) => !resolvedKeys.has(c.conflictKey));
+  return snapshot.conflicts.filter((c) => {
+    const res = resolutionForConflict(c.conflictKey, snapshot.governance.resolutions);
+    return !isResolutionValid(res, c);
+  });
 }
 
 export function summarizeCapabilities(snapshot: CapabilitySnapshot, plugins: PluginRecord[]) {

@@ -165,8 +165,8 @@ impl LaunchManager {
         req: LaunchRequest,
         deps: LaunchDeps,
     ) -> Result<LaunchSession, LaunchError> {
-        let executable = req.executable.trim().to_string();
-        if executable.is_empty() {
+        let raw_executable = req.executable.trim().to_string();
+        if raw_executable.is_empty() {
             return Err(LaunchError::BadRequest(
                 "executable cannot be empty".to_string(),
             ));
@@ -178,6 +178,36 @@ impl LaunchManager {
                 "launch cwd does not exist or is not a directory: {cwd}"
             )));
         }
+
+        let home_dir = req
+            .environment
+            .get("HOME")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(std::path::PathBuf::from)
+            });
+        let path_env = req
+            .environment
+            .get("PATH")
+            .cloned()
+            .or_else(|| std::env::var("PATH").ok());
+        let search_dirs = crate::agents::build_augmented_search_paths(
+            path_env.as_deref(),
+            home_dir.as_deref(),
+            true,
+        );
+        let shim_dir = std::env::var("QIOQIO_SHIM_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| home_dir.as_ref().map(|h| h.join(".local/share/qioqio/bin")));
+        let executable =
+            resolve_launch_executable(&raw_executable, &search_dirs, shim_dir.as_deref())?;
 
         let session_id = {
             let mut guard = self
@@ -234,10 +264,17 @@ impl LaunchManager {
         cmd.args(&req.args);
         if let Some(ref cwd) = req.cwd {
             cmd.current_dir(cwd);
+        } else if let Some(ref home) = home_dir
+            && home.is_dir()
+        {
+            cmd.current_dir(home);
         }
-        // 先应用用户显式环境覆盖，再写入代理环境变量（不篡改用户其余环境，且禁止修改原文件）。
+        // 先应用用户显式环境覆盖，再补充扩展 PATH 与代理环境变量（不篡改用户其余环境，且禁止修改原文件）。
         for (k, v) in &req.environment {
             cmd.env(k, v);
+        }
+        if let Ok(joined_path) = std::env::join_paths(&search_dirs) {
+            cmd.env("PATH", joined_path);
         }
         for key in [
             "HTTP_PROXY",
@@ -744,6 +781,54 @@ pub fn format_unix_rfc3339(epoch_secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+fn resolve_launch_executable(
+    raw_executable: &str,
+    search_dirs: &[std::path::PathBuf],
+    shim_dir: Option<&std::path::Path>,
+) -> Result<String, LaunchError> {
+    if !raw_executable.contains('/') {
+        if let Some(found) =
+            crate::agents::find_real_binary_in_dirs(&[raw_executable], search_dirs, shim_dir)
+        {
+            return Ok(found);
+        }
+        return Ok(raw_executable.to_string());
+    }
+    let path = std::path::Path::new(raw_executable);
+    if path.is_dir() {
+        let is_app = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+        if is_app {
+            let macos_dir = path.join("Contents/MacOS");
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                let preferred = macos_dir.join(stem);
+                if preferred.is_file() {
+                    return Ok(preferred.display().to_string());
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(&macos_dir) {
+                let mut files: Vec<std::path::PathBuf> = entries
+                    .filter_map(std::result::Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file())
+                    .collect();
+                files.sort();
+                if files.len() == 1 {
+                    return Ok(files[0].display().to_string());
+                }
+            }
+            return Err(LaunchError::BadRequest(format!(
+                "desktop bundle '{raw_executable}' has no unambiguous CLI binary in Contents/MacOS"
+            )));
+        }
+        return Err(LaunchError::BadRequest(format!(
+            "executable path '{raw_executable}' is a directory (config-only agent cannot be launched without an executable binary)"
+        )));
+    }
+    Ok(raw_executable.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,5 +868,46 @@ mod tests {
         let parsed = parse_ps_ppid_map("  100   1\n  101 100\n  102 100\n  103 101\n  999 888\n");
         let kids = collect_descendants_bfs(100, &parsed);
         assert_eq!(kids, vec![101, 102, 103]);
+    }
+
+    #[test]
+    fn resolve_launch_executable_rejects_config_only_dir_and_resolves_augmented_bin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("qioqio-launch-res-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cfg_dir = tmp.join(".codex");
+        let bin_dir = tmp.join(".local/bin");
+        let app_macos = tmp.join("Applications/Demo.app/Contents/MacOS");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&app_macos).unwrap();
+
+        let fake_cli = bin_dir.join("codex");
+        std::fs::write(&fake_cli, "#!/bin/sh\necho codex\n").unwrap();
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_app_bin = app_macos.join("Demo");
+        std::fs::write(&fake_app_bin, "#!/bin/sh\necho demo\n").unwrap();
+        std::fs::set_permissions(&fake_app_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = resolve_launch_executable(&cfg_dir.display().to_string(), &[], None)
+            .expect_err("config dir must be rejected");
+        assert!(
+            matches!(err, LaunchError::BadRequest(ref msg) if msg.contains("config-only")),
+            "expected BadRequest with config-only detail, got {err:?}"
+        );
+
+        let resolved_cli = resolve_launch_executable("codex", &[bin_dir], None).unwrap();
+        assert_eq!(resolved_cli, fake_cli.display().to_string());
+
+        let resolved_app = resolve_launch_executable(
+            &tmp.join("Applications/Demo.app").display().to_string(),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved_app, fake_app_bin.display().to_string());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

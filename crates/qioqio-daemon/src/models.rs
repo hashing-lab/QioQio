@@ -85,6 +85,40 @@ impl ModelCatalogStore {
             .collect()
     }
 
+    /// 按 ID 查询单个 Model 条目。
+    #[must_use]
+    pub fn get_model(&self, model_id: &str) -> Option<Model> {
+        self.catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(model_id)
+            .cloned()
+    }
+
+    /// 基于持久化 `models.json` 选择策略解析逻辑模型与来源。
+    #[must_use]
+    pub fn choose_selection(
+        &self,
+        endpoint_id: &str,
+        application_key: &str,
+        session_id: &str,
+    ) -> (String, String) {
+        let mut selection = self
+            .selection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let chosen = selection.choose(&qioqio_policy::ChooseInput {
+            endpoint_id,
+            application_key,
+            session_id,
+            manual: None,
+        });
+        (
+            chosen.model,
+            qioqio_gateway::llm::selection_source_word(chosen.source),
+        )
+    }
+
     /// 整表替换（`PATCH /api/models/catalog`）。
     ///
     /// # Errors

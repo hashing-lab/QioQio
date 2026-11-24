@@ -525,9 +525,9 @@ function retakeProxy() {
   useQio.getState().toast({ tone: "ok", title: "已重新接管系统代理" });
 }
 
-function resolveConflict(c: "keep-user" | "retake" | "restore-backup") {
+function resolveConflict(c: "keep_user" | "retake" | "restore_backup") {
   const s = useQio.getState();
-  if (c === "keep-user") {
+  if (c === "keep_user") {
     useQio.setState({ proxy: { ...s.proxy, status: "inactive" }, scenario: "normal" });
     useQio.getState().toast({
       tone: "info",
@@ -571,7 +571,7 @@ function resolveConflict(c: "keep-user" | "retake" | "restore-backup") {
         at: Date.now(),
         level: "ok",
         kind: "repair",
-        title: `代理冲突已处理：${c === "keep-user" ? "保留新设置" : c === "retake" ? "基于新设置重新接管" : "恢复旧备份"}`,
+        title: `代理冲突已处理：${c === "keep_user" ? "保留新设置" : c === "retake" ? "基于新设置重新接管" : "恢复旧备份"}`,
       },
       ...useQio.getState().events,
     ],

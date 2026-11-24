@@ -99,11 +99,14 @@ export function Onboarding() {
   }, []);
   const runTest = React.useCallback(() => {
     setTest({ status: "running" });
+    const hasConfiguredProvider =
+      provider.status === "ok" ||
+      s.providers.some((p) => p.enabled && (p.local || p.keyStored));
     api
-      .gatewayTestRequest()
+      .gatewayTestRequest({ dryRun: !hasConfiguredProvider })
       .then((r) => setTest({ status: "ok", data: r }))
       .catch((e) => setTest({ status: "error", error: msg(e) }));
-  }, []);
+  }, [provider.status, s.providers]);
 
   // 进入相应步骤时自动执行真实检查（失败显示错误与重试，不用定时器伪造进度）。
   React.useEffect(() => {
@@ -254,7 +257,7 @@ export function Onboarding() {
       }
     >
       <Dialog.Portal container={windowRef}>
-        <Dialog.Backdrop className="absolute inset-0 z-[90] bg-black/25 backdrop-blur-[2px] transition-opacity duration-150 data-ending-style:opacity-0 data-starting-style:opacity-0 dark:bg-black/50" />
+        <Dialog.Backdrop className="absolute inset-0 z-[90] bg-black/25 backdrop-blur-[2px] dark:bg-black/50" />
         <Dialog.Popup className="shadow-pop absolute top-1/2 left-1/2 z-[91] flex h-[min(540px,calc(100%-40px))] w-[min(760px,calc(100%-32px))] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-[14px] bg-raised outline-none">
           <aside className="hidden w-[220px] shrink-0 flex-col border-r border-line bg-side p-5 sm:flex">
             <div className="mb-5 flex items-center gap-2">
@@ -580,7 +583,7 @@ export function Onboarding() {
                 </Button>
               ) : (
                 <Button size="md" variant="primary" onClick={finish}>
-                  启用接管
+                  完成引导
                 </Button>
               )}
             </div>
