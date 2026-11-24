@@ -93,12 +93,18 @@ if command -v spctl >/dev/null 2>&1; then
 fi
 
 # --- 6) 基本身份信息 ---
+APP_NAME_DIR="$(basename "$APP")"
+[[ "$APP_NAME_DIR" == "QioQio.app" ]] || { echo "FAIL: bundle directory must be QioQio.app, got $APP_NAME_DIR" >&2; FAIL=1; }
 PLIST="$APP/Contents/Info.plist"
 if [[ -f "$PLIST" ]]; then
   ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST" 2>/dev/null || echo '?')"
+  BUNDLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$PLIST" 2>/dev/null || echo '?')"
+  DISPLAY_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$PLIST" 2>/dev/null || echo '?')"
   VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST" 2>/dev/null || echo '?')"
-  echo "-- identity: bundleId=$ID version=$VER"
+  echo "-- identity: bundleId=$ID name=$BUNDLE_NAME displayName=$DISPLAY_NAME version=$VER"
   [[ "$ID" == "com.qioqio.desktop" ]] || { echo "FAIL: unexpected bundle id $ID" >&2; FAIL=1; }
+  [[ "$BUNDLE_NAME" == "QioQio" ]] || { echo "FAIL: CFBundleName must be QioQio, got $BUNDLE_NAME" >&2; FAIL=1; }
+  [[ "$DISPLAY_NAME" == "QioQio" ]] || { echo "FAIL: CFBundleDisplayName must be QioQio, got $DISPLAY_NAME" >&2; FAIL=1; }
 fi
 
 if [[ "$FAIL" -ne 0 ]]; then

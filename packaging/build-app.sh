@@ -66,6 +66,15 @@ pnpm -C "$ROOT/app" build
 # 默认只产 .app（--bundles app）：DMG 步骤走 Finder AppleScript，无人值守
 # 下曾实测超时失败（stage-8 报告 §D）；需要 DMG 时显式
 # QIOQIO_TAURI_BUNDLES="app dmg" 重跑。
+PROFILE_DIR=release
+[[ "$DEBUG" -eq 1 ]] && PROFILE_DIR=debug
+# 清理大小写不敏感 APFS 上遗留的小写 qioqio.app，确保严格产出 QioQio.app
+for bdir in \
+  "$ROOT/app/src-tauri/target/$TARGET/$PROFILE_DIR/bundle/macos" \
+  "$ROOT/target/$TARGET/$PROFILE_DIR/bundle/macos" \
+  "$ROOT/target/$PROFILE_DIR/bundle/macos"; do
+  [[ -d "$bdir" ]] && rm -rf "$bdir"/*.app
+done
 BUILD_ARGS=(--target "$TARGET" --bundles "${QIOQIO_TAURI_BUNDLES:-app}")
 [[ "$DEBUG" -eq 1 ]] && BUILD_ARGS+=(--debug)
 if [[ -n "$IDENTITY" ]]; then
@@ -78,8 +87,6 @@ fi
 # 3) 收集产物 + 明确标注
 # Tauri 是 workspace 成员：bundle 落在 workspace 根 target/（stage-8 清单 §2.4
 # 实录），不在 app/src-tauri/target/；两处都探测以兼容独立/成员两种布局。
-PROFILE_DIR=release
-[[ "$DEBUG" -eq 1 ]] && PROFILE_DIR=debug
 SRC_BUNDLE="$ROOT/app/src-tauri/target/$TARGET/$PROFILE_DIR/bundle/macos"
 [[ -d "$SRC_BUNDLE" ]] || SRC_BUNDLE="$ROOT/target/$TARGET/$PROFILE_DIR/bundle/macos"
 [[ -d "$SRC_BUNDLE" ]] || SRC_BUNDLE="$ROOT/target/$PROFILE_DIR/bundle/macos"
