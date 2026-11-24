@@ -6,7 +6,12 @@ import { SETTINGS_META, type SettingMetaEntry } from "@/core/settingsMeta";
 import { useQio } from "@/store/useQio";
 import { refreshRequests } from "@/store/serverSync";
 import { api } from "@/lib/api/client";
-import { setTrayVisibleFromHost } from "@/lib/api/bridge";
+import {
+  awaitDaemonReconnect,
+  hasTauriRuntime,
+  restartDaemonFromHost,
+  setTrayVisibleFromHost,
+} from "@/lib/api/bridge";
 import { bytes } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Chip, Segmented, Select, Switch } from "@/components/ui/controls";
@@ -69,6 +74,48 @@ export function Settings() {
   const offline = s.connection !== "open";
   const [experimentalOpen, setExperimentalOpen] = React.useState(false);
   const [restartDirtyLabels, setRestartDirtyLabels] = React.useState<string[]>([]);
+  const [restartingDaemon, setRestartingDaemon] = React.useState(false);
+  const canRestartFromHost = hasTauriRuntime();
+
+  const handleRestartDaemon = async () => {
+    if (restartingDaemon) return;
+    setRestartingDaemon(true);
+    try {
+      const res = await restartDaemonFromHost();
+      if (!res.ok) {
+        s.toast({
+          tone: "err",
+          title: "重启 Daemon 失败",
+          detail: res.detail,
+        });
+        return;
+      }
+      const ready = await awaitDaemonReconnect(() => api.health());
+      s.retryConnection();
+      if (ready) {
+        setRestartDirtyLabels([]);
+        s.toast({
+          tone: "ok",
+          title: "qioqio-daemon 已重启并重新连接",
+          detail: res.detail,
+        });
+      } else {
+        s.toast({
+          tone: "warn",
+          title: "已发送重启指令",
+          detail: "Daemon 仍在启动中，请稍候或点击「重新检测」",
+        });
+      }
+    } catch (e) {
+      s.toast({
+        tone: "err",
+        title: "重启 Daemon 异常",
+        detail: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setRestartingDaemon(false);
+    }
+  };
 
   const applySetting = (key: keyof typeof SETTINGS_META, patch: Partial<typeof st>) => {
     const meta = SETTINGS_META[key];
@@ -142,9 +189,22 @@ export function Settings() {
                 <div className="text-[11px] text-fg-2">{restartDirtyLabels.join("、")}</div>
               </div>
             </div>
-            <Button size="xs" variant="ghost" onClick={() => setRestartDirtyLabels([])}>
-              知道了
-            </Button>
+            <div className="flex items-center gap-1.5">
+              {canRestartFromHost && (
+                <Button
+                  size="xs"
+                  variant="tinted"
+                  disabled={restartingDaemon}
+                  onClick={() => void handleRestartDaemon()}
+                >
+                  <RefreshCw className={`size-3 ${restartingDaemon ? "animate-spin" : ""}`} />{" "}
+                  {restartingDaemon ? "重启中..." : "立即重启 Daemon"}
+                </Button>
+              )}
+              <Button size="xs" variant="ghost" onClick={() => setRestartDirtyLabels([])}>
+                知道了
+              </Button>
+            </div>
           </div>
         )}
 
@@ -467,15 +527,28 @@ export function Settings() {
             </Button>
           </Item>
           <Item label="Daemon 服务状态" desc={`Control API 127.0.0.1:${st.ports.control}`}>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
               <StatusIndicator
                 tone={!offline ? "emerald" : "zinc"}
                 label={!offline ? "已连接" : "未连接"}
               />
               <Button
                 size="sm"
+                disabled={restartingDaemon || !canRestartFromHost}
+                title={
+                  canRestartFromHost
+                    ? "通过 macOS launchd 重启 qioqio-daemon"
+                    : "仅桌面应用支持通过 launchd 一键重启 Daemon"
+                }
+                onClick={() => void handleRestartDaemon()}
+              >
+                <RefreshCw className={`size-3 ${restartingDaemon ? "animate-spin" : ""}`} />{" "}
+                {restartingDaemon ? "重启中..." : "重启 Daemon"}
+              </Button>
+              <Button
+                size="sm"
                 variant="danger"
-                disabled={offline}
+                disabled={offline || restartingDaemon}
                 onClick={() => {
                   if (window.confirm("停止 qioqio-daemon 后台服务？停止前将自动恢复已接管的系统代理。")) {
                     void api

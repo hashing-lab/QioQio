@@ -52,6 +52,7 @@ pub enum CloseBehavior {
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const MENUBAR_WINDOW_LABEL: &str = "menubar";
 pub const TRAY_ID: &str = "qioqio-tray";
+pub const DAEMON_LAUNCHD_LABEL: &str = "com.qioqio.daemon";
 pub const MACOS_TRAFFIC_LIGHT_X: f64 = 18.0;
 pub const MACOS_TRAFFIC_LIGHT_Y: f64 = 20.0;
 pub const DEFAULT_WINDOW_WIDTH: f64 = 1040.0;
@@ -1132,6 +1133,156 @@ async fn emergency_restore_proxy_local(force: bool) -> Result<LocalEmergencyRest
         .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonRestartResult {
+    pub ok: bool,
+    pub method: String,
+    pub detail: String,
+}
+
+pub fn launchd_domain_target(uid: &str) -> String {
+    format!("gui/{}/{}", uid.trim(), DAEMON_LAUNCHD_LABEL)
+}
+
+#[cfg(target_os = "macos")]
+fn daemon_plist_path() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("LaunchAgents")
+                .join(format!("{DAEMON_LAUNCHD_LABEL}.plist"))
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn restart_daemon_blocking() -> DaemonRestartResult {
+    let uid_out = match std::process::Command::new("id").arg("-u").output() {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return DaemonRestartResult {
+                ok: false,
+                method: "uid_lookup_failed".to_string(),
+                detail: if err.is_empty() {
+                    "无法获取当前用户 UID".to_string()
+                } else {
+                    format!("无法获取当前用户 UID: {err}")
+                },
+            };
+        }
+        Err(e) => {
+            return DaemonRestartResult {
+                ok: false,
+                method: "uid_lookup_failed".to_string(),
+                detail: format!("执行 id -u 失败: {e}"),
+            };
+        }
+    };
+
+    let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_string();
+    if uid.is_empty() {
+        return DaemonRestartResult {
+            ok: false,
+            method: "uid_lookup_failed".to_string(),
+            detail: "id -u 返回空 UID".to_string(),
+        };
+    }
+
+    let domain = format!("gui/{uid}");
+    let target = launchd_domain_target(&uid);
+    let first = std::process::Command::new("launchctl")
+        .args(["kickstart", "-k", &target])
+        .output();
+
+    match first {
+        Ok(out) if out.status.success() => DaemonRestartResult {
+            ok: true,
+            method: "launchctl_kickstart".to_string(),
+            detail: format!("已通过 launchd 重启 Daemon ({target})"),
+        },
+        Ok(out) => {
+            let first_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if let Some(plist) = daemon_plist_path().filter(|p| p.is_file()) {
+                let bootstrap = std::process::Command::new("launchctl")
+                    .arg("bootstrap")
+                    .arg(&domain)
+                    .arg(&plist)
+                    .output();
+                let second = std::process::Command::new("launchctl")
+                    .args(["kickstart", "-k", &target])
+                    .output();
+                if let Ok(sec) = second
+                    && sec.status.success()
+                {
+                    return DaemonRestartResult {
+                        ok: true,
+                        method: "launchctl_bootstrap_kickstart".to_string(),
+                        detail: format!("已重新加载并启动 LaunchAgent ({target})"),
+                    };
+                }
+                let boot_err = bootstrap
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                    .unwrap_or_default();
+                let detail = [first_err, boot_err]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("；");
+                return DaemonRestartResult {
+                    ok: false,
+                    method: "launchctl_failed".to_string(),
+                    detail: if detail.is_empty() {
+                        format!("launchctl 重启 {target} 失败，请检查 LaunchAgent 状态")
+                    } else {
+                        format!("launchctl 重启失败：{detail}")
+                    },
+                };
+            }
+
+            DaemonRestartResult {
+                ok: false,
+                method: "launchctl_failed".to_string(),
+                detail: if first_err.is_empty() {
+                    format!(
+                        "未找到正在运行的 LaunchAgent ({target})，请先运行 ./packaging/install-daemon.sh --apply 安装服务"
+                    )
+                } else {
+                    format!(
+                        "launchctl 重启失败（{first_err}），请确认已通过 ./packaging/install-daemon.sh --apply 安装 LaunchAgent"
+                    )
+                },
+            }
+        }
+        Err(e) => DaemonRestartResult {
+            ok: false,
+            method: "launchctl_failed".to_string(),
+            detail: format!("无法执行 launchctl: {e}"),
+        },
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn restart_daemon_blocking() -> DaemonRestartResult {
+    DaemonRestartResult {
+        ok: false,
+        method: "unsupported_platform".to_string(),
+        detail: "当前仅支持在 macOS 通过 launchd 重启 Daemon".to_string(),
+    }
+}
+
+#[tauri::command]
+async fn restart_daemon() -> Result<DaemonRestartResult, String> {
+    tauri::async_runtime::spawn_blocking(restart_daemon_blocking)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1151,6 +1302,7 @@ pub fn run() {
             tray_notify_event,
             inspect_local_proxy_recovery,
             emergency_restore_proxy_local,
+            restart_daemon,
             pick_agent_path,
             quit_app
         ])
@@ -1644,5 +1796,11 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn launchd_domain_target_formats_gui_service() {
+        assert_eq!(launchd_domain_target("501"), "gui/501/com.qioqio.daemon");
+        assert_eq!(launchd_domain_target(" 502\n"), "gui/502/com.qioqio.daemon");
     }
 }

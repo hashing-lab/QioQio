@@ -1,6 +1,7 @@
 import { ArrowRight, Bot, Lock, RefreshCw } from "lucide-react";
 import { useQio } from "@/store/useQio";
 import { ago, clock } from "@/lib/format";
+import { AgentIcon, QioLogo } from "@/components/agents/AgentIcon";
 import { Button } from "@/components/ui/button";
 import { Chip } from "@/components/ui/controls";
 import { SectionCard } from "@/components/ui/Primitives";
@@ -57,7 +58,16 @@ export function AgentSourcesView() {
           return (
             <SectionCard
               key={src.id}
-              title={src.label}
+              title={
+                <>
+                  {src.id === "qioqio" ? (
+                    <QioLogo size={20} className="rounded" />
+                  ) : (
+                    <AgentIcon agent={{ id: src.id, name: src.label, kind: "cli" }} size={20} />
+                  )}
+                  <span className="truncate">{src.label}</span>
+                </>
+              }
               subtitle={src.configDir ?? "QioQio 内置能力目录"}
               action={
                 <StatusIndicator

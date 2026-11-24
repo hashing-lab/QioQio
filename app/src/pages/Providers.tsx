@@ -50,6 +50,7 @@ import {
   type ParsedProviderCandidate,
 } from "@/core/providerImporters";
 import { cn } from "@/lib/cn";
+import { ModelGlyph, ProviderGlyph, SubscriptionGlyph } from "@/components/ui/BrandIcons";
 import { Button } from "@/components/ui/button";
 import { Chip, Input, Segmented, Select, Spinner, Switch } from "@/components/ui/controls";
 import { Sheet } from "@/components/ui/dialog";
@@ -225,6 +226,12 @@ function ProvidersTab({ onViewModels }: { onViewModels: (providerId: string) => 
                       !x.enabled && "opacity-65",
                     )}
                   >
+                    <ProviderGlyph
+                      name={x.name}
+                      baseUrl={x.baseUrl}
+                      protocol={x.protocol}
+                      size="sm"
+                    />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <span className="truncate text-[13px] font-medium text-fg">{x.name}</span>
@@ -310,7 +317,12 @@ function ProviderDetail({ p, onViewModels }: { p: Provider; onViewModels: (id: s
 
   return (
     <SectionCard
-      title={p.name}
+      title={
+        <>
+          <ProviderGlyph name={p.name} baseUrl={p.baseUrl} protocol={p.protocol} size="sm" />
+          <span className="truncate">{p.name}</span>
+        </>
+      }
       subtitle={`${p.baseUrl} · ${PROTOCOL_LABEL[p.protocol]}`}
       action={
         <div className="flex flex-wrap items-center gap-2">
@@ -672,7 +684,17 @@ function ModelsTab({
 
                   return (
                     <tr key={m.id} className="hover:bg-hover">
-                      <td className="px-4 py-2.5 align-top font-mono text-[11.5px]">{m.id}</td>
+                      <td className="px-4 py-2.5 align-top font-mono text-[11.5px]">
+                        <div className="flex items-center gap-2">
+                          <ModelGlyph
+                            modelId={m.id}
+                            providerName={firstProv?.name}
+                            providerBaseUrl={firstProv?.baseUrl}
+                            size="xs"
+                          />
+                          <span className="truncate">{m.id}</span>
+                        </div>
+                      </td>
                       <td className="px-3 py-2.5 align-top">
                         <div className="font-medium text-fg">{m.label}</div>
                         <div className="mt-0.5 flex flex-wrap gap-1 font-mono text-[10.5px] text-fg-3">
@@ -683,22 +705,30 @@ function ModelsTab({
                       <td className="px-3 py-2.5 align-top text-[12px] text-fg-2">
                         {entries.length > 0 ? (
                           <div className="flex flex-col gap-1">
-                            {entries.map((e) => (
-                              <div
-                                key={`${e.providerId}:${e.providerModelId}`}
-                                className="flex flex-wrap items-center gap-1.5"
-                              >
-                                <Chip>
-                                  {s.providers.find((p) => p.id === e.providerId)?.name ??
-                                    e.providerId}
-                                </Chip>
-                                {e.providerModelId !== m.id && (
-                                  <span className="font-mono text-[11px] text-fg-3">
-                                    → {e.providerModelId}
-                                  </span>
-                                )}
-                              </div>
-                            ))}
+                            {entries.map((e) => {
+                              const prov = s.providers.find((p) => p.id === e.providerId);
+                              return (
+                                <div
+                                  key={`${e.providerId}:${e.providerModelId}`}
+                                  className="flex flex-wrap items-center gap-1.5"
+                                >
+                                  <Chip className="inline-flex items-center gap-1.5">
+                                    <ProviderGlyph
+                                      name={prov?.name ?? e.providerId}
+                                      baseUrl={prov?.baseUrl}
+                                      protocol={prov?.protocol}
+                                      size="xs"
+                                    />
+                                    <span>{prov?.name ?? e.providerId}</span>
+                                  </Chip>
+                                  {e.providerModelId !== m.id && (
+                                    <span className="font-mono text-[11px] text-fg-3">
+                                      → {e.providerModelId}
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })}
                           </div>
                         ) : (
                           m.providers
@@ -1268,7 +1298,17 @@ function SubscriptionsTab() {
             return (
               <SectionCard
                 key={acc.id}
-                title={acc.label}
+                title={
+                  <>
+                    <SubscriptionGlyph
+                      adapterId={acc.adapterId}
+                      providerId={acc.providerId}
+                      label={acc.label}
+                      size="sm"
+                    />
+                    <span className="truncate">{acc.label}</span>
+                  </>
+                }
                 subtitle={`${acc.providerId} · ${acc.adapterId} · ${acc.authMethod}${acc.planType ? ` · ${acc.planType}` : ""}`}
                 action={
                   <StatusIndicator

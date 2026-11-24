@@ -9,8 +9,8 @@ export function SectionCard({
   className,
   children,
 }: {
-  title?: string;
-  subtitle?: string;
+  title?: React.ReactNode;
+  subtitle?: React.ReactNode;
   action?: React.ReactNode;
   className?: string;
   children: React.ReactNode;
@@ -25,7 +25,11 @@ export function SectionCard({
       {(title || action) && (
         <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3">
           <div className="min-w-0">
-            {title && <h3 className="truncate text-[13px] font-semibold text-fg">{title}</h3>}
+            {title && (
+              <h3 className="flex min-w-0 items-center gap-2 truncate text-[13px] font-semibold text-fg">
+                {title}
+              </h3>
+            )}
             {subtitle && <p className="mt-0.5 truncate text-[11.5px] text-fg-3">{subtitle}</p>}
           </div>
           {action && <div className="shrink-0">{action}</div>}

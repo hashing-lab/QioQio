@@ -1,6 +1,7 @@
 import * as React from "react";
 import {
   Bot,
+  Globe,
   MoreHorizontal,
   Play,
   Plus,
@@ -10,6 +11,8 @@ import {
   UserPlus,
 } from "lucide-react";
 import type { AgentKind } from "@/data/types";
+import type { ObservedSiteCandidate, WebProtocolCapability } from "@/lib/api/schema";
+import { api } from "@/lib/api/client";
 import { useQio } from "@/store/useQio";
 import { trafficOf, UNKNOWN_AGENT } from "@/store/selectors";
 import { agentIngressText, agentStrategy } from "@/lib/routing";
@@ -54,14 +57,28 @@ const KIND_LABEL: Record<AgentKind, string> = {
   unknown: "未知",
 };
 
+function webCapBadgeLabel(cap: WebProtocolCapability): string {
+  switch (cap) {
+    case "observed_traffic_only":
+      return "流量观测";
+    case "site_adapter_read_only":
+      return "只读适配器";
+    case "site_adapter_enhanced":
+      return "协议增强";
+    default:
+      return "仅登记";
+  }
+}
+
 export function Agents() {
   const s = useQio();
   const [search, setSearch] = React.useState("");
   const [kindFilter, setKindFilter] = React.useState<"all" | "cli" | "app" | "web" | "custom">("all");
   const [statusFilter, setStatusFilter] = React.useState<"all" | "running" | "taken" | "bypassed">("all");
-  const [sortBy, setSortBy] = React.useState<"recent" | "name" | "status">("recent");
+  const [sortBy, setSortBy] = React.useState<"recent" | "requests" | "cost" | "status" | "name">("recent");
   const [showHidden, setShowHidden] = React.useState(false);
   const [scanning, setScanning] = React.useState(false);
+  const [observedSites, setObservedSites] = React.useState<ObservedSiteCandidate[]>([]);
   const pendingUnknown = s.unknown.filter((u) => !u.ignored);
   const [unknownOpen, setUnknownOpen] = React.useState(
     () => s.agentsTab === "unknown" || pendingUnknown.length > 0,
@@ -70,11 +87,64 @@ export function Agents() {
   const offline = s.connection !== "open";
   const hiddenCount = s.agents.filter((a) => a.hiddenFromDock).length;
 
+  const loadObservedSites = React.useCallback(async () => {
+    if (offline) return;
+    try {
+      const res = await api.observedSites();
+      setObservedSites(Array.isArray(res.sites) ? res.sites : []);
+    } catch {
+      /* daemon 暂未开启或不支持时不注入模拟数据 */
+    }
+  }, [offline]);
+
+  React.useEffect(() => {
+    void loadObservedSites();
+  }, [loadObservedSites]);
+
   React.useEffect(() => {
     if (s.agentsTab === "unknown") {
       setUnknownOpen(true);
     }
   }, [s.agentsTab]);
+
+  const registeredWebHosts = React.useMemo(() => {
+    const hosts = new Set<string>();
+    for (const a of s.agents) {
+      if (a.kind !== "web") continue;
+      for (const d of a.siteDomains ?? []) hosts.add(d.toLowerCase());
+      if (a.siteUrl) {
+        try {
+          hosts.add(new URL(a.siteUrl).hostname.toLowerCase());
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    return hosts;
+  }, [s.agents]);
+
+  const pendingWebSites = React.useMemo(
+    () =>
+      observedSites.filter(
+        (site) =>
+          !site.alreadyRegistered &&
+          !registeredWebHosts.has(site.canonicalHost.toLowerCase()) &&
+          !registeredWebHosts.has(site.host.toLowerCase()),
+      ),
+    [observedSites, registeredWebHosts],
+  );
+
+  const agentTrafficStats = React.useMemo(() => {
+    const stats = new Map<string, { count: number; cost: number }>();
+    for (const r of s.requests) {
+      if (!r.app) continue;
+      const cur = stats.get(r.app) ?? { count: 0, cost: 0 };
+      cur.count += 1;
+      cur.cost += r.costEstimate ?? 0;
+      stats.set(r.app, cur);
+    }
+    return stats;
+  }, [s.requests]);
 
   const filteredAgents = React.useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -87,12 +157,20 @@ export function Agents() {
       if (statusFilter === "taken" && !takenOver) return false;
       if (statusFilter === "bypassed" && takenOver) return false;
       if (!q) return true;
-      return `${a.name} ${a.path} ${a.endpoint} ${a.siteUrl ?? ""} ${(a.siteDomains ?? []).join(" ")}`
+      return `${a.name} ${a.path} ${a.endpoint} ${a.siteUrl ?? ""} ${(a.siteDomains ?? []).join(" ")} ${a.nativeModels.join(" ")}`
         .toLowerCase()
         .includes(q);
     });
     return [...list].sort((a, b) => {
       if (sortBy === "name") return a.name.localeCompare(b.name);
+      if (sortBy === "requests") {
+        const diff = (agentTrafficStats.get(b.id)?.count ?? 0) - (agentTrafficStats.get(a.id)?.count ?? 0);
+        return diff || Number(b.pinned) - Number(a.pinned) || (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0);
+      }
+      if (sortBy === "cost") {
+        const diff = (agentTrafficStats.get(b.id)?.cost ?? 0) - (agentTrafficStats.get(a.id)?.cost ?? 0);
+        return diff || Number(b.pinned) - Number(a.pinned) || (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0);
+      }
       if (sortBy === "status") {
         return Number(b.running) - Number(a.running) || Number(b.pinned) - Number(a.pinned);
       }
@@ -102,15 +180,34 @@ export function Agents() {
         (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0)
       );
     });
-  }, [s.agents, s.rules, search, kindFilter, statusFilter, sortBy, showHidden]);
+  }, [s.agents, s.rules, agentTrafficStats, search, kindFilter, statusFilter, sortBy, showHidden]);
 
   const scan = async () => {
     setScanning(true);
     try {
-      await s.refreshAgentDiscovery();
+      await Promise.all([s.refreshAgentDiscovery(), loadObservedSites()]);
     } finally {
       setScanning(false);
     }
+  };
+
+  const addObservedWebSite = (site: ObservedSiteCandidate) => {
+    s.addAgent({
+      name: site.name,
+      kind: "web",
+      path: site.siteUrl,
+      siteUrl: site.siteUrl,
+      siteDomains: site.siteDomains,
+      faviconUrl: site.faviconUrl,
+      siteAdapterId: site.siteAdapterId,
+      protocolCapability: site.protocolCapability,
+      mitmAuthorized: false,
+    });
+    setObservedSites((prev) =>
+      prev.map((item) =>
+        item.canonicalHost === site.canonicalHost ? { ...item, alreadyRegistered: true } : item,
+      ),
+    );
   };
 
   return (
@@ -129,7 +226,7 @@ export function Agents() {
             <SearchInput
               value={search}
               onChange={setSearch}
-              placeholder="搜索 Agent 名称、路径或 Endpoint"
+              placeholder="搜索名称、路径、域名或模型..."
               className="w-[220px]"
             />
             <Segmented
@@ -161,6 +258,8 @@ export function Agents() {
               onChange={(v) => setSortBy(v as typeof sortBy)}
               options={[
                 { value: "recent", label: "置顶与最近" },
+                { value: "requests", label: "请求量优先" },
+                { value: "cost", label: "费用优先" },
                 { value: "status", label: "运行状态优先" },
                 { value: "name", label: "按名称 A-Z" },
               ]}
@@ -371,22 +470,22 @@ export function Agents() {
           )}
         </SectionCard>
 
-        {/* 未知应用发现（默认可折叠，显示待处理数量） */}
+        {/* 从流量中发现的未注册目标（进程 + AI 网站，默认可折叠，显示待处理数量） */}
         <DisclosureSection
-          title="未知应用发现"
+          title="从流量中发现的未注册目标"
           summary={`默认规则：${strategyTag(UNKNOWN_AGENT, s.rules, s.models, s.settings).text}`}
           badge={
-            <Chip tone={pendingUnknown.length > 0 ? "warn" : "neutral"}>
-              待处理 {pendingUnknown.length}
+            <Chip tone={pendingUnknown.length + pendingWebSites.length > 0 ? "warn" : "neutral"}>
+              待处理 {pendingUnknown.length + pendingWebSites.length}
             </Chip>
           }
           open={unknownOpen}
           onToggle={() => setUnknownOpen((v) => !v)}
         >
-          {s.unknown.length === 0 ? (
+          {s.unknown.length === 0 && pendingWebSites.length === 0 ? (
             <EmptyState
               icon={<ShieldAlert className="size-5" />}
-              title="暂无未归因应用"
+              title="暂无未归因应用或站点"
               description={
                 s.apiCapabilities.unknown === "not_implemented"
                   ? "未知进程列表接口 (/api/agents/unknown) 尚未实现 (501)。"
@@ -394,65 +493,118 @@ export function Agents() {
               }
             />
           ) : (
-            <div className="divide-y divide-line rounded-lg border border-line">
-              {s.unknown.map((u) => {
-                const verifyMeta = UNKNOWN_VERIFY_LABEL[u.verificationLevel ?? "unknown"];
-                return (
-                  <div
-                    key={u.id}
-                    className={cn(
-                      "flex flex-wrap items-center gap-3 px-3.5 py-2.5",
-                      u.ignored && "opacity-55",
-                    )}
-                  >
-                    <AgentIcon
-                      agent={{ id: "unknown", name: "?", kind: "unknown" }}
-                      size={24}
-                      className="text-fg-2"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2 text-[12.5px] font-medium">
-                        <span>{u.process}</span>
-                        <span className="font-mono text-[11px] font-normal text-fg-3">PID {u.pid}</span>
-                        <StatusIndicator tone={verifyMeta.tone} label={verifyMeta.label} compact />
-                      </div>
-                      <div className="truncate font-mono text-[11px] text-fg-3">{u.path}</div>
-                      {u.evidence && u.evidence.length > 0 && (
-                        <div className="truncate text-[10.5px] text-fg-3">
-                          依据：{u.evidence.slice(0, 4).join(" · ")}
+            <div className="flex flex-col gap-3">
+              {pendingWebSites.length > 0 && (
+                <div className="divide-y divide-line rounded-lg border border-line">
+                  {pendingWebSites.map((site) => (
+                    <div
+                      key={site.canonicalHost}
+                      className="flex flex-wrap items-center gap-3 px-3.5 py-2.5"
+                    >
+                      <AgentIcon
+                        agent={{
+                          id: site.siteAdapterId ?? site.canonicalHost,
+                          name: site.name,
+                          kind: "web",
+                          siteAdapterId: site.siteAdapterId,
+                          siteUrl: site.siteUrl,
+                          siteDomains: site.siteDomains,
+                          faviconUrl: site.faviconUrl,
+                        }}
+                        size={24}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2 text-[12.5px] font-medium">
+                          <span>{site.name}</span>
+                          <Chip tone="info">AI 网站</Chip>
+                          <Chip>{webCapBadgeLabel(site.protocolCapability)}</Chip>
                         </div>
-                      )}
-                    </div>
-                    <div className="text-right text-[11.5px] text-fg-2">
-                      <div>
-                        {u.requests} 次 → {u.hosts.join(", ")}
+                        <div className="truncate font-mono text-[11px] text-fg-3">
+                          {site.canonicalHost}
+                          {site.browsers.length > 0 ? ` · ${site.browsers.join("、")}` : ""}
+                        </div>
                       </div>
-                      <div className="text-fg-3">最近 {ago(u.lastSeenAt, s.now)}</div>
+                      <div className="text-right text-[11.5px] text-fg-2">
+                        <div>{site.requests} 次请求</div>
+                        <div className="text-fg-3">最近 {ago(site.lastSeenAt, s.now)}</div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          size="xs"
+                          variant="tinted"
+                          disabled={offline}
+                          onClick={() => addObservedWebSite(site)}
+                        >
+                          <Globe className="size-3" /> 添加为 Web Agent
+                        </Button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      <Button
-                        size="xs"
-                        variant="tinted"
-                        onClick={() => s.createAgentFromUnknown(u.id)}
-                        disabled={u.ignored}
+                  ))}
+                </div>
+              )}
+
+              {s.unknown.length > 0 && (
+                <div className="divide-y divide-line rounded-lg border border-line">
+                  {s.unknown.map((u) => {
+                    const verifyMeta = UNKNOWN_VERIFY_LABEL[u.verificationLevel ?? "unknown"];
+                    return (
+                      <div
+                        key={u.id}
+                        className={cn(
+                          "flex flex-wrap items-center gap-3 px-3.5 py-2.5",
+                          u.ignored && "opacity-55",
+                        )}
                       >
-                        <UserPlus className="size-3" /> 添加为 Agent
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => s.bypassUnknown(u.id)}
-                        disabled={u.ignored}
-                      >
-                        设为绕过
-                      </Button>
-                      <Button size="xs" variant="ghost" onClick={() => s.ignoreUnknown(u.id)}>
-                        {u.ignored ? "取消忽略" : "忽略"}
-                      </Button>
-                    </div>
-                  </div>
-                );
-              })}
+                        <AgentIcon
+                          agent={{ id: "unknown", name: "?", kind: "unknown" }}
+                          size={24}
+                          className="text-fg-2"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2 text-[12.5px] font-medium">
+                            <span>{u.process}</span>
+                            <span className="font-mono text-[11px] font-normal text-fg-3">PID {u.pid}</span>
+                            <StatusIndicator tone={verifyMeta.tone} label={verifyMeta.label} compact />
+                          </div>
+                          <div className="truncate font-mono text-[11px] text-fg-3">{u.path}</div>
+                          {u.evidence && u.evidence.length > 0 && (
+                            <div className="truncate text-[10.5px] text-fg-3">
+                              依据：{u.evidence.slice(0, 4).join(" · ")}
+                            </div>
+                          )}
+                        </div>
+                        <div className="text-right text-[11.5px] text-fg-2">
+                          <div>
+                            {u.requests} 次 → {u.hosts.join(", ")}
+                          </div>
+                          <div className="text-fg-3">最近 {ago(u.lastSeenAt, s.now)}</div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            size="xs"
+                            variant="tinted"
+                            onClick={() => s.createAgentFromUnknown(u.id)}
+                            disabled={u.ignored}
+                          >
+                            <UserPlus className="size-3" /> 添加为 Agent
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => s.bypassUnknown(u.id)}
+                            disabled={u.ignored}
+                          >
+                            设为绕过
+                          </Button>
+                          <Button size="xs" variant="ghost" onClick={() => s.ignoreUnknown(u.id)}>
+                            {u.ignored ? "取消忽略" : "忽略"}
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </DisclosureSection>

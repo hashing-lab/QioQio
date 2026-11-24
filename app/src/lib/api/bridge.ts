@@ -239,6 +239,47 @@ export async function emergencyRestoreProxyLocalFromHost(
   return await invoke<LocalEmergencyRestoreResult>("emergency_restore_proxy_local", { force });
 }
 
+export type DaemonRestartResult = {
+  ok: boolean;
+  method: string;
+  detail: string;
+};
+
+export async function restartDaemonFromHost(): Promise<DaemonRestartResult> {
+  if (!hasTauriRuntime()) {
+    return {
+      ok: false,
+      method: "no_tauri_host",
+      detail: "当前运行在浏览器预览模式，请通过 launchctl 或 ./packaging/dev-stack.sh restart 重启 Daemon。",
+    };
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return await invoke<DaemonRestartResult>("restart_daemon");
+}
+
+/**
+ * 短轮询等待 launchd 拉起新 daemon 并刷新端口/token 桥接参数。
+ */
+export async function awaitDaemonReconnect(
+  probeHealth: () => Promise<unknown>,
+  attempts = 8,
+  intervalMs = 600,
+): Promise<boolean> {
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  for (let i = 0; i < attempts; i += 1) {
+    await refreshBridgeFromHost();
+    try {
+      await probeHealth();
+      return true;
+    } catch {
+      if (i + 1 < attempts) {
+        await new Promise((resolve) => setTimeout(resolve, intervalMs));
+      }
+    }
+  }
+  return false;
+}
+
 export async function quitAppFromHost(): Promise<void> {
   if (!hasTauriRuntime()) return;
   try {

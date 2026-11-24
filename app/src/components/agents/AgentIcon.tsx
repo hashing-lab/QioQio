@@ -1,5 +1,7 @@
 import * as React from "react";
 import type { Agent } from "@/data/types";
+import { resolveLobeBrandKey } from "@/core/brandResolver";
+import { LobeBrandBadge } from "@/components/ui/BrandIcons";
 import { cn } from "@/lib/cn";
 import qioLogoUrl from "@/assets/qioqio-logo.png";
 
@@ -208,16 +210,25 @@ function resolveAgentArt(agent: Pick<Agent, "id" | "name" | "kind" | "siteAdapte
   return undefined;
 }
 
+export type AgentIconInput = Pick<Agent, "id" | "name" | "kind" | "siteAdapterId"> &
+  Partial<Pick<Agent, "siteUrl" | "siteDomains" | "faviconUrl" | "endpoint">>;
+
 export function AgentIcon({
   agent,
   size = 52,
   className,
 }: {
-  agent: Pick<Agent, "id" | "name" | "kind" | "siteAdapterId">;
+  agent: AgentIconInput;
   size?: number;
   className?: string;
 }) {
   const uid = React.useId().replace(/:/g, "");
+  const [faviconError, setFaviconError] = React.useState(false);
+
+  React.useEffect(() => {
+    setFaviconError(false);
+  }, [agent.faviconUrl]);
+
   if (agent.kind === "unknown")
     return (
       <svg
@@ -253,6 +264,44 @@ export function AgentIcon({
         </text>
       </svg>
     );
+
+  // 1. Prefer official @lobehub/icons logo whenever client, model brand, or Web domain matches
+  const lobeKey = resolveLobeBrandKey({
+    brand: agent.id,
+    name: agent.name,
+    domainHint:
+      agent.siteDomains?.[0] ?? agent.siteUrl ?? agent.siteAdapterId ?? agent.endpoint,
+  });
+  if (lobeKey) {
+    return <LobeBrandBadge brandKey={lobeKey} sizePx={size} className={className} />;
+  }
+
+  // 2. Unrecognized custom Web agents fall back to site favicon when available
+  if (agent.faviconUrl && !faviconError) {
+    const radiusClass =
+      size <= 18 ? "rounded" : size <= 28 ? "rounded-md" : "rounded-xl";
+    return (
+      <span
+        style={{ width: size, height: size }}
+        className={cn(
+          "inline-flex shrink-0 items-center justify-center overflow-hidden border border-zinc-200/90 bg-white select-none dark:border-white/[0.12] dark:bg-[#1C2028]",
+          radiusClass,
+          className,
+        )}
+        aria-hidden="true"
+        title={agent.siteDomains?.[0] || agent.name}
+      >
+        <img
+          src={agent.faviconUrl}
+          alt={agent.name}
+          referrerPolicy="no-referrer"
+          onError={() => setFaviconError(true)}
+          className="h-full w-full object-contain p-0.5"
+        />
+      </span>
+    );
+  }
+
   const art: Art =
     resolveAgentArt(agent) ??
     (agent.kind === "cli" || agent.kind === "custom"

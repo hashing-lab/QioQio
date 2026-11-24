@@ -22,6 +22,7 @@ import {
 } from "@/core/menuBarState";
 import { api, ApiError } from "@/lib/api/client";
 import {
+  awaitDaemonReconnect,
   emergencyRestoreProxyLocalFromHost,
   hasTauriRuntime,
   hideMenubarPopoverFromHost,
@@ -29,6 +30,7 @@ import {
   quitAppFromHost,
   refreshBridgeFromHost,
   resizeMenubarPopoverFromHost,
+  restartDaemonFromHost,
   showMainWindowFromHost,
   syncTrayStateFromHost,
   updateTrayTooltipFromHost,
@@ -328,6 +330,33 @@ export function NativeMenuBarApp() {
     }
   };
 
+  const handleRestartDaemon = async () => {
+    if (reconnecting) return;
+    setReconnecting(true);
+    setRestoreFeedback(null);
+    try {
+      const res = await restartDaemonFromHost();
+      if (!res.ok) {
+        setRestoreFeedback({ tone: "err", text: res.detail });
+        return;
+      }
+      const ready = await awaitDaemonReconnect(() => api.health());
+      useQio.getState().retryConnection();
+      await refreshAll();
+      setRestoreFeedback({
+        tone: ready ? "ok" : "warn",
+        text: ready ? "Daemon 已重启并恢复连接" : "已触发 launchd 重启，等待 Daemon 就绪…",
+      });
+    } catch (err) {
+      setRestoreFeedback({
+        tone: "err",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setReconnecting(false);
+    }
+  };
+
   return (
     <div ref={rootRef} className="w-[324px] bg-transparent px-2 pt-[7px] pb-3 select-none">
       <div
@@ -412,15 +441,27 @@ export function NativeMenuBarApp() {
                     )}
 
                     {snapshot.incident.isOffline ? (
-                      <button
-                        type="button"
-                        disabled={reconnecting}
-                        onClick={() => void handleReconnect()}
-                        className="inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-md bg-zinc-900 px-2 text-[11px] font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-50 dark:bg-white/[0.14] dark:hover:bg-white/[0.2]"
-                      >
-                        <RefreshCw className={cn("size-3", reconnecting && "animate-spin")} />
-                        <span>重新连接</span>
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          disabled={reconnecting}
+                          onClick={() => void handleReconnect()}
+                          className="inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-md bg-zinc-900 px-2 text-[11px] font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-50 dark:bg-white/[0.14] dark:hover:bg-white/[0.2]"
+                        >
+                          <RefreshCw className={cn("size-3", reconnecting && "animate-spin")} />
+                          <span>重新连接</span>
+                        </button>
+                        {hasTauriRuntime() && (
+                          <button
+                            type="button"
+                            disabled={reconnecting}
+                            onClick={() => void handleRestartDaemon()}
+                            className="inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-md bg-white/85 px-2 text-[11px] font-medium text-zinc-800 transition-colors hover:bg-white disabled:opacity-50 dark:bg-white/[0.08] dark:text-zinc-100 dark:hover:bg-white/[0.14]"
+                          >
+                            <span>重启 Daemon</span>
+                          </button>
+                        )}
+                      </>
                     ) : (
                       <button
                         type="button"
