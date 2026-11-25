@@ -2392,12 +2392,28 @@ export const useQio = create<Store>()(
         }
       },
       resolveCapabilityConflict: async (conflictKey, strategy, canonicalSkillId, note) => {
+        const curSnap = get().capabilities;
+        const curGroup = curSnap.conflicts.find((c) => c.conflictKey === conflictKey);
+        const chosenVar =
+          strategy === "canonical" && canonicalSkillId
+            ? curGroup?.variants.find((v) => v.skillId === canonicalSkillId)
+            : undefined;
         const strategyLabel =
           strategy === "canonical"
             ? "已选定版本"
             : strategy === "dismissed"
               ? "已忽略冲突"
               : "已保留多版本";
+        const toastTitle =
+          strategy === "dismissed"
+            ? `已忽略「${curGroup?.name ?? conflictKey}」冲突`
+            : strategy === "canonical" && chosenVar
+              ? `已选定「${curGroup?.name ?? conflictKey}」使用 ${chosenVar.sourceLabel}`
+              : `已保存「${curGroup?.name ?? conflictKey}」设置`;
+        const toastDetail =
+          strategy === "canonical"
+            ? "QioQio 将统一使用该版本，其他版本仅停用，不改动原文件"
+            : undefined;
         await commitCapabilityGovernance(
           set,
           get,
@@ -2432,7 +2448,8 @@ export const useQio = create<Store>()(
             source: "qioqio",
             level: "ok",
           },
-          strategy === "dismissed" ? `已忽略「${conflictKey}」冲突` : `已保存「${conflictKey}」设置`,
+          toastTitle,
+          toastDetail,
         );
       },
       restoreCapabilityConflict: async (conflictKey) => {
@@ -2881,6 +2898,7 @@ async function commitCapabilityGovernance(
   buildNextGov: (cur: CapabilitySnapshot) => CapabilityGovernanceState,
   event?: CapabilityActivityEvent,
   toastTitle?: string,
+  toastDetail?: string,
 ) {
   const applyOnce = async () => {
     const cur = get().capabilities;
@@ -2907,7 +2925,7 @@ async function commitCapabilityGovernance(
   try {
     await applyOnce();
     if (toastTitle) {
-      get().toast({ tone: "ok", title: toastTitle });
+      get().toast({ tone: "ok", title: toastTitle, ...(toastDetail ? { detail: toastDetail } : {}) });
     }
   } catch (e: unknown) {
     if (e instanceof ApiError && e.status === 409) {
@@ -2915,7 +2933,7 @@ async function commitCapabilityGovernance(
       try {
         await applyOnce();
         if (toastTitle) {
-          get().toast({ tone: "ok", title: toastTitle });
+          get().toast({ tone: "ok", title: toastTitle, ...(toastDetail ? { detail: toastDetail } : {}) });
         }
         return;
       } catch (retryErr: unknown) {
