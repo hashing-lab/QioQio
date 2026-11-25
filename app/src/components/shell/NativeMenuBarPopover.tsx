@@ -257,6 +257,7 @@ export function NativeMenuBarApp() {
 
   const isTransitioning =
     snapshot.iconState === "transitioning" || reconnecting || restoring || takeoverPending;
+  const pendingApprovals = useQio((s) => s.capabilityApprovals.pending.length);
   const proxySwitchDisabled =
     connection !== "open" || gateway.status === "starting" || restoring || takeoverPending;
 
@@ -292,9 +293,9 @@ export function NativeMenuBarApp() {
             tone: r.restored ? "ok" : "warn",
             text: r.restored
               ? r.network.length > 0
-                ? `已通过 Daemon 恢复 ${r.network.join("、")}（Gateway 保持运行）`
-                : "系统代理已恢复，无需额外变更"
-              : "未执行恢复：请检查系统代理或尝试离线本地恢复",
+                ? `已恢复代理：${r.network.join("、")}`
+                : "系统代理已是原始状态"
+              : "未能恢复系统代理，请打开网络诊断检查",
           });
           return;
         } catch (err) {
@@ -347,7 +348,7 @@ export function NativeMenuBarApp() {
       await refreshAll();
       setRestoreFeedback({
         tone: ready ? "ok" : "warn",
-        text: ready ? "Daemon 已重启并恢复连接" : "已触发 launchd 重启，等待 Daemon 就绪…",
+        text: ready ? "后台服务已重启并重新连接" : "已触发重启，正在等待服务就绪…",
       });
     } catch (err) {
       setRestoreFeedback({
@@ -460,7 +461,7 @@ export function NativeMenuBarApp() {
                             onClick={() => void handleRestartDaemon()}
                             className="inline-flex min-h-[26px] py-0.5 cursor-pointer items-center gap-1 rounded-md bg-white/85 px-2 text-[11px] font-medium text-zinc-800 transition-colors hover:bg-white disabled:opacity-50 dark:bg-white/[0.08] dark:text-zinc-100 dark:hover:bg-white/[0.14]"
                           >
-                            <span>重启 Daemon</span>
+                            <span>重启后台服务</span>
                           </button>
                         )}
                       </>
@@ -470,6 +471,7 @@ export function NativeMenuBarApp() {
                         disabled={checks.running}
                         onClick={() => {
                           runChecks();
+                          useQio.getState().setNetworkTab("diagnostics");
                           void showMainWindowFromHost("diagnostics");
                         }}
                         className="inline-flex min-h-[26px] py-0.5 cursor-pointer items-center gap-1 rounded-md bg-white/85 px-2 text-[11px] font-medium text-zinc-800 transition-colors hover:bg-white disabled:opacity-50 dark:bg-white/[0.08] dark:text-zinc-100 dark:hover:bg-white/[0.14]"
@@ -498,6 +500,20 @@ export function NativeMenuBarApp() {
             >
               {restoreFeedback.text}
             </div>
+          )}
+
+          {pendingApprovals > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                useQio.getState().setCapabilitiesTab("activity");
+                void showMainWindowFromHost("capabilities");
+              }}
+              className="mx-1 mb-1.5 flex w-[calc(100%-8px)] cursor-pointer items-center justify-between rounded-lg bg-amber-500/12 px-2.5 py-1.5 text-left text-[11.5px] font-medium text-amber-900 transition-colors hover:bg-amber-500/18 dark:text-amber-200"
+            >
+              <span>有 {pendingApprovals} 项能力待审批</span>
+              <span className="text-[11px] underline underline-offset-2">前往</span>
+            </button>
           )}
 
           <div className="my-1 border-t border-zinc-200/80 dark:border-white/[0.08]" />

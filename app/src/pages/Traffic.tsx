@@ -6,21 +6,21 @@ import {
   getSortedRowModel,
   useReactTable,
   type SortingState,
+  type VisibilityState,
 } from "@tanstack/react-table";
 import {
   ArrowDown,
   ArrowUp,
   Clock,
+  Columns3,
   Copy,
-  Download,
   Eye,
   FileJson,
   Filter,
-  Lock,
+  MoreHorizontal,
   Pause,
   Play,
   Plus,
-  RefreshCw,
   Search,
   ShieldOff,
 } from "lucide-react";
@@ -41,7 +41,9 @@ import { formatCostHonest, formatSessionSourceLabel } from "@/core/requestMonito
 import { clock, ms, tokens } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
-import { Chip, Input, Segmented, Select, Spinner, Switch } from "@/components/ui/controls";
+import { Chip, Input, Pop, Segmented, Select, Spinner, Switch } from "@/components/ui/controls";
+import { DropdownMenu } from "@/components/ui/menu";
+import { DisclosureSection } from "@/components/ui/Primitives";
 import { AppCell, ModelFlow, ProviderCell, StatusCell } from "@/components/requests/cells";
 import { AgentIcon } from "@/components/agents/AgentIcon";
 import {
@@ -73,10 +75,6 @@ export function Traffic() {
             { value: "sessions", label: "会话追踪" },
           ]}
         />
-        <span className="ml-auto flex items-center gap-1.5 text-[11.5px] text-fg-3">
-          <Lock className="size-3" />
-          列表仅显示元数据 · 正文在详情「请求/响应」中按需查看
-        </span>
       </div>
       <div key={tab} className="qio-anim-view flex min-h-0 flex-1 flex-col">
         {tab === "requests" ? <RequestsTab /> : tab === "usage" ? <UsageTab /> : <SessionsTab />}
@@ -87,7 +85,38 @@ export function Traffic() {
 
 const col = createColumnHelper<RequestLog>();
 
-/** 判断是否属于模型调用请求（与服务端 RequestLog::is_model_invocation 保持一致）。 */
+const COLUMN_PREFS_KEY = "qioqio-traffic-columns-v1";
+
+const DEFAULT_COLUMN_VISIBILITY: VisibilityState = {
+  endpoint: false,
+  provider: false,
+  protocol: false,
+  ruleName: false,
+  ttft: false,
+  cost: false,
+};
+
+const TOGGLEABLE_COLUMNS: { id: string; label: string }[] = [
+  { id: "endpoint", label: "Endpoint" },
+  { id: "provider", label: "Provider" },
+  { id: "protocol", label: "协议" },
+  { id: "ruleName", label: "命中规则" },
+  { id: "ttft", label: "TTFT" },
+  { id: "cost", label: "费用" },
+];
+
+function loadColumnVisibility(): VisibilityState {
+  try {
+    const raw = window.localStorage.getItem(COLUMN_PREFS_KEY);
+    if (!raw) return DEFAULT_COLUMN_VISIBILITY;
+    const parsed = JSON.parse(raw) as Record<string, boolean>;
+    return { ...DEFAULT_COLUMN_VISIBILITY, ...parsed };
+  } catch {
+    return DEFAULT_COLUMN_VISIBILITY;
+  }
+}
+
+/** 判断是否属于模型调用请求。 */
 function isModelInvocationRequest(r: RequestLog): boolean {
   if (r.status === "tunnel") return false;
   if (r.method?.trim().toUpperCase() === "CONNECT") return false;
@@ -119,6 +148,9 @@ function RequestsTab() {
   const [rewrittenOnly, setRewrittenOnly] = React.useState(false);
   const [showNonModel, setShowNonModel] = React.useState(false);
   const [sorting, setSorting] = React.useState<SortingState>([]);
+  const [columnVisibility, setColumnVisibility] = React.useState<VisibilityState>(
+    () => loadColumnVisibility(),
+  );
   const [rows, setRows] = React.useState<RequestLog[]>([]);
   const [nextSinceId, setNextSinceId] = React.useState<string | undefined>();
   const [totalMatched, setTotalMatched] = React.useState<number | undefined>();
@@ -450,9 +482,35 @@ function RequestsTab() {
     columns,
     state: { sorting },
     onSortingChange: setSorting,
+    onColumnVisibilityChange: (updater) => {
+      setColumnVisibility((prev) => {
+        const next = typeof updater === "function" ? updater(prev) : updater;
+        try {
+          window.localStorage.setItem(COLUMN_PREFS_KEY, JSON.stringify(next));
+        } catch {
+          /* ignore */
+        }
+        return next;
+      });
+    },
     getCoreRowModel: getCoreRowModel(),
     getSortedRowModel: getSortedRowModel(),
   });
+  // Sync columnVisibility into table state via initial + state override
+  table.setOptions((prev) => ({
+    ...prev,
+    state: { ...prev.state, columnVisibility },
+  }));
+
+  const moreFilterCount = [
+    timeRange !== "all",
+    model !== "all",
+    provider !== "all",
+    protocolFilter !== "all",
+    rewrittenOnly,
+    showNonModel,
+  ].filter(Boolean).length;
+  const visibleColCount = table.getVisibleLeafColumns().length;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col px-5 pb-4">
@@ -462,23 +520,11 @@ function RequestsTab() {
           <Input
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            placeholder="搜索应用、模型、主机、规则"
+            placeholder="搜索应用、模型或域名"
             className="w-[210px] pl-8"
             aria-label="搜索请求"
           />
         </div>
-        <Select
-          ariaLabel="时间范围"
-          value={timeRange}
-          onChange={(v) => setTimeRange(v as typeof timeRange)}
-          options={[
-            { value: "all", label: "全部时间" },
-            { value: "15m", label: "近 15 分钟" },
-            { value: "1h", label: "近 1 小时" },
-            { value: "24h", label: "近 24 小时" },
-          ]}
-          className="w-[110px]"
-        />
         <Select
           ariaLabel="应用"
           value={app}
@@ -493,38 +539,6 @@ function RequestsTab() {
           className="w-[125px]"
         />
         <Select
-          ariaLabel="模型"
-          value={model}
-          onChange={setModel}
-          options={[
-            { value: "all", label: "全部模型" },
-            ...seenModels.map((m) => ({ value: m, label: m })),
-          ]}
-          className="w-[140px]"
-        />
-        <Select
-          ariaLabel="Provider"
-          value={provider}
-          onChange={setProvider}
-          options={[
-            { value: "all", label: "全部 Provider" },
-            ...seenProviders.map((p) => ({ value: p, label: providerName(p) })),
-          ]}
-          className="w-[130px]"
-        />
-        <Select
-          ariaLabel="协议"
-          value={protocolFilter}
-          onChange={(v) => setProtocolFilter(v as typeof protocolFilter)}
-          options={[
-            { value: "all", label: "全部协议" },
-            { value: "http", label: "HTTP/SSE" },
-            { value: "ws", label: "WebSocket" },
-            { value: "tunnel", label: "透传隧道" },
-          ]}
-          className="w-[105px]"
-        />
-        <Select
           ariaLabel="状态"
           value={status}
           onChange={setStatus}
@@ -537,50 +551,170 @@ function RequestsTab() {
           ]}
           className="w-[100px]"
         />
-        <label className="flex items-center gap-1.5 text-[12px] text-fg-2">
-          <Switch
-            size="sm"
-            checked={rewrittenOnly}
-            onChange={setRewrittenOnly}
-            label="仅改写过的请求"
-          />
-          仅改写
-        </label>
-        <label className="flex items-center gap-1.5 text-[12px] text-fg-2">
-          <Switch
-            size="sm"
-            checked={showNonModel}
-            onChange={setShowNonModel}
-            label="显示非模型调用请求"
-          />
-          显示非模型调用请求
-        </label>
+        <Pop
+          align="start"
+          className="w-[280px] border border-line p-3"
+          trigger={
+            <Button size="sm" variant={moreFilterCount > 0 ? "primary" : "default"}>
+              <Filter className="size-3" /> 筛选
+              {moreFilterCount > 0 ? ` (${moreFilterCount})` : ""}
+            </Button>
+          }
+        >
+          <div className="flex flex-col gap-2.5 text-[12px]">
+            <div className="grid grid-cols-[64px_1fr] items-center gap-2">
+              <span className="text-fg-2">时间</span>
+              <Select
+                ariaLabel="时间范围"
+                value={timeRange}
+                onChange={(v) => setTimeRange(v as typeof timeRange)}
+                options={[
+                  { value: "all", label: "全部时间" },
+                  { value: "15m", label: "近 15 分钟" },
+                  { value: "1h", label: "近 1 小时" },
+                  { value: "24h", label: "近 24 小时" },
+                ]}
+                className="w-full"
+              />
+              <span className="text-fg-2">模型</span>
+              <Select
+                ariaLabel="模型"
+                value={model}
+                onChange={setModel}
+                options={[
+                  { value: "all", label: "全部模型" },
+                  ...seenModels.map((m) => ({ value: m, label: m })),
+                ]}
+                className="w-full"
+              />
+              <span className="text-fg-2">Provider</span>
+              <Select
+                ariaLabel="Provider"
+                value={provider}
+                onChange={setProvider}
+                options={[
+                  { value: "all", label: "全部 Provider" },
+                  ...seenProviders.map((p) => ({ value: p, label: providerName(p) })),
+                ]}
+                className="w-full"
+              />
+              <span className="text-fg-2">协议</span>
+              <Select
+                ariaLabel="协议"
+                value={protocolFilter}
+                onChange={(v) => setProtocolFilter(v as typeof protocolFilter)}
+                options={[
+                  { value: "all", label: "全部协议" },
+                  { value: "http", label: "HTTP/SSE" },
+                  { value: "ws", label: "WebSocket" },
+                  { value: "tunnel", label: "透传隧道" },
+                ]}
+                className="w-full"
+              />
+            </div>
+            <div className="flex flex-col gap-2 border-t border-line pt-2.5">
+              <label className="flex items-center justify-between text-fg-2">
+                <span>仅查看已改写请求</span>
+                <Switch
+                  size="sm"
+                  checked={rewrittenOnly}
+                  onChange={setRewrittenOnly}
+                  label="仅查看已改写请求"
+                />
+              </label>
+              <label className="flex items-center justify-between text-fg-2">
+                <span>显示非模型调用请求</span>
+                <Switch
+                  size="sm"
+                  checked={showNonModel}
+                  onChange={setShowNonModel}
+                  label="显示非模型调用请求"
+                />
+              </label>
+            </div>
+          </div>
+        </Pop>
+        <Pop
+          align="start"
+          className="w-[210px] border border-line p-3"
+          trigger={
+            <Button size="sm">
+              <Columns3 className="size-3" /> 列
+            </Button>
+          }
+        >
+          <div className="flex flex-col gap-2 text-[12px]">
+            <div className="text-[11px] font-medium text-fg-3">显示额外列</div>
+            {TOGGLEABLE_COLUMNS.map((c) => {
+              const checked = columnVisibility[c.id] ?? true;
+              return (
+                <label key={c.id} className="flex items-center justify-between text-fg-2">
+                  <span>{c.label}</span>
+                  <Switch
+                    size="sm"
+                    checked={checked}
+                    onChange={(v) => {
+                      const next = { ...columnVisibility, [c.id]: v };
+                      setColumnVisibility(next);
+                      try {
+                        window.localStorage.setItem(COLUMN_PREFS_KEY, JSON.stringify(next));
+                      } catch {
+                        /* ignore */
+                      }
+                    }}
+                    label={`显示${c.label}`}
+                  />
+                </label>
+              );
+            })}
+          </div>
+        </Pop>
+        {hasFilters && (
+          <Button size="sm" variant="ghost" onClick={resetFilters}>
+            清除筛选
+          </Button>
+        )}
         <div className="ml-auto flex items-center gap-2">
           <span className="text-[11.5px] text-fg-3 tabular">
             {data.length}
             {totalMatched != null && totalMatched > data.length ? ` / ${totalMatched}` : ""} 条
             {nextSinceId ? "+" : ""}
           </span>
-          {hasFilters && (
-            <Button size="sm" variant="ghost" onClick={resetFilters}>
-              重置筛选
-            </Button>
-          )}
-          <Button size="sm" onClick={exportRedacted} disabled={data.length === 0} title="仅导出脱敏元数据，不含正文或明文凭据">
-            <Download className="size-3" /> 导出脱敏日志
-          </Button>
-          <Button size="sm" onClick={() => void load("reset")} aria-label="刷新列表">
-            <RefreshCw className="size-3" />
-          </Button>
           <Button size="sm" onClick={() => setPaused(!pausedAt)}>
             {pausedAt ? <Play className="size-3" /> : <Pause className="size-3" />}
             {pausedAt ? "继续实时" : "暂停实时"}
           </Button>
+          <DropdownMenu
+            align="end"
+            trigger={
+              <Button size="sm" aria-label="更多操作">
+                <MoreHorizontal className="size-3.5" />
+              </Button>
+            }
+            entries={[
+              {
+                type: "item",
+                label: "刷新列表",
+                onSelect: () => void load("reset"),
+              },
+              {
+                type: "item",
+                label: "导出脱敏日志",
+                disabled: data.length === 0,
+                onSelect: exportRedacted,
+              },
+            ]}
+          />
         </div>
       </div>
 
       <div className="thin-scroll min-h-0 flex-1 overflow-auto rounded-xl border border-line bg-raised">
-        <table className="w-full min-w-[1220px] table-fixed border-collapse text-[12px]">
+        <table
+          className={cn(
+            "w-full table-fixed border-collapse text-[12px]",
+            visibleColCount > 7 ? "min-w-[1120px]" : "min-w-[680px]",
+          )}
+        >
           <thead className="sticky top-0 z-10 bg-raised/95 backdrop-blur">
             {table.getHeaderGroups().map((hg) => (
               <tr key={hg.id} className="h-8 border-b border-line text-left text-[11px] text-fg-3">
@@ -649,20 +783,20 @@ function RequestsTab() {
         {!loading && !error && data.length === 0 && (
           <div className="py-12 text-center text-[12px] text-fg-3">
             {showNonModel
-              ? "没有符合筛选条件的请求"
-              : "没有符合筛选条件的模型调用请求（开启「显示非模型调用请求」可查看其余流量）"}
+              ? "没有匹配的请求"
+              : "暂无模型请求（可在筛选中开启「显示非模型调用请求」）"}
           </div>
         )}
         {nextSinceId && data.length > 0 && (
           <div className="flex items-center justify-center gap-2 border-t border-line py-2">
             <Button size="sm" disabled={appending} onClick={() => void load("more")}>
-              {appending ? <Spinner className="size-3" /> : null} 加载更多（游标分页）
+              {appending ? <Spinner className="size-3" /> : null} 加载更多
             </Button>
           </div>
         )}
       </div>
       <p className="mt-1.5 text-[11px] text-fg-3">
-        支持 ↑ / ↓ / j / k 键盘切换选中记录，右键条目可快速加入 LLM 注册表或生成自定义 Web 协议；费用缺失价格表时统一展示 Unknown。
+        ↑ / ↓ 切换请求，右键可快速加入 LLM 注册表或生成自定义协议。
       </p>
 
       {ctxMenu && (() => {
@@ -874,11 +1008,14 @@ function UsageTab() {
 
   const chartBuckets = [...(timeBucketsServer ?? [])].sort((a, b) => a.key.localeCompare(b.key));
   const chartMax = Math.max(...chartBuckets.map((x) => x.tokensIn + x.tokensOut), 1);
-
-  const analyticsPlugin = s.plugins.find(
-    (p) =>
-      p.manifest.pluginId === "qioqio.builtin.analytics-slot" && p.state === "enabled",
-  );
+  const groupLabel =
+    groupBy === "agent"
+      ? "按 Agent"
+      : groupBy === "provider"
+        ? "按 Provider"
+        : groupBy === "model"
+          ? "按模型"
+          : "按时间";
 
   return (
     <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 pb-6">
@@ -904,42 +1041,39 @@ function UsageTab() {
         />
         <span className="ml-auto text-[12px] text-fg-2 tabular">
           {loadingUsage
-            ? "正在拉取后端用量…"
+            ? "加载中…"
             : `${totalRequests} 次请求 · ${tokens(totalTokens)} tokens · 错误率 ${totalRequests > 0 ? ((totalErrors / totalRequests) * 100).toFixed(1) : "0.0"}% · 费用 ${hasAnyPriced ? formatCostHonest(pricedSum) : "Unknown"}`}
-          {usageErr && <span className="ml-2 text-warn">（后端聚合不可用：{usageErr}）</span>}
+          {usageErr && <span className="ml-2 text-warn">（{usageErr}）</span>}
         </span>
         <Button size="sm" onClick={loadUsage} disabled={loadingUsage}>
-          <RefreshCw className={cn("size-3", loadingUsage && "animate-spin")} /> 刷新
+          刷新
         </Button>
       </div>
 
-      {/* 采样、缺失与未知费用诚实说明 */}
-      {coverage && (
-        <div className="mb-4 rounded-xl border border-line bg-raised p-3 text-[11.5px]">
-          <div className="mb-1 flex flex-wrap items-center gap-2 font-medium text-fg">
-            <span>统计覆盖与诚实性说明</span>
-            <Chip tone={coverage.missingUsageRequests > 0 ? "warn" : "ok"}>
-              实测 Usage {coverage.observedUsageRequests} / 缺失 {coverage.missingUsageRequests}
-            </Chip>
-            <Chip tone={coverage.unpricedRequests > 0 ? "neutral" : "ok"}>
-              可定价 {coverage.pricedRequests} / Unknown {coverage.unpricedRequests}
-            </Chip>
+      {coverage &&
+        (coverage.missingUsageRequests > 0 ||
+          coverage.unpricedRequests > 0 ||
+          coverage.unparsedOrPassthroughRequests > 0) && (
+          <div className="mb-4 flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-[11.5px] text-fg-2">
+            <span>统计覆盖提示：</span>
+            {coverage.missingUsageRequests > 0 && (
+              <span>{coverage.missingUsageRequests} 次缺失用量</span>
+            )}
+            {coverage.unpricedRequests > 0 && (
+              <span>· {coverage.unpricedRequests} 次未定价显示 Unknown</span>
+            )}
             {coverage.unparsedOrPassthroughRequests > 0 && (
-              <Chip tone="violet">未解密透传跳过 {coverage.unparsedOrPassthroughRequests}</Chip>
+              <span>· {coverage.unparsedOrPassthroughRequests} 次未解密透传已跳过</span>
             )}
           </div>
-          <p className="text-fg-3">{coverage.note}</p>
-        </div>
-      )}
+        )}
 
-      {/* 时间分布条（直接源自 /api/usage?groupBy=time，不编造基线） */}
       <div className="rounded-xl border border-line bg-raised p-4">
-        <div className="mb-2 flex items-center justify-between text-[11.5px] text-fg-2">
-          <span className="font-medium text-fg">时间分布（后端 `/api/usage?groupBy=time` 实时聚合）</span>
-          <span>费用缺失单价时一律展示 Unknown，绝不估算猜测价格</span>
+        <div className="mb-2 flex items-center justify-between text-[12px]">
+          <span className="font-medium text-fg">Token 用量趋势</span>
         </div>
         {chartBuckets.length === 0 ? (
-          <div className="py-10 text-center text-[12px] text-fg-3">所选时间范围内暂无可用模型用量样本</div>
+          <div className="py-10 text-center text-[12px] text-fg-3">暂无用量样本</div>
         ) : (
           <div className="flex h-[150px] items-end gap-2">
             {chartBuckets.map((b, idx) => {
@@ -963,7 +1097,7 @@ function UsageTab() {
         )}
       </div>
 
-      <h3 className="mt-5 mb-2 text-[13px] font-semibold">分组明细（{groupBy}）</h3>
+      <h3 className="mt-5 mb-2 text-[13px] font-semibold">分组明细 · {groupLabel}</h3>
       <div className="overflow-hidden rounded-xl border border-line bg-raised">
         <table className="w-full text-[12px]">
           <thead>
@@ -1010,25 +1144,13 @@ function UsageTab() {
             {sortedBuckets.length === 0 && (
               <tr>
                 <td colSpan={7} className="px-3 py-8 text-center text-[12px] text-fg-3">
-                  所选时间范围内无模型用量记录
+                  暂无用量记录
                 </td>
               </tr>
             )}
           </tbody>
         </table>
       </div>
-
-      {analyticsPlugin && (
-        <div className="mt-4 rounded-xl border border-line bg-raised p-4 text-[12px]">
-          <div className="mb-1.5 flex items-center gap-2 font-medium text-fg">
-            <Chip>Plugin Slot: traffic_analytics</Chip>
-            <span>{analyticsPlugin.manifest.name} (v{analyticsPlugin.manifest.version})</span>
-          </div>
-          <div className="text-fg-2">
-            时间范围请求数 {totalRequests} 条 · Token 合计 {tokens(totalTokens)} · 该扩展仅读取聚合摘要，不访问密钥或核心代理控制。
-          </div>
-        </div>
-      )}
     </div>
   );
 }
@@ -1135,7 +1257,7 @@ function SessionsTab() {
         />
         <span className="ml-auto text-[11.5px] text-fg-3 tabular">共 {total} 个会话</span>
         <Button size="sm" onClick={() => void loadList()}>
-          <RefreshCw className="size-3" /> 刷新
+          刷新
         </Button>
       </div>
 
@@ -1144,21 +1266,20 @@ function SessionsTab() {
         <div className="thin-scroll overflow-y-auto rounded-xl border border-line bg-raised">
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-fg-3">
-              <Spinner className="size-3.5" /> 正在聚合会话…
+              <Spinner className="size-3.5" /> 加载中…
             </div>
           ) : sessionsError ? (
             <div className="flex flex-col items-center gap-2 py-12 text-center text-[12px] text-err">
-              <span>加载会话列表失败：{sessionsError}</span>
+              <span>加载失败：{sessionsError}</span>
               <Button size="xs" onClick={() => void loadList()}>
                 重试
               </Button>
             </div>
           ) : sessions.length === 0 ? (
-            <div className="py-12 text-center text-[12px] text-fg-3">当前范围内暂无会话记录</div>
+            <div className="py-12 text-center text-[12px] text-fg-3">暂无会话记录</div>
           ) : (
             <div className="divide-y divide-line">
               {sessions.map((sess) => {
-                const src = formatSessionSourceLabel(sess.sessionSource);
                 const selected = sess.sessionId === selectedId;
                 return (
                   <button
@@ -1172,7 +1293,6 @@ function SessionsTab() {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate font-medium text-fg">{sess.agentLabel}</span>
-                      <Chip tone={src.tone}>{src.label}</Chip>
                     </div>
                     <div className="truncate font-mono text-[11px] text-fg-3">{sess.sessionId}</div>
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-fg-2 tabular">
@@ -1194,22 +1314,17 @@ function SessionsTab() {
             <div className="py-12 text-center text-[12px] text-fg-3">选择左侧会话查看时间线</div>
           ) : detailLoading ? (
             <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-fg-3">
-              <Spinner className="size-3.5" /> 加载会话时间线…
+              <Spinner className="size-3.5" /> 加载中…
             </div>
           ) : detailError || !detail ? (
             <div className="py-12 text-center text-[12px] text-err">
-              {detailError ? `加载会话详情失败：${detailError}` : "会话详情不可用"}
+              {detailError ? `加载失败：${detailError}` : "会话详情不可用"}
             </div>
           ) : (
             <div className="flex flex-col gap-3 text-[12px]">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2.5">
                 <div>
-                  <div className="flex items-center gap-2 font-semibold text-fg">
-                    <span>{detail.session.agentLabel}</span>
-                    <Chip tone={formatSessionSourceLabel(detail.session.sessionSource).tone}>
-                      {formatSessionSourceLabel(detail.session.sessionSource).label}
-                    </Chip>
-                  </div>
+                  <div className="font-semibold text-fg">{detail.session.agentLabel}</div>
                   <div className="mt-0.5 font-mono text-[11px] text-fg-3 break-all">
                     {detail.session.sessionId}
                   </div>
@@ -1219,11 +1334,18 @@ function SessionsTab() {
                   <div>{tokens(detail.session.tokensIn + detail.session.tokensOut)} tokens</div>
                 </div>
               </div>
-              {detail.session.sessionSourceNote && (
-                <div className="rounded-lg bg-black/[0.03] px-3 py-2 text-[11.5px] text-fg-2 dark:bg-white/[0.04]">
-                  来源说明：{detail.session.sessionSourceNote}
+              <DisclosureSection
+                variant="plain"
+                title="会话归因详情"
+                summary={formatSessionSourceLabel(detail.session.sessionSource).label}
+              >
+                <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-fg-2">
+                  <Chip tone={formatSessionSourceLabel(detail.session.sessionSource).tone}>
+                    {formatSessionSourceLabel(detail.session.sessionSource).label}
+                  </Chip>
+                  {detail.session.sessionSourceNote && <span>{detail.session.sessionSourceNote}</span>}
                 </div>
-              )}
+              </DisclosureSection>
               <ol className="flex flex-col gap-2">
                 {detail.requests.map((cr) => {
                   const row = requestFromCanonical(cr);

@@ -6,24 +6,33 @@ export function SectionCard({
   title,
   subtitle,
   action,
+  variant = "card",
   className,
   children,
 }: {
   title?: React.ReactNode;
   subtitle?: React.ReactNode;
   action?: React.ReactNode;
+  variant?: "card" | "flat";
   className?: string;
   children: React.ReactNode;
 }) {
   return (
     <section
       className={cn(
-        "rounded-xl border border-line bg-raised shadow-[0_1px_2px_rgba(15,23,42,0.03)]",
+        variant === "card"
+          ? "rounded-xl border border-line bg-raised shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+          : "flex flex-col gap-2",
         className,
       )}
     >
       {(title || action) && (
-        <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3">
+        <div
+          className={cn(
+            "flex items-center justify-between gap-3",
+            variant === "card" ? "border-b border-line px-4 py-3" : "px-0.5 pb-1",
+          )}
+        >
           <div className="min-w-0">
             {title && (
               <h3 className="flex min-w-0 items-center gap-2 truncate text-[13px] font-semibold text-fg">
@@ -119,20 +128,29 @@ export function EmptyState({
   title,
   description,
   action,
+  compact = false,
 }: {
   icon: React.ReactNode;
   title: string;
-  description: string;
+  description?: string;
   action?: React.ReactNode;
+  compact?: boolean;
 }) {
   return (
-    <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-line-strong bg-black/[0.015] px-6 py-12 text-center dark:bg-white/[0.015]">
-      <div className="mb-3 flex size-10 items-center justify-center rounded-lg bg-black/[0.05] text-fg-2 dark:bg-white/[0.06]">
+    <div
+      className={cn(
+        "flex flex-col items-center justify-center rounded-xl border border-line bg-black/[0.012] px-6 text-center dark:bg-white/[0.015]",
+        compact ? "py-6" : "py-9",
+      )}
+    >
+      <div className="mb-2.5 flex size-9 items-center justify-center rounded-lg bg-black/[0.04] text-fg-2 dark:bg-white/[0.06]">
         {icon}
       </div>
-      <h3 className="text-[13.5px] font-semibold text-fg">{title}</h3>
-      <p className="mt-1 max-w-md text-[12px] leading-relaxed text-fg-3">{description}</p>
-      {action && <div className="mt-4">{action}</div>}
+      <h3 className="text-[13px] font-semibold text-fg">{title}</h3>
+      {description && (
+        <p className="mt-1 max-w-md text-[12px] leading-relaxed text-fg-3">{description}</p>
+      )}
+      {action && <div className="mt-3.5">{action}</div>}
     </div>
   );
 }
@@ -156,25 +174,44 @@ export function DisclosureSection({
   badge,
   open,
   onToggle,
+  defaultOpen = false,
+  variant = "card",
   children,
 }: {
   title: string;
   summary?: string;
   badge?: React.ReactNode;
-  open: boolean;
-  onToggle: () => void;
+  open?: boolean;
+  onToggle?: () => void;
+  defaultOpen?: boolean;
+  variant?: "card" | "plain";
   children: React.ReactNode;
 }) {
+  const [internalOpen, setInternalOpen] = React.useState(defaultOpen);
+  const isOpen = open ?? internalOpen;
+  const toggle = onToggle ?? (() => setInternalOpen((v) => !v));
+
   return (
-    <div className="overflow-hidden rounded-xl border border-line bg-raised">
+    <div
+      className={cn(
+        variant === "card"
+          ? "overflow-hidden rounded-xl border border-line bg-raised"
+          : "border-t border-line pt-2",
+      )}
+    >
       <button
         type="button"
-        aria-expanded={open}
-        onClick={onToggle}
-        className="flex w-full items-center justify-between gap-3 bg-black/[0.02] px-4 py-2.5 text-left transition-colors hover:bg-hover dark:bg-white/[0.02]"
+        aria-expanded={isOpen}
+        onClick={toggle}
+        className={cn(
+          "flex w-full items-center justify-between gap-3 text-left transition-colors",
+          variant === "card"
+            ? "bg-black/[0.02] px-4 py-2.5 hover:bg-hover dark:bg-white/[0.02]"
+            : "rounded-lg px-1.5 py-2 hover:bg-hover",
+        )}
       >
         <span className="flex min-w-0 items-center gap-2">
-          {open ? (
+          {isOpen ? (
             <ChevronDown className="size-3.5 shrink-0 text-fg-3" />
           ) : (
             <ChevronRight className="size-3.5 shrink-0 text-fg-3" />
@@ -184,7 +221,11 @@ export function DisclosureSection({
         </span>
         {summary && <span className="truncate text-[11.5px] text-fg-3">{summary}</span>}
       </button>
-      {open && <div className="border-t border-line px-4 py-3">{children}</div>}
+      {isOpen && (
+        <div className={cn(variant === "card" ? "border-t border-line px-4 py-3" : "pt-2 pb-1")}>
+          {children}
+        </div>
+      )}
     </div>
   );
 }

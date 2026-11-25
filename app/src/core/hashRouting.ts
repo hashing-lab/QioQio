@@ -1,20 +1,20 @@
 import type { Page } from "@/data/types";
 
 export type CapabilityTab =
-  | "overview"
   | "skills"
   | "tools"
   | "mcp"
+  | "plugins"
+  | "activity"
   | "sources"
   | "conflicts"
-  | "policies"
-  | "plugins"
-  | "activity";
+  | "policies";
 
-export type RoutingTab = "rules" | "groups" | "intent" | "explain" | "extensions";
+export type RoutingTab = "rules" | "groups" | "advanced";
+export type RoutingAdvancedTab = "test" | "intent" | "extensions";
 export type TrafficTab = "requests" | "usage" | "sessions";
 export type ProvidersTab = "providers" | "models" | "subscriptions";
-export type NetworkTab = "overview" | "config" | "rules" | "diagnostics";
+export type NetworkTab = "access" | "rules" | "diagnostics" | "advanced";
 export type AgentsTab = "agents" | "unknown" | "endpoints" | "bypass";
 
 const VALID_PAGES = new Set<Page>([
@@ -38,29 +38,48 @@ const HASH_ALIASES: Record<string, Page> = {
 const VALID_TABS: Partial<Record<Page, readonly string[]>> = {
   agents: ["agents", "unknown", "endpoints", "bypass"],
   capabilities: [
-    "overview",
     "skills",
     "tools",
     "mcp",
+    "plugins",
+    "activity",
     "sources",
     "conflicts",
     "policies",
-    "plugins",
-    "activity",
   ],
   traffic: ["requests", "usage", "sessions"],
-  routing: ["rules", "groups", "intent", "explain", "extensions"],
+  routing: ["rules", "groups", "advanced"],
   providers: ["providers", "models", "subscriptions"],
-  diagnostics: ["overview", "config", "rules", "diagnostics"],
+  diagnostics: ["access", "rules", "diagnostics", "advanced"],
 };
 
 const CAPABILITY_TAB_ALIASES: Record<string, CapabilityTab> = {
+  overview: "skills",
   extensions: "plugins",
 };
+
+const ROUTING_TAB_ALIASES: Record<string, RoutingTab> = {
+  intent: "advanced",
+  explain: "advanced",
+  extensions: "advanced",
+};
+
+const NETWORK_TAB_ALIASES: Record<string, NetworkTab> = {
+  overview: "access",
+  config: "access",
+};
+
+export function routingAdvancedSubTabForAlias(rawSub?: string): RoutingAdvancedTab | null {
+  if (rawSub === "intent") return "intent";
+  if (rawSub === "extensions") return "extensions";
+  if (rawSub === "explain" || rawSub === "test") return "test";
+  return null;
+}
 
 export type ParsedHash = {
   page: Page;
   subTab?: string;
+  routingAdvancedTab?: RoutingAdvancedTab;
 };
 
 export function parseAppHash(rawHash: string): ParsedHash | null {
@@ -74,12 +93,18 @@ export function parseAppHash(rawHash: string): ParsedHash | null {
   if (!allowedTabs) {
     return { page: mappedPage };
   }
-  const normalizedSub =
-    mappedPage === "capabilities" && rawSub
-      ? (CAPABILITY_TAB_ALIASES[rawSub] ?? rawSub)
-      : rawSub;
+  let normalizedSub = rawSub;
+  if (mappedPage === "capabilities" && rawSub) {
+    normalizedSub = CAPABILITY_TAB_ALIASES[rawSub] ?? rawSub;
+  } else if (mappedPage === "routing" && rawSub) {
+    normalizedSub = ROUTING_TAB_ALIASES[rawSub] ?? rawSub;
+  } else if (mappedPage === "diagnostics" && rawSub) {
+    normalizedSub = NETWORK_TAB_ALIASES[rawSub] ?? rawSub;
+  }
+  const routingAdvancedTab =
+    mappedPage === "routing" ? (routingAdvancedSubTabForAlias(rawSub) ?? undefined) : undefined;
   if (normalizedSub && allowedTabs.includes(normalizedSub)) {
-    return { page: mappedPage, subTab: normalizedSub };
+    return { page: mappedPage, subTab: normalizedSub, ...(routingAdvancedTab ? { routingAdvancedTab } : {}) };
   }
   return { page: mappedPage, subTab: allowedTabs[0] };
 }

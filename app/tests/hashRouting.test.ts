@@ -6,15 +6,20 @@ describe("hashRouting", () => {
     expect(parseAppHash("#home")).toEqual({ page: "home" });
     expect(parseAppHash("#settings")).toEqual({ page: "settings" });
     expect(parseAppHash("#agents")).toEqual({ page: "agents", subTab: "agents" });
-    expect(parseAppHash("#capabilities")).toEqual({ page: "capabilities", subTab: "overview" });
+    expect(parseAppHash("#capabilities")).toEqual({ page: "capabilities", subTab: "skills" });
     expect(parseAppHash("#routing")).toEqual({ page: "routing", subTab: "rules" });
-    expect(parseAppHash("#diagnostics")).toEqual({ page: "diagnostics", subTab: "overview" });
+    expect(parseAppHash("#diagnostics")).toEqual({ page: "diagnostics", subTab: "access" });
   });
 
-  test("resolves legacy page aliases and capability subtab aliases", () => {
+  test("resolves legacy page aliases and subtab aliases", () => {
     expect(parseAppHash("#overview")).toEqual({ page: "home" });
     expect(parseAppHash("#requests/usage")).toEqual({ page: "traffic", subTab: "usage" });
-    expect(parseAppHash("#network/config")).toEqual({ page: "diagnostics", subTab: "config" });
+    expect(parseAppHash("#network/config")).toEqual({ page: "diagnostics", subTab: "access" });
+    expect(parseAppHash("#network/overview")).toEqual({ page: "diagnostics", subTab: "access" });
+    expect(parseAppHash("#capabilities/overview")).toEqual({
+      page: "capabilities",
+      subTab: "skills",
+    });
     expect(parseAppHash("#capabilities/extensions")).toEqual({
       page: "capabilities",
       subTab: "plugins",
@@ -28,11 +33,22 @@ describe("hashRouting", () => {
     });
     expect(parseAppHash("#routing/extensions")).toEqual({
       page: "routing",
-      subTab: "extensions",
+      subTab: "advanced",
+      routingAdvancedTab: "extensions",
+    });
+    expect(parseAppHash("#routing/intent")).toEqual({
+      page: "routing",
+      subTab: "advanced",
+      routingAdvancedTab: "intent",
+    });
+    expect(parseAppHash("#routing/explain")).toEqual({
+      page: "routing",
+      subTab: "advanced",
+      routingAdvancedTab: "test",
     });
     expect(parseAppHash("#capabilities/nonexistent")).toEqual({
       page: "capabilities",
-      subTab: "overview",
+      subTab: "skills",
     });
   });
 
@@ -44,10 +60,11 @@ describe("hashRouting", () => {
 
   test("builds minimal canonical hashes cleanly for roundtrips", () => {
     expect(buildAppHash("home")).toBe("#home");
-    expect(buildAppHash("capabilities", "overview")).toBe("#capabilities");
+    expect(buildAppHash("capabilities", "skills")).toBe("#capabilities");
     expect(buildAppHash("capabilities", "conflicts")).toBe("#capabilities/conflicts");
-    expect(buildAppHash("routing", "extensions")).toBe("#routing/extensions");
-    expect(buildAppHash("diagnostics", "config")).toBe("#diagnostics/config");
+    expect(buildAppHash("routing", "advanced")).toBe("#routing/advanced");
+    expect(buildAppHash("diagnostics", "access")).toBe("#diagnostics");
+    expect(buildAppHash("diagnostics", "diagnostics")).toBe("#diagnostics/diagnostics");
     expect(buildAppHash("settings", "ignored")).toBe("#settings");
   });
 });

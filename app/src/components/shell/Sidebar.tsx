@@ -13,7 +13,6 @@ import {
 } from "lucide-react";
 import type { Page, Scenario } from "@/data/types";
 import { useQio } from "@/store/useQio";
-import { hasIncident } from "@/store/selectors";
 import { summarizeCapabilities } from "@/lib/capabilities/selectors";
 import { DEMO_MODE } from "@/lib/demo/demoMode";
 import { cn } from "@/lib/cn";
@@ -136,14 +135,18 @@ export function Sidebar({
   showTrafficLightInset?: boolean;
 }) {
   const s = useQio();
-  const incident = hasIncident(s);
   const streaming = s.requests.filter((r) => r.status === "streaming").length;
-  const activeAgents = s.agents.filter((a) => a.running).length;
   const pendingUnknown = s.unknown.filter((u) => !u.ignored).length;
-  const enabledPlugins = s.plugins.filter((p) => p.state === "enabled").length;
   const pluginErrors = s.plugins.filter((p) => Boolean(p.lastError)).length;
+  const pendingApprovals = s.capabilityApprovals.pending.length;
   const capSummary = summarizeCapabilities(s.capabilities, s.plugins);
   const providerErrors = s.providers.filter((p) => p.health === "down").length;
+  const networkIncident =
+    s.proxy.status === "conflict" ||
+    s.gateway.status === "unresponsive" ||
+    s.proxy.status === "temp-restored" ||
+    s.runtime?.internet.state === "down" ||
+    s.runtime?.upstream.state === "down";
   const mainItems = NAV.filter((x) => x.page !== "settings");
   const settingsItem = NAV.find((x) => x.page === "settings")!;
 
@@ -153,29 +156,25 @@ export function Sidebar({
   };
 
   const renderBadge = (page: Page) => {
-    if (page === "agents" && (activeAgents > 0 || pendingUnknown > 0)) {
+    if (page === "agents" && pendingUnknown > 0) {
       return (
-        <span className="font-mono text-[10.5px] text-fg-3 tabular">
-          {pendingUnknown > 0 ? `${activeAgents} · +${pendingUnknown}` : activeAgents}
+        <span
+          className="font-mono text-[10.5px] text-accent-fg tabular"
+          title={`发现 ${pendingUnknown} 个未注册应用`}
+        >
+          +{pendingUnknown}
         </span>
       );
     }
     if (page === "capabilities") {
-      const warnCount = pluginErrors + capSummary.unresolvedConflictsCount;
+      const warnCount = pendingApprovals + pluginErrors + capSummary.unresolvedConflictsCount;
       if (warnCount > 0) {
         return (
           <span
             className="font-mono text-[10.5px] font-semibold text-warn tabular"
-            title={`${pluginErrors} 个插件异常 · ${capSummary.unresolvedConflictsCount} 个未处理冲突`}
+            title={`${pendingApprovals} 项待审批 · ${capSummary.unresolvedConflictsCount} 个冲突 · ${pluginErrors} 个插件异常`}
           >
-            {warnCount}!
-          </span>
-        );
-      }
-      if (capSummary.totalSkills > 0 || capSummary.totalMcpServers > 0 || enabledPlugins > 0) {
-        return (
-          <span className="font-mono text-[10.5px] text-fg-3 tabular">
-            {capSummary.totalSkills + capSummary.totalMcpServers + enabledPlugins}
+            {warnCount}
           </span>
         );
       }
@@ -185,9 +184,13 @@ export function Sidebar({
       return <span className="font-mono text-[10.5px] text-accent-fg tabular">{streaming}</span>;
     }
     if (page === "providers" && providerErrors > 0) {
-      return <span className="font-mono text-[10.5px] font-semibold text-warn tabular">{providerErrors}!</span>;
+      return (
+        <span className="font-mono text-[10.5px] font-semibold text-warn tabular">
+          {providerErrors}
+        </span>
+      );
     }
-    if (page === "diagnostics" && incident) {
+    if (page === "diagnostics" && networkIncident) {
       return <Dot tone="warn" />;
     }
     return null;

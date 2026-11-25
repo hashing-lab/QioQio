@@ -56,23 +56,23 @@ import { Button } from "@/components/ui/button";
 import { Chip, Input, Segmented, Select, Spinner, Switch, Tip } from "@/components/ui/controls";
 import { DropdownMenu } from "@/components/ui/menu";
 import { Drawer, DialogClose, DialogTitle, Sheet } from "@/components/ui/dialog";
-import { EmptyState, SearchInput, SectionCard } from "@/components/ui/Primitives";
+import { EmptyState, DisclosureSection, SearchInput, SectionCard } from "@/components/ui/Primitives";
 import { AgentIcon } from "@/components/agents/AgentIcon";
 import { StrategyPicker, modelGroups } from "@/components/agents/StrategyPicker";
 
 const ROUTING_STRATEGIES: { value: RoutingStrategy; label: string; desc: string }[] = [
-  { value: "in_order", label: "In Order（配置顺序）", desc: "按候选列表与优先级从高到低依次选用，缺失指标不改变顺序。" },
-  { value: "fixed", label: "Fixed / Preferred（固定首选）", desc: "优先匹配 Group 默认模型与最高 priority，恒选最前合格候选。" },
-  { value: "round_robin", label: "Round Robin（轮询）", desc: "仅在合格候选内按请求顺序轮转游标，离线/超限自动跳过。" },
-  { value: "weighted", label: "Weighted（加权分配）", desc: "按候选 weight 比例调度（最小权重 1，上限 32），仅对合格候选生效。" },
-  { value: "least_used", label: "Least Used（最少使用优先）", desc: "按已观测请求计数升序选择，并列按优先级回退。" },
-  { value: "speed_first", label: "Speed First（低延迟优先）", desc: "按真实可观测 TTFT / P50 升序排序；未观测延迟者排在已测量之后（不伪造 0ms）。" },
-  { value: "cheapest_first", label: "Cheapest First（低成本优先）", desc: "按真实可比较每百万 Token 价格排序；未知价格排在已知之后（不伪造 $0）。" },
-  { value: "small_context_first", label: "Small Context First（最小充足上下文）", desc: "先过滤满足请求上下文窗口的候选，再选其中最小窗口；未知窗口排在最后。" },
-  { value: "quota_first", label: "Quota First（高剩余额度优先）", desc: "仅消费 known=true 真实官方额度按余量降序；缺失额度按 In Order 回退。" },
-  { value: "use_before_expiry", label: "Use Before Expiry（先用将重置额度）", desc: "仅当官方接口暴露可靠 resetAt 且余量 > 0 时按最早重置排序。" },
-  { value: "free_first", label: "Free First（已验证免费优先）", desc: "仅显式标记免费或实测 $0 者优先，绝不把未知定价当成免费。" },
-  { value: "drain", label: "Drain（耗尽当前再切换）", desc: "持续使用当前激活账号/候选，直到离线、限流或额度耗尽再切换下一个。" },
+  { value: "in_order", label: "配置顺序", desc: "按候选列表优先级从高到低选用。" },
+  { value: "fixed", label: "固定首选", desc: "优先匹配默认模型与最高优先级候选。" },
+  { value: "round_robin", label: "轮询", desc: "在可用候选中按顺序轮流分发请求。" },
+  { value: "weighted", label: "加权分配", desc: "按候选权重比例分配请求。" },
+  { value: "least_used", label: "最少使用", desc: "优先选择已观测请求数最少的候选。" },
+  { value: "speed_first", label: "低延迟优先", desc: "优先选择实测延迟更低的候选，未测排在之后。" },
+  { value: "cheapest_first", label: "低成本优先", desc: "优先选择实测单价更低的候选，未知价格排在之后。" },
+  { value: "small_context_first", label: "最小上下文优先", desc: "在满足上下文大小的候选中选择窗口最小的一项。" },
+  { value: "quota_first", label: "高剩余额度优先", desc: "优先使用官方已知剩余额度更高的账号。" },
+  { value: "use_before_expiry", label: "先用将重置额度", desc: "优先消耗有余量且即将重置的官方订阅额度。" },
+  { value: "free_first", label: "已验证免费优先", desc: "优先选用已明确标记为免费的候选。" },
+  { value: "drain", label: "耗尽后切换", desc: "持续使用当前可用候选，直到受限或耗尽再切换。" },
 ];
 
 export function Routing() {
@@ -130,16 +130,11 @@ export function Routing() {
           value={tab}
           onChange={setTab}
           options={[
-            { value: "rules", label: `有序规则 · ${rules.length}` },
+            { value: "rules", label: `规则 · ${rules.length}` },
             { value: "groups", label: `路由组 · ${s.routingGroups.length}` },
-            { value: "intent", label: s.intentConfig.enabled ? "意图路由 · 开启" : "意图路由" },
-            { value: "explain", label: "决策解释器" },
-            { value: "extensions", label: `中间件与 Hooks · ${s.middlewares.length}/${s.hooks.length}` },
+            { value: "advanced", label: "高级" },
           ]}
         />
-        <span className="ml-auto text-[11.5px] text-fg-3 tabular">
-          路由配置版本 v{s.routingVersion} · 在途请求自动冻结入口快照
-        </span>
       </div>
 
       <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-5">
@@ -154,11 +149,11 @@ export function Routing() {
                   <div className="flex items-center gap-2">
                     <ShieldAlert className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
                     <span>
-                      当前全局流量模式为「
+                      当前流量模式为「
                       <strong className="font-semibold">
-                        {s.settings.trafficMode === "llm_passthrough" ? "LLM 流量直通" : "完全绕过"}
+                        {s.settings.trafficMode === "llm_passthrough" ? "LLM 直通" : "完全绕过"}
                       </strong>
-                      」，所有 Agent 与自定义路由规则已临时暂停，原有配置保持完整；切回「正常路由」立即恢复。
+                      」，自定义路由规则已暂停。
                     </span>
                   </div>
                   <Button
@@ -166,16 +161,21 @@ export function Routing() {
                     variant="default"
                     onClick={() => void s.setGlobalTrafficMode("normal_routing")}
                   >
-                    切回正常路由
+                    恢复正常路由
                   </Button>
                 </div>
               )}
+
+              <SectionCard>
+                <DefaultRow rule={def} focused={s.focusRuleId === def.id} />
+              </SectionCard>
+
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2">
                   <SearchInput
                     value={ruleSearch}
                     onChange={setRuleSearch}
-                    placeholder="搜索规则名、Agent、模型或 Host"
+                    placeholder="搜索规则、Agent、模型或域名"
                     className="w-[220px]"
                   />
                   <Select
@@ -183,18 +183,24 @@ export function Routing() {
                     value={ruleActionFilter}
                     onChange={(v) => setRuleActionFilter(v as typeof ruleActionFilter)}
                     options={[
-                      { value: "all", label: `全部动作 · ${rules.length}` },
-                      { value: "route", label: "指定路由 / 路由组" },
+                      { value: "all", label: `全部规则 · ${rules.length}` },
+                      { value: "route", label: "指定路由" },
                       { value: "keep", label: "保持原模型" },
                       { value: "passthrough", label: "透传" },
-                      { value: "bypass", label: "绕过 Gateway" },
+                      { value: "bypass", label: "绕过网关" },
                     ]}
-                    className="w-[155px]"
+                    className="w-[140px]"
                   />
                 </div>
                 <div className="flex items-center gap-2">
-                  <Button size="sm" onClick={() => setEditing(def)}>
-                    <Sparkles className="size-3" /> Dry-Run 验证
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setTab("advanced");
+                      s.setRoutingAdvancedTab("test");
+                    }}
+                  >
+                    <Sparkles className="size-3" /> 路由测试
                   </Button>
                   <Button size="sm" variant="primary" onClick={() => setEditing(newRule())}>
                     <Plus className="size-3" /> 新建规则
@@ -202,71 +208,103 @@ export function Routing() {
                 </div>
               </div>
 
-              <SectionCard>
-                <div className="overflow-x-auto">
-                  <div className="min-w-[820px]">
-                    <div className="grid h-8 grid-cols-[52px_minmax(150px,1.2fr)_minmax(160px,1.4fr)_minmax(150px,1.1fr)_96px_44px_32px] items-center gap-3 border-b border-line bg-black/[0.02] px-3 text-[11px] font-medium text-fg-3 dark:bg-white/[0.02]">
-                      <span>优先级</span>
-                      <span>名称</span>
-                      <span>匹配条件</span>
-                      <span>动作</span>
-                      <span>24h 命中</span>
-                      <span>启用</span>
-                      <span />
+              {filteredRules.length === 0 ? (
+                <EmptyState
+                  compact
+                  icon={<RouteIcon className="size-5" />}
+                  title={isFiltered ? "没有匹配的规则" : "暂无自定义规则"}
+                  description={
+                    isFiltered
+                      ? undefined
+                      : "未命中自定义规则的请求将使用上方的默认回退策略。"
+                  }
+                  action={
+                    isFiltered ? (
+                      <Button
+                        size="sm"
+                        onClick={() => {
+                          setRuleSearch("");
+                          setRuleActionFilter("all");
+                        }}
+                      >
+                        清除筛选
+                      </Button>
+                    ) : undefined
+                  }
+                />
+              ) : (
+                <SectionCard>
+                  <div className="overflow-x-auto">
+                    <div className="min-w-[720px]">
+                      <div className="grid h-8 grid-cols-[52px_minmax(150px,1.2fr)_minmax(160px,1.4fr)_minmax(150px,1.1fr)_44px_32px] items-center gap-3 border-b border-line bg-black/[0.02] px-3 text-[11px] font-medium text-fg-3 dark:bg-white/[0.02]">
+                        <span>优先级</span>
+                        <span>名称</span>
+                        <span>匹配条件</span>
+                        <span>动作</span>
+                        <span>启用</span>
+                        <span />
+                      </div>
+                      {filteredRules.map((r, i) => (
+                        <RuleRow
+                          key={r.id}
+                          rule={r}
+                          index={i}
+                          last={i === filteredRules.length - 1}
+                          reorderDisabled={isFiltered}
+                          focused={s.focusRuleId === r.id}
+                          dragging={dragId === r.id}
+                          dropTarget={overIdx === i && dragId !== r.id}
+                          onEdit={() => setEditing(r)}
+                          onDragStart={() => {
+                            if (!isFiltered) setDragId(r.id);
+                          }}
+                          onDragOver={() => {
+                            if (!isFiltered) setOverIdx(i);
+                          }}
+                          onDrop={() => {
+                            if (dragId && !isFiltered)
+                              s.reorderRule(
+                                dragId,
+                                s.rules.findIndex((x) => x.id === r.id),
+                              );
+                            setDragId(null);
+                            setOverIdx(null);
+                          }}
+                          onDragEnd={() => {
+                            setDragId(null);
+                            setOverIdx(null);
+                          }}
+                        />
+                      ))}
                     </div>
-                    {filteredRules.map((r, i) => (
-                      <RuleRow
-                        key={r.id}
-                        rule={r}
-                        index={i}
-                        last={i === filteredRules.length - 1}
-                        reorderDisabled={isFiltered}
-                        focused={s.focusRuleId === r.id}
-                        dragging={dragId === r.id}
-                        dropTarget={overIdx === i && dragId !== r.id}
-                        onEdit={() => setEditing(r)}
-                        onDragStart={() => {
-                          if (!isFiltered) setDragId(r.id);
-                        }}
-                        onDragOver={() => {
-                          if (!isFiltered) setOverIdx(i);
-                        }}
-                        onDrop={() => {
-                          if (dragId && !isFiltered)
-                            s.reorderRule(
-                              dragId,
-                              s.rules.findIndex((x) => x.id === r.id),
-                            );
-                          setDragId(null);
-                          setOverIdx(null);
-                        }}
-                        onDragEnd={() => {
-                          setDragId(null);
-                          setOverIdx(null);
-                        }}
-                      />
-                    ))}
-                    <DefaultRow rule={def} focused={s.focusRuleId === def.id} />
                   </div>
-                </div>
-              </SectionCard>
+                </SectionCard>
+              )}
 
-              <p className="text-[11.5px] text-fg-3">
-                {isFiltered
-                  ? "已启用搜索/筛选：清除筛选条件后可拖拽或调整规则优先级。全局默认规则固定在最后。"
-                  : "拖动行或使用上下箭头调整优先级。全局默认规则固定在最后，不可禁用（停止接管请使用工具栏开关）。"}
-              </p>
+              {rules.length > 0 && (
+                <p className="text-[11.5px] text-fg-3">
+                  {isFiltered
+                    ? "清除筛选后可拖拽或调整规则顺序。"
+                    : "按从上到下顺序匹配，双击行可编辑详情。"}
+                </p>
+              )}
             </>
           )}
 
           {tab === "groups" && <RoutingGroupsTab />}
-          {tab === "intent" && <IntentRoutingTab />}
-          {tab === "explain" && <RoutingExplainTab />}
-          {tab === "extensions" && <ExtensionsTab />}
+          {tab === "advanced" && <RoutingAdvancedTab />}
         </div>
       </div>
 
-      <RuleEditor rule={editing} onClose={() => setEditing(null)} />
+      <RuleEditor
+        rule={editing}
+        onClose={() => setEditing(null)}
+        onOpenTest={() => {
+          setEditing(null);
+          setTab("advanced");
+          s.setRoutingAdvancedTab("test");
+        }}
+      />
     </div>
   );
 }
@@ -324,7 +362,7 @@ function RuleRow({
       onDragEnd={onDragEnd}
       onDoubleClick={onEdit}
       className={cn(
-        "group grid min-h-[44px] grid-cols-[52px_minmax(150px,1.2fr)_minmax(160px,1.4fr)_minmax(150px,1.1fr)_96px_44px_32px] items-center gap-3 border-b border-line px-3 py-1.5 text-[12.5px] transition-colors hover:bg-hover",
+        "group grid min-h-[44px] grid-cols-[52px_minmax(150px,1.2fr)_minmax(160px,1.4fr)_minmax(150px,1.1fr)_44px_32px] items-center gap-3 border-b border-line px-3 py-1.5 text-[12.5px] transition-colors last:border-b-0 hover:bg-hover",
         !rule.enabled && "text-fg-3",
         focused && "bg-accent-soft",
         dragging && "opacity-40",
@@ -366,7 +404,7 @@ function RuleRow({
         <span className="min-w-0">
           <span className="block truncate font-medium">{rule.name}</span>
           {rule.origin === "agent" && (
-            <span className="block text-[10.5px] text-accent-fg">来自 Agent 快捷策略</span>
+            <span className="block text-[10.5px] text-accent-fg">Agent 策略</span>
           )}
         </span>
       </button>
@@ -379,12 +417,6 @@ function RuleRow({
       </span>
       <span className="truncate">
         <ActionTag action={rule.action} />
-      </span>
-      <span className="text-[11.5px] text-fg-2 tabular">
-        {rule.hits24h.toLocaleString()}
-        <span className="block text-[10.5px] text-fg-3">
-          {rule.lastHitAt ? ago(rule.lastHitAt, s.now) : "未命中"}
-        </span>
       </span>
       <Switch
         size="sm"
@@ -488,13 +520,12 @@ function DefaultRow({ rule, focused }: { rule: Rule; focused: boolean }) {
     <div
       data-rule={rule.id}
       className={cn(
-        "flex flex-wrap items-center gap-3 bg-black/[0.02] px-3 py-2.5 text-[12.5px] dark:bg-white/[0.02]",
+        "flex flex-wrap items-center gap-3 px-4 py-3 text-[12.5px]",
         focused && "bg-accent-soft",
       )}
     >
-      <span className="w-[52px] pl-[18px] font-mono text-[11px] text-fg-3">∞</span>
-      <span className="font-medium">全局默认</span>
-      <span className="text-fg-2">所有未匹配请求，以及「继承默认」的 Agent</span>
+      <span className="font-medium text-fg">默认回退</span>
+      <span className="text-fg-2">其他规则未匹配时生效</span>
       <div className="ml-auto flex flex-wrap items-center gap-2">
         <Select
           ariaLabel="默认策略"
@@ -526,7 +557,7 @@ function DefaultRow({ rule, focused }: { rule: Rule; focused: boolean }) {
             { value: "keep", label: "保持原模型" },
             { value: "route", label: "指定模型" },
             { value: "passthrough", label: "透传" },
-            ...(kind === "bypass" ? [{ value: "bypass", label: "绕过 Gateway" }] : []),
+            ...(kind === "bypass" ? [{ value: "bypass", label: "绕过网关" }] : []),
           ]}
           className="w-[120px]"
         />
@@ -545,52 +576,29 @@ function DefaultRow({ rule, focused }: { rule: Rule; focused: boolean }) {
             className="w-[170px]"
           />
         )}
-        <span className="text-[11.5px] text-fg-2 tabular">{rule.hits24h} 次 / 24h</span>
       </div>
     </div>
   );
 }
 
-function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void }) {
+function RuleEditor({
+  rule,
+  onClose,
+  onOpenTest,
+}: {
+  rule: Rule | null;
+  onClose: () => void;
+  onOpenTest: () => void;
+}) {
   const s = useQio();
   const [draft, setDraft] = React.useState<Rule | null>(rule);
   React.useEffect(() => setDraft(rule), [rule]);
-  const [sim, setSim] = React.useState({
-    app: "",
-    host: "api.anthropic.com",
-    port: "443",
-    ingress: "system_proxy" as IngressMode,
-  });
-  const [simRunning, setSimRunning] = React.useState(false);
-  const [simResult, setSimResult] = React.useState<PolicyDecision | null>(null);
-  const [simError, setSimError] = React.useState<string | null>(null);
-  const runSim = async () => {
-    setSimRunning(true);
-    setSimError(null);
-    try {
-      const agent =
-        sim.app && sim.app !== UNKNOWN_ID ? s.agents.find((a) => a.id === sim.app) : undefined;
-      const r = await api.dryRun({
-        host: sim.host.trim() || "example.com",
-        port: Number(sim.port) || 443,
-        ingressMode: sim.ingress,
-        appStableKey: agent?.stableKey,
-      });
-      setSimResult(r);
-    } catch (e) {
-      setSimResult(null);
-      setSimError(e instanceof ApiError ? e.userMessage : String(e));
-    } finally {
-      setSimRunning(false);
-    }
-  };
   if (!draft)
     return (
       <Drawer open={false} onOpenChange={onClose} label="编辑规则">
         {null}
       </Drawer>
     );
-  const isDefault = draft.origin === "default";
   const exists = s.rules.some((r) => r.id === draft.id);
   const isAgent = draft.origin === "agent";
   const agentForBypass = draft.match.app
@@ -602,7 +610,7 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
     ? bypassAvailability(agentForBypass, s.settings)
     : {
         ok: false,
-        reason: "只有指定了 CLI Agent 的规则才能绕过；其他流量请用「绕过列表」按域名绕过。",
+        reason: "仅指定具体 CLI Agent 的规则支持绕过；按域名绕过请前往网络规则。",
       };
   const setMatch = (k: keyof Rule["match"], v: string) =>
     setDraft({ ...draft, match: { ...draft.match, [k]: v || undefined } });
@@ -617,7 +625,7 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
     <Drawer open={!!rule} onOpenChange={(v) => !v && onClose()} label="编辑规则" width={460}>
       <div className="flex items-center gap-2 border-b border-line px-5 py-3.5">
         <DialogTitle className="flex-1 text-[15px] font-semibold">
-          {isDefault ? "Dry-Run 规则模拟" : exists ? "编辑规则" : "新建规则"}
+          {exists ? "编辑规则" : "新建规则"}
         </DialogTitle>
         <DialogClose
           aria-label="关闭"
@@ -627,214 +635,127 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
         </DialogClose>
       </div>
       <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[12.5px]">
-        {!isDefault && (
-          <>
-            {isAgent && (
-              <div className="mb-3 rounded-[9px] bg-accent-soft px-3 py-2 text-[12px]">
-                这是 Agent 规则，与 Agents 页快捷策略共用同一份配置。匹配条件固定为该 Agent。
-              </div>
-            )}
-            <div className="grid grid-cols-[72px_1fr] items-center gap-x-3 gap-y-2.5">
-              <label className="text-fg-2">名称</label>
-              <Input
-                value={draft.name}
-                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                className="h-7"
-                disabled={isAgent}
-              />
-              <span className="col-span-2 pt-2 text-[11px] font-semibold text-fg-3">
-                匹配条件（全部满足，支持 * 通配和逗号分隔）
-              </span>
-              <label className="text-fg-2">应用</label>
-              <Select
-                value={draft.match.app ?? ""}
-                onChange={(v) => setMatch("app", v)}
-                options={appOptions}
-                size="md"
-                className="w-full"
-                disabled={isAgent}
-              />
-              <label className="text-fg-2">进程</label>
-              <Input
-                value={draft.match.process ?? ""}
-                onChange={(e) => setMatch("process", e.target.value)}
-                placeholder="例如 python3"
-                className="h-7 font-mono"
-              />
-              <label className="text-fg-2">Endpoint</label>
-              <Input
-                value={draft.match.endpoint ?? ""}
-                onChange={(e) => setMatch("endpoint", e.target.value)}
-                placeholder="例如 api.openai.com"
-                className="h-7 font-mono"
-              />
-              <label className="text-fg-2">原始模型</label>
-              <Input
-                value={draft.match.model ?? ""}
-                onChange={(e) => setMatch("model", e.target.value)}
-                placeholder="例如 claude-opus-*"
-                className="h-7 font-mono"
-              />
-            </div>
-            <div className="mt-5 mb-2 text-[11px] font-semibold text-fg-3">动作</div>
-            <StrategyPicker
-              value={draft.action}
-              onChange={(st: Strategy) => st.kind !== "inherit" && setDraft({ ...draft, action: st })}
-              defaultAction={def}
-              models={s.models}
-              providers={s.providers}
-              allowInherit={false}
-              bypass={bypass}
-              recentModel={s.recentModels[0]}
-            />
-            {draft.action.kind === "route" && (s.routingGroups.length > 0 || s.intentConfig.enabled) && (
-              <div className="mt-2.5 flex flex-col gap-1.5 rounded-lg border border-line px-2.5 py-2 text-[11.5px]">
-                <div className="flex items-center gap-2">
-                  <span className="text-fg-2">绑定路由组 / 意图</span>
-                  <Select
-                    ariaLabel="选择路由组"
-                    value={
-                      draft.action.provider.startsWith("group:") || draft.action.provider === "intent:auto"
-                        ? draft.action.provider
-                        : ""
-                    }
-                    onChange={(val) => {
-                      if (draft.action.kind !== "route") return;
-                      if (!val) {
-                        const firstModel = s.models.find((m) => m.enabled) ?? s.models[0];
-                        const directProvider =
-                          firstModel?.providers.find((pid) => s.providers.some((p) => p.id === pid && p.enabled)) ??
-                          firstModel?.providers[0] ??
-                          s.providers.find((p) => p.enabled)?.id ??
-                          s.providers[0]?.id ??
-                          "";
-                        setDraft({
-                          ...draft,
-                          action: {
-                            ...draft.action,
-                            provider: directProvider,
-                            model: draft.action.model || firstModel?.id || "",
-                          },
-                        });
-                        return;
-                      }
-                      setDraft({
-                        ...draft,
-                        action: { ...draft.action, provider: val },
-                      });
-                    }}
-                    options={[
-                      { value: "", label: "使用直连 Provider" },
-                      { value: "intent:auto", label: "自动意图路由 (intent:auto)" },
-                      ...s.routingGroups.map((g) => ({
-                        value: `group:${g.id}`,
-                        label: `${g.name} (${g.strategy})`,
-                      })),
-                    ]}
-                    className="flex-1"
-                  />
-                </div>
-                {(draft.action.provider.startsWith("group:") ||
-                  draft.action.provider === "intent:auto") && (
-                  <div className="text-[11px] text-fg-3">
-                    已绑定动态调度池：运行时将由所选路由组 / Intent Classifier 选择具体模型与 Provider。
-                  </div>
-                )}
-              </div>
-            )}
-          </>
+        {isAgent && (
+          <div className="mb-3 rounded-[9px] bg-accent-soft px-3 py-2 text-[12px]">
+            关联 Agent 策略，匹配条件固定为该应用。
+          </div>
         )}
-
-        <div className={cn("rounded-[10px] bg-black/[0.03] p-3 dark:bg-white/[0.04]", !isDefault && "mt-5")}>
-          <div className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold">
-            <Sparkles className="size-3.5 text-accent" /> 模拟匹配
-            <span className="ml-auto font-normal text-[10.5px] text-fg-3">
-              调用后端 POST /api/rules/dry-run
-            </span>
-          </div>
-          <div className="grid grid-cols-3 gap-2">
-            <Select
-              value={sim.app}
-              onChange={(v) => setSim({ ...sim, app: v })}
-              options={appOptions}
-              className="w-full"
-              ariaLabel="模拟应用"
-            />
-            <Input
-              value={sim.host}
-              onChange={(e) => setSim({ ...sim, host: e.target.value })}
-              className="font-mono"
-              aria-label="模拟 Endpoint 主机"
-            />
-            <Input
-              value={sim.port}
-              onChange={(e) => setSim({ ...sim, port: e.target.value.replace(/\D/g, "") })}
-              className="font-mono"
-              aria-label="模拟端口"
-              placeholder="443"
-            />
-          </div>
-          <div className="mt-2 flex items-center gap-2">
-            <Select
-              value={sim.ingress}
-              onChange={(v) => setSim({ ...sim, ingress: v as IngressMode })}
-              options={[
-                { value: "system_proxy", label: "入口：系统代理" },
-                { value: "cli_wrapper", label: "入口：CLI Shell 集成" },
-                { value: "console_launch", label: "入口：控制台启动" },
-                { value: "network_extension", label: "入口：Network Extension" },
-              ]}
-              className="w-[180px]"
-              ariaLabel="模拟接入入口"
-            />
-            <Button size="sm" disabled={simRunning} onClick={() => void runSim()}>
-              {simRunning ? <Spinner className="size-3" /> : null} 运行模拟
-            </Button>
-          </div>
-          {simError && (
-            <div className="mt-2 text-[12px] text-err">dry-run 失败：{simError}</div>
-          )}
-          {simResult && (
-            <>
-              <div className="mt-2.5 text-[12px]">
-                决策 <b>{simResult.decision}</b>
-                {simResult.strategy.kind !== "inherit" && (
-                  <>
-                    {" "}
-                    → {STRATEGY_META[simResult.strategy.kind].label}
-                    {simResult.strategy.kind === "route" &&
-                      `（${actionLabel(simResult.strategy, s.models, s.providers)}）`}
-                  </>
-                )}
-                <span className="text-fg-3"> · 阶段 {simResult.phase}</span>
-                {simResult.endpointId && (
-                  <span className="text-fg-3"> · Endpoint {simResult.endpointId}</span>
-                )}
-              </div>
-              <div className="mt-0.5 text-[11.5px] text-fg-2">{simResult.reason}</div>
-              <ol className="mt-1.5 flex flex-col gap-0.5 text-[11px] text-fg-3">
-                {simResult.trace.map((t, i) => (
-                  <li key={t.ruleId + i}>
-                    {t.matched ? "✓" : "·"} {t.name}：{t.note}
-                  </li>
-                ))}
-              </ol>
-              {simResult.routingExplanation && (
-                <div className="mt-2 rounded border border-line bg-surface p-2 text-[11px]">
-                  <ExplanationSummary exp={simResult.routingExplanation} />
-                </div>
-              )}
-            </>
-          )}
-          {!simResult && !simError && (
-            <div className="mt-2 text-[11px] text-fg-3">
-              输入连接特征，由后台真实 PolicyEvaluator 返回命中规则与解释链。
-            </div>
-          )}
+        <div className="grid grid-cols-[72px_1fr] items-center gap-x-3 gap-y-2.5">
+          <label className="text-fg-2">名称</label>
+          <Input
+            value={draft.name}
+            onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+            className="h-7"
+            disabled={isAgent}
+          />
+          <span className="col-span-2 pt-2 text-[11px] font-semibold text-fg-3">匹配条件</span>
+          <label className="text-fg-2">应用</label>
+          <Select
+            value={draft.match.app ?? ""}
+            onChange={(v) => setMatch("app", v)}
+            options={appOptions}
+            size="md"
+            className="w-full"
+            disabled={isAgent}
+          />
+          <label className="text-fg-2">进程</label>
+          <Input
+            value={draft.match.process ?? ""}
+            onChange={(e) => setMatch("process", e.target.value)}
+            placeholder="例如 python3"
+            className="h-7 font-mono"
+          />
+          <label className="text-fg-2">Endpoint</label>
+          <Input
+            value={draft.match.endpoint ?? ""}
+            onChange={(e) => setMatch("endpoint", e.target.value)}
+            placeholder="例如 api.openai.com"
+            className="h-7 font-mono"
+          />
+          <label className="text-fg-2">原始模型</label>
+          <Input
+            value={draft.match.model ?? ""}
+            onChange={(e) => setMatch("model", e.target.value)}
+            placeholder="例如 claude-opus-*"
+            className="h-7 font-mono"
+          />
         </div>
+        <div className="mt-5 mb-2 text-[11px] font-semibold text-fg-3">动作</div>
+        <StrategyPicker
+          value={draft.action}
+          onChange={(st: Strategy) => st.kind !== "inherit" && setDraft({ ...draft, action: st })}
+          defaultAction={def}
+          models={s.models}
+          providers={s.providers}
+          allowInherit={false}
+          bypass={bypass}
+          recentModel={s.recentModels[0]}
+        />
+        {draft.action.kind === "route" && (s.routingGroups.length > 0 || s.intentConfig.enabled) && (
+          <div className="mt-2.5 flex items-center gap-2 rounded-lg border border-line px-2.5 py-2 text-[11.5px]">
+            <span className="text-fg-2">路由组 / 意图</span>
+            <Select
+              ariaLabel="选择路由组"
+              value={
+                draft.action.provider.startsWith("group:") || draft.action.provider === "intent:auto"
+                  ? draft.action.provider
+                  : ""
+              }
+              onChange={(val) => {
+                if (draft.action.kind !== "route") return;
+                if (!val) {
+                  const firstModel = s.models.find((m) => m.enabled) ?? s.models[0];
+                  const directProvider =
+                    firstModel?.providers.find((pid) => s.providers.some((p) => p.id === pid && p.enabled)) ??
+                    firstModel?.providers[0] ??
+                    s.providers.find((p) => p.enabled)?.id ??
+                    s.providers[0]?.id ??
+                    "";
+                  setDraft({
+                    ...draft,
+                    action: {
+                      ...draft.action,
+                      provider: directProvider,
+                      model: draft.action.model || firstModel?.id || "",
+                    },
+                  });
+                  return;
+                }
+                setDraft({
+                  ...draft,
+                  action: { ...draft.action, provider: val },
+                });
+              }}
+              options={[
+                { value: "", label: "直连 Provider" },
+                { value: "intent:auto", label: "自动意图路由" },
+                ...s.routingGroups.map((g) => ({
+                  value: `group:${g.id}`,
+                  label: g.name,
+                })),
+              ]}
+              className="flex-1"
+            />
+          </div>
+        )}
+        {exists && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3 text-[11.5px] text-fg-3">
+            <span>
+              24h 命中 {draft.hits24h.toLocaleString()} 次 ·{" "}
+              {draft.lastHitAt ? `最近 ${ago(draft.lastHitAt, s.now)}` : "尚未命中"}
+            </span>
+            <button
+              type="button"
+              onClick={onOpenTest}
+              className="text-accent-fg hover:underline"
+            >
+              前往「路由测试」验证 →
+            </button>
+          </div>
+        )}
       </div>
       <div className="flex items-center gap-2 border-t border-line bg-sunken/60 px-5 py-3">
-        {!isDefault && exists && (
+        {exists && (
           <Button
             size="md"
             className="text-err"
@@ -848,21 +769,19 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
         )}
         <div className="flex-1" />
         <Button size="md" onClick={onClose}>
-          {isDefault ? "关闭" : "取消"}
+          取消
         </Button>
-        {!isDefault && (
-          <Button
-            size="md"
-            variant="primary"
-            disabled={!draft.name.trim()}
-            onClick={() => {
-              s.saveRule(draft);
-              onClose();
-            }}
-          >
-            保存
-          </Button>
-        )}
+        <Button
+          size="md"
+          variant="primary"
+          disabled={!draft.name.trim()}
+          onClick={() => {
+            s.saveRule(draft);
+            onClose();
+          }}
+        >
+          保存
+        </Button>
       </div>
     </Drawer>
   );
@@ -873,11 +792,11 @@ function RuleEditor({ rule, onClose }: { rule: Rule | null; onClose: () => void 
 /* ------------------------------------------------------------------ */
 
 const AFFINITY_MODES: { value: AffinityMode; label: string; desc: string }[] = [
-  { value: "auto", label: "Auto（自动协调）", desc: "按可获取最佳 Session Key 保持粘性，目标不可用时安全故障切换。" },
-  { value: "session", label: "Session（会话粘性）", desc: "同会话优先复用原候选，缓存/上下文连贯优先，失效可安全切换。" },
-  { value: "turn", label: "Turn（单轮绑定）", desc: "仅锁定当前单轮请求，下一轮按策略重新排序，避免单节点长期偏斜。" },
-  { value: "off", label: "Off（关闭粘性）", desc: "每次请求完全独立评估策略排序，绝不使用历史会话记忆。" },
-  { value: "strict", label: "Strict（严格禁止静默切换）", desc: "绑定目标离线/熔断或失败时直接显式报错，绝不静默切换其他节点。" },
+  { value: "auto", label: "自动", desc: "同会话优先复用原节点，故障时自动切换。" },
+  { value: "session", label: "会话粘性", desc: "同会话固定命中同一候选，不可用时再切换。" },
+  { value: "turn", label: "单轮绑定", desc: "仅在单轮请求内保持绑定，下轮重新调度。" },
+  { value: "off", label: "关闭", desc: "每次请求独立选择候选。" },
+  { value: "strict", label: "严格模式", desc: "绑定目标不可用时直接报错，不自动切换。" },
 ];
 
 const DEFAULT_FAILOVER_POLICY: FailoverPolicy = {
@@ -893,9 +812,9 @@ const DEFAULT_FAILOVER_POLICY: FailoverPolicy = {
 
 function circuitBadgeLabel(snap?: ProviderCircuitSnapshot): string | null {
   if (!snap) return null;
-  if (snap.state === "open") return "熔断 Open";
-  if (snap.state === "half_open") return `半开恢复 ${snap.recoveryRampPct}%`;
-  return snap.failureCount > 0 ? `闭合 (失败 ${snap.failureCount})` : "正常 Closed";
+  if (snap.state === "open") return "已熔断";
+  if (snap.state === "half_open") return `恢复中 ${snap.recoveryRampPct}%`;
+  return snap.failureCount > 0 ? `失败 ${snap.failureCount} 次` : null;
 }
 
 function RoutingGroupsTab() {
@@ -944,33 +863,25 @@ function RoutingGroupsTab() {
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[12px] text-fg-2">
-          将多个 Provider / Model / 官方订阅账号编组并选择可解释调度策略；策略排序前恒经过资格过滤（健康/协议/上下文/额度/熔断）。
-        </span>
-        <div className="flex flex-wrap items-center gap-2">
-          <Chip>活跃粘性会话 {s.activeAffinitySessions}</Chip>
-          <Button
-            size="sm"
-            disabled={s.activeAffinitySessions === 0}
-            onClick={() => void s.clearRoutingSessions()}
-          >
-            清理会话粘性
-          </Button>
-          <Button size="sm" variant="primary" onClick={() => setCreating(true)}>
-            <Plus className="size-3" /> 新建路由组
-          </Button>
-        </div>
+      <div className="flex items-center justify-end gap-2">
+        <Button size="sm" variant="primary" onClick={() => setCreating(true)}>
+          <Plus className="size-3" /> 新建路由组
+        </Button>
       </div>
 
       {s.routingGroups.length === 0 ? (
         <EmptyState
+          compact
           icon={<Layers className="size-5" />}
           title="暂无路由组"
-          description="点击「新建路由组」创建候选池，支持 12 种透明调度策略与规则绑定（group:<id>）。"
+          action={
+            <Button size="sm" variant="primary" onClick={() => setCreating(true)}>
+              新建路由组
+            </Button>
+          }
         />
       ) : (
-        <div className="grid gap-4 lg:grid-cols-[300px_1fr]">
+        <div className="grid gap-4 lg:grid-cols-[280px_1fr]">
           <SectionCard>
             <div className="divide-y divide-line">
               {s.routingGroups.map((g) => (
@@ -986,8 +897,9 @@ function RoutingGroupsTab() {
                   <Layers className="size-4 shrink-0 text-fg-3" />
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-[13px] font-medium">{g.name}</div>
-                    <div className="truncate font-mono text-[11px] text-fg-3">
-                      {g.id} · {g.strategy} · {g.affinityMode ?? "auto"} · {g.candidates.length} 候选
+                    <div className="truncate text-[11px] text-fg-3">
+                      {ROUTING_STRATEGIES.find((x) => x.value === g.strategy)?.label ?? g.strategy} ·{" "}
+                      {g.candidates.length} 候选
                     </div>
                   </div>
                   {!g.enabled && <Chip>已禁用</Chip>}
@@ -999,7 +911,6 @@ function RoutingGroupsTab() {
           {selected && (
             <SectionCard
               title={selected.name}
-              subtitle={`ID: ${selected.id} · 候选 ${selected.candidates.length} 个`}
               action={
                 <div className="flex items-center gap-2">
                   <Switch
@@ -1024,19 +935,20 @@ function RoutingGroupsTab() {
               }
             >
               <div className="flex flex-col gap-4 p-4 text-[12.5px]">
-                <div className="grid grid-cols-[100px_1fr] items-center gap-x-3 gap-y-2.5">
+                <div className="grid grid-cols-[96px_1fr] items-center gap-x-3 gap-y-2.5">
                   <label className="text-fg-2">调度策略</label>
-                  <Select
-                    value={selected.strategy}
-                    onChange={(v) =>
-                      void s.patchRoutingGroup(selected.id, { strategy: v as RoutingStrategy })
-                    }
-                    options={ROUTING_STRATEGIES.map((x) => ({ value: x.value, label: x.label }))}
-                    className="w-[280px]"
-                  />
-                  <span className="text-fg-2">策略语义</span>
-                  <div className="rounded-lg bg-black/[0.03] px-3 py-1.5 text-[11.5px] text-fg-2 dark:bg-white/[0.04]">
-                    {strategyMeta?.desc}
+                  <div className="flex flex-col gap-1">
+                    <Select
+                      value={selected.strategy}
+                      onChange={(v) =>
+                        void s.patchRoutingGroup(selected.id, { strategy: v as RoutingStrategy })
+                      }
+                      options={ROUTING_STRATEGIES.map((x) => ({ value: x.value, label: x.label }))}
+                      className="w-[260px]"
+                    />
+                    {strategyMeta?.desc && (
+                      <span className="text-[11px] text-fg-3">{strategyMeta.desc}</span>
+                    )}
                   </div>
                   <label className="text-fg-2">默认模型</label>
                   <Input
@@ -1046,156 +958,15 @@ function RoutingGroupsTab() {
                       void s.patchRoutingGroup(selected.id, { defaultModel: e.target.value })
                     }
                     placeholder="如 gpt-4o"
-                    className="h-7 max-w-[280px] font-mono"
+                    className="h-7 max-w-[260px] font-mono"
                   />
-                  <label className="text-fg-2">Fallback 组</label>
-                  <Select
-                    value={selected.fallbackGroupId ?? ""}
-                    onChange={(v) =>
-                      void s.patchRoutingGroup(selected.id, { fallbackGroupId: v })
-                    }
-                      options={[
-                        { value: "", label: "无备用 Group" },
-                        ...s.routingGroups
-                          .filter((g) => g.id !== selected.id)
-                          .map((g) => ({ value: g.id, label: `${g.name} (${g.id})` })),
-                      ]}
-                      className="w-[280px]"
-                    />
-                  <label className="text-fg-2">Affinity 模式</label>
-                  <Select
-                    value={affinityMode}
-                    onChange={(v) =>
-                      void s.patchRoutingGroup(selected.id, { affinityMode: v as AffinityMode })
-                    }
-                    options={AFFINITY_MODES.map((x) => ({ value: x.value, label: x.label }))}
-                    className="w-[280px]"
-                  />
-                  <span className="text-fg-2">粘性语义</span>
-                  <div className="rounded-lg bg-black/[0.03] px-3 py-1.5 text-[11.5px] text-fg-2 dark:bg-white/[0.04]">
-                    {affinityMeta?.desc}
-                  </div>
-                  <span className="text-fg-2">Failover 策略</span>
-                  <div className="flex flex-col gap-2 rounded-lg border border-line p-3 text-[11.5px]">
-                    <div className="flex flex-wrap items-center gap-3">
-                      <label className="flex items-center gap-1.5 text-fg-2">
-                        最大尝试
-                        <Input
-                          key={`${selected.id}-ma-${policy.maxAttempts}`}
-                          defaultValue={String(policy.maxAttempts)}
-                          onBlur={(e) => {
-                            const n = Math.min(4, Math.max(1, Number(e.target.value) || 3));
-                            void s.patchRoutingGroup(selected.id, {
-                              failoverPolicy: { ...policy, maxAttempts: n },
-                            });
-                          }}
-                          className="h-6.5 w-14 font-mono"
-                        />
-                      </label>
-                      <label className="flex items-center gap-1.5 text-fg-2">
-                        熔断冷却(s)
-                        <Input
-                          key={`${selected.id}-cd-${policy.cooldownSecs}`}
-                          defaultValue={String(policy.cooldownSecs)}
-                          onBlur={(e) => {
-                            const n = Math.max(1, Number(e.target.value) || 30);
-                            void s.patchRoutingGroup(selected.id, {
-                              failoverPolicy: { ...policy, cooldownSecs: n },
-                            });
-                          }}
-                          className="h-6.5 w-16 font-mono"
-                        />
-                      </label>
-                      <label className="flex items-center gap-1.5 text-fg-2">
-                        半开探针上限
-                        <Input
-                          key={`${selected.id}-ho-${policy.halfOpenProbeLimit}`}
-                          defaultValue={String(policy.halfOpenProbeLimit)}
-                          onBlur={(e) => {
-                            const n = Math.max(1, Number(e.target.value) || 1);
-                            void s.patchRoutingGroup(selected.id, {
-                              failoverPolicy: { ...policy, halfOpenProbeLimit: n },
-                            });
-                          }}
-                          className="h-6.5 w-14 font-mono"
-                        />
-                      </label>
-                    </div>
-                    <div className="flex flex-wrap gap-4">
-                      <label className="flex items-center gap-1.5 text-fg-2">
-                        <Switch
-                          size="sm"
-                          checked={policy.retryOnConnectError}
-                          onChange={(v) =>
-                            void s.patchRoutingGroup(selected.id, {
-                              failoverPolicy: { ...policy, retryOnConnectError: v },
-                            })
-                          }
-                          label="连接/TLS预检失败切换"
-                        />
-                        连接失败切换
-                      </label>
-                      <label className="flex items-center gap-1.5 text-fg-2">
-                        <Switch
-                          size="sm"
-                          checked={policy.retryOnRateLimit}
-                          onChange={(v) =>
-                            void s.patchRoutingGroup(selected.id, {
-                              failoverPolicy: { ...policy, retryOnRateLimit: v },
-                            })
-                          }
-                          label="429限流切换"
-                        />
-                        429 限流切换
-                      </label>
-                      <label className="flex items-center gap-1.5 text-fg-2">
-                        <Switch
-                          size="sm"
-                          checked={policy.retryOnServerError}
-                          onChange={(v) =>
-                            void s.patchRoutingGroup(selected.id, {
-                              failoverPolicy: { ...policy, retryOnServerError: v },
-                            })
-                          }
-                          label="5xx服务端错误切换"
-                        />
-                        5xx 切换
-                      </label>
-                      <label className="flex items-center gap-1.5 text-fg-2">
-                        <Switch
-                          size="sm"
-                          checked={policy.retryOnTimeout}
-                          onChange={(v) =>
-                            void s.patchRoutingGroup(selected.id, {
-                              failoverPolicy: { ...policy, retryOnTimeout: v },
-                            })
-                          }
-                          label="超时切换"
-                        />
-                        超时切换
-                      </label>
-                      <label className="flex items-center gap-1.5 text-fg-2">
-                        <Switch
-                          size="sm"
-                          checked={policy.allowNonIdempotentRetry}
-                          onChange={(v) =>
-                            void s.patchRoutingGroup(selected.id, {
-                              failoverPolicy: { ...policy, allowNonIdempotentRetry: v },
-                            })
-                          }
-                          label="允许非幂等5xx/超时切换"
-                        />
-                        非幂等重试（已出流仍硬禁）
-                      </label>
-                    </div>
-                  </div>
                 </div>
 
                 <div>
                   <div className="mb-2 text-[11.5px] font-semibold text-fg-3">候选成员</div>
                   {selected.candidates.length === 0 ? (
                     <div className="rounded-lg border border-dashed border-line px-3 py-2 text-[12px] text-fg-3">
-                      暂无候选成员；空候选组会切换至 Fallback Group 或记录 empty_candidates。
+                      暂无候选成员
                     </div>
                   ) : (
                     <div className="divide-y divide-line rounded-lg border border-line">
@@ -1210,52 +981,59 @@ function RoutingGroupsTab() {
                         const candModel = c.modelId
                           ? s.models.find((m) => m.id === c.modelId)
                           : undefined;
-                        const candWarn = c.providerId && !candProv
-                          ? "Provider 不存在"
-                          : candProv && !candProv.enabled
-                            ? "Provider 已禁用"
-                            : candProv && candProv.health === "down"
-                              ? "Provider 离线"
-                              : candModel && !candModel.enabled
-                                ? "模型已禁用"
-                                : null;
+                        const candWarn =
+                          c.providerId && !candProv
+                            ? "Provider 不存在"
+                            : candProv && !candProv.enabled
+                              ? "Provider 已禁用"
+                              : candProv && candProv.health === "down"
+                                ? "Provider 离线"
+                                : candModel && !candModel.enabled
+                                  ? "模型已禁用"
+                                  : null;
                         return (
-                        <div key={c.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
-                          <span className="font-mono text-[11px] text-fg-3">#{idx + 1}</span>
-                          <Chip tone={candWarn ? "warn" : "neutral"}>
-                            {candProv?.name ?? c.providerId ?? c.nestedGroupId}
-                          </Chip>
-                          {c.modelId && <Chip mono>{c.modelId}</Chip>}
-                          {c.subscriptionAccountId && <Chip>Sub: {c.subscriptionAccountId}</Chip>}
-                          <Chip>weight {c.weight}</Chip>
-                          {c.isFree && <Chip>Free</Chip>}
-                          {cLabel && <Chip>{cLabel}</Chip>}
-                          {candWarn && <Chip tone="warn">⚠ {candWarn}</Chip>}
-                          <div className="ml-auto flex items-center gap-2">
-                            <Switch
-                              size="sm"
-                              checked={c.enabled}
-                              onChange={(v) => {
-                                const next = selected.candidates.map((x) =>
-                                  x.id === c.id ? { ...x, enabled: v } : x,
-                                );
-                                void s.patchRoutingGroup(selected.id, { candidates: next });
-                              }}
-                              label={`启用候选 ${c.id}`}
-                            />
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              className="text-err"
-                              onClick={() => {
-                                const next = selected.candidates.filter((x) => x.id !== c.id);
-                                void s.patchRoutingGroup(selected.id, { candidates: next });
-                              }}
-                            >
-                              <Trash2 className="size-3" />
-                            </Button>
+                          <div key={c.id} className="flex flex-wrap items-center gap-2 px-3 py-2 text-[12px]">
+                            <span className="font-mono text-[11px] text-fg-3">#{idx + 1}</span>
+                            <span className="font-medium text-fg">
+                              {candProv?.name ?? c.providerId ?? c.nestedGroupId}
+                            </span>
+                            {c.modelId && <span className="font-mono text-fg-2">{c.modelId}</span>}
+                            {c.subscriptionAccountId && (
+                              <span className="text-[11px] text-fg-3">
+                                · 订阅 {c.subscriptionAccountId}
+                              </span>
+                            )}
+                            {c.weight > 1 && (
+                              <span className="text-[11px] text-fg-3 tabular">权重 {c.weight}</span>
+                            )}
+                            {c.isFree && <Chip>免费</Chip>}
+                            {cLabel && <Chip tone={cSnap?.state === "open" ? "err" : "warn"}>{cLabel}</Chip>}
+                            {candWarn && <Chip tone="warn">{candWarn}</Chip>}
+                            <div className="ml-auto flex items-center gap-2">
+                              <Switch
+                                size="sm"
+                                checked={c.enabled}
+                                onChange={(v) => {
+                                  const next = selected.candidates.map((x) =>
+                                    x.id === c.id ? { ...x, enabled: v } : x,
+                                  );
+                                  void s.patchRoutingGroup(selected.id, { candidates: next });
+                                }}
+                                label={`启用候选 ${c.id}`}
+                              />
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                className="text-err"
+                                onClick={() => {
+                                  const next = selected.candidates.filter((x) => x.id !== c.id);
+                                  void s.patchRoutingGroup(selected.id, { candidates: next });
+                                }}
+                              >
+                                <Trash2 className="size-3" />
+                              </Button>
+                            </div>
                           </div>
-                        </div>
                         );
                       })}
                     </div>
@@ -1281,25 +1059,28 @@ function RoutingGroupsTab() {
                       }
                       onChange={(v) => setNewCandModel(v === "__custom__" ? "custom-model" : v)}
                       options={[
-                        { value: "", label: "遵循 Group 默认模型" },
+                        { value: "", label: "遵循默认模型" },
                         ...s.models
                           .filter(
-                            (m) => !newCandProvider || m.providers.includes(newCandProvider) || m.providers.length === 0,
+                            (m) =>
+                              !newCandProvider ||
+                              m.providers.includes(newCandProvider) ||
+                              m.providers.length === 0,
                           )
                           .map((m) => ({
                             value: m.id,
                             label: m.enabled ? m.id : `${m.id} (已禁用)`,
                           })),
-                        { value: "__custom__", label: "自定义模型 ID…" },
+                        { value: "__custom__", label: "自定义模型…" },
                       ]}
-                      className="w-[180px]"
+                      className="w-[170px]"
                     />
                     {newCandModel !== "" && !s.models.some((m) => m.id === newCandModel) && (
                       <Input
                         value={newCandModel === "custom-model" ? "" : newCandModel}
                         onChange={(e) => setNewCandModel(e.target.value || "custom-model")}
-                        placeholder="输入模型 ID"
-                        className="h-7 w-[140px] font-mono"
+                        placeholder="模型 ID"
+                        className="h-7 w-[130px] font-mono"
                       />
                     )}
                     <Select
@@ -1307,26 +1088,197 @@ function RoutingGroupsTab() {
                       value={newCandSub}
                       onChange={setNewCandSub}
                       options={[
-                        { value: "", label: "不使用订阅账号" },
+                        { value: "", label: "不绑定订阅" },
                         ...s.subscriptions
                           .filter((sub) => !newCandProvider || sub.providerId === newCandProvider)
                           .map((sub) => ({
                             value: sub.id,
-                            label: `${sub.label} (${sub.authStatus})`,
+                            label: sub.label,
                           })),
                       ]}
-                      className="w-[170px]"
+                      className="w-[150px]"
                     />
                     <Input
                       value={newCandWeight}
                       onChange={(e) => setNewCandWeight(e.target.value.replace(/\D/g, ""))}
                       placeholder="权重"
-                      className="h-7 w-[64px] font-mono"
+                      className="h-7 w-[60px] font-mono"
                     />
                     <Button size="sm" disabled={!newCandProvider} onClick={() => void addCandidate()}>
                       <Plus className="size-3" /> 添加候选
                     </Button>
                   </div>
+                </div>
+
+                <div className="border-t border-line pt-3">
+                  <DisclosureSection
+                    variant="plain"
+                    title="高级配置"
+                    summary={
+                      selected.fallbackGroupId || s.activeAffinitySessions > 0
+                        ? `会话粘性 · 活跃 ${s.activeAffinitySessions}`
+                        : "回退组、粘性与故障切换"
+                    }
+                  >
+                    <div className="flex flex-col gap-3">
+                      <div className="grid grid-cols-[96px_1fr] items-center gap-x-3 gap-y-2.5">
+                        <label className="text-fg-2">备用路由组</label>
+                        <Select
+                          value={selected.fallbackGroupId ?? ""}
+                          onChange={(v) =>
+                            void s.patchRoutingGroup(selected.id, { fallbackGroupId: v })
+                          }
+                          options={[
+                            { value: "", label: "无备用路由组" },
+                            ...s.routingGroups
+                              .filter((g) => g.id !== selected.id)
+                              .map((g) => ({ value: g.id, label: g.name })),
+                          ]}
+                          className="w-[260px]"
+                        />
+                        <label className="text-fg-2">会话粘性</label>
+                        <div className="flex flex-col gap-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Select
+                              value={affinityMode}
+                              onChange={(v) =>
+                                void s.patchRoutingGroup(selected.id, {
+                                  affinityMode: v as AffinityMode,
+                                })
+                              }
+                              options={AFFINITY_MODES.map((x) => ({ value: x.value, label: x.label }))}
+                              className="w-[180px]"
+                            />
+                            {s.activeAffinitySessions > 0 && (
+                              <Button
+                                size="xs"
+                                onClick={() => void s.clearRoutingSessions()}
+                              >
+                                清理粘性会话 ({s.activeAffinitySessions})
+                              </Button>
+                            )}
+                          </div>
+                          {affinityMeta?.desc && (
+                            <span className="text-[11px] text-fg-3">{affinityMeta.desc}</span>
+                          )}
+                        </div>
+                        <span className="self-start pt-1 text-fg-2">Failover</span>
+                        <div className="flex flex-col gap-2 text-[11.5px]">
+                          <div className="flex flex-wrap items-center gap-3">
+                            <label className="flex items-center gap-1.5 text-fg-2">
+                              最大尝试
+                              <Input
+                                key={`${selected.id}-ma-${policy.maxAttempts}`}
+                                defaultValue={String(policy.maxAttempts)}
+                                onBlur={(e) => {
+                                  const n = Math.min(4, Math.max(1, Number(e.target.value) || 3));
+                                  void s.patchRoutingGroup(selected.id, {
+                                    failoverPolicy: { ...policy, maxAttempts: n },
+                                  });
+                                }}
+                                className="h-6.5 w-14 font-mono"
+                              />
+                            </label>
+                            <label className="flex items-center gap-1.5 text-fg-2">
+                              冷却(s)
+                              <Input
+                                key={`${selected.id}-cd-${policy.cooldownSecs}`}
+                                defaultValue={String(policy.cooldownSecs)}
+                                onBlur={(e) => {
+                                  const n = Math.max(1, Number(e.target.value) || 30);
+                                  void s.patchRoutingGroup(selected.id, {
+                                    failoverPolicy: { ...policy, cooldownSecs: n },
+                                  });
+                                }}
+                                className="h-6.5 w-16 font-mono"
+                              />
+                            </label>
+                            <label className="flex items-center gap-1.5 text-fg-2">
+                              探针上限
+                              <Input
+                                key={`${selected.id}-ho-${policy.halfOpenProbeLimit}`}
+                                defaultValue={String(policy.halfOpenProbeLimit)}
+                                onBlur={(e) => {
+                                  const n = Math.max(1, Number(e.target.value) || 1);
+                                  void s.patchRoutingGroup(selected.id, {
+                                    failoverPolicy: { ...policy, halfOpenProbeLimit: n },
+                                  });
+                                }}
+                                className="h-6.5 w-14 font-mono"
+                              />
+                            </label>
+                          </div>
+                          <div className="flex flex-wrap gap-4">
+                            <label className="flex items-center gap-1.5 text-fg-2">
+                              <Switch
+                                size="sm"
+                                checked={policy.retryOnConnectError}
+                                onChange={(v) =>
+                                  void s.patchRoutingGroup(selected.id, {
+                                    failoverPolicy: { ...policy, retryOnConnectError: v },
+                                  })
+                                }
+                                label="连接失败切换"
+                              />
+                              连接失败切换
+                            </label>
+                            <label className="flex items-center gap-1.5 text-fg-2">
+                              <Switch
+                                size="sm"
+                                checked={policy.retryOnRateLimit}
+                                onChange={(v) =>
+                                  void s.patchRoutingGroup(selected.id, {
+                                    failoverPolicy: { ...policy, retryOnRateLimit: v },
+                                  })
+                                }
+                                label="429限流切换"
+                              />
+                              429 限流切换
+                            </label>
+                            <label className="flex items-center gap-1.5 text-fg-2">
+                              <Switch
+                                size="sm"
+                                checked={policy.retryOnServerError}
+                                onChange={(v) =>
+                                  void s.patchRoutingGroup(selected.id, {
+                                    failoverPolicy: { ...policy, retryOnServerError: v },
+                                  })
+                                }
+                                label="5xx错误切换"
+                              />
+                              5xx 切换
+                            </label>
+                            <label className="flex items-center gap-1.5 text-fg-2">
+                              <Switch
+                                size="sm"
+                                checked={policy.retryOnTimeout}
+                                onChange={(v) =>
+                                  void s.patchRoutingGroup(selected.id, {
+                                    failoverPolicy: { ...policy, retryOnTimeout: v },
+                                  })
+                                }
+                                label="超时切换"
+                              />
+                              超时切换
+                            </label>
+                            <label className="flex items-center gap-1.5 text-fg-2">
+                              <Switch
+                                size="sm"
+                                checked={policy.allowNonIdempotentRetry}
+                                onChange={(v) =>
+                                  void s.patchRoutingGroup(selected.id, {
+                                    failoverPolicy: { ...policy, allowNonIdempotentRetry: v },
+                                  })
+                                }
+                                label="允许非幂等重试"
+                              />
+                              非幂等重试（已开始输出流时禁止重放）
+                            </label>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </DisclosureSection>
                 </div>
               </div>
             </SectionCard>
@@ -1388,14 +1340,13 @@ function AddGroupSheet({
       open={open}
       onOpenChange={onOpenChange}
       title="新建路由组"
-      description="配置变更加版本并仅作用于后续新请求；禁止自引用与循环嵌套。"
       footer={
         <>
           <Button size="md" onClick={() => onOpenChange(false)}>
             取消
           </Button>
           <Button size="md" variant="primary" disabled={!name.trim()} onClick={() => void submit()}>
-            创建路由组
+            创建
           </Button>
         </>
       }
@@ -1403,26 +1354,26 @@ function AddGroupSheet({
       <div className="grid grid-cols-[100px_1fr] items-center gap-x-3 gap-y-3 px-5 py-3 text-[12.5px]">
         <label className="text-right text-fg-2">名称</label>
         <Input value={name} onChange={(e) => setName(e.target.value)} className="h-7" />
-        <label className="text-right text-fg-2">Group ID</label>
+        <label className="text-right text-fg-2">ID</label>
         <Input
           value={id}
           onChange={(e) => setId(e.target.value)}
           placeholder="可选，如 grp-coding"
           className="h-7 font-mono"
         />
-        <label className="text-right text-fg-2">默认策略</label>
+        <label className="text-right text-fg-2">调度策略</label>
         <Select
           value={strategy}
           onChange={(v) => setStrategy(v as RoutingStrategy)}
           options={ROUTING_STRATEGIES.map((x) => ({ value: x.value, label: x.label }))}
-          className="w-[250px]"
+          className="w-[240px]"
         />
-        <label className="text-right text-fg-2">Affinity</label>
+        <label className="text-right text-fg-2">会话粘性</label>
         <Select
           value={affinityMode}
           onChange={(v) => setAffinityMode(v as AffinityMode)}
           options={AFFINITY_MODES.map((x) => ({ value: x.value, label: x.label }))}
-          className="w-[250px]"
+          className="w-[240px]"
         />
         <label className="text-right text-fg-2">默认模型</label>
         <Input
@@ -1433,6 +1384,33 @@ function AddGroupSheet({
         />
       </div>
     </Sheet>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* 高级：路由测试 · 意图路由 · 扩展                                    */
+/* ------------------------------------------------------------------ */
+
+function RoutingAdvancedTab() {
+  const s = useQio();
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <Segmented
+          size="sm"
+          value={s.routingAdvancedTab}
+          onChange={s.setRoutingAdvancedTab}
+          options={[
+            { value: "test", label: "路由测试" },
+            { value: "intent", label: s.intentConfig.enabled ? "意图路由 · 开启" : "意图路由" },
+            { value: "extensions", label: `扩展 · ${s.middlewares.length + s.hooks.length}` },
+          ]}
+        />
+      </div>
+      {s.routingAdvancedTab === "test" && <RoutingTestTab />}
+      {s.routingAdvancedTab === "intent" && <IntentRoutingTab />}
+      {s.routingAdvancedTab === "extensions" && <ExtensionsTab />}
+    </div>
   );
 }
 
@@ -1484,92 +1462,85 @@ function IntentRoutingTab() {
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex items-start gap-2.5 rounded-xl border border-line bg-surface px-4 py-3 text-[12px]">
-        <ShieldAlert className="mt-0.5 size-4 shrink-0 text-fg-2" />
-        <div>
-          <div className="font-medium text-fg">
-            Intent Routing 默认关闭 · 非强制路径 · 分类失败确定性回退
-          </div>
-          <div className="text-fg-3">
-            轻量分类模型与候选路由池完全解耦；输入默认最小化（不传完整会话），无匹配/超时/错误 JSON 自动走 Default Group，不把置信度视为统计学准确率。
-          </div>
-        </div>
-      </div>
-
       <SectionCard
-        title="Intent Router 全局策略"
+        title="意图路由"
         action={
           <div className="flex items-center gap-2">
-            {isDirty && <Chip tone="warn">有未保存更改</Chip>}
+            {isDirty && <Chip tone="warn">未保存</Chip>}
             <Button size="sm" variant="primary" onClick={() => void s.saveIntentConfig(draft)}>
-              保存配置
+              保存
             </Button>
           </div>
         }
       >
-        <div className="grid grid-cols-[160px_1fr] items-center gap-x-4 gap-y-3 p-4 text-[12.5px]">
-          <span className="text-fg-2">启用 Intent Routing</span>
-          <label className="flex items-center gap-2">
-            <Switch
-              size="sm"
-              checked={draft.enabled}
-              onChange={(v) => setDraft({ ...draft, enabled: v })}
-              label="启用 Intent Routing"
+        <div className="flex flex-col gap-4 p-4 text-[12.5px]">
+          <div className="grid grid-cols-[140px_1fr] items-center gap-x-4 gap-y-3">
+            <span className="text-fg-2">启用意图路由</span>
+            <label className="flex items-center gap-2">
+              <Switch
+                size="sm"
+                checked={draft.enabled}
+                onChange={(v) => setDraft({ ...draft, enabled: v })}
+                label="启用意图路由"
+              />
+              {draft.enabled ? "已开启" : "已关闭"}
+            </label>
+            <span className="text-fg-2">默认回退路由组</span>
+            <Select
+              value={draft.defaultGroupId ?? ""}
+              onChange={(v) => setDraft({ ...draft, defaultGroupId: v || undefined })}
+              options={[
+                { value: "", label: "无默认回退组" },
+                ...s.routingGroups.map((g) => ({ value: g.id, label: g.name })),
+              ]}
+              className="w-[240px]"
             />
-            {draft.enabled ? "已开启" : "关闭（仅走确定性规则/Group）"}
-          </label>
-          <span className="text-fg-2">分类 Provider（解耦）</span>
-          <Select
-            value={draft.classifierProviderId ?? ""}
-            onChange={(v) => setDraft({ ...draft, classifierProviderId: v || undefined })}
-            options={[
-              { value: "", label: "仅规则匹配（不调用模型）" },
-              ...s.providers.map((p) => ({ value: p.id, label: p.name })),
-            ]}
-            className="w-[260px]"
-          />
-          <span className="text-fg-2">轻量分类模型 ID</span>
-          <Input
-            value={draft.classifierModelId ?? ""}
-            onChange={(e) => setDraft({ ...draft, classifierModelId: e.target.value || undefined })}
-            placeholder="如 gpt-4o-mini"
-            className="h-7 max-w-[260px] font-mono"
-          />
-          <span className="text-fg-2">分类超时（ms）</span>
-          <Input
-            value={String(draft.timeoutMs)}
-            onChange={(e) =>
-              setDraft({ ...draft, timeoutMs: Math.max(100, Number(e.target.value) || 2000) })
-            }
-            className="h-7 max-w-[140px] font-mono"
-          />
-          <span className="text-fg-2">默认回退 Group</span>
-          <Select
-            value={draft.defaultGroupId ?? ""}
-            onChange={(v) => setDraft({ ...draft, defaultGroupId: v || undefined })}
-            options={[
-              { value: "", label: "无默认回退 Group" },
-              ...s.routingGroups.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` })),
-            ]}
-            className="w-[260px]"
-          />
-          <span className="text-fg-2">最小化输入摘要</span>
-          <Switch
-            size="sm"
-            checked={draft.minimizeInput}
-            onChange={(v) => setDraft({ ...draft, minimizeInput: v })}
-            label="最小化分类输入"
-          />
-          <span className="text-fg-2">同 Session Intent 记忆</span>
-          <label className="flex items-center gap-2 text-[11.5px] text-fg-3">
-            <Switch
-              size="sm"
-              checked={draft.sessionIntentPersistence}
-              onChange={(v) => setDraft({ ...draft, sessionIntentPersistence: v })}
-              label="Session Intent Persistence"
-            />
-            默认关闭（绝不跨 Session 静默继承）
-          </label>
+          </div>
+          <div className="border-t border-line pt-3">
+            <DisclosureSection variant="plain" title="分类器设置">
+              <div className="grid grid-cols-[140px_1fr] items-center gap-x-4 gap-y-2.5">
+                <span className="text-fg-2">分类 Provider</span>
+                <Select
+                  value={draft.classifierProviderId ?? ""}
+                  onChange={(v) => setDraft({ ...draft, classifierProviderId: v || undefined })}
+                  options={[
+                    { value: "", label: "仅规则匹配" },
+                    ...s.providers.map((p) => ({ value: p.id, label: p.name })),
+                  ]}
+                  className="w-[240px]"
+                />
+                <span className="text-fg-2">分类模型</span>
+                <Input
+                  value={draft.classifierModelId ?? ""}
+                  onChange={(e) => setDraft({ ...draft, classifierModelId: e.target.value || undefined })}
+                  placeholder="如 gpt-4o-mini"
+                  className="h-7 max-w-[240px] font-mono"
+                />
+                <span className="text-fg-2">分类超时（ms）</span>
+                <Input
+                  value={String(draft.timeoutMs)}
+                  onChange={(e) =>
+                    setDraft({ ...draft, timeoutMs: Math.max(100, Number(e.target.value) || 2000) })
+                  }
+                  className="h-7 max-w-[140px] font-mono"
+                />
+                <span className="text-fg-2">最小化输入摘要</span>
+                <Switch
+                  size="sm"
+                  checked={draft.minimizeInput}
+                  onChange={(v) => setDraft({ ...draft, minimizeInput: v })}
+                  label="最小化输入摘要"
+                />
+                <span className="text-fg-2">同会话意图保持</span>
+                <Switch
+                  size="sm"
+                  checked={draft.sessionIntentPersistence}
+                  onChange={(v) => setDraft({ ...draft, sessionIntentPersistence: v })}
+                  label="同会话意图保持"
+                />
+              </div>
+            </DisclosureSection>
+          </div>
         </div>
       </SectionCard>
 
@@ -1636,11 +1607,24 @@ function IntentRoutingTab() {
 }
 
 /* ------------------------------------------------------------------ */
-/* 决策解释器 UI                                                       */
+/* 路由测试（规则匹配 + 调度决策解释）                                */
 /* ------------------------------------------------------------------ */
 
-function RoutingExplainTab() {
+function RoutingTestTab() {
   const s = useQio();
+  const [testMode, setTestMode] = React.useState<"rule" | "group">("rule");
+  // Rule match dry-run
+  const [sim, setSim] = React.useState({
+    app: "",
+    host: "api.anthropic.com",
+    port: "443",
+    ingress: "system_proxy" as IngressMode,
+  });
+  const [simRunning, setSimRunning] = React.useState(false);
+  const [simResult, setSimResult] = React.useState<PolicyDecision | null>(null);
+  const [simError, setSimError] = React.useState<string | null>(null);
+
+  // Group explain / failover simulation
   const [groupId, setGroupId] = React.useState(s.routingGroups[0]?.id ?? "");
   const [agentId, setAgentId] = React.useState("");
   const [model, setModel] = React.useState("");
@@ -1655,7 +1639,34 @@ function RoutingExplainTab() {
     if (!groupId && s.routingGroups[0]?.id) setGroupId(s.routingGroups[0].id);
   }, [groupId, s.routingGroups]);
 
-  const run = async () => {
+  const appOptions = [
+    { value: "", label: "任意应用" },
+    ...s.agents.map((a) => ({ value: a.id, label: a.name })),
+    { value: UNKNOWN_ID, label: "未知来源" },
+  ];
+
+  const runRuleTest = async () => {
+    setSimRunning(true);
+    setSimError(null);
+    try {
+      const agent =
+        sim.app && sim.app !== UNKNOWN_ID ? s.agents.find((a) => a.id === sim.app) : undefined;
+      const r = await api.dryRun({
+        host: sim.host.trim() || "example.com",
+        port: Number(sim.port) || 443,
+        ingressMode: sim.ingress,
+        appStableKey: agent?.stableKey,
+      });
+      setSimResult(r);
+    } catch (e) {
+      setSimResult(null);
+      setSimError(e instanceof ApiError ? e.userMessage : String(e));
+    } finally {
+      setSimRunning(false);
+    }
+  };
+
+  const runGroupExplain = async () => {
     setBusy(true);
     const exp = await s.explainRouting({
       groupId: groupId || undefined,
@@ -1685,86 +1696,177 @@ function RoutingExplainTab() {
 
   return (
     <div className="flex flex-col gap-4">
-      <SectionCard
-        title="实时路由决策解释（POST /api/routing/explain）"
-        action={
-          <div className="flex flex-wrap items-center gap-2">
-            <Select
-              ariaLabel="模拟故障"
-              value={simFailure}
-              onChange={setSimFailure}
-              options={[
-                { value: "", label: "正常路径（无故障注入）" },
-                { value: "connect_failed", label: "注入：连接失败 (connect_failed)" },
-                { value: "http_rate_limited", label: "注入：429 限流（触发熔断）" },
-                { value: "http_auth_error", label: "注入：401 鉴权失败（凭据降级）" },
-                { value: "partial_stream_delivered", label: "注入：已交付部分流（硬禁重放）" },
-                { value: "protocol_incompatible", label: "注入：协议不兼容（守卫校验）" },
-              ]}
-              className="w-[210px]"
-            />
-            <Button size="sm" disabled={busy || !groupId} onClick={() => void runFailoverSim()}>
-              模拟 Failover
-            </Button>
-            <Button size="sm" variant="primary" disabled={busy} onClick={() => void run()}>
-              {busy ? <Spinner /> : <RouteIcon className="size-3" />} 模拟决策解释
-            </Button>
-          </div>
-        }
-      >
-        <div className="grid gap-3 p-4 md:grid-cols-3 text-[12px]">
-          <Select
-            ariaLabel="目标路由组"
-            value={groupId}
-            onChange={setGroupId}
-            options={[
-              { value: "", label: "（由 Intent 或 Default Group 决定）" },
-              ...s.routingGroups.map((g) => ({ value: g.id, label: `${g.name} (${g.id})` })),
-            ]}
-          />
-          <Select
-            ariaLabel="来源 Agent"
-            value={agentId}
-            onChange={setAgentId}
-            options={[
-              { value: "", label: "任意 Agent" },
-              ...s.agents.map((a) => ({ value: a.id, label: a.name })),
-            ]}
-          />
-          <Input
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
-            placeholder="请求原始模型（如 gpt-4o）"
-            className="h-7.5 font-mono"
-          />
-          <Input
-            value={sessionId}
-            onChange={(e) => setSessionId(e.target.value)}
-            placeholder="Session ID（验证同会话粘性与隔离）"
-            className="h-7.5 font-mono"
-          />
-          <Input
-            value={promptSnippet}
-            onChange={(e) => setPromptSnippet(e.target.value)}
-            placeholder="请求片段摘要（用于 Intent 匹配测试）"
-            className="h-7.5"
-          />
-          <label className="flex items-center gap-2 text-fg-2">
-            <Switch size="sm" checked={useIntent} onChange={setUseIntent} label="启用 Intent 分类" />
-            启用 Intent 分类
-          </label>
-        </div>
-      </SectionCard>
+      <div className="flex flex-wrap items-center gap-2">
+        <Segmented
+          size="sm"
+          value={testMode}
+          onChange={setTestMode}
+          options={[
+            { value: "rule", label: "规则匹配测试" },
+            { value: "group", label: "调度与 Failover 测试" },
+          ]}
+        />
+      </div>
 
-      {result && (
+      {testMode === "rule" ? (
         <SectionCard
-          title={`最终选中：${result.selectedProvider ?? "无"} / ${result.selectedModel ?? "—"}`}
-          subtitle={`配置版本 v${result.configVersion} · Group: ${result.groupId ?? "—"} · 策略: ${result.strategy ?? "—"}`}
+          title="规则匹配测试"
+          action={
+            <Button size="sm" variant="primary" disabled={simRunning} onClick={() => void runRuleTest()}>
+              {simRunning ? <Spinner className="size-3" /> : <Sparkles className="size-3" />} 运行测试
+            </Button>
+          }
         >
-          <div className="p-4">
-            <ExplanationSummary exp={result} />
+          <div className="flex flex-col gap-3 p-4 text-[12px]">
+            <div className="grid gap-2.5 md:grid-cols-4">
+              <Select
+                value={sim.app}
+                onChange={(v) => setSim({ ...sim, app: v })}
+                options={appOptions}
+                className="w-full"
+                ariaLabel="测试应用"
+              />
+              <Input
+                value={sim.host}
+                onChange={(e) => setSim({ ...sim, host: e.target.value })}
+                className="h-7.5 font-mono"
+                placeholder="目标域名"
+                aria-label="目标 Endpoint"
+              />
+              <Input
+                value={sim.port}
+                onChange={(e) => setSim({ ...sim, port: e.target.value.replace(/\D/g, "") })}
+                className="h-7.5 font-mono"
+                aria-label="端口"
+                placeholder="443"
+              />
+              <Select
+                value={sim.ingress}
+                onChange={(v) => setSim({ ...sim, ingress: v as IngressMode })}
+                options={[
+                  { value: "system_proxy", label: "系统代理" },
+                  { value: "cli_wrapper", label: "CLI Shell 集成" },
+                  { value: "console_launch", label: "控制台启动" },
+                  { value: "network_extension", label: "系统扩展" },
+                ]}
+                className="w-full"
+                ariaLabel="接入方式"
+              />
+            </div>
+
+            {simError && <div className="text-[12px] text-err">{simError}</div>}
+
+            {simResult && (
+              <div className="flex flex-col gap-2 border-t border-line pt-3">
+                <div className="text-[13px]">
+                  结果：<b>{simResult.decision}</b>
+                  {simResult.strategy.kind !== "inherit" && (
+                    <>
+                      {" "}
+                      → {STRATEGY_META[simResult.strategy.kind].label}
+                      {simResult.strategy.kind === "route" &&
+                        `（${actionLabel(simResult.strategy, s.models, s.providers)}）`}
+                    </>
+                  )}
+                </div>
+                <div className="text-fg-2">{simResult.reason}</div>
+                <DisclosureSection variant="plain" title="规则评估轨迹" summary={`${simResult.trace.length} 条`}>
+                  <ol className="flex flex-col gap-0.5 text-[11px] text-fg-3">
+                    {simResult.trace.map((t, i) => (
+                      <li key={t.ruleId + i}>
+                        {t.matched ? "✓" : "·"} {t.name}：{t.note}
+                      </li>
+                    ))}
+                  </ol>
+                </DisclosureSection>
+                {simResult.routingExplanation && (
+                  <ExplanationSummary exp={simResult.routingExplanation} />
+                )}
+              </div>
+            )}
           </div>
         </SectionCard>
+      ) : (
+        <>
+          <SectionCard
+            title="路由调度测试"
+            action={
+              <div className="flex flex-wrap items-center gap-2">
+                <Select
+                  ariaLabel="模拟故障"
+                  value={simFailure}
+                  onChange={setSimFailure}
+                  options={[
+                    { value: "", label: "无故障注入" },
+                    { value: "connect_failed", label: "连接失败" },
+                    { value: "http_rate_limited", label: "429 限流" },
+                    { value: "http_auth_error", label: "401 鉴权失败" },
+                    { value: "partial_stream_delivered", label: "已交付部分流" },
+                    { value: "protocol_incompatible", label: "协议不兼容" },
+                  ]}
+                  className="w-[160px]"
+                />
+                <Button size="sm" disabled={busy || !groupId} onClick={() => void runFailoverSim()}>
+                  模拟切换
+                </Button>
+                <Button size="sm" variant="primary" disabled={busy} onClick={() => void runGroupExplain()}>
+                  {busy ? <Spinner /> : <RouteIcon className="size-3" />} 测试决策
+                </Button>
+              </div>
+            }
+          >
+            <div className="grid gap-3 p-4 md:grid-cols-3 text-[12px]">
+              <Select
+                ariaLabel="目标路由组"
+                value={groupId}
+                onChange={setGroupId}
+                options={[
+                  { value: "", label: "自动选择路由组" },
+                  ...s.routingGroups.map((g) => ({ value: g.id, label: g.name })),
+                ]}
+              />
+              <Select
+                ariaLabel="来源 Agent"
+                value={agentId}
+                onChange={setAgentId}
+                options={[
+                  { value: "", label: "任意 Agent" },
+                  ...s.agents.map((a) => ({ value: a.id, label: a.name })),
+                ]}
+              />
+              <Input
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                placeholder="请求模型（如 gpt-4o）"
+                className="h-7.5 font-mono"
+              />
+              <Input
+                value={sessionId}
+                onChange={(e) => setSessionId(e.target.value)}
+                placeholder="Session ID（可选）"
+                className="h-7.5 font-mono"
+              />
+              <Input
+                value={promptSnippet}
+                onChange={(e) => setPromptSnippet(e.target.value)}
+                placeholder="意图测试文本（可选）"
+                className="h-7.5"
+              />
+              <label className="flex items-center gap-2 text-fg-2">
+                <Switch size="sm" checked={useIntent} onChange={setUseIntent} label="启用意图分类" />
+                启用意图分类
+              </label>
+            </div>
+          </SectionCard>
+
+          {result && (
+            <SectionCard title={`选中：${result.selectedProvider ?? "无"} / ${result.selectedModel ?? "—"}`}>
+              <div className="p-4">
+                <ExplanationSummary exp={result} />
+              </div>
+            </SectionCard>
+          )}
+        </>
       )}
     </div>
   );
@@ -1774,28 +1876,18 @@ function ExplanationSummary({ exp }: { exp: RoutingExplanation }) {
   return (
     <div className="flex flex-col gap-2.5 text-[12px]">
       <div className="flex flex-wrap items-center gap-2">
-        <Chip>版本 v{exp.configVersion}</Chip>
-        {exp.matchedRuleId && <Chip>规则 {exp.matchedRuleId}</Chip>}
-        {exp.groupId && <Chip>Group {exp.groupId}</Chip>}
+        {exp.groupId && <Chip>路由组 {exp.groupId}</Chip>}
         {exp.strategy && <Chip>策略 {exp.strategy}</Chip>}
-        {exp.affinityMode && <Chip>Affinity {exp.affinityMode}</Chip>}
-        {exp.sessionKeySource && <Chip>Session Key: {exp.sessionKeySource}</Chip>}
-        {exp.affinityApplied && <Chip>Session Affinity 命中</Chip>}
-        {exp.failoverUsed && <Chip>Failover: {exp.failoverReason}</Chip>}
+        {exp.affinityApplied && <Chip>会话粘性命中</Chip>}
+        {exp.failoverUsed && <Chip tone="warn">已切换：{exp.failoverReason}</Chip>}
         {exp.selectedAccountId && <Chip>账号 {exp.selectedAccountId}</Chip>}
       </div>
-      {exp.affinityNote && (
-        <div className="text-[11.5px] text-fg-2">粘性说明：{exp.affinityNote}</div>
-      )}
-      {exp.sessionKeyLimitation && (
-        <div className="text-[11.5px] text-warn">Session Key 局限：{exp.sessionKeyLimitation}</div>
-      )}
       {exp.strictError && (
-        <div className="font-mono text-[11.5px] text-err">Strict 拒止：{exp.strictError}</div>
+        <div className="font-mono text-[11.5px] text-err">严格模式拒止：{exp.strictError}</div>
       )}
       {exp.attempts && exp.attempts.length > 0 && (
         <div>
-          <div className="mb-1 text-[11px] font-medium text-fg-3">尝试与故障切换轨迹</div>
+          <div className="mb-1 text-[11px] font-medium text-fg-3">尝试轨迹</div>
           <div className="flex flex-col gap-1">
             {exp.attempts.map((a) => (
               <div key={`${a.attempt}-${a.candidateId}`} className="font-mono text-[11px] text-fg-2">
@@ -1807,60 +1899,61 @@ function ExplanationSummary({ exp }: { exp: RoutingExplanation }) {
           </div>
         </div>
       )}
-      {exp.intent && (
-        <div className="rounded border border-line px-3 py-2 text-[11.5px]">
-          <span className="font-medium">Intent 分类：</span>
-          {exp.intent.matchedIntentId ? `命中 ${exp.intent.matchedIntentId}` : "未命中"}
-          {exp.intent.classifier ? ` · 分类器 ${exp.intent.classifier}` : ""}
-          {exp.intent.rawConfidence != null
-            ? ` · 模型自报分数 ${exp.intent.rawConfidence}`
-            : ""}
-          {exp.intent.fallbackReason ? ` · 回退原因: ${exp.intent.fallbackReason}` : ""}
-        </div>
-      )}
-      {exp.excludedCandidates.length > 0 && (
-        <div>
-          <div className="mb-1 text-[11px] font-medium text-fg-3">被排除候选及原因</div>
-          <div className="flex flex-col gap-1">
-            {exp.excludedCandidates.map((ex) => (
-              <div key={ex.candidateId} className="font-mono text-[11px] text-err">
-                ✕ {ex.providerId ?? ex.candidateId}：{ex.reason}
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-      {exp.rankedCandidates.length > 0 && (
-        <div>
-          <div className="mb-1 text-[11px] font-medium text-fg-3">合格候选排序轨迹</div>
-          <div className="flex flex-col gap-1">
-            {exp.rankedCandidates.map((r) => (
-              <div key={r.candidateId} className="font-mono text-[11px] text-fg-2">
-                #{r.rank} {r.providerId ?? r.candidateId} ({r.modelId ?? "—"}) · {r.scoreSummary}
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
       {exp.fallbackReason && (
         <div className="font-mono text-[11px] text-err">回退：{exp.fallbackReason}</div>
+      )}
+      {(exp.excludedCandidates.length > 0 || exp.rankedCandidates.length > 0 || exp.affinityNote) && (
+        <DisclosureSection variant="plain" title="完整决策细节">
+          <div className="flex flex-col gap-2 text-[11px]">
+            {exp.affinityNote && <div className="text-fg-2">粘性说明：{exp.affinityNote}</div>}
+            {exp.sessionKeyLimitation && (
+              <div className="text-warn">会话标识：{exp.sessionKeyLimitation}</div>
+            )}
+            {exp.intent && (
+              <div className="text-fg-2">
+                意图分类：{exp.intent.matchedIntentId ?? "未命中"}
+                {exp.intent.fallbackReason ? ` (${exp.intent.fallbackReason})` : ""}
+              </div>
+            )}
+            {exp.excludedCandidates.length > 0 && (
+              <div>
+                <div className="mb-1 font-medium text-fg-3">被排除候选</div>
+                {exp.excludedCandidates.map((ex) => (
+                  <div key={ex.candidateId} className="font-mono text-err">
+                    ✕ {ex.providerId ?? ex.candidateId}：{ex.reason}
+                  </div>
+                ))}
+              </div>
+            )}
+            {exp.rankedCandidates.length > 0 && (
+              <div>
+                <div className="mb-1 font-medium text-fg-3">候选排序</div>
+                {exp.rankedCandidates.map((r) => (
+                  <div key={r.candidateId} className="font-mono text-fg-2">
+                    #{r.rank} {r.providerId ?? r.candidateId} ({r.modelId ?? "—"}) · {r.scoreSummary}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </DisclosureSection>
       )}
     </div>
   );
 }
 
 /* ------------------------------------------------------------------ */
-/* Stage 06：Gateway Middleware 与 Lifecycle Hooks 管理                  */
+/* Gateway Middleware 与 Lifecycle Hooks                              */
 /* ------------------------------------------------------------------ */
 
 const MW_KINDS: { value: MiddlewareKind; label: string; sampleConfig: string }[] = [
-  { value: "param_transform", label: "Param Transform（请求参数增改/重命名）", sampleConfig: '{"overrides":{"temperature":0.2}}' },
-  { value: "model_alias", label: "Model Alias（模型别名映射）", sampleConfig: '{"aliases":{"fast":"gpt-4o-mini"}}' },
-  { value: "header_normalize", label: "Header Normalize（安全请求头规范化）", sampleConfig: '{"set":{"x-custom-tag":"qioqio"}}' },
-  { value: "system_prompt_inject", label: "System Prompt Inject（显式注入并脱敏审计）", sampleConfig: '{"prompt":"Be concise.","position":"prepend"}' },
-  { value: "history_trim", label: "History Trim（保留系统与工具配对裁剪）", sampleConfig: '{"maxMessages":16}' },
-  { value: "sensitive_redact", label: "Sensitive Redact（敏感密钥片段脱敏）", sampleConfig: '{}' },
-  { value: "response_header_fix", label: "Response Header Fix（响应头无缓冲修正）", sampleConfig: '{"set":{"x-qioqio-mw":"ok"}}' },
+  { value: "param_transform", label: "请求参数变换", sampleConfig: '{"overrides":{"temperature":0.2}}' },
+  { value: "model_alias", label: "模型别名映射", sampleConfig: '{"aliases":{"fast":"gpt-4o-mini"}}' },
+  { value: "header_normalize", label: "请求头规范化", sampleConfig: '{"set":{"x-custom-tag":"qioqio"}}' },
+  { value: "system_prompt_inject", label: "System Prompt 注入", sampleConfig: '{"prompt":"Be concise.","position":"prepend"}' },
+  { value: "history_trim", label: "历史消息裁剪", sampleConfig: '{"maxMessages":16}' },
+  { value: "sensitive_redact", label: "敏感信息脱敏", sampleConfig: '{}' },
+  { value: "response_header_fix", label: "响应头修正", sampleConfig: '{"set":{"x-qioqio-mw":"ok"}}' },
 ];
 
 const HOOK_EVENTS: GatewayHookEvent[] = [
@@ -1913,8 +2006,7 @@ function ExtensionsTab() {
   return (
     <div className="flex flex-col gap-4">
       <SectionCard
-        title={`Gateway Middleware 管道（v${s.middlewareVersion}）`}
-        subtitle="确定性顺序执行；禁用后零解析恢复原路径，受保护凭据头与响应流永不绕过。"
+        title="请求处理中间件"
         action={
           <Button
             size="sm"
@@ -1924,14 +2016,12 @@ function ExtensionsTab() {
               setMwSheetOpen(true);
             }}
           >
-            <Plus className="size-3" /> 添加 Middleware
+            <Plus className="size-3" /> 添加中间件
           </Button>
         }
       >
         {s.middlewares.length === 0 ? (
-          <div className="p-4 text-[12px] text-fg-3">
-            暂无 Middleware；当前所有请求处于零解析快速直通状态。
-          </div>
+          <div className="p-4 text-[12px] text-fg-3">暂无中间件。</div>
         ) : (
           <div className="divide-y divide-line">
             {s.middlewares.map((m, idx) => (
@@ -1959,20 +2049,10 @@ function ExtensionsTab() {
                 <span className="font-mono text-[11px] text-fg-3">#{m.order}</span>
                 <div className="min-w-[160px] flex-1">
                   <div className="font-medium text-fg">{m.name}</div>
-                  <div className="font-mono text-[11px] text-fg-3">
-                    {m.id} · {m.kind} · {m.phase} · {m.timeoutMs}ms
+                  <div className="text-[11px] text-fg-3">
+                    {MW_KINDS.find((k) => k.value === m.kind)?.label ?? m.kind} · {m.timeoutMs}ms
                   </div>
                 </div>
-                <Button
-                  size="xs"
-                  onClick={() =>
-                    void s.patchMiddleware(m.id, {
-                      errorPolicy: m.errorPolicy === "fail_open" ? "fail_closed" : "fail_open",
-                    })
-                  }
-                >
-                  {m.errorPolicy}
-                </Button>
                 <Switch
                   size="sm"
                   checked={m.enabled}
@@ -1995,7 +2075,7 @@ function ExtensionsTab() {
                   variant="ghost"
                   className="text-err"
                   onClick={() => {
-                    if (window.confirm(`确认删除 Middleware「${m.name}」？`)) {
+                    if (window.confirm(`确认删除中间件「${m.name}」？`)) {
                       s.deleteMiddleware(m.id);
                     }
                   }}
@@ -2008,54 +2088,53 @@ function ExtensionsTab() {
         )}
       </SectionCard>
 
-      <SectionCard
-        title="Middleware 离线 Preview（POST /api/middleware/preview）"
-        action={
-          <Button size="sm" disabled={previewBusy} onClick={() => void runPreview()}>
-            {previewBusy ? <Spinner /> : <Sparkles className="size-3" />} 运行 Preview
-          </Button>
-        }
-      >
-        <div className="grid gap-3 p-4 lg:grid-cols-2 text-[12px]">
-          <textarea
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            value={previewInput}
-            onChange={(e) => setPreviewInput(e.target.value)}
-            rows={5}
-            className="w-full rounded-lg border border-line bg-surface p-2.5 font-mono text-[11.5px]"
-          />
-          <div className="flex flex-col gap-2 rounded-lg border border-line p-2.5">
-            {previewRes ? (
-              <>
-                <div className="flex flex-wrap gap-1.5">
-                  <Chip>{previewRes.allowed ? "允许放行" : "Fail-Closed 拒绝"}</Chip>
-                  <Chip>{previewRes.modified ? "已变更" : "未变更"}</Chip>
-                </div>
-                {previewRes.error && (
-                  <div className="font-mono text-[11px] text-err">{previewRes.error}</div>
-                )}
-                <pre className="max-h-32 overflow-auto font-mono text-[11px] text-fg-2">
-                  {JSON.stringify(previewRes.body, null, 2)}
-                </pre>
-                {previewRes.trace.map((t, i) => (
-                  <div key={`${t.id}-${i}`} className="font-mono text-[11px] text-fg-3">
-                    {t.id} · {t.status} · {t.durationUs}µs
-                    {t.note ? ` — ${t.note}` : ""}
+      <DisclosureSection variant="card" title="离线效果预览">
+        <div className="flex flex-col gap-3 text-[12px]">
+          <div className="flex justify-end">
+            <Button size="sm" disabled={previewBusy} onClick={() => void runPreview()}>
+              {previewBusy ? <Spinner /> : <Sparkles className="size-3" />} 运行预览
+            </Button>
+          </div>
+          <div className="grid gap-3 lg:grid-cols-2">
+            <textarea
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              value={previewInput}
+              onChange={(e) => setPreviewInput(e.target.value)}
+              rows={5}
+              className="w-full rounded-lg border border-line bg-surface p-2.5 font-mono text-[11.5px]"
+            />
+            <div className="flex flex-col gap-2 rounded-lg border border-line p-2.5">
+              {previewRes ? (
+                <>
+                  <div className="flex flex-wrap gap-1.5">
+                    <Chip>{previewRes.allowed ? "允许" : "已拦截"}</Chip>
+                    <Chip>{previewRes.modified ? "已改写" : "未变更"}</Chip>
                   </div>
-                ))}
-              </>
-            ) : (
-              <span className="text-fg-3">点击「运行 Preview」以观察顺序变换与审计 Trace。</span>
-            )}
+                  {previewRes.error && (
+                    <div className="font-mono text-[11px] text-err">{previewRes.error}</div>
+                  )}
+                  <pre className="max-h-32 overflow-auto font-mono text-[11px] text-fg-2">
+                    {JSON.stringify(previewRes.body, null, 2)}
+                  </pre>
+                  {previewRes.trace.map((t, i) => (
+                    <div key={`${t.id}-${i}`} className="font-mono text-[11px] text-fg-3">
+                      {t.id} · {t.status} · {t.durationUs}µs
+                      {t.note ? ` — ${t.note}` : ""}
+                    </div>
+                  ))}
+                </>
+              ) : (
+                <span className="text-fg-3">运行后显示处理结果。</span>
+              )}
+            </div>
           </div>
         </div>
-      </SectionCard>
+      </DisclosureSection>
 
       <SectionCard
-        title="Gateway Lifecycle Hooks"
-        subtitle="异步 Hook 后台隔离投递不阻塞响应流；LocalWebhook 仅允许 loopback 地址。"
+        title="生命周期 Hooks"
         action={
           <div className="flex items-center gap-2">
             <Button size="sm" onClick={() => void s.testHook({ event: "request_received" })}>
@@ -2076,7 +2155,7 @@ function ExtensionsTab() {
       >
         <div className="flex flex-col gap-3 p-4 text-[12px]">
           {s.hooks.length === 0 ? (
-            <div className="text-fg-3">暂无 Hook 订阅。</div>
+            <div className="text-fg-3">暂无 Hook。</div>
           ) : (
             <div className="divide-y divide-line rounded-lg border border-line">
               {s.hooks.map((h) => {
@@ -2086,13 +2165,13 @@ function ExtensionsTab() {
                     <div className="min-w-[160px] flex-1">
                       <div className="font-medium text-fg">{h.name}</div>
                       <div className="font-mono text-[11px] text-fg-3">
-                        {h.kind} · {h.mode} · {h.events.join(", ")}
+                        {h.events.join(", ")}
                         {h.targetUrl ? ` · ${h.targetUrl}` : ""}
                       </div>
                     </div>
-                    {st && (
-                      <Chip mono>
-                        ok {st.delivered} / err {st.failed} / to {st.timedOut}
+                    {st && (st.failed > 0 || st.timedOut > 0) && (
+                      <Chip tone="warn">
+                        异常 {st.failed + st.timedOut}
                       </Chip>
                     )}
                     <Switch
@@ -2130,10 +2209,7 @@ function ExtensionsTab() {
             </div>
           )}
           {s.hookDeliveries.length > 0 && (
-            <div className="rounded-lg border border-line p-2.5">
-              <div className="mb-1 text-[11px] font-medium text-fg-3">
-                最近投递观测（最多保留 200 条）
-              </div>
+            <DisclosureSection variant="plain" title="最近投递记录" summary={`${s.hookDeliveries.length} 条`}>
               <div className="flex max-h-36 flex-col gap-1 overflow-auto font-mono text-[11px] text-fg-2">
                 {s.hookDeliveries
                   .slice(-8)
@@ -2145,7 +2221,7 @@ function ExtensionsTab() {
                     </div>
                   ))}
               </div>
-            </div>
+            </DisclosureSection>
           )}
         </div>
       </SectionCard>
@@ -2244,8 +2320,7 @@ function MiddlewareFormSheet({
     <Sheet
       open={open}
       onOpenChange={onOpenChange}
-      title={isEdit ? `编辑 Middleware · ${initial?.name}` : "新增 Gateway Middleware"}
-      description="System Prompt Inject 默认禁用，需显式开启；禁止触碰认证与传输安全头。"
+      title={isEdit ? `编辑中间件 · ${initial?.name}` : "添加中间件"}
       footer={
         <>
           <Button size="md" onClick={() => onOpenChange(false)}>
@@ -2365,8 +2440,7 @@ function HookFormSheet({
     <Sheet
       open={open}
       onOpenChange={onOpenChange}
-      title={isEdit ? `编辑 Hook · ${initial?.name}` : "新增 Gateway Hook"}
-      description="仅用于观测、统计与本机 loopback 回调；不会阻塞正常流式响应。"
+      title={isEdit ? `编辑 Hook · ${initial?.name}` : "添加 Hook"}
       footer={
         <>
           <Button size="md" onClick={() => onOpenChange(false)}>

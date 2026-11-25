@@ -36,12 +36,10 @@ export function IncidentBanner() {
 
   if (compatMismatch) {
     const compat = s.daemonCompatibility;
-    const daemonBinary = s.runtime?.daemon?.binaryPath ?? s.daemonHealth?.daemon?.binaryPath;
     tone = compat.status === "build_skew" ? "warn" : "err";
     text = (
       <span>
         <b>{compat.headline}</b> · {compat.detail}
-        {daemonBinary ? `（Daemon: ${daemonBinary}）` : ""}
       </span>
     );
     actions = (
@@ -102,7 +100,7 @@ export function IncidentBanner() {
           size="xs"
           variant="ghost"
           onClick={() => {
-            s.setNetworkTab("overview");
+            s.setNetworkTab("diagnostics");
             s.setPage("diagnostics");
           }}
         >

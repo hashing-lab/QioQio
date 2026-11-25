@@ -112,7 +112,7 @@ function currentSubTab(s: {
 }
 
 export default function App() {
-  const dark = useDarkMode();
+  useDarkMode();
   const windowState = useQio((s) => s.windowState);
   const menubarIcon = useQio((s) => s.settings.menubarIcon);
 
@@ -185,6 +185,9 @@ export default function App() {
               break;
             case "routing":
               patch.routingTab = parsed.subTab as RoutingTab;
+              if (parsed.routingAdvancedTab) {
+                patch.routingAdvancedTab = parsed.routingAdvancedTab;
+              }
               break;
             case "providers":
               patch.providersTab = parsed.subTab as ProvidersTab;
@@ -261,12 +264,12 @@ export default function App() {
 
   return (
     <TooltipProvider delay={400}>
-      {windowState === "open" ? <AppWindow dark={dark} /> : <ClosedView />}
+      {windowState === "open" ? <AppWindow /> : <ClosedView />}
     </TooltipProvider>
   );
 }
 
-function AppWindow({ dark }: { dark: boolean }) {
+function AppWindow() {
   const page = useQio((s) => s.page);
   const connection = useQio((s) => s.connection);
   const sidebarCollapsed = useQio((s) => s.sidebarCollapsed);
@@ -358,7 +361,6 @@ function AppWindow({ dark }: { dark: boolean }) {
           )}
           <div className="flex min-w-0 flex-1 flex-col bg-surface">
             <Toolbar
-              dark={dark}
               showTrafficLightInset={chrome.showTrafficLightInset}
               sidebarDockedOpen={dockedSidebarOpen}
             />
@@ -396,16 +398,16 @@ function AppWindow({ dark }: { dark: boolean }) {
 function ConnectionBar({ state }: { state: "connecting" | "reconnecting" | "offline" }) {
   const label =
     state === "offline"
-      ? "后台服务未运行或不可达"
+      ? "后台服务未连接"
       : state === "connecting"
         ? "正在连接后台服务…"
-        : "与后台服务的连接中断，正在重连…";
+        : "与后台服务连接中断，正在重连…";
   return (
     <div
       role="status"
       className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-warn/20 bg-warn-soft px-4 py-1 text-xs text-warn"
     >
-      <span>{label}（Control API 127.0.0.1:18082 · 界面不显示模拟数据）</span>
+      <span>{label}</span>
       <button
         className="underline underline-offset-2 hover:opacity-80"
         onClick={() => void refreshAll()}

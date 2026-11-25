@@ -48,9 +48,9 @@ export function healthStateMeta(state: "ok" | "degraded" | "down" | "disabled" |
     case "degraded":
       return { tone: "amber", label: "降级" };
     case "down":
-      return { tone: "red", label: "异常 / 离线" };
+      return { tone: "red", label: "不可用" };
     case "disabled":
-      return { tone: "zinc", label: "未启用" };
+      return { tone: "zinc", label: "已禁用" };
     default:
       return { tone: "zinc", label: "未知" };
   }

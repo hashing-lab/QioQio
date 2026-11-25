@@ -1,12 +1,12 @@
 import * as React from "react";
-import { Blocks, Cpu, History, Layers, Plus, RotateCcw, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { ArrowUpRight, Blocks, History, Plus, RotateCcw, SlidersHorizontal, Trash2, X } from "lucide-react";
 import type { PluginManifest, PluginRecord, PluginValidationResult } from "@/lib/api/schema";
 import { useQio } from "@/store/useQio";
 import { clock } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Chip, Switch } from "@/components/ui/controls";
 import { DialogClose, DialogTitle, Drawer, Sheet } from "@/components/ui/dialog";
-import { EmptyState, SearchInput, SectionCard } from "@/components/ui/Primitives";
+import { DisclosureSection, EmptyState, SearchInput, SectionCard } from "@/components/ui/Primitives";
 import { StatusIndicator } from "@/components/ui/StatusIndicator";
 
 export function PluginsExtensionsView() {
@@ -15,7 +15,8 @@ export function PluginsExtensionsView() {
   const [installPluginOpen, setInstallPluginOpen] = React.useState(false);
   const [configPlugin, setConfigPlugin] = React.useState<PluginRecord | null>(null);
   const [configDraft, setConfigDraft] = React.useState("{}");
-  const [historyPlugin, setHistoryPlugin] = React.useState<PluginRecord | null>(null);
+  const [detailPlugin, setDetailPlugin] = React.useState<PluginRecord | null>(null);
+  const [techOpen, setTechOpen] = React.useState(false);
 
   const filteredPlugins = React.useMemo(() => {
     const q = pluginQuery.trim().toLowerCase();
@@ -24,8 +25,7 @@ export function PluginsExtensionsView() {
       (p) =>
         p.manifest.name.toLowerCase().includes(q) ||
         p.manifest.pluginId.toLowerCase().includes(q) ||
-        p.manifest.description.toLowerCase().includes(q) ||
-        p.manifest.capabilities.some((c) => c.toLowerCase().includes(q)),
+        p.manifest.description.toLowerCase().includes(q),
     );
   }, [s.plugins, pluginQuery]);
 
@@ -41,50 +41,69 @@ export function PluginsExtensionsView() {
       const ok = await s.configurePlugin(configPlugin.manifest.pluginId, parsed);
       if (ok) setConfigPlugin(null);
     } catch {
-      s.toast({ tone: "err", title: "插件 Config JSON 语法错误" });
+      s.toast({ tone: "err", title: "Config JSON 语法错误" });
     }
   };
 
   const goRoutingExtensions = () => {
-    s.setRoutingTab("extensions");
+    setDetailPlugin(null);
+    s.setRoutingTab("advanced");
+    s.setRoutingAdvancedTab("extensions");
     s.setPage("routing");
   };
 
+  const detailContributedMiddlewares = React.useMemo(() => {
+    if (!detailPlugin) return [];
+    const resSet = new Set(detailPlugin.registeredResources);
+    return s.middlewares.filter(
+      (m) => m.id.includes(detailPlugin.manifest.pluginId) || resSet.has(m.id),
+    );
+  }, [detailPlugin, s.middlewares]);
+
+  const detailContributedHooks = React.useMemo(() => {
+    if (!detailPlugin) return [];
+    const resSet = new Set(detailPlugin.registeredResources);
+    return s.hooks.filter(
+      (h) => h.id.includes(detailPlugin.manifest.pluginId) || resSet.has(h.id),
+    );
+  }, [detailPlugin, s.hooks]);
+
   return (
-    <div className="flex flex-col gap-4">
-      <SectionCard
-        title={`声明式插件宿主（Plugin API v${s.pluginApiVersion}）`}
-        subtitle="Deny-by-Default 权能隔离；停用或卸载自动清理插件注册的 Middleware 与 Hooks"
-        action={
-          <div className="flex flex-wrap items-center gap-2">
-            <SearchInput
-              value={pluginQuery}
-              onChange={setPluginQuery}
-              placeholder="搜索插件名称 / ID / 能力…"
-              className="w-[210px]"
-            />
-            <Button size="sm" variant="primary" onClick={() => setInstallPluginOpen(true)}>
-              <Plus className="size-3" /> 安装声明式插件
-            </Button>
-          </div>
-        }
-      >
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <SearchInput
+          value={pluginQuery}
+          onChange={setPluginQuery}
+          placeholder="搜索插件"
+          className="w-[220px]"
+        />
+        <div className="flex items-center gap-2">
+          <Button size="sm" variant="ghost" onClick={goRoutingExtensions}>
+            路由扩展 <ArrowUpRight className="size-3" />
+          </Button>
+          <Button size="sm" variant="primary" onClick={() => setInstallPluginOpen(true)}>
+            <Plus className="size-3" /> 安装插件
+          </Button>
+        </div>
+      </div>
+
+      <SectionCard>
         {filteredPlugins.length === 0 ? (
           <div className="p-4">
             <EmptyState
-              icon={<Blocks className="size-5" />}
-              title={s.plugins.length === 0 ? "尚未加载插件记录" : "没有匹配的插件"}
-              description={
-                s.plugins.length === 0
-                  ? "连接本地 qioqio-daemon 后将自动显示内置与已安装声明式插件。"
-                  : "请调整搜索关键词后再试。"
-              }
+              compact
+              icon={<Blocks className="size-4" />}
+              title={s.plugins.length === 0 ? "暂无插件" : "没有匹配的插件"}
               action={
                 pluginQuery ? (
                   <Button size="sm" onClick={() => setPluginQuery("")}>
                     清除筛选
                   </Button>
-                ) : undefined
+                ) : (
+                  <Button size="sm" onClick={() => setInstallPluginOpen(true)}>
+                    安装插件
+                  </Button>
+                )
               }
             />
           </div>
@@ -95,40 +114,52 @@ export function PluginsExtensionsView() {
               return (
                 <div
                   key={p.manifest.pluginId}
-                  className="flex flex-wrap items-center gap-3 px-4 py-3 text-[12px]"
+                  onClick={() => {
+                    setTechOpen(false);
+                    setDetailPlugin(p);
+                  }}
+                  className="flex cursor-default flex-wrap items-center justify-between gap-3 px-4 py-3 text-[12px] hover:bg-hover"
                 >
                   <div className="min-w-[240px] flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="text-[13px] font-medium text-fg">{p.manifest.name}</span>
-                      <Chip mono>v{p.manifest.version}</Chip>
-                      <Chip>{p.origin === "builtin_official" ? "官方内置" : "本地声明式"}</Chip>
-                      <Chip>{p.trustBoundary}</Chip>
-                      {p.manifest.uiSlot && <Chip tone="info">UI Slot: {p.manifest.uiSlot}</Chip>}
+                      <span className="text-[11.5px] text-fg-3">
+                        v{p.manifest.version} · {p.origin === "builtin_official" ? "内置" : "本地"}
+                      </span>
+                      <StatusIndicator
+                        tone={enabled ? "emerald" : p.lastError ? "amber" : "zinc"}
+                        label={enabled ? "已启用" : p.lastError ? "异常" : "已停用"}
+                        compact
+                      />
                     </div>
-                    <div className="mt-1 text-[11.5px] text-fg-2">{p.manifest.description}</div>
-                    <div className="mt-0.5 text-[11px] text-fg-3">
-                      ID: <span className="font-mono">{p.manifest.pluginId}</span> · Capabilities:{" "}
-                      {p.manifest.capabilities.join(", ")} · Granted:{" "}
-                      {p.grantedPermissions.join(", ") || "none"}
-                    </div>
+                    {p.manifest.description && (
+                      <div className="mt-0.5 text-[11.5px] text-fg-2">{p.manifest.description}</div>
+                    )}
                     {p.lastError && (
-                      <div className="mt-1 font-mono text-[11px] text-err">{p.lastError}</div>
+                      <div className="mt-0.5 font-mono text-[11px] text-err">{p.lastError}</div>
                     )}
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <StatusIndicator
-                      tone={enabled ? "emerald" : p.lastError ? "amber" : "zinc"}
-                      label={enabled ? "已启用" : "已停用"}
-                    />
+                  <div
+                    className="flex flex-wrap items-center gap-2"
+                    onClick={(e) => e.stopPropagation()}
+                  >
                     <Button size="xs" onClick={() => openConfig(p)}>
                       <SlidersHorizontal className="size-3" /> 配置
                     </Button>
-                    <Button size="xs" variant="ghost" onClick={() => setHistoryPlugin(p)}>
-                      <History className="size-3" /> 历史 ({p.history.length})
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => {
+                        setTechOpen(false);
+                        setDetailPlugin(p);
+                      }}
+                    >
+                      <History className="size-3" /> 详情
                     </Button>
                     {p.previousVersion && (
                       <Button
                         size="xs"
+                        variant="ghost"
                         onClick={() => void s.rollbackPlugin(p.manifest.pluginId)}
                         title={`回滚至 v${p.previousVersion.version}`}
                       >
@@ -151,11 +182,7 @@ export function PluginsExtensionsView() {
                         variant="ghost"
                         className="text-err"
                         onClick={() => {
-                          if (
-                            window.confirm(
-                              `确认卸载插件「${p.manifest.name}」并清理全部注册扩展？`,
-                            )
-                          ) {
+                          if (window.confirm(`确认卸载插件「${p.manifest.name}」？`)) {
                             s.uninstallPlugin(p.manifest.pluginId);
                           }
                         }}
@@ -172,86 +199,19 @@ export function PluginsExtensionsView() {
         )}
       </SectionCard>
 
-      <div className="grid gap-4 lg:grid-cols-2">
-        <SectionCard
-          title={`Gateway Middleware 管道（${s.middlewares.length} · v${s.middlewareVersion}）`}
-          subtitle="插件贡献项前缀 mw-plugin-，停用插件即刻销毁"
-          action={
-            <Button size="xs" onClick={goRoutingExtensions}>
-              <Layers className="size-3" /> 在 Routing 编辑
-            </Button>
-          }
-        >
-          {s.middlewares.length === 0 ? (
-            <div className="p-4 text-[12px] text-fg-3">当前无启用 Middleware，请求走直通基线。</div>
-          ) : (
-            <div className="divide-y divide-line">
-              {s.middlewares.map((m) => (
-                <div key={m.id} className="flex flex-wrap items-center gap-2 px-4 py-2.5 text-[12px]">
-                  <Chip mono>#{m.order}</Chip>
-                  <span className="font-medium text-fg">{m.name}</span>
-                  <Chip mono>{m.kind}</Chip>
-                  {m.id.startsWith("mw-plugin-") && <Chip tone="violet">插件贡献</Chip>}
-                  <div className="ml-auto">
-                    <StatusIndicator
-                      tone={m.enabled ? "emerald" : "zinc"}
-                      label={m.enabled ? "已启用" : "已停用"}
-                      compact
-                    />
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </SectionCard>
-
-        <SectionCard
-          title={`Lifecycle Hooks（${s.hooks.length}）`}
-          subtitle="异步隔离订阅；仅允许本机 loopback Webhook"
-          action={
-            <Button size="xs" onClick={goRoutingExtensions}>
-              <Cpu className="size-3" /> 测试与管理 Hooks
-            </Button>
-          }
-        >
-          {s.hooks.length === 0 ? (
-            <div className="p-4 text-[12px] text-fg-3">暂无已注册 Lifecycle Hooks。</div>
-          ) : (
-            <div className="divide-y divide-line">
-              {s.hooks.map((h) => (
-                <div key={h.id} className="flex flex-wrap items-center gap-2 px-4 py-2.5 text-[12px]">
-                  <span className="font-medium text-fg">{h.name}</span>
-                  <Chip mono>{h.kind}</Chip>
-                  <Chip>{h.mode}</Chip>
-                  {h.id.startsWith("hk-plugin-") && <Chip tone="violet">插件贡献</Chip>}
-                  <div className="ml-auto">
-                    <StatusIndicator
-                      tone={h.enabled ? "emerald" : "zinc"}
-                      label={h.enabled ? "已启用" : "已停用"}
-                      compact
-                    />
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </SectionCard>
-      </div>
-
       <InstallPluginSheet open={installPluginOpen} onOpenChange={setInstallPluginOpen} />
 
       <Sheet
         open={Boolean(configPlugin)}
         onOpenChange={(v) => !v && setConfigPlugin(null)}
-        title={configPlugin ? `配置插件 · ${configPlugin.manifest.name}` : "配置插件"}
-        description="保存后即时下发到 PluginHost 并刷新关联扩展能力。"
+        title={configPlugin ? `配置 ${configPlugin.manifest.name}` : "配置插件"}
         footer={
           <>
             <Button size="md" onClick={() => setConfigPlugin(null)}>
               取消
             </Button>
             <Button size="md" variant="primary" onClick={() => void saveConfig()}>
-              保存配置
+              保存
             </Button>
           </>
         }
@@ -275,16 +235,16 @@ export function PluginsExtensionsView() {
       </Sheet>
 
       <Drawer
-        open={Boolean(historyPlugin)}
-        onOpenChange={(v) => !v && setHistoryPlugin(null)}
-        label="插件生命周期历史"
+        open={Boolean(detailPlugin)}
+        onOpenChange={(v) => !v && setDetailPlugin(null)}
+        label="插件详情"
         width={480}
       >
-        {historyPlugin && (
+        {detailPlugin && (
           <div className="flex h-full flex-col">
             <div className="flex items-center gap-2 border-b border-line px-5 py-3.5">
               <DialogTitle className="flex-1 truncate text-[15px] font-semibold">
-                {historyPlugin.manifest.name} · 生命周期与注册资源
+                {detailPlugin.manifest.name}
               </DialogTitle>
               <DialogClose
                 aria-label="关闭"
@@ -294,29 +254,46 @@ export function PluginsExtensionsView() {
               </DialogClose>
             </div>
             <div className="thin-scroll min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[12px]">
+              {detailPlugin.manifest.description && (
+                <p className="text-[12.5px] text-fg-2">{detailPlugin.manifest.description}</p>
+              )}
+
               <div>
-                <div className="mb-1.5 text-[11px] font-semibold text-fg-3">已注册资源</div>
-                {historyPlugin.registeredResources.length === 0 ? (
-                  <div className="text-fg-3">当前无活跃注册资源。</div>
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-fg-3">扩展与管线</span>
+                  <Button size="xs" variant="ghost" onClick={goRoutingExtensions}>
+                    在路由扩展中管理 <ArrowUpRight className="size-3" />
+                  </Button>
+                </div>
+                {detailContributedMiddlewares.length === 0 && detailContributedHooks.length === 0 ? (
+                  <div className="text-fg-3">该插件未注册网关 Middleware 或 Hook。</div>
                 ) : (
-                  <div className="flex flex-wrap gap-1.5">
-                    {historyPlugin.registeredResources.map((r) => (
-                      <Chip key={r} mono>
-                        {r}
-                      </Chip>
+                  <div className="space-y-1.5 rounded-lg border border-line p-2.5">
+                    {detailContributedMiddlewares.map((m) => (
+                      <div key={m.id} className="flex items-center justify-between gap-2">
+                        <span>Middleware · {m.name}</span>
+                        <span className="text-[11px] text-fg-3">{m.enabled ? "已启用" : "已停用"}</span>
+                      </div>
+                    ))}
+                    {detailContributedHooks.map((h) => (
+                      <div key={h.id} className="flex items-center justify-between gap-2">
+                        <span>Hook · {h.name}</span>
+                        <span className="text-[11px] text-fg-3">{h.enabled ? "已启用" : "已停用"}</span>
+                      </div>
                     ))}
                   </div>
                 )}
               </div>
+
               <div>
                 <div className="mb-1.5 text-[11px] font-semibold text-fg-3">
-                  生命周期变更历史（{historyPlugin.history.length}）
+                  变更历史（{detailPlugin.history.length}）
                 </div>
-                {historyPlugin.history.length === 0 ? (
-                  <div className="text-fg-3">暂无生命周期记录。</div>
+                {detailPlugin.history.length === 0 ? (
+                  <div className="text-fg-3">暂无记录。</div>
                 ) : (
                   <div className="divide-y divide-line rounded-lg border border-line">
-                    {historyPlugin.history.map((h, i) => (
+                    {detailPlugin.history.map((h, i) => (
                       <div key={i} className="px-3 py-2 text-[11.5px]">
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-medium text-fg">{h.action}</span>
@@ -331,6 +308,25 @@ export function PluginsExtensionsView() {
                   </div>
                 )}
               </div>
+
+              <DisclosureSection
+                variant="plain"
+                title="技术信息"
+                open={techOpen}
+                onToggle={() => setTechOpen((v) => !v)}
+              >
+                <dl className="space-y-1.5 pt-1 text-[11.5px] text-fg-2">
+                  <div>
+                    Plugin ID：<span className="font-mono">{detailPlugin.manifest.pluginId}</span>
+                  </div>
+                  <div>能力：{detailPlugin.manifest.capabilities.join(", ") || "—"}</div>
+                  <div>已授权限：{detailPlugin.grantedPermissions.join(", ") || "无"}</div>
+                  <div>隔离边界：{detailPlugin.trustBoundary}</div>
+                  {detailPlugin.registeredResources.length > 0 && (
+                    <div>注册资源：{detailPlugin.registeredResources.join(", ")}</div>
+                  )}
+                </dl>
+              </DisclosureSection>
             </div>
           </div>
         )}
@@ -402,8 +398,7 @@ function InstallPluginSheet({
     <Sheet
       open={open}
       onOpenChange={onOpenChange}
-      title="安装本地声明式插件"
-      description="拒绝未知 API 版本、未知 Capability 与越权 Permission；支持安装前沙箱预检。"
+      title="安装声明式插件"
       className="w-[min(640px,calc(100%-32px))]"
       footer={
         <>
@@ -411,7 +406,7 @@ function InstallPluginSheet({
             取消
           </Button>
           <Button size="md" onClick={() => void runValidate()}>
-            校验 Manifest
+            校验
           </Button>
           <Button size="md" variant="primary" onClick={() => void install()}>
             校验并安装
@@ -420,7 +415,7 @@ function InstallPluginSheet({
       }
     >
       <div className="flex flex-col gap-3 px-5 py-3 text-[12px]">
-        <label className="text-[11.5px] font-medium text-fg-2">Plugin Manifest JSON</label>
+        <label className="text-[11.5px] font-medium text-fg-2">Manifest JSON</label>
         <textarea
           autoCapitalize="none"
           autoCorrect="off"
@@ -430,7 +425,7 @@ function InstallPluginSheet({
           rows={11}
           className="w-full rounded-lg border border-line bg-surface p-2.5 font-mono text-[11.5px]"
         />
-        <label className="text-[11.5px] font-medium text-fg-2">初始 Config JSON</label>
+        <label className="text-[11.5px] font-medium text-fg-2">初始配置 JSON</label>
         <textarea
           autoCapitalize="none"
           autoCorrect="off"
@@ -443,7 +438,7 @@ function InstallPluginSheet({
         {validation && (
           <div className="rounded-lg border border-line p-2.5">
             <div className="font-medium">
-              {validation.valid ? "✓ Manifest 校验通过" : "✕ Manifest 校验被拒绝"}
+              {validation.valid ? "校验通过" : "校验未通过"}
             </div>
             {validation.errors.length > 0 && (
               <ul className="mt-1 list-disc pl-4 text-err">

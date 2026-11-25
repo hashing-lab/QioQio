@@ -7,7 +7,6 @@ import {
   KeyRound,
   Laptop,
   MinusCircle,
-  Network,
   Server,
   ShieldCheck,
   Terminal,
@@ -22,18 +21,18 @@ import { useQio } from "@/store/useQio";
 import { refreshDiscovery } from "@/store/serverSync";
 import { windowRef } from "@/components/ui/window-ref";
 import { Button } from "@/components/ui/button";
-import { Chip, Input, Select, Spinner } from "@/components/ui/controls";
+import { Input, Select, Spinner } from "@/components/ui/controls";
 import { QioLogo } from "@/components/agents/AgentIcon";
 import { cn } from "@/lib/cn";
 
 const STEPS = [
-  "检查 macOS 环境",
-  "检查 Daemon 与端口",
-  "选择接入方式",
-  "保存原始代理配置",
-  "配置第一个 Provider",
-  "执行测试请求",
-  "启用接管",
+  "环境检查",
+  "服务检查",
+  "接入方式",
+  "备份代理",
+  "配置供应商",
+  "连通测试",
+  "开始使用",
 ];
 
 type ItemState = "pending" | "running" | "ok" | "warn" | "err" | "off";
@@ -143,7 +142,7 @@ export function Onboarding() {
       {
         label: "networksetup 可用",
         state: r.networksetupAvailable ? "ok" : "warn",
-        detail: r.networksetupAvailable ? undefined : "系统代理接管不可用，仅 CLI 接入可",
+        detail: r.networksetupAvailable ? undefined : "系统代理接管不可用，仅 CLI 接入可用",
       },
       { label: proxy, state: "ok" },
       {
@@ -158,41 +157,36 @@ export function Onboarding() {
   const gwRows: CheckRow[] = React.useMemo(() => {
     if (gw.status === "running")
       return [
-        { label: "连接 Daemon（GET /api/daemon/health）", state: "running" },
-        { label: "读取服务端口配置", state: "pending" },
+        { label: "连接后台服务", state: "running" },
+        { label: "检查本地网关", state: "pending" },
       ];
     if (gw.status === "error")
       return [
         {
-          label: `Daemon 不可达：${gw.error}`,
+          label: `后台服务未连接：${gw.error}`,
           state: "err" as ItemState,
         },
-        { label: "修复入口：启动 qioqiod 后点「重试」", state: "pending" as ItemState },
+        { label: "启动后台服务后点击重试", state: "pending" as ItemState },
       ];
     const r = gw.data;
     if (!r) return [];
-    // 契约 §1.1 四态：disabled = 用户有意未启用，不是故障（≠ down）。
     const st = (state: string): ItemState =>
       state === "ok" ? "ok" : state === "degraded" ? "warn" : state === "disabled" ? "off" : "err";
     return [
-      { label: `Daemon 阶段：${r.phase}`, state: "ok" },
-      { label: `Gateway 127.0.0.1:${r.gateway.port}`, state: st(r.gateway.state) },
-      { label: `HTTP Frontend 127.0.0.1:${r.frontend.port}`, state: st(r.frontend.state) },
+      { label: `Gateway (:${r.gateway.port})`, state: st(r.gateway.state) },
+      { label: `HTTP 代理 (:${r.frontend.port})`, state: st(r.frontend.state) },
       {
-        label: `SOCKS5 127.0.0.1:${r.socks.port}${r.socks.state === "disabled" ? "（未启用，可在设置中开启）" : ""}`,
+        label: `SOCKS5 (:${r.socks.port})${r.socks.state === "disabled" ? " · 未启用" : ""}`,
         state: st(r.socks.state),
       },
-      { label: `Internal MITM 127.0.0.1:${r.mitm.port}（内部，只读）`, state: st(r.mitm.state) },
-      // UI 正在与之通信的就是 Control API；端口读真实配置（不再硬编码 18082）。
-      { label: `Control API 127.0.0.1:${s.settings.ports.control}（UI 经 token 桥访问）`, state: "ok" },
     ];
-  }, [gw, s.settings.ports.control]);
+  }, [gw]);
 
   const testRows: CheckRow[] = React.useMemo(() => {
     if (test.status === "running")
       return [
         { label: "请求 → Gateway", state: "ok" },
-        { label: "Gateway → Provider（真实探测请求）", state: "running" },
+        { label: "Gateway → 上游模型", state: "running" },
         { label: "等待响应…", state: "pending" },
       ];
     if (test.status === "error") return [{ label: `测试请求失败：${test.error}`, state: "err" as ItemState }];
@@ -200,8 +194,8 @@ export function Onboarding() {
     if (!r) return [];
     return [
       { label: "请求 → Gateway", state: "ok" },
-      { label: "Gateway → Provider", state: r.ok ? "ok" : "err" },
-      { label: `响应 ← 首 Token ${Math.round(r.ttftMs)} ms（marker ${r.marker}）`, state: r.ok ? "ok" : "err" },
+      { label: "Gateway → 上游模型", state: r.ok ? "ok" : "err" },
+      { label: `响应耗时 ${Math.round(r.ttftMs)} ms`, state: r.ok ? "ok" : "err" },
     ];
   }, [test]);
 
@@ -245,7 +239,6 @@ export function Onboarding() {
     s.toast({
       tone: "ok",
       title: "设置完成",
-      detail: "所有 Agent 默认「保持原模型」（keep）：先观察，不改写",
     });
   };
 
@@ -314,9 +307,7 @@ export function Onboarding() {
               {step === 0 && (
                 <>
                   <p className="mb-4 text-[12.5px] text-fg-2">
-                    QioQio 是本机 AI 流量控制中心：接管 AI 应用的 LLM
-                    请求，按你的规则路由到不同模型与 Provider。以下结果来自真实环境检查（POST
-                    /api/onboarding/env-check）。
+                    正在检查系统环境、网络工具与本地端口可用性。
                   </p>
                   <CheckList rows={envRows} />
                   {env.status === "error" && (
@@ -329,9 +320,7 @@ export function Onboarding() {
               {step === 1 && (
                 <>
                   <p className="mb-4 text-[12.5px] text-fg-2">
-                    qioqiod 是独立的后台服务，关闭窗口或 UI
-                    崩溃都不会让它停止，也不会让系统代理处于错误状态。各服务端口相互独立、只监听
-                    127.0.0.1。
+                    QioQio 后台服务在关闭窗口后仍可独立运行，本地监听地址均为 127.0.0.1。
                   </p>
                   <CheckList rows={gwRows} />
                   {gw.status === "error" && (
@@ -361,34 +350,18 @@ export function Onboarding() {
                         }
                       />
                     ))}
-                    <div className="flex items-center gap-2 rounded-[10px] px-3.5 py-2.5 text-left opacity-60 shadow-[inset_0_0_0_0.5px_var(--qq-line-strong)]">
-                      <span className="mt-0.5 [&_svg]:size-5 text-fg-2">
-                        <Network />
-                      </span>
-                      <span>
-                        <span className="block text-[13px] font-medium">
-                          Network Extension（只读展示）
-                        </span>
-                        <span className="mt-0.5 block text-[12px] leading-snug text-fg-2">
-                          保留既有透明捕获路线，本轮不重新实现；接入方式可并存，互不排斥。
-                        </span>
-                      </span>
-                    </div>
                   </div>
                   <div className="mt-4 flex gap-2 rounded-[9px] bg-warn-soft px-3 py-2.5 text-[12px] leading-relaxed">
                     <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warn" />
                     <span>
-                      <b>接管不等于能解析所有请求。</b>
-                      证书固定的应用、不遵循系统代理的应用和不兼容的协议无法被解析或改写——QioQio
-                      会对它们安全透传，或在「绕过列表」中直接放行，不会强行改写。
+                      <b>安全边界：</b>证书固定的应用或非兼容协议将自动透传或绕过，不会强行解密改写。
                     </span>
                   </div>
                   {s.settings.ingress.some(
                     (i) => i.mode === "system_proxy" && i.enabled,
                   ) && (
                     <div className="mt-3 flex items-center gap-2 text-[12px] text-fg-2">
-                      <ShieldCheck className="size-4 text-ok" /> HTTPS 解析需要信任「QioQio Local
-                      CA」到登录钥匙串（仅本机有效，可随时移除；信任操作由系统钥匙串完成）
+                      <ShieldCheck className="size-4 text-ok" /> HTTPS 解析需要在系统钥匙串信任「QioQio Local CA」。
                     </div>
                   )}
                 </>
@@ -396,23 +369,17 @@ export function Onboarding() {
               {step === 3 && (
                 <>
                   <p className="mb-3 text-[12.5px] text-fg-2">
-                    修改前保存每个网络服务的完整代理配置到 Recovery
-                    Journal。停止接管、退出或故障时都会恢复到这份快照；如果运行期间你或其他程序修改了代理，QioQio
-                    会先询问，不会直接覆盖。
+                    QioQio 会在接管前自动备份当前系统代理配置。停止接管或退出时自动恢复；若其他程序修改了代理，会先询问处理方式。
                   </p>
                   {backup.status === "running" && (
                     <div className="flex items-center gap-2 text-[12.5px] text-fg-2">
-                      <Spinner className="size-3.5 text-accent" /> 正在快照当前系统代理配置（POST
-                      /api/onboarding/backup）…
+                      <Spinner className="size-3.5 text-accent" /> 正在备份当前系统代理配置…
                     </div>
                   )}
                   {backup.status === "ok" && backup.data && (
                     <div className="mt-3 flex items-start gap-2 text-[12px] text-ok">
                       <CheckCircle2 className="mt-px size-4 shrink-0" />
-                      <span>
-                        快照已保存到 <span className="font-mono">{backup.data.snapshotPath}</span>
-                        （真实写入 Recovery Journal，先落盘、后改代理）
-                      </span>
+                      <span>已备份原始系统代理配置。</span>
                     </div>
                   )}
                   {backup.status === "error" && (
@@ -430,11 +397,10 @@ export function Onboarding() {
               {step === 4 && (
                 <>
                   <p className="mb-4 text-[12.5px] text-fg-2">
-                    先配置一个上游，之后可在「模型与上游」中添加更多。API Key 经 POST
-                    /api/onboarding/provider 写入 macOS 钥匙串，QioQio 不回显、不落盘。
+                    先配置一个常用模型供应商，之后可在「模型供应商」中随时增改。密钥安全保存在系统钥匙串。
                   </p>
                   <div className="grid grid-cols-[76px_1fr] items-center gap-3 text-[12.5px]">
-                    <label className="text-fg-2">Provider</label>
+                    <label className="text-fg-2">供应商</label>
                     <Select
                       value={providerPreset}
                       onChange={(v) => {
@@ -457,14 +423,14 @@ export function Onboarding() {
                         />
                         <span />
                         <span className="flex items-center gap-1.5 text-[11.5px] text-fg-3">
-                          <KeyRound className="size-3" /> 提交后立即从界面内存丢弃明文
+                          <KeyRound className="size-3" /> 密钥加密保存在本机钥匙串
                         </span>
                       </>
                     )}
                   </div>
                   {provider.status === "running" && (
                     <div className="mt-3 flex items-center gap-2 text-[12px] text-fg-2">
-                      <Spinner className="size-3.5 text-accent" /> 正在创建 Provider 并写入钥匙串…
+                      <Spinner className="size-3.5 text-accent" /> 正在保存…
                     </div>
                   )}
                   {provider.status === "error" && (
@@ -478,7 +444,7 @@ export function Onboarding() {
                       onClick={() => void saveProvider()}
                     >
                       {provider.status === "running" ? <Spinner /> : null}
-                      {provider.status === "ok" ? "已保存（可重新保存）" : "保存 Provider"}
+                      {provider.status === "ok" ? "已保存（可重新保存）" : "保存供应商"}
                     </Button>
                   </div>
                 </>
@@ -486,8 +452,7 @@ export function Onboarding() {
               {step === 5 && (
                 <>
                   <p className="mb-4 text-[12.5px] text-fg-2">
-                    发送一个最小测试请求（1 个 Token），确认 Gateway 到 Provider 的链路畅通。结果
-                    来自 POST /api/gateway/test-request 的真实探测。
+                    发送一条最小测试请求，确认 Gateway 到上游模型的链路可用。
                   </p>
                   <div className="mb-4 flex items-center justify-between rounded-[10px] bg-black/[0.03] px-5 py-4 dark:bg-white/[0.04]">
                     {[<Terminal key="t" />, <QioLogo key="q" size={22} />, <Server key="s" />].map(
@@ -530,8 +495,7 @@ export function Onboarding() {
               {step === 6 && (
                 <>
                   <p className="mb-4 text-[12.5px] text-fg-2">
-                    一切就绪。启用后，所有 Agent 默认「保持原模型」（keep）：请求经过 Gateway
-                    并被记录，但不改写——你可以在控制中心逐个设置策略。
+                    设置已完成。默认仅观察与记录流量，你可以随时在「Agents」和「路由规则」中调整策略。
                   </p>
                   <ul className="flex flex-col gap-1.5 text-[12.5px]">
                     <li>
@@ -541,21 +505,14 @@ export function Onboarding() {
                             .filter((i) => i.enabled)
                             .map((i) => INGRESS_MODE_LABEL[i.mode])
                             .join(" + ")
-                        : "未启用（可稍后在设置中开启）"}
-                    </li>
-                    <li>
-                      · 服务端口：Gateway 127.0.0.1:
-                      {gw.data?.gateway.port ?? s.settings.ports.gateway} · HTTP Frontend 127.0.0.1:
-                      {gw.data?.frontend.port ?? s.settings.ports.frontend}
+                        : "未启用"}
                     </li>
                     <li>
                       · 原始代理配置：
-                      {backup.status === "ok" && backup.data
-                        ? `已备份（${backup.data.snapshotPath}）`
-                        : "未备份"}
+                      {backup.status === "ok" && backup.data ? "已备份" : "未备份"}
                     </li>
-                    <li>· Provider：{provider.data?.name ?? "未配置（可稍后添加）"}</li>
-                    <li>· 已发现 Agent：{s.agents.length} 个（daemon 真实发现）</li>
+                    <li>· 模型供应商：{provider.data?.name ?? "未配置"}</li>
+                    <li>· 已发现 Agent：{s.agents.length} 个</li>
                   </ul>
                 </>
               )}
@@ -664,17 +621,16 @@ function ModeCard({ mode, icon }: { mode: IngressMode; icon: React.ReactNode }) 
       <span className="min-w-0 flex-1">
         <span className="flex items-center gap-2 text-[13px] font-medium">
           {INGRESS_MODE_LABEL[mode]}
-          {active && <Chip tone="ok">已生效</Chip>}
           <span className={cn("ml-auto text-[11px]", enabled ? "text-accent-fg" : "text-fg-3")}>
-            {enabled ? "已启用（点击关闭）" : "未启用（点击开启）"}
+            {active ? "已生效" : enabled ? "已启用" : "未启用"}
           </span>
         </span>
         <span className="mt-0.5 block text-[12px] leading-snug text-fg-2">
           {mode === "system_proxy"
-            ? "接管 macOS 系统代理，桌面应用与 CLI 都能接入。需要信任 QioQio 本地证书才能解析 HTTPS。"
+            ? "接管系统代理，桌面应用与 CLI 均可接入（HTTPS 解析需信任本地证书）。"
             : mode === "cli_wrapper"
-              ? "不修改系统代理，通过 Shell 集成为终端注入 HTTPS_PROXY。适合只用 Claude Code、Codex 等 CLI 的场景。"
-              : "从控制台直接启动 Agent，创建 Launch Session 与专属本地代理入口（权威归因）。"}
+              ? "为终端注入代理环境变量，无需改动系统代理。"
+              : "从控制台直接启动 CLI 会话，获得独立本地代理入口。"}
         </span>
       </span>
     </button>

@@ -4,11 +4,11 @@ import {
   Cpu,
   ExternalLink,
   KeyRound,
+  MoreHorizontal,
   Pencil,
   Plus,
   RefreshCw,
   Server,
-  ShieldCheck,
   Trash2,
   Upload,
   UserCheck,
@@ -37,7 +37,6 @@ import {
 } from "@/core/subscriptionFormatting";
 import {
   filterModels,
-  formatContextLabel,
   formatProviderPrice,
   paginateItems,
 } from "@/core/catalogFilters";
@@ -53,7 +52,8 @@ import { ModelGlyph, ProviderGlyph, SubscriptionGlyph } from "@/components/ui/Br
 import { Button } from "@/components/ui/button";
 import { Chip, Input, Segmented, Select, Spinner, Switch } from "@/components/ui/controls";
 import { Sheet } from "@/components/ui/dialog";
-import { EmptyState, SearchInput, SectionCard } from "@/components/ui/Primitives";
+import { DropdownMenu } from "@/components/ui/menu";
+import { DisclosureSection, EmptyState, SearchInput, SectionCard } from "@/components/ui/Primitives";
 import { StatusIndicator } from "@/components/ui/StatusIndicator";
 
 const healthTone = (p: Provider) =>
@@ -96,9 +96,6 @@ export function Providers() {
             { value: "subscriptions", label: `Subscriptions · ${s.subscriptions.length}` },
           ]}
         />
-        <span className="ml-auto text-[11.5px] text-fg-3">
-          Provider 与 Model 分离管理 · 密钥仅存于 macOS 钥匙串
-        </span>
       </div>
 
       <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-5">
@@ -199,15 +196,26 @@ function ProvidersTab({ onViewModels }: { onViewModels: (providerId: string) => 
 
       {offline && s.providers.length === 0 ? (
         <EmptyState
+          compact
           icon={<Server className="size-5" />}
           title="后台服务未连接"
-          description="连接 qioqio-daemon 后可查看并管理 Provider、测试连接与配置 Keychain 密钥。"
+          description="连接服务后可管理供应商并保存密钥。"
         />
       ) : s.providers.length === 0 ? (
         <EmptyState
+          compact
           icon={<Server className="size-5" />}
-          title="暂无已配置 Provider"
-          description="点击「添加 Provider」手动新增，或通过「导入 JSON」解析 CPA / sub2api / Codex auth.json 配置。"
+          title="暂无 Provider"
+          action={
+            <div className="flex items-center gap-2">
+              <Button size="sm" onClick={() => setImporting(true)}>
+                导入 JSON
+              </Button>
+              <Button size="sm" variant="primary" onClick={() => setAdding(true)}>
+                添加 Provider
+              </Button>
+            </div>
+          }
         />
       ) : (
         <div className="grid gap-4 lg:grid-cols-[320px_1fr]">
@@ -324,7 +332,6 @@ function ProviderDetail({ p, onViewModels }: { p: Provider; onViewModels: (id: s
           <span className="truncate">{p.name}</span>
         </>
       }
-      subtitle={`${p.baseUrl} · ${PROTOCOL_LABEL[p.protocol]}`}
       action={
         <div className="flex flex-wrap items-center gap-2">
           <Switch
@@ -508,7 +515,7 @@ function ProviderDetail({ p, onViewModels }: { p: Provider; onViewModels: (id: s
               </div>
             )}
           </div>
-          <span className="text-fg-2">健康与探测</span>
+          <span className="text-fg-2">状态</span>
           <div className="flex flex-wrap items-center gap-3 text-[12px]">
             <StatusIndicator tone={healthTone(p)} label={healthLabel(p)} />
             <span className="text-fg-3">
@@ -520,10 +527,8 @@ function ProviderDetail({ p, onViewModels }: { p: Provider; onViewModels: (id: s
               onClick={() => onViewModels(p.id)}
               className="text-accent-fg hover:underline"
             >
-              查看关联模型 ({models.length}) →
+              关联模型 ({models.length}) →
             </button>
-            {p.authType && <Chip>认证：{p.authType}</Chip>}
-            {p.configSource && <Chip>来源：{p.configSource}</Chip>}
           </div>
           {p.lastError && (
             <>
@@ -533,20 +538,48 @@ function ProviderDetail({ p, onViewModels }: { p: Provider; onViewModels: (id: s
               </span>
             </>
           )}
-          {p.discoveredModels && p.discoveredModels.length > 0 && (
-            <>
-              <span className="self-start pt-1 text-fg-2">已发现模型</span>
-              <div className="flex flex-wrap gap-1.5">
-                {p.discoveredModels.slice(0, 12).map((mid) => (
-                  <Chip key={mid}>{mid}</Chip>
-                ))}
-                {p.discoveredModels.length > 12 && (
-                  <Chip>+{p.discoveredModels.length - 12} 更多</Chip>
+        </div>
+        {(p.authType || p.configSource || (p.discoveredModels && p.discoveredModels.length > 0)) && (
+          <div className="mt-4 border-t border-line pt-3">
+            <DisclosureSection
+              variant="plain"
+              title="更多信息"
+              summary={
+                p.discoveredModels && p.discoveredModels.length > 0
+                  ? `${p.discoveredModels.length} 个已发现模型`
+                  : undefined
+              }
+            >
+              <div className="grid grid-cols-[96px_1fr] gap-y-2 text-[12px]">
+                {p.authType && (
+                  <>
+                    <span className="text-fg-2">认证方式</span>
+                    <span className="font-mono text-fg-2">{p.authType}</span>
+                  </>
+                )}
+                {p.configSource && (
+                  <>
+                    <span className="text-fg-2">配置来源</span>
+                    <span className="font-mono text-fg-2">{p.configSource}</span>
+                  </>
+                )}
+                {p.discoveredModels && p.discoveredModels.length > 0 && (
+                  <>
+                    <span className="self-start pt-0.5 text-fg-2">已发现模型</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {p.discoveredModels.slice(0, 12).map((mid) => (
+                        <Chip key={mid}>{mid}</Chip>
+                      ))}
+                      {p.discoveredModels.length > 12 && (
+                        <Chip>+{p.discoveredModels.length - 12} 更多</Chip>
+                      )}
+                    </div>
+                  </>
                 )}
               </div>
-            </>
-          )}
-        </div>
+            </DisclosureSection>
+          </div>
+        )}
       </div>
     </SectionCard>
   );
@@ -632,9 +665,7 @@ function ModelsTab({
           <Switch size="sm" checked={onlyEnabled} onChange={setOnlyEnabled} label="仅显示已启用" />
           仅已启用
         </label>
-        <span className="ml-auto text-[11.5px] text-fg-3 tabular">
-          共 {filtered.length} 个模型 · 支持同 ID 多 Provider 独立维度
-        </span>
+        <span className="ml-auto text-[11.5px] text-fg-3 tabular">{filtered.length} 个模型</span>
         <Button
           size="sm"
           variant="primary"
@@ -643,49 +674,44 @@ function ModelsTab({
             setModelSheetOpen(true);
           }}
         >
-          <Plus className="size-3" /> 添加 / 绑定模型
+          <Plus className="size-3" /> 添加模型
         </Button>
       </div>
 
       {sliced.items.length === 0 ? (
         <EmptyState
+          compact
           icon={<Cpu className="size-5" />}
-          title="暂无可展示的模型目录"
-          description="请先为 Provider 运行「探测与发现模型」，或点击「添加 / 绑定模型」手工登记。"
+          title="暂无模型"
+          description="可先为供应商探测并发现模型，或手动添加。"
         />
       ) : (
         <SectionCard>
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[840px] text-[12.5px]">
+            <table className="w-full min-w-[680px] text-[12.5px]">
               <thead>
                 <tr className="h-8 border-b border-line text-left text-[11px] text-fg-3">
-                  <th className="px-4 font-medium">逻辑模型 ID</th>
-                  <th className="px-3 font-medium">名称 / 协议族</th>
-                  <th className="px-3 font-medium">Provider 绑定（多维度）</th>
-                  <th className="px-3 font-medium">上下文</th>
-                  <th className="px-3 font-medium">价格（未知显示 Unknown）</th>
-                  <th className="px-3 font-medium">已验证能力</th>
+                  <th className="px-4 font-medium">模型</th>
+                  <th className="px-3 font-medium">Provider</th>
+                  <th className="px-3 font-medium">价格</th>
+                  <th className="px-3 font-medium">启用</th>
                   <th className="px-4 text-right font-medium">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
                 {sliced.items.map((m) => {
                   const entries = m.providerEntries ?? [];
-                  const primaryEntry = entries[0];
                   const firstProv = s.providers.find((p) => m.providers.includes(p.id));
-                  const caps = primaryEntry?.capabilities;
-                  const verifiedCaps = caps?.verified
-                    ? ([
-                        caps.streaming && "streaming",
-                        caps.toolCalling && "tools",
-                        caps.reasoning && "reasoning",
-                        caps.vision && "vision",
-                      ].filter(Boolean) as string[])
-                    : [];
-
                   return (
-                    <tr key={m.id} className="hover:bg-hover">
-                      <td className="px-4 py-2.5 align-top font-mono text-[11.5px]">
+                    <tr
+                      key={m.id}
+                      onClick={() => {
+                        setEditingModel(m);
+                        setModelSheetOpen(true);
+                      }}
+                      className="cursor-pointer hover:bg-hover"
+                    >
+                      <td className="px-4 py-2.5 align-top">
                         <div className="flex items-center gap-2">
                           <ModelGlyph
                             modelId={m.id}
@@ -693,41 +719,37 @@ function ModelsTab({
                             providerBaseUrl={firstProv?.baseUrl}
                             size="xs"
                           />
-                          <span className="truncate">{m.id}</span>
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5 align-top">
-                        <div className="font-medium text-fg">{m.label}</div>
-                        <div className="mt-0.5 flex flex-wrap gap-1 font-mono text-[10.5px] text-fg-3">
-                          {m.alias && <span>@{m.alias}</span>}
-                          {m.apiFamily && <Chip>{m.apiFamily}</Chip>}
+                          <div className="min-w-0">
+                            <div className="truncate font-mono text-[12px] font-medium text-fg">
+                              {m.id}
+                            </div>
+                            {(m.label !== m.id || m.alias) && (
+                              <div className="truncate text-[11px] text-fg-3">
+                                {m.label !== m.id ? m.label : ""}
+                                {m.alias ? ` @${m.alias}` : ""}
+                              </div>
+                            )}
+                          </div>
                         </div>
                       </td>
                       <td className="px-3 py-2.5 align-top text-[12px] text-fg-2">
                         {entries.length > 0 ? (
-                          <div className="flex flex-col gap-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             {entries.map((e) => {
                               const prov = s.providers.find((p) => p.id === e.providerId);
                               return (
-                                <div
+                                <span
                                   key={`${e.providerId}:${e.providerModelId}`}
-                                  className="flex flex-wrap items-center gap-1.5"
+                                  className="inline-flex items-center gap-1 rounded border border-line bg-surface px-1.5 py-0.5 text-[11.5px]"
                                 >
-                                  <Chip className="inline-flex items-center gap-1.5">
-                                    <ProviderGlyph
-                                      name={prov?.name ?? e.providerId}
-                                      baseUrl={prov?.baseUrl}
-                                      protocol={prov?.protocol}
-                                      size="xs"
-                                    />
-                                    <span>{prov?.name ?? e.providerId}</span>
-                                  </Chip>
-                                  {e.providerModelId !== m.id && (
-                                    <span className="font-mono text-[11px] text-fg-3">
-                                      → {e.providerModelId}
-                                    </span>
-                                  )}
-                                </div>
+                                  <ProviderGlyph
+                                    name={prov?.name ?? e.providerId}
+                                    baseUrl={prov?.baseUrl}
+                                    protocol={prov?.protocol}
+                                    size="xs"
+                                  />
+                                  <span>{prov?.name ?? e.providerId}</span>
+                                </span>
                               );
                             })}
                           </div>
@@ -737,14 +759,9 @@ function ModelsTab({
                             .join("、") || "—"
                         )}
                       </td>
-                      <td className="px-3 py-2.5 align-top text-fg-2 tabular">
-                        {primaryEntry?.contextWindow
-                          ? `${Math.round(primaryEntry.contextWindow / 1000)}K`
-                          : formatContextLabel(m.context)}
-                      </td>
                       <td className="px-3 py-2.5 align-top text-[11.5px] text-fg-3 tabular">
                         {entries.length > 0 ? (
-                          <div className="flex flex-col gap-1">
+                          <div className="flex flex-col gap-0.5">
                             {entries.map((e) => (
                               <div key={`${e.providerId}-price`}>
                                 {formatEntryPrice(
@@ -758,25 +775,22 @@ function ModelsTab({
                           formatProviderPrice(firstProv?.price)
                         )}
                       </td>
-                      <td className="px-3 py-2.5 align-top">
-                        {verifiedCaps.length > 0 ? (
-                          <div className="flex flex-wrap gap-1">
-                            {verifiedCaps.map((c) => (
-                              <Chip key={c}>{c}</Chip>
-                            ))}
-                          </div>
-                        ) : (
-                          <span className="text-[11px] text-fg-3">Unknown</span>
-                        )}
+                      <td
+                        className="px-3 py-2.5 align-top"
+                        onClick={(ev) => ev.stopPropagation()}
+                      >
+                        <Switch
+                          size="sm"
+                          checked={m.enabled}
+                          onChange={(v) => s.updateModel(m.id, { enabled: v })}
+                          label={`启用 ${m.id}`}
+                        />
                       </td>
-                      <td className="px-4 py-2.5 align-top text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <Switch
-                            size="sm"
-                            checked={m.enabled}
-                            onChange={(v) => s.updateModel(m.id, { enabled: v })}
-                            label={`启用 ${m.id}`}
-                          />
+                      <td
+                        className="px-4 py-2.5 align-top text-right"
+                        onClick={(ev) => ev.stopPropagation()}
+                      >
+                        <div className="inline-flex items-center gap-1">
                           <Button
                             size="xs"
                             variant="ghost"
@@ -793,7 +807,7 @@ function ModelsTab({
                             variant="ghost"
                             className="text-err"
                             onClick={() => {
-                              if (window.confirm(`确认从模型目录删除「${m.id}」？`)) {
+                              if (window.confirm(`确认删除模型「${m.id}」？`)) {
                                 s.removeModel(m.id);
                               }
                             }}
@@ -944,8 +958,7 @@ function ModelFormSheet({
     <Sheet
       open={open}
       onOpenChange={onOpenChange}
-      title={isEdit ? `编辑模型 · ${initialModel?.id}` : "添加 / 绑定模型"}
-      description="支持将同一逻辑模型 ID 绑定到多个 Provider；未填写的价格与能力保持 Unknown，绝不伪造。"
+      title={isEdit ? `编辑模型 · ${initialModel?.id}` : "添加模型"}
       footer={
         <>
           <Button size="md" onClick={() => onOpenChange(false)}>
@@ -957,13 +970,13 @@ function ModelFormSheet({
             disabled={!modelId.trim() || !providerId}
             onClick={() => void submit()}
           >
-            {isEdit ? "保存修改" : "保存绑定"}
+            {isEdit ? "保存修改" : "保存"}
           </Button>
         </>
       }
     >
       <div className="grid grid-cols-[110px_1fr] items-center gap-x-3 gap-y-3 px-5 py-3 text-[12.5px]">
-        <label className="text-right text-fg-2">逻辑模型 ID</label>
+        <label className="text-right text-fg-2">模型 ID</label>
         <Input
           value={modelId}
           disabled={isEdit}
@@ -977,13 +990,6 @@ function ModelFormSheet({
           onChange={(e) => setLabel(e.target.value)}
           placeholder="可选，默认同 ID"
           className="h-7"
-        />
-        <label className="text-right text-fg-2">模型别名</label>
-        <Input
-          value={alias}
-          onChange={(e) => setAlias(e.target.value)}
-          placeholder="可选 @alias"
-          className="h-7 font-mono"
         />
         <label className="text-right text-fg-2">所属 Provider</label>
         <Select
@@ -1002,44 +1008,57 @@ function ModelFormSheet({
           options={s.providers.map((p) => ({ value: p.id, label: p.name }))}
           className="w-[240px]"
         />
-        <label className="text-right text-fg-2">上游模型 ID</label>
-        <Input
-          value={providerModelId}
-          onChange={(e) => setProviderModelId(e.target.value)}
-          placeholder="可选，默认同逻辑 ID"
-          className="h-7 font-mono"
-        />
-        <label className="text-right text-fg-2">上下文窗口</label>
-        <Input
-          value={contextWindow}
-          onChange={(e) => setContextWindow(e.target.value)}
-          placeholder="如 128000（留空则 Unknown）"
-          className="h-7 font-mono"
-        />
         <label className="text-right text-fg-2">输入价格 $/1M</label>
         <Input
           value={priceIn}
           onChange={(e) => setPriceIn(e.target.value)}
-          placeholder="留空则 Unknown"
+          placeholder="留空显示 Unknown"
           className="h-7 font-mono"
         />
         <label className="text-right text-fg-2">输出价格 $/1M</label>
         <Input
           value={priceOut}
           onChange={(e) => setPriceOut(e.target.value)}
-          placeholder="留空则 Unknown"
+          placeholder="留空显示 Unknown"
           className="h-7 font-mono"
         />
-        <span className="text-right text-fg-2">能力确认</span>
-        <label className="flex items-center gap-2 text-[12px] text-fg-2">
-          <Switch
-            size="sm"
-            checked={verifiedCaps}
-            onChange={setVerifiedCaps}
-            label="人工确认支持 streaming 与 toolCall"
-          />
-          确认支持 streaming + tools
-        </label>
+        <div className="col-span-2 border-t border-line pt-3">
+          <DisclosureSection variant="plain" title="详情与能力">
+            <div className="grid grid-cols-[110px_1fr] items-center gap-x-3 gap-y-2.5 text-[12.5px]">
+              <label className="text-right text-fg-2">别名</label>
+              <Input
+                value={alias}
+                onChange={(e) => setAlias(e.target.value)}
+                placeholder="可选 @alias"
+                className="h-7 font-mono"
+              />
+              <label className="text-right text-fg-2">上游模型 ID</label>
+              <Input
+                value={providerModelId}
+                onChange={(e) => setProviderModelId(e.target.value)}
+                placeholder="可选，默认同模型 ID"
+                className="h-7 font-mono"
+              />
+              <label className="text-right text-fg-2">上下文窗口</label>
+              <Input
+                value={contextWindow}
+                onChange={(e) => setContextWindow(e.target.value)}
+                placeholder="如 128000"
+                className="h-7 font-mono"
+              />
+              <span className="text-right text-fg-2">已验证能力</span>
+              <label className="flex items-center gap-2 text-[12px] text-fg-2">
+                <Switch
+                  size="sm"
+                  checked={verifiedCaps}
+                  onChange={setVerifiedCaps}
+                  label="支持流式与工具调用"
+                />
+                支持流式与工具调用
+              </label>
+            </div>
+          </DisclosureSection>
+        </div>
       </div>
     </Sheet>
   );
@@ -1155,31 +1174,33 @@ function SubscriptionsTab() {
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface px-4 py-3 text-[12px]">
-        <div className="flex items-start gap-2.5">
-          <ShieldCheck className="mt-0.5 size-4 shrink-0 text-ok" />
-          <div>
-            <div className="font-medium text-fg">
-              仅支持官方 OAuth 2.0 PKCE / RFC 8628 Device Auth 原生适配器（{s.subscriptionAdapters.length} 个已注册）
-            </div>
-            <div className="text-fg-3">
-              Token 仅加密存储于 Keychain 独立命名空间 QioQio.SubscriptionTokens；官方接口不返回额度时一律诚实显示 Unknown。
-            </div>
-          </div>
-        </div>
-        <Button size="sm" variant="primary" onClick={() => setAdding(true)}>
+      <div className="flex flex-wrap items-center gap-2">
+        <SearchInput
+          value={subSearch}
+          onChange={setSubSearch}
+          placeholder="搜索订阅账号或模型…"
+          className="w-[220px]"
+        />
+        <Select
+          ariaLabel="筛选订阅账号"
+          value={subFilter}
+          onChange={(v) => setSubFilter(v as typeof subFilter)}
+          options={[
+            { value: "all", label: `全部 · ${s.subscriptions.length}` },
+            { value: "active", label: "已授权" },
+            { value: "needs_auth", label: "待授权 / 异常" },
+            { value: "disabled", label: "已禁用" },
+          ]}
+          className="w-[140px]"
+        />
+        <Button size="sm" variant="primary" className="ml-auto" onClick={() => setAdding(true)}>
           <Plus className="size-3" /> 添加订阅账号
         </Button>
       </div>
 
       {authChallenge && (
         <SectionCard
-          title={`完成官方授权 · ${authChallenge.accountId}`}
-          subtitle={
-            authChallenge.authMethod === "oauth_pkce"
-              ? "OAuth 2.0 PKCE 流程（可粘贴授权码或完整回调 URL）"
-              : `RFC 8628 Device Authorization 流程${authChallenge.pollIntervalSecs ? ` · 建议轮询间隔 ${authChallenge.pollIntervalSecs}s` : ""}`
-          }
+          title={`完成授权 · ${authChallenge.accountId}`}
           action={
             <Button size="xs" onClick={() => setAuthChallenge(null)}>
               关闭
@@ -1195,9 +1216,8 @@ function SubscriptionsTab() {
                   rel="noreferrer"
                   className="inline-flex items-center gap-1 rounded-lg bg-accent-soft px-3 py-1.5 font-medium text-fg hover:underline"
                 >
-                  打开官方授权页 <ExternalLink className="size-3.5" />
+                  打开授权页 <ExternalLink className="size-3.5" />
                 </a>
-                <span className="font-mono text-[11px] text-fg-3">state: {authChallenge.state}</span>
               </div>
             )}
             {authChallenge.verificationUri && (
@@ -1226,14 +1246,14 @@ function SubscriptionsTab() {
                   <Input
                     value={authCode}
                     onChange={(e) => setAuthCode(e.target.value)}
-                    placeholder="粘贴回调授权码 (code) 或完整 callback URL"
+                    placeholder="粘贴授权码或回调 URL"
                     className="h-7.5 min-w-[240px] flex-1 font-mono"
                   />
                   <Input
                     value={issuedClientId}
                     onChange={(e) => setIssuedClientId(e.target.value)}
-                    placeholder="可选 client_id（SIWC 动态注册时回填）"
-                    className="h-7.5 w-[210px] font-mono"
+                    placeholder="可选 client_id"
+                    className="h-7.5 w-[180px] font-mono"
                   />
                 </>
               )}
@@ -1247,7 +1267,7 @@ function SubscriptionsTab() {
                 onClick={() => void completeAuth()}
               >
                 {busyId === authChallenge.accountId ? <Spinner /> : null}{" "}
-                {authChallenge.authMethod === "device_auth" ? "检查 / 完成设备授权" : "提交兑换 Token"}
+                {authChallenge.authMethod === "device_auth" ? "检查授权状态" : "完成授权"}
               </Button>
             </div>
           </div>
@@ -1296,6 +1316,12 @@ function SubscriptionsTab() {
             const quotaLabel = formatTopLevelQuotaSummary(acc.quota);
             const modelCount = acc.availableModels.length;
             const quotaUpdatedTs = acc.quota?.updatedAt ?? acc.lastRefreshAt ?? acc.updatedAt;
+            const needsAuth =
+              acc.authStatus === "pending" ||
+              acc.authStatus === "reauth_required" ||
+              acc.authStatus === "expired" ||
+              acc.authStatus === "revoked" ||
+              !acc.tokenStored;
             return (
               <SectionCard
                 key={acc.id}
@@ -1310,7 +1336,14 @@ function SubscriptionsTab() {
                     <span className="truncate">{acc.label}</span>
                   </>
                 }
-                subtitle={`${acc.providerId} · ${acc.adapterId} · ${acc.authMethod}${acc.planType ? ` · ${acc.planType}` : ""}`}
+                subtitle={[
+                  desc?.displayName ?? acc.providerId,
+                  acc.accountIdentity,
+                  acc.planType,
+                  modelCount > 0 ? `${modelCount} 个模型` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
                 action={
                   <StatusIndicator
                     tone={subStatusTone(acc.authStatus)}
@@ -1319,46 +1352,33 @@ function SubscriptionsTab() {
                 }
               >
                 <div className="flex flex-col gap-2.5 p-4 text-[12px]">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Chip>{acc.tokenStored ? "Keychain 已存 Token" : "未存 Token"}</Chip>
-                    <Chip>可用模型：{modelCount}</Chip>
-                    {acc.accountIdentity && <Chip>{acc.accountIdentity}</Chip>}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                    <span className="font-medium text-fg">额度：{quotaLabel}</span>
                     {acc.quota?.stale && (
                       <Chip className="border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300">
-                        缓存已过期 (Stale)
+                        缓存已过期
                       </Chip>
                     )}
                     {!acc.enabled && <Chip>已禁用</Chip>}
                   </div>
-
-                  <div className="rounded-lg border border-line/70 bg-bg/40 px-2.5 py-2 text-[11.5px]">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-medium text-fg">额度：{quotaLabel}</span>
-                      {acc.quota?.source && (
-                        <span className="font-mono text-[10.5px] text-fg-3">
-                          来源: {acc.quota.source}
-                        </span>
-                      )}
+                  {acc.quota?.windows && acc.quota.windows.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {acc.quota.windows.map((w) => (
+                        <Chip key={`${w.name}-${w.unit}`}>
+                          {formatQuotaWindowSummary(w)}
+                          {w.stale ? " (过期)" : ""}
+                        </Chip>
+                      ))}
                     </div>
-                    {acc.quota?.windows && acc.quota.windows.length > 0 && (
-                      <div className="mt-1.5 flex flex-wrap gap-1.5">
-                        {acc.quota.windows.map((w) => (
-                          <Chip key={`${w.name}-${w.unit}`}>
-                            {formatQuotaWindowSummary(w)}
-                            {w.stale ? " (stale)" : ""}
-                          </Chip>
-                        ))}
-                      </div>
+                  )}
+                  <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-fg-3">
+                    {acc.quota?.resetAt != null && (
+                      <span>下次重置：{formatSubscriptionTimestamp(acc.quota.resetAt)}</span>
                     )}
-                    <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-fg-3">
-                      {acc.quota?.resetAt != null && (
-                        <span>下次重置：{formatSubscriptionTimestamp(acc.quota.resetAt)}</span>
-                      )}
-                      <span>最近更新：{formatSubscriptionTimestamp(quotaUpdatedTs)}</span>
-                      {acc.expiresAt != null && (
-                        <span>令牌过期：{formatSubscriptionTimestamp(acc.expiresAt)}</span>
-                      )}
-                    </div>
+                    <span>最近更新：{formatSubscriptionTimestamp(quotaUpdatedTs)}</span>
+                    {acc.expiresAt != null && (
+                      <span>过期时间：{formatSubscriptionTimestamp(acc.expiresAt)}</span>
+                    )}
                   </div>
 
                   {acc.lastError && (
@@ -1366,108 +1386,111 @@ function SubscriptionsTab() {
                       {acc.lastError}
                     </div>
                   )}
-                  <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                    <Button
-                      size="xs"
-                      variant="primary"
-                      disabled={busyId === acc.id || !acc.enabled}
-                      title={!acc.enabled ? "请先启用订阅账号后再发起授权" : undefined}
-                      onClick={() => void startAuth(acc)}
-                    >
-                      {acc.authStatus === "reauth_required" ||
-                      acc.authStatus === "expired" ||
-                      acc.authStatus === "revoked"
-                        ? "重新授权"
-                        : "发起授权"}
-                    </Button>
-                    <Button
-                      size="xs"
-                      disabled={busyId === acc.id || !acc.enabled || !acc.tokenStored}
-                      title={
-                        !acc.enabled
-                          ? "账号已禁用"
-                          : !acc.tokenStored
-                            ? "尚未完成授权并存储 Token"
-                            : undefined
-                      }
-                      onClick={async () => {
-                        setBusyId(acc.id);
-                        await s.refreshSubscription(acc.id);
-                        setBusyId(null);
-                      }}
-                    >
-                      <RefreshCw className="size-3" /> 刷新令牌
-                    </Button>
-                    {desc?.supportsModelDiscovery !== false && (
+                  <div className="mt-1 flex items-center gap-2">
+                    {needsAuth || !desc?.supportsQuotaQuery ? (
                       <Button
                         size="xs"
-                        disabled={busyId === acc.id || !acc.enabled || !acc.tokenStored}
-                        title={
-                          !acc.enabled
-                            ? "账号已禁用"
-                            : !acc.tokenStored
-                              ? "需先完成授权存入 Token 才能发现模型"
-                              : undefined
-                        }
-                        onClick={async () => {
-                          setBusyId(acc.id);
-                          await s.discoverSubscriptionModels(acc.id);
-                          setBusyId(null);
-                        }}
+                        variant="primary"
+                        disabled={busyId === acc.id || !acc.enabled}
+                        onClick={() => void startAuth(acc)}
                       >
-                        <Cpu className="size-3" /> 发现模型
+                        {acc.authStatus === "reauth_required" ||
+                        acc.authStatus === "expired" ||
+                        acc.authStatus === "revoked"
+                          ? "重新授权"
+                          : "授权"}
                       </Button>
-                    )}
-                    {desc?.supportsQuotaQuery && (
+                    ) : (
                       <Button
                         size="xs"
                         disabled={busyId === acc.id || !acc.enabled || !acc.tokenStored}
-                        title={
-                          !acc.enabled
-                            ? "账号已禁用"
-                            : !acc.tokenStored
-                              ? "需先完成授权存入 Token 才能查询额度"
-                              : undefined
-                        }
                         onClick={async () => {
                           setBusyId(acc.id);
                           await s.refreshSubscriptionQuota(acc.id);
                           setBusyId(null);
                         }}
                       >
-                        更新额度
+                        <RefreshCw className="size-3" /> 更新额度
                       </Button>
                     )}
-                    <Button
-                      size="xs"
-                      disabled={busyId === acc.id}
-                      onClick={() => setEditingSub(acc)}
-                    >
-                      <Pencil className="size-3" /> 编辑
-                    </Button>
-                    <Button
-                      size="xs"
-                      disabled={busyId === acc.id}
-                      onClick={async () => {
-                        setBusyId(acc.id);
-                        await s.toggleSubscriptionEnabled(acc.id, !acc.enabled);
-                        setBusyId(null);
-                      }}
-                    >
-                      {acc.enabled ? "禁用" : "启用"}
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      className="ml-auto text-err"
-                      onClick={() => {
-                        if (window.confirm(`确认删除订阅账号「${acc.label}」？将同时清理 Keychain 令牌。`)) {
-                          s.removeSubscription(acc.id);
-                        }
-                      }}
-                    >
-                      <Trash2 className="size-3" /> 删除
-                    </Button>
+                    <DropdownMenu
+                      trigger={
+                        <Button size="xs" variant="ghost" aria-label={`更多操作 · ${acc.label}`}>
+                          <MoreHorizontal className="size-3.5" />
+                        </Button>
+                      }
+                      entries={[
+                        {
+                          type: "item",
+                          label: acc.tokenStored ? "重新授权" : "授权",
+                          disabled: busyId === acc.id || !acc.enabled,
+                          onSelect: () => void startAuth(acc),
+                        },
+                        {
+                          type: "item",
+                          label: "刷新令牌",
+                          disabled: busyId === acc.id || !acc.enabled || !acc.tokenStored,
+                          onSelect: async () => {
+                            setBusyId(acc.id);
+                            await s.refreshSubscription(acc.id);
+                            setBusyId(null);
+                          },
+                        },
+                        ...(desc?.supportsModelDiscovery !== false
+                          ? [
+                              {
+                                type: "item" as const,
+                                label: "发现模型",
+                                disabled: busyId === acc.id || !acc.enabled || !acc.tokenStored,
+                                onSelect: async () => {
+                                  setBusyId(acc.id);
+                                  await s.discoverSubscriptionModels(acc.id);
+                                  setBusyId(null);
+                                },
+                              },
+                            ]
+                          : []),
+                        ...(desc?.supportsQuotaQuery
+                          ? [
+                              {
+                                type: "item" as const,
+                                label: "更新额度",
+                                disabled: busyId === acc.id || !acc.enabled || !acc.tokenStored,
+                                onSelect: async () => {
+                                  setBusyId(acc.id);
+                                  await s.refreshSubscriptionQuota(acc.id);
+                                  setBusyId(null);
+                                },
+                              },
+                            ]
+                          : []),
+                        {
+                          type: "item",
+                          label: "编辑",
+                          onSelect: () => setEditingSub(acc),
+                        },
+                        {
+                          type: "item",
+                          label: acc.enabled ? "禁用" : "启用",
+                          onSelect: async () => {
+                            setBusyId(acc.id);
+                            await s.toggleSubscriptionEnabled(acc.id, !acc.enabled);
+                            setBusyId(null);
+                          },
+                        },
+                        { type: "separator" },
+                        {
+                          type: "item",
+                          label: "删除",
+                          danger: true,
+                          onSelect: () => {
+                            if (window.confirm(`确认删除订阅账号「${acc.label}」？`)) {
+                              s.removeSubscription(acc.id);
+                            }
+                          },
+                        },
+                      ]}
+                    />
                   </div>
                 </div>
               </SectionCard>
@@ -1620,8 +1643,7 @@ function AddSubscriptionSheet({
     <Sheet
       open={open}
       onOpenChange={onOpenChange}
-      title="新增官方订阅账号"
-      description="根据所选官方适配器 Schema 配置参数（绝不在此填写 Client Secret 或 Access Token）。"
+      title="添加订阅账号"
       footer={
         <>
           <Button size="md" onClick={() => onOpenChange(false)}>
@@ -1798,7 +1820,7 @@ function BatchImportSheet({
       open={open}
       onOpenChange={onOpenChange}
       title="批量导入 Provider JSON"
-      description="仅在本地解析你显式上传或粘贴的配置文件；不会自动扫描第三方应用私密目录，API Key 仅提交至 Keychain。"
+      description="从文件或粘贴内容导入 Provider 配置，API Key 仅保存在本机钥匙串。"
       className="w-[min(620px,calc(100%-32px))]"
       footer={
         <>
@@ -1946,7 +1968,7 @@ function AddProvider({
       open={open}
       onOpenChange={onOpenChange}
       title="添加 Provider"
-      description="API Key 只保存在 macOS 钥匙串中；导出配置时不包含密钥。"
+      description="API Key 仅保存在本机钥匙串。"
       footer={
         <>
           <Button size="md" onClick={() => onOpenChange(false)}>
@@ -2036,7 +2058,6 @@ function EditSubscriptionSheet({
       open={Boolean(account)}
       onOpenChange={onOpenChange}
       title={account ? `编辑订阅账号 · ${account.label}` : "编辑订阅账号"}
-      description="仅更新本地订阅展示信息与可用模型清单，不影响 Keychain 中已存 OAuth Token。"
       footer={
         <>
           <Button size="md" onClick={() => onOpenChange(false)}>

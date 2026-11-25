@@ -96,7 +96,7 @@ export function buildAgentMenu(agent: Agent, s: Store): MenuEntry[] {
         {
           value: "bypass",
           label: "绕过 Gateway",
-          hint: bp.ok ? "不经过 Gateway" : "系统代理不支持",
+          hint: bp.ok ? undefined : "当前接入不支持",
           disabled: !bp.ok,
         },
       ],
@@ -120,7 +120,7 @@ export function buildAgentMenu(agent: Agent, s: Store): MenuEntry[] {
     },
     {
       type: "item",
-      label: current.kind === "inherit" ? "在路由规则中查看（默认规则）" : "在路由规则中查看",
+      label: current.kind === "inherit" ? "查看默认规则" : "查看路由规则",
       icon: <ArrowUpRight />,
       onSelect: () =>
         s.showRule(current.kind === "inherit" ? "r-default" : (matchedRule?.id ?? agentRuleId(agent.id))),
@@ -130,7 +130,7 @@ export function buildAgentMenu(agent: Agent, s: Store): MenuEntry[] {
   if (isUnknown)
     entries.push({
       type: "item",
-      label: "为未知进程创建 Agent…",
+      label: "创建 Agent…",
       icon: <UserPlus />,
       onSelect: () => useQio.setState({ page: "agents", agentsTab: "unknown" }),
     });
@@ -138,15 +138,15 @@ export function buildAgentMenu(agent: Agent, s: Store): MenuEntry[] {
     entries.push(
       {
         type: "item",
-        label: "编辑 Agent…",
+        label: "编辑…",
         icon: <Pencil />,
         onSelect: () => s.setEditAgent(agent.id),
       },
       {
         type: "item",
-        label: "从 Dock 隐藏",
+        label: agent.hiddenFromDock ? "显示在列表" : "在列表隐藏",
         icon: <EyeOff />,
-        onSelect: () => s.setHidden(agent.id, true),
+        onSelect: () => s.setHidden(agent.id, !agent.hiddenFromDock),
       },
     );
   return entries;

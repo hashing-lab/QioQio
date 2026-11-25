@@ -29,11 +29,11 @@ export type CustomProtocolModalState =
   | { kind: "import-json" };
 
 const STANDARD_ADAPTER_OPTIONS = [
-  { value: "custom_web", label: "自定义 Web/LLM (custom_web)" },
-  { value: "openai_compat", label: "OpenAI 兼容 (openai_compat)" },
-  { value: "openai_responses", label: "OpenAI Responses (openai_responses)" },
-  { value: "anthropic_messages", label: "Anthropic Messages (anthropic_messages)" },
-  { value: "gemini", label: "Gemini (gemini，仅识别透传)" },
+  { value: "custom_web", label: "自定义 Web/LLM" },
+  { value: "openai_compat", label: "OpenAI 兼容" },
+  { value: "openai_responses", label: "OpenAI Responses" },
+  { value: "anthropic_messages", label: "Anthropic Messages" },
+  { value: "gemini", label: "Gemini" },
 ];
 
 const OPERATION_KINDS = Object.keys(CUSTOM_OPERATION_META) as CustomOperationKind[];
@@ -113,8 +113,8 @@ function QuickEndpointSheet({
     <Sheet
       open
       onOpenChange={(v) => !v && onClose()}
-      title="快速加入 LLM Endpoint 注册表"
-      description="将该主机与路径登记到 Gateway 白名单；网页版自定义路径建议选择「自定义 Web/LLM」。"
+      title="加入 LLM 注册表"
+      description="登记域名与路径；网页版自定义接口建议选「自定义 Web/LLM」。"
       footer={
         <>
           <Button size="md" onClick={onClose}>
@@ -307,8 +307,8 @@ function CustomProtocolEditorSheet({
     <Sheet
       open
       onOpenChange={(v) => !v && onClose()}
-      title={isNew ? "新建自定义 Web/LLM 协议" : `编辑自定义协议：${spec.name}`}
-      description="支持 10 类操作（对话 / 重写编辑 / 重新生成 / 停止 / 上传 / 下载 / 会话 / 模型 / 反馈 / 风控），保存后自动同步注册表。"
+      title={isNew ? "新建自定义协议" : `编辑协议：${spec.name}`}
+      description="配置网页版 AI 或自定义路径规则，保存后自动同步。"
       className="w-[min(780px,calc(100%-32px))]"
       footer={
         <>
@@ -518,8 +518,8 @@ function ImportProtocolJsonSheet({ onClose }: { onClose: () => void }) {
     <Sheet
       open
       onOpenChange={(v) => !v && onClose()}
-      title="从外部 JSON 导入自定义 Web/LLM 协议"
-      description="支持单条协议对象、协议数组或 { protocols: [...] } 文档格式；导入后自动校验并同步 LLM Endpoint 注册表。"
+      title="导入自定义协议 JSON"
+      description="支持单条协议、数组或标准格式文件，导入后自动校验并生效。"
       className="w-[min(720px,calc(100%-32px))]"
       footer={
         <>

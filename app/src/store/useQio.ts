@@ -106,6 +106,7 @@ import type {
   CapabilityTab,
   NetworkTab,
   ProvidersTab,
+  RoutingAdvancedTab,
   RoutingTab,
   TrafficTab,
 } from "@/core/hashRouting";
@@ -208,6 +209,7 @@ export type Data = {
   capabilitiesTab: CapabilityTab;
   trafficTab: TrafficTab;
   routingTab: RoutingTab;
+  routingAdvancedTab: RoutingAdvancedTab;
   sidebarCollapsed: boolean;
   providersTab: ProvidersTab;
   networkTab: NetworkTab;
@@ -473,6 +475,7 @@ type Actions = {
   setCapabilitiesTab: (t: CapabilityTab) => void;
   setTrafficTab: (t: TrafficTab) => void;
   setRoutingTab: (t: RoutingTab) => void;
+  setRoutingAdvancedTab: (t: RoutingAdvancedTab) => void;
   setProvidersTab: (t: ProvidersTab) => void;
   setNetworkTab: (t: NetworkTab) => void;
   setFocusProvider: (id: string | null) => void;
@@ -562,12 +565,13 @@ function initialData(): Data {
     addAgentOpen: false,
     editAgentId: null,
     agentsTab: "agents",
-    capabilitiesTab: "overview",
+    capabilitiesTab: "skills",
     trafficTab: "requests",
     routingTab: "rules",
+    routingAdvancedTab: "test",
     sidebarCollapsed: false,
     providersTab: "providers",
-    networkTab: "overview",
+    networkTab: "access",
     apiCapabilities: {},
 
     /* serverState：空缓存 + connecting；未连接时页面显示空态，不显示假数据 */
@@ -761,6 +765,7 @@ export const useQio = create<Store>()(
       setCapabilitiesTab: (capabilitiesTab) => set({ capabilitiesTab }),
       setTrafficTab: (trafficTab) => set({ trafficTab }),
       setRoutingTab: (routingTab) => set({ routingTab }),
+      setRoutingAdvancedTab: (routingAdvancedTab) => set({ routingAdvancedTab }),
       setProvidersTab: (providersTab) => set({ providersTab }),
       setNetworkTab: (networkTab) => set({ networkTab }),
       setFocusProvider: (focusProviderId) => set({ focusProviderId }),
@@ -910,7 +915,7 @@ export const useQio = create<Store>()(
           .then(async () => {
             await refreshDiscovery();
             await refreshUnknown();
-            get().toast({ tone: "ok", title: "已创建 Agent", detail: "默认继承全局策略（keep）" });
+            get().toast({ tone: "ok", title: "已创建 Agent" });
           })
           .catch((e: unknown) => toastApiError(get, e));
       },
@@ -922,7 +927,7 @@ export const useQio = create<Store>()(
           .convertUnknown(uid, { name: u ? u.process : undefined, bypass: true })
           .then(async () => {
             await Promise.all([refreshDiscovery(), refreshUnknown(), refreshRules()]);
-            get().toast({ tone: "ok", title: "已设为绕过 (Bypass)", detail: "已加入 Agent 规则，仅环境可控入口可彻底跳过 Gateway" });
+            get().toast({ tone: "ok", title: "已设为 Bypass" });
           })
           .catch((e: unknown) => toastApiError(get, e));
       },
@@ -937,8 +942,7 @@ export const useQio = create<Store>()(
             await refreshUnknown();
             get().toast({
               tone: "ok",
-              title: nextIgnored ? "已忽略该进程" : "已取消忽略",
-              detail: nextIgnored ? "忽略的进程不再出现在未知来源列表" : "该进程重新计入未知来源",
+              title: nextIgnored ? "已忽略" : "已恢复关注",
             });
           })
           .catch((e: unknown) => toastApiError(get, e));
@@ -951,8 +955,7 @@ export const useQio = create<Store>()(
             await refreshAgentProfiles();
             get().toast({
               tone: "ok",
-              title: `已保存 Profile · ${profile.name}`,
-              detail: "仅包含模型与路由策略，不会改变 Provider 凭据或系统代理配置",
+              title: `已保存配置「${profile.name}」`,
             });
           })
           .catch((e: unknown) => toastApiError(get, e));
@@ -963,7 +966,7 @@ export const useQio = create<Store>()(
           .deleteAgentProfile(id)
           .then(async () => {
             await Promise.all([refreshAgentProfiles(), refreshDiscovery()]);
-            get().toast({ tone: "ok", title: "已删除 Agent Profile" });
+            get().toast({ tone: "ok", title: "已删除配置" });
           })
           .catch((e: unknown) => toastApiError(get, e));
       },
@@ -975,8 +978,7 @@ export const useQio = create<Store>()(
             await Promise.all([refreshDiscovery(), refreshRules()]);
             get().toast({
               tone: "ok",
-              title: profileId ? "已切换 Agent Profile" : "已解除 Profile 绑定",
-              detail: "已更新路由策略；Provider 凭据与系统代理未变动",
+              title: profileId ? "已切换配置" : "已解除配置绑定",
             });
           })
           .catch((e: unknown) => toastApiError(get, e));
@@ -994,21 +996,18 @@ export const useQio = create<Store>()(
           const cap = st.apiCapabilities["discovery"];
           st.toast({
             tone: "err",
-            title:
-              cap === "not_implemented"
-                ? "Daemon 尚未支持 /api/discovery (501)"
-                : "Agent 发现刷新失败",
+            title: "刷新 Agent 列表失败",
             detail:
               cap === "not_implemented"
-                ? "当前连接的可能是旧版 Daemon，请前往设置页检查版本一致性"
-                : "请确认 Daemon 正在运行且 Control API 可达",
+                ? "后台服务版本不支持，请检查版本更新"
+                : "请确认后台服务正在运行",
           });
           return false;
         }
         st.toast({
           tone: unknownOk ? "ok" : "warn",
           title: "已刷新发现结果",
-          detail: `当前 ${st.agents.length} 个 Agent · ${st.unknown.filter((u) => !u.ignored).length} 个未归因进程`,
+          detail: `${st.agents.length} 个 Agent${st.unknown.filter((u) => !u.ignored).length > 0 ? ` · ${st.unknown.filter((u) => !u.ignored).length} 个未注册进程` : ""}`,
         });
         return true;
       },
@@ -1024,11 +1023,9 @@ export const useQio = create<Store>()(
             .then(async () => {
               await api.patchIngress("system_proxy", true).catch(() => undefined);
               await Promise.all([refreshStatus(), refreshIngress(), refreshEvents()]);
-              const g = get();
               get().toast({
                 tone: "ok",
-                title: "已启用接管",
-                detail: `HTTP Frontend 127.0.0.1:${g.settings.ports.frontend} · 原始代理配置已备份`,
+                title: "已接管系统代理",
               });
             })
             .catch((e: unknown) => {
@@ -1048,10 +1045,8 @@ export const useQio = create<Store>()(
               await Promise.all([refreshStatus(), refreshIngress(), refreshEvents()]);
               get().toast({
                 tone: r.restored ? "ok" : "warn",
-                title: r.restored ? "已停止接管" : "停止接管未完全恢复系统代理",
-                detail: r.restored
-                  ? "系统代理已恢复为原始配置"
-                  : "恢复结果见网络诊断页",
+                title: r.restored ? "已停止接管" : "停止接管未完全恢复代理",
+                detail: r.restored ? undefined : "请在网络诊断查看恢复状态",
               });
             })
             .catch((e: unknown) => {
@@ -1074,7 +1069,7 @@ export const useQio = create<Store>()(
           .then(async () => {
             await refreshStatus();
             await refreshEvents();
-            get().toast({ tone: "ok", title: "已恢复原始代理配置", detail: "Gateway 仍在运行，CLI Agent 可继续接入" });
+            get().toast({ tone: "ok", title: "已恢复代理" });
           })
           .catch((e: unknown) => toastApiError(get, e))
           .finally(() => {
@@ -1125,7 +1120,7 @@ export const useQio = create<Store>()(
       discoverNewAgent: () => {
         const demo = demoImpl();
         if (demo) return demo.discoverNewAgent();
-        get().toast({ tone: "info", title: "模拟发现在演示模式外不可用", detail: "Agent 由 daemon 真实发现" });
+        get().toast({ tone: "info", title: "仅在演示模式可用" });
       },
       resetDemo: () => {
         const demo = demoImpl();
@@ -1201,7 +1196,6 @@ export const useQio = create<Store>()(
             get().toast({
               tone: "ok",
               title: exists ? `已保存规则「${rule.name}」` : `已新建规则「${rule.name}」`,
-              detail: "对新请求生效",
             });
           })
           .catch((e: unknown) => toastApiError(get, e));
@@ -1218,7 +1212,6 @@ export const useQio = create<Store>()(
             get().toast({
               tone: "info",
               title: `已删除规则「${rule.name}」`,
-              detail: rule.origin === "agent" ? "该 Agent 改为继承默认策略" : undefined,
               action: {
                 label: "撤销",
                 run: () => get().saveRule(rule),
@@ -1238,8 +1231,7 @@ export const useQio = create<Store>()(
             await refreshRules();
             get().toast({
               tone: "ok",
-              title: `默认策略 → ${actionLabel(a, get().models, get().providers)}`,
-              detail: "所有「继承默认」的 Agent 与未匹配请求随之改变",
+              title: `默认路由已更新：${actionLabel(a, get().models, get().providers)}`,
             });
           })
           .catch((e: unknown) => toastApiError(get, e));
@@ -1260,13 +1252,7 @@ export const useQio = create<Store>()(
               : mode === "llm_passthrough"
                 ? "LLM 流量直通"
                 : "完全绕过";
-          const detail =
-            mode === "normal_routing"
-              ? "已恢复既有路由规则、模型选择与 Agent 策略"
-              : mode === "llm_passthrough"
-                ? "已暂停路由改写与能力增强（原有规则保留不变）"
-                : "已切换为安全透传路径（原有规则保留不变）";
-          get().toast({ tone: "ok", title: `全局流量模式 → ${label}`, detail });
+          get().toast({ tone: "ok", title: `已切换为${label}` });
         } catch (e: unknown) {
           toastApiError(get, e);
         }
@@ -1330,9 +1316,9 @@ export const useQio = create<Store>()(
         }
       },
       setIngressMode: (mode, enabled) => {
-        // network_extension 本轮只读展示（ARCH §3 不重实现）。
+        // network_extension 仅只读展示。
         if (mode === "network_extension") {
-          get().toast({ tone: "info", title: "Network Extension 本轮仅只读展示" });
+          get().toast({ tone: "info", title: "Network Extension 暂不支持切换" });
           return;
         }
         if (mode === "system_proxy") {
@@ -1521,8 +1507,7 @@ export const useQio = create<Store>()(
             await refreshProviders();
             get().toast({
               tone: "ok",
-              title: `${name} 的 API Key 已存入钥匙串`,
-              detail: "Key 只保存在 macOS Keychain，QioQio 不回显、不落盘",
+              title: `已保存 ${name} 的 API Key`,
             });
             return true;
           })
@@ -1561,7 +1546,7 @@ export const useQio = create<Store>()(
               detail: r.ok
                 ? r.discoveredModels?.length
                   ? `连通性测试通过 · 发现 ${r.discoveredModels.length} 个模型`
-                  : "连通性测试通过（后端真实探测）"
+                  : "连通性测试通过"
                 : (r.error ?? "测试失败"),
               discoveredModels: r.discoveredModels,
             };
@@ -1580,11 +1565,9 @@ export const useQio = create<Store>()(
           get().toast({
             tone: r.ok ? "ok" : "warn",
             title: r.ok
-              ? `发现 ${r.discoveredModels?.length ?? 0} 个模型`
+              ? `已同步 ${r.discoveredModels?.length ?? 0} 个模型`
               : "模型发现失败",
-            detail: r.ok
-              ? "已合并至 Models 目录，未知价格/能力如实标注 Unknown"
-              : r.error,
+            detail: r.ok ? undefined : r.error,
           });
         } catch (e: unknown) {
           toastApiError(get, e);
@@ -1640,7 +1623,7 @@ export const useQio = create<Store>()(
           .deleteSubscription(id)
           .then(async () => {
             await Promise.all([refreshSubscriptions(), refreshModels(), refreshRouting()]);
-            get().toast({ tone: "ok", title: "已移除订阅账号并清理 Keychain 令牌" });
+            get().toast({ tone: "ok", title: "已移除订阅账号" });
           })
           .catch((e: unknown) => toastApiError(get, e));
       },
@@ -1658,7 +1641,7 @@ export const useQio = create<Store>()(
         try {
           await api.completeSubscriptionAuth(id, body);
           await refreshSubscriptions();
-          get().toast({ tone: "ok", title: "官方订阅授权完成", detail: "Token 已加密存入 Keychain" });
+          get().toast({ tone: "ok", title: "订阅授权成功" });
           return true;
         } catch (e: unknown) {
           toastApiError(get, e);
@@ -1737,12 +1720,11 @@ export const useQio = create<Store>()(
       createRoutingGroup: async (g) => {
         if (demoImpl()) return false;
         try {
-          const { version, group } = await api.createRoutingGroup(g);
+          const { group } = await api.createRoutingGroup(g);
           await refreshRouting();
           get().toast({
             tone: "ok",
             title: `已创建路由组「${group.name}」`,
-            detail: `配置版本 v${version}`,
           });
           return true;
         } catch (e: unknown) {
@@ -1753,9 +1735,9 @@ export const useQio = create<Store>()(
       patchRoutingGroup: async (id, patch) => {
         if (demoImpl()) return false;
         try {
-          const { version } = await api.patchRoutingGroup(id, patch);
+          await api.patchRoutingGroup(id, patch);
           await refreshRouting();
-          get().toast({ tone: "ok", title: "路由组已更新", detail: `配置版本 v${version}，仅对新请求生效` });
+          get().toast({ tone: "ok", title: "路由组已更新" });
           return true;
         } catch (e: unknown) {
           toastApiError(get, e);
@@ -1793,9 +1775,9 @@ export const useQio = create<Store>()(
       saveIntentConfig: async (cfg) => {
         if (demoImpl()) return false;
         try {
-          const { version } = await api.putIntentConfig(cfg);
+          await api.putIntentConfig(cfg);
           await refreshRouting();
-          get().toast({ tone: "ok", title: "Intent 路由配置已保存", detail: `配置版本 v${version}` });
+          get().toast({ tone: "ok", title: "已保存意图路由配置" });
           return true;
         } catch (e: unknown) {
           toastApiError(get, e);
@@ -1818,8 +1800,7 @@ export const useQio = create<Store>()(
           await refreshRouting();
           get().toast({
             tone: "ok",
-            title: "已清理会话粘性",
-            detail: `共清除 ${cleared} 条 Session Affinity 绑定`,
+            title: `已清理 ${cleared} 条会话粘性记录`,
           });
         } catch (e: unknown) {
           toastApiError(get, e);
@@ -1839,12 +1820,11 @@ export const useQio = create<Store>()(
       upsertMiddleware: async (spec) => {
         if (demoImpl()) return false;
         try {
-          const { version, middleware } = await api.upsertMiddleware(spec);
+          const { middleware } = await api.upsertMiddleware(spec);
           await refreshExtensions();
           get().toast({
             tone: "ok",
-            title: `已保存 Middleware「${middleware.name}」`,
-            detail: `配置版本 v${version}，仅对新请求生效`,
+            title: `已保存中间件「${middleware.name}」`,
           });
           return true;
         } catch (e: unknown) {
@@ -1869,7 +1849,7 @@ export const useQio = create<Store>()(
           .deleteMiddleware(id)
           .then(async () => {
             await refreshExtensions();
-            get().toast({ tone: "ok", title: "已移除 Middleware", detail: "已同步恢复原请求路径" });
+            get().toast({ tone: "ok", title: "已删除中间件" });
           })
           .catch((e: unknown) => toastApiError(get, e));
       },
@@ -1975,7 +1955,7 @@ export const useQio = create<Store>()(
         try {
           await api.disablePlugin(id);
           await Promise.all([refreshPlugins(), refreshExtensions()]).then(() => refreshCapabilities());
-          get().toast({ tone: "ok", title: `已禁用插件并清理注册资源`, detail: id });
+          get().toast({ tone: "ok", title: `已禁用插件 ${id}` });
         } catch (e: unknown) {
           toastApiError(get, e);
         }
@@ -2013,7 +1993,7 @@ export const useQio = create<Store>()(
             await Promise.all([refreshPlugins(), refreshExtensions()]).then(() =>
               refreshCapabilities(),
             );
-            get().toast({ tone: "ok", title: "已卸载插件并清理扩展注册" });
+            get().toast({ tone: "ok", title: "已卸载插件" });
           })
           .catch((e: unknown) => toastApiError(get, e));
       },
@@ -2238,7 +2218,7 @@ export const useQio = create<Store>()(
       },
       loadSkillLive: async (input) => {
         if (DEMO_MODE) {
-          get().toast({ tone: "warn", title: "Demo 模式不支持在线 SkillRuntime 加载" });
+          get().toast({ tone: "warn", title: "演示模式不支持在线加载 Skill" });
           return null;
         }
         try {
@@ -2497,8 +2477,7 @@ export const useQio = create<Store>()(
               for (const item of added) {
                 get().toast({
                   tone: "ok",
-                  title: `已添加 ${item.host}`,
-                  detail: "Endpoint 白名单已更新，对新请求生效",
+                  title: `已添加 Endpoint：${item.host}`,
                 });
               }
             })
@@ -2512,10 +2491,7 @@ export const useQio = create<Store>()(
               for (const item of added) {
                 get().toast({
                   tone: "ok",
-                  title: `已添加 ${item.host}`,
-                  // 诚实文案：bypass 表写的是 policy.json 的 pre-TLS 绕过表，
-                  // 不是「系统代理例外」（control.py set_bypass_config）。
-                  detail: "已写入 pre-TLS 绕过表，对新连接生效（不经过 Gateway）",
+                  title: `已加入绕过列表：${item.host}`,
                 });
               }
             })
@@ -2529,7 +2505,6 @@ export const useQio = create<Store>()(
           get().toast({
             tone: "ok",
             title: `已加入 LLM 注册表：${saved.hosts.join(", ") || saved.id}`,
-            detail: `适配器 ${saved.adapter} · 已立即生效于后续请求`,
           });
           return true;
         } catch (e: unknown) {
@@ -2543,11 +2518,7 @@ export const useQio = create<Store>()(
           await Promise.all([refreshCustomProtocols(), refreshEndpoints()]);
           get().toast({
             tone: "ok",
-            title: `已保存自定义协议：${res.protocol.name}`,
-            detail:
-              res.endpointsSynced > 0
-                ? `已同步注册到 LLM Endpoint (${res.protocol.hosts.join(", ")})`
-                : undefined,
+            title: `已保存协议：${res.protocol.name}`,
           });
           return true;
         } catch (e: unknown) {
@@ -2561,8 +2532,7 @@ export const useQio = create<Store>()(
           await Promise.all([refreshCustomProtocols(), refreshEndpoints()]);
           get().toast({
             tone: "ok",
-            title: `已导入 ${res.imported} 条自定义 Web/LLM 协议`,
-            detail: `同步更新 ${res.endpointsSynced} 条 LLM Endpoint`,
+            title: `已导入 ${res.imported} 条自定义协议`,
           });
           return res.imported;
         } catch (e: unknown) {
@@ -2595,7 +2565,7 @@ export const useQio = create<Store>()(
             get().toast({
               tone: "ok",
               title: `已启动 ${s.name}`,
-              detail: `Launch Session ${s.id.slice(0, 8)}… · 代理入口 127.0.0.1:${s.proxyPort}`,
+              detail: `代理端口 127.0.0.1:${s.proxyPort}`,
             });
           })
           .catch((e: unknown) => toastApiError(get, e));
@@ -2670,8 +2640,26 @@ export const useQio = create<Store>()(
         onboarded: s.onboarded,
       }),
       onRehydrateStorage: () => (state) => {
-        if (state && (state.capabilitiesTab as string) === "extensions") {
-          state.setCapabilitiesTab("plugins");
+        if (!state) return;
+        const capTab = state.capabilitiesTab as string;
+        if (capTab === "overview") state.setCapabilitiesTab("skills");
+        else if (capTab === "extensions") state.setCapabilitiesTab("plugins");
+
+        const rtTab = state.routingTab as string;
+        if (rtTab === "intent") {
+          state.setRoutingTab("advanced");
+          state.setRoutingAdvancedTab("intent");
+        } else if (rtTab === "explain") {
+          state.setRoutingTab("advanced");
+          state.setRoutingAdvancedTab("test");
+        } else if (rtTab === "extensions") {
+          state.setRoutingTab("advanced");
+          state.setRoutingAdvancedTab("extensions");
+        }
+
+        const netTab = state.networkTab as string;
+        if (netTab === "overview" || netTab === "config") {
+          state.setNetworkTab("access");
         }
       },
     },

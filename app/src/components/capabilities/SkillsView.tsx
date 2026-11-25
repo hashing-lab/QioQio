@@ -1,13 +1,13 @@
 import * as React from "react";
-import { Download, Eye, Lock, Plus, Sparkles, Trash2, X } from "lucide-react";
+import { Download, Lock, Plus, Sparkles, Trash2, X } from "lucide-react";
 import { useQio } from "@/store/useQio";
-import { effectiveSkillState, stageLabel, stageTone } from "@/lib/capabilities/selectors";
+import { effectiveSkillState } from "@/lib/capabilities/selectors";
 import type { DiscoveredSkillRecord, LoadedSkillResult } from "@/lib/capabilities/types";
 import { clock } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Chip, Input, Select, Switch } from "@/components/ui/controls";
 import { DialogClose, DialogTitle, Drawer, Sheet } from "@/components/ui/dialog";
-import { EmptyState, SearchInput, SectionCard } from "@/components/ui/Primitives";
+import { DisclosureSection, EmptyState, SearchInput, SectionCard } from "@/components/ui/Primitives";
 
 export function SkillsView() {
   const s = useQio();
@@ -15,17 +15,19 @@ export function SkillsView() {
   const [query, setQuery] = React.useState("");
   const [sourceFilter, setSourceFilter] = React.useState("all");
   const [statusFilter, setStatusFilter] = React.useState<
-    "all" | "enabled" | "disabled" | "conflict" | "duplicate"
+    "all" | "enabled" | "disabled" | "conflict"
   >("all");
   const [inspectSkill, setInspectSkill] = React.useState<DiscoveredSkillRecord | null>(null);
   const [loadedPreview, setLoadedPreview] = React.useState<LoadedSkillResult | null>(null);
   const [selectedRefPath, setSelectedRefPath] = React.useState("");
   const [loadingSkill, setLoadingSkill] = React.useState(false);
   const [createOpen, setCreateOpen] = React.useState(false);
+  const [metaOpen, setMetaOpen] = React.useState(false);
 
   React.useEffect(() => {
     setLoadedPreview(null);
     setSelectedRefPath("");
+    setMetaOpen(false);
   }, [inspectSkill?.id]);
 
   React.useEffect(() => {
@@ -44,6 +46,9 @@ export function SkillsView() {
         eff: effectiveSkillState(skill, snap.exactDuplicates, snap.conflicts, snap.governance),
       }))
       .filter(({ skill, eff }) => {
+        if (eff.canonicalStatus === "duplicate_suppressed" && statusFilter !== "conflict") {
+          return false;
+        }
         if (sourceFilter !== "all" && skill.source !== sourceFilter) return false;
         if (statusFilter === "enabled" && !eff.enabled) return false;
         if (statusFilter === "disabled" && eff.canonicalStatus !== "disabled") return false;
@@ -55,9 +60,6 @@ export function SkillsView() {
         ) {
           return false;
         }
-        if (statusFilter === "duplicate" && eff.canonicalStatus !== "duplicate_suppressed") {
-          return false;
-        }
         if (!q) return true;
         return `${skill.name} ${skill.description} ${skill.filePath} ${skill.sourceLabel}`
           .toLowerCase()
@@ -65,80 +67,56 @@ export function SkillsView() {
       });
   }, [snap, query, sourceFilter, statusFilter]);
 
-  const statusBadge = (st: ReturnType<typeof effectiveSkillState>["canonicalStatus"]) => {
-    switch (st) {
-      case "canonical":
-        return <Chip tone="ok">规范版本</Chip>;
-      case "conflict_unresolved":
-        return <Chip tone="warn">同名冲突</Chip>;
-      case "conflict_suppressed":
-        return <Chip>已被规范版本替代</Chip>;
-      case "duplicate_suppressed":
-        return <Chip>完全重复已归并</Chip>;
-      case "disabled":
-        return <Chip tone="neutral">已禁用</Chip>;
-      default:
-        return <Chip tone="ok">生效中</Chip>;
-    }
-  };
-
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2">
         <SearchInput
           value={query}
           onChange={setQuery}
-          placeholder="搜索 Skill 名称、描述或文件路径…"
-          className="w-[240px]"
+          placeholder="搜索 Skill"
+          className="w-[220px]"
         />
         <Select
           ariaLabel="按来源筛选 Skills"
           value={sourceFilter}
           onChange={setSourceFilter}
           options={[
-            { value: "all", label: `全部来源 · ${snap.skills.length}` },
+            { value: "all", label: "全部来源" },
             ...snap.sources.map((src) => ({
               value: src.id,
-              label: `${src.label} (${src.skillCount})`,
+              label: src.label,
             })),
           ]}
-          className="w-[170px]"
+          className="w-[140px]"
         />
         <Select
-          ariaLabel="按治理状态筛选 Skills"
+          ariaLabel="按状态筛选 Skills"
           value={statusFilter}
           onChange={(v) => setStatusFilter(v as typeof statusFilter)}
           options={[
             { value: "all", label: "全部状态" },
-            { value: "enabled", label: "当前生效" },
+            { value: "enabled", label: "已启用" },
             { value: "disabled", label: "已禁用" },
-            { value: "conflict", label: "同名冲突 / 已裁决" },
-            { value: "duplicate", label: "重复归并项" },
+            { value: "conflict", label: "版本冲突" },
           ]}
-          className="w-[155px]"
+          className="w-[125px]"
         />
         <div className="ml-auto flex items-center gap-2">
-          <span className="text-[11.5px] text-fg-3 tabular">
-            显示 {enriched.length} / {snap.skills.length} · 默认策略：{snap.governance.policies.global.defaultSkillPolicy}
-          </span>
           <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)}>
-            <Plus className="size-3" /> 新建 QioQio Skill
+            <Plus className="size-3" /> 新建 Skill
           </Button>
         </div>
       </div>
 
-      <SectionCard
-        title="Skills 目录与跨 Agent 来源"
-        subtitle="外部 Agent（Claude Code / Pi / Codex）Skills 仅作只读扫描与内容预览；QioQio 开关不影响原始文件"
-      >
+      <SectionCard>
         {enriched.length === 0 ? (
           <div className="p-4">
             <EmptyState
-              icon={<Sparkles className="size-5" />}
-              title="没有符合条件的 Skill"
-              description="可切换来源筛选或点击「重新扫描」扫描本机 Agent Skills 目录。"
+              compact
+              icon={<Sparkles className="size-4" />}
+              title="暂无 Skill"
               action={
-                (query || sourceFilter !== "all" || statusFilter !== "all") ? (
+                query || sourceFilter !== "all" || statusFilter !== "all" ? (
                   <Button
                     size="sm"
                     onClick={() => {
@@ -147,7 +125,7 @@ export function SkillsView() {
                       setStatusFilter("all");
                     }}
                   >
-                    重置筛选
+                    清除筛选
                   </Button>
                 ) : undefined
               }
@@ -157,51 +135,51 @@ export function SkillsView() {
           <div className="divide-y divide-line">
             {enriched.map(({ skill, eff }) => {
               const localToggle = snap.governance.skillEnabled[skill.id] !== false;
+              const conflictStatus =
+                eff.canonicalStatus === "conflict_unresolved"
+                  ? "unresolved"
+                  : eff.canonicalStatus === "conflict_suppressed"
+                    ? "suppressed"
+                    : eff.canonicalStatus === "canonical"
+                      ? "canonical"
+                      : null;
               return (
                 <div
                   key={skill.id}
-                  className="flex flex-wrap items-start justify-between gap-3 px-4 py-3 text-[12px]"
+                  onClick={() => setInspectSkill(skill)}
+                  className="flex cursor-default flex-wrap items-center justify-between gap-3 px-4 py-3 text-[12px] hover:bg-hover"
                 >
-                  <div className="min-w-[260px] flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[13px] font-semibold text-fg">{skill.name}</span>
-                      <Chip tone="info">{skill.sourceLabel}</Chip>
-                      <Chip mono>v{skill.version}</Chip>
-                      {skill.stage && (
-                        <Chip tone={stageTone(skill.stage)}>{stageLabel(skill.stage)}</Chip>
-                      )}
+                  <div className="min-w-[240px] flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[13px] font-medium text-fg">{skill.name}</span>
+                      <span className="text-[11.5px] text-fg-3">{skill.sourceLabel}</span>
                       {skill.readOnly && (
-                        <Chip>
-                          <Lock className="mr-1 inline size-2.5" /> 外部只读
-                        </Chip>
-                      )}
-                      {skill.hasScripts && <Chip tone="warn">含只读脚本（不可自动执行）</Chip>}
-                      {(skill.references?.length ?? 0) > 0 && (
-                        <Chip>Refs {skill.references!.length}</Chip>
-                      )}
-                      {statusBadge(eff.canonicalStatus)}
-                    </div>
-                    <p className="mt-1 line-clamp-2 text-[11.5px] text-fg-2">
-                      {skill.description || "无描述"}
-                    </p>
-                    <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10.5px] text-fg-3">
-                      <span className="truncate max-w-[480px]" title={skill.filePath}>
-                        {skill.filePath}
-                      </span>
-                      <span>sha256:{skill.contentHash.slice(0, 10)}</span>
-                      {(skill.blockedReason || eff.reason) && (
-                        <span className="font-sans text-fg-2">
-                          · {skill.blockedReason || eff.reason}
+                        <span
+                          className="inline-flex items-center gap-0.5 text-[11px] text-fg-3"
+                          title="外部目录只读"
+                        >
+                          <Lock className="size-2.5" /> 只读
                         </span>
                       )}
+                      {conflictStatus === "unresolved" && <Chip tone="warn">版本冲突</Chip>}
+                      {conflictStatus === "suppressed" && (
+                        <span className="text-[11px] text-fg-3">已被规范版本替代</span>
+                      )}
                     </div>
+                    {skill.description && (
+                      <p className="mt-0.5 line-clamp-1 text-[11.5px] text-fg-2">
+                        {skill.description}
+                      </p>
+                    )}
+                    {(skill.blockedReason || eff.reason) && (
+                      <div className="mt-0.5 text-[11px] text-warn">
+                        {skill.blockedReason || eff.reason}
+                      </div>
+                    )}
                   </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    {eff.canonicalStatus === "conflict_unresolved" && (
-                      <Button
-                        size="xs"
-                        onClick={() => s.setCapabilitiesTab("conflicts")}
-                      >
+                  <div className="flex shrink-0 items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                    {conflictStatus === "unresolved" && (
+                      <Button size="xs" onClick={() => s.setCapabilitiesTab("conflicts")}>
                         处理冲突
                       </Button>
                     )}
@@ -218,7 +196,7 @@ export function SkillsView() {
                                 ?.split(/[/\\]/)
                                 .filter(Boolean)
                                 .pop() ?? skill.normalizedName;
-                            if (window.confirm(`确认删除 QioQio Skill「${skill.name}」(${slug})？`)) {
+                            if (window.confirm(`确认删除 Skill「${skill.name}」？`)) {
                               void s.deleteQioqioSkill(slug);
                             }
                           }}
@@ -227,8 +205,8 @@ export function SkillsView() {
                           <Trash2 className="size-3" />
                         </Button>
                       )}
-                    <Button size="xs" onClick={() => setInspectSkill(skill)}>
-                      <Eye className="size-3" /> 详情与按需加载
+                    <Button size="xs" variant="ghost" onClick={() => setInspectSkill(skill)}>
+                      详情
                     </Button>
                     <Switch
                       size="sm"
@@ -247,8 +225,8 @@ export function SkillsView() {
       <Drawer
         open={Boolean(inspectSkill)}
         onOpenChange={(v) => !v && setInspectSkill(null)}
-        label="Skill 内容详情（只读）"
-        width={560}
+        label="Skill 详情"
+        width={540}
       >
         {inspectSkill && (
           <div className="flex h-full flex-col">
@@ -257,10 +235,16 @@ export function SkillsView() {
                 <DialogTitle className="truncate text-[15px] font-semibold">
                   {inspectSkill.name}
                 </DialogTitle>
-                <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-fg-3">
-                  <Chip tone="info">{inspectSkill.sourceLabel}</Chip>
-                  <Chip mono>v{inspectSkill.version}</Chip>
-                  {inspectSkill.readOnly && <Chip>只读源文件（严禁回写）</Chip>}
+                <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px] text-fg-3">
+                  <span>{inspectSkill.sourceLabel}</span>
+                  <span>·</span>
+                  <span>v{inspectSkill.version}</span>
+                  {inspectSkill.readOnly && (
+                    <>
+                      <span>·</span>
+                      <span>外部只读</span>
+                    </>
+                  )}
                 </div>
               </div>
               <DialogClose
@@ -270,59 +254,45 @@ export function SkillsView() {
                 <X className="size-4" />
               </DialogClose>
             </div>
-            <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[12px]">
-              <div className="mb-3 space-y-1 rounded-lg border border-line bg-surface p-3 font-mono text-[11px] text-fg-2">
-                <div className="break-all">路径：{inspectSkill.filePath}</div>
-                {inspectSkill.packageRoot && (
-                  <div className="break-all">包根目录：{inspectSkill.packageRoot}</div>
-                )}
-                {inspectSkill.canonicalPath !== inspectSkill.filePath && (
-                  <div className="break-all">真实目标：{inspectSkill.canonicalPath}</div>
-                )}
-                <div>Hash：{inspectSkill.contentHash}</div>
-                {inspectSkill.packageHash && <div>Package Hash：{inspectSkill.packageHash}</div>}
-                <div>更新时间：{clock(inspectSkill.updatedAt, false)}</div>
-              </div>
+            <div className="thin-scroll min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[12px]">
+              {inspectSkill.description && (
+                <p className="text-[12.5px] text-fg-2">{inspectSkill.description}</p>
+              )}
+
               {((inspectSkill.references?.length ?? 0) > 0 ||
                 (inspectSkill.resources?.length ?? 0) > 0 ||
                 (inspectSkill.scripts?.length ?? 0) > 0) && (
-                <div className="mb-3 space-y-1.5 rounded-lg border border-line bg-surface p-3 text-[11.5px]">
-                  <div className="font-semibold text-fg">Skill 包资产清单</div>
+                <div className="space-y-1.5 rounded-lg border border-line bg-surface p-3 text-[11.5px]">
                   {(inspectSkill.references?.length ?? 0) > 0 && (
-                    <div className="flex flex-wrap items-center gap-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-fg-3">References:</span>
-                      {inspectSkill.references!.map((r) => (
-                        <Chip key={r} mono>
-                          {r}
-                        </Chip>
-                      ))}
+                      <span className="font-mono text-fg-2">
+                        {inspectSkill.references!.join(", ")}
+                      </span>
                     </div>
                   )}
                   {(inspectSkill.resources?.length ?? 0) > 0 && (
-                    <div className="flex flex-wrap items-center gap-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-fg-3">Resources:</span>
-                      {inspectSkill.resources!.map((r) => (
-                        <Chip key={r} mono>
-                          {r}
-                        </Chip>
-                      ))}
+                      <span className="font-mono text-fg-2">
+                        {inspectSkill.resources!.join(", ")}
+                      </span>
                     </div>
                   )}
                   {(inspectSkill.scripts?.length ?? 0) > 0 && (
-                    <div className="flex flex-wrap items-center gap-1">
-                      <span className="text-warn">Scripts (scriptsExecutable: false):</span>
-                      {inspectSkill.scripts!.map((sc) => (
-                        <Chip key={sc} mono tone="warn">
-                          {sc}
-                        </Chip>
-                      ))}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-warn">Scripts（默认不可执行）:</span>
+                      <span className="font-mono text-fg-2">
+                        {inspectSkill.scripts!.join(", ")}
+                      </span>
                     </div>
                   )}
                 </div>
               )}
-              <div className="mb-3 space-y-2 rounded-lg border border-line bg-surface p-3">
+
+              <div className="space-y-2 rounded-lg border border-line bg-surface p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-semibold text-fg">SkillRuntime 实时按需加载</span>
+                  <span className="font-medium text-fg">按需加载预览</span>
                   <Button
                     size="xs"
                     variant="primary"
@@ -340,12 +310,12 @@ export function SkillsView() {
                       }
                     }}
                   >
-                    <Download className="size-3" /> {loadingSkill ? "加载中…" : "测试按需加载"}
+                    <Download className="size-3" /> {loadingSkill ? "加载中…" : "加载内容"}
                   </Button>
                 </div>
                 {(inspectSkill.references?.length ?? 0) > 0 && (
                   <Select
-                    ariaLabel="附带加载参考文档"
+                    ariaLabel="选择参考文档"
                     value={selectedRefPath}
                     onChange={setSelectedRefPath}
                     options={[
@@ -356,17 +326,18 @@ export function SkillsView() {
                   />
                 )}
                 {loadedPreview && (
-                  <div className="space-y-1.5 rounded border border-line bg-raised p-2.5 text-[11px]">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Chip tone="ok">{loadedPreview.fromCache ? "命中缓存" : "磁盘读取"}</Chip>
-                      <Chip tone="warn">
-                        scriptsExecutable: {String(loadedPreview.scriptsExecutable)}
-                      </Chip>
+                  <div className="space-y-1.5 rounded border border-line bg-raised p-2.5 text-[11.5px]">
+                    <div className="flex flex-wrap items-center gap-2 text-fg-2">
+                      <span>{loadedPreview.fromCache ? "命中缓存" : "磁盘读取"}</span>
                       {loadedPreview.referencePath && (
-                        <Chip mono>{loadedPreview.referencePath}</Chip>
+                        <span className="font-mono">{loadedPreview.referencePath}</span>
                       )}
                     </div>
-                    <div className="text-fg-3">{loadedPreview.historicalContextNotice}</div>
+                    {loadedPreview.historicalContextNotice && (
+                      <div className="text-[11px] text-fg-3">
+                        {loadedPreview.historicalContextNotice}
+                      </div>
+                    )}
                     {loadedPreview.referenceContent !== undefined && (
                       <pre className="thin-scroll max-h-40 overflow-auto rounded border border-line bg-black/[0.025] p-2 font-mono text-[11px] whitespace-pre-wrap dark:bg-white/[0.03]">
                         {loadedPreview.referenceContent}
@@ -375,14 +346,38 @@ export function SkillsView() {
                   </div>
                 )}
               </div>
+
               {inspectSkill.truncated && (
-                <div className="mb-2 rounded-lg bg-warn-soft px-3 py-1.5 text-[11.5px] text-warn">
-                  文件较长，预览内容已按上限截断展示（磁盘源文件完整无改动）。
+                <div className="rounded-lg bg-warn-soft px-3 py-1.5 text-[11.5px] text-warn">
+                  文件较长，预览已按上限截断展示。
                 </div>
               )}
-              <pre className="thin-scroll overflow-x-auto rounded-lg border border-line bg-black/[0.025] p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-fg dark:bg-white/[0.03]">
-                {inspectSkill.content || "（文件内容为空）"}
-              </pre>
+              <div>
+                <div className="mb-1.5 text-[11px] font-semibold text-fg-3">SKILL.md</div>
+                <pre className="thin-scroll overflow-x-auto rounded-lg border border-line bg-black/[0.025] p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-fg dark:bg-white/[0.03]">
+                  {inspectSkill.content || "（文件内容为空）"}
+                </pre>
+              </div>
+
+              <DisclosureSection
+                variant="plain"
+                title="文件与技术信息"
+                open={metaOpen}
+                onToggle={() => setMetaOpen((v) => !v)}
+              >
+                <dl className="space-y-1 pt-1 font-mono text-[11px] text-fg-2">
+                  <div className="break-all">路径：{inspectSkill.filePath}</div>
+                  {inspectSkill.packageRoot && (
+                    <div className="break-all">包目录：{inspectSkill.packageRoot}</div>
+                  )}
+                  {inspectSkill.canonicalPath !== inspectSkill.filePath && (
+                    <div className="break-all">真实目标：{inspectSkill.canonicalPath}</div>
+                  )}
+                  <div>内容指纹：{inspectSkill.contentHash}</div>
+                  {inspectSkill.packageHash && <div>包指纹：{inspectSkill.packageHash}</div>}
+                  <div>更新时间：{clock(inspectSkill.updatedAt, false)}</div>
+                </dl>
+              </DisclosureSection>
             </div>
           </div>
         )}
@@ -443,8 +438,7 @@ function QioqioSkillSheet({
     <Sheet
       open={open}
       onOpenChange={onOpenChange}
-      title="新建 QioQio 自有 Skill"
-      description="仅写入 QioQio 自有目录 (<home>/skills/<slug>/)，绝不修改 Claude Code / Codex / Pi 目录。"
+      title="新建 Skill"
       footer={
         <>
           <Button size="md" onClick={() => onOpenChange(false)}>
@@ -456,13 +450,13 @@ function QioqioSkillSheet({
             disabled={saving || !slug.trim() || !name.trim() || !body.trim()}
             onClick={() => void submit()}
           >
-            {saving ? "保存中…" : "保存 Skill"}
+            {saving ? "保存中…" : "保存"}
           </Button>
         </>
       }
     >
-      <div className="grid grid-cols-[100px_1fr] items-start gap-x-3 gap-y-2.5 px-5 py-3 text-[12px]">
-        <label className="pt-1.5 text-right text-fg-2">目录 Slug</label>
+      <div className="grid grid-cols-[96px_1fr] items-start gap-x-3 gap-y-2.5 px-5 py-3 text-[12px]">
+        <label className="pt-1.5 text-right text-fg-2">标识</label>
         <Input
           value={slug}
           onChange={(e) => setSlug(e.target.value)}
@@ -489,7 +483,7 @@ function QioqioSkillSheet({
           onChange={(e) => setVersion(e.target.value)}
           className="h-7 w-32 font-mono"
         />
-        <label className="pt-1.5 text-right text-fg-2">SKILL.md 正文</label>
+        <label className="pt-1.5 text-right text-fg-2">SKILL.md</label>
         <textarea
           autoCapitalize="none"
           autoCorrect="off"
@@ -499,7 +493,7 @@ function QioqioSkillSheet({
           rows={6}
           className="w-full rounded-md border border-line bg-surface px-2.5 py-1.5 font-mono text-[11.5px] text-fg focus:border-accent focus:outline-none"
         />
-        <label className="pt-1.5 text-right text-fg-2">参考文件路径</label>
+        <label className="pt-1.5 text-right text-fg-2">参考文档</label>
         <Input
           value={refPath}
           onChange={(e) => setRefPath(e.target.value)}
@@ -508,7 +502,7 @@ function QioqioSkillSheet({
         />
         {refPath.trim() && (
           <>
-            <label className="pt-1.5 text-right text-fg-2">参考文件内容</label>
+            <label className="pt-1.5 text-right text-fg-2">参考内容</label>
             <textarea
               autoCapitalize="none"
               autoCorrect="off"

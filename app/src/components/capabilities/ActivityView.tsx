@@ -1,11 +1,44 @@
 import * as React from "react";
-import { Activity, RefreshCw, Square, Trash2, Wrench } from "lucide-react";
+import { Activity, ChevronDown, ChevronRight, RefreshCw, Square, Trash2, Wrench } from "lucide-react";
 import { useQio } from "@/store/useQio";
 import { clock } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Chip, Select } from "@/components/ui/controls";
-import { EmptyState, SearchInput, SectionCard } from "@/components/ui/Primitives";
+import { DisclosureSection, EmptyState, SearchInput, SectionCard } from "@/components/ui/Primitives";
 import { StatusIndicator } from "@/components/ui/StatusIndicator";
+
+type UnifiedActivityItem = {
+  id: string;
+  at: number;
+  category: "approval" | "tool_call" | "discovery" | "conflict" | "policy" | "mcp_status" | "toggle" | "error";
+  object: string;
+  event: string;
+  statusLabel: string;
+  statusTone: "emerald" | "amber" | "red" | "blue" | "zinc";
+  detail?: string;
+  techMeta?: string;
+};
+
+function approvalStatusLabel(st: string): { label: string; tone: UnifiedActivityItem["statusTone"] } {
+  switch (st) {
+    case "approved_once":
+      return { label: "已允许一次", tone: "emerald" };
+    case "approved_persisted":
+      return { label: "已设为允许", tone: "emerald" };
+    case "denied_once":
+      return { label: "已拒绝", tone: "red" };
+    case "denied_persisted":
+      return { label: "已设为拒绝", tone: "red" };
+    case "timed_out":
+      return { label: "已超时", tone: "amber" };
+    case "invalidated":
+      return { label: "已失效", tone: "amber" };
+    case "cancelled":
+      return { label: "已取消", tone: "zinc" };
+    default:
+      return { label: st, tone: "zinc" };
+  }
+}
 
 export function ActivityView() {
   const s = useQio();
@@ -13,110 +46,158 @@ export function ActivityView() {
   const activeExecs = s.toolExecutions.active;
   const recentExecs = s.toolExecutions.recent;
   const deltas = s.capabilities.deltas ?? [];
+  const pendingApprovals = s.capabilityApprovals.pending;
+  const recentApprovals = s.capabilityApprovals.recent;
+
   const [kindFilter, setKindFilter] = React.useState("all");
   const [query, setQuery] = React.useState("");
+  const [expandedId, setExpandedId] = React.useState<string | null>(null);
+  const [deltasOpen, setDeltasOpen] = React.useState(false);
 
   React.useEffect(() => {
     void s.refreshToolExecutions();
     void s.refreshCapabilityApprovals();
   }, []);
 
-  const pendingApprovals = s.capabilityApprovals.pending;
-  const recentApprovals = s.capabilityApprovals.recent;
+  const unified = React.useMemo(() => {
+    const items: UnifiedActivityItem[] = [];
 
-  const filtered = React.useMemo(() => {
+    for (const ap of recentApprovals) {
+      const meta = approvalStatusLabel(ap.status);
+      items.push({
+        id: `ap-${ap.approvalId}`,
+        at: ap.decidedAt ?? ap.createdAt,
+        category: "approval",
+        object: ap.capabilityName,
+        event: "权限审批",
+        statusLabel: meta.label,
+        statusTone: meta.tone,
+        detail: [ap.agentId, ap.siteDomain, ap.decisionReason].filter(Boolean).join(" · ") || undefined,
+        techMeta: `Approval ID: ${ap.approvalId} · Revision: v${ap.revisionAtRequest}`,
+      });
+    }
+
+    for (const rec of recentExecs) {
+      const statusLabel =
+        rec.status === "completed"
+          ? "成功"
+          : rec.status === "blocked"
+            ? "被阻止"
+            : rec.status === "remote_outcome_unknown"
+              ? "结果未知"
+              : rec.status === "cancelled_confirmed" || rec.cancelled
+                ? "已取消"
+                : rec.status === "timed_out" || rec.timedOut
+                  ? "超时"
+                  : rec.ok
+                    ? "成功"
+                    : "失败";
+      const statusTone: UnifiedActivityItem["statusTone"] = rec.ok
+        ? "emerald"
+        : rec.status === "blocked" ||
+            rec.status === "remote_outcome_unknown" ||
+            rec.cancelled ||
+            rec.timedOut
+          ? "amber"
+          : "red";
+      items.push({
+        id: `exec-${rec.executionId}`,
+        at: rec.startedAt,
+        category: "tool_call",
+        object: rec.toolName,
+        event: `Tool 执行 (${rec.durationMs} ms)`,
+        statusLabel,
+        statusTone,
+        detail: rec.error || [rec.agentId, rec.siteDomain].filter(Boolean).join(" · ") || undefined,
+        techMeta: `Execution ID: ${rec.executionId}${rec.truncated ? " · 输出已截断" : ""}`,
+      });
+    }
+
+    for (const ev of events) {
+      const category: UnifiedActivityItem["category"] =
+        ev.kind === "discovery" || ev.kind === "update" || ev.kind === "dedup"
+          ? "discovery"
+          : ev.kind === "conflict"
+            ? "conflict"
+            : ev.kind === "policy"
+              ? "policy"
+              : ev.kind === "mcp" || ev.kind === "mcp_status"
+                ? "mcp_status"
+                : ev.kind === "toggle"
+                  ? "toggle"
+                  : ev.kind === "tool_call"
+                    ? "tool_call"
+                    : "error";
+      const statusTone: UnifiedActivityItem["statusTone"] =
+        ev.level === "ok"
+          ? "emerald"
+          : ev.level === "warn"
+            ? "amber"
+            : ev.level === "error"
+              ? "red"
+              : "zinc";
+      const statusLabel =
+        ev.level === "ok"
+          ? "完成"
+          : ev.level === "warn"
+            ? "注意"
+            : ev.level === "error"
+              ? "异常"
+              : "记录";
+      items.push({
+        id: `ev-${ev.id}`,
+        at: ev.at,
+        category,
+        object: ev.source || "能力中心",
+        event: ev.title,
+        statusLabel,
+        statusTone,
+        detail: ev.detail,
+        techMeta: `事件类型：${ev.kind}`,
+      });
+    }
+
     const q = query.trim().toLowerCase();
-    return events.filter((ev) => {
-      if (kindFilter !== "all" && ev.kind !== kindFilter) return false;
-      if (!q) return true;
-      return `${ev.title} ${ev.detail ?? ""} ${ev.source ?? ""} ${ev.kind}`
-        .toLowerCase()
-        .includes(q);
-    });
-  }, [events, kindFilter, query]);
-
-  const toneFor = (lvl: string) =>
-    lvl === "ok" ? "emerald" : lvl === "warn" ? "amber" : lvl === "error" ? "red" : "zinc";
+    return items
+      .sort((a, b) => b.at - a.at)
+      .filter((item) => {
+        if (kindFilter !== "all" && item.category !== kindFilter) return false;
+        if (!q) return true;
+        return `${item.object} ${item.event} ${item.detail ?? ""} ${item.statusLabel}`
+          .toLowerCase()
+          .includes(q);
+      });
+  }, [recentApprovals, recentExecs, events, kindFilter, query]);
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <SearchInput
-          value={query}
-          onChange={setQuery}
-          placeholder="搜索活动标题、来源或详情…"
-          className="w-[240px]"
-        />
-        <Select
-          ariaLabel="按事件类型筛选"
-          value={kindFilter}
-          onChange={setKindFilter}
-          options={[
-            { value: "all", label: `全部类型 · ${events.length}` },
-            { value: "discovery", label: "能力发现 (discovery)" },
-            { value: "toggle", label: "启停切换 (toggle)" },
-            { value: "mcp_status", label: "MCP 状态 (mcp_status)" },
-            { value: "dedup", label: "去重归并 (dedup)" },
-            { value: "conflict", label: "冲突处理 (conflict)" },
-            { value: "policy", label: "策略变更 (policy)" },
-            { value: "update", label: "更新 (update)" },
-            { value: "tool_call", label: "工具记录 (tool_call)" },
-            { value: "error", label: "错误 (error)" },
-          ]}
-          className="w-[185px]"
-        />
-        <Button
-          size="sm"
-          variant="ghost"
-          className="ml-auto text-err"
-          disabled={events.length === 0}
-          onClick={() => {
-            if (window.confirm("确认清空 Capability 活动历史记录？")) {
-              void s.clearCapabilityActivity();
-            }
-          }}
-        >
-          <Trash2 className="size-3" /> 清空活动记录
-        </Button>
-      </div>
-
-      <SectionCard
-        title={`Ask 待授权审批队列（待裁决 ${pendingApprovals.length} · 历史 ${recentApprovals.length}）`}
-        subtitle="Ask 策略工具或 Skill 加载必须在此或悬浮通知确认后方可执行；未批准、超时、离线或禁用即安全拒绝"
-        action={
-          <Button size="xs" variant="ghost" onClick={() => void s.refreshCapabilityApprovals()}>
-            <RefreshCw className="size-3" /> 刷新审批
-          </Button>
-        }
-      >
-        {pendingApprovals.length === 0 && recentApprovals.length === 0 ? (
-          <div className="p-4 text-[12px] text-fg-3">
-            当前没有待确认或最近记录的 Ask 授权请求。
-          </div>
-        ) : (
+      {pendingApprovals.length > 0 && (
+        <SectionCard title={`待审批（${pendingApprovals.length}）`}>
           <div className="divide-y divide-line">
             {pendingApprovals.map((ap) => (
               <div
                 key={ap.approvalId}
-                className="flex flex-col gap-2 bg-warn/[0.06] px-4 py-3 text-[12px]"
+                className="flex flex-col gap-2 bg-warn-soft/50 px-4 py-3 text-[12px]"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <StatusIndicator tone="amber" label="等待授权" compact />
-                    <Chip>{ap.capabilityKind}</Chip>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StatusIndicator tone="amber" label="待审批" compact />
                     <span className="font-mono font-semibold text-fg">{ap.capabilityName}</span>
-                    <Chip tone="info">{ap.source}</Chip>
-                    {ap.agentId && <Chip>agent:{ap.agentId}</Chip>}
-                    {ap.siteDomain && <Chip>site:{ap.siteDomain}</Chip>}
+                    <span className="text-[11.5px] text-fg-3">
+                      {ap.source}
+                      {ap.agentId ? ` · ${ap.agentId}` : ""}
+                      {ap.siteDomain ? ` · ${ap.siteDomain}` : ""}
+                    </span>
                   </div>
-                  <span className="font-mono text-[10.5px] text-fg-3 tabular">
-                    {ap.approvalId} · rev v{ap.revisionAtRequest}
-                  </span>
                 </div>
-                <div className="text-[11.5px] text-fg-2">{ap.sideEffectsHint}</div>
-                <pre className="thin-scroll max-h-24 overflow-auto rounded border border-line bg-black/[0.03] px-2.5 py-1.5 font-mono text-[10.5px] text-fg dark:bg-white/[0.03]">
-                  {ap.argumentsSummary}
-                </pre>
+                {ap.sideEffectsHint && (
+                  <div className="text-[11.5px] text-fg-2">{ap.sideEffectsHint}</div>
+                )}
+                {ap.argumentsSummary && (
+                  <pre className="thin-scroll max-h-24 overflow-auto rounded border border-line bg-raised px-2.5 py-1.5 font-mono text-[11px] text-fg">
+                    {ap.argumentsSummary}
+                  </pre>
+                )}
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     size="xs"
@@ -129,7 +210,7 @@ export function ActivityView() {
                     size="xs"
                     onClick={() => void s.decideCapabilityApproval(ap.approvalId, "allow_persist")}
                   >
-                    设为永久允许 (Allow)
+                    总是允许
                   </Button>
                   <Button
                     size="xs"
@@ -137,7 +218,7 @@ export function ActivityView() {
                     className="text-err"
                     onClick={() => void s.decideCapabilityApproval(ap.approvalId, "deny_once")}
                   >
-                    拒绝本次
+                    拒绝
                   </Button>
                   <Button
                     size="xs"
@@ -145,75 +226,37 @@ export function ActivityView() {
                     className="text-err"
                     onClick={() => void s.decideCapabilityApproval(ap.approvalId, "deny_persist")}
                   >
-                    设为永久拒绝 (Deny)
+                    始终拒绝
                   </Button>
                   <Button
                     size="xs"
                     variant="ghost"
                     onClick={() => void s.cancelCapabilityApproval(ap.approvalId)}
                   >
-                    取消请求
+                    取消
                   </Button>
                 </div>
               </div>
             ))}
-            {recentApprovals.slice(0, 10).map((ap) => (
-              <div
-                key={ap.approvalId}
-                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-[11.5px]"
-              >
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <StatusIndicator
-                    tone={
-                      ap.status.startsWith("approved")
-                        ? "emerald"
-                        : ap.status === "timed_out" || ap.status === "invalidated"
-                          ? "amber"
-                          : "red"
-                    }
-                    label={ap.status}
-                    compact
-                  />
-                  <span className="font-mono font-medium text-fg">{ap.capabilityName}</span>
-                  {ap.agentId && <Chip>agent:{ap.agentId}</Chip>}
-                  {ap.siteDomain && <Chip>site:{ap.siteDomain}</Chip>}
-                  {ap.decisionReason && <span className="text-fg-3">{ap.decisionReason}</span>}
-                </div>
-                <span className="font-mono text-[10.5px] text-fg-3 tabular">
-                  {clock(ap.decidedAt ?? ap.createdAt)}
-                </span>
-              </div>
-            ))}
           </div>
-        )}
-      </SectionCard>
+        </SectionCard>
+      )}
 
-      <SectionCard
-        title={`实时 Tool 执行流水（进行中 ${activeExecs.length} · 最近 ${recentExecs.length}）`}
-        subtitle="每次执行由 ToolRuntime 实际运行并实时校验权限，支持对运行中的调用发起取消"
-        action={
-          <Button size="xs" variant="ghost" onClick={() => void s.refreshToolExecutions()}>
-            <RefreshCw className="size-3" /> 刷新
-          </Button>
-        }
-      >
-        {activeExecs.length === 0 && recentExecs.length === 0 ? (
-          <div className="p-4 text-[12px] text-fg-3">
-            暂无实时 Tool 执行记录，可在「Tools」标签页或通过 Gateway / MCP 调用触发执行。
-          </div>
-        ) : (
+      {activeExecs.length > 0 && (
+        <SectionCard title={`正在执行（${activeExecs.length}）`}>
           <div className="divide-y divide-line">
             {activeExecs.map((act) => (
               <div
                 key={act.executionId}
-                className="flex flex-wrap items-center justify-between gap-2 bg-accent/5 px-4 py-2.5 text-[12px]"
+                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[12px]"
               >
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-2">
                   <StatusIndicator tone="blue" label="运行中" compact />
                   <Wrench className="size-3.5 text-accent" />
                   <span className="font-mono font-medium text-fg">{act.toolName}</span>
-                  <Chip mono>{act.executionId}</Chip>
-                  {act.parentMcpId && <Chip>{act.parentMcpId}</Chip>}
+                  {act.parentMcpId && (
+                    <span className="text-[11px] text-fg-3">{act.parentMcpId}</span>
+                  )}
                 </div>
                 <Button
                   size="xs"
@@ -225,50 +268,104 @@ export function ActivityView() {
                 </Button>
               </div>
             ))}
-            {recentExecs.slice(0, 20).map((rec) => {
-              const stLabel = (() => {
-                switch (rec.status) {
-                  case "completed":
-                    return "成功";
-                  case "blocked":
-                    return "权限阻断";
-                  case "remote_outcome_unknown":
-                    return "远端结果未知";
-                  case "cancelled_confirmed":
-                    return "已确认取消";
-                  case "timed_out":
-                    return "超时";
-                  default:
-                    return rec.ok ? "成功" : rec.cancelled ? "已取消" : rec.timedOut ? "超时" : "失败";
+          </div>
+        </SectionCard>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <SearchInput
+          value={query}
+          onChange={setQuery}
+          placeholder="搜索活动记录"
+          className="w-[220px]"
+        />
+        <Select
+          ariaLabel="按类别筛选活动"
+          value={kindFilter}
+          onChange={setKindFilter}
+          options={[
+            { value: "all", label: "全部活动" },
+            { value: "approval", label: "权限审批" },
+            { value: "tool_call", label: "Tool 执行" },
+            { value: "discovery", label: "扫描与同步" },
+            { value: "mcp_status", label: "MCP 连接" },
+            { value: "conflict", label: "冲突处理" },
+            { value: "policy", label: "策略变更" },
+            { value: "toggle", label: "启停变更" },
+            { value: "error", label: "异常" },
+          ]}
+          className="w-[130px]"
+        />
+        <div className="ml-auto flex items-center gap-1.5">
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              void s.refreshToolExecutions();
+              void s.refreshCapabilityApprovals();
+            }}
+          >
+            <RefreshCw className="size-3" /> 刷新
+          </Button>
+          {events.length > 0 && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="text-err"
+              onClick={() => {
+                if (window.confirm("确认清空活动记录？")) {
+                  void s.clearCapabilityActivity();
                 }
-              })();
-              const stTone = rec.ok
-                ? "emerald"
-                : rec.status === "blocked" ||
-                    rec.status === "remote_outcome_unknown" ||
-                    rec.cancelled ||
-                    rec.timedOut
-                  ? "amber"
-                  : "red";
+              }}
+            >
+              <Trash2 className="size-3" /> 清空
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <SectionCard>
+        {unified.length === 0 ? (
+          <div className="p-4">
+            <EmptyState
+              compact
+              icon={<Activity className="size-4" />}
+              title="暂无活动记录"
+            />
+          </div>
+        ) : (
+          <div className="divide-y divide-line">
+            {unified.map((item) => {
+              const isOpen = expandedId === item.id;
               return (
-                <div
-                  key={rec.executionId}
-                  className="flex flex-wrap items-start justify-between gap-2 px-4 py-2.5 text-[12px]"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <StatusIndicator tone={stTone} label={stLabel} compact />
-                      <span className="font-mono font-medium text-fg">{rec.toolName}</span>
-                      <Chip mono>{rec.durationMs} ms</Chip>
-                      {rec.truncated && <Chip tone="warn">64KiB 截断</Chip>}
-                      {rec.agentId && <Chip>agent:{rec.agentId}</Chip>}
-                      {rec.siteDomain && <Chip>site:{rec.siteDomain}</Chip>}
+                <div key={item.id} className="px-4 py-2.5 text-[12px]">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedId(isOpen ? null : item.id)}
+                    className="flex w-full items-center gap-3 text-left"
+                  >
+                    <span className="w-[62px] shrink-0 font-mono text-[11px] text-fg-3 tabular">
+                      {clock(item.at)}
+                    </span>
+                    <span className="w-[140px] shrink-0 truncate font-medium text-fg">
+                      {item.object}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-fg-2">{item.event}</span>
+                    <StatusIndicator tone={item.statusTone} label={item.statusLabel} compact />
+                    {(item.detail || item.techMeta) && (
+                      isOpen ? (
+                        <ChevronDown className="size-3.5 shrink-0 text-fg-3" />
+                      ) : (
+                        <ChevronRight className="size-3.5 shrink-0 text-fg-3" />
+                      )
+                    )}
+                  </button>
+                  {isOpen && (item.detail || item.techMeta) && (
+                    <div className="mt-1.5 space-y-1 pl-[74px] text-[11.5px] text-fg-3">
+                      {item.detail && <div className="text-fg-2">{item.detail}</div>}
+                      {item.techMeta && <div className="font-mono text-[10.5px]">{item.techMeta}</div>}
                     </div>
-                    {rec.error && <div className="mt-1 text-[11px] text-err">{rec.error}</div>}
-                  </div>
-                  <span className="shrink-0 font-mono text-[11px] text-fg-3 tabular">
-                    {clock(rec.startedAt)}
-                  </span>
+                  )}
                 </div>
               );
             })}
@@ -277,68 +374,32 @@ export function ActivityView() {
       </SectionCard>
 
       {deltas.length > 0 && (
-        <SectionCard
-          title={`目录 Revision 增量日志（${deltas.length} · rev v${s.capabilities.capabilityRevision ?? 0}）`}
-          subtitle="仅记录导致目录变化、授权变更或执行器状态变更的 Revision Delta"
+        <DisclosureSection
+          title="目录变更记录"
+          badge={<Chip>{deltas.length}</Chip>}
+          open={deltasOpen}
+          onToggle={() => setDeltasOpen((v) => !v)}
         >
           <div className="divide-y divide-line">
             {deltas.slice(-15).reverse().map((d) => (
               <div
                 key={`${d.revision}-${d.capabilityId}-${d.kind}`}
-                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-[11.5px]"
+                className="flex flex-wrap items-center justify-between gap-2 py-2 text-[11.5px]"
               >
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Chip mono>v{d.revision}</Chip>
-                  <Chip tone="info">{d.kind}</Chip>
-                  <Chip>{d.capabilityType}</Chip>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-fg-3">v{d.revision}</span>
                   <span className="font-medium text-fg">{d.name}</span>
+                  <span className="text-fg-3">
+                    {d.capabilityType} · {d.kind}
+                  </span>
                   {d.detail && <span className="text-fg-3">{d.detail}</span>}
                 </div>
-                <span className="shrink-0 font-mono text-[10.5px] text-fg-3 tabular">
-                  {clock(d.at)}
-                </span>
+                <span className="font-mono text-[10.5px] text-fg-3 tabular">{clock(d.at)}</span>
               </div>
             ))}
           </div>
-        </SectionCard>
+        </DisclosureSection>
       )}
-
-      <SectionCard
-        title="能力治理活动流水"
-        subtitle="持久化记录扫描、去重、冲突裁决、MCP 开关及策略修改事件（最多保留 200 条）"
-      >
-        {filtered.length === 0 ? (
-          <div className="p-4">
-            <EmptyState
-              icon={<Activity className="size-5" />}
-              title="暂无活动记录"
-              description="执行扫描、切换开关、解决冲突或修改策略后，事件会实时记录在这里。"
-            />
-          </div>
-        ) : (
-          <div className="divide-y divide-line">
-            {filtered.map((ev) => (
-              <div
-                key={ev.id}
-                className="flex flex-wrap items-start justify-between gap-2 px-4 py-2.5 text-[12px]"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <StatusIndicator tone={toneFor(ev.level)} label={ev.level} compact />
-                    <span className="font-medium text-fg">{ev.title}</span>
-                    <Chip>{ev.kind}</Chip>
-                    {ev.source && <Chip>{ev.source}</Chip>}
-                  </div>
-                  {ev.detail && <div className="mt-1 text-[11.5px] text-fg-3">{ev.detail}</div>}
-                </div>
-                <span className="shrink-0 font-mono text-[11px] text-fg-3 tabular">
-                  {clock(ev.at)}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-      </SectionCard>
     </div>
   );
 }

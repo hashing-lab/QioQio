@@ -30,8 +30,10 @@ export function CommandPalette() {
   }, [s.paletteOpen]);
 
   const close = () => s.setPalette(false);
+  const proxyActive = s.proxy.status === "active" || s.proxy.status === "conflict";
+  const agentList = s.unknown.length > 0 ? [...s.agents, UNKNOWN_AGENT] : s.agents;
   const cmds: Cmd[] = [
-    ...[...s.agents, UNKNOWN_AGENT].map((a) => ({
+    ...agentList.map((a) => ({
       id: "a-" + a.id,
       group: "Agent",
       label: a.name,
@@ -63,7 +65,7 @@ export function CommandPalette() {
     {
       id: "sub-cap-mcp",
       group: "子视图",
-      label: "能力中心 → MCP Servers",
+      label: "能力中心 → MCP",
       icon: <Blocks className="size-4 text-fg-2" />,
       run: () => {
         s.setCapabilitiesTab("mcp");
@@ -73,7 +75,7 @@ export function CommandPalette() {
     {
       id: "sub-cap-conflicts",
       group: "子视图",
-      label: "能力中心 → 去重与冲突",
+      label: "能力中心 → 冲突处理",
       icon: <Blocks className="size-4 text-fg-2" />,
       run: () => {
         s.setCapabilitiesTab("conflicts");
@@ -93,27 +95,28 @@ export function CommandPalette() {
     {
       id: "sub-route-ext",
       group: "子视图",
-      label: "路由规则 → 扩展 Middleware / Hooks",
+      label: "路由规则 → 扩展",
       icon: <GitBranch className="size-4 text-fg-2" />,
       run: () => {
-        s.setRoutingTab("extensions");
+        s.setRoutingTab("advanced");
+        s.setRoutingAdvancedTab("extensions");
         s.setPage("routing");
       },
     },
     {
       id: "sub-diag-cfg",
       group: "子视图",
-      label: "网络与接入 → 接入模式与端口配置",
+      label: "网络与接入 → 接入配置",
       icon: <Network className="size-4 text-fg-2" />,
       run: () => {
-        s.setNetworkTab("config");
+        s.setNetworkTab("access");
         s.setPage("diagnostics");
       },
     },
     {
       id: "c-scan-cap",
       group: "操作",
-      label: "重新扫描本机 Agent 与能力",
+      label: "重新扫描本机能力",
       icon: <RefreshCw className="size-4 text-fg-2" />,
       run: () => {
         void s.scanCapabilities();
@@ -122,25 +125,28 @@ export function CommandPalette() {
     {
       id: "c-take",
       group: "操作",
-      label:
-        s.proxy.status === "active" || s.proxy.status === "conflict" ? "停止接管" : "启用接管",
+      label: proxyActive ? "停止接管" : "启用接管",
       icon: <Power className="size-4 text-fg-2" />,
-      run: () =>
-        s.setTakeover(!(s.proxy.status === "active" || s.proxy.status === "conflict")),
+      run: () => s.setTakeover(!proxyActive),
     },
-    {
-      id: "c-restore",
-      group: "操作",
-      label: "恢复原始代理配置",
-      icon: <RotateCcw className="size-4 text-fg-2" />,
-      run: () => s.restoreProxy(),
-    },
+    ...(proxyActive
+      ? [
+          {
+            id: "c-restore",
+            group: "操作",
+            label: "恢复原始代理配置",
+            icon: <RotateCcw className="size-4 text-fg-2" />,
+            run: () => s.restoreProxy(),
+          } satisfies Cmd,
+        ]
+      : []),
     {
       id: "c-check",
       group: "操作",
       label: "运行网络检查",
       icon: <Stethoscope className="size-4 text-fg-2" />,
       run: () => {
+        s.setNetworkTab("diagnostics");
         s.setPage("diagnostics");
         s.runChecks();
       },

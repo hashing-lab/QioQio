@@ -1,36 +1,12 @@
 import * as React from "react";
-import { ArrowRightLeft, Network, ScanText, Info, ArrowUpRight } from "lucide-react";
+import { Info, ArrowUpRight } from "lucide-react";
 import type { Agent, Model, Provider, RuleAction, Strategy, StrategyKind } from "@/data/types";
 import { cn } from "@/lib/cn";
-import { STRATEGY_META, actionLabel, capsFor, type Caps } from "@/lib/routing";
-import { Select, Tip, type OptGroup } from "@/components/ui/controls";
+import { STRATEGY_META, actionLabel, type Caps } from "@/lib/routing";
+import { Select, type OptGroup } from "@/components/ui/controls";
 
-export function CapabilityRow({ caps, size = "sm" }: { caps: Caps; size?: "sm" | "xs" }) {
-  const items: { on: boolean | null; icon: React.ReactNode; label: string }[] = [
-    { on: caps.gateway, icon: <Network />, label: "经过 Gateway" },
-    { on: caps.parse, icon: <ScanText />, label: "解析请求（模型 / Token）" },
-    { on: caps.rewrite, icon: <ArrowRightLeft />, label: "改写模型 / Provider" },
-  ];
-  return (
-    <span className="inline-flex items-center gap-[3px]">
-      {items.map((it) => (
-        <Tip key={it.label} content={`${it.label}：${it.on ? "是" : "否"}`}>
-          <span
-            aria-label={`${it.label}：${it.on ? "是" : "否"}`}
-            className={cn(
-              "flex items-center justify-center rounded-[4px] [&_svg]:size-[11px]",
-              size === "sm" ? "size-[18px]" : "size-[16px]",
-              it.on ? "bg-accent-soft text-accent-fg" : "text-fg-3 opacity-50 [&_svg]:opacity-60",
-              it.on === false &&
-                "relative after:absolute after:h-px after:w-[13px] after:rotate-[-40deg] after:bg-current",
-            )}
-          >
-            {it.icon}
-          </span>
-        </Tip>
-      ))}
-    </span>
-  );
+export function CapabilityRow(_props: { caps: Caps; size?: "sm" | "xs" }) {
+  return null;
 }
 
 export function modelGroups(models: Model[], providers: Provider[]): OptGroup[] {
@@ -152,9 +128,10 @@ export function StrategyPicker({
               </span>
               <span className="min-w-0 flex-1">
                 <span className="block text-[13px] font-medium text-fg">{meta.label}</span>
-                <span className="mt-0.5 block text-[11.5px] leading-snug text-fg-2">{desc}</span>
+                {k === "inherit" && (
+                  <span className="mt-0.5 block text-[11.5px] leading-snug text-fg-2">{desc}</span>
+                )}
               </span>
-              <CapabilityRow caps={capsFor({ kind: k } as Strategy, defaultAction)} size="xs" />
             </button>
             {selected && value.kind === "route" && (
               <RouteFields
@@ -212,7 +189,6 @@ function RouteFields({
     .map((id) => providers.find((p) => p.id === id))
     .filter(Boolean) as Provider[];
   const fallbacks = serving.filter((p) => p.id !== value.provider);
-  const prov = providers.find((p) => p.id === value.provider);
   return (
     <div className="grid grid-cols-[64px_1fr] items-center gap-x-2 gap-y-1.5 px-2.5 pt-0.5 pb-2.5 pl-[34px] text-[12px]">
       <label className="text-fg-2">目标模型</label>
@@ -251,26 +227,23 @@ function RouteFields({
         }
         className="w-full"
       />
-      <label className="text-fg-2">备用</label>
-      <Select
-        ariaLabel="备用 Provider"
-        value={value.fallbackProvider ?? "__none"}
-        options={[
-          { value: "__none", label: "无" },
-          ...fallbacks.map((p) => ({ value: p.id, label: p.name, hint: "上游失败时" })),
-        ]}
-        onChange={(pid) =>
-          onChange({ ...value, fallbackProvider: pid === "__none" ? undefined : pid })
-        }
-        className="w-full"
-        disabled={!fallbacks.length}
-      />
-      <span />
-      <p className="text-[11px] leading-snug text-fg-3">
-        仅改写可解析的兼容请求（
-        {prov ? (prov.protocol === "anthropic" ? "Anthropic Messages" : "OpenAI 兼容") : ""} ↔
-        跨协议自动转换）。无法解析的流量按透传处理。
-      </p>
+      {fallbacks.length > 0 && (
+        <>
+          <label className="text-fg-2">备用</label>
+          <Select
+            ariaLabel="备用 Provider"
+            value={value.fallbackProvider ?? "__none"}
+            options={[
+              { value: "__none", label: "无" },
+              ...fallbacks.map((p) => ({ value: p.id, label: p.name })),
+            ]}
+            onChange={(pid) =>
+              onChange({ ...value, fallbackProvider: pid === "__none" ? undefined : pid })
+            }
+            className="w-full"
+          />
+        </>
+      )}
     </div>
   );
 }

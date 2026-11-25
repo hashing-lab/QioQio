@@ -12,6 +12,7 @@ import type {
   PathInspectResult,
   WebProtocolCapability,
 } from "@/lib/api/schema";
+import { DisclosureSection } from "@/components/ui/Primitives";
 import { AgentIcon } from "./AgentIcon";
 
 const FALLBACK_TEMPLATES: AgentTemplateRecord[] = [
@@ -63,7 +64,7 @@ const FALLBACK_TEMPLATES: AgentTemplateRecord[] = [
     id: "doubao-web",
     name: "豆包 Web",
     kind: "web",
-    description: "字节豆包网页版（仅支持站点注册）",
+    description: "豆包网页版",
     siteUrl: "https://www.doubao.com",
     siteDomains: ["www.doubao.com", "doubao.com", "ark.cn-beijing.volces.com"],
     siteAdapterId: "doubao_web",
@@ -74,7 +75,7 @@ const FALLBACK_TEMPLATES: AgentTemplateRecord[] = [
     id: "chatgpt-web",
     name: "ChatGPT Web",
     kind: "web",
-    description: "OpenAI ChatGPT 网页版（仅支持站点注册）",
+    description: "ChatGPT 网页版",
     siteUrl: "https://chatgpt.com",
     siteDomains: ["chatgpt.com", "chat.openai.com", "ab.chatgpt.com"],
     siteAdapterId: "chatgpt_web",
@@ -85,7 +86,7 @@ const FALLBACK_TEMPLATES: AgentTemplateRecord[] = [
     id: "claude-web",
     name: "Claude Web",
     kind: "web",
-    description: "Anthropic Claude 网页版（仅支持站点注册）",
+    description: "Claude 网页版",
     siteUrl: "https://claude.ai",
     siteDomains: ["claude.ai"],
     siteAdapterId: "claude_web",
@@ -96,7 +97,7 @@ const FALLBACK_TEMPLATES: AgentTemplateRecord[] = [
     id: "gemini-web",
     name: "Gemini Web",
     kind: "web",
-    description: "Google Gemini 网页版（仅支持站点注册）",
+    description: "Gemini 网页版",
     siteUrl: "https://gemini.google.com",
     siteDomains: ["gemini.google.com", "aistudio.google.com"],
     siteAdapterId: "gemini_web",
@@ -106,9 +107,9 @@ const FALLBACK_TEMPLATES: AgentTemplateRecord[] = [
 ];
 
 function webCapBadge(cap?: WebProtocolCapability): string {
-  if (cap === "site_adapter_enhanced") return "协议适配（非 PoW 路径）";
-  if (cap === "observed_traffic_only") return "流量观测";
-  return "仅注册";
+  if (cap === "site_adapter_enhanced") return "协议增强";
+  if (cap === "observed_traffic_only") return "流量观察";
+  return "仅站点注册";
 }
 
 export function AddAgentDialog() {
@@ -130,6 +131,7 @@ export function AddAgentDialog() {
   const [inspect, setInspect] = React.useState<PathInspectResult | null>(null);
   const [picking, setPicking] = React.useState(false);
   const [touched, setTouched] = React.useState(false);
+  const [advOpen, setAdvOpen] = React.useState(false);
 
   React.useEffect(() => {
     if (!s.addAgentOpen) return;
@@ -144,6 +146,7 @@ export function AddAgentDialog() {
     setTemplateId(undefined);
     setInspect(null);
     setTouched(false);
+    setAdvOpen(false);
     if (s.connection === "open") {
       let alive = true;
       void api
@@ -270,11 +273,6 @@ export function AddAgentDialog() {
       open={s.addAgentOpen}
       onOpenChange={s.setAddAgent}
       title="添加 Agent"
-      description={
-        kind === "web"
-          ? "按稳定网站身份统一管理 AI Web 应用。默认继承全局策略，绝不因注册而自动放开全域名 MITM。"
-          : "选择本机已发现客户端、桌面 .app、或手动指定真实路径，自动识别并避免重复创建。"
-      }
       footer={
         <>
           <Button size="md" onClick={() => s.setAddAgent(false)}>
@@ -293,7 +291,7 @@ export function AddAgentDialog() {
           submit();
         }}
       >
-        <label className="text-right text-fg-2">Agent 类型</label>
+        <label className="text-right text-fg-2">类型</label>
         <Segmented
           className="justify-self-start"
           value={kind}
@@ -310,7 +308,7 @@ export function AddAgentDialog() {
 
         {kind === "web" ? (
           <>
-            <span className="self-start pt-1 text-right text-fg-2">内置网站模板</span>
+            <span className="self-start pt-1 text-right text-fg-2">常用站点</span>
             <div className="flex flex-wrap gap-1.5">
               {activeTemplates.map((tpl) => (
                 <Button
@@ -329,19 +327,16 @@ export function AddAgentDialog() {
                     setTouched(true);
                   }}
                 >
-                  <span>{tpl.name}</span>
-                  <span className="ml-1 text-[10px] opacity-75">
-                    ({webCapBadge(tpl.protocolCapability)})
-                  </span>
+                  {tpl.name}
                 </Button>
               ))}
             </div>
 
             {observedSites.length > 0 && (
               <>
-                <span className="self-start pt-1 text-right text-fg-2">已观察流量</span>
+                <span className="self-start pt-1 text-right text-fg-2">最近访问</span>
                 <div className="flex flex-wrap gap-1.5">
-                  {observedSites.slice(0, 8).map((site) => (
+                  {observedSites.slice(0, 6).map((site) => (
                     <Button
                       key={site.canonicalHost}
                       size="xs"
@@ -358,11 +353,7 @@ export function AddAgentDialog() {
                       }}
                     >
                       <span>{site.name}</span>
-                      <span className="ml-1 text-[10px] opacity-70">
-                        {site.requests} 次
-                        {(site.browsers ?? []).length ? ` · ${(site.browsers ?? []).join("/")}` : ""}
-                        {site.alreadyRegistered ? " · 已添加" : ""}
-                      </span>
+                      {site.alreadyRegistered && <span className="ml-1 text-[10px] opacity-70">已添加</span>}
                     </Button>
                   ))}
                 </div>
@@ -384,49 +375,45 @@ export function AddAgentDialog() {
                   setProtocolCapability(undefined);
                   setTouched(true);
                 }}
-                placeholder="https://chat.deepseek.com 或任意自定义 AI 网站 URL"
+                placeholder="https://chat.deepseek.com"
                 className="h-7 w-full font-mono"
               />
               {touched && !normalizedSiteUrl && (
-                <p className="mt-0.5 text-[11px] text-err">请输入 AI 网站 URL 或从模板中选择</p>
+                <p className="mt-0.5 text-[11px] text-err">请输入网站 URL</p>
               )}
             </div>
 
             <label className="text-right text-fg-2" htmlFor="ag-web-name">
-              显示名称
+              名称
             </label>
             <Input
               id="ag-web-name"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="留空则自动识别站点名称或域名"
+              placeholder="留空自动识别"
               className="h-7 w-full"
             />
 
             {siteDomains.length > 0 && (
               <>
                 <span className="text-right text-fg-2">关联域名</span>
-                <div className="flex flex-wrap items-center gap-1">
-                  {siteDomains.map((d) => (
-                    <Chip key={d}>{d}</Chip>
-                  ))}
+                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-fg-2">
+                  <span className="font-mono">{siteDomains.join("、")}</span>
                   {protocolCapability && (
-                    <Chip tone={protocolCapability === "site_adapter_enhanced" ? "ok" : "neutral"}>
-                      {webCapBadge(protocolCapability)}
-                    </Chip>
+                    <span className="text-fg-3">({webCapBadge(protocolCapability)})</span>
                   )}
                 </div>
               </>
             )}
 
             <span />
-            <p className="text-[11.5px] leading-snug text-fg-3">
-              Web Agent 仅按网站身份归因（同网站跨浏览器自动归为一类，同浏览器不同网站分开统计）。默认继承全局路由与 Capability 策略，不会自动开启 MITM 或强制填写底层 API Endpoint。
+            <p className="text-[11px] leading-snug text-fg-3">
+              添加网站后默认仅做记录，如需解析请求内容请在详情中开启授权。
             </p>
           </>
         ) : (
           <>
-            <span className="self-start pt-1 text-right text-fg-2">模板与本机发现</span>
+            <span className="self-start pt-1 text-right text-fg-2">模板 / 本机</span>
             <div className="flex flex-wrap gap-1.5">
               {activeTemplates.map((tpl) => (
                 <Button
@@ -458,7 +445,7 @@ export function AddAgentDialog() {
                     void runInspectPath(ag.path, kind);
                   }}
                 >
-                  本机：{ag.name}
+                  {ag.name}
                 </Button>
               ))}
             </div>
@@ -476,9 +463,7 @@ export function AddAgentDialog() {
                     setTouched(true);
                   }}
                   onBlur={() => void runInspectPath(path, kind)}
-                  placeholder={
-                    kind === "cli" ? "/opt/homebrew/bin/claude 或 ~/..." : "/Applications/Cursor.app"
-                  }
+                  placeholder={kind === "cli" ? "/opt/homebrew/bin/claude" : "/Applications/Cursor.app"}
                   className="h-7 flex-1 font-mono"
                 />
                 <Button
@@ -486,22 +471,19 @@ export function AddAgentDialog() {
                   type="button"
                   disabled={picking}
                   onClick={() => void pickFromMacOS()}
-                  title={hasTauriRuntime() ? "使用 macOS 文件选择器" : "预览模式下可手动输入路径"}
+                  title={hasTauriRuntime() ? "选择文件" : undefined}
                 >
-                  {picking ? "选择中…" : "选择文件…"}
+                  {picking ? "选择中…" : "选择…"}
                 </Button>
               </div>
               {touched && !path.trim() && (
-                <p className="text-[11px] text-err">请填写真实可执行文件路径或 .app 路径</p>
+                <p className="text-[11px] text-err">请填写路径</p>
               )}
-              {inspect && (
+              {inspect && (!inspect.exists || inspect.alreadyRegistered) && (
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  <Chip tone={inspect.exists ? "ok" : "warn"}>
-                    {inspect.exists ? "路径存在" : "未找到文件"}
-                  </Chip>
-                  {inspect.adapterId && <Chip tone="info">Adapter: {inspect.adapterId}</Chip>}
+                  {!inspect.exists && <Chip tone="warn">未找到文件</Chip>}
                   {inspect.alreadyRegistered && (
-                    <Chip tone="warn">已存在同身份 Agent（提交将自动复用）</Chip>
+                    <Chip tone="warn">已存在同身份 Agent（保存将复用）</Chip>
                   )}
                 </div>
               )}
@@ -519,35 +501,37 @@ export function AddAgentDialog() {
                   setName(e.target.value);
                   setTouched(true);
                 }}
-                placeholder="例如 我的评测脚本"
+                placeholder="Agent 显示名称"
                 className="h-7 w-full"
               />
               {touched && !name.trim() && (
-                <p className="mt-0.5 text-[11px] text-err">请输入显示名称</p>
+                <p className="mt-0.5 text-[11px] text-err">请输入名称</p>
               )}
             </div>
 
             {kind === "app" && (
-              <>
-                <label className="text-right text-fg-2" htmlFor="ag-bundle">
-                  Bundle ID
-                </label>
-                <Input
-                  id="ag-bundle"
-                  value={bundleId}
-                  onChange={(e) => setBundleId(e.target.value)}
-                  placeholder="自动识别或选填，例如 com.example.desktop"
-                  className="h-7 font-mono"
-                />
-              </>
+              <div className="col-span-2 pt-1">
+                <DisclosureSection
+                  variant="plain"
+                  title="高级选项"
+                  open={advOpen}
+                  onToggle={() => setAdvOpen((v) => !v)}
+                >
+                  <div className="grid grid-cols-[78px_1fr] items-center gap-3 pt-1">
+                    <label className="text-right text-fg-2" htmlFor="ag-bundle">
+                      Bundle ID
+                    </label>
+                    <Input
+                      id="ag-bundle"
+                      value={bundleId}
+                      onChange={(e) => setBundleId(e.target.value)}
+                      placeholder="自动识别或选填"
+                      className="h-7 font-mono"
+                    />
+                  </div>
+                </DisclosureSection>
+              </div>
             )}
-
-            <span />
-            <p className="text-[11.5px] leading-snug text-fg-3">
-              {kind === "cli"
-                ? "CLI 可通过 Shell 集成或 Console Launch 接入以获得 Authoritative 身份，默认继承全局策略。"
-                : "桌面应用默认通过系统代理接入；自动提取 Info.plist Bundle ID 并与已发现应用去重。"}
-            </p>
           </>
         )}
       </form>
@@ -560,9 +544,11 @@ export function EditAgentDialog() {
   const a = s.agents.find((x) => x.id === s.editAgentId);
   const [name, setName] = React.useState("");
   const [capPolicy, setCapPolicy] = React.useState("inherit");
+  const [metaOpen, setMetaOpen] = React.useState(false);
   React.useEffect(() => {
     setName(a?.name ?? "");
     setCapPolicy(a?.capabilityPolicy ?? "inherit");
+    setMetaOpen(false);
   }, [a?.id, a?.name, a?.capabilityPolicy]);
   if (!a)
     return (
@@ -614,33 +600,44 @@ export function EditAgentDialog() {
       <div className="grid grid-cols-[90px_1fr] items-center gap-x-3 gap-y-3 px-5 py-3 text-[12.5px]">
         <span />
         <AgentIcon agent={a} size={40} />
-        <label className="text-right text-fg-2">显示名称</label>
+        <label className="text-right text-fg-2">名称</label>
         <Input value={name} onChange={(e) => setName(e.target.value)} className="h-7" />
-        <label className="text-right text-fg-2">{a.kind === "web" ? "站点入口" : "路径"}</label>
-        <span className="truncate font-mono text-[11.5px] text-fg-2">{a.siteUrl ?? a.path}</span>
-        <label className="text-right text-fg-2">识别</label>
-        <span className="text-fg-2">{a.attributionMethod}</span>
-        <label className="text-right text-fg-2">接入方式</label>
-        <span className="text-fg-2">{ACCESS_LABEL[agentAccess(a, s.settings)]}</span>
         <label className="text-right text-fg-2">能力策略</label>
         <Select
           value={capPolicy}
           onChange={setCapPolicy}
           options={[
-            { value: "inherit", label: "继承全局 Capability 策略" },
-            { value: "enabled", label: "启用 QioQio 能力增强" },
-            { value: "disabled", label: "禁用 QioQio 能力增强" },
+            { value: "inherit", label: "继承全局" },
+            { value: "enabled", label: "允许" },
+            { value: "disabled", label: "禁用" },
           ]}
         />
         <label className="text-right text-fg-2">置顶</label>
         <Switch checked={a.pinned} onChange={() => s.togglePin(a.id)} size="sm" label="置顶" />
-        <label className="text-right text-fg-2">显示在 Dock</label>
+        <label className="text-right text-fg-2">在列表显示</label>
         <Switch
           checked={!a.hiddenFromDock}
           onChange={(v) => s.setHidden(a.id, !v)}
           size="sm"
-          label="显示在 Dock"
+          label="在列表显示"
         />
+        <div className="col-span-2 pt-1">
+          <DisclosureSection
+            variant="plain"
+            title="技术详情"
+            open={metaOpen}
+            onToggle={() => setMetaOpen((v) => !v)}
+          >
+            <dl className="grid grid-cols-[78px_1fr] gap-x-3 gap-y-2 pt-1 text-[12px]">
+              <dt className="text-right text-fg-3">{a.kind === "web" ? "站点入口" : "路径"}</dt>
+              <dd className="truncate font-mono text-[11px] text-fg-2">{a.siteUrl ?? a.path}</dd>
+              <dt className="text-right text-fg-3">识别方式</dt>
+              <dd className="text-fg-2">{a.attributionMethod}</dd>
+              <dt className="text-right text-fg-3">接入方式</dt>
+              <dd className="text-fg-2">{ACCESS_LABEL[agentAccess(a, s.settings)]}</dd>
+            </dl>
+          </DisclosureSection>
+        </div>
       </div>
     </Sheet>
   );

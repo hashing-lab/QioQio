@@ -92,12 +92,12 @@ export function RecentRequests() {
         {rows.length === 0 && (
           <div className="px-3 py-8 text-center text-[12px] text-fg-3">
             {s.connection !== "open"
-              ? "后台服务未连接，暂不显示请求（不展示模拟数据）"
+              ? "后台服务未连接"
               : s.gateway.status !== "running"
-                ? "Gateway 未运行，没有新请求"
+                ? "Gateway 未运行，暂无新请求"
                 : scope === "agent"
-                  ? "还没有该 Agent 的请求"
-                  : "还没有经过 QioQio 的请求"}
+                  ? "暂无该 Agent 的请求"
+                  : "暂无请求"}
           </div>
         )}
         {rows.map((r, i) => (
