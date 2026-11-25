@@ -35,6 +35,14 @@
 }
 
 :root {
+  --qq-font-scale: 1.18;
+  --text-xs: calc(0.75rem * var(--qq-font-scale));
+  --text-sm: calc(0.875rem * var(--qq-font-scale));
+  --text-base: calc(1rem * var(--qq-font-scale));
+  --text-lg: calc(1.125rem * var(--qq-font-scale));
+  --text-xl: calc(1.25rem * var(--qq-font-scale));
+  --text-2xl: calc(1.5rem * var(--qq-font-scale));
+  --text-3xl: calc(1.875rem * var(--qq-font-scale));
   --qq-desk: #f5f6f8;
   --qq-win: #ffffff;
   --qq-bar: rgba(255, 255, 255, 0.88);
@@ -106,8 +114,8 @@
   }
   body {
     font-family: var(--font-sans);
-    font-size: 13px;
-    line-height: 1.4;
+    font-size: calc(13px * var(--qq-font-scale));
+    line-height: 1.45;
     color: var(--qq-fg);
     background: var(--qq-desk);
     -webkit-font-smoothing: antialiased;

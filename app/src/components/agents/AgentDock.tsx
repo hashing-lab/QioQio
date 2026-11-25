@@ -374,7 +374,7 @@ function DockTile({
               </span>
             )}
             {agent.isNew && (
-              <span className="absolute -top-1.5 -left-1.5 rounded-full bg-ok px-1 text-[9.5px] leading-[15px] font-bold text-white ring-2 ring-[var(--qq-win)]">
+              <span className="absolute -top-1.5 -left-1.5 rounded-full bg-ok px-1 text-[9.5px] leading-[1.45] font-bold text-white ring-2 ring-[var(--qq-win)]">
                 新
               </span>
             )}
@@ -402,7 +402,7 @@ function DockTile({
           </span>
           <span
             className={cn(
-              "mt-1 max-w-full truncate rounded-[5px] px-1.5 text-[10.5px] leading-[16px] font-medium",
+              "mt-1 max-w-full truncate rounded-[5px] px-1.5 text-[10.5px] leading-[1.45] font-medium",
               tag.tone === "plain" && "text-fg-3",
               tag.tone === "info" && "bg-accent-soft text-accent-fg",
               tag.tone === "neutral" && "bg-black/[0.05] text-fg-2 dark:bg-white/[0.08]",

@@ -36,6 +36,15 @@ export const SETTINGS_META: Record<string, SettingMetaEntry> = {
     restartRequired: false,
     tone: "ok",
   },
+  fontSize: {
+    key: "fontSize",
+    label: "文字字号",
+    defaultDisplay: "标准（118% · ~15px）",
+    consumer: "前端全局字号变量 --qq-font-scale（主窗口与菜单栏同步）",
+    effectTiming: "实时生效",
+    restartRequired: false,
+    tone: "ok",
+  },
   menubarIcon: {
     key: "menubarIcon",
     label: "菜单栏图标",

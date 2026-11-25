@@ -93,7 +93,7 @@ export function SearchInput({
         placeholder={placeholder}
         aria-label={ariaLabel ?? placeholder}
         className={cn(
-          "h-[30px] w-full rounded-lg border border-zinc-200/95 bg-white text-[12px] text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition-colors duration-150 outline-none placeholder:text-zinc-400 hover:border-zinc-300 focus:border-zinc-400 focus:ring-2 focus:ring-zinc-900/[0.06] dark:border-white/[0.09] dark:bg-[#101216] dark:text-zinc-100 dark:shadow-none dark:hover:border-white/[0.16] dark:focus:border-white/[0.22] dark:focus:ring-white/[0.08]",
+          "min-h-[30px] py-1 w-full rounded-lg border border-zinc-200/95 bg-white text-[12px] text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition-colors duration-150 outline-none placeholder:text-zinc-400 hover:border-zinc-300 focus:border-zinc-400 focus:ring-2 focus:ring-zinc-900/[0.06] dark:border-white/[0.09] dark:bg-[#101216] dark:text-zinc-100 dark:shadow-none dark:hover:border-white/[0.16] dark:focus:border-white/[0.22] dark:focus:ring-white/[0.08]",
           value ? "pr-7 pl-8" : "pr-2.5 pl-8",
         )}
       />
@@ -233,7 +233,7 @@ export function SegmentedControl<T extends string>({
               "inline-flex items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap transition-colors duration-150",
               disabled ? "cursor-not-allowed" : "cursor-pointer",
               fullWidth && "flex-1",
-              compact ? "h-[24px] px-2 text-[11px]" : "h-[26px] px-2.5 text-[12px]",
+              compact ? "min-h-[24px] py-0.5 px-2 text-[11px]" : "min-h-[26px] py-0.5 px-2.5 text-[12px]",
               active
                 ? "bg-white text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,0.06)] dark:bg-[#272B33] dark:text-zinc-100 dark:shadow-none"
                 : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200",

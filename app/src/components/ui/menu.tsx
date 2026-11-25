@@ -38,7 +38,7 @@ export type MenuEntry =
 export const popupCls =
   "min-w-[220px] origin-[var(--transform-origin)] rounded-xl border border-zinc-200/95 bg-white/98 p-1.5 text-[12.5px] text-fg shadow-[0_14px_36px_-10px_rgba(0,0,0,0.16),0_3px_10px_-3px_rgba(0,0,0,0.06)] outline-none backdrop-blur-md transition-[opacity,scale] duration-100 data-ending-style:opacity-0 data-starting-style:scale-[0.98] data-starting-style:opacity-0 dark:border-white/[0.11] dark:bg-[#181C23]/98 dark:shadow-[0_18px_46px_-10px_rgba(0,0,0,0.65)]";
 const itemCls =
-  "flex h-7 cursor-pointer items-center gap-2 rounded-lg pr-2.5 pl-2 text-[12px] text-zinc-700 transition-colors duration-120 outline-none select-none data-disabled:cursor-not-allowed data-disabled:opacity-40 data-highlighted:bg-zinc-100/95 data-highlighted:text-zinc-950 data-popup-open:bg-zinc-100/90 dark:text-zinc-300 dark:data-highlighted:bg-white/[0.07] dark:data-highlighted:text-white dark:data-popup-open:bg-white/[0.07]";
+  "flex min-h-7 py-1 cursor-pointer items-center gap-2 rounded-lg pr-2.5 pl-2 text-[12px] text-zinc-700 transition-colors duration-120 outline-none select-none data-disabled:cursor-not-allowed data-disabled:opacity-40 data-highlighted:bg-zinc-100/95 data-highlighted:text-zinc-950 data-popup-open:bg-zinc-100/90 dark:text-zinc-300 dark:data-highlighted:bg-white/[0.07] dark:data-highlighted:text-white dark:data-popup-open:bg-white/[0.07]";
 
 type Kit = typeof Menu | typeof ContextMenu;
 

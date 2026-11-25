@@ -3,6 +3,12 @@ import { AlertTriangle, ArrowRight, Download, Power, RefreshCw, RotateCcw } from
 import type { BabelTeleCompressionBackend, StorageStats } from "@/lib/api/schema";
 import { LEGACY_DEFAULT_SETTINGS } from "@/lib/api/adapters";
 import { SETTINGS_META, type SettingMetaEntry } from "@/core/settingsMeta";
+import {
+  FONT_SIZE_PRESETS,
+  getFontSizeOption,
+  resetFontSizePreset,
+  useFontSizePreset,
+} from "@/core/fontScale";
 import { useQio } from "@/store/useQio";
 import { refreshRequests } from "@/store/serverSync";
 import { api } from "@/lib/api/client";
@@ -75,6 +81,8 @@ export function Settings() {
   const [experimentalOpen, setExperimentalOpen] = React.useState(false);
   const [restartDirtyLabels, setRestartDirtyLabels] = React.useState<string[]>([]);
   const [restartingDaemon, setRestartingDaemon] = React.useState(false);
+  const [fontSizePreset, setFontSizePreset] = useFontSizePreset();
+  const activeFontOption = getFontSizeOption(fontSizePreset);
   const canRestartFromHost = hasTauriRuntime();
 
   const handleRestartDaemon = async () => {
@@ -130,6 +138,7 @@ export function Settings() {
       return;
     }
     s.updateSettings({ ...LEGACY_DEFAULT_SETTINGS });
+    resetFontSizePreset();
     setRestartDirtyLabels(["HTTPS MITM 解析", "保存请求正文", "开发模式（保留所有字段）", "网关参数"]);
     s.toast({
       tone: "ok",
@@ -142,6 +151,7 @@ export function Settings() {
     const data = {
       version: 2,
       exportedAt: new Date().toISOString(),
+      uiFontSize: fontSizePreset,
       settings: st,
       rules: s.rules,
       routingGroups: s.routingGroups,
@@ -238,7 +248,7 @@ export function Settings() {
                 { value: "hide", label: "保持后台运行" },
                 { value: "quit", label: "退出应用窗口" },
               ]}
-              className="w-[155px]"
+              className="min-w-[165px]"
             />
           </Item>
           <Item label="主题外观" meta={SETTINGS_META.appearance}>
@@ -250,6 +260,20 @@ export function Settings() {
                 { value: "light", label: "浅色" },
                 { value: "dark", label: "深色" },
               ]}
+            />
+          </Item>
+          <Item
+            label="文字字号"
+            meta={SETTINGS_META.fontSize}
+            desc={`全局按比例缩放所有文字（原基准 13px → 当前约 ${activeFontOption.bodyPx}px · ${activeFontOption.summary}）`}
+          >
+            <Segmented
+              value={fontSizePreset}
+              onChange={(v) => setFontSizePreset(v)}
+              options={FONT_SIZE_PRESETS.map((opt) => ({
+                value: opt.id,
+                label: opt.label,
+              }))}
             />
           </Item>
           <Item
@@ -331,7 +355,7 @@ export function Settings() {
                 { value: "7", label: "7 天" },
                 { value: "30", label: "30 天" },
               ]}
-              className="w-[95px]"
+              className="min-w-[105px]"
             />
           </Item>
           <Item label="日志磁盘空间上限" meta={SETTINGS_META.logStorageLimitMb} desc="默认 5 GB">
@@ -347,7 +371,7 @@ export function Settings() {
                 { value: "20480", label: "20 GB" },
                 { value: "51200", label: "50 GB" },
               ]}
-              className="w-[130px]"
+              className="min-w-[145px]"
             />
           </Item>
           <StorageQuotaItem
@@ -371,7 +395,7 @@ export function Settings() {
               disabled={offline}
               onChange={(v) => applySetting("timeout", { timeout: Number(v) })}
               options={["10", "30", "60", "120"].map((x) => ({ value: x, label: `${x} 秒` }))}
-              className="w-[95px]"
+              className="min-w-[105px]"
             />
           </Item>
           <Item
@@ -386,7 +410,7 @@ export function Settings() {
               options={Array.from(new Set([0, 1, 2, 3, 5, st.retries]))
                 .sort((a, b) => a - b)
                 .map((x) => ({ value: String(x), label: `${x} 次` }))}
-              className="w-[95px]"
+              className="min-w-[105px]"
             />
           </Item>
           <Item
@@ -401,7 +425,7 @@ export function Settings() {
               options={Array.from(new Set([4, 8, 16, 32, 64, st.concurrency]))
                 .sort((a, b) => a - b)
                 .map((x) => ({ value: String(x), label: `${x} 并发` }))}
-              className="w-[105px]"
+              className="min-w-[115px]"
             />
           </Item>
         </Group>
@@ -453,7 +477,7 @@ export function Settings() {
                   { value: "deterministic", label: "Deterministic（规则）" },
                   { value: "llm", label: "LLM（BT-Core）" },
                 ]}
-                className="w-[175px]"
+                className="min-w-[190px]"
               />
             </div>
           </div>

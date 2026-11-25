@@ -1,9 +1,10 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath, URL } from "node:url";
+import { scalePxFontSizesInCss } from "./src/core/fontScaleCss";
 
 // Tauri 前端：固定端口与 tauri.conf.json 的 devUrl 对齐
 const host = process.env.TAURI_DEV_HOST;
@@ -45,10 +46,23 @@ function readAppBuildMeta() {
   return { version, gitSha, buildId, expectedApiRevision: readExpectedApiRevision() };
 }
 
+function scalePxFontSizePlugin(): Plugin {
+  return {
+    name: "qioqio:scale-px-font-size",
+    enforce: "pre",
+    transform(code, id) {
+      if (id.includes("/.vite/") || !/\.css(?:\?.*)?$/.test(id)) return;
+      const next = scalePxFontSizesInCss(code);
+      if (next === code) return;
+      return { code: next, map: null };
+    },
+  };
+}
+
 const buildMeta = readAppBuildMeta();
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), scalePxFontSizePlugin()],
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   define: {
     __APP_VERSION__: JSON.stringify(buildMeta.version),

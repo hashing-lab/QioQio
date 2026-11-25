@@ -205,7 +205,7 @@ export function Sidebar({
         aria-current={active ? "page" : undefined}
         aria-label={n.label}
         className={cn(
-          "group relative flex h-8.5 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13px] font-medium outline-none",
+          "group relative flex min-h-8.5 py-1.5 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13px] font-medium outline-none",
           active
             ? "bg-raised text-fg shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:shadow-none"
             : "text-fg-2 hover:bg-hover hover:text-fg",
@@ -294,7 +294,7 @@ function DemoMenu() {
         >
           <FlaskConical className="size-[15px]" />
           <span className="flex-1 text-left">原型演示</span>
-          <span className="rounded border border-dashed border-fg-3/60 px-1 text-[9.5px] leading-[14px] text-fg-3">
+          <span className="rounded border border-dashed border-fg-3/60 px-1 text-[9.5px] leading-[1.4] text-fg-3">
             仅原型
           </span>
         </button>

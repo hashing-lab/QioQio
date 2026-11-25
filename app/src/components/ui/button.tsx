@@ -19,9 +19,9 @@ const variants: Record<Variant, string> = {
     "border border-[#3B6B9B]/20 bg-[#3B6B9B]/10 text-[#2E5882] hover:bg-[#3B6B9B]/16 dark:border-[#6AA2DC]/25 dark:bg-[#5282B4]/16 dark:text-[#7BB0E6] dark:hover:bg-[#5282B4]/24",
 };
 const sizes: Record<Size, string> = {
-  xs: "h-[26px] px-2 text-[11.5px] gap-1 rounded-[7px]",
-  sm: "h-[30px] px-2.5 text-[12px] gap-1.5 rounded-lg",
-  md: "h-8 px-3.5 text-[12.5px] gap-1.5 rounded-lg",
+  xs: "min-h-[26px] py-0.5 px-2 text-[11.5px] gap-1 rounded-[7px]",
+  sm: "min-h-[30px] py-0.5 px-2.5 text-[12px] gap-1.5 rounded-lg",
+  md: "min-h-8 py-0.5 px-3.5 text-[12.5px] gap-1.5 rounded-lg",
 };
 
 export type ButtonProps = React.ButtonHTMLAttributes<HTMLButtonElement> & {

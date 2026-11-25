@@ -433,7 +433,7 @@ export function NativeMenuBarApp() {
                         type="button"
                         disabled={restoring}
                         onClick={() => void handleEmergencyRestore()}
-                        className="inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-md bg-amber-600 px-2 text-[11px] font-medium text-white transition-colors hover:bg-amber-700 disabled:opacity-50 dark:bg-amber-500 dark:text-zinc-950 dark:hover:bg-amber-400"
+                        className="inline-flex min-h-[26px] py-0.5 cursor-pointer items-center gap-1 rounded-md bg-amber-600 px-2 text-[11px] font-medium text-white transition-colors hover:bg-amber-700 disabled:opacity-50 dark:bg-amber-500 dark:text-zinc-950 dark:hover:bg-amber-400"
                       >
                         <RotateCcw className={cn("size-3", restoring && "animate-spin")} />
                         <span>{restoring ? "恢复中..." : "紧急恢复代理"}</span>
@@ -446,7 +446,7 @@ export function NativeMenuBarApp() {
                           type="button"
                           disabled={reconnecting}
                           onClick={() => void handleReconnect()}
-                          className="inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-md bg-zinc-900 px-2 text-[11px] font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-50 dark:bg-white/[0.14] dark:hover:bg-white/[0.2]"
+                          className="inline-flex min-h-[26px] py-0.5 cursor-pointer items-center gap-1 rounded-md bg-zinc-900 px-2 text-[11px] font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-50 dark:bg-white/[0.14] dark:hover:bg-white/[0.2]"
                         >
                           <RefreshCw className={cn("size-3", reconnecting && "animate-spin")} />
                           <span>重新连接</span>
@@ -456,7 +456,7 @@ export function NativeMenuBarApp() {
                             type="button"
                             disabled={reconnecting}
                             onClick={() => void handleRestartDaemon()}
-                            className="inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-md bg-white/85 px-2 text-[11px] font-medium text-zinc-800 transition-colors hover:bg-white disabled:opacity-50 dark:bg-white/[0.08] dark:text-zinc-100 dark:hover:bg-white/[0.14]"
+                            className="inline-flex min-h-[26px] py-0.5 cursor-pointer items-center gap-1 rounded-md bg-white/85 px-2 text-[11px] font-medium text-zinc-800 transition-colors hover:bg-white disabled:opacity-50 dark:bg-white/[0.08] dark:text-zinc-100 dark:hover:bg-white/[0.14]"
                           >
                             <span>重启 Daemon</span>
                           </button>
@@ -470,7 +470,7 @@ export function NativeMenuBarApp() {
                           runChecks();
                           void showMainWindowFromHost("diagnostics");
                         }}
-                        className="inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-md bg-white/85 px-2 text-[11px] font-medium text-zinc-800 transition-colors hover:bg-white disabled:opacity-50 dark:bg-white/[0.08] dark:text-zinc-100 dark:hover:bg-white/[0.14]"
+                        className="inline-flex min-h-[26px] py-0.5 cursor-pointer items-center gap-1 rounded-md bg-white/85 px-2 text-[11px] font-medium text-zinc-800 transition-colors hover:bg-white disabled:opacity-50 dark:bg-white/[0.08] dark:text-zinc-100 dark:hover:bg-white/[0.14]"
                       >
                         <Stethoscope className="size-3" />
                         <span>检测网络</span>
@@ -541,7 +541,7 @@ export function NativeMenuBarApp() {
             <button
               type="button"
               onClick={() => void showMainWindowFromHost("home")}
-              className="flex h-8 w-full cursor-pointer items-center justify-between rounded-lg px-2 text-[12.5px] text-zinc-800 transition-colors hover:bg-zinc-900/[0.06] dark:text-zinc-100 dark:hover:bg-white/[0.08]"
+              className="flex min-h-8 py-1 w-full cursor-pointer items-center justify-between rounded-lg px-2 text-[12.5px] text-zinc-800 transition-colors hover:bg-zinc-900/[0.06] dark:text-zinc-100 dark:hover:bg-white/[0.08]"
             >
               <span className="flex items-center gap-2">
                 <ExternalLink className="size-3.5 text-zinc-500 dark:text-zinc-400" />
@@ -552,7 +552,7 @@ export function NativeMenuBarApp() {
             <button
               type="button"
               onClick={() => void showMainWindowFromHost("settings")}
-              className="flex h-8 w-full cursor-pointer items-center justify-between rounded-lg px-2 text-[12.5px] text-zinc-800 transition-colors hover:bg-zinc-900/[0.06] dark:text-zinc-100 dark:hover:bg-white/[0.08]"
+              className="flex min-h-8 py-1 w-full cursor-pointer items-center justify-between rounded-lg px-2 text-[12.5px] text-zinc-800 transition-colors hover:bg-zinc-900/[0.06] dark:text-zinc-100 dark:hover:bg-white/[0.08]"
             >
               <span className="flex items-center gap-2">
                 <Settings className="size-3.5 text-zinc-500 dark:text-zinc-400" />
@@ -566,7 +566,7 @@ export function NativeMenuBarApp() {
             <button
               type="button"
               onClick={() => void quitAppFromHost()}
-              className="flex h-8 w-full cursor-pointer items-center justify-between rounded-lg px-2 text-[12.5px] text-zinc-700 transition-colors hover:bg-red-500/10 hover:text-red-600 dark:text-zinc-200 dark:hover:text-red-400"
+              className="flex min-h-8 py-1 w-full cursor-pointer items-center justify-between rounded-lg px-2 text-[12.5px] text-zinc-700 transition-colors hover:bg-red-500/10 hover:text-red-600 dark:text-zinc-200 dark:hover:text-red-400"
             >
               <span className="flex items-center gap-2">
                 <LogOut className="size-3.5 opacity-75" />
