@@ -434,7 +434,48 @@ impl PolicyPlane {
         let frozen = evaluator.freeze(now_unix());
         let input = EvaluateInput::connect(effective_app, host, port, endpoint_rule, ingress_mode)
             .with_frozen(&frozen);
-        evaluator.evaluate(&input)
+        let mut decision = evaluator.evaluate(&input);
+        if mode == GlobalTrafficMode::NormalRouting
+            && self.https_inspection()
+            && decision.reason == "unknown_endpoint"
+            && let Some((resolved, true)) = &web_resolved
+        {
+            let legacy_policy = snap
+                .bypass
+                .application_policy(resolved)
+                .as_str()
+                .to_string();
+            let web_adapter = snap
+                .web_targets
+                .iter()
+                .find(|t| {
+                    host_matches_domain(&resolved.web_domain, &t.canonical_host)
+                        || t.domains
+                            .iter()
+                            .any(|d| host_matches_domain(&resolved.web_domain, d))
+                })
+                .and_then(|t| t.site_adapter_id.clone());
+            decision.trace.push(TraceStep {
+                rule_id: "web-agent-mitm-authorized".to_string(),
+                name: "Web Agent MITM authorized".to_string(),
+                matched: true,
+                note: "mitm_authorized=true enables TLS MITM for registered Web Agent".to_string(),
+            });
+            return PolicyDecision {
+                decision: "keep".to_string(),
+                strategy: Strategy::Keep,
+                reason: "web_agent_mitm_authorized".to_string(),
+                phase: PolicyPhase::PreTls,
+                adapter: web_adapter.or(decision.adapter),
+                app_policy_legacy: legacy_policy,
+                detail: format!(
+                    "Authorized Web Agent '{}' enabled for TLS MITM inspection",
+                    resolved.stable_key()
+                ),
+                ..decision
+            };
+        }
+        decision
     }
 
     /// request 阶段决策（HTTP 路径或 MITM TLS 终止后）。
@@ -465,16 +506,52 @@ impl PolicyPlane {
         original_model: &str,
         ingress_mode: IngressMode,
     ) -> PolicyDecision {
+        let web_resolved = self.resolve_web_identity(app, host, None, None, None);
+        let effective_app = web_resolved
+            .as_ref()
+            .map(|(resolved, _)| resolved)
+            .unwrap_or(app);
         let snap = self.snapshot();
         let mode = self.traffic_mode();
         let endpoint_match = snap
             .endpoints
             .match_request(host, port, method, path, websocket);
+        if mode != GlobalTrafficMode::FullBypass
+            && let Some((resolved, false)) = &web_resolved
+            && endpoint_match.is_some()
+        {
+            let legacy_policy = snap
+                .bypass
+                .application_policy(resolved)
+                .as_str()
+                .to_string();
+            return PolicyDecision {
+                decision: "passthrough".to_string(),
+                strategy: Strategy::Passthrough,
+                reason: "web_agent_mitm_not_authorized".to_string(),
+                phase: PolicyPhase::Request,
+                endpoint_id: endpoint_match.as_ref().map(|m| m.endpoint_id.clone()),
+                adapter: endpoint_match.as_ref().map(|m| m.adapter.clone()),
+                app_policy_legacy: legacy_policy,
+                detail: format!(
+                    "Web Agent '{}' lacks MITM authorization; passthrough request",
+                    resolved.stable_key()
+                ),
+                trace: vec![TraceStep {
+                    rule_id: "web-agent-mitm-guard".to_string(),
+                    name: "Web Agent MITM guard".to_string(),
+                    matched: true,
+                    note: "mitm_authorized=false prevents gateway inspection/enhancement"
+                        .to_string(),
+                }],
+                ..PolicyDecision::empty(PolicyPhase::Request)
+            };
+        }
         let evaluator = PolicyEvaluator::new(&snap.bypass, &snap.rules, snap.providers.as_deref())
             .with_traffic_mode(mode);
         let frozen = evaluator.freeze(now_unix());
         let input = EvaluateInput::request(
-            app,
+            effective_app,
             host,
             port,
             endpoint_match.as_ref(),
@@ -484,7 +561,48 @@ impl PolicyPlane {
             ingress_mode,
         )
         .with_frozen(&frozen);
-        evaluator.evaluate(&input)
+        let mut decision = evaluator.evaluate(&input);
+        if mode == GlobalTrafficMode::NormalRouting
+            && decision.reason == "unknown_endpoint"
+            && let Some((resolved, true)) = &web_resolved
+            && crate::site_adapter::supports_protocol_enhancement(host, path)
+        {
+            let legacy_policy = snap
+                .bypass
+                .application_policy(resolved)
+                .as_str()
+                .to_string();
+            let web_adapter = snap
+                .web_targets
+                .iter()
+                .find(|t| {
+                    host_matches_domain(&resolved.web_domain, &t.canonical_host)
+                        || t.domains
+                            .iter()
+                            .any(|d| host_matches_domain(&resolved.web_domain, d))
+                })
+                .and_then(|t| t.site_adapter_id.clone());
+            decision.trace.push(TraceStep {
+                rule_id: "web-agent-mitm-authorized".to_string(),
+                name: "Web Agent capability route".to_string(),
+                matched: true,
+                note: "authorized web target with protocol-enhanced SiteAdapter".to_string(),
+            });
+            return PolicyDecision {
+                decision: "keep".to_string(),
+                strategy: Strategy::Keep,
+                reason: "web_agent_mitm_authorized".to_string(),
+                phase: PolicyPhase::Request,
+                adapter: web_adapter.or(decision.adapter),
+                app_policy_legacy: legacy_policy,
+                detail: format!(
+                    "Authorized Web Agent '{}' routed for compatible gateway capability loop",
+                    resolved.stable_key()
+                ),
+                ..decision
+            };
+        }
+        decision
     }
 }
 
@@ -860,5 +978,64 @@ mod tests {
                 .resolve_web_identity(&cli, "api.anthropic.com", None, None, None)
                 .is_none()
         );
+
+        // Authorized registered Web Agent without built-in endpoint (DeepSeek Web) gets MITM & capability keep route,
+        // while non-chat static settings remain passthrough and GlobalBypass/FullBypass strictly override!
+        let mut ds_targets = plane.snapshot().web_targets.as_ref().clone();
+        ds_targets.push(RegisteredWebTarget {
+            canonical_host: "chat.deepseek.com".into(),
+            name: "DeepSeek Web".into(),
+            domains: vec!["chat.deepseek.com".into()],
+            mitm_authorized: true,
+            site_adapter_id: Some("deepseek_web".into()),
+        });
+        plane.update_web_targets(ds_targets);
+
+        let ds_pre =
+            plane.pre_tls_decision(&chrome, "chat.deepseek.com", 443, IngressMode::SystemProxy);
+        assert_eq!(ds_pre.decision, "keep");
+        assert!(ds_pre.to_gateway());
+        assert_eq!(ds_pre.reason, "web_agent_mitm_authorized");
+
+        let ds_chat = plane.request_decision_with_model(
+            &chrome,
+            "chat.deepseek.com",
+            443,
+            "POST",
+            "/api/v0/chat/completion",
+            false,
+            "",
+            IngressMode::SystemProxy,
+        );
+        assert_eq!(ds_chat.decision, "keep");
+        assert!(ds_chat.to_gateway());
+        assert_eq!(ds_chat.reason, "web_agent_mitm_authorized");
+
+        let ds_static = plane.request_decision_with_model(
+            &chrome,
+            "chat.deepseek.com",
+            443,
+            "GET",
+            "/api/v0/client/settings",
+            false,
+            "",
+            IngressMode::SystemProxy,
+        );
+        assert_eq!(ds_static.decision, "passthrough");
+        assert!(!ds_static.to_gateway());
+
+        // Registered WITHOUT MITM authorization stays strictly passthrough even on known endpoints
+        let req_unauth = plane.request_decision_with_model(
+            &chrome,
+            "api.openai.com",
+            443,
+            "POST",
+            "/v1/chat/completions",
+            false,
+            "gpt-4o",
+            IngressMode::SystemProxy,
+        );
+        assert_eq!(req_unauth.decision, "passthrough");
+        assert_eq!(req_unauth.reason, "web_agent_mitm_not_authorized");
     }
 }

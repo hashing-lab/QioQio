@@ -781,6 +781,7 @@ pub fn validate_plugin_manifest(
             "read_routing_config" => {
                 caps.contains("routing_strategy") || caps.contains("gateway_middleware")
             }
+            "execute_plugin_tool" => caps.contains("executable_tool"),
             _ => false,
         };
         if !cap_ok {

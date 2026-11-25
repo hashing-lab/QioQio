@@ -119,11 +119,25 @@ struct BusState {
     ring: VecDeque<StoredEvent>,
 }
 
+/// 非 UI 后台事件订阅守卫（如 `GET /api/mcp` SSE）：接收事件但不计入“在线审批 UI”数量。
+pub struct BackgroundEventSubscription {
+    pub rx: broadcast::Receiver<StoredEvent>,
+    counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for BackgroundEventSubscription {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// 事件总线（ring + broadcast）。
 pub struct EventBus {
     capacity: usize,
     state: Mutex<BusState>,
     tx: broadcast::Sender<StoredEvent>,
+    background_subscribers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Default for EventBus {
@@ -144,6 +158,7 @@ impl EventBus {
                 ring: VecDeque::with_capacity(capacity),
             }),
             tx,
+            background_subscribers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -186,10 +201,30 @@ impl EventBus {
         stored
     }
 
-    /// 订阅实时流（接收订阅之后的事件）。
+    /// 订阅实时流（接收订阅之后的事件；用于桌面审批端 `/api/events`）。
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<StoredEvent> {
         self.tx.subscribe()
+    }
+
+    /// 订阅后台事件流（如 `GET /api/mcp` SSE）：不计入 `subscriber_count()`，避免 headless 客户端被误判为桌面审批 UI 在线。
+    #[must_use]
+    pub fn subscribe_background(&self) -> BackgroundEventSubscription {
+        self.background_subscribers
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        BackgroundEventSubscription {
+            rx: self.tx.subscribe(),
+            counter: std::sync::Arc::clone(&self.background_subscribers),
+        }
+    }
+
+    /// 当前活跃交互式实时事件订阅者数量（用于判断桌面审批端是否在线）。
+    #[must_use]
+    pub fn subscriber_count(&self) -> usize {
+        let bg = self
+            .background_subscribers
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.tx.receiver_count().saturating_sub(bg)
     }
 
     /// 回放 `seq > last_seq` 的事件（ring 窗口内）。

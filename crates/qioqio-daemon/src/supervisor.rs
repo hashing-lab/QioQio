@@ -449,6 +449,9 @@ impl StartedRuntime {
         // 汇流到同一路径），再停监听。restore 失败绝不阻塞退出——journal
         // 留非终态给启动期恢复（t-takeover-restore）。
         shutdown_restore(&runtime).await;
+        let _ = runtime
+            .tool_runtime
+            .cancel_all_active("daemon shutting down");
         runtime.mcp_client.disconnect_all().await;
         runtime.launch.shutdown_all();
         runtime.stop_listeners();
@@ -942,6 +945,7 @@ impl DaemonRuntime {
         }
         self.logger
             .info("shutdown_requested", serde_json::json!({}));
+        let _ = self.tool_runtime.cancel_all_active("daemon shutting down");
         let _ = self.shutdown_tx.send(true);
     }
 
@@ -1168,6 +1172,73 @@ impl DaemonRuntime {
         let outcome = self.scan_capabilities_checked();
         self.capability_sync.on_capability_outcome(&outcome).await;
         outcome
+    }
+
+    #[must_use]
+    pub fn compute_capability_sources_fingerprint(&self) -> u64 {
+        let override_home = std::env::var("QIOQIO_CAPABILITIES_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from);
+        let home_dir = override_home.or_else(|| {
+            if self.ephemeral {
+                None
+            } else {
+                std::env::var("HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(std::path::PathBuf::from)
+            }
+        });
+        compute_dirs_fingerprint(&self.paths.skills_dir(), home_dir.as_deref())
+    }
+
+    pub async fn poll_capability_watch_once(&self, last_fp: &mut Option<u64>) -> bool {
+        let skills_dir = self.paths.skills_dir();
+        let override_home = std::env::var("QIOQIO_CAPABILITIES_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from);
+        let home_dir = override_home.or_else(|| {
+            if self.ephemeral {
+                None
+            } else {
+                std::env::var("HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(std::path::PathBuf::from)
+            }
+        });
+        let Ok(fp) = tokio::task::spawn_blocking(move || {
+            compute_dirs_fingerprint(&skills_dir, home_dir.as_deref())
+        })
+        .await
+        else {
+            return false;
+        };
+        match *last_fp {
+            None => {
+                *last_fp = Some(fp);
+                false
+            }
+            Some(prev) if prev == fp => false,
+            Some(_) => {
+                *last_fp = Some(fp);
+                let outcome = self.scan_and_sync_capabilities().await;
+                self.bus.publish(
+                    "capabilities.updated",
+                    qioqio_contract::RuntimeEventSource::Control,
+                    qioqio_contract::RuntimeEventScope::System,
+                    serde_json::json!({
+                        "action": "background_watch",
+                        "lastScannedAt": outcome.snapshot.last_scanned_at,
+                        "capabilityRevision": outcome.snapshot.capability_revision,
+                        "catalogChanged": outcome.catalog_changed,
+                    }),
+                );
+                true
+            }
+        }
     }
 
     /// 返回可用的 System Proxy 后端（若为生产 macOS 路径且内嵌 `scproxy` 尚未编译，则按需编译缓存）。
@@ -1803,6 +1874,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         Arc::clone(&tool_runtime),
         Arc::clone(&capability_sync),
         Arc::clone(&agents),
+        Arc::clone(&stores.plane),
     );
     let launch = Arc::new(crate::launch::LaunchManager::new());
 
@@ -1970,12 +2042,24 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
 
     // 启动期 journal 恢复（t-takeover-restore ④；NET-3）：崩溃 / launchd
     // restart 留下的未终态 journal 在 ready 前收账，绝不带病运行。位置在
-    // Control bind（746）之后、ready/对外可观测之前——恢复诊断进 runtime
+    // Control bind 之后、ready/对外可观测之前——恢复诊断进 runtime
     // 的事件与诊断 store，Control accept loop 到 run_until_shutdown 才启动，
     // 任何请求都不可能观察到恢复前的状态。
-    runtime.scan_local_agents();
-    let _ = runtime.scan_capabilities();
     startup_recover(&runtime, system_proxy_backend.clone()).await;
+    let scan_runtime = Arc::clone(&runtime);
+    let scan_task = tokio::task::spawn_blocking(move || {
+        scan_runtime.scan_local_agents();
+        let _ = scan_runtime.scan_capabilities();
+    });
+    if tokio::time::timeout(Duration::from_secs(3), scan_task)
+        .await
+        .is_err()
+    {
+        runtime.logger.warn(
+            "startup_scan_deferred",
+            serde_json::json!({ "timeout_ms": 3000 }),
+        );
+    }
 
     if options.takeover {
         if let Some(backend) = system_proxy_backend {
@@ -2185,6 +2269,8 @@ pub async fn run_supervision(runtime: Arc<DaemonRuntime>) {
     let mut budget = RestartBudget::new(runtime.supervision.clone());
     let mut shutdown_rx = runtime.shutdown_tx.subscribe();
     let mut last_maintenance = Instant::now();
+    let mut last_cap_watch = Instant::now();
+    let mut cap_watch_fp: Option<u64> = Some(runtime.compute_capability_sources_fingerprint());
     loop {
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
@@ -2198,6 +2284,10 @@ pub async fn run_supervision(runtime: Arc<DaemonRuntime>) {
         if last_maintenance.elapsed() >= Duration::from_secs(600) {
             last_maintenance = Instant::now();
             let _ = runtime.requests.expire_old();
+        }
+        if last_cap_watch.elapsed() >= Duration::from_secs(10) {
+            last_cap_watch = Instant::now();
+            let _ = runtime.poll_capability_watch_once(&mut cap_watch_fp).await;
         }
         renew_takeover_heartbeat(&runtime).await;
         let ports = runtime.resolved_ports_snapshot();
@@ -2488,6 +2578,184 @@ async fn restart_gateway(runtime: &Arc<DaemonRuntime>) {
                 serde_json::json!({"component": "mitm", "error": err.to_string()}),
             );
         }
+    }
+}
+
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+}
+
+fn hash_path_metadata(
+    hash: &mut u64,
+    path: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
+    depth: usize,
+    remaining: &mut usize,
+) {
+    if *remaining == 0 {
+        return;
+    }
+    *remaining -= 1;
+
+    fnv1a_update(hash, path.to_string_lossy().as_bytes());
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        fnv1a_update(hash, &[0]);
+        return;
+    };
+
+    let ft = meta.file_type();
+    let kind_byte = if ft.is_dir() {
+        1u8
+    } else if ft.is_symlink() {
+        2u8
+    } else if ft.is_file() {
+        3u8
+    } else {
+        4u8
+    };
+    fnv1a_update(hash, &[kind_byte]);
+    fnv1a_update(hash, &meta.len().to_le_bytes());
+
+    if let Ok(modified) = meta.modified()
+        && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+    {
+        fnv1a_update(hash, &dur.as_secs().to_le_bytes());
+        fnv1a_update(hash, &dur.subsec_nanos().to_le_bytes());
+    }
+
+    if ft.is_symlink() {
+        if crate::capabilities::is_symlink_to_macos_tcc_folder(path, home_dir) {
+            if let Ok(target) = std::fs::read_link(path) {
+                fnv1a_update(hash, target.to_string_lossy().as_bytes());
+            }
+            return;
+        }
+        if let Ok(target_meta) = std::fs::metadata(path) {
+            fnv1a_update(hash, &target_meta.len().to_le_bytes());
+            if let Ok(modified) = target_meta.modified()
+                && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                fnv1a_update(hash, &dur.as_secs().to_le_bytes());
+                fnv1a_update(hash, &dur.subsec_nanos().to_le_bytes());
+            }
+        }
+        return;
+    }
+
+    if ft.is_dir() && depth > 0 {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        let mut names: Vec<std::ffi::OsString> = entries
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        names.sort();
+        for name in names {
+            if *remaining == 0 {
+                break;
+            }
+            hash_path_metadata(hash, &path.join(name), home_dir, depth - 1, remaining);
+        }
+    }
+}
+
+fn compute_dirs_fingerprint(
+    skills_dir: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
+) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut remaining = 512usize;
+    hash_path_metadata(&mut hash, skills_dir, home_dir, 2, &mut remaining);
+
+    if let Some(home) = home_dir {
+        let extra_roots = [
+            (home.join(".claude").join("skills"), 2usize),
+            (home.join(".claude").join("commands"), 2),
+            (home.join(".claude").join("plugins"), 2),
+            (home.join(".claude").join("settings.json"), 0),
+            (home.join(".claude.json"), 0),
+            (home.join(".codex").join("skills"), 2),
+            (home.join(".codex").join("config.toml"), 0),
+            (home.join(".agents").join("skills"), 2),
+            (home.join(".pi").join("agent").join("skills"), 2),
+            (home.join(".pi").join("skills"), 2),
+            (home.join(".cursor").join("mcp.json"), 0),
+        ];
+        for (root, depth) in extra_roots {
+            let mut root_budget = 512usize;
+            hash_path_metadata(&mut hash, &root, home_dir, depth, &mut root_budget);
+        }
+    }
+    hash
+}
+
+#[cfg(test)]
+mod capability_watch_tests {
+    use super::compute_dirs_fingerprint;
+
+    #[test]
+    fn fingerprint_detects_skill_creation_edit_and_deletion() {
+        let tmp = std::env::temp_dir().join(format!("qioqio-sup-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let skills_dir = tmp.join("skills");
+        let home_dir = tmp.join("home");
+        std::fs::create_dir_all(&skills_dir).expect("mkdir skills");
+        std::fs::create_dir_all(&home_dir).expect("mkdir home");
+
+        let fp0 = compute_dirs_fingerprint(&skills_dir, Some(&home_dir));
+        let fp0_repeat = compute_dirs_fingerprint(&skills_dir, Some(&home_dir));
+        assert_eq!(fp0, fp0_repeat, "fingerprint should be deterministic");
+
+        let ext_skill_dir = home_dir.join(".claude").join("skills").join("demo");
+        std::fs::create_dir_all(&ext_skill_dir).expect("mkdir ext skill");
+        let skill_md = ext_skill_dir.join("SKILL.md");
+        std::fs::write(&skill_md, "# Demo v1\n").expect("write v1");
+
+        let fp1 = compute_dirs_fingerprint(&skills_dir, Some(&home_dir));
+        assert_ne!(
+            fp1, fp0,
+            "creating external SKILL.md must change fingerprint"
+        );
+
+        std::fs::write(&skill_md, "# Demo v2 longer content\n").expect("write v2");
+        let fp2 = compute_dirs_fingerprint(&skills_dir, Some(&home_dir));
+        assert_ne!(fp2, fp1, "modifying SKILL.md must change fingerprint");
+
+        std::fs::remove_dir_all(home_dir.join(".claude")).expect("remove ext skill");
+        let fp3 = compute_dirs_fingerprint(&skills_dir, Some(&home_dir));
+        assert_ne!(fp3, fp2, "deleting SKILL.md must change fingerprint");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fingerprint_handles_downloads_symlink_without_target_stat() {
+        let tmp = std::env::temp_dir().join(format!("qioqio-sup-tcc-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let skills_dir = tmp.join("skills");
+        let home_dir = tmp.join("home");
+        let claude_skills = home_dir.join(".claude").join("skills");
+        let dl_target = home_dir.join("Downloads").join("external-skill");
+        std::fs::create_dir_all(&skills_dir).expect("mkdir skills");
+        std::fs::create_dir_all(&claude_skills).expect("mkdir claude skills");
+        std::fs::create_dir_all(&dl_target).expect("mkdir dl target");
+        std::fs::write(dl_target.join("SKILL.md"), "# Downloads Skill\n").expect("write skill");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dl_target, claude_skills.join("dl-link"))
+            .expect("create symlink");
+
+        let fp1 = compute_dirs_fingerprint(&skills_dir, Some(&home_dir));
+        let fp2 = compute_dirs_fingerprint(&skills_dir, Some(&home_dir));
+        assert_eq!(fp1, fp2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

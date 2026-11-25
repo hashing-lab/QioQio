@@ -9,7 +9,24 @@ import type {
   DiscoveredSkillRecord,
   DiscoveredToolRecord,
   DuplicateGroup,
+  PolicyDecisionMode,
 } from "./types";
+
+const BUILTIN_DISCOVERY_TOOL_NAMES = new Set([
+  "qioqio.capabilities.list",
+  "qioqio.skills.search",
+  "qioqio.skills.describe",
+  "qioqio.skills.load",
+  "qioqio.tools.search",
+  "qioqio.tools.schema",
+]);
+
+function normalizePolicyMode(raw?: string): PolicyDecisionMode {
+  const clean = (raw ?? "").trim().toLowerCase();
+  if (clean === "allow") return "allow";
+  if (clean === "deny") return "deny";
+  return "ask";
+}
 
 export function stageLabel(stage?: CapabilityStage | string): string {
   switch (stage) {
@@ -96,28 +113,73 @@ export function emptyCapabilitySnapshot(): CapabilitySnapshot {
 export function effectiveMcpState(
   server: DiscoveredMcpRecord,
   governance: CapabilityGovernanceState,
-): { enabled: boolean; reason?: string } {
+): {
+  enabled: boolean;
+  policyMode: PolicyDecisionMode;
+  requiresApproval: boolean;
+  reason?: string;
+} {
   if (!governance.policies.global.mcpEnabled) {
-    return { enabled: false, reason: "全局 MCP 策略已禁用" };
+    return {
+      enabled: false,
+      policyMode: "deny",
+      requiresApproval: false,
+      reason: "全局 MCP 策略已禁用",
+    };
   }
   if (!governance.policies.global.externalDiscoveryEnabled && server.source !== "qioqio") {
-    return { enabled: false, reason: "已关闭外部 Agent MCP 复用" };
+    return {
+      enabled: false,
+      policyMode: "deny",
+      requiresApproval: false,
+      reason: "已关闭外部 Agent MCP 复用",
+    };
   }
   const serverPolicy = governance.policies.mcpServers.find((p) => p.serverId === server.id);
   if (serverPolicy?.mode === "deny") {
-    return { enabled: false, reason: "MCP Server 策略设为 Deny" };
+    return {
+      enabled: false,
+      policyMode: "deny",
+      requiresApproval: false,
+      reason: "MCP Server 策略设为 Deny",
+    };
   }
   const explicit = governance.mcpServerEnabled[server.id];
   if (explicit === false) {
-    return { enabled: false, reason: "Server 级开关已禁用" };
+    return {
+      enabled: false,
+      policyMode: "deny",
+      requiresApproval: false,
+      reason: "Server 级开关已禁用",
+    };
   }
   if (governance.policies.global.defaultMcpPolicy === "deny" && !serverPolicy?.mode && explicit !== true) {
-    return { enabled: false, reason: "全局默认 MCP 策略为 Deny" };
+    return {
+      enabled: false,
+      policyMode: "deny",
+      requiresApproval: false,
+      reason: "全局默认 MCP 策略为 Deny",
+    };
   }
   if (explicit === undefined && !server.configEnabled) {
-    return { enabled: false, reason: "原始配置已禁用" };
+    return {
+      enabled: false,
+      policyMode: "deny",
+      requiresApproval: false,
+      reason: "原始配置已禁用",
+    };
   }
-  return { enabled: true };
+  const policyMode: PolicyDecisionMode = serverPolicy?.mode
+    ? normalizePolicyMode(serverPolicy.mode)
+    : explicit === true
+      ? "allow"
+      : normalizePolicyMode(governance.policies.global.defaultMcpPolicy);
+  return {
+    enabled: true,
+    policyMode,
+    requiresApproval: policyMode === "ask",
+    ...(policyMode === "ask" ? { reason: "需审批确认 (Ask)" } : {}),
+  };
 }
 
 export function effectiveToolState(
@@ -125,49 +187,125 @@ export function effectiveToolState(
   mcpServers: DiscoveredMcpRecord[],
   plugins: PluginRecord[],
   governance: CapabilityGovernanceState,
-): { enabled: boolean; reason?: string } {
+): {
+  enabled: boolean;
+  policyMode: PolicyDecisionMode;
+  requiresApproval: boolean;
+  unconditionallyEnabled: boolean;
+  reason?: string;
+} {
   if (!governance.policies.global.toolsEnabled) {
-    return { enabled: false, reason: "全局 Tools 策略已禁用" };
+    return {
+      enabled: false,
+      policyMode: "deny",
+      requiresApproval: false,
+      unconditionallyEnabled: false,
+      reason: "全局 Tools 策略已禁用",
+    };
   }
   if (!governance.policies.global.externalDiscoveryEnabled && tool.source !== "qioqio") {
-    return { enabled: false, reason: "已关闭外部 Agent 能力复用" };
+    return {
+      enabled: false,
+      policyMode: "deny",
+      requiresApproval: false,
+      unconditionallyEnabled: false,
+      reason: "已关闭外部 Agent 能力复用",
+    };
   }
   if (tool.parentPluginId) {
     const plugin = plugins.find((p) => p.manifest.pluginId === tool.parentPluginId);
     if (plugin && plugin.state !== "enabled") {
-      return { enabled: false, reason: `所属插件「${plugin.manifest.name}」未启用` };
+      return {
+        enabled: false,
+        policyMode: "deny",
+        requiresApproval: false,
+        unconditionallyEnabled: false,
+        reason: `所属插件「${plugin.manifest.name}」未启用`,
+      };
     }
   }
-  let hasExplicitMcpToolPol = false;
+  let explicitMcpToolMode: PolicyDecisionMode | undefined;
+  let mcpServerRequiresApproval = false;
   if (tool.parentMcpId) {
     const server = mcpServers.find((s) => s.id === tool.parentMcpId);
     if (server) {
       const srvState = effectiveMcpState(server, governance);
       if (!srvState.enabled) {
-        return { enabled: false, reason: `${server.name}: ${srvState.reason}` };
+        return {
+          enabled: false,
+          policyMode: "deny",
+          requiresApproval: false,
+          unconditionallyEnabled: false,
+          reason: `${server.name}: ${srvState.reason}`,
+        };
+      }
+      if (srvState.requiresApproval) {
+        mcpServerRequiresApproval = true;
       }
     }
     const mcpToolPol = governance.policies.mcpTools.find((p) => p.toolId === tool.id);
-    if (mcpToolPol) hasExplicitMcpToolPol = true;
-    if (mcpToolPol?.mode === "deny") {
-      return { enabled: false, reason: "单个 MCP Tool 策略设为 Deny" };
+    if (mcpToolPol) explicitMcpToolMode = normalizePolicyMode(mcpToolPol.mode);
+    if (explicitMcpToolMode === "deny") {
+      return {
+        enabled: false,
+        policyMode: "deny",
+        requiresApproval: false,
+        unconditionallyEnabled: false,
+        reason: "单个 MCP Tool 策略设为 Deny",
+      };
     }
     if (governance.mcpToolEnabled[tool.id] === false) {
-      return { enabled: false, reason: "MCP Tool 级开关已禁用" };
+      return {
+        enabled: false,
+        policyMode: "deny",
+        requiresApproval: false,
+        unconditionallyEnabled: false,
+        reason: "MCP Tool 级开关已禁用",
+      };
     }
   }
   if (governance.toolEnabled[tool.id] === false) {
-    return { enabled: false, reason: "工具已手动禁用" };
+    return {
+      enabled: false,
+      policyMode: "deny",
+      requiresApproval: false,
+      unconditionallyEnabled: false,
+      reason: "工具已手动禁用",
+    };
   }
-  if (
-    governance.policies.global.defaultToolPolicy === "deny" &&
-    !hasExplicitMcpToolPol &&
-    governance.toolEnabled[tool.id] !== true &&
-    governance.mcpToolEnabled[tool.id] !== true
-  ) {
-    return { enabled: false, reason: "全局默认 Tool 策略为 Deny" };
+  const explicitAllow =
+    governance.toolEnabled[tool.id] === true ||
+    governance.mcpToolEnabled[tool.id] === true ||
+    explicitMcpToolMode === "allow";
+  if (governance.policies.global.defaultToolPolicy === "deny" && !explicitAllow) {
+    return {
+      enabled: false,
+      policyMode: "deny",
+      requiresApproval: false,
+      unconditionallyEnabled: false,
+      reason: "全局默认 Tool 策略为 Deny",
+    };
   }
-  return { enabled: true };
+  let policyMode: PolicyDecisionMode;
+  if (explicitMcpToolMode === "ask" || (mcpServerRequiresApproval && explicitMcpToolMode !== "allow")) {
+    policyMode = "ask";
+  } else if (explicitAllow) {
+    policyMode = "allow";
+  } else if (BUILTIN_DISCOVERY_TOOL_NAMES.has(tool.name)) {
+    policyMode = "allow";
+  } else if (tool.effectivePolicy) {
+    policyMode = normalizePolicyMode(tool.effectivePolicy);
+  } else {
+    policyMode = normalizePolicyMode(governance.policies.global.defaultToolPolicy);
+  }
+  const requiresApproval = policyMode === "ask";
+  return {
+    enabled: true,
+    policyMode,
+    requiresApproval,
+    unconditionallyEnabled: !requiresApproval,
+    ...(requiresApproval ? { reason: "执行前需用户审批确认 (Ask)" } : {}),
+  };
 }
 
 export function isResolutionValid(
@@ -216,20 +354,54 @@ export function effectiveSkillState(
     | "conflict_suppressed"
     | "conflict_unresolved"
     | "disabled";
+  policyMode: PolicyDecisionMode;
+  requiresApproval: boolean;
   reason?: string;
 } {
   if (!governance.policies.global.skillsEnabled) {
-    return { enabled: false, canonicalStatus: "disabled", reason: "全局 Skills 策略已禁用" };
+    return {
+      enabled: false,
+      canonicalStatus: "disabled",
+      policyMode: "deny",
+      requiresApproval: false,
+      reason: "全局 Skills 策略已禁用",
+    };
   }
   if (!governance.policies.global.externalDiscoveryEnabled && skill.source !== "qioqio") {
-    return { enabled: false, canonicalStatus: "disabled", reason: "已关闭外部 Agent 能力复用" };
+    return {
+      enabled: false,
+      canonicalStatus: "disabled",
+      policyMode: "deny",
+      requiresApproval: false,
+      reason: "已关闭外部 Agent 能力复用",
+    };
   }
   if (governance.policies.global.defaultSkillPolicy === "deny" && governance.skillEnabled[skill.id] !== true) {
-    return { enabled: false, canonicalStatus: "disabled", reason: "全局默认 Skill 策略为 Deny" };
+    return {
+      enabled: false,
+      canonicalStatus: "disabled",
+      policyMode: "deny",
+      requiresApproval: false,
+      reason: "全局默认 Skill 策略为 Deny",
+    };
   }
   if (governance.skillEnabled[skill.id] === false) {
-    return { enabled: false, canonicalStatus: "disabled", reason: "已在 QioQio 使用开关中禁用" };
+    return {
+      enabled: false,
+      canonicalStatus: "disabled",
+      policyMode: "deny",
+      requiresApproval: false,
+      reason: "已在 QioQio 使用开关中禁用",
+    };
   }
+
+  const policyMode: PolicyDecisionMode =
+    governance.skillEnabled[skill.id] === true
+      ? "allow"
+      : skill.effectivePolicy
+        ? normalizePolicyMode(skill.effectivePolicy)
+        : normalizePolicyMode(governance.policies.global.defaultSkillPolicy);
+  const requiresApproval = policyMode === "ask";
 
   const conflict = conflicts.find((c) => c.conflictKey === skill.normalizedName);
   if (conflict) {
@@ -238,16 +410,26 @@ export function effectiveSkillState(
       return {
         enabled: true,
         canonicalStatus: "conflict_unresolved",
+        policyMode,
+        requiresApproval,
         reason: res?.stale ? res.staleReason || "原裁决已失效，来源内容已变更" : "存在同名内容冲突",
       };
     }
     if (res.strategy === "canonical") {
       if (res.canonicalSkillId === skill.id) {
-        return { enabled: true, canonicalStatus: "canonical", reason: "已选定为规范版本" };
+        return {
+          enabled: true,
+          canonicalStatus: "canonical",
+          policyMode,
+          requiresApproval,
+          reason: "已选定为规范版本",
+        };
       }
       return {
         enabled: false,
         canonicalStatus: "conflict_suppressed",
+        policyMode: "deny",
+        requiresApproval: false,
         reason: "已在冲突处理中由规范版本替代",
       };
     }
@@ -258,11 +440,19 @@ export function effectiveSkillState(
     return {
       enabled: false,
       canonicalStatus: "duplicate_suppressed",
+      policyMode: "deny",
+      requiresApproval: false,
       reason: "内容完全一致，已自动归并到主条目",
     };
   }
 
-  return { enabled: true, canonicalStatus: "active" };
+  return {
+    enabled: true,
+    canonicalStatus: "active",
+    policyMode,
+    requiresApproval,
+    ...(requiresApproval ? { reason: "加载前需用户审批 (Ask)" } : {}),
+  };
 }
 
 export function unresolvedConflicts(snapshot: CapabilitySnapshot): ConflictGroup[] {
@@ -285,8 +475,16 @@ export function summarizeCapabilities(snapshot: CapabilitySnapshot, plugins: Plu
       : effectiveSkillState(sk, snapshot.exactDuplicates, snapshot.conflicts, snapshot.governance)
           .enabled,
   ).length;
-  const enabledTools = snapshot.tools.filter(
-    (t) => effectiveToolState(t, snapshot.mcpServers, plugins, snapshot.governance).enabled,
+  const toolStates = snapshot.tools.map((t) => ({
+    tool: t,
+    eff: effectiveToolState(t, snapshot.mcpServers, plugins, snapshot.governance),
+  }));
+  const enabledTools = toolStates.filter(({ eff }) => eff.enabled).length;
+  const allowTools = toolStates.filter(
+    ({ tool, eff }) => Boolean(tool.hasHandler) && eff.unconditionallyEnabled,
+  ).length;
+  const askTools = toolStates.filter(
+    ({ tool, eff }) => Boolean(tool.hasHandler) && eff.enabled && eff.requiresApproval,
   ).length;
   const callableTools = snapshot.tools.filter((t) =>
     t.callable !== undefined
@@ -312,6 +510,8 @@ export function summarizeCapabilities(snapshot: CapabilitySnapshot, plugins: Plu
     externalSkills: snapshot.skills.filter((s) => s.source !== "qioqio").length,
     totalTools: snapshot.tools.length,
     enabledTools,
+    allowTools,
+    askTools,
     callableTools,
     totalMcpServers: snapshot.mcpServers.length,
     enabledMcpServers,

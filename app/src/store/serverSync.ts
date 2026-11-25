@@ -254,6 +254,14 @@ export function refreshToolExecutions(): Promise<boolean> {
   });
 }
 
+export function refreshCapabilityApprovals(): Promise<boolean> {
+  if (DEMO_MODE) return Promise.resolve(true);
+  return swallow("capabilityApprovals", async () => {
+    const res = await api.capabilityApprovals();
+    useQio.setState({ capabilityApprovals: res });
+  });
+}
+
 export function refreshProviders(): Promise<boolean> {
   return swallow("providers", async () => {
     const { providers } = await api.providers();
@@ -355,6 +363,7 @@ export async function refreshAll(): Promise<void> {
     refreshExtensions(),
     refreshPlugins().then(() => refreshCapabilities()),
     refreshToolExecutions(),
+    refreshCapabilityApprovals(),
     refreshProviders(),
     refreshModels(),
     refreshSubscriptions(),
@@ -481,6 +490,14 @@ export function connectRuntime(): () => void {
         break;
       case "capability.tool_executed":
         schedule("toolExecutions", refreshToolExecutions);
+        break;
+      case "capability.approval_requested":
+      case "capability.approval_resolved":
+        schedule("capabilityApprovals", refreshCapabilityApprovals);
+        schedule("toolExecutions", refreshToolExecutions);
+        if (ev.type === "capability.approval_requested") {
+          void notifyTrayEventFromHost(ev.type);
+        }
         break;
       case "endpoints.updated":
         schedule("endpoints", refreshEndpoints);

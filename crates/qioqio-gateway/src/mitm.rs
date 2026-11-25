@@ -1152,8 +1152,14 @@ async fn forward_http_request(
         .max_inspect_body_bytes
         .min(config.limits.max_request_body_bytes);
     let over_inspect_cap = content_length.is_some_and(|len| len > inspect_cap);
+    let has_enhance_header = headers
+        .get("x-qioqio-capability-enhance")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    let authorized_web_target = matches!(resolved_web_identity, Some((_, true)));
     let capability_possible = deps.capability_bridge.is_some()
         && deps.policy.traffic_mode() == qioqio_contract::GlobalTrafficMode::NormalRouting
+        && (has_enhance_header || authorized_web_target)
         && crate::site_adapter::supports_protocol_enhancement(origin.host(), &path);
     let needs_body_inspection = (adapter.is_some() || capability_possible)
         && is_json_content_type(content_type.as_deref())
@@ -1836,7 +1842,7 @@ async fn forward_http_request(
             identity,
             header_provenance.origin_host.as_deref(),
             header_provenance.referer_host.as_deref(),
-            target.host(),
+            origin.host(),
             &path,
             &req_method(&method),
             &headers,
@@ -1867,6 +1873,7 @@ async fn forward_http_request(
             |(enhanced_bytes, params)| crate::tool_loop::CapabilityLoopContext {
                 bridge: params.bridge,
                 adapter_id: params.adapter_id,
+                origin_host: origin.host().to_string(),
                 session_id: params.session_id,
                 agent_id: params.agent_id,
                 site_domain: params.site_domain,

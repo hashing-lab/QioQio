@@ -22,10 +22,62 @@ export type McpConflictGroup = {
   sameTarget: boolean;
 };
 
+export type ExecutionOutcomeStatus =
+  | "completed"
+  | "failed"
+  | "blocked"
+  | "timed_out"
+  | "cancel_requested"
+  | "cancelled_confirmed"
+  | "remote_outcome_unknown";
+
+export type ApprovalDecisionKind =
+  | "allow_once"
+  | "allow_persist"
+  | "deny_once"
+  | "deny_persist";
+
+export type ApprovalStatus =
+  | "pending"
+  | "approved_once"
+  | "approved_persist"
+  | "denied_once"
+  | "denied_persist"
+  | "timed_out"
+  | "cancelled"
+  | "invalidated";
+
+export type PendingApprovalRecord = {
+  approvalId: string;
+  capabilityKind: "tool" | "skill" | string;
+  capabilityId: string;
+  capabilityName: string;
+  source: string;
+  parentMcpId?: string;
+  capabilityVersion: string;
+  revisionAtRequest: number;
+  agentId?: string;
+  siteDomain?: string;
+  sessionId?: string;
+  argumentsSummary: string;
+  sideEffectsHint: string;
+  status: ApprovalStatus | string;
+  createdAt: number;
+  expiresAt: number;
+  decidedAt?: number;
+  decisionReason?: string;
+};
+
+export type ApprovalsSnapshot = {
+  pending: PendingApprovalRecord[];
+  recent: PendingApprovalRecord[];
+};
+
 export type ToolConflictGroup = {
   toolName: string;
   toolIds: string[];
   sources: string[];
+  schemaIdentical?: boolean;
 };
 
 export type ToolExecutionResult = {
@@ -33,6 +85,8 @@ export type ToolExecutionResult = {
   toolId: string;
   toolName: string;
   ok: boolean;
+  status?: ExecutionOutcomeStatus | string;
+  approvalId?: string;
   output: unknown;
   error?: string;
   truncated: boolean;
@@ -50,6 +104,8 @@ export type ToolExecutionRecord = {
   agentId?: string;
   siteDomain?: string;
   ok: boolean;
+  status?: ExecutionOutcomeStatus | string;
+  approvalId?: string;
   error?: string;
   truncated: boolean;
   cancelled: boolean;
@@ -169,6 +225,8 @@ export type DiscoveredSkillRecord = {
   tags: string[];
   stage?: CapabilityStage;
   callable?: boolean;
+  effectivePolicy?: PolicyDecisionMode | string;
+  requiresApproval?: boolean;
   blockedReason?: string;
   packageHash?: string;
   packageRoot?: string;
@@ -212,6 +270,8 @@ export type DiscoveredMcpRecord = {
   declaredPrompts: McpDeclaredItem[];
   stage?: CapabilityStage;
   authorized?: boolean;
+  effectivePolicy?: PolicyDecisionMode | string;
+  requiresApproval?: boolean;
   lastError?: string;
 };
 
@@ -238,6 +298,8 @@ export type DiscoveredToolRecord = {
   stage?: CapabilityStage;
   callable?: boolean;
   hasHandler?: boolean;
+  effectivePolicy?: PolicyDecisionMode | string;
+  requiresApproval?: boolean;
   version?: string;
   blockedReason?: string;
 };
@@ -257,6 +319,7 @@ export type ConflictVariant = {
   sourceLabel: string;
   version: string;
   contentHash: string;
+  packageHash?: string;
   filePath: string;
   content: string;
   readOnly: boolean;
@@ -384,6 +447,7 @@ export type CapabilityGovernanceState = {
 export type CapabilitySnapshot = {
   lastScannedAt: number;
   capabilityRevision?: number;
+  oldestRetainedRevision?: number;
   effectiveCatalogHash?: string;
   sources: AgentSourceRecord[];
   skills: DiscoveredSkillRecord[];

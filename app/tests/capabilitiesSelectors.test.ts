@@ -222,11 +222,15 @@ describe("capabilities selectors", () => {
     expect(effectiveSkillState(conflictSkillB, dups, conflicts, gov)).toEqual({
       enabled: true,
       canonicalStatus: "canonical",
+      policyMode: "allow",
+      requiresApproval: false,
       reason: "已选定为规范版本",
     });
     expect(effectiveSkillState(conflictSkillA, dups, conflicts, gov)).toEqual({
       enabled: false,
       canonicalStatus: "conflict_suppressed",
+      policyMode: "deny",
+      requiresApproval: false,
       reason: "已在冲突处理中由规范版本替代",
     });
   });
@@ -473,7 +477,63 @@ describe("capabilities selectors", () => {
     expect(summary.callableSkills).toBe(1);
     expect(summary.callableTools).toBe(1);
     expect(summary.enabledTools).toBe(2);
+    expect(summary.allowTools).toBe(0);
+    expect(summary.askTools).toBe(1);
     expect(summary.connectedMcpServers).toBe(1);
     expect(summary.capabilityRevision).toBe(7);
+
+    // Distinct Ask vs Allow semantics: Ask tools are not unconditionally enabled
+    const askSnap = emptyCapabilitySnapshot();
+    askSnap.governance.policies.global.defaultToolPolicy = "ask";
+    askSnap.tools = [
+      {
+        id: "tool-op-1",
+        name: "qioqio.runtime.status",
+        description: "op status",
+        origin: "native",
+        source: "qioqio",
+        sourceLabel: "QioQio",
+        executionSource: "qioqio::ToolRuntime",
+        runtimeStatus: "native_runtime",
+        readOnly: false,
+        schema: {},
+        stage: "allowed",
+        hasHandler: true,
+        callable: true,
+        effectivePolicy: "ask",
+        requiresApproval: true,
+      },
+      {
+        id: "tool-disc-1",
+        name: "qioqio.skills.search",
+        description: "discovery",
+        origin: "native",
+        source: "qioqio",
+        sourceLabel: "QioQio",
+        executionSource: "qioqio::ToolRuntime",
+        runtimeStatus: "native_runtime",
+        readOnly: false,
+        schema: {},
+        stage: "callable",
+        hasHandler: true,
+        callable: true,
+        effectivePolicy: "allow",
+        requiresApproval: false,
+      },
+    ];
+    const askEff = effectiveToolState(askSnap.tools[0]!, [], [], askSnap.governance);
+    expect(askEff.enabled).toBe(true);
+    expect(askEff.policyMode).toBe("ask");
+    expect(askEff.requiresApproval).toBe(true);
+    expect(askEff.unconditionallyEnabled).toBe(false);
+
+    const discEff = effectiveToolState(askSnap.tools[1]!, [], [], askSnap.governance);
+    expect(discEff.policyMode).toBe("allow");
+    expect(discEff.requiresApproval).toBe(false);
+    expect(discEff.unconditionallyEnabled).toBe(true);
+
+    const askSummary = summarizeCapabilities(askSnap, []);
+    expect(askSummary.allowTools).toBe(1);
+    expect(askSummary.askTools).toBe(1);
   });
 });

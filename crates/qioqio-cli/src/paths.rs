@@ -57,7 +57,19 @@ pub fn parse_control_port(config_text: &str) -> Option<u16> {
     }
 }
 
-/// 发现 Control 目标（`--port` / `--token` 显式值优先）。
+/// `runtime-ports.json` 的 `control`（缺失/非法 → None）。
+#[must_use]
+pub fn parse_runtime_control_port(runtime_ports_text: &str) -> Option<u16> {
+    let value: serde_json::Value = serde_json::from_str(runtime_ports_text).ok()?;
+    let port = value.get("control")?.as_i64()?;
+    if (1024..=65535).contains(&port) {
+        Some(port as u16)
+    } else {
+        None
+    }
+}
+
+/// 发现 Control 目标（`--port` / `--token` 显式值优先，其次 `runtime-ports.json`、再其次 `config.json`）。
 #[must_use]
 pub fn resolve_target(
     home: &Path,
@@ -65,9 +77,14 @@ pub fn resolve_target(
     token_override: Option<String>,
 ) -> ControlTarget {
     let port = port_override.unwrap_or_else(|| {
-        std::fs::read_to_string(home.join("config.json"))
+        std::fs::read_to_string(home.join("runtime/router/state/runtime-ports.json"))
             .ok()
-            .and_then(|text| parse_control_port(&text))
+            .and_then(|text| parse_runtime_control_port(&text))
+            .or_else(|| {
+                std::fs::read_to_string(home.join("config.json"))
+                    .ok()
+                    .and_then(|text| parse_control_port(&text))
+            })
             .unwrap_or(DEFAULT_CONTROL_PORT)
     });
     let token = token_override.or_else(|| {
@@ -122,6 +139,14 @@ mod tests {
         let target = resolve_target(&home, None, None);
         assert_eq!(target.port, 19099);
         assert_eq!(target.token.as_deref(), Some("tok-1"));
+        // runtime-ports.json 存在时优先于 config.json（兼容 --ephemeral-ports）。
+        std::fs::write(
+            home.join("runtime/router/state/runtime-ports.json"),
+            r#"{"control":19123}"#,
+        )
+        .unwrap();
+        let target = resolve_target(&home, None, None);
+        assert_eq!(target.port, 19123);
         // 显式覆盖优先。
         let target = resolve_target(&home, Some(19500), Some("tok-2".into()));
         assert_eq!(target.port, 19500);

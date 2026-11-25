@@ -980,12 +980,15 @@ export const api = {
     referencePath?: string;
     agentId?: string;
     siteDomain?: string;
+    sessionId?: string;
+    waitForApproval?: boolean;
   }) =>
     apiRequest<{ loaded: import("@/lib/capabilities/types").LoadedSkillResult }>(
       "/api/capabilities/skills/load",
       {
         method: "POST",
         body: input,
+        timeoutMs: 65_000,
       },
     ),
 
@@ -1032,13 +1035,14 @@ export const api = {
     agentId?: string;
     siteDomain?: string;
     timeoutMs?: number;
+    waitForApproval?: boolean;
   }) =>
     apiRequest<{ result: import("@/lib/capabilities/types").ToolExecutionResult }>(
       "/api/capabilities/tools/execute",
       {
         method: "POST",
         body: input,
-        timeoutMs: 35_000,
+        timeoutMs: 65_000,
       },
     ),
 
@@ -1054,6 +1058,33 @@ export const api = {
       recent: import("@/lib/capabilities/types").ToolExecutionRecord[];
     }>("/api/capabilities/tools/executions", {
       query: { limit },
+    }),
+
+  capabilityApprovals: () =>
+    apiRequest<import("@/lib/capabilities/types").ApprovalsSnapshot>(
+      "/api/capabilities/approvals",
+    ),
+
+  decideCapabilityApproval: (
+    approvalId: string,
+    decision: import("@/lib/capabilities/types").ApprovalDecisionKind,
+    reason?: string,
+  ) =>
+    apiRequest<{
+      approval: import("@/lib/capabilities/types").PendingApprovalRecord;
+      snapshot: import("@/lib/capabilities/types").ApprovalsSnapshot;
+    }>(`/api/capabilities/approvals/${encodeURIComponent(approvalId)}/decide`, {
+      method: "POST",
+      body: { decision, reason },
+    }),
+
+  cancelCapabilityApproval: (approvalId: string, reason?: string) =>
+    apiRequest<{
+      approval: import("@/lib/capabilities/types").PendingApprovalRecord;
+      snapshot: import("@/lib/capabilities/types").ApprovalsSnapshot;
+    }>(`/api/capabilities/approvals/${encodeURIComponent(approvalId)}/cancel`, {
+      method: "POST",
+      body: { reason },
     }),
 
   authorizeMcpServer: (serverId: string, authorized: boolean) =>

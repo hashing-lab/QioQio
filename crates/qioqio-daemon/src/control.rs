@@ -642,7 +642,7 @@ async fn route(
             describe_capability_skill_handler(rt, body, cors)
         }
         (&Method::POST, ["capabilities", "skills", "load"]) => {
-            load_capability_skill_handler(rt, body, cors)
+            load_capability_skill_handler(rt, body, cors).await
         }
         (&Method::POST, ["capabilities", "skills", "qioqio"]) => {
             upsert_qioqio_skill_handler(rt, body, cors).await
@@ -665,6 +665,15 @@ async fn route(
         (&Method::GET, ["capabilities", "tools", "executions"]) => {
             list_capability_tool_executions_handler(rt, query, cors)
         }
+        (&Method::GET, ["capabilities", "approvals"]) => {
+            list_capability_approvals_handler(rt, cors)
+        }
+        (&Method::POST, ["capabilities", "approvals", id, "decide"]) => {
+            decide_capability_approval_handler(rt, &percent_decode_path(id), body, cors).await
+        }
+        (&Method::POST, ["capabilities", "approvals", id, "cancel"]) => {
+            cancel_capability_approval_handler(rt, &percent_decode_path(id), body, cors)
+        }
         (&Method::POST, ["capabilities", "mcp", id, "authorize"]) => {
             authorize_capability_mcp_handler(rt, &percent_decode_path(id), body, cors).await
         }
@@ -683,6 +692,7 @@ async fn route(
         (&Method::PUT, ["capabilities", "mcp", id, "secrets"]) => {
             put_capability_mcp_secrets_handler(rt, &percent_decode_path(id), body, cors)
         }
+        (&Method::GET, ["mcp"]) => get_mcp_sse_handler(rt, headers, cors),
         (&Method::POST, ["mcp"]) => post_mcp_handler(rt, headers, body, cors).await,
         (&Method::DELETE, ["mcp"]) => delete_mcp_handler(rt, headers, cors),
         (&Method::GET, ["mcp", "client-snippets"]) => get_mcp_client_snippets_handler(rt, cors),
@@ -3869,6 +3879,8 @@ fn patch_application(
         Ok(Some(app)) => {
             rt.plane
                 .update_web_targets(rt.agents.registered_web_targets());
+            let _ = rt.tool_runtime.cancel_disallowed_by_current_policy();
+            rt.skill_runtime.invalidate_all();
             rt.bus.publish(
                 "agent.seen",
                 qioqio_contract::RuntimeEventSource::Control,
@@ -3897,6 +3909,8 @@ fn delete_application(
         Ok(true) => {
             rt.plane
                 .update_web_targets(rt.agents.registered_web_targets());
+            let _ = rt.tool_runtime.cancel_disallowed_by_current_policy();
+            rt.skill_runtime.invalidate_all();
             rt.bus.publish(
                 "agent.seen",
                 qioqio_contract::RuntimeEventSource::Control,
@@ -5727,6 +5741,9 @@ async fn publish_plugin_change(rt: &Arc<DaemonRuntime>, plugin_id: &str, action:
         qioqio_contract::RuntimeEventScope::System,
         json!({ "source": "plugin", "pluginId": plugin_id }),
     );
+    if matches!(action, "disabled" | "uninstalled") {
+        let _ = rt.tool_runtime.cancel_for_capability(plugin_id);
+    }
     let _ = rt.scan_and_sync_capabilities().await;
     rt.bus.publish(
         "capabilities.updated",
@@ -6208,6 +6225,103 @@ async fn post_mcp_handler(
     }
 }
 
+fn get_mcp_sse_handler(
+    rt: &Arc<DaemonRuntime>,
+    headers: &HeaderMap,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let incoming_sid = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(sid) = incoming_sid else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "missing_mcp_session_id" }),
+            cors,
+        );
+    };
+    let agent_id = headers
+        .get("x-qioqio-agent-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let site_domain = headers
+        .get("x-qioqio-site-domain")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Err((status, msg)) = rt
+        .mcp_server
+        .validate_session_headers(sid, agent_id, site_domain)
+    {
+        return json_response(status, json!({ "error": msg }), cors);
+    }
+
+    let mut live = rt.bus.subscribe_background();
+    let heartbeat_every = rt.sse_heartbeat;
+    let (tx, rx) = mpsc::channel::<Bytes>(64);
+    tokio::spawn(async move {
+        if tx
+            .send(Bytes::from_static(b": connected\n\n"))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut ticker = tokio::time::interval(heartbeat_every);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    if tx.send(heartbeat()).await.is_err() {
+                        return;
+                    }
+                }
+                ev = live.rx.recv() => match ev {
+                    Ok(stored) => {
+                        if stored.event.r#type == "capabilities.updated" {
+                            let frame = Bytes::from_static(
+                                b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"}\n\n",
+                            );
+                            if tx.send(frame).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let frame = Bytes::from_static(
+                            b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"}\n\n",
+                        );
+                        if tx.send(frame).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        }
+    });
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, "text/event-stream")
+        .header(http::header::CACHE_CONTROL, "no-store")
+        .header("Mcp-Session-Id", sid)
+        .header(
+            qioqio_contract::CONTRACT_HEADER,
+            qioqio_contract::CONTRACT_HEADER_VALUE,
+        );
+    if let Some(cors_hdrs) = cors {
+        for (name, val) in cors_hdrs {
+            builder = builder.header(name, val);
+        }
+    }
+    builder.body(SseBody::new(rx).boxed_unsync()).unwrap()
+}
+
 fn delete_mcp_handler(
     rt: &Arc<DaemonRuntime>,
     headers: &HeaderMap,
@@ -6389,9 +6503,22 @@ struct SkillLoadPayload {
     agent_id: Option<String>,
     #[serde(default)]
     site_domain: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    wait_for_approval: Option<bool>,
 }
 
-fn load_capability_skill_handler(
+fn approval_mode_from_flag(wait_for_approval: Option<bool>) -> crate::approvals::ApprovalMode {
+    let timeout = std::time::Duration::from_millis(crate::approvals::DEFAULT_APPROVAL_TIMEOUT_MS);
+    match wait_for_approval {
+        Some(true) => crate::approvals::ApprovalMode::WaitForDecision { timeout },
+        Some(false) => crate::approvals::ApprovalMode::FailClosed,
+        None => crate::approvals::ApprovalMode::Auto { timeout },
+    }
+}
+
+async fn load_capability_skill_handler(
     rt: &Arc<DaemonRuntime>,
     body: Option<Value>,
     cors: Option<Vec<(&'static str, String)>>,
@@ -6406,12 +6533,19 @@ fn load_capability_skill_handler(
     if payload.skill_id.trim().is_empty() {
         return bad_request("skillId cannot be empty", cors);
     }
-    match rt.skill_runtime.load_skill(
-        &payload.skill_id,
-        payload.reference_path.as_deref(),
-        payload.agent_id.as_deref(),
-        payload.site_domain.as_deref(),
-    ) {
+    let mode = approval_mode_from_flag(payload.wait_for_approval);
+    match rt
+        .skill_runtime
+        .load_skill_checked(
+            &payload.skill_id,
+            payload.reference_path.as_deref(),
+            payload.agent_id.as_deref(),
+            payload.site_domain.as_deref(),
+            payload.session_id.as_deref(),
+            mode,
+        )
+        .await
+    {
         Ok(loaded) => json_response(StatusCode::OK, json!({ "loaded": loaded }), cors),
         Err(msg) => {
             let lower = msg.to_ascii_lowercase();
@@ -6611,6 +6745,8 @@ struct ExecuteToolPayload {
     site_domain: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
+    #[serde(default)]
+    wait_for_approval: Option<bool>,
 }
 
 async fn execute_capability_tool_handler(
@@ -6628,15 +6764,18 @@ async fn execute_capability_tool_handler(
     if payload.tool_id.trim().is_empty() {
         return bad_request("toolId cannot be empty", cors);
     }
+    let mode = approval_mode_from_flag(payload.wait_for_approval);
     let result = rt
         .tool_runtime
-        .execute_tool(
+        .execute_tool_with_options(
             &payload.tool_id,
             payload.args.unwrap_or_else(|| json!({})),
             payload.session_id.as_deref(),
             payload.agent_id.as_deref(),
             payload.site_domain.as_deref(),
             payload.timeout_ms,
+            None,
+            mode,
         )
         .await;
     json_response(StatusCode::OK, json!({ "result": result }), cors)
@@ -6683,6 +6822,127 @@ fn list_capability_tool_executions_handler(
         }),
         cors,
     )
+}
+
+fn list_capability_approvals_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let snap = rt.tool_runtime.approvals().snapshot();
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(snap).unwrap_or_default(),
+        cors,
+    )
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DecideApprovalPayload {
+    decision: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn decide_capability_approval_handler(
+    rt: &Arc<DaemonRuntime>,
+    approval_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let payload: DecideApprovalPayload = match serde_json::from_value(body) {
+        Ok(p) => p,
+        Err(err) => return bad_request(&format!("invalid approval decision payload: {err}"), cors),
+    };
+    let normalized = payload.decision.trim().to_ascii_lowercase();
+    let kind = match normalized.as_str() {
+        "allow_once" | "allowonce" | "allow" => crate::approvals::ApprovalDecisionKind::AllowOnce,
+        "allow_persist" | "allowpersist" => crate::approvals::ApprovalDecisionKind::AllowPersist,
+        "deny_once" | "denyonce" | "deny" => crate::approvals::ApprovalDecisionKind::DenyOnce,
+        "deny_persist" | "denypersist" => crate::approvals::ApprovalDecisionKind::DenyPersist,
+        other => {
+            return bad_request(&format!("unsupported approval decision '{other}'"), cors);
+        }
+    };
+    match rt
+        .tool_runtime
+        .approvals()
+        .decide(approval_id, kind, payload.reason)
+    {
+        Ok(rec) => {
+            if matches!(
+                kind,
+                crate::approvals::ApprovalDecisionKind::AllowPersist
+                    | crate::approvals::ApprovalDecisionKind::DenyPersist
+            ) {
+                let _ = rt.tool_runtime.cancel_disallowed_by_current_policy();
+                let snap = rt.capabilities.snapshot();
+                rt.bus.publish(
+                    "capabilities.updated",
+                    qioqio_contract::RuntimeEventSource::Control,
+                    qioqio_contract::RuntimeEventScope::System,
+                    json!({
+                        "action": "approval_persisted",
+                        "capabilityKind": rec.capability_kind,
+                        "capabilityId": rec.capability_id,
+                        "capabilityRevision": snap.capability_revision,
+                    }),
+                );
+            }
+            let snapshot = rt.tool_runtime.approvals().snapshot();
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "approval": rec,
+                    "snapshot": snapshot,
+                }),
+                cors,
+            )
+        }
+        Err(detail) => error_response(
+            StatusCode::CONFLICT,
+            &ApiError::new(codes::TRANSACTION_CONFLICT).with_detail(detail),
+            cors,
+        ),
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct CancelApprovalPayload {
+    reason: Option<String>,
+}
+
+fn cancel_capability_approval_handler(
+    rt: &Arc<DaemonRuntime>,
+    approval_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let payload: CancelApprovalPayload = body
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let reason = payload
+        .reason
+        .unwrap_or_else(|| "approval cancelled via API".into());
+    match rt.tool_runtime.approvals().cancel(approval_id, &reason) {
+        Ok(rec) => json_response(
+            StatusCode::OK,
+            json!({
+                "approval": rec,
+                "snapshot": rt.tool_runtime.approvals().snapshot(),
+            }),
+            cors,
+        ),
+        Err(detail) => error_response(
+            StatusCode::CONFLICT,
+            &ApiError::new(codes::TRANSACTION_CONFLICT).with_detail(detail),
+            cors,
+        ),
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]

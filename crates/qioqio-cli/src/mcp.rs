@@ -139,9 +139,39 @@ mod tests {
         let srv = std::thread::spawn(move || {
             for idx in 0..3 {
                 let (mut sock, _) = listener.accept().unwrap();
-                let mut raw = [0u8; 4096];
-                let n = sock.read(&mut raw).unwrap();
-                let req = String::from_utf8_lossy(&raw[..n]).to_string();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut target_len: Option<usize> = None;
+                loop {
+                    let n = sock.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if target_len.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let hdr_end = pos + 4;
+                        let hdrs = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let cl = hdrs
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        target_len = Some(hdr_end + cl);
+                    }
+                    if let Some(total) = target_len
+                        && raw.len() >= total
+                    {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
                 let resp = if idx == 0 {
                     assert!(req.contains("POST /api/mcp"));
                     assert!(req.contains("Authorization: Bearer tok-test"));

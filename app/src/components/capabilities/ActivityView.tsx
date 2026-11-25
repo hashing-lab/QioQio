@@ -18,7 +18,11 @@ export function ActivityView() {
 
   React.useEffect(() => {
     void s.refreshToolExecutions();
+    void s.refreshCapabilityApprovals();
   }, []);
+
+  const pendingApprovals = s.capabilityApprovals.pending;
+  const recentApprovals = s.capabilityApprovals.recent;
 
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -77,6 +81,114 @@ export function ActivityView() {
       </div>
 
       <SectionCard
+        title={`Ask 待授权审批队列（待裁决 ${pendingApprovals.length} · 历史 ${recentApprovals.length}）`}
+        subtitle="Ask 策略工具或 Skill 加载必须在此或悬浮通知确认后方可执行；未批准、超时、离线或禁用即安全拒绝"
+        action={
+          <Button size="xs" variant="ghost" onClick={() => void s.refreshCapabilityApprovals()}>
+            <RefreshCw className="size-3" /> 刷新审批
+          </Button>
+        }
+      >
+        {pendingApprovals.length === 0 && recentApprovals.length === 0 ? (
+          <div className="p-4 text-[12px] text-fg-3">
+            当前没有待确认或最近记录的 Ask 授权请求。
+          </div>
+        ) : (
+          <div className="divide-y divide-line">
+            {pendingApprovals.map((ap) => (
+              <div
+                key={ap.approvalId}
+                className="flex flex-col gap-2 bg-warn/[0.06] px-4 py-3 text-[12px]"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <StatusIndicator tone="amber" label="等待授权" compact />
+                    <Chip>{ap.capabilityKind}</Chip>
+                    <span className="font-mono font-semibold text-fg">{ap.capabilityName}</span>
+                    <Chip tone="info">{ap.source}</Chip>
+                    {ap.agentId && <Chip>agent:{ap.agentId}</Chip>}
+                    {ap.siteDomain && <Chip>site:{ap.siteDomain}</Chip>}
+                  </div>
+                  <span className="font-mono text-[10.5px] text-fg-3 tabular">
+                    {ap.approvalId} · rev v{ap.revisionAtRequest}
+                  </span>
+                </div>
+                <div className="text-[11.5px] text-fg-2">{ap.sideEffectsHint}</div>
+                <pre className="thin-scroll max-h-24 overflow-auto rounded border border-line bg-black/[0.03] px-2.5 py-1.5 font-mono text-[10.5px] text-fg dark:bg-white/[0.03]">
+                  {ap.argumentsSummary}
+                </pre>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    onClick={() => void s.decideCapabilityApproval(ap.approvalId, "allow_once")}
+                  >
+                    允许本次
+                  </Button>
+                  <Button
+                    size="xs"
+                    onClick={() => void s.decideCapabilityApproval(ap.approvalId, "allow_persist")}
+                  >
+                    设为永久允许 (Allow)
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="text-err"
+                    onClick={() => void s.decideCapabilityApproval(ap.approvalId, "deny_once")}
+                  >
+                    拒绝本次
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="text-err"
+                    onClick={() => void s.decideCapabilityApproval(ap.approvalId, "deny_persist")}
+                  >
+                    设为永久拒绝 (Deny)
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => void s.cancelCapabilityApproval(ap.approvalId)}
+                  >
+                    取消请求
+                  </Button>
+                </div>
+              </div>
+            ))}
+            {recentApprovals.slice(0, 10).map((ap) => (
+              <div
+                key={ap.approvalId}
+                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-[11.5px]"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <StatusIndicator
+                    tone={
+                      ap.status.startsWith("approved")
+                        ? "emerald"
+                        : ap.status === "timed_out" || ap.status === "invalidated"
+                          ? "amber"
+                          : "red"
+                    }
+                    label={ap.status}
+                    compact
+                  />
+                  <span className="font-mono font-medium text-fg">{ap.capabilityName}</span>
+                  {ap.agentId && <Chip>agent:{ap.agentId}</Chip>}
+                  {ap.siteDomain && <Chip>site:{ap.siteDomain}</Chip>}
+                  {ap.decisionReason && <span className="text-fg-3">{ap.decisionReason}</span>}
+                </div>
+                <span className="font-mono text-[10.5px] text-fg-3 tabular">
+                  {clock(ap.decidedAt ?? ap.createdAt)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </SectionCard>
+
+      <SectionCard
         title={`实时 Tool 执行流水（进行中 ${activeExecs.length} · 最近 ${recentExecs.length}）`}
         subtitle="每次执行由 ToolRuntime 实际运行并实时校验权限，支持对运行中的调用发起取消"
         action={
@@ -113,31 +225,53 @@ export function ActivityView() {
                 </Button>
               </div>
             ))}
-            {recentExecs.slice(0, 20).map((rec) => (
-              <div
-                key={rec.executionId}
-                className="flex flex-wrap items-start justify-between gap-2 px-4 py-2.5 text-[12px]"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <StatusIndicator
-                      tone={rec.ok ? "emerald" : rec.cancelled || rec.timedOut ? "amber" : "red"}
-                      label={rec.ok ? "成功" : rec.cancelled ? "已取消" : rec.timedOut ? "超时" : "失败"}
-                      compact
-                    />
-                    <span className="font-mono font-medium text-fg">{rec.toolName}</span>
-                    <Chip mono>{rec.durationMs} ms</Chip>
-                    {rec.truncated && <Chip tone="warn">64KiB 截断</Chip>}
-                    {rec.agentId && <Chip>agent:{rec.agentId}</Chip>}
-                    {rec.siteDomain && <Chip>site:{rec.siteDomain}</Chip>}
+            {recentExecs.slice(0, 20).map((rec) => {
+              const stLabel = (() => {
+                switch (rec.status) {
+                  case "completed":
+                    return "成功";
+                  case "blocked":
+                    return "权限阻断";
+                  case "remote_outcome_unknown":
+                    return "远端结果未知";
+                  case "cancelled_confirmed":
+                    return "已确认取消";
+                  case "timed_out":
+                    return "超时";
+                  default:
+                    return rec.ok ? "成功" : rec.cancelled ? "已取消" : rec.timedOut ? "超时" : "失败";
+                }
+              })();
+              const stTone = rec.ok
+                ? "emerald"
+                : rec.status === "blocked" ||
+                    rec.status === "remote_outcome_unknown" ||
+                    rec.cancelled ||
+                    rec.timedOut
+                  ? "amber"
+                  : "red";
+              return (
+                <div
+                  key={rec.executionId}
+                  className="flex flex-wrap items-start justify-between gap-2 px-4 py-2.5 text-[12px]"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <StatusIndicator tone={stTone} label={stLabel} compact />
+                      <span className="font-mono font-medium text-fg">{rec.toolName}</span>
+                      <Chip mono>{rec.durationMs} ms</Chip>
+                      {rec.truncated && <Chip tone="warn">64KiB 截断</Chip>}
+                      {rec.agentId && <Chip>agent:{rec.agentId}</Chip>}
+                      {rec.siteDomain && <Chip>site:{rec.siteDomain}</Chip>}
+                    </div>
+                    {rec.error && <div className="mt-1 text-[11px] text-err">{rec.error}</div>}
                   </div>
-                  {rec.error && <div className="mt-1 text-[11px] text-err">{rec.error}</div>}
+                  <span className="shrink-0 font-mono text-[11px] text-fg-3 tabular">
+                    {clock(rec.startedAt)}
+                  </span>
                 </div>
-                <span className="shrink-0 font-mono text-[11px] text-fg-3 tabular">
-                  {clock(rec.startedAt)}
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </SectionCard>

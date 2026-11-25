@@ -10,7 +10,7 @@ import type {
 } from "@/lib/capabilities/types";
 import { Button } from "@/components/ui/button";
 import { Chip, Input, Select, Switch } from "@/components/ui/controls";
-import { NotImplementedBanner, SectionCard } from "@/components/ui/Primitives";
+import { SectionCard } from "@/components/ui/Primitives";
 
 const MODE_OPTIONS: { value: PolicyDecisionMode; label: string }[] = [
   { value: "allow", label: "Allow（允许）" },
@@ -138,10 +138,17 @@ export function PoliciesView() {
 
   return (
     <div className="flex flex-col gap-4">
-      <NotImplementedBanner
-        title="五层治理边界：全局 · 网站 · Agent Client · MCP Server · MCP Tool"
-        detail="策略变更即时持久化并在 Skills / Tools / MCP Server 视图中级联生效；外部目录保持只读。当前阶段保存的是治理授权策略，Gateway 侧完整 Tool Calling Loop / 实时 MCP 执行运行时属于下一阶段（Stage 12），不会把策略存储伪装为运行时执行。"
-      />
+      <div className="flex items-start gap-2.5 rounded-xl border border-accent/25 bg-accent/[0.06] px-4 py-3 text-[12px]">
+        <ShieldCheck className="mt-0.5 size-4 shrink-0 text-accent" />
+        <div>
+          <div className="font-semibold text-fg">
+            五层动态策略与实时授权：全局 · 网站 · Agent Client · MCP Server · MCP Tool
+          </div>
+          <div className="mt-0.5 text-[11.5px] text-fg-2">
+            策略由 Capability Runtime 在每次 Tool / Skill / MCP 执行准入锁内权威裁决。Ask 模式在无交互审批端或离线状态下自动安全拒绝（Fail-Closed）；外部配置保持只读。
+          </div>
+        </div>
+      </div>
 
       {/* 1. Global policy */}
       <SectionCard
@@ -314,6 +321,23 @@ export function PoliciesView() {
                       className="w-[120px]"
                     />
                     <Select
+                      ariaLabel={`${w.domain} Tool 策略`}
+                      value={w.toolPolicy}
+                      onChange={(v) =>
+                        commit(
+                          {
+                            ...pol,
+                            websites: pol.websites.map((x) =>
+                              x.id === w.id ? { ...x, toolPolicy: v } : x,
+                            ),
+                          },
+                          `${w.domain} Tool → ${v}`,
+                        )
+                      }
+                      options={MODE_OPTIONS}
+                      className="w-[120px]"
+                    />
+                    <Select
                       ariaLabel={`${w.domain} MCP 策略`}
                       value={w.mcpPolicy}
                       onChange={(v) =>
@@ -423,7 +447,69 @@ export function PoliciesView() {
                       <span>{ac.agentName}</span>
                       <Chip mono>{ac.agentId}</Chip>
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                    <div className="mt-1 flex flex-wrap items-center gap-2">
+                      <Select
+                        ariaLabel={`${ac.agentName} Skill 策略`}
+                        value={ac.skillPolicy}
+                        onChange={(v) =>
+                          commit(
+                            {
+                              ...pol,
+                              agentClients: pol.agentClients.map((x) =>
+                                x.agentId === ac.agentId ? { ...x, skillPolicy: v } : x,
+                              ),
+                            },
+                            `${ac.agentName} Skill → ${v}`,
+                          )
+                        }
+                        options={MODE_OPTIONS.map((m) => ({
+                          value: m.value,
+                          label: `Skills: ${m.value}`,
+                        }))}
+                        className="w-[125px]"
+                      />
+                      <Select
+                        ariaLabel={`${ac.agentName} Tool 策略`}
+                        value={ac.toolPolicy}
+                        onChange={(v) =>
+                          commit(
+                            {
+                              ...pol,
+                              agentClients: pol.agentClients.map((x) =>
+                                x.agentId === ac.agentId ? { ...x, toolPolicy: v } : x,
+                              ),
+                            },
+                            `${ac.agentName} Tool → ${v}`,
+                          )
+                        }
+                        options={MODE_OPTIONS.map((m) => ({
+                          value: m.value,
+                          label: `Tools: ${m.value}`,
+                        }))}
+                        className="w-[125px]"
+                      />
+                      <Select
+                        ariaLabel={`${ac.agentName} MCP 策略`}
+                        value={ac.mcpPolicy}
+                        onChange={(v) =>
+                          commit(
+                            {
+                              ...pol,
+                              agentClients: pol.agentClients.map((x) =>
+                                x.agentId === ac.agentId ? { ...x, mcpPolicy: v } : x,
+                              ),
+                            },
+                            `${ac.agentName} MCP → ${v}`,
+                          )
+                        }
+                        options={MODE_OPTIONS.map((m) => ({
+                          value: m.value,
+                          label: `MCP: ${m.value}`,
+                        }))}
+                        className="w-[125px]"
+                      />
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                       <span className="text-[11px] text-fg-3">允许来源：</span>
                       {EXTERNAL_SOURCE_IDS.map((src) => {
                         const checked = ac.allowedSources.includes(src.id);

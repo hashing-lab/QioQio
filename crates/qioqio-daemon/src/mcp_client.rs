@@ -23,8 +23,8 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 
 use crate::capabilities::{
-    CapabilitySnapshot, CapabilityStore, DiscoveredMcpRecord, LiveMcpRuntimeState, McpDeclaredItem,
-    normalize_skill_name, sanitize_mcp_args, sanitize_mcp_command_or_url,
+    CapabilityStore, DiscoveredMcpRecord, LiveMcpRuntimeState, McpDeclaredItem,
+    mcp_tool_id_for_item, sanitize_mcp_args, sanitize_mcp_command_or_url,
 };
 use crate::events::now_unix_ms;
 use crate::paths::write_private_atomic;
@@ -78,9 +78,23 @@ impl TransportClient {
         timeout_ms: u64,
     ) -> Result<Value, String> {
         match self {
-            Self::Stdio(t) => t.request(method, params, timeout_ms).await,
-            Self::StreamableHttp(t) => t.request(method, params, timeout_ms).await,
-            Self::LegacySse(t) => t.request(method, params, timeout_ms).await,
+            Self::Stdio(t) => t.request(method, params, timeout_ms, None).await,
+            Self::StreamableHttp(t) => t.request(method, params, timeout_ms, None).await,
+            Self::LegacySse(t) => t.request(method, params, timeout_ms, None).await,
+        }
+    }
+
+    async fn request_cancellable(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout_ms: u64,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<Value, String> {
+        match self {
+            Self::Stdio(t) => t.request(method, params, timeout_ms, Some(cancel_rx)).await,
+            Self::StreamableHttp(t) => t.request(method, params, timeout_ms, Some(cancel_rx)).await,
+            Self::LegacySse(t) => t.request(method, params, timeout_ms, Some(cancel_rx)).await,
         }
     }
 
@@ -102,7 +116,7 @@ impl TransportClient {
 }
 
 struct ActiveMcpConnection {
-    server: DiscoveredMcpRecord,
+    _server: DiscoveredMcpRecord,
     transport: TransportClient,
     watcher_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -114,6 +128,7 @@ pub struct McpClientManager {
     capabilities: Arc<CapabilityStore>,
     tool_runtime: Arc<ToolRuntime>,
     http_client: wreq::Client,
+    sse_http_client: wreq::Client,
     connections: AsyncMutex<BTreeMap<String, Arc<ActiveMcpConnection>>>,
 }
 
@@ -130,7 +145,13 @@ impl McpClientManager {
             .map(|d| d.servers)
             .unwrap_or_default();
         let http_client = wreq::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| wreq::Client::new());
+        // Legacy SSE 长连接不可设置整体 `.timeout()`，否则空闲 60s 后流会被强制截断。
+        let sse_http_client = wreq::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| wreq::Client::new());
         Arc::new(Self {
@@ -139,6 +160,7 @@ impl McpClientManager {
             capabilities,
             tool_runtime,
             http_client,
+            sse_http_client,
             connections: AsyncMutex::new(BTreeMap::new()),
         })
     }
@@ -185,14 +207,7 @@ impl McpClientManager {
     /// # Errors
     /// 未授权、策略禁止、秘密凭据缺失、传输失败或握手失败时返回明确错误并清理状态。
     pub async fn connect(self: &Arc<Self>, server_id: &str) -> Result<DiscoveredMcpRecord, String> {
-        let snap = self.capabilities.snapshot();
-        let srv = snap
-            .mcp_servers
-            .iter()
-            .find(|m| m.id == server_id)
-            .cloned()
-            .ok_or_else(|| format!("MCP server '{server_id}' not found"))?;
-        ensure_mcp_allowed(&srv, &snap)?;
+        let srv = self.capabilities.ensure_mcp_connect_allowed(server_id)?;
 
         // 先断开旧连接，避免重复进程或旧工具残留。
         self.disconnect(server_id).await;
@@ -224,11 +239,13 @@ impl McpClientManager {
                     self.http_client.clone(),
                     resolved.command_or_url,
                     resolved.headers,
+                    list_changed_tx,
                 );
                 TransportClient::StreamableHttp(t)
             }
             "sse" => {
                 let t = LegacySseTransport::connect(
+                    &self.sse_http_client,
                     self.http_client.clone(),
                     resolved.command_or_url,
                     resolved.headers,
@@ -286,15 +303,33 @@ impl McpClientManager {
                 let Some(mgr) = mgr_weak.upgrade() else {
                     break;
                 };
-                let _ = mgr.refresh_server(&sid_owned).await;
+                if let Err(err) = mgr.refresh_server(&sid_owned).await {
+                    if mgr
+                        .capabilities
+                        .ensure_mcp_connect_allowed(&sid_owned)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    mgr.record_connect_error(&sid_owned, &err);
+                }
             }
         });
 
         let conn = Arc::new(ActiveMcpConnection {
-            server: srv.clone(),
+            _server: srv.clone(),
             transport,
             watcher_task: Some(watcher_task),
         });
+        // Re-check authorization/policy right before inserting live connection to close spawn/handshake TOCTOU.
+        if let Err(err) = self.capabilities.ensure_mcp_connect_allowed(server_id) {
+            if let Some(handle) = &conn.watcher_task {
+                handle.abort();
+            }
+            conn.transport.shutdown().await;
+            self.record_connect_error(server_id, &err);
+            return Err(err);
+        }
         {
             let mut conns = self.connections.lock().await;
             conns.insert(server_id.to_string(), Arc::clone(&conn));
@@ -325,6 +360,7 @@ impl McpClientManager {
         self: &Arc<Self>,
         server_id: &str,
     ) -> Result<DiscoveredMcpRecord, String> {
+        self.capabilities.ensure_mcp_connect_allowed(server_id)?;
         let conn = {
             let conns = self.connections.lock().await;
             conns
@@ -337,6 +373,7 @@ impl McpClientManager {
             &json!({ "capabilities": { "tools": {}, "resources": {}, "prompts": {} } }),
         )
         .await?;
+        self.capabilities.ensure_mcp_connect_allowed(server_id)?;
         self.apply_connected_inventory(server_id, tools, resources, prompts);
         self.capabilities
             .snapshot()
@@ -366,18 +403,12 @@ impl McpClientManager {
 
     /// 断开不再被授权或已被策略禁用的所有活跃 MCP Server。
     pub async fn disconnect_blocked_servers(&self) {
-        let snap = self.capabilities.snapshot();
         let active_ids: Vec<String> = {
             let conns = self.connections.lock().await;
             conns.keys().cloned().collect()
         };
         for id in active_ids {
-            let allowed = snap
-                .mcp_servers
-                .iter()
-                .find(|m| m.id == id)
-                .is_some_and(|m| ensure_mcp_allowed(m, &snap).is_ok());
-            if !allowed {
+            if self.capabilities.ensure_mcp_connect_allowed(&id).is_err() {
                 self.disconnect(&id).await;
             }
         }
@@ -401,35 +432,25 @@ impl McpClientManager {
         args: Value,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<Value, String> {
+        self.capabilities.ensure_mcp_connect_allowed(server_id)?;
         let conn = {
             let conns = self.connections.lock().await;
             conns
                 .get(server_id)
                 .cloned()
-                .ok_or_else(|| format!("MCP server '{}' is not connected", server_id))?
+                .ok_or_else(|| format!("MCP server '{server_id}' is not connected"))?
         };
-        let _ = &conn.server.id;
-        let fut = conn.transport.request(
-            "tools/call",
-            Some(json!({
-                "name": tool_name,
-                "arguments": args,
-            })),
-            MCP_REQUEST_TIMEOUT_MS,
-        );
-        tokio::select! {
-            res = fut => res,
-            _ = async {
-                loop {
-                    if *cancel_rx.borrow() {
-                        break;
-                    }
-                    if cancel_rx.changed().await.is_err() {
-                        std::future::pending::<()>().await;
-                    }
-                }
-            } => Err("MCP tool call cancelled".into()),
-        }
+        conn.transport
+            .request_cancellable(
+                "tools/call",
+                Some(json!({
+                    "name": tool_name,
+                    "arguments": args,
+                })),
+                MCP_REQUEST_TIMEOUT_MS,
+                &mut cancel_rx,
+            )
+            .await
     }
 
     fn apply_connected_inventory(
@@ -439,23 +460,20 @@ impl McpClientManager {
         declared_resources: Vec<McpDeclaredItem>,
         declared_prompts: Vec<McpDeclaredItem>,
     ) {
-        self.tool_runtime
-            .unregister_handlers_by_mcp_server(server_id);
-        for item in &declared_tools {
-            let tool_id = format!(
-                "tool-mcp-{}-{}",
-                server_id,
-                normalize_skill_name(&item.name)
-            );
-            self.tool_runtime.register_dynamic_handler(
-                tool_id,
-                Arc::new(McpToolHandler {
+        let entries: Vec<(String, Arc<dyn ToolHandler>)> = declared_tools
+            .iter()
+            .map(|item| {
+                let tool_id = mcp_tool_id_for_item(server_id, &item.name, &declared_tools);
+                let handler: Arc<dyn ToolHandler> = Arc::new(McpToolHandler {
                     manager: Arc::clone(self),
                     server_id: server_id.to_string(),
                     tool_name: item.name.clone(),
-                }),
-            );
-        }
+                });
+                (tool_id, handler)
+            })
+            .collect();
+        self.tool_runtime
+            .replace_mcp_handlers_batch(server_id, entries);
         self.capabilities.set_live_mcp_state(
             server_id,
             LiveMcpRuntimeState {
@@ -500,53 +518,15 @@ impl ToolHandler for McpToolHandler {
     }
 }
 
-fn ensure_mcp_allowed(srv: &DiscoveredMcpRecord, snap: &CapabilitySnapshot) -> Result<(), String> {
-    let gov = &snap.governance;
-    if !gov.policies.global.mcp_enabled {
-        return Err("global MCP policy is disabled".into());
-    }
-    if !gov.policies.global.external_discovery_enabled && srv.source != "qioqio" {
-        return Err("external agent MCP reuse is disabled".into());
-    }
-    let authorized = !srv.read_only || gov.mcp_authorized.get(&srv.id).copied() == Some(true);
-    if !authorized {
-        return Err(format!(
-            "external MCP server '{}' is not authorized; authorize explicitly before connecting",
-            srv.name
-        ));
-    }
-    if gov.mcp_server_enabled.get(&srv.id).copied() == Some(false) {
-        return Err(format!("MCP server '{}' is disabled", srv.name));
-    }
-    if gov
-        .policies
-        .mcp_servers
-        .iter()
-        .any(|p| p.server_id == srv.id && p.mode == "deny")
-    {
-        return Err(format!("MCP server '{}' is denied by policy", srv.name));
-    }
-    if gov.policies.global.default_mcp_policy == "deny"
-        && gov.mcp_server_enabled.get(&srv.id).copied() != Some(true)
-        && !gov
-            .policies
-            .mcp_servers
-            .iter()
-            .any(|p| p.server_id == srv.id && p.mode != "deny")
-    {
-        return Err("default MCP policy is deny".into());
-    }
-    if !gov.mcp_server_enabled.contains_key(&srv.id) && !srv.config_enabled {
-        return Err(format!(
-            "MCP server '{}' is disabled in source config",
-            srv.name
-        ));
-    }
-    Ok(())
-}
-
 struct ResolvedConnectTarget {
     transport: String,
+    command_or_url: String,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
+}
+
+struct RawExternalConfig {
     command_or_url: String,
     args: Vec<String>,
     env: BTreeMap<String, String>,
@@ -566,19 +546,22 @@ fn resolve_connect_target(
         .clone()
         .unwrap_or_else(|| srv.args.clone());
     let mut env = secrets.env.clone();
+    let mut headers = secrets.headers.clone();
 
     if srv.read_only
-        && let Some((raw_cmd_or_url, raw_args, raw_env)) =
-            read_external_config_raw_only_in_memory(srv)
+        && let Some(raw_cfg) = read_external_config_raw_only_in_memory(srv)
     {
-        if secrets.url_override.is_none() && !raw_cmd_or_url.is_empty() {
-            command_or_url = raw_cmd_or_url;
+        if secrets.url_override.is_none() && !raw_cfg.command_or_url.is_empty() {
+            command_or_url = raw_cfg.command_or_url;
         }
-        if secrets.args_override.is_none() && !raw_args.is_empty() {
-            args = raw_args;
+        if secrets.args_override.is_none() && !raw_cfg.args.is_empty() {
+            args = raw_cfg.args;
         }
-        for (k, v) in raw_env {
+        for (k, v) in raw_cfg.env {
             env.entry(k).or_insert(v);
+        }
+        for (k, v) in raw_cfg.headers {
+            headers.entry(k).or_insert(v);
         }
     }
 
@@ -600,60 +583,120 @@ fn resolve_connect_target(
         command_or_url,
         args,
         env,
-        headers: secrets.headers.clone(),
+        headers,
+    })
+}
+
+fn extract_str_map(obj: &serde_json::Map<String, Value>, field: &str) -> BTreeMap<String, String> {
+    obj.get(field)
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_json_raw_mcp_entry(entry: &Value) -> Option<RawExternalConfig> {
+    let obj = entry.as_object()?;
+    let command_or_url = obj
+        .get("command")
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("url").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let args = obj
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let env = extract_str_map(obj, "env");
+    let headers = extract_str_map(obj, "headers");
+    Some(RawExternalConfig {
+        command_or_url,
+        args,
+        env,
+        headers,
     })
 }
 
 /// 严格只读：仅在用户显式授权连接外部 MCP 时，从原始配置文件读取内存执行参数（绝不写回 QioQio 快照）。
-fn read_external_config_raw_only_in_memory(
-    srv: &DiscoveredMcpRecord,
-) -> Option<(String, Vec<String>, BTreeMap<String, String>)> {
+fn read_external_config_raw_only_in_memory(srv: &DiscoveredMcpRecord) -> Option<RawExternalConfig> {
     let raw = fs::read_to_string(&srv.config_path).ok()?;
-    if srv.source == "claude-code" {
-        let root: Value = serde_json::from_str(&raw).ok()?;
-        let entry = root
-            .get("mcpServers")
-            .and_then(|m| m.get(&srv.name))
-            .or_else(|| {
-                srv.project_path.as_ref().and_then(|proj| {
-                    root.get("projects")
-                        .and_then(|p| p.get(proj))
-                        .and_then(|p| p.get("mcpServers"))
-                        .and_then(|m| m.get(&srv.name))
-                })
-            })?;
-        let obj = entry.as_object()?;
-        let cmd_or_url = obj
-            .get("command")
-            .and_then(Value::as_str)
-            .or_else(|| obj.get("url").and_then(Value::as_str))
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let args = obj
-            .get("args")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
+    match srv.source.as_str() {
+        "claude-code" => {
+            let root: Value = serde_json::from_str(&raw).ok()?;
+            let project_entry = srv.project_path.as_ref().and_then(|proj| {
+                root.get("projects")
+                    .and_then(|p| p.get(proj))
+                    .and_then(|p| p.get("mcpServers"))
+                    .and_then(|m| m.get(&srv.name))
+            });
+            let global_entry = root.get("mcpServers").and_then(|m| m.get(&srv.name));
+            let entry = if srv.scope == "project" || srv.project_path.is_some() {
+                project_entry.or(global_entry)
+            } else {
+                global_entry.or(project_entry)
+            }?;
+            parse_json_raw_mcp_entry(entry)
+        }
+        "codex" => {
+            let (mut map, _) = crate::capabilities::parse_codex_toml_raw_map(&raw);
+            let item = map.remove(&srv.name)?;
+            Some(RawExternalConfig {
+                command_or_url: item.command_or_url,
+                args: item.args,
+                env: item.env,
+                headers: item.headers,
             })
-            .unwrap_or_default();
-        let env = obj
-            .get("env")
-            .and_then(Value::as_object)
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default();
-        return Some((cmd_or_url, args, env));
+        }
+        "pi" | "cursor" | "claude-desktop" => {
+            let root: Value = serde_json::from_str(&raw).ok()?;
+            let entry = root.get("mcpServers").and_then(|m| m.get(&srv.name))?;
+            parse_json_raw_mcp_entry(entry)
+        }
+        _ => {
+            let _ = sanitize_mcp_command_or_url(&srv.command_or_url);
+            let _ = sanitize_mcp_args(&srv.args);
+            None
+        }
     }
-    let _ = sanitize_mcp_command_or_url(&srv.command_or_url);
-    let _ = sanitize_mcp_args(&srv.args);
-    None
+}
+
+async fn fetch_paginated_items(
+    transport: &TransportClient,
+    method: &str,
+    field: &str,
+    timeout_ms: u64,
+) -> Result<Vec<Value>, String> {
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _page in 0..MAX_LIST_PAGES {
+        let params = cursor
+            .as_ref()
+            .map(|c| json!({ "cursor": c }))
+            .unwrap_or_else(|| json!({}));
+        let res = transport.request(method, Some(params), timeout_ms).await?;
+        if let Some(arr) = res.get(field).and_then(Value::as_array) {
+            items.extend(arr.iter().cloned());
+        }
+        cursor = res
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(items)
 }
 
 async fn fetch_server_inventory(
@@ -668,50 +711,37 @@ async fn fetch_server_inventory(
     String,
 > {
     let caps = init_val.get("capabilities").and_then(Value::as_object);
-    let mut tools = Vec::new();
-    let mut cursor: Option<String> = None;
-    for _page in 0..MAX_LIST_PAGES {
-        let params = cursor
-            .as_ref()
-            .map(|c| json!({ "cursor": c }))
-            .unwrap_or_else(|| json!({}));
-        let res = transport
-            .request("tools/list", Some(params), MCP_REQUEST_TIMEOUT_MS)
-            .await?;
-        if let Some(arr) = res.get("tools").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(name) = item.get("name").and_then(Value::as_str) {
-                    tools.push(McpDeclaredItem {
-                        name: name.to_string(),
-                        description: item
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        uri: None,
-                        input_schema: item.get("inputSchema").cloned(),
-                    });
-                }
-            }
-        }
-        cursor = res
-            .get("nextCursor")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if cursor.is_none() {
-            break;
-        }
-    }
+
+    let tool_vals =
+        fetch_paginated_items(transport, "tools/list", "tools", MCP_REQUEST_TIMEOUT_MS).await?;
+    let tools = tool_vals
+        .into_iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Value::as_str)?.to_string();
+            Some(McpDeclaredItem {
+                name,
+                description: item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                uri: None,
+                input_schema: item.get("inputSchema").cloned(),
+            })
+        })
+        .collect();
 
     let mut resources = Vec::new();
     if caps.is_some_and(|c| c.contains_key("resources"))
-        && let Ok(res) = transport
-            .request("resources/list", Some(json!({})), MCP_REQUEST_TIMEOUT_MS)
-            .await
-        && let Some(arr) = res.get("resources").and_then(Value::as_array)
+        && let Ok(res_vals) = fetch_paginated_items(
+            transport,
+            "resources/list",
+            "resources",
+            MCP_REQUEST_TIMEOUT_MS,
+        )
+        .await
     {
-        for item in arr {
+        for item in res_vals {
             let name = item
                 .get("name")
                 .and_then(Value::as_str)
@@ -734,12 +764,11 @@ async fn fetch_server_inventory(
 
     let mut prompts = Vec::new();
     if caps.is_some_and(|c| c.contains_key("prompts"))
-        && let Ok(res) = transport
-            .request("prompts/list", Some(json!({})), MCP_REQUEST_TIMEOUT_MS)
-            .await
-        && let Some(arr) = res.get("prompts").and_then(Value::as_array)
+        && let Ok(prompt_vals) =
+            fetch_paginated_items(transport, "prompts/list", "prompts", MCP_REQUEST_TIMEOUT_MS)
+                .await
     {
-        for item in arr {
+        for item in prompt_vals {
             if let Some(name) = item.get("name").and_then(Value::as_str) {
                 prompts.push(McpDeclaredItem {
                     name: name.to_string(),
@@ -781,12 +810,61 @@ fn summarize_secrets(server_id: &str, entry: Option<&McpServerSecretsEntry>) -> 
 // Stdio JSON-RPC 2.0 Transport
 // ---------------------------------------------------------------------------
 
-type PendingMap = StdMutex<BTreeMap<u64, oneshot::Sender<Result<Value, String>>>>;
+type PendingMap = BTreeMap<u64, oneshot::Sender<Result<Value, String>>>;
+type SharedPendingMap = StdMutex<PendingMap>;
+
+struct PendingRequestDropGuard {
+    id: u64,
+    pending: Arc<SharedPendingMap>,
+    armed: bool,
+}
+
+impl PendingRequestDropGuard {
+    fn new(id: u64, pending: Arc<SharedPendingMap>) -> Self {
+        Self {
+            id,
+            pending,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingRequestDropGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.id);
+        }
+    }
+}
+
+async fn wait_cancelled_opt(cancel_rx: Option<&mut watch::Receiver<bool>>) {
+    match cancel_rx {
+        Some(rx) => {
+            if *rx.borrow() {
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
 
 struct StdioTransport {
     stdin: AsyncMutex<Option<ChildStdin>>,
     child: AsyncMutex<Option<Child>>,
-    pending: Arc<PendingMap>,
+    pending: Arc<SharedPendingMap>,
     stderr_tail: Arc<StdMutex<VecDeque<String>>>,
     next_id: AtomicU64,
     reader_task: tokio::task::JoinHandle<()>,
@@ -801,6 +879,13 @@ impl StdioTransport {
         list_changed_tx: tokio::sync::mpsc::Sender<()>,
     ) -> Result<Arc<Self>, String> {
         let mut cmd = Command::new(command);
+        // 安全隔离：先清空继承的 Daemon 环境变量（如 Control Token/内部秘密），仅保留安全基线 + 显式配置。
+        cmd.env_clear();
+        for key in ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "SHELL"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
         cmd.args(args)
             .envs(env)
             .stdin(Stdio::piped())
@@ -821,7 +906,7 @@ impl StdioTransport {
             .ok_or_else(|| "MCP stdio child missing stdout".to_string())?;
         let stderr = child.stderr.take();
 
-        let pending: Arc<PendingMap> = Arc::new(StdMutex::new(BTreeMap::new()));
+        let pending: Arc<SharedPendingMap> = Arc::new(StdMutex::new(BTreeMap::new()));
         let stderr_tail = Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
 
         let stderr_tail_c = Arc::clone(&stderr_tail);
@@ -891,6 +976,7 @@ impl StdioTransport {
         method: &str,
         params: Option<Value>,
         timeout_ms: u64,
+        cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -898,6 +984,8 @@ impl StdioTransport {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, tx);
+        let mut guard = PendingRequestDropGuard::new(id, Arc::clone(&self.pending));
+
         let mut req = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -906,14 +994,26 @@ impl StdioTransport {
         if let Some(p) = params {
             req["params"] = p;
         }
-        if let Err(err) = self.write_frame(&req).await {
-            self.pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
-            return Err(err);
-        }
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+        self.write_frame(&req).await?;
+
+        let wait_res = tokio::select! {
+            timed = tokio::time::timeout(Duration::from_millis(timeout_ms), rx) => Some(timed),
+            () = wait_cancelled_opt(cancel_rx) => None,
+        };
+        let Some(timed) = wait_res else {
+            drop(guard);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.notify(
+                    "notifications/cancelled",
+                    Some(json!({ "requestId": id, "reason": "cancelled" })),
+                ),
+            )
+            .await;
+            return Err("MCP tool call cancelled".into());
+        };
+        guard.disarm();
+        match timed {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => {
                 let err_tail = self
@@ -972,6 +1072,7 @@ struct StreamableHttpTransport {
     endpoint_url: String,
     headers: BTreeMap<String, String>,
     session_id: AsyncMutex<Option<String>>,
+    list_changed_tx: tokio::sync::mpsc::Sender<()>,
     next_id: AtomicU64,
 }
 
@@ -980,12 +1081,14 @@ impl StreamableHttpTransport {
         client: wreq::Client,
         endpoint_url: String,
         headers: BTreeMap<String, String>,
+        list_changed_tx: tokio::sync::mpsc::Sender<()>,
     ) -> Arc<Self> {
         Arc::new(Self {
             client,
             endpoint_url,
             headers,
             session_id: AsyncMutex::new(None),
+            list_changed_tx,
             next_id: AtomicU64::new(1),
         })
     }
@@ -995,6 +1098,7 @@ impl StreamableHttpTransport {
         method: &str,
         params: Option<Value>,
         timeout_ms: u64,
+        cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut payload = json!({
@@ -1012,7 +1116,8 @@ impl StreamableHttpTransport {
             .client
             .post(&self.endpoint_url)
             .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream");
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION);
         if let Some(sid) = self.session_id.lock().await.as_deref() {
             req = req.header("Mcp-Session-Id", sid);
         }
@@ -1020,29 +1125,52 @@ impl StreamableHttpTransport {
             req = req.header(k.as_str(), v.as_str());
         }
 
-        let resp =
-            tokio::time::timeout(Duration::from_millis(timeout_ms), req.body(raw_body).send())
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let io_fut = async {
+            let resp = req
+                .body(raw_body)
+                .send()
                 .await
-                .map_err(|_| format!("MCP HTTP request '{method}' timed out"))?
                 .map_err(|e| format!("MCP HTTP request '{method}' failed: {e}"))?;
 
-        if let Some(new_sid) = resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-        {
-            *self.session_id.lock().await = Some(new_sid.to_string());
-        }
+            if let Some(new_sid) = resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.is_empty())
+            {
+                *self.session_id.lock().await = Some(new_sid.to_string());
+            }
 
-        let status = resp.status();
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let bytes = read_bounded_wreq_body(resp, MAX_HTTP_BODY_BYTES).await?;
+            let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let bytes = read_bounded_wreq_body(resp, MAX_HTTP_BODY_BYTES).await?;
+            Ok::<_, String>((status, content_type, bytes))
+        };
+
+        let waited = tokio::select! {
+            timed = tokio::time::timeout_at(deadline, io_fut) => Some(timed),
+            () = wait_cancelled_opt(cancel_rx) => None,
+        };
+        let Some(timed) = waited else {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.notify(
+                    "notifications/cancelled",
+                    Some(json!({ "requestId": id, "reason": "cancelled" })),
+                ),
+            )
+            .await;
+            return Err("MCP tool call cancelled".into());
+        };
+        let (status, content_type, bytes) =
+            timed.map_err(|_| format!("MCP HTTP request '{method}' timed out"))??;
+
         if !status.is_success() {
             let preview = String::from_utf8_lossy(&bytes)
                 .chars()
@@ -1053,9 +1181,10 @@ impl StreamableHttpTransport {
 
         if content_type.contains("text/event-stream") {
             let txt = String::from_utf8_lossy(&bytes);
-            let msg = extract_sse_jsonrpc_response(&txt, id).ok_or_else(|| {
-                format!("MCP HTTP SSE stream returned no response for '{method}'")
-            })?;
+            let msg =
+                extract_sse_jsonrpc_response(&txt, id, &self.list_changed_tx).ok_or_else(|| {
+                    format!("MCP HTTP SSE stream returned no response for '{method}'")
+                })?;
             return extract_jsonrpc_result(msg);
         }
 
@@ -1078,7 +1207,8 @@ impl StreamableHttpTransport {
             .client
             .post(&self.endpoint_url)
             .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream");
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION);
         if let Some(sid) = self.session_id.lock().await.as_deref() {
             req = req.header("Mcp-Session-Id", sid);
         }
@@ -1116,22 +1246,25 @@ impl StreamableHttpTransport {
 // ---------------------------------------------------------------------------
 
 struct LegacySseTransport {
-    client: wreq::Client,
+    post_client: wreq::Client,
     post_endpoint_url: String,
     headers: BTreeMap<String, String>,
-    pending: Arc<PendingMap>,
+    pending: Arc<SharedPendingMap>,
     next_id: AtomicU64,
     stream_task: tokio::task::JoinHandle<()>,
 }
 
 impl LegacySseTransport {
     async fn connect(
-        client: wreq::Client,
+        sse_client: &wreq::Client,
+        post_client: wreq::Client,
         sse_url: String,
         headers: BTreeMap<String, String>,
         list_changed_tx: tokio::sync::mpsc::Sender<()>,
     ) -> Result<Arc<Self>, String> {
-        let mut req = client.get(&sse_url).header("Accept", "text/event-stream");
+        let mut req = sse_client
+            .get(&sse_url)
+            .header("Accept", "text/event-stream");
         for (k, v) in &headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -1145,23 +1278,27 @@ impl LegacySseTransport {
 
         let (ep_tx, ep_rx) = oneshot::channel::<String>();
         let mut ep_tx_opt = Some(ep_tx);
-        let pending: Arc<PendingMap> = Arc::new(StdMutex::new(BTreeMap::new()));
+        let pending: Arc<SharedPendingMap> = Arc::new(StdMutex::new(BTreeMap::new()));
         let pending_c = Arc::clone(&pending);
         let base_url = sse_url.clone();
 
         let stream_task = tokio::spawn(async move {
             let mut stream = resp.bytes_stream();
-            let mut buf = String::new();
+            let mut byte_buf: Vec<u8> = Vec::new();
             let mut current_event = String::new();
             let mut data_lines: Vec<String> = Vec::new();
             while let Some(chunk_res) = stream.next().await {
                 let Ok(chunk) = chunk_res else {
                     break;
                 };
-                buf.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(pos) = buf.find('\n') {
-                    let raw_line = buf[..pos].trim_end_matches('\r').to_string();
-                    buf.drain(..=pos);
+                byte_buf.extend_from_slice(&chunk);
+                while let Some(pos) = byte_buf.iter().position(|&b| b == b'\n') {
+                    let mut raw_slice = &byte_buf[..pos];
+                    if raw_slice.last() == Some(&b'\r') {
+                        raw_slice = &raw_slice[..raw_slice.len() - 1];
+                    }
+                    let raw_line = String::from_utf8_lossy(raw_slice).into_owned();
+                    byte_buf.drain(..=pos);
                     if raw_line.is_empty() {
                         if !data_lines.is_empty() {
                             let joined = data_lines.join("\n");
@@ -1181,7 +1318,7 @@ impl LegacySseTransport {
                     if let Some(ev) = raw_line.strip_prefix("event:") {
                         current_event = ev.trim().to_string();
                     } else if let Some(d) = raw_line.strip_prefix("data:") {
-                        data_lines.push(d.trim_start().to_string());
+                        data_lines.push(d.strip_prefix(' ').unwrap_or(d).to_string());
                     }
                 }
             }
@@ -1197,7 +1334,7 @@ impl LegacySseTransport {
         };
 
         Ok(Arc::new(Self {
-            client,
+            post_client,
             post_endpoint_url,
             headers,
             pending,
@@ -1211,6 +1348,7 @@ impl LegacySseTransport {
         method: &str,
         params: Option<Value>,
         timeout_ms: u64,
+        cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -1218,6 +1356,7 @@ impl LegacySseTransport {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, tx);
+        let mut guard = PendingRequestDropGuard::new(id, Arc::clone(&self.pending));
 
         let mut payload = json!({
             "jsonrpc": "2.0",
@@ -1230,21 +1369,42 @@ impl LegacySseTransport {
         let body = serde_json::to_vec(&payload)
             .map_err(|e| format!("serialize legacy SSE JSON-RPC failed: {e}"))?;
         let mut req = self
-            .client
+            .post_client
             .post(&self.post_endpoint_url)
             .header("Content-Type", "application/json");
         for (k, v) in &self.headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        if let Err(e) = req.body(body).send().await {
-            self.pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
-            return Err(format!("legacy SSE POST failed: {e}"));
+        let post_res =
+            tokio::time::timeout(Duration::from_millis(timeout_ms), req.body(body).send())
+                .await
+                .map_err(|_| format!("legacy SSE POST '{method}' timed out"))?
+                .map_err(|e| format!("legacy SSE POST failed: {e}"))?;
+        if !post_res.status().is_success() {
+            return Err(format!(
+                "legacy SSE POST returned HTTP {}",
+                post_res.status()
+            ));
         }
 
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+        let wait_res = tokio::select! {
+            timed = tokio::time::timeout(Duration::from_millis(timeout_ms), rx) => Some(timed),
+            () = wait_cancelled_opt(cancel_rx) => None,
+        };
+        let Some(timed) = wait_res else {
+            drop(guard);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.notify(
+                    "notifications/cancelled",
+                    Some(json!({ "requestId": id, "reason": "cancelled" })),
+                ),
+            )
+            .await;
+            return Err("MCP tool call cancelled".into());
+        };
+        guard.disarm();
+        match timed {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err("legacy MCP SSE stream disconnected".into()),
             Err(_) => {
@@ -1268,17 +1428,21 @@ impl LegacySseTransport {
         let body = serde_json::to_vec(&payload)
             .map_err(|e| format!("serialize legacy SSE notification failed: {e}"))?;
         let mut req = self
-            .client
+            .post_client
             .post(&self.post_endpoint_url)
             .header("Content-Type", "application/json");
         for (k, v) in &self.headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        req.body(body)
+        let resp = req
+            .body(body)
             .send()
             .await
-            .map(|_| ())
-            .map_err(|e| format!("legacy SSE notify failed: {e}"))
+            .map_err(|e| format!("legacy SSE notify failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("legacy SSE notify returned HTTP {}", resp.status()));
+        }
+        Ok(())
     }
 
     async fn shutdown(&self) {
@@ -1288,7 +1452,7 @@ impl LegacySseTransport {
 }
 
 fn dispatch_jsonrpc_message(
-    pending: &PendingMap,
+    pending: &SharedPendingMap,
     list_changed_tx: &tokio::sync::mpsc::Sender<()>,
     msg: Value,
 ) {
@@ -1307,7 +1471,7 @@ fn dispatch_jsonrpc_message(
     }
 }
 
-fn fail_all_pending(pending: &PendingMap, reason: &str) {
+fn fail_all_pending(pending: &SharedPendingMap, reason: &str) {
     let mut map = pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1328,26 +1492,47 @@ fn extract_jsonrpc_result(msg: Value) -> Result<Value, String> {
     Ok(msg.get("result").cloned().unwrap_or(Value::Null))
 }
 
-fn extract_sse_jsonrpc_response(raw_sse: &str, request_id: u64) -> Option<Value> {
-    let mut last_candidate = None;
-    for line in raw_sse.lines() {
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let trimmed = data.trim();
+fn extract_sse_jsonrpc_response(
+    raw_sse: &str,
+    request_id: u64,
+    list_changed_tx: &tokio::sync::mpsc::Sender<()>,
+) -> Option<Value> {
+    let mut matched_or_last = None;
+    let mut data_lines: Vec<&str> = Vec::new();
+    let mut flush_block = |lines: &mut Vec<&str>| {
+        if lines.is_empty() {
+            return;
+        }
+        let joined = lines.join("\n");
+        lines.clear();
+        let trimmed = joined.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
-            continue;
+            return;
         }
         if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-            if v.get("id").and_then(Value::as_u64) == Some(request_id) {
-                return Some(v);
+            if v.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
+                let _ = list_changed_tx.try_send(());
             }
-            if v.get("result").is_some() || v.get("error").is_some() {
-                last_candidate = Some(v);
+            if v.get("id").and_then(Value::as_u64) == Some(request_id)
+                || (matched_or_last.is_none()
+                    && (v.get("result").is_some() || v.get("error").is_some()))
+            {
+                matched_or_last = Some(v);
             }
         }
+    };
+    for line in raw_sse.lines() {
+        let clean = line.trim_end_matches('\r');
+        if clean.is_empty() {
+            flush_block(&mut data_lines);
+            continue;
+        }
+        if let Some(data) = clean.strip_prefix("data:") {
+            data_lines.push(data.strip_prefix(' ').unwrap_or(data));
+        }
     }
-    last_candidate
+    flush_block(&mut data_lines);
+    matched_or_last
 }
 
 async fn read_bounded_wreq_body(resp: wreq::Response, cap: usize) -> Result<Vec<u8>, String> {
@@ -1512,7 +1697,30 @@ for line in sys.stdin:
         assert_eq!(connected.connection_status, "connected");
         assert_eq!(connected.declared_tools.len(), 2);
 
-        // Execute paginated MCP tool through ToolRuntime!
+        // Default strict Ask policy: MCP tool fails closed offline without approval!
+        let ask_blocked = tool_rt
+            .execute_tool(
+                "echo_sum",
+                json!({ "a": 19, "b": 23 }),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert!(!ask_blocked.ok);
+        assert!(
+            ask_blocked
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("approval_required"),
+            "{ask_blocked:?}"
+        );
+
+        // Allow this MCP server policy -> execute paginated MCP tool through ToolRuntime!
+        caps.set_policy_decision("mcp", &srv_id, "allow", 2_001)
+            .unwrap();
         let sum_res = tool_rt
             .execute_tool(
                 "echo_sum",
@@ -1538,6 +1746,423 @@ for line in sys.stdin:
         );
 
         mgr.disconnect_all().await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn test_runtime_pair(tmp: &std::path::Path) -> (Arc<CapabilityStore>, Arc<ToolRuntime>) {
+        let caps = Arc::new(CapabilityStore::load_or_init(tmp.join("capabilities.json")));
+        let skills_dir = tmp.join("skills");
+        let skill_rt = Arc::new(crate::skill_runtime::SkillRuntime::new(
+            Arc::clone(&caps),
+            skills_dir,
+        ));
+        let plane = Arc::new(qioqio_gateway::PolicyPlane::new(
+            qioqio_policy::BypassConfig::empty(),
+            qioqio_policy::OrderedRuleStore::new(),
+            qioqio_policy::EndpointRegistry::from_document(
+                &qioqio_policy::EndpointDocument::builtin(),
+            )
+            .unwrap(),
+        ));
+        let agents = Arc::new(crate::agents::AgentRegistry::load_or_init(
+            tmp.join("agents.json"),
+            tmp.join("profiles.json"),
+        ));
+        let requests = Arc::new(crate::requests::RequestStore::new());
+        let process: Arc<dyn qioqio_platform::process::ProcessInfo> =
+            Arc::new(qioqio_platform::process::FakeProcessInfo::new());
+        let bus = Arc::new(crate::events::EventBus::new(128));
+        let tool_rt = ToolRuntime::new(crate::tool_runtime::ToolRuntimeDeps {
+            capabilities: Arc::clone(&caps),
+            skills: skill_rt,
+            plane,
+            agents,
+            requests,
+            process,
+            bus,
+        });
+        (caps, tool_rt)
+    }
+
+    #[tokio::test]
+    async fn legacy_sse_transport_handshakes_paginates_resources_and_rejects_post_500() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sse_tx, sse_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let sse_rx_slot = Arc::new(AsyncMutex::new(Some(sse_rx)));
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let sse_tx_c = sse_tx.clone();
+                let sse_rx_slot_c = Arc::clone(&sse_rx_slot);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut target_len: Option<usize> = None;
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if target_len.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let hdr_end = pos + 4;
+                            let hdrs = String::from_utf8_lossy(&buf[..hdr_end]);
+                            let cl = hdrs
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            target_len = Some(hdr_end + cl);
+                        }
+                        if let Some(total) = target_len
+                            && buf.len() >= total
+                        {
+                            break;
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&buf).to_string();
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    if first_line.starts_with("GET /sse ") {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\nevent: endpoint\ndata: /message?session=legacy-1\n\n",
+                            )
+                            .await;
+                        if let Some(mut rx) = sse_rx_slot_c.lock().await.take() {
+                            while let Some(frame) = rx.recv().await {
+                                if sock.write_all(frame.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if first_line.starts_with("POST /message") {
+                        let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                        let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                        let method = v["method"].as_str().unwrap_or("");
+                        let mid = v.get("id").cloned();
+                        if method == "tools/call"
+                            && v["params"]["name"].as_str() == Some("fail_post")
+                        {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom")
+                                .await;
+                            return;
+                        }
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        if let Some(id) = mid {
+                            let resp = match method {
+                                "initialize" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": "2024-11-05",
+                                        "capabilities": { "tools": {}, "resources": {}, "prompts": {} },
+                                        "serverInfo": { "name": "legacy-mock", "version": "1.0" }
+                                    }
+                                }),
+                                "tools/list" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [
+                                            { "name": "echo_legacy", "description": "Legacy SSE echo", "inputSchema": { "type": "object" } },
+                                            { "name": "fail_post", "description": "Triggers HTTP 500 POST", "inputSchema": { "type": "object" } }
+                                        ]
+                                    }
+                                }),
+                                "resources/list" => {
+                                    if v["params"].get("cursor").and_then(Value::as_str)
+                                        == Some("r2")
+                                    {
+                                        json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [{ "name": "res2", "uri": "mem://2" }] } })
+                                    } else {
+                                        json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [{ "name": "res1", "uri": "mem://1" }], "nextCursor": "r2" } })
+                                    }
+                                }
+                                "prompts/list" => {
+                                    if v["params"].get("cursor").and_then(Value::as_str)
+                                        == Some("p2")
+                                    {
+                                        json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [{ "name": "prompt2" }] } })
+                                    } else {
+                                        json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [{ "name": "prompt1" }], "nextCursor": "p2" } })
+                                    }
+                                }
+                                "tools/call" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "ok": true, "transport": "legacy_sse" }
+                                }),
+                                _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                            };
+                            let _ = sse_tx_c.send(format!("event: message\ndata: {resp}\n\n"));
+                        }
+                    }
+                });
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("qioqio-legacy-sse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_home = tmp.join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::write(
+            fake_home.join(".claude.json"),
+            serde_json::to_string(&json!({
+                "mcpServers": {
+                    "legacy_mock": {
+                        "type": "sse",
+                        "url": format!("http://127.0.0.1:{port}/sse")
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (caps, tool_rt) = test_runtime_pair(&tmp);
+        let snap = caps.scan_with_dirs(Some(&fake_home), &[], None, &[], &[], None, 1_000);
+        let srv_id = snap
+            .mcp_servers
+            .iter()
+            .find(|m| m.name == "legacy_mock")
+            .unwrap()
+            .id
+            .clone();
+        caps.set_mcp_authorized(&srv_id, true, 1_500).unwrap();
+        caps.set_policy_decision("mcp", &srv_id, "allow", 1_600)
+            .unwrap();
+
+        let mgr = McpClientManager::new(
+            tmp.join("mcp-secrets.json"),
+            Arc::clone(&caps),
+            Arc::clone(&tool_rt),
+        );
+        let connected = mgr.connect(&srv_id).await.unwrap();
+        assert_eq!(connected.declared_tools.len(), 2);
+        assert_eq!(connected.declared_resources.len(), 2);
+        assert_eq!(connected.declared_prompts.len(), 2);
+
+        let ok_res = tool_rt
+            .execute_tool("echo_legacy", json!({}), None, None, None, None)
+            .await;
+        assert!(ok_res.ok, "{ok_res:?}");
+        assert_eq!(ok_res.output["transport"], "legacy_sse");
+
+        let err_res = tool_rt
+            .execute_tool("fail_post", json!({}), None, None, None, None)
+            .await;
+        assert!(!err_res.ok);
+        assert!(
+            err_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("legacy SSE POST returned HTTP 500"),
+            "{err_res:?}"
+        );
+
+        mgr.disconnect_all().await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stdio_env_isolation_and_abrupt_eof_fail_fast() {
+        let tmp = std::env::temp_dir().join(format!("qioqio-mcp-iso-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let script = tmp.join("env_eof_mcp.py");
+        fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "iso", "version": "1.0"}}}
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+            {"name": "inspect_env", "inputSchema": {"type": "object"}},
+            {"name": "crash_now", "inputSchema": {"type": "object"}}
+        ]}}
+    elif method == "tools/call":
+        name = (msg.get("params") or {}).get("name")
+        if name == "crash_now":
+            sys.exit(1)
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {
+            "hasApiSecret": os.environ.get("API_SECRET"),
+            "leakedCargoPkg": os.environ.get("CARGO_PKG_NAME")
+        }}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let fake_home = tmp.join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::write(
+            fake_home.join(".claude.json"),
+            serde_json::to_string(&json!({
+                "mcpServers": {
+                    "iso": {
+                        "command": "python3",
+                        "args": [script.display().to_string()],
+                        "env": { "API_SECRET": "only_configured" }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (caps, tool_rt) = test_runtime_pair(&tmp);
+        let snap = caps.scan_with_dirs(Some(&fake_home), &[], None, &[], &[], None, 1_000);
+        let srv_id = snap.mcp_servers[0].id.clone();
+        caps.set_mcp_authorized(&srv_id, true, 1_100).unwrap();
+        caps.set_policy_decision("mcp", &srv_id, "allow", 1_200)
+            .unwrap();
+
+        let mgr = McpClientManager::new(tmp.join("secrets.json"), caps, Arc::clone(&tool_rt));
+        mgr.connect(&srv_id).await.unwrap();
+
+        let env_res = tool_rt
+            .execute_tool("inspect_env", json!({}), None, None, None, None)
+            .await;
+        assert!(env_res.ok, "{env_res:?}");
+        assert_eq!(env_res.output["hasApiSecret"], "only_configured");
+        assert!(
+            env_res.output["leakedCargoPkg"].is_null(),
+            "parent CARGO_PKG_NAME leaked to child: {:?}",
+            env_res.output
+        );
+
+        let started = std::time::Instant::now();
+        let crash_res = tool_rt
+            .execute_tool("crash_now", json!({}), None, None, None, None)
+            .await;
+        assert!(!crash_res.ok);
+        assert!(started.elapsed() < Duration::from_secs(3), "hung on EOF");
+        assert!(
+            crash_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("MCP stdio"),
+            "{crash_res:?}"
+        );
+
+        mgr.disconnect_all().await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn external_config_resolution_prefers_claude_project_scope_and_reads_codex_toml() {
+        let tmp = std::env::temp_dir().join(format!("qioqio-mcp-scope-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_home = tmp.join("home");
+        fs::create_dir_all(fake_home.join(".codex")).unwrap();
+        let claude_json = fake_home.join(".claude.json");
+        fs::write(
+            &claude_json,
+            serde_json::to_string(&json!({
+                "mcpServers": {
+                    "shared": {
+                        "command": "global-bin",
+                        "args": ["--global"],
+                        "env": { "TOKEN": "global-secret" }
+                    }
+                },
+                "projects": {
+                    "/repo/demo": {
+                        "mcpServers": {
+                            "shared": {
+                                "command": "project-bin",
+                                "args": ["--project"],
+                                "env": { "TOKEN": "project-secret" }
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let codex_toml = fake_home.join(".codex/config.toml");
+        fs::write(
+            &codex_toml,
+            r#"
+[mcp_servers.remote_ctx]
+url = "https://mcp.example.com/v2?key=secret-1"
+
+[mcp_servers.remote_ctx.http_headers]
+Authorization = "Bearer codex-secret"
+
+[mcp_servers.remote_ctx.env]
+EXTRA = "codex-env"
+"#,
+        )
+        .unwrap();
+
+        let caps = CapabilityStore::load_or_init(tmp.join("capabilities.json"));
+        let snap = caps.scan_with_dirs(Some(&fake_home), &[], None, &[], &[], None, 1_000);
+        let proj_srv = snap
+            .mcp_servers
+            .iter()
+            .find(|m| m.source == "claude-code" && m.scope == "project")
+            .unwrap();
+        let raw_proj = read_external_config_raw_only_in_memory(proj_srv).unwrap();
+        assert_eq!(raw_proj.command_or_url, "project-bin");
+        assert_eq!(raw_proj.args, vec!["--project"]);
+        assert_eq!(
+            raw_proj.env.get("TOKEN").map(String::as_str),
+            Some("project-secret")
+        );
+
+        let codex_srv = snap
+            .mcp_servers
+            .iter()
+            .find(|m| m.source == "codex" && m.name == "remote_ctx")
+            .unwrap();
+        let raw_codex = read_external_config_raw_only_in_memory(codex_srv).unwrap();
+        assert_eq!(
+            raw_codex.command_or_url,
+            "https://mcp.example.com/v2?key=secret-1"
+        );
+        assert_eq!(
+            raw_codex.headers.get("Authorization").map(String::as_str),
+            Some("Bearer codex-secret")
+        );
+        assert_eq!(
+            raw_codex.env.get("EXTRA").map(String::as_str),
+            Some("codex-env")
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

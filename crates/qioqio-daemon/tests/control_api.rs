@@ -5333,12 +5333,42 @@ async fn discovery_endpoints_bypass_ingress_onboarding_and_live_group_routing_wo
     let seen_clone = std::sync::Arc::clone(&seen_upstream);
     tokio::spawn(async move {
         if let Ok((mut stream, _)) = upstream_listener.accept().await {
-            let mut buf = vec![0u8; 8192];
-            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut target_len: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if target_len.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let hdr_end = pos + 4;
+                    let hdrs = String::from_utf8_lossy(&raw[..hdr_end]);
+                    let cl = hdrs
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    target_len = Some(hdr_end + cl);
+                }
+                if let Some(total) = target_len
+                    && raw.len() >= total
+                {
+                    break;
+                }
+            }
             seen_clone
                 .lock()
                 .unwrap()
-                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                .push(String::from_utf8_lossy(&raw).into_owned());
             let body = r#"{"id":"chatcmpl-1","model":"provider-gpt4o-mapped","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -6117,7 +6147,65 @@ async fn mcp_server_and_streamable_http_client_end_to_end_with_revocation() {
     assert_eq!(connected.connection_status, "connected");
     assert_eq!(connected.declared_tools.len(), 1);
 
-    // 3. Call remote_ping via QioQio's Streamable HTTP MCP Server `/api/mcp`
+    // 3. Initialize MCP HTTP session bound to claude-code, open SSE stream, and test Ask enforcement
+    let init_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "initialize"
+    })
+    .to_string();
+    let init_res = http_request_with_headers(
+        running.port(),
+        "POST",
+        "/api/mcp",
+        Some(running.token()),
+        Some(&init_body),
+        &[("X-QioQio-Agent-Id", "claude-code")],
+    )
+    .await;
+    assert_eq!(init_res.status, 200, "{}", init_res.body);
+    let sid = init_res
+        .header("Mcp-Session-Id")
+        .expect("Mcp-Session-Id returned from initialize")
+        .to_string();
+
+    // Verify GET /api/mcp SSE connects cleanly and receives list_changed when capability toggles
+    let mut sse_sock = tokio::net::TcpStream::connect(("127.0.0.1", running.port()))
+        .await
+        .unwrap();
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sse_req = format!(
+            "GET /api/mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {sid}\r\n\r\n",
+            running.port(),
+            running.token()
+        );
+        sse_sock.write_all(sse_req.as_bytes()).await.unwrap();
+        let mut hdr_buf = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), sse_sock.read(&mut hdr_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let hdr_text = String::from_utf8_lossy(&hdr_buf[..n]);
+        assert!(hdr_text.contains("200 OK"), "{hdr_text}");
+    }
+
+    // Spoofing agent header on initialized session is strictly forbidden
+    let spoof_res = http_request_with_headers(
+        running.port(),
+        "POST",
+        "/api/mcp",
+        Some(running.token()),
+        Some(r#"{"jsonrpc":"2.0","id":101,"method":"ping"}"#),
+        &[
+            ("Mcp-Session-Id", sid.as_str()),
+            ("X-QioQio-Agent-Id", "codex"),
+        ],
+    )
+    .await;
+    assert_eq!(spoof_res.status, 403, "{}", spoof_res.body);
+
+    // Under default strict Ask policy, calling remote_ping fails closed offline
     let call_body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 11,
@@ -6128,12 +6216,39 @@ async fn mcp_server_and_streamable_http_client_end_to_end_with_revocation() {
         }
     })
     .to_string();
-    let call_res = http_request(
+    let offline_call = http_request_with_headers(
         running.port(),
         "POST",
         "/api/mcp",
         Some(running.token()),
         Some(&call_body),
+        &[("Mcp-Session-Id", sid.as_str())],
+    )
+    .await;
+    assert_eq!(offline_call.status, 200, "{}", offline_call.body);
+    assert_eq!(offline_call.json()["result"]["isError"], true);
+    assert!(
+        offline_call.json()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("approval_required")
+    );
+
+    // Explicitly allow http-mock MCP policy -> real call succeeds
+    running
+        .runtime
+        .0
+        .capabilities
+        .set_policy_decision("mcp", "http-mock", "allow", 50_000)
+        .unwrap();
+
+    let call_res = http_request_with_headers(
+        running.port(),
+        "POST",
+        "/api/mcp",
+        Some(running.token()),
+        Some(&call_body),
+        &[("Mcp-Session-Id", sid.as_str())],
     )
     .await;
     assert_eq!(call_res.status, 200, "{}", call_res.body);
@@ -6144,7 +6259,7 @@ async fn mcp_server_and_streamable_http_client_end_to_end_with_revocation() {
         "hello-stage12"
     );
 
-    // 4. Disable server -> sync cascades disconnect & revocation -> next /api/mcp tools/call fails
+    // 4. Disable server -> sync cascades disconnect, emits SSE list_changed & next /api/mcp call fails
     let (_gov, outcome) = running
         .runtime
         .0
@@ -6157,13 +6272,42 @@ async fn mcp_server_and_streamable_http_client_end_to_end_with_revocation() {
         .capability_sync
         .on_capability_outcome(&outcome)
         .await;
+    // Publish capabilities.updated event (HTTP toggle handler publishes it) and verify SSE receives list_changed
+    running.runtime.0.bus.publish(
+        "capabilities.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        serde_json::json!({ "action": "toggle_item", "capabilityRevision": outcome.snapshot.capability_revision }),
+    );
+    {
+        use tokio::io::AsyncReadExt;
+        let mut sse_chunk = [0u8; 2048];
+        let mut collected = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !collected.contains("notifications/tools/list_changed")
+            && tokio::time::Instant::now() < deadline
+        {
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(500), sse_sock.read(&mut sse_chunk))
+                    .await
+                && n > 0
+            {
+                collected.push_str(&String::from_utf8_lossy(&sse_chunk[..n]));
+            }
+        }
+        assert!(
+            collected.contains("notifications/tools/list_changed"),
+            "SSE did not deliver list_changed: {collected}"
+        );
+    }
 
-    let blocked_call = http_request(
+    let blocked_call = http_request_with_headers(
         running.port(),
         "POST",
         "/api/mcp",
         Some(running.token()),
         Some(&call_body),
+        &[("Mcp-Session-Id", sid.as_str())],
     )
     .await;
     assert_eq!(blocked_call.status, 200);
@@ -6288,6 +6432,16 @@ async fn gateway_capability_tool_loop_executes_real_tools_and_respects_traffic_m
     });
 
     let running = boot("cap-loop-e2e").await;
+
+    // Allow global operational tools so Gateway tool loop executes qioqio.runtime.status without approval hang
+    let mut gov = running.runtime.0.capabilities.snapshot().governance;
+    gov.policies.global.default_tool_policy = "allow".into();
+    running
+        .runtime
+        .0
+        .capabilities
+        .update_governance(gov, None)
+        .unwrap();
 
     let add_ep = http_request(
         running.port(),
@@ -6568,19 +6722,153 @@ async fn stage12_capability_runtime_control_api_e2e() {
     .await;
     assert_eq!(tool_schema.status, 200, "{}", tool_schema.body);
 
-    for tool_id in ["qioqio.runtime.status", "qioqio.capabilities.list"] {
-        let exec_resp = http_request(
-            running.port(),
+    // 3a. Under default strict Ask policy, discovery tool executes immediately while native op tool fails closed offline
+    let list_exec_resp = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/tools/execute",
+        tok,
+        Some(&serde_json::json!({ "toolId": "qioqio.capabilities.list", "args": {} }).to_string()),
+    )
+    .await;
+    assert_eq!(list_exec_resp.status, 200, "{}", list_exec_resp.body);
+    let list_exec_json: serde_json::Value = serde_json::from_str(&list_exec_resp.body).unwrap();
+    assert_eq!(
+        list_exec_json["result"]["ok"], true,
+        "{}",
+        list_exec_resp.body
+    );
+    assert_eq!(list_exec_json["result"]["status"], "completed");
+
+    let ask_offline_resp = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/tools/execute",
+        tok,
+        Some(&serde_json::json!({ "toolId": "qioqio.runtime.status", "args": {} }).to_string()),
+    )
+    .await;
+    assert_eq!(ask_offline_resp.status, 200, "{}", ask_offline_resp.body);
+    let ask_offline_json: serde_json::Value = serde_json::from_str(&ask_offline_resp.body).unwrap();
+    assert_eq!(ask_offline_json["result"]["ok"], false);
+    assert_eq!(ask_offline_json["result"]["status"], "blocked");
+    assert!(
+        ask_offline_json["result"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("approval_required"),
+        "{}",
+        ask_offline_resp.body
+    );
+
+    // 3b. Interactive Ask Approval HTTP E2E: waitForApproval -> GET approvals -> POST decide(allow_once) -> completed
+    let wait_port = running.port();
+    let wait_tok = running.token().to_string();
+    let exec_task = tokio::spawn(async move {
+        http_request(
+            wait_port,
             "POST",
             "/api/capabilities/tools/execute",
+            Some(&wait_tok),
+            Some(
+                &serde_json::json!({
+                    "toolId": "qioqio.runtime.status",
+                    "args": {},
+                    "waitForApproval": true
+                })
+                .to_string(),
+            ),
+        )
+        .await
+    });
+    let approval_id = loop {
+        let pending_resp = http_request(
+            running.port(),
+            "GET",
+            "/api/capabilities/approvals",
             tok,
-            Some(&serde_json::json!({ "toolId": tool_id, "args": {} }).to_string()),
+            None,
         )
         .await;
-        assert_eq!(exec_resp.status, 200, "{}", exec_resp.body);
-        let exec_json: serde_json::Value = serde_json::from_str(&exec_resp.body).unwrap();
-        assert_eq!(exec_json["result"]["ok"], true, "{}", exec_resp.body);
-    }
+        assert_eq!(pending_resp.status, 200, "{}", pending_resp.body);
+        let pj: serde_json::Value = serde_json::from_str(&pending_resp.body).unwrap();
+        if let Some(first_id) = pj["pending"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|v| v["approvalId"].as_str())
+        {
+            break first_id.to_string();
+        }
+        tokio::task::yield_now().await;
+    };
+    let decide_ok = http_request(
+        running.port(),
+        "POST",
+        &format!("/api/capabilities/approvals/{approval_id}/decide"),
+        tok,
+        Some(r#"{"decision":"allow_once"}"#),
+    )
+    .await;
+    assert_eq!(decide_ok.status, 200, "{}", decide_ok.body);
+    let exec_done = exec_task.await.unwrap();
+    assert_eq!(exec_done.status, 200, "{}", exec_done.body);
+    let exec_json: serde_json::Value = serde_json::from_str(&exec_done.body).unwrap();
+    assert_eq!(exec_json["result"]["ok"], true, "{}", exec_done.body);
+    assert_eq!(exec_json["result"]["status"], "completed");
+
+    // 3c. Deny decision cancels/blocks execution cleanly
+    let wait_port2 = running.port();
+    let wait_tok2 = running.token().to_string();
+    let exec_task2 = tokio::spawn(async move {
+        http_request(
+            wait_port2,
+            "POST",
+            "/api/capabilities/tools/execute",
+            Some(&wait_tok2),
+            Some(
+                &serde_json::json!({
+                    "toolId": "qioqio.runtime.status",
+                    "args": {},
+                    "waitForApproval": true
+                })
+                .to_string(),
+            ),
+        )
+        .await
+    });
+    let approval_id2 = loop {
+        let pending_resp = http_request(
+            running.port(),
+            "GET",
+            "/api/capabilities/approvals",
+            tok,
+            None,
+        )
+        .await;
+        let pj: serde_json::Value = serde_json::from_str(&pending_resp.body).unwrap();
+        if let Some(first_id) = pj["pending"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|v| v["approvalId"].as_str())
+        {
+            break first_id.to_string();
+        }
+        tokio::task::yield_now().await;
+    };
+    let decide_deny = http_request(
+        running.port(),
+        "POST",
+        &format!("/api/capabilities/approvals/{approval_id2}/decide"),
+        tok,
+        Some(r#"{"decision":"deny_once"}"#),
+    )
+    .await;
+    assert_eq!(decide_deny.status, 200, "{}", decide_deny.body);
+    let exec_denied = exec_task2.await.unwrap();
+    assert_eq!(exec_denied.status, 200, "{}", exec_denied.body);
+    let exec_denied_json: serde_json::Value = serde_json::from_str(&exec_denied.body).unwrap();
+    assert_eq!(exec_denied_json["result"]["ok"], false);
+    assert_eq!(exec_denied_json["result"]["status"], "blocked");
 
     let exec_list_resp = http_request(
         running.port(),

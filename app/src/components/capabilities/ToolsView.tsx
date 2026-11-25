@@ -19,6 +19,7 @@ export function ToolsView() {
   const [statusFilter, setStatusFilter] = React.useState<"all" | "enabled" | "disabled">("all");
   const [inspectTool, setInspectTool] = React.useState<DiscoveredToolRecord | null>(null);
   const [argsJson, setArgsJson] = React.useState("{}");
+  const [runAgentId, setRunAgentId] = React.useState("");
   const [runSiteDomain, setRunSiteDomain] = React.useState("");
   const [runningTool, setRunningTool] = React.useState(false);
   const [runResult, setRunResult] = React.useState<ToolExecutionResult | null>(null);
@@ -131,6 +132,7 @@ export function ToolsView() {
                     {tool.stage && (
                       <Chip tone={stageTone(tool.stage)}>{stageLabel(tool.stage)}</Chip>
                     )}
+                    {eff.requiresApproval && <Chip tone="warn">需审批 (Ask)</Chip>}
                     {tool.hasHandler === false && <Chip tone="warn">无真实执行器</Chip>}
                     {tool.version && <Chip mono>v{tool.version}</Chip>}
                     {tool.readOnly && (
@@ -153,15 +155,19 @@ export function ToolsView() {
                 </div>
                 <div className="flex shrink-0 items-center gap-2.5">
                   <StatusIndicator
-                    tone={eff.enabled && tool.callable !== false ? "emerald" : "zinc"}
+                    tone={
+                      !eff.enabled || tool.callable === false
+                        ? "zinc"
+                        : eff.requiresApproval
+                          ? "amber"
+                          : "emerald"
+                    }
                     label={
-                      tool.callable !== undefined
-                        ? tool.callable
-                          ? "可执行"
-                          : "不可调用"
-                        : eff.enabled
-                          ? "已启用"
-                          : "已禁用"
+                      !eff.enabled || tool.callable === false
+                        ? "不可调用"
+                        : eff.requiresApproval
+                          ? "需审批 (Ask)"
+                          : "可直接执行"
                     }
                     compact
                   />
@@ -252,7 +258,9 @@ export function ToolsView() {
                         const res = await s.executeToolLive({
                           toolId: inspectTool.id,
                           args: parsed,
+                          agentId: runAgentId.trim() || undefined,
                           siteDomain: runSiteDomain.trim() || undefined,
+                          waitForApproval: true,
                         });
                         if (res) setRunResult(res);
                       } finally {
@@ -263,12 +271,24 @@ export function ToolsView() {
                     <Play className="size-3" /> {runningTool ? "执行中…" : "执行 Tool"}
                   </Button>
                 </div>
-                <Input
-                  value={runSiteDomain}
-                  onChange={(e) => setRunSiteDomain(e.target.value)}
-                  placeholder="可选策略作用域站点域名，如 chat.deepseek.com"
-                  className="h-7 font-mono text-[11px]"
-                />
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <Select
+                    ariaLabel="可选策略作用域 Agent"
+                    value={runAgentId}
+                    onChange={setRunAgentId}
+                    options={[
+                      { value: "", label: "不指定 Agent（按默认/站点）" },
+                      ...s.agents.map((a) => ({ value: a.id, label: a.name })),
+                    ]}
+                    className="h-7 text-[11px]"
+                  />
+                  <Input
+                    value={runSiteDomain}
+                    onChange={(e) => setRunSiteDomain(e.target.value)}
+                    placeholder="可选站点域名，如 chat.deepseek.com"
+                    className="h-7 font-mono text-[11px]"
+                  />
+                </div>
                 <textarea
                   value={argsJson}
                   onChange={(e) => setArgsJson(e.target.value)}

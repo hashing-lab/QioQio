@@ -91,6 +91,7 @@ import {
   refreshPlugins,
   refreshCapabilities,
   refreshToolExecutions,
+  refreshCapabilityApprovals,
   refreshSubscriptions,
   refreshSettings,
   refreshStatus,
@@ -108,6 +109,8 @@ import type {
 } from "@/core/hashRouting";
 import type {
   ActiveToolSummary,
+  ApprovalDecisionKind,
+  ApprovalsSnapshot,
   CapabilityActivityEvent,
   CapabilityDataSource,
   CapabilityGovernanceState,
@@ -236,6 +239,7 @@ export type Data = {
   capabilitiesSource: CapabilityDataSource;
   capabilitiesScanning: boolean;
   toolExecutions: { active: ActiveToolSummary[]; recent: ToolExecutionRecord[] };
+  capabilityApprovals: ApprovalsSnapshot;
   mcpClientSnippets: McpClientSnippets | null;
   endpoints: HostEntry[];
   bypass: HostEntry[];
@@ -473,6 +477,8 @@ type Actions = {
     referencePath?: string;
     agentId?: string;
     siteDomain?: string;
+    sessionId?: string;
+    waitForApproval?: boolean;
   }) => Promise<LoadedSkillResult | null>;
   executeToolLive: (input: {
     toolId: string;
@@ -481,9 +487,17 @@ type Actions = {
     agentId?: string;
     siteDomain?: string;
     timeoutMs?: number;
+    waitForApproval?: boolean;
   }) => Promise<ToolExecutionResult | null>;
   cancelToolExecution: (executionId: string) => Promise<boolean>;
   refreshToolExecutions: () => Promise<void>;
+  refreshCapabilityApprovals: () => Promise<void>;
+  decideCapabilityApproval: (
+    approvalId: string,
+    decision: ApprovalDecisionKind,
+    reason?: string,
+  ) => Promise<void>;
+  cancelCapabilityApproval: (approvalId: string, reason?: string) => Promise<void>;
   authorizeMcpServer: (serverId: string, authorized: boolean) => Promise<void>;
   connectMcpServer: (serverId: string) => Promise<void>;
   disconnectMcpServer: (serverId: string) => Promise<void>;
@@ -576,6 +590,7 @@ function initialData(): Data {
     capabilitiesSource: "none",
     capabilitiesScanning: false,
     toolExecutions: { active: [], recent: [] },
+    capabilityApprovals: { pending: [], recent: [] },
     mcpClientSnippets: null,
     endpoints: [],
     bypass: [],
@@ -2207,7 +2222,7 @@ export const useQio = create<Store>()(
         }
         try {
           const res = await api.executeTool(input);
-          await refreshToolExecutions();
+          await Promise.all([refreshToolExecutions(), refreshCapabilityApprovals()]);
           return res.result;
         } catch (e: unknown) {
           toastApiError(get, e);
@@ -2231,6 +2246,52 @@ export const useQio = create<Store>()(
       },
       refreshToolExecutions: async () => {
         await refreshToolExecutions();
+      },
+      refreshCapabilityApprovals: async () => {
+        await refreshCapabilityApprovals();
+      },
+      decideCapabilityApproval: async (approvalId, decision, reason) => {
+        if (DEMO_MODE) return;
+        try {
+          const res = await api.decideCapabilityApproval(approvalId, decision, reason);
+          set({ capabilityApprovals: res.snapshot });
+          await Promise.all([
+            refreshCapabilities(),
+            refreshToolExecutions(),
+            refreshCapabilityApprovals(),
+          ]);
+          const label =
+            decision === "allow_once"
+              ? "已允许本次执行"
+              : decision === "allow_persist"
+                ? "已设为永久允许 (Allow)"
+                : decision === "deny_once"
+                  ? "已拒绝本次执行"
+                  : "已设为永久拒绝 (Deny)";
+          get().toast({
+            tone: decision.startsWith("allow") ? "ok" : "warn",
+            title: label,
+            detail: res.approval.capabilityName,
+          });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          await refreshCapabilityApprovals();
+        }
+      },
+      cancelCapabilityApproval: async (approvalId, reason) => {
+        if (DEMO_MODE) return;
+        try {
+          const res = await api.cancelCapabilityApproval(approvalId, reason);
+          set({ capabilityApprovals: res.snapshot });
+          get().toast({
+            tone: "info",
+            title: "已取消授权请求",
+            detail: res.approval.capabilityName,
+          });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          await refreshCapabilityApprovals();
+        }
       },
       authorizeMcpServer: async (serverId, authorized) => {
         if (DEMO_MODE) return;

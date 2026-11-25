@@ -101,7 +101,14 @@ export function Capabilities() {
               },
               { value: "policies", label: "使用策略" },
               { value: "plugins", label: "插件与扩展", count: summary.totalPlugins },
-              { value: "activity", label: "活动记录", count: snap.governance.activity.length },
+              {
+                value: "activity",
+                label: "活动与审批",
+                count:
+                  s.capabilityApprovals.pending.length > 0
+                    ? s.capabilityApprovals.pending.length
+                    : snap.governance.activity.length,
+              },
             ]}
           />
           {summary.unresolvedConflictsCount > 0 && tab !== "conflicts" && (
@@ -110,6 +117,84 @@ export function Capabilities() {
             </button>
           )}
         </div>
+
+        {s.capabilityApprovals.pending.length > 0 && (
+          <div className="space-y-2 rounded-xl border border-warn/40 bg-warn/[0.08] p-3.5 text-[12px]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-semibold text-fg">
+                待用户确认的 Ask 能力调用（{s.capabilityApprovals.pending.length}）
+              </div>
+              {tab !== "activity" && (
+                <button
+                  type="button"
+                  onClick={() => setTab("activity")}
+                  className="text-[11px] text-accent hover:underline"
+                >
+                  查看完整审批与执行队列 →
+                </button>
+              )}
+            </div>
+            <div className="space-y-2">
+              {s.capabilityApprovals.pending.slice(0, 3).map((ap) => (
+                <div
+                  key={ap.approvalId}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-surface px-3 py-2"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Chip tone="warn">{ap.capabilityKind}</Chip>
+                      <span className="font-mono font-semibold text-fg">{ap.capabilityName}</span>
+                      <Chip>{ap.source}</Chip>
+                      {ap.agentId && <Chip>agent:{ap.agentId}</Chip>}
+                      {ap.siteDomain && <Chip>site:{ap.siteDomain}</Chip>}
+                    </div>
+                    <div className="mt-1 truncate text-[11px] text-fg-2">
+                      {ap.sideEffectsHint} · 参数：{ap.argumentsSummary}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      onClick={() => void s.decideCapabilityApproval(ap.approvalId, "allow_once")}
+                    >
+                      允许本次
+                    </Button>
+                    <Button
+                      size="xs"
+                      onClick={() => void s.decideCapabilityApproval(ap.approvalId, "allow_persist")}
+                    >
+                      总是允许
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="text-err"
+                      onClick={() => void s.decideCapabilityApproval(ap.approvalId, "deny_once")}
+                    >
+                      拒绝
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="text-err"
+                      onClick={() => void s.decideCapabilityApproval(ap.approvalId, "deny_persist")}
+                    >
+                      永久拒绝
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => void s.cancelCapabilityApproval(ap.approvalId)}
+                    >
+                      取消
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div key={tab} className="qio-anim-view">
           {tab === "overview" && <OverviewView />}

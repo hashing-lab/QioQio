@@ -20,10 +20,16 @@ use qioqio_platform::process::ProcessInfo;
 use qioqio_policy::PolicyEvaluator;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::agents::AgentRegistry;
-use crate::capabilities::CapabilityStore;
+use crate::approvals::{
+    ApprovalDecisionKind, ApprovalManager, ApprovalMode, ApprovalOutcome, ApprovalRequest,
+    ApprovalStatus, side_effects_hint_for_tool, summarize_args,
+};
+use crate::capabilities::{
+    CapabilityDecision, CapabilityStage, CapabilityStore, DiscoveredToolRecord,
+};
 use crate::events::{EventBus, now_unix_ms};
 use crate::requests::RequestStore;
 use crate::skill_runtime::SkillRuntime;
@@ -31,6 +37,35 @@ use crate::skill_runtime::SkillRuntime;
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 30_000;
 const MAX_RECENT_EXECUTIONS: usize = 100;
+
+/// 明确区分的工具执行终态（防止取消/阻断/远端未知状态被混淆为已完成）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionOutcomeStatus {
+    Completed,
+    #[default]
+    Failed,
+    Blocked,
+    TimedOut,
+    CancelRequested,
+    CancelledConfirmed,
+    RemoteOutcomeUnknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionProbeStage {
+    AfterInitialPolicy,
+    AfterHandlerLookup,
+    DuringParamValidation,
+    BeforeActiveRegistration,
+}
+
+/// 测试同步探针：确定性挂起 `execute_tool_with_options` 在精确准入边界上（无需 random sleep）。
+pub struct AdmissionProbe {
+    pub stage: AdmissionProbeStage,
+    pub entered: Arc<Notify>,
+    pub proceed: Arc<Notify>,
+}
 
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
 
@@ -54,6 +89,10 @@ pub struct ToolExecutionResult {
     pub tool_id: String,
     pub tool_name: String,
     pub ok: bool,
+    #[serde(default)]
+    pub status: ExecutionOutcomeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
     pub output: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -78,6 +117,10 @@ pub struct ToolExecutionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site_domain: Option<String>,
     pub ok: bool,
+    #[serde(default)]
+    pub status: ExecutionOutcomeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub truncated: bool,
@@ -96,13 +139,86 @@ pub struct ActiveToolSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_mcp_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_plugin_id: Option<String>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_domain: Option<String>,
+    #[serde(default)]
+    pub capability_version: String,
+    #[serde(default)]
+    pub is_remote_mcp: bool,
     pub started_at: u64,
 }
 
 struct ActiveExecution {
     summary: ActiveToolSummary,
     cancel_tx: watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct AdmissionState {
+    revocation_epoch: u64,
+    capability_epochs: BTreeMap<String, u64>,
+    active: BTreeMap<String, ActiveExecution>,
+}
+
+impl AdmissionState {
+    fn epoch_for(&self, id: &str) -> u64 {
+        self.capability_epochs.get(id).copied().unwrap_or(0)
+    }
+
+    fn bump_epoch(&mut self, id: &str) {
+        let entry = self.capability_epochs.entry(id.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+}
+
+#[derive(Clone)]
+struct RegisteredHandler {
+    handler: Arc<dyn ToolHandler>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct HandlerRegistry {
+    map: BTreeMap<String, RegisteredHandler>,
+    next_generation: u64,
+}
+
+impl HandlerRegistry {
+    fn insert(&mut self, key: String, handler: Arc<dyn ToolHandler>) -> u64 {
+        self.next_generation = self.next_generation.saturating_add(1);
+        let generation = self.next_generation;
+        self.map.insert(
+            key,
+            RegisteredHandler {
+                handler,
+                generation,
+            },
+        );
+        generation
+    }
+}
+
+struct ActiveExecutionDropGuard<'a> {
+    runtime: &'a ToolRuntime,
+    execution_id: String,
+}
+
+impl Drop for ActiveExecutionDropGuard<'_> {
+    fn drop(&mut self) {
+        let mut adm = self
+            .runtime
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        adm.active.remove(&self.execution_id);
+    }
 }
 
 pub struct ToolRuntimeDeps {
@@ -118,23 +234,33 @@ pub struct ToolRuntimeDeps {
 /// 统一动态 Tool Registry & Executor。
 pub struct ToolRuntime {
     capabilities: Arc<CapabilityStore>,
+    agents: Arc<AgentRegistry>,
+    approvals: Arc<ApprovalManager>,
     bus: Arc<EventBus>,
-    handlers: RwLock<BTreeMap<String, Arc<dyn ToolHandler>>>,
-    active: Mutex<BTreeMap<String, ActiveExecution>>,
+    handlers: RwLock<HandlerRegistry>,
+    admission: Mutex<AdmissionState>,
     recent: Mutex<VecDeque<ToolExecutionRecord>>,
     seq: AtomicU64,
+    probe: RwLock<Option<Arc<AdmissionProbe>>>,
 }
 
 impl ToolRuntime {
     #[must_use]
     pub fn new(deps: ToolRuntimeDeps) -> Arc<Self> {
+        let approvals = ApprovalManager::new(Arc::clone(&deps.capabilities), Arc::clone(&deps.bus));
+        deps.skills
+            .attach_runtime_deps(Arc::clone(&approvals), Arc::clone(&deps.agents));
+
         let rt = Arc::new(Self {
             capabilities: Arc::clone(&deps.capabilities),
+            agents: Arc::clone(&deps.agents),
+            approvals,
             bus: Arc::clone(&deps.bus),
-            handlers: RwLock::new(BTreeMap::new()),
-            active: Mutex::new(BTreeMap::new()),
+            handlers: RwLock::new(HandlerRegistry::default()),
+            admission: Mutex::new(AdmissionState::default()),
             recent: Mutex::new(VecDeque::new()),
             seq: AtomicU64::new(1),
+            probe: RwLock::new(None),
         });
 
         let weak = Arc::downgrade(&rt);
@@ -147,6 +273,7 @@ impl ToolRuntime {
                 "qioqio.capabilities.list".into(),
                 Arc::new(CapabilitiesListHandler {
                     capabilities: Arc::clone(&deps.capabilities),
+                    agents: Arc::clone(&deps.agents),
                 }),
             );
             handlers.insert(
@@ -171,12 +298,14 @@ impl ToolRuntime {
                 "qioqio.tools.search".into(),
                 Arc::new(ToolsSearchHandler {
                     capabilities: Arc::clone(&deps.capabilities),
+                    agents: Arc::clone(&deps.agents),
                 }),
             );
             handlers.insert(
                 "qioqio.tools.schema".into(),
                 Arc::new(ToolsSchemaHandler {
                     capabilities: Arc::clone(&deps.capabilities),
+                    agents: Arc::clone(&deps.agents),
                 }),
             );
             handlers.insert(
@@ -214,6 +343,32 @@ impl ToolRuntime {
         rt
     }
 
+    #[must_use]
+    pub fn approvals(&self) -> &Arc<ApprovalManager> {
+        &self.approvals
+    }
+
+    pub fn set_admission_probe(&self, probe: Option<Arc<AdmissionProbe>>) {
+        *self
+            .probe
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
+    }
+
+    async fn hit_probe(&self, stage: AdmissionProbeStage) {
+        let maybe_probe = {
+            let guard = self
+                .probe
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.as_ref().filter(|p| p.stage == stage).cloned()
+        };
+        if let Some(probe) = maybe_probe {
+            probe.entered.notify_one();
+            probe.proceed.notified().await;
+        }
+    }
+
     pub fn register_dynamic_handler(&self, tool_id: String, handler: Arc<dyn ToolHandler>) {
         self.handlers
             .write()
@@ -223,10 +378,33 @@ impl ToolRuntime {
             .sync_registered_handlers(self.registered_ids(), now_unix_ms());
     }
 
+    /// 原子替换单个 MCP Server 的所有 Handler 并取消旧执行，避免 N 次中间 Revision 窗口。
+    pub fn replace_mcp_handlers_batch(
+        &self,
+        server_id: &str,
+        entries: Vec<(String, Arc<dyn ToolHandler>)>,
+    ) {
+        let prefix = format!("tool-mcp-{server_id}-");
+        let _ = self.cancel_for_capability(server_id);
+        {
+            let mut reg = self
+                .handlers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.map.retain(|k, _| !k.starts_with(&prefix));
+            for (tool_id, handler) in entries {
+                reg.insert(tool_id, handler);
+            }
+        }
+        self.capabilities
+            .sync_registered_handlers(self.registered_ids(), now_unix_ms());
+    }
+
     pub fn unregister_handler(&self, tool_id: &str) {
         self.handlers
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map
             .remove(tool_id);
         let _ = self.cancel_for_capability(tool_id);
         self.capabilities
@@ -238,6 +416,7 @@ impl ToolRuntime {
         self.handlers
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map
             .retain(|k, _| !k.starts_with(&prefix));
         let _ = self.cancel_for_capability(server_id);
         self.capabilities
@@ -249,46 +428,149 @@ impl ToolRuntime {
         self.handlers
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map
             .keys()
             .cloned()
             .collect()
     }
 
     pub fn cancel_execution(&self, execution_id: &str) -> bool {
-        let active = self
-            .active
+        let mut adm = self
+            .admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = active.get(execution_id) {
+        adm.revocation_epoch = adm.revocation_epoch.saturating_add(1);
+        if let Some(entry) = adm.active.get(execution_id) {
             let _ = entry.cancel_tx.send(true);
             return true;
         }
         false
     }
 
-    pub fn cancel_for_capability(&self, target_id: &str) -> usize {
-        let active = self
-            .active
+    pub fn bump_capability_epoch(&self, target_id: &str) {
+        let mut adm = self
+            .admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut count = 0usize;
-        for entry in active.values() {
+        adm.revocation_epoch = adm.revocation_epoch.saturating_add(1);
+        adm.bump_epoch(target_id);
+    }
+
+    pub fn cancel_for_capability(&self, target_id: &str) -> usize {
+        let mut count = self.approvals.invalidate_or_cancel_matching(
+            target_id,
+            ApprovalStatus::Invalidated,
+            &format!("capability '{target_id}' revoked or disabled"),
+        );
+        let mut adm = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        adm.revocation_epoch = adm.revocation_epoch.saturating_add(1);
+        adm.bump_epoch(target_id);
+        let mut matched_ids = Vec::new();
+        for entry in adm.active.values() {
             if entry.summary.tool_id == target_id
                 || entry.summary.tool_name == target_id
                 || entry.summary.parent_mcp_id.as_deref() == Some(target_id)
+                || entry.summary.parent_plugin_id.as_deref() == Some(target_id)
             {
                 let _ = entry.cancel_tx.send(true);
+                matched_ids.push(entry.summary.tool_id.clone());
                 count += 1;
             }
+        }
+        for tid in matched_ids {
+            adm.bump_epoch(&tid);
+        }
+        count
+    }
+
+    /// 策略变动后对全部活跃执行与等待审批做重新评估：任何不再被 `Allow` 放行的运行中调用立即触发取消！
+    pub fn cancel_disallowed_by_current_policy(&self) -> usize {
+        let mut adm = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        adm.revocation_epoch = adm.revocation_epoch.saturating_add(1);
+        let mut cancelled = 0usize;
+        let mut bumped_ids = Vec::new();
+        for entry in adm.active.values() {
+            let agent_pol = self.agent_registry_policy_for(entry.summary.agent_id.as_deref());
+            let eval = self.capabilities.evaluate_tool_policy(
+                &entry.summary.tool_id,
+                entry.summary.agent_id.as_deref(),
+                entry.summary.site_domain.as_deref(),
+                agent_pol.as_deref(),
+            );
+            if eval.decision == CapabilityDecision::Deny
+                || eval.capability_version != entry.summary.capability_version
+            {
+                let _ = entry.cancel_tx.send(true);
+                bumped_ids.push(entry.summary.tool_id.clone());
+                cancelled += 1;
+            }
+        }
+        for tid in bumped_ids {
+            adm.bump_epoch(&tid);
+        }
+        drop(adm);
+
+        let capabilities = Arc::clone(&self.capabilities);
+        let agents = Arc::clone(&self.agents);
+        cancelled += self.approvals.cancel_where(
+            ApprovalStatus::Invalidated,
+            "capability policy changed while awaiting approval",
+            |rec| {
+                let agent_pol = rec
+                    .agent_id
+                    .as_deref()
+                    .and_then(|aid| agents.get_stored_agent_policy(aid))
+                    .and_then(|(_, _, _, pol)| pol);
+                if rec.capability_kind == "skill" {
+                    let ev = capabilities.evaluate_skill_policy(
+                        &rec.capability_id,
+                        rec.agent_id.as_deref(),
+                        rec.site_domain.as_deref(),
+                        agent_pol.as_deref(),
+                    );
+                    ev.decision == CapabilityDecision::Deny
+                        || ev.capability_version != rec.capability_version
+                } else {
+                    let ev = capabilities.evaluate_tool_policy(
+                        &rec.capability_id,
+                        rec.agent_id.as_deref(),
+                        rec.site_domain.as_deref(),
+                        agent_pol.as_deref(),
+                    );
+                    ev.decision == CapabilityDecision::Deny
+                        || ev.capability_version != rec.capability_version
+                }
+            },
+        );
+        cancelled
+    }
+
+    pub fn cancel_all_active(&self, reason: &str) -> usize {
+        let mut count = self.approvals.cancel_all(reason);
+        let mut adm = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        adm.revocation_epoch = adm.revocation_epoch.saturating_add(1);
+        for entry in adm.active.values() {
+            let _ = entry.cancel_tx.send(true);
+            count += 1;
         }
         count
     }
 
     #[must_use]
     pub fn active_executions(&self) -> Vec<ActiveToolSummary> {
-        self.active
+        self.admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
             .values()
             .map(|e| e.summary.clone())
             .collect()
@@ -306,7 +588,30 @@ impl ToolRuntime {
             .collect()
     }
 
-    /// 完整执行一次 Tool 调用：实时准入检查 -> Schema 校验 -> 有界超时/取消执行 -> 64KiB 截断 -> 审计。
+    #[must_use]
+    pub fn agent_registry_policy_for(&self, agent_id: Option<&str>) -> Option<String> {
+        let aid = agent_id?;
+        self.agents
+            .get_stored_agent_policy(aid)
+            .and_then(|(_, _, _, pol)| pol)
+    }
+
+    fn lookup_handler_for_tool(&self, tool: &DiscoveredToolRecord) -> Option<RegisteredHandler> {
+        let reg = self
+            .handlers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tool.parent_mcp_id.is_some() || tool.parent_plugin_id.is_some() {
+            reg.map.get(&tool.id).cloned()
+        } else {
+            reg.map
+                .get(&tool.id)
+                .or_else(|| reg.map.get(&tool.name))
+                .cloned()
+        }
+    }
+
+    /// 完整执行一次 Tool 调用（默认 `ApprovalMode::Auto`：有在线审批端时提示 `Ask`，离线安全拒绝）。
     pub async fn execute_tool(
         &self,
         tool_id_or_name: &str,
@@ -316,48 +621,198 @@ impl ToolRuntime {
         site_domain: Option<&str>,
         timeout_ms: Option<u64>,
     ) -> ToolExecutionResult {
+        self.execute_tool_with_options(
+            tool_id_or_name,
+            args,
+            session_id,
+            agent_id,
+            site_domain,
+            timeout_ms,
+            None,
+            ApprovalMode::default(),
+        )
+        .await
+    }
+
+    /// 完整执行一次 Tool 调用：权威权限检查 -> `Ask` 交互/安全拒绝 -> 严格 Handler 查找 ->
+    /// Schema 校验 -> 原子准入锁二次核验 -> RAII 受控超时/取消执行 -> 64KiB 截断 -> 审计。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_tool_with_options(
+        &self,
+        tool_id_or_name: &str,
+        args: Value,
+        session_id: Option<&str>,
+        agent_id: Option<&str>,
+        site_domain: Option<&str>,
+        timeout_ms: Option<u64>,
+        mut external_cancel: Option<watch::Receiver<bool>>,
+        approval_mode: ApprovalMode,
+    ) -> ToolExecutionResult {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let execution_id = format!("exec-{seq}");
         let started_at = now_unix_ms();
         let started = Instant::now();
 
-        let tool =
+        if external_cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+            let res = ToolExecutionResult {
+                execution_id,
+                tool_id: tool_id_or_name.to_string(),
+                tool_name: tool_id_or_name.to_string(),
+                ok: false,
+                status: ExecutionOutcomeStatus::CancelledConfirmed,
+                approval_id: None,
+                output: Value::Null,
+                error: Some("tool execution cancelled before start".into()),
+                truncated: false,
+                cancelled: true,
+                timed_out: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
+            self.record_finish(&res, None, session_id, agent_id, site_domain, started_at);
+            return res;
+        }
+
+        let agent_reg_pol = self.agent_registry_policy_for(agent_id);
+        let eval = self.capabilities.evaluate_tool_policy(
+            tool_id_or_name,
+            agent_id,
+            site_domain,
+            agent_reg_pol.as_deref(),
+        );
+        if eval.decision == CapabilityDecision::Deny {
+            let (tid, tname, parent_mcp) = eval.record.as_ref().map_or_else(
+                || {
+                    (
+                        tool_id_or_name.to_string(),
+                        tool_id_or_name.to_string(),
+                        None,
+                    )
+                },
+                |t| (t.id.clone(), t.name.clone(), t.parent_mcp_id.clone()),
+            );
+            let res = ToolExecutionResult {
+                execution_id,
+                tool_id: tid,
+                tool_name: tname,
+                ok: false,
+                status: ExecutionOutcomeStatus::Blocked,
+                approval_id: None,
+                output: Value::Null,
+                error: Some(eval.reason),
+                truncated: false,
+                cancelled: false,
+                timed_out: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
+            self.record_finish(
+                &res,
+                parent_mcp.as_deref(),
+                session_id,
+                agent_id,
+                site_domain,
+                started_at,
+            );
+            return res;
+        }
+
+        let tool = eval
+            .record
+            .clone()
+            .expect("Allow or Ask evaluation always has record");
+        let (init_id_epoch, init_name_epoch, init_mcp_epoch, init_plugin_epoch) = {
+            let adm = self
+                .admission
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                adm.epoch_for(&tool.id),
+                adm.epoch_for(&tool.name),
+                tool.parent_mcp_id
+                    .as_deref()
+                    .map_or(0, |id| adm.epoch_for(id)),
+                tool.parent_plugin_id
+                    .as_deref()
+                    .map_or(0, |id| adm.epoch_for(id)),
+            )
+        };
+        self.hit_probe(AdmissionProbeStage::AfterInitialPolicy)
+            .await;
+
+        let normalized_args = if args.is_null() { json!({}) } else { args };
+        let mut approval_id: Option<String> = None;
+        let mut approved_outcome: Option<ApprovalOutcome> = None;
+
+        if eval.decision == CapabilityDecision::Ask {
+            let req = ApprovalRequest {
+                capability_kind: "tool".into(),
+                capability_id: tool.id.clone(),
+                capability_name: tool.name.clone(),
+                source: tool.source.clone(),
+                parent_mcp_id: tool.parent_mcp_id.clone(),
+                capability_version: eval.capability_version.clone(),
+                revision_at_request: eval.revision,
+                agent_id: agent_id.map(str::to_string),
+                site_domain: site_domain.map(str::to_string),
+                session_id: session_id.map(str::to_string),
+                arguments_summary: summarize_args(&normalized_args),
+                side_effects_hint: side_effects_hint_for_tool(
+                    &tool.origin,
+                    tool.read_only,
+                    &tool.name,
+                ),
+            };
             match self
-                .capabilities
-                .check_tool_callable(tool_id_or_name, agent_id, site_domain)
+                .approvals
+                .request_approval(req, external_cancel.clone(), approval_mode)
+                .await
             {
-                Ok(t) => t,
-                Err(err) => {
+                Ok(out) => {
+                    approval_id = Some(out.approval_id.clone());
+                    approved_outcome = Some(out);
+                }
+                Err(rej) => {
+                    let (status, cancelled, timed_out) = match rej.status {
+                        ApprovalStatus::TimedOut => (ExecutionOutcomeStatus::TimedOut, false, true),
+                        ApprovalStatus::Cancelled | ApprovalStatus::Invalidated => {
+                            (ExecutionOutcomeStatus::CancelledConfirmed, true, false)
+                        }
+                        _ => (ExecutionOutcomeStatus::Blocked, false, false),
+                    };
                     let res = ToolExecutionResult {
-                        execution_id: execution_id.clone(),
-                        tool_id: tool_id_or_name.to_string(),
-                        tool_name: tool_id_or_name.to_string(),
+                        execution_id,
+                        tool_id: tool.id.clone(),
+                        tool_name: tool.name.clone(),
                         ok: false,
+                        status,
+                        approval_id: rej.approval_id,
                         output: Value::Null,
-                        error: Some(err),
+                        error: Some(rej.message),
                         truncated: false,
-                        cancelled: false,
-                        timed_out: false,
+                        cancelled,
+                        timed_out,
                         duration_ms: started.elapsed().as_millis() as u64,
                     };
-                    self.record_finish(&res, None, session_id, agent_id, site_domain, started_at);
+                    self.record_finish(
+                        &res,
+                        tool.parent_mcp_id.as_deref(),
+                        session_id,
+                        agent_id,
+                        site_domain,
+                        started_at,
+                    );
                     return res;
                 }
-            };
+            }
+        }
 
-        let handler = {
-            let map = self
-                .handlers
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.get(&tool.id).or_else(|| map.get(&tool.name)).cloned()
-        };
-        let Some(handler) = handler else {
+        let Some(initial_handler) = self.lookup_handler_for_tool(&tool) else {
             let res = ToolExecutionResult {
-                execution_id: execution_id.clone(),
+                execution_id,
                 tool_id: tool.id.clone(),
                 tool_name: tool.name.clone(),
                 ok: false,
+                status: ExecutionOutcomeStatus::Blocked,
+                approval_id,
                 output: Value::Null,
                 error: Some("no registered handler".into()),
                 truncated: false,
@@ -375,14 +830,19 @@ impl ToolRuntime {
             );
             return res;
         };
+        self.hit_probe(AdmissionProbeStage::AfterHandlerLookup)
+            .await;
 
-        let normalized_args = if args.is_null() { json!({}) } else { args };
+        self.hit_probe(AdmissionProbeStage::DuringParamValidation)
+            .await;
         if let Err(schema_err) = validate_json_schema(&tool.schema, &normalized_args) {
             let res = ToolExecutionResult {
-                execution_id: execution_id.clone(),
+                execution_id,
                 tool_id: tool.id.clone(),
                 tool_name: tool.name.clone(),
                 ok: false,
+                status: ExecutionOutcomeStatus::Failed,
+                approval_id,
                 output: Value::Null,
                 error: Some(format!("argument validation failed: {schema_err}")),
                 truncated: false,
@@ -401,27 +861,170 @@ impl ToolRuntime {
             return res;
         }
 
+        self.hit_probe(AdmissionProbeStage::BeforeActiveRegistration)
+            .await;
+
+        if external_cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+            let res = ToolExecutionResult {
+                execution_id,
+                tool_id: tool.id.clone(),
+                tool_name: tool.name.clone(),
+                ok: false,
+                status: ExecutionOutcomeStatus::CancelledConfirmed,
+                approval_id,
+                output: Value::Null,
+                error: Some("tool execution cancelled before admission".into()),
+                truncated: false,
+                cancelled: true,
+                timed_out: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
+            self.record_finish(
+                &res,
+                tool.parent_mcp_id.as_deref(),
+                session_id,
+                agent_id,
+                site_domain,
+                started_at,
+            );
+            return res;
+        }
+
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        {
-            let mut active = self
-                .active
+        let is_remote_mcp = tool.parent_mcp_id.is_some();
+
+        // 原子准入锁内二次核验策略/版本/Handler 并登记 `active`，消除 TOCTOU 竞争窗口。
+        let admission_err: Option<(ExecutionOutcomeStatus, String)> = {
+            let mut adm = self
+                .admission
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            active.insert(
-                execution_id.clone(),
-                ActiveExecution {
-                    summary: ActiveToolSummary {
-                        execution_id: execution_id.clone(),
-                        tool_id: tool.id.clone(),
-                        tool_name: tool.name.clone(),
-                        parent_mcp_id: tool.parent_mcp_id.clone(),
-                        session_id: session_id.map(str::to_string),
-                        started_at,
-                    },
-                    cancel_tx,
-                },
+            let live_eval = self.capabilities.evaluate_tool_policy(
+                &tool.id,
+                agent_id,
+                site_domain,
+                agent_reg_pol.as_deref(),
             );
+            let live_handler = self.lookup_handler_for_tool(&tool);
+            let epoch_changed = adm.epoch_for(&tool.id) != init_id_epoch
+                || adm.epoch_for(&tool.name) != init_name_epoch
+                || tool
+                    .parent_mcp_id
+                    .as_deref()
+                    .is_some_and(|id| adm.epoch_for(id) != init_mcp_epoch)
+                || tool
+                    .parent_plugin_id
+                    .as_deref()
+                    .is_some_and(|id| adm.epoch_for(id) != init_plugin_epoch);
+
+            if live_eval.decision == CapabilityDecision::Deny {
+                if let Some(ref apr) = approved_outcome {
+                    self.approvals
+                        .mark_post_approval_invalidated(&apr.approval_id, &live_eval.reason);
+                }
+                Some((ExecutionOutcomeStatus::Blocked, live_eval.reason))
+            } else if epoch_changed {
+                if let Some(ref apr) = approved_outcome {
+                    self.approvals.mark_post_approval_invalidated(
+                        &apr.approval_id,
+                        "capability was revoked or toggled during admission",
+                    );
+                }
+                Some((
+                    ExecutionOutcomeStatus::CancelledConfirmed,
+                    "capability was revoked or toggled during admission".into(),
+                ))
+            } else if live_eval.capability_version != eval.capability_version {
+                if let Some(ref apr) = approved_outcome {
+                    self.approvals.mark_post_approval_invalidated(
+                        &apr.approval_id,
+                        "tool schema or version changed before execution admission",
+                    );
+                }
+                Some((
+                    ExecutionOutcomeStatus::Blocked,
+                    "tool schema or capability version changed before execution".into(),
+                ))
+            } else if live_eval.decision == CapabilityDecision::Ask && approved_outcome.is_none() {
+                Some((
+                    ExecutionOutcomeStatus::Blocked,
+                    format!("approval_required: {}", live_eval.reason),
+                ))
+            } else if let Some(ref out_apr) = approved_outcome
+                && out_apr.decision == ApprovalDecisionKind::AllowOnce
+                && out_apr.requested_version != live_eval.capability_version
+            {
+                self.approvals.mark_post_approval_invalidated(
+                    &out_apr.approval_id,
+                    "approved version no longer matches current capability",
+                );
+                Some((
+                    ExecutionOutcomeStatus::Blocked,
+                    "approval invalidated: version mismatch".into(),
+                ))
+            } else if !live_handler
+                .as_ref()
+                .is_some_and(|lh| lh.generation == initial_handler.generation)
+            {
+                Some((
+                    ExecutionOutcomeStatus::Blocked,
+                    "tool handler was replaced or unregistered during admission".into(),
+                ))
+            } else {
+                adm.active.insert(
+                    execution_id.clone(),
+                    ActiveExecution {
+                        summary: ActiveToolSummary {
+                            execution_id: execution_id.clone(),
+                            tool_id: tool.id.clone(),
+                            tool_name: tool.name.clone(),
+                            parent_mcp_id: tool.parent_mcp_id.clone(),
+                            parent_plugin_id: tool.parent_plugin_id.clone(),
+                            source: tool.source.clone(),
+                            session_id: session_id.map(str::to_string),
+                            agent_id: agent_id.map(str::to_string),
+                            site_domain: site_domain.map(str::to_string),
+                            capability_version: live_eval.capability_version,
+                            is_remote_mcp,
+                            started_at,
+                        },
+                        cancel_tx: cancel_tx.clone(),
+                    },
+                );
+                None
+            }
+        };
+
+        if let Some((status, err_msg)) = admission_err {
+            let res = ToolExecutionResult {
+                execution_id,
+                tool_id: tool.id.clone(),
+                tool_name: tool.name.clone(),
+                ok: false,
+                status,
+                approval_id,
+                output: Value::Null,
+                error: Some(err_msg),
+                truncated: false,
+                cancelled: matches!(status, ExecutionOutcomeStatus::CancelledConfirmed),
+                timed_out: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
+            self.record_finish(
+                &res,
+                tool.parent_mcp_id.as_deref(),
+                session_id,
+                agent_id,
+                site_domain,
+                started_at,
+            );
+            return res;
         }
+
+        let _active_guard = ActiveExecutionDropGuard {
+            runtime: self,
+            execution_id: execution_id.clone(),
+        };
 
         let ctx = ToolContext {
             execution_id: execution_id.clone(),
@@ -436,9 +1039,10 @@ impl ToolRuntime {
         let mut cancelled = false;
         let mut timed_out = false;
         let outcome = tokio::select! {
-            res = handler.call(normalized_args, ctx) => res,
+            res = initial_handler.handler.call(normalized_args, ctx) => res,
             () = tokio::time::sleep(timeout_dur) => {
                 timed_out = true;
+                let _ = cancel_tx.send(true);
                 Err(format!("tool execution timed out after {} ms", timeout_dur.as_millis()))
             }
             _ = async {
@@ -452,14 +1056,36 @@ impl ToolRuntime {
                 }
             } => {
                 cancelled = true;
-                Err("tool execution cancelled".into())
+                Err(if is_remote_mcp {
+                    "remote MCP execution cancel_requested; remote outcome unknown (side effects may have occurred)".into()
+                } else {
+                    "tool execution cancelled".into()
+                })
+            }
+            _ = async {
+                match &mut external_cancel {
+                    Some(ext) => loop {
+                        if *ext.borrow() {
+                            break;
+                        }
+                        if ext.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    },
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                cancelled = true;
+                let _ = cancel_tx.send(true);
+                Err(if is_remote_mcp {
+                    "remote MCP execution cancel_requested; remote outcome unknown (side effects may have occurred)".into()
+                } else {
+                    "tool execution cancelled by caller".into()
+                })
             }
         };
 
-        self.active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&execution_id);
+        drop(_active_guard);
 
         let duration_ms = started.elapsed().as_millis() as u64;
         let res = match outcome {
@@ -470,6 +1096,8 @@ impl ToolRuntime {
                     tool_id: tool.id.clone(),
                     tool_name: tool.name.clone(),
                     ok: true,
+                    status: ExecutionOutcomeStatus::Completed,
+                    approval_id,
                     output,
                     error: None,
                     truncated,
@@ -478,18 +1106,33 @@ impl ToolRuntime {
                     duration_ms,
                 }
             }
-            Err(err) => ToolExecutionResult {
-                execution_id,
-                tool_id: tool.id.clone(),
-                tool_name: tool.name.clone(),
-                ok: false,
-                output: Value::Null,
-                error: Some(err),
-                truncated: false,
-                cancelled,
-                timed_out,
-                duration_ms,
-            },
+            Err(err) => {
+                let status = if timed_out {
+                    ExecutionOutcomeStatus::TimedOut
+                } else if cancelled {
+                    if is_remote_mcp {
+                        ExecutionOutcomeStatus::RemoteOutcomeUnknown
+                    } else {
+                        ExecutionOutcomeStatus::CancelledConfirmed
+                    }
+                } else {
+                    ExecutionOutcomeStatus::Failed
+                };
+                ToolExecutionResult {
+                    execution_id,
+                    tool_id: tool.id.clone(),
+                    tool_name: tool.name.clone(),
+                    ok: false,
+                    status,
+                    approval_id,
+                    output: Value::Null,
+                    error: Some(err),
+                    truncated: false,
+                    cancelled,
+                    timed_out,
+                    duration_ms,
+                }
+            }
         };
 
         self.record_finish(
@@ -521,6 +1164,8 @@ impl ToolRuntime {
             agent_id: agent_id.map(str::to_string),
             site_domain: site_domain.map(str::to_string),
             ok: res.ok,
+            status: res.status,
+            approval_id: res.approval_id.clone(),
             error: res.error.clone(),
             truncated: res.truncated,
             cancelled: res.cancelled,
@@ -547,6 +1192,8 @@ impl ToolRuntime {
                 "toolId": res.tool_id,
                 "toolName": res.tool_name,
                 "ok": res.ok,
+                "status": res.status,
+                "approvalId": res.approval_id,
                 "truncated": res.truncated,
                 "cancelled": res.cancelled,
                 "timedOut": res.timed_out,
@@ -685,12 +1332,20 @@ fn utf8_truncate(s: &str, max_bytes: usize) -> &str {
 // 内置 Discovery 与 Native 只读 Tool Handlers
 // ---------------------------------------------------------------------------
 
+fn agent_policy_for(agents: &AgentRegistry, agent_id: Option<&str>) -> Option<String> {
+    let aid = agent_id?;
+    agents
+        .get_stored_agent_policy(aid)
+        .and_then(|(_, _, _, pol)| pol)
+}
+
 struct CapabilitiesListHandler {
     capabilities: Arc<CapabilityStore>,
+    agents: Arc<AgentRegistry>,
 }
 
 impl ToolHandler for CapabilitiesListHandler {
-    fn call(&self, args: Value, _ctx: ToolContext) -> ToolFuture<'_> {
+    fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
         Box::pin(async move {
             let kind = args.get("kind").and_then(Value::as_str).unwrap_or("all");
             let callable_only = args
@@ -698,6 +1353,7 @@ impl ToolHandler for CapabilitiesListHandler {
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let snap = self.capabilities.snapshot();
+            let agent_pol = agent_policy_for(&self.agents, ctx.agent_id.as_deref());
 
             let mut out = serde_json::Map::new();
             out.insert("capabilityRevision".into(), json!(snap.capability_revision));
@@ -709,17 +1365,42 @@ impl ToolHandler for CapabilitiesListHandler {
                 let skills: Vec<Value> = snap
                     .skills
                     .iter()
-                    .filter(|s| !callable_only || s.callable)
-                    .map(|s| {
-                        json!({
+                    .filter_map(|s| {
+                        let eval = self.capabilities.evaluate_skill_policy(
+                            &s.id,
+                            ctx.agent_id.as_deref(),
+                            ctx.site_domain.as_deref(),
+                            agent_pol.as_deref(),
+                        );
+                        let callable = eval.decision != CapabilityDecision::Deny && s.callable;
+                        if callable_only && !callable {
+                            return None;
+                        }
+                        let stage = if eval.decision == CapabilityDecision::Deny {
+                            if matches!(
+                                s.stage,
+                                CapabilityStage::Allowed | CapabilityStage::Callable
+                            ) {
+                                CapabilityStage::Parsed
+                            } else {
+                                s.stage
+                            }
+                        } else if callable && eval.decision == CapabilityDecision::Allow {
+                            CapabilityStage::Callable
+                        } else {
+                            CapabilityStage::Allowed
+                        };
+                        Some(json!({
                             "id": s.id,
                             "name": s.name,
                             "description": s.description,
                             "source": s.source,
-                            "stage": s.stage,
-                            "callable": s.callable,
+                            "stage": stage,
+                            "callable": callable,
+                            "effectivePolicy": eval.decision.as_str(),
+                            "requiresApproval": eval.decision == CapabilityDecision::Ask,
                             "hasScripts": s.has_scripts,
-                        })
+                        }))
                     })
                     .collect();
                 out.insert("skills".into(), Value::Array(skills));
@@ -728,17 +1409,42 @@ impl ToolHandler for CapabilitiesListHandler {
                 let tools: Vec<Value> = snap
                     .tools
                     .iter()
-                    .filter(|t| !callable_only || t.callable)
-                    .map(|t| {
-                        json!({
+                    .filter_map(|t| {
+                        let eval = self.capabilities.evaluate_tool_policy(
+                            &t.id,
+                            ctx.agent_id.as_deref(),
+                            ctx.site_domain.as_deref(),
+                            agent_pol.as_deref(),
+                        );
+                        let callable = eval.decision != CapabilityDecision::Deny && t.has_handler;
+                        if callable_only && !callable {
+                            return None;
+                        }
+                        let stage = if eval.decision == CapabilityDecision::Deny {
+                            if matches!(
+                                t.stage,
+                                CapabilityStage::Allowed | CapabilityStage::Callable
+                            ) {
+                                CapabilityStage::Registered
+                            } else {
+                                t.stage
+                            }
+                        } else if callable && eval.decision == CapabilityDecision::Allow {
+                            CapabilityStage::Callable
+                        } else {
+                            CapabilityStage::Allowed
+                        };
+                        Some(json!({
                             "id": t.id,
                             "name": t.name,
                             "description": t.description,
                             "origin": t.origin,
                             "source": t.source,
-                            "stage": t.stage,
-                            "callable": t.callable,
-                        })
+                            "stage": stage,
+                            "callable": callable,
+                            "effectivePolicy": eval.decision.as_str(),
+                            "requiresApproval": eval.decision == CapabilityDecision::Ask,
+                        }))
                     })
                     .collect();
                 out.insert("tools".into(), Value::Array(tools));
@@ -747,18 +1453,44 @@ impl ToolHandler for CapabilitiesListHandler {
                 let mcps: Vec<Value> = snap
                     .mcp_servers
                     .iter()
-                    .filter(|m| !callable_only || m.connection_status == "connected")
-                    .map(|m| {
-                        json!({
+                    .filter_map(|m| {
+                        let eval = self.capabilities.evaluate_mcp_policy(
+                            &m.id,
+                            ctx.agent_id.as_deref(),
+                            ctx.site_domain.as_deref(),
+                            agent_pol.as_deref(),
+                        );
+                        let callable = eval.decision != CapabilityDecision::Deny
+                            && m.connection_status == "connected";
+                        if callable_only && !callable {
+                            return None;
+                        }
+                        let stage = if eval.decision == CapabilityDecision::Deny {
+                            if matches!(
+                                m.stage,
+                                CapabilityStage::Allowed | CapabilityStage::Callable
+                            ) {
+                                CapabilityStage::Registered
+                            } else {
+                                m.stage
+                            }
+                        } else if callable && eval.decision == CapabilityDecision::Allow {
+                            CapabilityStage::Callable
+                        } else {
+                            CapabilityStage::Allowed
+                        };
+                        Some(json!({
                             "id": m.id,
                             "name": m.name,
                             "source": m.source,
                             "transport": m.transport,
                             "connectionStatus": m.connection_status,
                             "authorized": m.authorized,
-                            "stage": m.stage,
+                            "stage": stage,
+                            "effectivePolicy": eval.decision.as_str(),
+                            "requiresApproval": eval.decision == CapabilityDecision::Ask,
                             "toolCount": m.declared_tools.len(),
-                        })
+                        }))
                     })
                     .collect();
                 out.insert("mcpServers".into(), Value::Array(mcps));
@@ -773,14 +1505,20 @@ struct SkillsSearchHandler {
 }
 
 impl ToolHandler for SkillsSearchHandler {
-    fn call(&self, args: Value, _ctx: ToolContext) -> ToolFuture<'_> {
+    fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
         Box::pin(async move {
             let query = args.get("query").and_then(Value::as_str).unwrap_or("");
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
                 .map_or(20, |v| v as usize);
-            let items = self.skills.search_skills(query, limit, true);
+            let items = self.skills.search_skills_scoped(
+                query,
+                limit,
+                true,
+                ctx.agent_id.as_deref(),
+                ctx.site_domain.as_deref(),
+            );
             Ok(json!({ "skills": items }))
         })
     }
@@ -791,13 +1529,17 @@ struct SkillsDescribeHandler {
 }
 
 impl ToolHandler for SkillsDescribeHandler {
-    fn call(&self, args: Value, _ctx: ToolContext) -> ToolFuture<'_> {
+    fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
         Box::pin(async move {
             let skill_id = args
                 .get("skillId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "skillId is required".to_string())?;
-            let desc = self.skills.describe_skill(skill_id)?;
+            let desc = self.skills.describe_skill_scoped(
+                skill_id,
+                ctx.agent_id.as_deref(),
+                ctx.site_domain.as_deref(),
+            )?;
             serde_json::to_value(desc).map_err(|e| format!("serialize skill desc failed: {e}"))
         })
     }
@@ -815,12 +1557,17 @@ impl ToolHandler for SkillsLoadHandler {
                 .and_then(Value::as_str)
                 .ok_or_else(|| "skillId is required".to_string())?;
             let reference_path = args.get("referencePath").and_then(Value::as_str);
-            let loaded = self.skills.load_skill(
-                skill_id,
-                reference_path,
-                ctx.agent_id.as_deref(),
-                ctx.site_domain.as_deref(),
-            )?;
+            let loaded = self
+                .skills
+                .load_skill_checked(
+                    skill_id,
+                    reference_path,
+                    ctx.agent_id.as_deref(),
+                    ctx.site_domain.as_deref(),
+                    ctx.session_id.as_deref(),
+                    ApprovalMode::default(),
+                )
+                .await?;
             serde_json::to_value(loaded).map_err(|e| format!("serialize loaded skill failed: {e}"))
         })
     }
@@ -828,10 +1575,11 @@ impl ToolHandler for SkillsLoadHandler {
 
 struct ToolsSearchHandler {
     capabilities: Arc<CapabilityStore>,
+    agents: Arc<AgentRegistry>,
 }
 
 impl ToolHandler for ToolsSearchHandler {
-    fn call(&self, args: Value, _ctx: ToolContext) -> ToolFuture<'_> {
+    fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
         Box::pin(async move {
             let q = args
                 .get("query")
@@ -845,28 +1593,40 @@ impl ToolHandler for ToolsSearchHandler {
                 .map_or(20, |v| v as usize)
                 .clamp(1, 50);
             let snap = self.capabilities.snapshot();
+            let agent_pol = agent_policy_for(&self.agents, ctx.agent_id.as_deref());
             let tools: Vec<Value> = snap
                 .tools
                 .into_iter()
-                .filter(|t| t.callable)
+                .filter(|t| t.has_handler)
                 .filter(|t| {
                     q.is_empty()
                         || t.name.to_ascii_lowercase().contains(&q)
                         || t.description.to_ascii_lowercase().contains(&q)
                         || t.source.to_ascii_lowercase().contains(&q)
                 })
-                .take(limit)
-                .map(|t| {
-                    json!({
+                .filter_map(|t| {
+                    let eval = self.capabilities.evaluate_tool_policy(
+                        &t.id,
+                        ctx.agent_id.as_deref(),
+                        ctx.site_domain.as_deref(),
+                        agent_pol.as_deref(),
+                    );
+                    if eval.decision == CapabilityDecision::Deny {
+                        return None;
+                    }
+                    Some(json!({
                         "id": t.id,
                         "name": t.name,
                         "description": t.description,
                         "origin": t.origin,
                         "source": t.source,
-                        "stage": t.stage,
-                        "callable": t.callable,
-                    })
+                        "stage": CapabilityStage::Allowed,
+                        "callable": true,
+                        "effectivePolicy": eval.decision.as_str(),
+                        "requiresApproval": eval.decision == CapabilityDecision::Ask,
+                    }))
                 })
+                .take(limit)
                 .collect();
             Ok(json!({
                 "capabilityRevision": snap.capability_revision,
@@ -878,20 +1638,28 @@ impl ToolHandler for ToolsSearchHandler {
 
 struct ToolsSchemaHandler {
     capabilities: Arc<CapabilityStore>,
+    agents: Arc<AgentRegistry>,
 }
 
 impl ToolHandler for ToolsSchemaHandler {
-    fn call(&self, args: Value, _ctx: ToolContext) -> ToolFuture<'_> {
+    fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
         Box::pin(async move {
             let key = args
                 .get("toolIdOrName")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "toolIdOrName is required".to_string())?;
-            let snap = self.capabilities.snapshot();
-            let tool = snap
-                .tools
-                .into_iter()
-                .find(|t| t.id == key || t.name == key)
+            let agent_pol = agent_policy_for(&self.agents, ctx.agent_id.as_deref());
+            let eval = self.capabilities.evaluate_tool_policy(
+                key,
+                ctx.agent_id.as_deref(),
+                ctx.site_domain.as_deref(),
+                agent_pol.as_deref(),
+            );
+            if eval.decision == CapabilityDecision::Deny {
+                return Err(eval.reason);
+            }
+            let tool = eval
+                .record
                 .ok_or_else(|| format!("tool '{key}' not found"))?;
             Ok(json!({
                 "id": tool.id,
@@ -900,9 +1668,11 @@ impl ToolHandler for ToolsSchemaHandler {
                 "origin": tool.origin,
                 "source": tool.source,
                 "version": tool.version,
-                "stage": tool.stage,
-                "callable": tool.callable,
+                "stage": CapabilityStage::Allowed,
+                "callable": tool.has_handler,
                 "hasHandler": tool.has_handler,
+                "effectivePolicy": eval.decision.as_str(),
+                "requiresApproval": eval.decision == CapabilityDecision::Ask,
                 "blockedReason": tool.blocked_reason,
                 "schema": tool.schema,
             }))
@@ -1129,9 +1899,109 @@ mod tests {
         (tmp, caps, skill_rt, tool_rt)
     }
 
+    type TestRuntimeHarness = (
+        PathBuf,
+        Arc<CapabilityStore>,
+        Arc<SkillRuntime>,
+        Arc<ToolRuntime>,
+        Arc<AgentRegistry>,
+        Arc<PolicyPlane>,
+        Arc<EventBus>,
+    );
+
+    fn test_runtime_with_deps(suffix: &str) -> TestRuntimeHarness {
+        let tmp =
+            std::env::temp_dir().join(format!("qioqio-tool-rt-{suffix}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_home = tmp.join("home");
+        fs::create_dir_all(fake_home.join(".claude/skills/deploy")).unwrap();
+        fs::write(
+            fake_home.join(".claude/skills/deploy/SKILL.md"),
+            "---\nname: deploy\ndescription: Deploy services safely\nversion: 1.0.0\n---\nCheck staging first.\n",
+        )
+        .unwrap();
+
+        let caps = Arc::new(CapabilityStore::load_or_init(tmp.join("capabilities.json")));
+        let skills_dir = tmp.join("skills");
+        let skill_rt = Arc::new(SkillRuntime::new(Arc::clone(&caps), skills_dir.clone()));
+        let plane = Arc::new(PolicyPlane::new(
+            qioqio_policy::BypassConfig::empty(),
+            qioqio_policy::OrderedRuleStore::new(),
+            qioqio_policy::EndpointRegistry::from_document(
+                &qioqio_policy::EndpointDocument::builtin(),
+            )
+            .unwrap(),
+        ));
+        let agents = Arc::new(AgentRegistry::load_or_init(
+            tmp.join("agents.json"),
+            tmp.join("profiles.json"),
+        ));
+        let requests = Arc::new(RequestStore::new());
+        let process: Arc<dyn ProcessInfo> =
+            Arc::new(qioqio_platform::process::FakeProcessInfo::new());
+        let bus = Arc::new(EventBus::new(128));
+
+        let tool_rt = ToolRuntime::new(ToolRuntimeDeps {
+            capabilities: Arc::clone(&caps),
+            skills: Arc::clone(&skill_rt),
+            plane: Arc::clone(&plane),
+            agents: Arc::clone(&agents),
+            requests,
+            process,
+            bus: Arc::clone(&bus),
+        });
+        caps.scan_with_dirs(
+            Some(&fake_home),
+            &[],
+            None,
+            &[],
+            &[],
+            Some(&skills_dir),
+            1_000,
+        );
+        (tmp, caps, skill_rt, tool_rt, agents, plane, bus)
+    }
+
+    fn allow_all_tools_globally(caps: &CapabilityStore, _now_ms: u64) {
+        let mut gov = caps.snapshot().governance;
+        gov.policies.global.default_tool_policy = "allow".into();
+        gov.policies.global.default_skill_policy = "allow".into();
+        gov.policies.global.default_mcp_policy = "allow".into();
+        caps.update_governance(gov, None).unwrap();
+    }
+
     #[tokio::test]
     async fn executes_discovery_and_native_tools_and_enforces_schema_and_revocation() {
         let (tmp, caps, _skill_rt, tool_rt) = test_runtime("exec");
+
+        // Default strict Ask policy: discovery tools work immediately, native op tools fail closed offline!
+        let found = tool_rt
+            .execute_tool(
+                "qioqio.skills.search",
+                json!({ "query": "deploy" }),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert!(found.ok, "{found:?}");
+
+        let offline_ask = tool_rt
+            .execute_tool("qioqio.runtime.status", json!({}), None, None, None, None)
+            .await;
+        assert!(!offline_ask.ok);
+        assert_eq!(offline_ask.status, ExecutionOutcomeStatus::Blocked);
+        assert!(
+            offline_ask
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("approval_required")
+        );
+
+        // Explicitly allow global tools to verify schema validation, execution, and revocation.
+        allow_all_tools_globally(&caps, 1_500);
 
         // Schema validation failure (missing required host)
         let bad = tool_rt
@@ -1154,18 +2024,6 @@ mod tests {
         assert!(status.ok, "{status:?}");
         assert_eq!(status.output["callableToolCount"], 10);
 
-        // Real execution: skills.search -> skills.load
-        let found = tool_rt
-            .execute_tool(
-                "qioqio.skills.search",
-                json!({ "query": "deploy" }),
-                None,
-                None,
-                None,
-                None,
-            )
-            .await;
-        assert!(found.ok, "{found:?}");
         let sid = found.output["skills"][0]["id"]
             .as_str()
             .unwrap()
@@ -1227,11 +2085,28 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn enforces_output_truncation_timeout_and_cancellation() {
-        let (tmp, caps, _skill_rt, tool_rt) = test_runtime("limits");
+    struct CountingGateHandler {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        started: Option<Arc<Notify>>,
+        release: Option<Arc<Notify>>,
+    }
 
-        // Use an authorized/connected mock MCP state to host dynamic handler cleanly
+    impl ToolHandler for CountingGateHandler {
+        fn call(&self, _args: Value, _ctx: ToolContext) -> ToolFuture<'_> {
+            Box::pin(async move {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if let Some(ref st) = self.started {
+                    st.notify_one();
+                }
+                if let Some(ref rel) = self.release {
+                    rel.notified().await;
+                }
+                Ok(json!({ "count": n }))
+            })
+        }
+    }
+
+    fn setup_mock_mcp(caps: &CapabilityStore, tool_rt: &Arc<ToolRuntime>, schema: Value) -> String {
         let own_mcp = vec![qioqio_contract::ExternalMcpServerConfig {
             id: "mcp-test".into(),
             name: "test".into(),
@@ -1253,7 +2128,7 @@ mod tests {
                     name: "heavy".into(),
                     description: "heavy test".into(),
                     uri: None,
-                    input_schema: Some(json!({ "type": "object" })),
+                    input_schema: Some(schema),
                 }],
                 declared_resources: vec![],
                 declared_prompts: vec![],
@@ -1261,10 +2136,19 @@ mod tests {
             },
             2_000,
         );
+        let _ = tool_rt.registered_ids();
+        "tool-mcp-mcp-test-heavy".to_string()
+    }
+
+    #[tokio::test]
+    async fn enforces_output_truncation_timeout_and_cancellation() {
+        let (tmp, caps, _skill_rt, tool_rt) = test_runtime("limits");
+        allow_all_tools_globally(&caps, 1_500);
+        let tid = setup_mock_mcp(&caps, &tool_rt, json!({ "type": "object" }));
 
         let notify = Arc::new(Notify::new());
         tool_rt.register_dynamic_handler(
-            "tool-mcp-mcp-test-heavy".into(),
+            tid.clone(),
             Arc::new(SlowHugeHandler {
                 started_notify: Arc::clone(&notify),
                 delay_ms: 0,
@@ -1272,7 +2156,7 @@ mod tests {
             }),
         );
         let truncated = tool_rt
-            .execute_tool("tool-mcp-mcp-test-heavy", json!({}), None, None, None, None)
+            .execute_tool(&tid, json!({}), None, None, None, None)
             .await;
         assert!(truncated.ok, "{truncated:?}");
         assert!(truncated.truncated);
@@ -1280,7 +2164,7 @@ mod tests {
 
         // Timeout
         tool_rt.register_dynamic_handler(
-            "tool-mcp-mcp-test-heavy".into(),
+            tid.clone(),
             Arc::new(SlowHugeHandler {
                 started_notify: Arc::clone(&notify),
                 delay_ms: 500,
@@ -1288,22 +2172,16 @@ mod tests {
             }),
         );
         let timed = tool_rt
-            .execute_tool(
-                "tool-mcp-mcp-test-heavy",
-                json!({}),
-                None,
-                None,
-                None,
-                Some(25),
-            )
+            .execute_tool(&tid, json!({}), None, None, None, Some(25))
             .await;
         assert!(!timed.ok);
         assert!(timed.timed_out);
+        assert_eq!(timed.status, ExecutionOutcomeStatus::TimedOut);
 
-        // Cancellation via cancel_for_capability (use fresh Notify so prior permits never leak)
+        // Remote MCP Cancellation -> RemoteOutcomeUnknown
         let cancel_notify = Arc::new(Notify::new());
         tool_rt.register_dynamic_handler(
-            "tool-mcp-mcp-test-heavy".into(),
+            tid.clone(),
             Arc::new(SlowHugeHandler {
                 started_notify: Arc::clone(&cancel_notify),
                 delay_ms: 5_000,
@@ -1312,16 +2190,10 @@ mod tests {
         );
         let rt_clone = Arc::clone(&tool_rt);
         let notify_wait = Arc::clone(&cancel_notify);
+        let tid_spawn = tid.clone();
         let fut = tokio::spawn(async move {
             rt_clone
-                .execute_tool(
-                    "tool-mcp-mcp-test-heavy",
-                    json!({}),
-                    None,
-                    None,
-                    None,
-                    Some(5_000),
-                )
+                .execute_tool(&tid_spawn, json!({}), None, None, None, Some(5_000))
                 .await
         });
         notify_wait.notified().await;
@@ -1330,6 +2202,503 @@ mod tests {
         let cancelled = fut.await.unwrap();
         assert!(!cancelled.ok);
         assert!(cancelled.cancelled);
+        assert_eq!(
+            cancelled.status,
+            ExecutionOutcomeStatus::RemoteOutcomeUnknown
+        );
+
+        // Local native cancellation -> CancelledConfirmed
+        let local_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let local_started = Arc::new(Notify::new());
+        let local_release = Arc::new(Notify::new());
+        // Native operational handler qioqio.runtime.status swap in test for local cancel check:
+        tool_rt.register_dynamic_handler(
+            "qioqio.runtime.status".into(),
+            Arc::new(CountingGateHandler {
+                calls: Arc::clone(&local_calls),
+                started: Some(Arc::clone(&local_started)),
+                release: Some(Arc::clone(&local_release)),
+            }),
+        );
+        let rt_local = Arc::clone(&tool_rt);
+        let st_wait = Arc::clone(&local_started);
+        let h_local = tokio::spawn(async move {
+            rt_local
+                .execute_tool("qioqio.runtime.status", json!({}), None, None, None, None)
+                .await
+        });
+        st_wait.notified().await;
+        assert_eq!(
+            tool_rt.cancel_for_capability("tool-native-runtime-status"),
+            1
+        );
+        let local_res = h_local.await.unwrap();
+        assert!(!local_res.ok);
+        assert!(local_res.cancelled);
+        assert_eq!(local_res.status, ExecutionOutcomeStatus::CancelledConfirmed);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn deterministic_admission_races_revocation_and_ask_approvals() {
+        let (tmp, caps, _skill_rt, tool_rt, agents, plane, bus) = test_runtime_with_deps("races");
+        let tid = setup_mock_mcp(&caps, &tool_rt, json!({ "type": "object" }));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tool_rt.register_dynamic_handler(
+            tid.clone(),
+            Arc::new(CountingGateHandler {
+                calls: Arc::clone(&calls),
+                started: None,
+                release: None,
+            }),
+        );
+
+        // 1) Strict Ask Ask->ApproveOnce->OfflineBlocked & Ask->ApprovePersist->OfflineAllowed
+        {
+            let _sub = bus.subscribe();
+            let rt1 = Arc::clone(&tool_rt);
+            let t1 = tid.clone();
+            let h1 = tokio::spawn(async move {
+                rt1.execute_tool(&t1, json!({}), Some("s1"), None, None, None)
+                    .await
+            });
+            let aid = loop {
+                if let Some(p) = tool_rt.approvals().snapshot().pending.first() {
+                    break p.approval_id.clone();
+                }
+                tokio::task::yield_now().await;
+            };
+            tool_rt
+                .approvals()
+                .decide(&aid, ApprovalDecisionKind::AllowOnce, None)
+                .unwrap();
+            let r1 = h1.await.unwrap();
+            assert!(r1.ok, "{r1:?}");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+        // Offline again -> AllowOnce did NOT persist!
+        let r_off = tool_rt
+            .execute_tool(&tid, json!({}), Some("s1"), None, None, None)
+            .await;
+        assert!(!r_off.ok);
+        assert_eq!(r_off.status, ExecutionOutcomeStatus::Blocked);
+        assert!(
+            r_off
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("approval_required")
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // AllowPersist -> persists policy = allow
+        {
+            let _sub = bus.subscribe();
+            let rt2 = Arc::clone(&tool_rt);
+            let t2 = tid.clone();
+            let h2 = tokio::spawn(async move {
+                rt2.execute_tool(&t2, json!({}), Some("s2"), None, None, None)
+                    .await
+            });
+            let aid = loop {
+                if let Some(p) = tool_rt.approvals().snapshot().pending.first() {
+                    break p.approval_id.clone();
+                }
+                tokio::task::yield_now().await;
+            };
+            tool_rt
+                .approvals()
+                .decide(&aid, ApprovalDecisionKind::AllowPersist, None)
+                .unwrap();
+            assert!(h2.await.unwrap().ok);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
+        // Now offline succeeds without prompt!
+        assert!(
+            tool_rt
+                .execute_tool(&tid, json!({}), Some("s2"), None, None, None)
+                .await
+                .ok
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // 2) Revoke during AfterInitialPolicy probe -> Blocked, handler NEVER invoked
+        let entered1 = Arc::new(Notify::new());
+        let proceed1 = Arc::new(Notify::new());
+        tool_rt.set_admission_probe(Some(Arc::new(AdmissionProbe {
+            stage: AdmissionProbeStage::AfterInitialPolicy,
+            entered: Arc::clone(&entered1),
+            proceed: Arc::clone(&proceed1),
+        })));
+        let rt3 = Arc::clone(&tool_rt);
+        let t3 = tid.clone();
+        let h3 = tokio::spawn(async move {
+            rt3.execute_tool(&t3, json!({}), None, None, None, None)
+                .await
+        });
+        entered1.notified().await;
+        caps.set_policy_decision("tool", &tid, "deny", 3_000)
+            .unwrap();
+        proceed1.notify_one();
+        let r3 = h3.await.unwrap();
+        assert!(!r3.ok);
+        assert_eq!(r3.status, ExecutionOutcomeStatus::Blocked);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // Re-allow for next test
+        caps.set_policy_decision("tool", &tid, "allow", 3_100)
+            .unwrap();
+
+        // 3) Disable -> cancel_for_capability -> Immediate re-enable race during AfterInitialPolicy!
+        let entered2 = Arc::new(Notify::new());
+        let proceed2 = Arc::new(Notify::new());
+        tool_rt.set_admission_probe(Some(Arc::new(AdmissionProbe {
+            stage: AdmissionProbeStage::AfterInitialPolicy,
+            entered: Arc::clone(&entered2),
+            proceed: Arc::clone(&proceed2),
+        })));
+        let rt4 = Arc::clone(&tool_rt);
+        let t4 = tid.clone();
+        let h4 = tokio::spawn(async move {
+            rt4.execute_tool(&t4, json!({}), None, None, None, None)
+                .await
+        });
+        entered2.notified().await;
+        caps.set_item_enabled("tool", &tid, false, 3_200).unwrap();
+        tool_rt.cancel_for_capability(&tid);
+        caps.set_item_enabled("tool", &tid, true, 3_201).unwrap();
+        proceed2.notify_one();
+        let r4 = h4.await.unwrap();
+        assert!(!r4.ok);
+        assert!(r4.cancelled);
+        assert_eq!(r4.status, ExecutionOutcomeStatus::CancelledConfirmed);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // 4) Handler replaced during AfterHandlerLookup -> generation mismatch blocks!
+        let entered3 = Arc::new(Notify::new());
+        let proceed3 = Arc::new(Notify::new());
+        tool_rt.set_admission_probe(Some(Arc::new(AdmissionProbe {
+            stage: AdmissionProbeStage::AfterHandlerLookup,
+            entered: Arc::clone(&entered3),
+            proceed: Arc::clone(&proceed3),
+        })));
+        let rt5 = Arc::clone(&tool_rt);
+        let t5 = tid.clone();
+        let h5 = tokio::spawn(async move {
+            rt5.execute_tool(&t5, json!({}), None, None, None, None)
+                .await
+        });
+        entered3.notified().await;
+        let new_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tool_rt.register_dynamic_handler(
+            tid.clone(),
+            Arc::new(CountingGateHandler {
+                calls: Arc::clone(&new_calls),
+                started: None,
+                release: None,
+            }),
+        );
+        proceed3.notify_one();
+        let r5 = h5.await.unwrap();
+        assert!(!r5.ok);
+        assert_eq!(r5.status, ExecutionOutcomeStatus::Blocked);
+        assert!(
+            r5.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("replaced or unregistered")
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(new_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 5) Schema/version changed during AfterHandlerLookup -> version mismatch blocks!
+        let entered4 = Arc::new(Notify::new());
+        let proceed4 = Arc::new(Notify::new());
+        tool_rt.set_admission_probe(Some(Arc::new(AdmissionProbe {
+            stage: AdmissionProbeStage::AfterHandlerLookup,
+            entered: Arc::clone(&entered4),
+            proceed: Arc::clone(&proceed4),
+        })));
+        let rt6 = Arc::clone(&tool_rt);
+        let t6 = tid.clone();
+        let h6 = tokio::spawn(async move {
+            rt6.execute_tool(&t6, json!({}), None, None, None, None)
+                .await
+        });
+        entered4.notified().await;
+        caps.set_live_mcp_state(
+            "mcp-test",
+            crate::capabilities::LiveMcpRuntimeState {
+                connection_status: "connected".into(),
+                declared_tools: vec![crate::capabilities::McpDeclaredItem {
+                    name: "heavy".into(),
+                    description: "heavy test v2".into(),
+                    uri: None,
+                    input_schema: Some(json!({
+                        "type": "object",
+                        "properties": { "flag": { "type": "boolean" } }
+                    })),
+                }],
+                declared_resources: vec![],
+                declared_prompts: vec![],
+                last_error: None,
+            },
+            3_300,
+        );
+        proceed4.notify_one();
+        let r6 = h6.await.unwrap();
+        assert!(!r6.ok);
+        assert_eq!(r6.status, ExecutionOutcomeStatus::Blocked);
+        assert!(
+            r6.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("version changed")
+        );
+        assert_eq!(new_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 6) Ask post-approval invalidation (approve -> disable before admission lock)
+        caps.set_policy_decision("tool", &tid, "ask", 3_400)
+            .unwrap();
+        let entered5 = Arc::new(Notify::new());
+        let proceed5 = Arc::new(Notify::new());
+        tool_rt.set_admission_probe(Some(Arc::new(AdmissionProbe {
+            stage: AdmissionProbeStage::AfterHandlerLookup,
+            entered: Arc::clone(&entered5),
+            proceed: Arc::clone(&proceed5),
+        })));
+        let rt7 = Arc::clone(&tool_rt);
+        let t7 = tid.clone();
+        let h7 = tokio::spawn(async move {
+            rt7.execute_tool_with_options(
+                &t7,
+                json!({}),
+                Some("s7"),
+                None,
+                None,
+                None,
+                None,
+                ApprovalMode::WaitForDecision {
+                    timeout: Duration::from_secs(5),
+                },
+            )
+            .await
+        });
+        let aid7 = loop {
+            if let Some(p) = tool_rt.approvals().snapshot().pending.first() {
+                break p.approval_id.clone();
+            }
+            tokio::task::yield_now().await;
+        };
+        tool_rt
+            .approvals()
+            .decide(&aid7, ApprovalDecisionKind::AllowOnce, None)
+            .unwrap();
+        entered5.notified().await;
+        caps.set_policy_decision("tool", &tid, "deny", 3_500)
+            .unwrap();
+        proceed5.notify_one();
+        let r7 = h7.await.unwrap();
+        assert!(!r7.ok);
+        assert_eq!(r7.status, ExecutionOutcomeStatus::Blocked);
+        assert_eq!(new_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let rec7 = tool_rt
+            .approvals()
+            .snapshot()
+            .recent
+            .into_iter()
+            .find(|r| r.approval_id == aid7)
+            .unwrap();
+        assert_eq!(rec7.status, ApprovalStatus::Invalidated);
+
+        tool_rt.set_admission_probe(None);
+
+        // 7) External cancel & Timeout while awaiting Ask approval
+        caps.set_policy_decision("tool", &tid, "ask", 3_600)
+            .unwrap();
+        let (ext_tx, ext_rx) = watch::channel(false);
+        let rt8 = Arc::clone(&tool_rt);
+        let t8 = tid.clone();
+        let h8 = tokio::spawn(async move {
+            rt8.execute_tool_with_options(
+                &t8,
+                json!({}),
+                Some("s8"),
+                None,
+                None,
+                None,
+                Some(ext_rx),
+                ApprovalMode::WaitForDecision {
+                    timeout: Duration::from_secs(5),
+                },
+            )
+            .await
+        });
+        while tool_rt.approvals().snapshot().pending.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let _ = ext_tx.send(true);
+        let r8 = h8.await.unwrap();
+        assert!(!r8.ok);
+        assert!(r8.cancelled);
+        assert_eq!(r8.status, ExecutionOutcomeStatus::CancelledConfirmed);
+
+        let r9 = tool_rt
+            .execute_tool_with_options(
+                &tid,
+                json!({}),
+                Some("s9"),
+                None,
+                None,
+                None,
+                None,
+                ApprovalMode::WaitForDecision {
+                    timeout: Duration::from_millis(25),
+                },
+            )
+            .await;
+        assert!(!r9.ok);
+        assert!(r9.timed_out);
+        assert_eq!(r9.status, ExecutionOutcomeStatus::TimedOut);
+
+        // 8) ActiveExecutionDropGuard cleans up active entry if future is aborted mid-flight
+        caps.set_policy_decision("tool", &tid, "allow", 3_700)
+            .unwrap();
+        let gate_started = Arc::new(Notify::new());
+        let gate_release = Arc::new(Notify::new());
+        tool_rt.register_dynamic_handler(
+            tid.clone(),
+            Arc::new(CountingGateHandler {
+                calls: Arc::clone(&new_calls),
+                started: Some(Arc::clone(&gate_started)),
+                release: Some(Arc::clone(&gate_release)),
+            }),
+        );
+        let rt10 = Arc::clone(&tool_rt);
+        let t10 = tid.clone();
+        let h10 = tokio::spawn(async move {
+            rt10.execute_tool(&t10, json!({}), Some("s10"), None, None, None)
+                .await
+        });
+        gate_started.notified().await;
+        assert_eq!(tool_rt.active_executions().len(), 1);
+        h10.abort();
+        let _ = h10.await;
+        assert!(tool_rt.active_executions().is_empty());
+
+        // 9) AgentRegistry.capability_policy + AgentClientCapabilityPolicy + wildcard `*.openai.com` scoping
+        let fake_proc = qioqio_platform::process::FakeProcessInfo::new();
+        let rules = plane.rules();
+        let created_agent = agents
+            .create_manual_agent_ext(
+                crate::agents::ManualAgentInput {
+                    name: "Denied Web Agent".into(),
+                    kind: qioqio_contract::AgentKind::Web,
+                    path: "https://chat.openai.com".into(),
+                    bundle_id: None,
+                    endpoint: None,
+                    site_url: Some("https://chat.openai.com".into()),
+                    site_domains: vec!["chat.openai.com".into()],
+                    favicon_url: None,
+                    site_adapter_id: None,
+                    protocol_capability: None,
+                    mitm_authorized: true,
+                    capability_policy: Some("deny".into()),
+                    template_id: None,
+                },
+                &rules,
+                &fake_proc,
+                4_000.0,
+            )
+            .unwrap();
+
+        let agent_disabled_exec = tool_rt
+            .execute_tool(
+                "qioqio.tools.search",
+                json!({ "query": "heavy" }),
+                None,
+                Some(&created_agent.id),
+                Some("chat.openai.com"),
+                None,
+            )
+            .await;
+        assert!(!agent_disabled_exec.ok);
+        assert_eq!(agent_disabled_exec.status, ExecutionOutcomeStatus::Blocked);
+        assert_eq!(
+            agent_disabled_exec.error.as_deref(),
+            Some("agent_capability_policy_disabled")
+        );
+
+        let allowed_agent = agents
+            .create_manual_agent_ext(
+                crate::agents::ManualAgentInput {
+                    name: "Scoped CLI Agent".into(),
+                    kind: qioqio_contract::AgentKind::Cli,
+                    path: "claude".into(),
+                    bundle_id: None,
+                    endpoint: None,
+                    site_url: None,
+                    site_domains: vec![],
+                    favicon_url: None,
+                    site_adapter_id: None,
+                    protocol_capability: None,
+                    mitm_authorized: false,
+                    capability_policy: Some("allow".into()),
+                    template_id: None,
+                },
+                &rules,
+                &fake_proc,
+                4_050.0,
+            )
+            .unwrap();
+        let mut gov_agent = caps.snapshot().governance;
+        gov_agent.policies.agent_clients = vec![crate::capabilities::AgentClientCapabilityPolicy {
+            agent_id: allowed_agent.id.clone(),
+            agent_name: allowed_agent.name.clone(),
+            skill_policy: "allow".into(),
+            tool_policy: "allow".into(),
+            mcp_policy: "deny".into(),
+            allowed_sources: vec![],
+            enabled: true,
+        }];
+        caps.update_governance(gov_agent, None).unwrap();
+        let scoped_exec = tool_rt
+            .execute_tool(
+                "qioqio.tools.search",
+                json!({ "query": "heavy" }),
+                None,
+                Some(&allowed_agent.id),
+                None,
+                None,
+            )
+            .await;
+        assert!(scoped_exec.ok, "{scoped_exec:?}");
+        assert!(scoped_exec.output["tools"].as_array().unwrap().is_empty());
+
+        let mut gov_site = caps.snapshot().governance;
+        gov_site.policies.websites = vec![crate::capabilities::WebsiteCapabilityPolicy {
+            id: "site-openai".into(),
+            domain: "*.openai.com".into(),
+            skill_policy: "deny".into(),
+            tool_policy: "deny".into(),
+            mcp_policy: "deny".into(),
+            enabled: true,
+            note: None,
+        }];
+        caps.update_governance(gov_site, None).unwrap();
+        let site_denied = tool_rt
+            .execute_tool(&tid, json!({}), None, None, Some("sub.openai.com"), None)
+            .await;
+        assert!(!site_denied.ok);
+        assert_eq!(site_denied.status, ExecutionOutcomeStatus::Blocked);
+        assert!(
+            site_denied
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("website policy")
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

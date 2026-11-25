@@ -11,7 +11,7 @@ use qioqio_gateway::capability_bridge::{
 use serde_json::Value;
 
 use crate::agents::AgentRegistry;
-use crate::capabilities::CapabilityStore;
+use crate::capabilities::{CapabilityDecision, CapabilityStore, is_builtin_discovery_tool};
 use crate::capability_sync::CapabilitySyncService;
 use crate::tool_runtime::ToolRuntime;
 
@@ -20,6 +20,7 @@ pub struct DaemonCapabilityBridge {
     tool_runtime: Arc<ToolRuntime>,
     sync: Arc<CapabilitySyncService>,
     agents: Arc<AgentRegistry>,
+    plane: Arc<qioqio_gateway::PolicyPlane>,
 }
 
 impl DaemonCapabilityBridge {
@@ -29,13 +30,53 @@ impl DaemonCapabilityBridge {
         tool_runtime: Arc<ToolRuntime>,
         sync: Arc<CapabilitySyncService>,
         agents: Arc<AgentRegistry>,
+        plane: Arc<qioqio_gateway::PolicyPlane>,
     ) -> Arc<Self> {
         Arc::new(Self {
             capabilities,
             tool_runtime,
             sync,
             agents,
+            plane,
         })
+    }
+
+    async fn execute_tool_inner(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        site_domain: Option<&str>,
+        tool_name: &str,
+        arguments: Value,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> CapabilityToolExecution {
+        let res = self
+            .tool_runtime
+            .execute_tool_with_options(
+                tool_name,
+                arguments,
+                Some(session_id),
+                agent_id,
+                site_domain,
+                None,
+                cancel_rx,
+                crate::approvals::ApprovalMode::default(),
+            )
+            .await;
+        if res.ok
+            && res.tool_name == "qioqio.skills.load"
+            && let Some(sid) = res.output.get("skillId").and_then(Value::as_str)
+        {
+            self.sync.record_loaded_skill(session_id, sid);
+        }
+        CapabilityToolExecution {
+            ok: res.ok,
+            tool_name: res.tool_name,
+            output: res.output,
+            error: res.error,
+            truncated: res.truncated,
+            duration_ms: res.duration_ms,
+        }
     }
 }
 
@@ -87,55 +128,49 @@ impl CapabilityLoopBridge for DaemonCapabilityBridge {
             return CapabilityBridgeDecision::Passthrough;
         }
 
-        // 检查站点头策略与客户端策略是否禁止工具
-        if let Some(ref dom) = site_domain {
-            let d_l = dom.to_ascii_lowercase();
-            if snap
-                .governance
-                .policies
-                .websites
-                .iter()
-                .any(|w| w.enabled && domain_eq(&d_l, &w.domain) && w.tool_policy == "deny")
-            {
-                return CapabilityBridgeDecision::Passthrough;
-            }
-        }
-        if let Some(ref aid) = agent_id
-            && snap
-                .governance
-                .policies
-                .agent_clients
-                .iter()
-                .any(|a| a.enabled && &a.agent_id == aid && a.tool_policy == "deny")
-        {
-            return CapabilityBridgeDecision::Passthrough;
-        }
+        let agent_reg_pol = agent_rec.as_ref().and_then(|(_, _, _, pol)| pol.clone());
 
-        let callable_tools: Vec<_> = snap
+        let mut callable_tools: Vec<_> = snap
             .tools
             .iter()
-            .filter(|t| {
-                t.callable
-                    && t.has_handler
-                    && self
-                        .capabilities
-                        .check_tool_callable(&t.id, agent_id.as_deref(), site_domain.as_deref())
-                        .is_ok()
+            .filter_map(|t| {
+                if !t.has_handler {
+                    return None;
+                }
+                let eval = self.capabilities.evaluate_tool_policy(
+                    &t.id,
+                    agent_id.as_deref(),
+                    site_domain.as_deref(),
+                    agent_reg_pol.as_deref(),
+                );
+                if eval.decision == CapabilityDecision::Deny {
+                    None
+                } else {
+                    Some((t, eval.decision == CapabilityDecision::Ask))
+                }
             })
             .collect();
         if callable_tools.is_empty() {
             return CapabilityBridgeDecision::Passthrough;
         }
+        // Pin built-in discovery tools first so large MCP catalogs never crowd out skills/tools discovery.
+        callable_tools.sort_by_key(|(t, _)| !is_builtin_discovery_tool(t));
 
         let callable_skills: Vec<_> = snap
             .skills
             .iter()
-            .filter(|s| {
-                s.callable
-                    && self
-                        .capabilities
-                        .check_skill_callable(&s.id, agent_id.as_deref(), site_domain.as_deref())
-                        .is_ok()
+            .filter_map(|s| {
+                let eval = self.capabilities.evaluate_skill_policy(
+                    &s.id,
+                    agent_id.as_deref(),
+                    site_domain.as_deref(),
+                    agent_reg_pol.as_deref(),
+                );
+                if eval.decision == CapabilityDecision::Deny {
+                    None
+                } else {
+                    Some((s, eval.decision == CapabilityDecision::Ask))
+                }
             })
             .collect();
 
@@ -148,12 +183,25 @@ impl CapabilityLoopBridge for DaemonCapabilityBridge {
         let tool_lines: Vec<String> = callable_tools
             .iter()
             .take(24)
-            .map(|t| format!("- {} ({}) : {}", t.name, t.origin, t.description))
+            .map(|(t, req_approval)| {
+                let suffix = if *req_approval {
+                    " [requires approval]"
+                } else {
+                    ""
+                };
+                format!("- {} ({}){} : {}", t.name, t.origin, suffix, t.description)
+            })
             .collect();
         let skill_hints: Vec<String> = callable_skills
             .iter()
             .take(12)
-            .map(|s| format!("{} [{}]", s.name, s.id))
+            .map(|(s, req_approval)| {
+                if *req_approval {
+                    format!("{} [{} | requires approval]", s.name, s.id)
+                } else {
+                    format!("{} [{}]", s.name, s.id)
+                }
+            })
             .collect();
 
         let preamble = format!(
@@ -194,6 +242,10 @@ On-Demand Skills ({}): use `qioqio.skills.search` / `qioqio.skills.load` when re
             .map(|d| d.compact_notice)
     }
 
+    fn is_traffic_normal(&self) -> bool {
+        self.plane.traffic_mode() == qioqio_contract::GlobalTrafficMode::NormalRouting
+    }
+
     fn execute_tool<'a>(
         &'a self,
         session_id: &'a str,
@@ -203,31 +255,37 @@ On-Demand Skills ({}): use `qioqio.skills.search` / `qioqio.skills.load` when re
         arguments: Value,
     ) -> Pin<Box<dyn Future<Output = CapabilityToolExecution> + Send + 'a>> {
         Box::pin(async move {
-            let res = self
-                .tool_runtime
-                .execute_tool(
-                    tool_name,
-                    arguments,
-                    Some(session_id),
-                    agent_id,
-                    site_domain,
-                    None,
-                )
-                .await;
-            if res.ok
-                && res.tool_name == "qioqio.skills.load"
-                && let Some(sid) = res.output.get("skillId").and_then(Value::as_str)
-            {
-                self.sync.record_loaded_skill(session_id, sid);
-            }
-            CapabilityToolExecution {
-                ok: res.ok,
-                tool_name: res.tool_name,
-                output: res.output,
-                error: res.error,
-                truncated: res.truncated,
-                duration_ms: res.duration_ms,
-            }
+            self.execute_tool_inner(
+                session_id,
+                agent_id,
+                site_domain,
+                tool_name,
+                arguments,
+                None,
+            )
+            .await
+        })
+    }
+
+    fn execute_tool_cancellable<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent_id: Option<&'a str>,
+        site_domain: Option<&'a str>,
+        tool_name: &'a str,
+        arguments: Value,
+        cancel_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = CapabilityToolExecution> + Send + 'a>> {
+        Box::pin(async move {
+            self.execute_tool_inner(
+                session_id,
+                agent_id,
+                site_domain,
+                tool_name,
+                arguments,
+                Some(cancel_rx),
+            )
+            .await
         })
     }
 }

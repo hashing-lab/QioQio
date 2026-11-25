@@ -10,12 +10,18 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::capabilities::{CapabilityStage, CapabilityStore, DiscoveredSkillRecord};
+use crate::agents::AgentRegistry;
+use crate::approvals::{ApprovalDecisionKind, ApprovalManager, ApprovalMode, ApprovalRequest};
+use crate::capabilities::{
+    CapabilityDecision, CapabilityStage, CapabilityStore, DiscoveredSkillRecord,
+    skill_capability_version,
+};
 use crate::paths::write_private_atomic;
 
 const MAX_SKILL_CACHE_ENTRIES: usize = 64;
@@ -169,6 +175,8 @@ pub struct SkillRuntime {
     capabilities: Arc<CapabilityStore>,
     qioqio_skills_dir: PathBuf,
     cache: Mutex<SkillCacheInner>,
+    approvals: OnceLock<Arc<ApprovalManager>>,
+    agents: OnceLock<Arc<AgentRegistry>>,
 }
 
 impl SkillRuntime {
@@ -178,7 +186,22 @@ impl SkillRuntime {
             capabilities,
             qioqio_skills_dir,
             cache: Mutex::new(SkillCacheInner::default()),
+            approvals: OnceLock::new(),
+            agents: OnceLock::new(),
         }
+    }
+
+    pub fn attach_runtime_deps(&self, approvals: Arc<ApprovalManager>, agents: Arc<AgentRegistry>) {
+        let _ = self.approvals.set(approvals);
+        let _ = self.agents.set(agents);
+    }
+
+    fn agent_registry_policy_for(&self, agent_id: Option<&str>) -> Option<String> {
+        let aid = agent_id?;
+        let agents = self.agents.get()?;
+        agents
+            .get_stored_agent_policy(aid)
+            .and_then(|(_, _, _, pol)| pol)
     }
 
     #[must_use]
@@ -205,14 +228,37 @@ impl SkillRuntime {
         limit: usize,
         callable_only: bool,
     ) -> Vec<SkillCatalogEntry> {
+        self.search_skills_scoped(query, limit, callable_only, None, None)
+    }
+
+    /// 按作用域权限过滤搜索 Skill 目录（确保模型仅看见当前 Agent/Site 被允许或可请求审批的 Skill）。
+    #[must_use]
+    pub fn search_skills_scoped(
+        &self,
+        query: &str,
+        limit: usize,
+        callable_only: bool,
+        agent_id: Option<&str>,
+        site_domain: Option<&str>,
+    ) -> Vec<SkillCatalogEntry> {
         let q = query.trim().to_ascii_lowercase();
         let cap = limit.clamp(1, 50);
         let snap = self.capabilities.snapshot();
+        let agent_pol = self.agent_registry_policy_for(agent_id);
 
         let mut scored: Vec<(i32, SkillCatalogEntry)> = snap
             .skills
             .into_iter()
             .filter(|s| !callable_only || s.callable)
+            .filter(|s| {
+                if !callable_only && agent_id.is_none() && site_domain.is_none() {
+                    return true;
+                }
+                self.capabilities
+                    .evaluate_skill_policy(&s.id, agent_id, site_domain, agent_pol.as_deref())
+                    .decision
+                    != CapabilityDecision::Deny
+            })
             .filter_map(|sk| {
                 if q.is_empty() {
                     return Some((0, skill_to_catalog_entry(sk)));
@@ -237,7 +283,7 @@ impl SkillRuntime {
         scored.into_iter().take(cap).map(|(_, e)| e).collect()
     }
 
-    /// 查询单个 Skill 的描述与包内可用 `references`/`resources`/`scripts` 清单（不自动加载正文）。
+    /// 查询单个 Skill 的描述与包内可用 `references`/`resources`/`scripts` 清单（Control UI 浏览用）。
     ///
     /// # Errors
     /// Skill 不存在时返回错误。
@@ -248,35 +294,149 @@ impl SkillRuntime {
             .into_iter()
             .find(|s| s.id == skill_id)
             .ok_or_else(|| format!("skill '{skill_id}' not found"))?;
-        Ok(SkillDescription {
-            id: sk.id,
-            name: sk.name,
-            description: sk.description,
-            source: sk.source,
-            source_label: sk.source_label,
-            read_only: sk.read_only,
-            version: sk.version,
-            stage: sk.stage,
-            callable: sk.callable,
-            blocked_reason: sk.blocked_reason,
-            package_hash: sk.package_hash,
-            content_hash: sk.content_hash,
-            references: sk.references,
-            resources: sk.resources,
-            scripts: sk.scripts,
-            has_scripts: sk.has_scripts,
-            scripts_executable: false,
-            tags: sk.tags,
-        })
+        Ok(skill_to_description(sk))
     }
 
-    /// 按需加载 Skill 正文，并可选加载包内安全相对路径文件（如 `references/guide.md`）。
-    ///
-    /// 每次调用均实时检查 `CapabilityStore::check_skill_callable`：一旦 Skill 被禁用或策略拦截，
-    /// 立即淘汰其缓存并拒绝返回内容。
+    /// 模型侧按作用域查询 Skill 描述；若已被禁用或无权访问则严格拒绝。
     ///
     /// # Errors
-    /// 权限拒绝、Skill 不存在、或 `reference_path` 试图越界/经由软链逃逸包根目录。
+    /// Skill 不存在或无权限时返回错误。
+    pub fn describe_skill_scoped(
+        &self,
+        skill_id: &str,
+        agent_id: Option<&str>,
+        site_domain: Option<&str>,
+    ) -> Result<SkillDescription, String> {
+        let agent_pol = self.agent_registry_policy_for(agent_id);
+        let eval = self.capabilities.evaluate_skill_policy(
+            skill_id,
+            agent_id,
+            site_domain,
+            agent_pol.as_deref(),
+        );
+        if eval.decision == CapabilityDecision::Deny {
+            return Err(eval.reason);
+        }
+        let sk = eval
+            .record
+            .ok_or_else(|| format!("skill '{skill_id}' not found"))?;
+        Ok(skill_to_description(sk))
+    }
+
+    /// 异步受控加载 Skill（支持 `Ask` 交互式审批与无审批安全拒绝 + 审批后二次版本复核）。
+    ///
+    /// # Errors
+    /// 权限拒绝、未批准、审批超时/失效、Skill 不存在或路径越界。
+    pub async fn load_skill_checked(
+        &self,
+        skill_id: &str,
+        reference_path: Option<&str>,
+        agent_id: Option<&str>,
+        site_domain: Option<&str>,
+        session_id: Option<&str>,
+        mode: ApprovalMode,
+    ) -> Result<LoadedSkillResult, String> {
+        let agent_pol = self.agent_registry_policy_for(agent_id);
+        let eval = self.capabilities.evaluate_skill_policy(
+            skill_id,
+            agent_id,
+            site_domain,
+            agent_pol.as_deref(),
+        );
+        if eval.decision == CapabilityDecision::Deny {
+            self.invalidate_skill(skill_id);
+            return Err(eval.reason);
+        }
+        let mut skill = eval
+            .record
+            .clone()
+            .ok_or_else(|| format!("skill '{skill_id}' not found"))?;
+
+        if eval.decision == CapabilityDecision::Ask {
+            let Some(approvals) = self.approvals.get() else {
+                self.invalidate_skill(skill_id);
+                return Err(format!("approval_required: {}", eval.reason));
+            };
+            let req = ApprovalRequest {
+                capability_kind: "skill".into(),
+                capability_id: skill.id.clone(),
+                capability_name: skill.name.clone(),
+                source: skill.source.clone(),
+                parent_mcp_id: None,
+                capability_version: eval.capability_version.clone(),
+                revision_at_request: eval.revision,
+                agent_id: agent_id.map(str::to_string),
+                site_domain: site_domain.map(str::to_string),
+                session_id: session_id.map(str::to_string),
+                arguments_summary: serde_json::json!({
+                    "skillId": skill.id,
+                    "referencePath": reference_path,
+                })
+                .to_string(),
+                side_effects_hint: if skill.has_scripts {
+                    "Skill contains read-only scripts (scriptsExecutable=false) and instructions injected into context".into()
+                } else {
+                    "Skill instructions loaded into active context".into()
+                },
+            };
+            let approved = approvals
+                .request_approval(req, None, mode)
+                .await
+                .map_err(|rej| {
+                    self.invalidate_skill(skill_id);
+                    rej.message
+                })?;
+
+            // 审批通过后必须再次校验策略未变为 Deny 且 Skill 版本未在等待期间被篡改。
+            let recheck = self.capabilities.evaluate_skill_policy(
+                &skill.id,
+                agent_id,
+                site_domain,
+                agent_pol.as_deref(),
+            );
+            if recheck.decision == CapabilityDecision::Deny
+                || (recheck.decision == CapabilityDecision::Ask
+                    && !matches!(
+                        approved.decision,
+                        ApprovalDecisionKind::AllowOnce | ApprovalDecisionKind::AllowPersist
+                    ))
+            {
+                approvals.mark_post_approval_invalidated(
+                    &approved.approval_id,
+                    &format!("post-approval policy invalidated: {}", recheck.reason),
+                );
+                self.invalidate_skill(skill_id);
+                return Err(format!(
+                    "approval invalidated after change: {}",
+                    recheck.reason
+                ));
+            }
+            if recheck.capability_version != approved.requested_version {
+                approvals.mark_post_approval_invalidated(
+                    &approved.approval_id,
+                    "skill version/content changed while awaiting approval",
+                );
+                self.invalidate_skill(skill_id);
+                return Err("approval invalidated: skill content changed during wait".into());
+            }
+            if let Some(updated) = recheck.record {
+                skill = updated;
+            }
+        }
+
+        self.load_admitted_skill(
+            &skill,
+            reference_path,
+            agent_id,
+            site_domain,
+            agent_pol.as_deref(),
+        )
+    }
+
+    /// 按需加载 Skill 正文（同步无审批路径：`Ask` 严格拒绝，不隐式放行）。
+    ///
+    /// # Errors
+    /// 权限拒绝、需 `Ask` 审批、Skill 不存在、或 `reference_path` 试图越界/经由软链逃逸包根目录。
     pub fn load_skill(
         &self,
         skill_id: &str,
@@ -284,17 +444,44 @@ impl SkillRuntime {
         agent_id: Option<&str>,
         site_domain: Option<&str>,
     ) -> Result<LoadedSkillResult, String> {
-        let skill = match self
-            .capabilities
-            .check_skill_callable(skill_id, agent_id, site_domain)
-        {
-            Ok(sk) => sk,
-            Err(err) => {
+        let agent_pol = self.agent_registry_policy_for(agent_id);
+        let eval = self.capabilities.evaluate_skill_policy(
+            skill_id,
+            agent_id,
+            site_domain,
+            agent_pol.as_deref(),
+        );
+        match eval.decision {
+            CapabilityDecision::Allow => {}
+            CapabilityDecision::Ask => {
                 self.invalidate_skill(skill_id);
-                return Err(err);
+                return Err(format!("approval_required: {}", eval.reason));
             }
-        };
+            CapabilityDecision::Deny => {
+                self.invalidate_skill(skill_id);
+                return Err(eval.reason);
+            }
+        }
+        let skill = eval
+            .record
+            .ok_or_else(|| format!("skill '{skill_id}' not found"))?;
+        self.load_admitted_skill(
+            &skill,
+            reference_path,
+            agent_id,
+            site_domain,
+            agent_pol.as_deref(),
+        )
+    }
 
+    fn load_admitted_skill(
+        &self,
+        skill: &DiscoveredSkillRecord,
+        reference_path: Option<&str>,
+        agent_id: Option<&str>,
+        site_domain: Option<&str>,
+        agent_pol: Option<&str>,
+    ) -> Result<LoadedSkillResult, String> {
         let ref_rel = reference_path
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -304,11 +491,7 @@ impl SkillRuntime {
             None => skill.id.clone(),
         };
 
-        let effective_hash = if skill.package_hash.is_empty() {
-            skill.content_hash.clone()
-        } else {
-            skill.package_hash.clone()
-        };
+        let effective_hash = skill_capability_version(skill);
 
         if let Some(hit) = self
             .cache
@@ -317,7 +500,7 @@ impl SkillRuntime {
             .get(&cache_key, &effective_hash)
         {
             return Ok(build_loaded_result(
-                &skill,
+                skill,
                 effective_hash,
                 hit,
                 ref_rel,
@@ -325,14 +508,25 @@ impl SkillRuntime {
             ));
         }
 
-        let (content, md_truncated) = read_skill_primary_content(&skill)?;
+        let (content, md_truncated) = read_skill_primary_content(skill)?;
         let (ref_content, ref_truncated) = match &ref_rel {
             Some(rel) => {
-                let (txt, trunc) = read_package_reference_confined(&skill, rel)?;
+                let (txt, trunc) = read_package_reference_confined(skill, rel)?;
                 (Some(txt), trunc)
             }
             None => (None, false),
         };
+
+        // 写回缓存前再次检查权限与哈希未在读盘间隙被禁用/替换，防止缓存被污染重新填充。
+        let post_read =
+            self.capabilities
+                .evaluate_skill_policy(&skill.id, agent_id, site_domain, agent_pol);
+        if post_read.decision == CapabilityDecision::Deny
+            || post_read.capability_version != effective_hash
+        {
+            self.invalidate_skill(&skill.id);
+            return Err("skill revoked or updated during load".into());
+        }
 
         let payload = CachedSkillPayload {
             package_hash: effective_hash.clone(),
@@ -346,7 +540,7 @@ impl SkillRuntime {
             .insert(cache_key, payload.clone());
 
         Ok(build_loaded_result(
-            &skill,
+            skill,
             effective_hash,
             payload,
             ref_rel,
@@ -414,6 +608,18 @@ impl SkillRuntime {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("create reference dir failed: {e}"))?;
+                let parent_canon = fs::canonicalize(parent)
+                    .map_err(|e| format!("canonicalize reference dir failed: {e}"))?;
+                if !parent_canon.starts_with(&pkg_canon) {
+                    return Err("reference parent dir escapes skill package root".into());
+                }
+            }
+            if target.exists() {
+                let target_canon = fs::canonicalize(&target)
+                    .map_err(|e| format!("canonicalize reference target failed: {e}"))?;
+                if !target_canon.starts_with(&pkg_canon) {
+                    return Err("reference target symlink escapes skill package root".into());
+                }
             }
             write_private_atomic(&target, body.as_bytes())
                 .map_err(|e| format!("write skill reference failed: {e}"))?;
@@ -440,6 +646,29 @@ impl SkillRuntime {
             .map_err(|e| format!("delete qioqio skill failed: {e}"))?;
         self.invalidate_all();
         Ok(())
+    }
+}
+
+fn skill_to_description(sk: DiscoveredSkillRecord) -> SkillDescription {
+    SkillDescription {
+        id: sk.id,
+        name: sk.name,
+        description: sk.description,
+        source: sk.source,
+        source_label: sk.source_label,
+        read_only: sk.read_only,
+        version: sk.version,
+        stage: sk.stage,
+        callable: sk.callable,
+        blocked_reason: sk.blocked_reason,
+        package_hash: sk.package_hash,
+        content_hash: sk.content_hash,
+        references: sk.references,
+        resources: sk.resources,
+        scripts: sk.scripts,
+        has_scripts: sk.has_scripts,
+        scripts_executable: false,
+        tags: sk.tags,
     }
 }
 
@@ -514,14 +743,17 @@ fn read_package_reference_confined(
 }
 
 fn read_bounded_utf8(path: &Path) -> Result<(String, bool), String> {
-    let bytes = fs::read(path).map_err(|e| format!("read '{}' failed: {e}", path.display()))?;
+    let file =
+        fs::File::open(path).map_err(|e| format!("open '{}' failed: {e}", path.display()))?;
+    let mut bytes = Vec::with_capacity(MAX_LOAD_FILE_BYTES.min(64 * 1024));
+    file.take((MAX_LOAD_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read '{}' failed: {e}", path.display()))?;
     let truncated = bytes.len() > MAX_LOAD_FILE_BYTES;
-    let slice = if truncated {
-        &bytes[..MAX_LOAD_FILE_BYTES]
-    } else {
-        &bytes[..]
-    };
-    Ok((String::from_utf8_lossy(slice).into_owned(), truncated))
+    if truncated {
+        bytes.truncate(MAX_LOAD_FILE_BYTES);
+    }
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
 }
 
 fn validate_relative_package_subpath(raw: &str) -> Result<PathBuf, String> {

@@ -131,10 +131,15 @@ fn macos_socket_resolver_coalesced_and_cached_metrics() {
     let cport_a = cli_a.local_addr().unwrap().port();
 
     let resolver_a = MacosSocketProcessResolver::with_self_pid_for_test(0);
-    for _ in 0..100 {
+    for iter in 0..100 {
         let resolved = resolver_a
             .resolve_client_port(cport_a, lport_a)
-            .expect("resolve repeated socket");
+            .unwrap_or_else(|| {
+                panic!(
+                    "resolve repeated socket failed at iter={iter} self_pid={self_pid} cport_a={cport_a} lport_a={lport_a} metrics={:?}",
+                    resolver_a.metrics_snapshot()
+                )
+            });
         assert_eq!(resolved.pid, self_pid);
     }
     let metrics_a = resolver_a.metrics_snapshot();

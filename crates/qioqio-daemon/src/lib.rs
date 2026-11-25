@@ -19,6 +19,7 @@
 
 pub mod adapters;
 pub mod agents;
+pub mod approvals;
 pub mod attribution;
 pub mod ca;
 pub mod capabilities;

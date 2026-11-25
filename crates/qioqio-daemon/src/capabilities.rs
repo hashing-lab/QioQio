@@ -10,7 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use qioqio_contract::{ExternalMcpServerConfig, PluginLifecycleState, PluginRecord};
@@ -64,6 +65,60 @@ pub enum CapabilityStage {
     Callable,
 }
 
+/// 权威权限判定结论（`Ask` 绝不可隐式视为 `Allow`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CapabilityDecision {
+    Allow,
+    #[default]
+    Ask,
+    Deny,
+}
+
+impl CapabilityDecision {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Ask => "ask",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+/// 配置策略模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyMode {
+    Allow,
+    Ask,
+    Deny,
+    Inherit,
+}
+
+#[must_use]
+pub fn parse_policy_mode(raw: &str) -> PolicyMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "allow" => PolicyMode::Allow,
+        "ask" => PolicyMode::Ask,
+        "deny" => PolicyMode::Deny,
+        _ => PolicyMode::Inherit,
+    }
+}
+
+/// 权威权限评估结果（附带版本与快照 Revision 供执行准入二次核验）。
+#[derive(Debug, Clone)]
+pub struct PolicyEval<T> {
+    pub decision: CapabilityDecision,
+    pub reason: String,
+    pub revision: u64,
+    pub capability_version: String,
+    pub record: Option<T>,
+}
+
+fn default_ask_policy_string() -> String {
+    "ask".to_string()
+}
+
 /// 运行时能力目录增量变更记录（按单调递增 `capability_revision` 索引）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,6 +151,8 @@ pub struct ToolConflictGroup {
     pub tool_name: String,
     pub tool_ids: Vec<String>,
     pub sources: Vec<String>,
+    #[serde(default)]
+    pub schema_identical: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -144,6 +201,10 @@ pub struct DiscoveredSkillRecord {
     pub scripts: Vec<String>,
     #[serde(default)]
     pub has_scripts: bool,
+    #[serde(default)]
+    pub effective_policy: String,
+    #[serde(default)]
+    pub requires_approval: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +252,12 @@ pub struct DiscoveredMcpRecord {
     pub authorized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub effective_policy: String,
+    #[serde(default)]
+    pub requires_approval: bool,
+    #[serde(default, skip_serializing)]
+    pub equivalence_hash: String,
 }
 
 /// 统一 Tools 视图（Native Builtin / Explicit Executable Plugin / Live Connected MCP）。
@@ -221,6 +288,10 @@ pub struct DiscoveredToolRecord {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
+    #[serde(default = "default_ask_policy_string")]
+    pub effective_policy: String,
+    #[serde(default)]
+    pub requires_approval: bool,
 }
 
 /// 完全重复（同名且 SHA-256 一致）归并组。
@@ -243,6 +314,8 @@ pub struct ConflictVariant {
     pub source_label: String,
     pub version: String,
     pub content_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub package_hash: String,
     pub file_path: String,
     pub content: String,
     pub read_only: bool,
@@ -433,6 +506,8 @@ pub struct CapabilitySnapshot {
     #[serde(default)]
     pub capability_revision: u64,
     #[serde(default)]
+    pub oldest_retained_revision: u64,
+    #[serde(default)]
     pub effective_catalog_hash: String,
     pub sources: Vec<AgentSourceRecord>,
     pub skills: Vec<DiscoveredSkillRecord>,
@@ -589,14 +664,18 @@ impl CapabilityStore {
         recompute_inner_state(&mut guard, now_ms)
     }
 
-    /// 查询指定 `capability_revision` 之后的增量变化列表，以及当前最新 `capability_revision`。
+    /// 查询指定 `capability_revision` 之后的增量变化列表、`oldest_retained_revision` 及当前最新 `capability_revision`。
     #[must_use]
-    pub fn deltas_since(&self, since_revision: u64) -> (u64, Vec<CapabilityDelta>) {
+    pub fn deltas_since_with_oldest(
+        &self,
+        since_revision: u64,
+    ) -> (u64, u64, Vec<CapabilityDelta>) {
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = guard.snapshot.capability_revision;
+        let oldest = guard.snapshot.oldest_retained_revision;
         let filtered = guard
             .snapshot
             .deltas
@@ -604,69 +683,195 @@ impl CapabilityStore {
             .filter(|d| d.revision > since_revision)
             .cloned()
             .collect();
+        (current, oldest, filtered)
+    }
+
+    /// 查询指定 `capability_revision` 之后的增量变化列表，以及当前最新 `capability_revision`。
+    #[must_use]
+    pub fn deltas_since(&self, since_revision: u64) -> (u64, Vec<CapabilityDelta>) {
+        let (current, _oldest, filtered) = self.deltas_since_with_oldest(since_revision);
         (current, filtered)
     }
 
-    /// 在真正加载/使用 Skill 前读取最新快照与治理策略进行运行时准入检查。
+    /// 权威 Skill 权限评估（`Allow` / `Ask` / `Deny`），绝不将 `Ask` 隐式视为 `Allow`。
+    #[must_use]
+    pub fn evaluate_skill_policy(
+        &self,
+        skill_id_or_name: &str,
+        agent_id: Option<&str>,
+        site_domain: Option<&str>,
+        agent_registry_policy: Option<&str>,
+    ) -> PolicyEval<DiscoveredSkillRecord> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snap = &guard.snapshot;
+        let Some(skill) = snap
+            .skills
+            .iter()
+            .find(|s| s.id == skill_id_or_name)
+            .or_else(|| snap.skills.iter().find(|s| s.name == skill_id_or_name))
+        else {
+            return PolicyEval {
+                decision: CapabilityDecision::Deny,
+                reason: format!("skill '{skill_id_or_name}' not found"),
+                revision: snap.capability_revision,
+                capability_version: String::new(),
+                record: None,
+            };
+        };
+        evaluate_skill_record(skill, snap, agent_id, site_domain, agent_registry_policy)
+    }
+
+    /// 权威 MCP Server 权限评估（`Allow` / `Ask` / `Deny`）。
+    #[must_use]
+    pub fn evaluate_mcp_policy(
+        &self,
+        server_id: &str,
+        agent_id: Option<&str>,
+        site_domain: Option<&str>,
+        agent_registry_policy: Option<&str>,
+    ) -> PolicyEval<DiscoveredMcpRecord> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snap = &guard.snapshot;
+        let Some(srv) = snap.mcp_servers.iter().find(|m| m.id == server_id) else {
+            return PolicyEval {
+                decision: CapabilityDecision::Deny,
+                reason: format!("MCP server '{server_id}' not found"),
+                revision: snap.capability_revision,
+                capability_version: String::new(),
+                record: None,
+            };
+        };
+        evaluate_mcp_record(srv, snap, agent_id, site_domain, agent_registry_policy)
+    }
+
+    /// 权威 Tool 权限评估（`Allow` / `Ask` / `Deny`），统一覆盖 Native / Plugin / MCP。
+    #[must_use]
+    pub fn evaluate_tool_policy(
+        &self,
+        tool_id_or_name: &str,
+        agent_id: Option<&str>,
+        site_domain: Option<&str>,
+        agent_registry_policy: Option<&str>,
+    ) -> PolicyEval<DiscoveredToolRecord> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snap = &guard.snapshot;
+        if let Some(exact) = snap.tools.iter().find(|t| t.id == tool_id_or_name) {
+            return evaluate_tool_record(
+                exact,
+                snap,
+                &guard.plugins,
+                &guard.registered_handlers,
+                agent_id,
+                site_domain,
+                agent_registry_policy,
+            );
+        }
+        let matching: Vec<&DiscoveredToolRecord> = snap
+            .tools
+            .iter()
+            .filter(|t| t.name == tool_id_or_name)
+            .collect();
+        if matching.is_empty() {
+            return PolicyEval {
+                decision: CapabilityDecision::Deny,
+                reason: format!("tool '{tool_id_or_name}' not found"),
+                revision: snap.capability_revision,
+                capability_version: String::new(),
+                record: None,
+            };
+        }
+        let mut best_ask: Option<PolicyEval<DiscoveredToolRecord>> = None;
+        let mut first_deny: Option<PolicyEval<DiscoveredToolRecord>> = None;
+        for cand in matching {
+            let eval = evaluate_tool_record(
+                cand,
+                snap,
+                &guard.plugins,
+                &guard.registered_handlers,
+                agent_id,
+                site_domain,
+                agent_registry_policy,
+            );
+            match eval.decision {
+                CapabilityDecision::Allow => return eval,
+                CapabilityDecision::Ask => {
+                    if best_ask.is_none() {
+                        best_ask = Some(eval);
+                    }
+                }
+                CapabilityDecision::Deny => {
+                    if first_deny.is_none() {
+                        first_deny = Some(eval);
+                    }
+                }
+            }
+        }
+        best_ask.or(first_deny).expect("matching non-empty")
+    }
+
+    /// 确认 MCP Server 在当前最新快照与治理下是否被允许建立连接与发现工具。
     ///
     /// # Errors
-    /// Skill 不存在、未解析、被禁用、因冲突被抑制或被站点/Agent 策略拒绝时返回明确原因。
+    /// 未授权、被全局/Server/来源策略禁止或原始配置禁用的 MCP 返回明确原因。
+    pub fn ensure_mcp_connect_allowed(
+        &self,
+        server_id: &str,
+    ) -> Result<DiscoveredMcpRecord, String> {
+        let eval = self.evaluate_mcp_policy(server_id, None, None, None);
+        if eval.decision == CapabilityDecision::Deny {
+            return Err(eval.reason);
+        }
+        eval.record
+            .ok_or_else(|| format!("MCP server '{server_id}' not found"))
+    }
+
+    /// 在真正加载/使用 Skill 前读取最新快照与治理策略进行无审批路径准入检查（`Ask` 严格拒绝）。
+    ///
+    /// # Errors
+    /// Skill 不存在、未解析、被禁用、需要 `Ask` 审批或被策略拒绝时返回明确原因。
     pub fn check_skill_callable(
         &self,
         skill_id: &str,
         agent_id: Option<&str>,
         site_domain: Option<&str>,
     ) -> Result<DiscoveredSkillRecord, String> {
-        let snap = self.snapshot();
-        let skill = snap
-            .skills
-            .iter()
-            .find(|s| s.id == skill_id)
-            .cloned()
-            .ok_or_else(|| format!("skill '{skill_id}' not found"))?;
-        if !skill.callable {
-            let reason = skill
-                .blocked_reason
-                .clone()
-                .unwrap_or_else(|| format!("skill stage is {:?}", skill.stage));
-            return Err(reason);
+        let eval = self.evaluate_skill_policy(skill_id, agent_id, site_domain, None);
+        match eval.decision {
+            CapabilityDecision::Allow => eval
+                .record
+                .ok_or_else(|| format!("skill '{skill_id}' not found")),
+            CapabilityDecision::Ask => Err(format!("approval_required: {}", eval.reason)),
+            CapabilityDecision::Deny => Err(eval.reason),
         }
-        check_scoped_policy_for_skill(&skill, &snap.governance.policies, agent_id, site_domain)?;
-        Ok(skill)
     }
 
-    /// 在真正调度 Tool 前读取最新快照与治理策略进行运行时准入检查。
+    /// 在真正调度 Tool 前读取最新快照与治理策略进行无审批路径准入检查（`Ask` 严格拒绝）。
     ///
     /// # Errors
-    /// Tool 不存在、没有真实注册执行器、所属 MCP/Plugin 未就绪或被策略禁用时返回明确原因。
+    /// Tool 不存在、没有真实注册执行器、所属 MCP/Plugin 未就绪、需要 `Ask` 审批或被策略禁用时返回明确原因。
     pub fn check_tool_callable(
         &self,
         tool_id_or_name: &str,
         agent_id: Option<&str>,
         site_domain: Option<&str>,
     ) -> Result<DiscoveredToolRecord, String> {
-        let snap = self.snapshot();
-        let tool = snap
-            .tools
-            .iter()
-            .find(|t| t.id == tool_id_or_name)
-            .or_else(|| {
-                snap.tools
-                    .iter()
-                    .find(|t| t.name == tool_id_or_name && t.callable)
-            })
-            .or_else(|| snap.tools.iter().find(|t| t.name == tool_id_or_name))
-            .cloned()
-            .ok_or_else(|| format!("tool '{tool_id_or_name}' not found"))?;
-        if !tool.callable {
-            let reason = tool
-                .blocked_reason
-                .clone()
-                .unwrap_or_else(|| format!("tool stage is {:?}", tool.stage));
-            return Err(reason);
+        let eval = self.evaluate_tool_policy(tool_id_or_name, agent_id, site_domain, None);
+        match eval.decision {
+            CapabilityDecision::Allow => eval
+                .record
+                .ok_or_else(|| format!("tool '{tool_id_or_name}' not found")),
+            CapabilityDecision::Ask => Err(format!("approval_required: {}", eval.reason)),
+            CapabilityDecision::Deny => Err(eval.reason),
         }
-        check_scoped_policy_for_tool(&tool, &snap.governance.policies, agent_id, site_domain)?;
-        Ok(tool)
     }
 
     /// 扫描指定家目录中的外部 Agent 能力并与 QioQio 自有 Plugins/MCP 归并，返回完整快照、Delta 与变化标志。
@@ -749,6 +954,7 @@ impl CapabilityStore {
         let (deltas, catalog_changed) = finalize_runtime_snapshot(
             &mut scanned,
             Some(&prev_snapshot),
+            &guard.plugins,
             &guard.registered_handlers,
             now_ms,
         );
@@ -1039,6 +1245,165 @@ impl CapabilityStore {
         let _ = self.persist_governance_strict(gov);
     }
 
+    /// 显式将单项能力或 MCP Tool 的决策持久化为 `"allow"` / `"ask"` / `"deny"`（供 Ask 审批「始终允许 / 始终拒绝」使用）。
+    ///
+    /// # Errors
+    /// 非法 `kind`/`mode` 或磁盘持久化失败时返回错误。
+    pub fn set_policy_decision(
+        &self,
+        kind: &str,
+        id: &str,
+        mode: &str,
+        now_ms: u64,
+    ) -> Result<(CapabilityGovernanceState, CapabilityScanOutcome), CapabilityUpdateError> {
+        let normalized_mode = mode.trim().to_ascii_lowercase();
+        if !matches!(normalized_mode.as_str(), "allow" | "ask" | "deny") {
+            return Err(CapabilityUpdateError::Validation(format!(
+                "unsupported policy mode '{mode}'"
+            )));
+        }
+
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let mut next_gov = guard.snapshot.governance.clone();
+        next_gov.version = SCHEMA_VERSION;
+        next_gov.revision = next_gov.revision.saturating_add(1);
+
+        match kind {
+            "skill" => match normalized_mode.as_str() {
+                "allow" => {
+                    next_gov.skill_enabled.insert(id.to_string(), true);
+                }
+                "deny" => {
+                    next_gov.skill_enabled.insert(id.to_string(), false);
+                }
+                _ => {
+                    next_gov.skill_enabled.remove(id);
+                }
+            },
+            "tool" => {
+                let maybe_mcp = guard
+                    .snapshot
+                    .tools
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| {
+                        t.parent_mcp_id
+                            .as_ref()
+                            .map(|mid| (mid.clone(), t.name.clone()))
+                    });
+                match normalized_mode.as_str() {
+                    "allow" => {
+                        next_gov.tool_enabled.insert(id.to_string(), true);
+                        if maybe_mcp.is_some() {
+                            next_gov.mcp_tool_enabled.insert(id.to_string(), true);
+                        }
+                    }
+                    "deny" => {
+                        next_gov.tool_enabled.insert(id.to_string(), false);
+                        if maybe_mcp.is_some() {
+                            next_gov.mcp_tool_enabled.insert(id.to_string(), false);
+                        }
+                    }
+                    _ => {
+                        next_gov.tool_enabled.remove(id);
+                        next_gov.mcp_tool_enabled.remove(id);
+                    }
+                }
+                if let Some((server_id, tool_name)) = maybe_mcp {
+                    if let Some(existing) = next_gov
+                        .policies
+                        .mcp_tools
+                        .iter_mut()
+                        .find(|p| p.tool_id == id)
+                    {
+                        existing.mode = normalized_mode.clone();
+                    } else {
+                        next_gov.policies.mcp_tools.push(McpToolCapabilityPolicy {
+                            tool_id: id.to_string(),
+                            server_id,
+                            tool_name,
+                            mode: normalized_mode.clone(),
+                        });
+                    }
+                }
+            }
+            "mcp_server" | "mcp" => {
+                match normalized_mode.as_str() {
+                    "allow" => {
+                        next_gov.mcp_server_enabled.insert(id.to_string(), true);
+                    }
+                    "deny" => {
+                        next_gov.mcp_server_enabled.insert(id.to_string(), false);
+                        guard.live_mcp_states.remove(id);
+                    }
+                    _ => {
+                        next_gov.mcp_server_enabled.remove(id);
+                    }
+                }
+                let server_name = guard
+                    .snapshot
+                    .mcp_servers
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| id.to_string());
+                if let Some(existing) = next_gov
+                    .policies
+                    .mcp_servers
+                    .iter_mut()
+                    .find(|p| p.server_id == id)
+                {
+                    existing.mode = normalized_mode.clone();
+                } else {
+                    next_gov
+                        .policies
+                        .mcp_servers
+                        .push(McpServerCapabilityPolicy {
+                            server_id: id.to_string(),
+                            server_name,
+                            mode: normalized_mode.clone(),
+                            read_only_config: true,
+                        });
+                }
+            }
+            other => {
+                return Err(CapabilityUpdateError::Validation(format!(
+                    "unsupported capability kind '{other}'"
+                )));
+            }
+        }
+
+        push_activity(
+            &mut next_gov.activity,
+            CapabilityActivityEvent {
+                id: format!("cap-pol-{now_ms}-{}", &sha256_hex(id.as_bytes())[..8]),
+                at: now_ms,
+                kind: "policy".into(),
+                title: format!("策略更新 {kind} '{id}' -> {normalized_mode}"),
+                detail: None,
+                source: Some("qioqio".into()),
+                level: if normalized_mode == "deny" {
+                    "warn".into()
+                } else {
+                    "ok".into()
+                },
+            },
+        );
+        self.persist_governance_strict(&next_gov)
+            .map_err(CapabilityUpdateError::Storage)?;
+        guard.snapshot.governance = next_gov.clone();
+        let outcome = recompute_inner_state(&mut guard, now_ms);
+        Ok((next_gov, outcome))
+    }
+
     fn persist_governance_strict(&self, gov: &CapabilityGovernanceState) -> Result<(), String> {
         let Some(path) = self.governance_path.as_deref() else {
             return Ok(());
@@ -1075,9 +1440,12 @@ fn build_capability_snapshot(
     // 1. QioQio 自有 Skills 与 Plugins + Own External MCP
     let mut qioqio_skills = Vec::new();
     if let Some(dir) = qioqio_skills_dir
+        && !is_symlink_to_macos_tcc_folder(dir, home_dir)
         && dir.is_dir()
     {
-        qioqio_skills.extend(scan_skills_dir(dir, "qioqio", "QioQio", false, now_ms));
+        qioqio_skills.extend(scan_skills_dir(
+            dir, "qioqio", "QioQio", false, home_dir, now_ms,
+        ));
     }
     for p in plugins {
         if p.manifest.capabilities.iter().any(|c| c == "skill_pack") {
@@ -1116,10 +1484,24 @@ fn build_capability_snapshot(
                 resources: Vec::new(),
                 scripts: Vec::new(),
                 has_scripts: false,
+                effective_policy: "allow".into(),
+                requires_approval: false,
             });
         }
     }
     for m in own_mcp {
+        let key_only_env: BTreeMap<String, String> = m
+            .env_keys
+            .iter()
+            .map(|k| (k.clone(), "<key-only>".to_string()))
+            .collect();
+        let equivalence_hash = compute_mcp_equivalence_hash(
+            &m.transport,
+            &m.command_or_url,
+            &m.args,
+            &key_only_env,
+            &BTreeMap::new(),
+        );
         mcp_servers.push(DiscoveredMcpRecord {
             id: m.id.clone(),
             name: m.name.clone(),
@@ -1141,6 +1523,9 @@ fn build_capability_snapshot(
             stage: CapabilityStage::Discovered,
             authorized: true,
             last_error: None,
+            effective_policy: "allow".into(),
+            requires_approval: false,
+            equivalence_hash,
         });
     }
     sources.push(AgentSourceRecord {
@@ -1198,6 +1583,7 @@ fn build_capability_snapshot(
     CapabilitySnapshot {
         last_scanned_at: now_ms,
         capability_revision: 0,
+        oldest_retained_revision: 0,
         effective_catalog_hash: String::new(),
         sources,
         skills,
@@ -1252,13 +1638,21 @@ fn scan_claude_code(
     let detected = bin.is_some() || claude_dir.is_dir() || claude_json.is_file();
 
     let skills_dir = claude_dir.join("skills");
-    let (skill_status, skills) = if skills_dir.is_dir() {
-        let items = scan_skills_dir(&skills_dir, "claude-code", "Claude Code", true, now_ms);
-        let st = if items.is_empty() { "empty" } else { "ok" };
-        (st.to_string(), items)
-    } else {
-        ("not_found".to_string(), vec![])
-    };
+    let (skill_status, skills) =
+        if !is_symlink_to_macos_tcc_folder(&skills_dir, Some(home)) && skills_dir.is_dir() {
+            let items = scan_skills_dir(
+                &skills_dir,
+                "claude-code",
+                "Claude Code",
+                true,
+                Some(home),
+                now_ms,
+            );
+            let st = if items.is_empty() { "empty" } else { "ok" };
+            (st.to_string(), items)
+        } else {
+            ("not_found".to_string(), vec![])
+        };
 
     let mut mcps = Vec::new();
     let mut mcp_status = "not_found".to_string();
@@ -1378,7 +1772,7 @@ fn scan_pi(
     let detected = bin.is_some() || pi_dir.is_dir();
 
     let mut skills = Vec::new();
-    let mut seen_skill_names = BTreeSet::new();
+    let mut seen_canonical_paths = BTreeSet::new();
     let mut any_skill_dir_found = false;
 
     for cand_dir in [
@@ -1386,10 +1780,10 @@ fn scan_pi(
         pi_dir.join("skills"),
         agents_skills_dir.clone(),
     ] {
-        if cand_dir.is_dir() {
+        if !is_symlink_to_macos_tcc_folder(&cand_dir, Some(home)) && cand_dir.is_dir() {
             any_skill_dir_found = true;
-            for item in scan_skills_dir(&cand_dir, "pi", "Pi", true, now_ms) {
-                if seen_skill_names.insert(item.normalized_name.clone()) {
+            for item in scan_skills_dir(&cand_dir, "pi", "Pi", true, Some(home), now_ms) {
+                if seen_canonical_paths.insert(item.canonical_path.clone()) {
                     skills.push(item);
                 }
             }
@@ -1506,11 +1900,13 @@ fn scan_codex(
     let detected = bin.is_some() || codex_dir.is_dir();
 
     let skills_dir = codex_dir.join("skills");
-    let (skill_status, skills) = if skills_dir.is_dir() {
-        let mut items = scan_skills_dir(&skills_dir, "codex", "Codex", true, now_ms);
+    let (skill_status, skills) = if !is_symlink_to_macos_tcc_folder(&skills_dir, Some(home))
+        && skills_dir.is_dir()
+    {
+        let mut items = scan_skills_dir(&skills_dir, "codex", "Codex", true, Some(home), now_ms);
         let sys_dir = skills_dir.join(".system");
-        if sys_dir.is_dir() {
-            for mut item in scan_skills_dir(&sys_dir, "codex", "Codex", true, now_ms) {
+        if !is_symlink_to_macos_tcc_folder(&sys_dir, Some(home)) && sys_dir.is_dir() {
+            for mut item in scan_skills_dir(&sys_dir, "codex", "Codex", true, Some(home), now_ms) {
                 item.tags.push("codex-system".into());
                 items.push(item);
             }
@@ -1554,11 +1950,121 @@ fn scan_codex(
     (record, skills, mcps)
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !path.is_absolute() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn tcc_protected_roots(home_dir: &Path) -> Vec<PathBuf> {
+    const PROTECTED_SUBS: &[&str] = &[
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Library/Mobile Documents",
+    ];
+    let mut roots = Vec::with_capacity(PROTECTED_SUBS.len() * 2);
+    let norm_home = normalize_lexical(home_dir);
+    for sub in PROTECTED_SUBS {
+        roots.push(norm_home.join(sub));
+    }
+    if let Ok(canon_home) = fs::canonicalize(home_dir)
+        && canon_home != norm_home
+    {
+        for sub in PROTECTED_SUBS {
+            roots.push(canon_home.join(sub));
+        }
+    }
+    roots
+}
+
+fn is_path_in_roots(candidate: &Path, roots: &[PathBuf]) -> bool {
+    let norm = normalize_lexical(candidate);
+    roots
+        .iter()
+        .any(|root| norm == *root || norm.starts_with(root))
+}
+
+fn symlink_targets_tcc_dir(path: &Path, home_dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let roots = tcc_protected_roots(home_dir);
+    let mut current = path.to_path_buf();
+    for _ in 0..8 {
+        let Ok(link_meta) = fs::symlink_metadata(&current) else {
+            break;
+        };
+        if !link_meta.file_type().is_symlink() {
+            return is_path_in_roots(&current, &roots);
+        }
+        let Ok(raw_target) = fs::read_link(&current) else {
+            break;
+        };
+        let resolved = if raw_target.is_absolute() {
+            normalize_lexical(&raw_target)
+        } else {
+            let base = current.parent().unwrap_or_else(|| Path::new("/"));
+            normalize_lexical(&base.join(raw_target))
+        };
+        if is_path_in_roots(&resolved, &roots) {
+            return true;
+        }
+        current = resolved;
+    }
+    false
+}
+
+/// 仅通过 `lstat` + `readlink` + 纯词法路径规约判定符号链接是否指向 macOS TCC 受保护目录（Desktop/Documents/Downloads/iCloud Drive），
+/// 避免 LaunchAgent 升级重启或轮询时因 `cdhash` 变更触发 kernel/`sandboxd` TCC 阻塞。
+pub(crate) fn is_symlink_to_macos_tcc_folder(path: &Path, home_dir: Option<&Path>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::var("QIOQIO_ALLOW_TCC_SYMLINK_SCAN").is_ok_and(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        }) {
+            return false;
+        }
+        if let Some(home) = home_dir {
+            return symlink_targets_tcc_dir(path, home);
+        }
+        if let Some(env_home) = std::env::var_os("HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            return symlink_targets_tcc_dir(path, &env_home);
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, home_dir);
+        false
+    }
+}
+
 fn scan_skills_dir(
     dir: &Path,
     source: &str,
     source_label: &str,
     read_only: bool,
+    home_dir: Option<&Path>,
     now_ms: u64,
 ) -> Vec<DiscoveredSkillRecord> {
     let mut out = Vec::new();
@@ -1578,17 +2084,20 @@ fn scan_skills_dir(
         if file_name.starts_with('.') {
             continue;
         }
+        if is_symlink_to_macos_tcc_folder(&entry_path, home_dir) {
+            continue;
+        }
         // 使用 metadata（follow symlinks safely）；坏软链跳过不 panic。
         let Ok(meta) = fs::metadata(&entry_path) else {
             continue;
         };
         let (skill_file, fallback_name) = if meta.is_dir() {
             let md = entry_path.join("SKILL.md");
-            if md.is_file() {
+            if !is_symlink_to_macos_tcc_folder(&md, home_dir) && md.is_file() {
                 (md, file_name.to_string())
             } else {
                 let readme = entry_path.join("README.md");
-                if readme.is_file() {
+                if !is_symlink_to_macos_tcc_folder(&readme, home_dir) && readme.is_file() {
                     (readme, file_name.to_string())
                 } else {
                     continue;
@@ -1610,6 +2119,9 @@ fn scan_skills_dir(
             continue;
         };
 
+        if is_symlink_to_macos_tcc_folder(&skill_file, home_dir) {
+            continue;
+        }
         let Ok(bytes) = fs::read(&skill_file) else {
             continue;
         };
@@ -1641,7 +2153,7 @@ fn scan_skills_dir(
         let short_id = sha256_hex(format!("{source}:{file_path}").as_bytes());
         let id = format!("skill-{source}-{}", &short_id[..12]);
         let (package_root, references, resources, scripts, package_hash) = if meta.is_dir() {
-            scan_skill_package_assets(&entry_path, &hash)
+            scan_skill_package_assets(&entry_path, &hash, home_dir)
         } else {
             (None, Vec::new(), Vec::new(), Vec::new(), hash.clone())
         };
@@ -1672,6 +2184,8 @@ fn scan_skills_dir(
             resources,
             scripts,
             has_scripts,
+            effective_policy: "allow".into(),
+            requires_approval: false,
         });
     }
     out
@@ -1735,6 +2249,46 @@ fn extract_first_prose_line(content: &str) -> String {
         .collect()
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RawExternalMcpExec {
+    pub command_or_url: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub headers: BTreeMap<String, String>,
+    pub env_keys: BTreeSet<String>,
+    pub enabled: bool,
+}
+
+fn compute_mcp_equivalence_hash(
+    transport: &str,
+    command_or_url: &str,
+    args: &[String],
+    env_pairs: &BTreeMap<String, String>,
+    headers: &BTreeMap<String, String>,
+) -> String {
+    let mut buf = format!("t={transport}\ncmd={command_or_url}\n");
+    for a in args {
+        buf.push_str("arg=");
+        buf.push_str(a);
+        buf.push('\n');
+    }
+    for (k, v) in env_pairs {
+        buf.push_str("env:");
+        buf.push_str(k);
+        buf.push('=');
+        buf.push_str(v);
+        buf.push('\n');
+    }
+    for (k, v) in headers {
+        buf.push_str("hdr:");
+        buf.push_str(k);
+        buf.push('=');
+        buf.push_str(v);
+        buf.push('\n');
+    }
+    sha256_hex(buf.as_bytes())
+}
+
 fn parse_json_mcp_entry(
     name: &str,
     val: &Value,
@@ -1766,13 +2320,14 @@ fn parse_json_mcp_entry(
     } else {
         "stdio"
     };
-    let command_or_url = if !cmd.is_empty() {
-        sanitize_mcp_command_or_url(cmd)
+    let raw_cmd_or_url = if !cmd.is_empty() {
+        cmd
     } else if !url.is_empty() {
-        sanitize_mcp_command_or_url(url)
+        url
     } else {
         return None;
     };
+    let command_or_url = sanitize_mcp_command_or_url(raw_cmd_or_url);
     let raw_args: Vec<String> = obj
         .get("args")
         .and_then(Value::as_array)
@@ -1784,7 +2339,27 @@ fn parse_json_mcp_entry(
         })
         .unwrap_or_default();
     let args = sanitize_mcp_args(&raw_args);
-    // 严格只提取键名，绝不读取值。
+    // 严格只保留 env 键名，未脱敏值仅在内存中用于计算不透明 equivalence_hash，绝不落盘或序列化。
+    let raw_env: BTreeMap<String, String> = obj
+        .get("env")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let raw_headers: BTreeMap<String, String> = obj
+        .get("headers")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let equivalence_hash =
+        compute_mcp_equivalence_hash(transport, raw_cmd_or_url, &raw_args, &raw_env, &raw_headers);
     let mut env_keys: Vec<String> = obj
         .get("env")
         .and_then(Value::as_object)
@@ -1818,20 +2393,25 @@ fn parse_json_mcp_entry(
         stage: CapabilityStage::Discovered,
         authorized: false,
         last_error: None,
+        effective_policy: "allow".into(),
+        requires_approval: false,
+        equivalence_hash,
     })
 }
 
-fn parse_codex_config_toml(raw: &str, config_path: &Path) -> (Vec<DiscoveredMcpRecord>, usize) {
+pub(crate) fn parse_codex_toml_raw_map(raw: &str) -> (BTreeMap<String, RawExternalMcpExec>, usize) {
     #[derive(Default)]
-    struct RawCodexMcp {
+    struct RawCodexBuilder {
         command: String,
         url: String,
         args: Vec<String>,
+        env: BTreeMap<String, String>,
+        headers: BTreeMap<String, String>,
         env_keys: BTreeSet<String>,
         enabled: bool,
     }
 
-    let mut servers: BTreeMap<String, RawCodexMcp> = BTreeMap::new();
+    let mut servers: BTreeMap<String, RawCodexBuilder> = BTreeMap::new();
     let mut plugins_count = 0usize;
     let mut current_section = String::new();
 
@@ -1855,9 +2435,9 @@ fn parse_codex_config_toml(raw: &str, config_path: &Path) -> (Vec<DiscoveredMcpR
                 if !server_name.is_empty() {
                     servers
                         .entry(server_name.to_string())
-                        .or_insert_with(|| RawCodexMcp {
+                        .or_insert_with(|| RawCodexBuilder {
                             enabled: true,
-                            ..RawCodexMcp::default()
+                            ..RawCodexBuilder::default()
                         });
                 }
             }
@@ -1877,13 +2457,20 @@ fn parse_codex_config_toml(raw: &str, config_path: &Path) -> (Vec<DiscoveredMcpR
             .unwrap_or("")
             .trim_matches('"')
             .trim_matches('\'');
-        let sub = parts.next();
+        let sub = parts.next().map(str::trim);
         let Some(entry) = servers.get_mut(server_name) else {
             continue;
         };
+        let unquoted_key = key.trim_matches('"').trim_matches('\'').to_string();
         if sub == Some("env") {
-            // 绝不记录 env 值，仅记录键名！
-            entry.env_keys.insert(key.trim_matches('"').to_string());
+            entry.env_keys.insert(unquoted_key.clone());
+            entry.env.insert(unquoted_key, strip_toml_string(val_str));
+            continue;
+        }
+        if matches!(sub, Some("http_headers" | "headers")) {
+            entry
+                .headers
+                .insert(unquoted_key, strip_toml_string(val_str));
             continue;
         }
         if sub.is_some() {
@@ -1899,25 +2486,126 @@ fn parse_codex_config_toml(raw: &str, config_path: &Path) -> (Vec<DiscoveredMcpR
                     entry.env_keys.insert(item);
                 }
             }
+            "bearer_token_env_var" => {
+                let var_name = strip_toml_string(val_str);
+                if !var_name.is_empty() {
+                    entry.env_keys.insert(var_name);
+                }
+            }
+            "env" => {
+                for (ek, ev) in parse_toml_inline_table(val_str) {
+                    entry.env_keys.insert(ek.clone());
+                    entry.env.insert(ek, ev);
+                }
+            }
+            "http_headers" | "headers" => {
+                for (hk, hv) in parse_toml_inline_table(val_str) {
+                    entry.headers.insert(hk, hv);
+                }
+            }
             _ => {}
         }
     }
 
+    let resolved = servers
+        .into_iter()
+        .filter_map(|(name, item)| {
+            let command_or_url = if !item.command.is_empty() {
+                item.command
+            } else {
+                item.url
+            };
+            if command_or_url.trim().is_empty() {
+                return None;
+            }
+            Some((
+                name,
+                RawExternalMcpExec {
+                    command_or_url,
+                    args: item.args,
+                    env: item.env,
+                    headers: item.headers,
+                    env_keys: item.env_keys,
+                    enabled: item.enabled,
+                },
+            ))
+        })
+        .collect();
+    (resolved, plugins_count)
+}
+
+fn parse_toml_inline_table(raw: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let trimmed = strip_toml_comment(raw).trim();
+    let Some(inner) = trimmed
+        .strip_prefix('{')
+        .and_then(|s| s.rsplit_once('}').map(|(a, _)| a))
+    else {
+        return out;
+    };
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(ch);
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(ch);
+        } else if ch == ',' && !in_single && !in_double {
+            parts.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur);
+    }
+    for pair in parts {
+        if let Some((k, v)) = pair.split_once('=') {
+            let key = k.trim().trim_matches('"').trim_matches('\'').to_string();
+            if !key.is_empty() {
+                out.insert(key, strip_toml_string(v));
+            }
+        }
+    }
+    out
+}
+
+fn parse_codex_config_toml(raw: &str, config_path: &Path) -> (Vec<DiscoveredMcpRecord>, usize) {
+    let (servers, plugins_count) = parse_codex_toml_raw_map(raw);
     let mut out = Vec::new();
     for (name, item) in servers {
-        let transport = if !item.url.is_empty() && item.command.is_empty() {
+        let trimmed = item.command_or_url.trim();
+        let transport = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             "streamable_http"
         } else {
             "stdio"
         };
-        let command_or_url = if !item.command.is_empty() {
-            sanitize_mcp_command_or_url(&item.command)
-        } else {
-            sanitize_mcp_command_or_url(&item.url)
-        };
+        let command_or_url = sanitize_mcp_command_or_url(&item.command_or_url);
         if command_or_url.is_empty() {
             continue;
         }
+        let equivalence_hash = compute_mcp_equivalence_hash(
+            transport,
+            &item.command_or_url,
+            &item.args,
+            &item.env,
+            &item.headers,
+        );
         let id = format!(
             "mcp-ext-codex-{}",
             &sha256_hex(format!("codex:global:{name}").as_bytes())[..12]
@@ -1943,6 +2631,9 @@ fn parse_codex_config_toml(raw: &str, config_path: &Path) -> (Vec<DiscoveredMcpR
             stage: CapabilityStage::Discovered,
             authorized: false,
             last_error: None,
+            effective_policy: "allow".into(),
+            requires_approval: false,
+            equivalence_hash,
         });
     }
     (out, plugins_count)
@@ -2397,6 +3088,41 @@ pub fn default_builtin_handler_ids() -> BTreeSet<String> {
     .collect()
 }
 
+/// 判断是否为内置只读能力发现工具（`defaultToolPolicy == "ask"` 下仍允许自主发现，除非显式 Ask/Deny）。
+#[must_use]
+pub fn is_builtin_discovery_tool(tool: &DiscoveredToolRecord) -> bool {
+    tool.origin == "builtin"
+        && matches!(
+            tool.id.as_str(),
+            "tool-builtin-capabilities-list"
+                | "tool-builtin-skills-search"
+                | "tool-builtin-skills-describe"
+                | "tool-builtin-skills-load"
+                | "tool-builtin-tools-search"
+                | "tool-builtin-tools-schema"
+        )
+}
+
+/// 计算 MCP Server 下单个声明 Tool 的无冲突稳定 ID（同 Server 内归一化重名时自动追加哈希后缀）。
+#[must_use]
+pub fn mcp_tool_id_for_item(
+    server_id: &str,
+    tool_name: &str,
+    all_items: &[McpDeclaredItem],
+) -> String {
+    let slug = normalize_skill_name(tool_name);
+    let collision_count = all_items
+        .iter()
+        .filter(|item| normalize_skill_name(&item.name) == slug)
+        .count();
+    if collision_count > 1 {
+        let suffix = &sha256_hex(tool_name.as_bytes())[..6];
+        format!("tool-mcp-{server_id}-{slug}-{suffix}")
+    } else {
+        format!("tool-mcp-{server_id}-{slug}")
+    }
+}
+
 fn builtin_tool_record(
     id: &str,
     name: &str,
@@ -2428,6 +3154,8 @@ fn builtin_tool_record(
         has_handler: true,
         version: "1.0.0".into(),
         blocked_reason: None,
+        effective_policy: "ask".into(),
+        requires_approval: origin != "builtin",
     }
 }
 
@@ -2640,14 +3368,25 @@ fn build_tools_catalog(
             has_handler: false,
             version: p.manifest.version.clone(),
             blocked_reason: Some("no_registered_handler".into()),
+            effective_policy: "ask".into(),
+            requires_approval: true,
         });
     }
 
     // 仅从真实连接拉取到的 `srv.declared_tools` 构造 MCP Tool；不再伪造 `::metadata` 假工具。
     for srv in mcp_servers {
         for t in &srv.declared_tools {
+            let schema = t
+                .input_schema
+                .clone()
+                .unwrap_or_else(|| json!({ "type": "object" }));
+            let schema_hash = &sha256_hex(
+                serde_json::to_string(&schema)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            )[..10];
             tools.push(DiscoveredToolRecord {
-                id: format!("tool-mcp-{}-{}", srv.id, normalize_skill_name(&t.name)),
+                id: mcp_tool_id_for_item(&srv.id, &t.name, &srv.declared_tools),
                 name: t.name.clone(),
                 description: t.description.clone(),
                 origin: if srv.read_only {
@@ -2666,15 +3405,14 @@ fn build_tools_catalog(
                 parent_mcp_id: Some(srv.id.clone()),
                 parent_plugin_id: None,
                 read_only: srv.read_only,
-                schema: t
-                    .input_schema
-                    .clone()
-                    .unwrap_or_else(|| json!({ "type": "object" })),
+                schema,
                 stage: CapabilityStage::Parsed,
                 callable: false,
                 has_handler: false,
-                version: "mcp".into(),
+                version: format!("mcp-{schema_hash}"),
                 blocked_reason: Some("mcp_not_connected".into()),
+                effective_policy: "ask".into(),
+                requires_approval: true,
             });
         }
     }
@@ -2682,9 +3420,24 @@ fn build_tools_catalog(
     tools
 }
 
+fn hash_file_streaming(path: &Path) -> Option<[u8; 32]> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut file_hasher = Sha256::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        file_hasher.update(&buf[..n]);
+    }
+    Some(file_hasher.finalize().into())
+}
+
 fn scan_skill_package_assets(
     package_dir: &Path,
     skill_md_hash: &str,
+    home_dir: Option<&Path>,
 ) -> (
     Option<String>,
     Vec<String>,
@@ -2694,9 +3447,9 @@ fn scan_skill_package_assets(
 ) {
     let canonical_root =
         fs::canonicalize(package_dir).unwrap_or_else(|_| package_dir.to_path_buf());
-    let mut references = collect_package_subdir(&canonical_root, "references");
-    let mut resources = collect_package_subdir(&canonical_root, "resources");
-    let mut scripts = collect_package_subdir(&canonical_root, "scripts");
+    let mut references = collect_package_subdir(&canonical_root, "references", home_dir);
+    let mut resources = collect_package_subdir(&canonical_root, "resources", home_dir);
+    let mut scripts = collect_package_subdir(&canonical_root, "scripts", home_dir);
 
     references.sort();
     resources.sort();
@@ -2714,8 +3467,8 @@ fn scan_skill_package_assets(
         hasher.update(b":");
         hasher.update(rel_path.as_bytes());
         hasher.update(b":");
-        if let Ok(bytes) = fs::read(canonical_root.join(rel_path)) {
-            hasher.update(Sha256::digest(&bytes));
+        if let Some(digest) = hash_file_streaming(&canonical_root.join(rel_path)) {
+            hasher.update(digest);
         }
     }
     let pkg_hash = {
@@ -2737,8 +3490,15 @@ fn scan_skill_package_assets(
     )
 }
 
-fn collect_package_subdir(package_root: &Path, subdir: &str) -> Vec<String> {
+fn collect_package_subdir(
+    package_root: &Path,
+    subdir: &str,
+    home_dir: Option<&Path>,
+) -> Vec<String> {
     let target = package_root.join(subdir);
+    if is_symlink_to_macos_tcc_folder(&target, home_dir) {
+        return Vec::new();
+    }
     let Ok(canonical_sub) = fs::canonicalize(&target) else {
         return Vec::new();
     };
@@ -2746,6 +3506,8 @@ fn collect_package_subdir(package_root: &Path, subdir: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut collected = Vec::new();
+    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    visited_dirs.insert(canonical_sub.clone());
     let mut stack = vec![canonical_sub];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -2766,6 +3528,9 @@ fn collect_package_subdir(package_root: &Path, subdir: &str) -> Vec<String> {
             if name.starts_with('.') {
                 continue;
             }
+            if is_symlink_to_macos_tcc_folder(&child, home_dir) {
+                continue;
+            }
             let Ok(canon_child) = fs::canonicalize(&child) else {
                 continue;
             };
@@ -2776,7 +3541,9 @@ fn collect_package_subdir(package_root: &Path, subdir: &str) -> Vec<String> {
                 continue;
             };
             if meta.is_dir() {
-                stack.push(canon_child);
+                if visited_dirs.insert(canon_child.clone()) {
+                    stack.push(canon_child);
+                }
             } else if meta.is_file()
                 && let Ok(rel) = canon_child.strip_prefix(package_root)
             {
@@ -2862,8 +3629,13 @@ fn recompute_inner_state(guard: &mut CapabilityStateInner, now_ms: u64) -> Capab
     next.mcp_conflicts = analyze_mcp_conflicts(&next.mcp_servers);
     next.tool_conflicts = analyze_tool_conflicts(&next.tools);
 
-    let (deltas, catalog_changed) =
-        finalize_runtime_snapshot(&mut next, Some(&prev), &guard.registered_handlers, now_ms);
+    let (deltas, catalog_changed) = finalize_runtime_snapshot(
+        &mut next,
+        Some(&prev),
+        &guard.plugins,
+        &guard.registered_handlers,
+        now_ms,
+    );
     guard.snapshot = next.clone();
     CapabilityScanOutcome {
         snapshot: next,
@@ -2875,22 +3647,25 @@ fn recompute_inner_state(guard: &mut CapabilityStateInner, now_ms: u64) -> Capab
 fn finalize_runtime_snapshot(
     snap: &mut CapabilitySnapshot,
     prev: Option<&CapabilitySnapshot>,
+    plugins: &[PluginRecord],
     registered_handlers: &BTreeSet<String>,
     now_ms: u64,
 ) -> (Vec<CapabilityDelta>, bool) {
     snap.mcp_conflicts = analyze_mcp_conflicts(&snap.mcp_servers);
     snap.tool_conflicts = analyze_tool_conflicts(&snap.tools);
-    apply_runtime_stages(snap, registered_handlers);
+    apply_runtime_stages(snap, plugins, registered_handlers);
     let new_hash = compute_effective_catalog_hash(snap);
     snap.effective_catalog_hash = new_hash.clone();
 
     let Some(prev) = prev else {
         snap.capability_revision = 1;
+        snap.oldest_retained_revision = 0;
         return (Vec::new(), true);
     };
 
     if new_hash == prev.effective_catalog_hash {
         snap.capability_revision = prev.capability_revision;
+        snap.oldest_retained_revision = prev.oldest_retained_revision;
         snap.deltas = prev.deltas.clone();
         return (Vec::new(), false);
     }
@@ -2900,333 +3675,690 @@ fn finalize_runtime_snapshot(
     snap.capability_revision = next_rev;
     let mut combined = prev.deltas.clone();
     combined.extend(new_deltas.clone());
+    let mut oldest = prev.oldest_retained_revision;
     if combined.len() > MAX_DELTAS {
         let excess = combined.len() - MAX_DELTAS;
         combined.drain(..excess);
+        oldest = combined.first().map_or(next_rev, |d| d.revision);
     }
+    snap.oldest_retained_revision = oldest;
     snap.deltas = combined;
     (new_deltas, true)
 }
 
-fn apply_runtime_stages(snap: &mut CapabilitySnapshot, registered_handlers: &BTreeSet<String>) {
+fn has_registered_handler_for(
+    tool: &DiscoveredToolRecord,
+    registered_handlers: &BTreeSet<String>,
+) -> bool {
+    if tool.parent_mcp_id.is_some() || tool.parent_plugin_id.is_some() {
+        registered_handlers.contains(&tool.id)
+    } else {
+        registered_handlers.contains(&tool.id) || registered_handlers.contains(&tool.name)
+    }
+}
+
+#[must_use]
+pub fn tool_capability_version(tool: &DiscoveredToolRecord) -> String {
+    let schema_bytes = serde_json::to_vec(&canonical_json_value(&tool.schema)).unwrap_or_default();
+    let hash = &sha256_hex(&schema_bytes)[..12];
+    format!("{}:{hash}", tool.version)
+}
+
+#[must_use]
+pub fn skill_capability_version(skill: &DiscoveredSkillRecord) -> String {
+    if skill.package_hash.is_empty() {
+        skill.content_hash.clone()
+    } else {
+        skill.package_hash.clone()
+    }
+}
+
+fn canonical_json_value(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut ordered = serde_json::Map::new();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                ordered.insert(k.clone(), canonical_json_value(&map[k]));
+            }
+            Value::Object(ordered)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonical_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn skill_conflict_block_reason(
+    skill: &DiscoveredSkillRecord,
+    snap: &CapabilitySnapshot,
+) -> Option<String> {
     let gov = &snap.governance;
-    let conflict_by_key: BTreeMap<&str, &ConflictGroup> = snap
+    let has_conflict = snap
         .conflicts
         .iter()
-        .map(|c| (c.conflict_key.as_str(), c))
-        .collect();
-    let resolutions_by_key: BTreeMap<&str, &ConflictResolutionRecord> = gov
-        .resolutions
-        .iter()
-        .map(|r| (r.conflict_key.as_str(), r))
-        .collect();
-    let duplicate_canonical_by_skill: BTreeMap<&str, &str> = snap
+        .any(|c| c.conflict_key == skill.normalized_name);
+    if has_conflict
+        && let Some(res) = gov
+            .resolutions
+            .iter()
+            .find(|r| r.conflict_key == skill.normalized_name)
+        && !res.stale
+    {
+        if res.strategy == "canonical"
+            && res.canonical_skill_id.as_deref() != Some(skill.id.as_str())
+        {
+            return Some("suppressed_by_conflict_resolution".into());
+        }
+        if matches!(res.strategy.as_str(), "disable_all" | "disabled") {
+            return Some("disabled_by_conflict_resolution".into());
+        }
+    }
+    if let Some(dup) = snap
         .exact_duplicates
         .iter()
-        .flat_map(|d| {
-            d.skill_ids
-                .iter()
-                .filter(move |id| id.as_str() != d.canonical_skill_id)
-                .map(move |id| (id.as_str(), d.canonical_skill_id.as_str()))
-        })
-        .collect();
+        .find(|d| d.canonical_skill_id != skill.id && d.skill_ids.iter().any(|id| id == &skill.id))
+    {
+        return Some(format!("duplicate_of:{}", dup.canonical_skill_id));
+    }
+    None
+}
 
-    for skill in &mut snap.skills {
-        let parsed_ok = !skill.name.trim().is_empty() && !skill.content.trim().is_empty();
-        if !parsed_ok {
-            skill.stage = CapabilityStage::Discovered;
-            skill.callable = false;
-            skill.blocked_reason = Some("skill_parse_failed".into());
-            continue;
-        }
-        if !gov.policies.global.skills_enabled {
-            skill.stage = CapabilityStage::Registered;
-            skill.callable = false;
-            skill.blocked_reason = Some("global_skills_disabled".into());
-            continue;
-        }
-        if !gov.policies.global.external_discovery_enabled && skill.source != "qioqio" {
-            skill.stage = CapabilityStage::Registered;
-            skill.callable = false;
-            skill.blocked_reason = Some("external_discovery_disabled".into());
-            continue;
-        }
-        let explicit = gov.skill_enabled.get(&skill.id).copied();
-        if explicit == Some(false) {
-            skill.stage = CapabilityStage::Registered;
-            skill.callable = false;
-            skill.blocked_reason = Some("skill_disabled".into());
-            continue;
-        }
-        if gov.policies.global.default_skill_policy == "deny" && explicit != Some(true) {
-            skill.stage = CapabilityStage::Registered;
-            skill.callable = false;
-            skill.blocked_reason = Some("default_skill_policy_deny".into());
-            continue;
-        }
-        if conflict_by_key.contains_key(skill.normalized_name.as_str())
-            && let Some(res) = resolutions_by_key.get(skill.normalized_name.as_str())
-            && !res.stale
-        {
-            if res.strategy == "canonical"
-                && res.canonical_skill_id.as_deref() != Some(skill.id.as_str())
-            {
-                skill.stage = CapabilityStage::Registered;
-                skill.callable = false;
-                skill.blocked_reason = Some("suppressed_by_conflict_resolution".into());
-                continue;
-            }
-            if matches!(res.strategy.as_str(), "disable_all" | "disabled") {
-                skill.stage = CapabilityStage::Registered;
-                skill.callable = false;
-                skill.blocked_reason = Some("disabled_by_conflict_resolution".into());
-                continue;
-            }
-        }
-        if let Some(canonical_id) = duplicate_canonical_by_skill.get(skill.id.as_str()) {
-            skill.stage = CapabilityStage::Registered;
-            skill.callable = false;
-            skill.blocked_reason = Some(format!("duplicate_of:{canonical_id}"));
-            continue;
-        }
-        skill.stage = CapabilityStage::Callable;
-        skill.callable = true;
-        skill.blocked_reason = None;
+fn evaluate_skill_record(
+    skill: &DiscoveredSkillRecord,
+    snap: &CapabilitySnapshot,
+    agent_id: Option<&str>,
+    site_domain: Option<&str>,
+    agent_registry_policy: Option<&str>,
+) -> PolicyEval<DiscoveredSkillRecord> {
+    let gov = &snap.governance;
+    let policies = &gov.policies;
+    let ver = skill_capability_version(skill);
+    let rev = snap.capability_revision;
+    let deny = |reason: String| PolicyEval {
+        decision: CapabilityDecision::Deny,
+        reason,
+        revision: rev,
+        capability_version: ver.clone(),
+        record: Some(skill.clone()),
+    };
+
+    if skill.name.trim().is_empty() || skill.content.trim().is_empty() {
+        return deny("skill_parse_failed".into());
+    }
+    if !policies.global.skills_enabled {
+        return deny("global_skills_disabled".into());
+    }
+    if !policies.global.external_discovery_enabled && skill.source != "qioqio" {
+        return deny("external_discovery_disabled".into());
+    }
+    if let Some(conflict_reason) = skill_conflict_block_reason(skill, snap) {
+        return deny(conflict_reason);
+    }
+    let explicit = gov.skill_enabled.get(&skill.id).copied();
+    if explicit == Some(false) {
+        return deny("skill_disabled".into());
+    }
+    let global_mode = parse_policy_mode(&policies.global.default_skill_policy);
+    if global_mode == PolicyMode::Deny && explicit != Some(true) {
+        return deny("default_skill_policy_deny".into());
+    }
+    if matches!(
+        agent_registry_policy.map(str::trim),
+        Some("disabled" | "deny")
+    ) {
+        return deny("agent_capability_policy_disabled".into());
     }
 
-    let mut mcp_blocked: BTreeMap<String, String> = BTreeMap::new();
-    let mut mcp_ready: BTreeSet<String> = BTreeSet::new();
-    for srv in &mut snap.mcp_servers {
-        let authorized = !srv.read_only || gov.mcp_authorized.get(&srv.id).copied() == Some(true);
-        srv.authorized = authorized;
+    let mut matching_webs: Vec<&WebsiteCapabilityPolicy> = Vec::new();
+    if let Some(domain) = site_domain {
+        let d_norm = domain.trim().to_ascii_lowercase();
+        for w in &policies.websites {
+            if w.enabled && domain_matches_policy(&w.domain, &d_norm) {
+                if parse_policy_mode(&w.skill_policy) == PolicyMode::Deny {
+                    return deny(format!("skill denied by website policy ({domain})"));
+                }
+                matching_webs.push(w);
+            }
+        }
+    }
 
-        let explicit = gov.mcp_server_enabled.get(&srv.id).copied();
-        let server_pol = gov
-            .policies
-            .mcp_servers
+    let mut matching_agents: Vec<&AgentClientCapabilityPolicy> = Vec::new();
+    if let Some(aid) = agent_id {
+        for a in &policies.agent_clients {
+            if a.enabled && a.agent_id == aid {
+                if !a.allowed_sources.is_empty()
+                    && !a.allowed_sources.iter().any(|s| s == &skill.source)
+                {
+                    return deny(format!(
+                        "skill source '{}' not in agent allowed_sources",
+                        skill.source
+                    ));
+                }
+                if parse_policy_mode(&a.skill_policy) == PolicyMode::Deny {
+                    return deny(format!("skill denied by agent policy ({aid})"));
+                }
+                matching_agents.push(a);
+            }
+        }
+    }
+
+    if matching_webs
+        .iter()
+        .any(|w| parse_policy_mode(&w.skill_policy) == PolicyMode::Ask)
+        || matching_agents
             .iter()
-            .find(|p| p.server_id == srv.id)
-            .map(|p| p.mode.as_str());
-
-        let policy_block = if !gov.policies.global.mcp_enabled {
-            Some("global_mcp_disabled".to_string())
-        } else if !gov.policies.global.external_discovery_enabled && srv.source != "qioqio" {
-            Some("external_discovery_disabled".to_string())
-        } else if server_pol == Some("deny") {
-            Some("mcp_server_policy_deny".to_string())
-        } else if explicit == Some(false) {
-            Some("mcp_server_disabled".to_string())
-        } else if gov.policies.global.default_mcp_policy == "deny"
-            && server_pol.is_none()
-            && explicit != Some(true)
-        {
-            Some("default_mcp_policy_deny".to_string())
-        } else if explicit.is_none() && !srv.config_enabled {
-            Some("mcp_config_disabled".to_string())
-        } else {
-            None
+            .any(|a| parse_policy_mode(&a.skill_policy) == PolicyMode::Ask)
+    {
+        return PolicyEval {
+            decision: CapabilityDecision::Ask,
+            reason: "scoped_skill_policy_ask".into(),
+            revision: rev,
+            capability_version: ver,
+            record: Some(skill.clone()),
         };
+    }
 
-        if let Some(reason) = policy_block {
-            srv.stage = CapabilityStage::Parsed;
-            mcp_blocked.insert(srv.id.clone(), reason);
-            continue;
+    let scoped_explicit_allow = matching_webs
+        .iter()
+        .any(|w| parse_policy_mode(&w.skill_policy) == PolicyMode::Allow)
+        || matching_agents
+            .iter()
+            .any(|a| parse_policy_mode(&a.skill_policy) == PolicyMode::Allow);
+
+    if global_mode == PolicyMode::Ask && explicit != Some(true) && !scoped_explicit_allow {
+        return PolicyEval {
+            decision: CapabilityDecision::Ask,
+            reason: "default_skill_policy_ask".into(),
+            revision: rev,
+            capability_version: ver,
+            record: Some(skill.clone()),
+        };
+    }
+
+    PolicyEval {
+        decision: CapabilityDecision::Allow,
+        reason: "policy_allow".into(),
+        revision: rev,
+        capability_version: ver,
+        record: Some(skill.clone()),
+    }
+}
+
+fn evaluate_mcp_record(
+    srv: &DiscoveredMcpRecord,
+    snap: &CapabilitySnapshot,
+    agent_id: Option<&str>,
+    site_domain: Option<&str>,
+    agent_registry_policy: Option<&str>,
+) -> PolicyEval<DiscoveredMcpRecord> {
+    let gov = &snap.governance;
+    let policies = &gov.policies;
+    let rev = snap.capability_revision;
+    let ver = srv.connection_status.clone();
+    let deny = |reason: String| PolicyEval {
+        decision: CapabilityDecision::Deny,
+        reason,
+        revision: rev,
+        capability_version: ver.clone(),
+        record: Some(srv.clone()),
+    };
+
+    if !policies.global.mcp_enabled {
+        return deny("global_mcp_disabled".into());
+    }
+    if !policies.global.external_discovery_enabled && srv.source != "qioqio" {
+        return deny("external_discovery_disabled".into());
+    }
+    let authorized = !srv.read_only || gov.mcp_authorized.get(&srv.id).copied() == Some(true);
+    if !authorized {
+        return deny("mcp_not_authorized".into());
+    }
+    let explicit = gov.mcp_server_enabled.get(&srv.id).copied();
+    let server_pol = policies
+        .mcp_servers
+        .iter()
+        .find(|p| p.server_id == srv.id)
+        .map(|p| parse_policy_mode(&p.mode));
+
+    if server_pol == Some(PolicyMode::Deny) {
+        return deny("mcp_server_policy_deny".into());
+    }
+    if explicit == Some(false) {
+        return deny("mcp_server_disabled".into());
+    }
+    if explicit.is_none() && !srv.config_enabled {
+        return deny("mcp_config_disabled".into());
+    }
+    let global_mcp_mode = parse_policy_mode(&policies.global.default_mcp_policy);
+    if global_mcp_mode == PolicyMode::Deny
+        && server_pol != Some(PolicyMode::Allow)
+        && explicit != Some(true)
+    {
+        return deny("default_mcp_policy_deny".into());
+    }
+    if matches!(
+        agent_registry_policy.map(str::trim),
+        Some("disabled" | "deny")
+    ) {
+        return deny("agent_capability_policy_disabled".into());
+    }
+
+    let mut matching_webs: Vec<&WebsiteCapabilityPolicy> = Vec::new();
+    if let Some(domain) = site_domain {
+        let d_norm = domain.trim().to_ascii_lowercase();
+        for w in &policies.websites {
+            if w.enabled && domain_matches_policy(&w.domain, &d_norm) {
+                if parse_policy_mode(&w.mcp_policy) == PolicyMode::Deny {
+                    return deny(format!("mcp denied by website policy ({domain})"));
+                }
+                matching_webs.push(w);
+            }
         }
-        if !authorized {
-            srv.stage = CapabilityStage::Parsed;
-            mcp_blocked.insert(srv.id.clone(), "mcp_not_authorized".into());
-            continue;
+    }
+
+    let mut matching_agents: Vec<&AgentClientCapabilityPolicy> = Vec::new();
+    if let Some(aid) = agent_id {
+        for a in &policies.agent_clients {
+            if a.enabled && a.agent_id == aid {
+                if !a.allowed_sources.is_empty()
+                    && !a.allowed_sources.iter().any(|s| s == &srv.source)
+                {
+                    return deny(format!(
+                        "mcp source '{}' not in agent allowed_sources",
+                        srv.source
+                    ));
+                }
+                if parse_policy_mode(&a.mcp_policy) == PolicyMode::Deny {
+                    return deny(format!("mcp denied by agent policy ({aid})"));
+                }
+                matching_agents.push(a);
+            }
         }
-        if srv.connection_status == "connected" {
-            srv.stage = CapabilityStage::Callable;
-            mcp_ready.insert(srv.id.clone());
+    }
+
+    if server_pol == Some(PolicyMode::Ask)
+        || matching_webs
+            .iter()
+            .any(|w| parse_policy_mode(&w.mcp_policy) == PolicyMode::Ask)
+        || matching_agents
+            .iter()
+            .any(|a| parse_policy_mode(&a.mcp_policy) == PolicyMode::Ask)
+    {
+        return PolicyEval {
+            decision: CapabilityDecision::Ask,
+            reason: "mcp_policy_ask".into(),
+            revision: rev,
+            capability_version: ver,
+            record: Some(srv.clone()),
+        };
+    }
+
+    let scoped_explicit_allow = matching_webs
+        .iter()
+        .any(|w| parse_policy_mode(&w.mcp_policy) == PolicyMode::Allow)
+        || matching_agents
+            .iter()
+            .any(|a| parse_policy_mode(&a.mcp_policy) == PolicyMode::Allow);
+
+    if global_mcp_mode == PolicyMode::Ask
+        && server_pol != Some(PolicyMode::Allow)
+        && explicit != Some(true)
+        && !scoped_explicit_allow
+    {
+        return PolicyEval {
+            decision: CapabilityDecision::Ask,
+            reason: "default_mcp_policy_ask".into(),
+            revision: rev,
+            capability_version: ver,
+            record: Some(srv.clone()),
+        };
+    }
+
+    PolicyEval {
+        decision: CapabilityDecision::Allow,
+        reason: "policy_allow".into(),
+        revision: rev,
+        capability_version: ver,
+        record: Some(srv.clone()),
+    }
+}
+
+fn evaluate_tool_record(
+    tool: &DiscoveredToolRecord,
+    snap: &CapabilitySnapshot,
+    plugins: &[PluginRecord],
+    registered_handlers: &BTreeSet<String>,
+    agent_id: Option<&str>,
+    site_domain: Option<&str>,
+    agent_registry_policy: Option<&str>,
+) -> PolicyEval<DiscoveredToolRecord> {
+    let gov = &snap.governance;
+    let policies = &gov.policies;
+    let rev = snap.capability_revision;
+    let ver = tool_capability_version(tool);
+    let deny = |reason: String| PolicyEval {
+        decision: CapabilityDecision::Deny,
+        reason,
+        revision: rev,
+        capability_version: ver.clone(),
+        record: Some(tool.clone()),
+    };
+
+    if !has_registered_handler_for(tool, registered_handlers) {
+        return deny(if tool.parent_mcp_id.is_some() {
+            "mcp_handler_not_registered".into()
+        } else {
+            "no_registered_handler".into()
+        });
+    }
+    if !policies.global.tools_enabled {
+        return deny("global_tools_disabled".into());
+    }
+    if !policies.global.external_discovery_enabled && tool.source != "qioqio" {
+        return deny("external_discovery_disabled".into());
+    }
+    if let Some(plugin_id) = &tool.parent_plugin_id {
+        let enabled = plugins.iter().any(|p| {
+            p.manifest.plugin_id == *plugin_id && p.state == PluginLifecycleState::Enabled
+        });
+        if !enabled {
+            return deny(format!("plugin '{plugin_id}' is not enabled"));
+        }
+    }
+
+    let mut parent_mcp_eval_decision = CapabilityDecision::Allow;
+    if let Some(mcp_id) = &tool.parent_mcp_id {
+        let Some(srv) = snap.mcp_servers.iter().find(|m| m.id == *mcp_id) else {
+            return deny("mcp_server_not_found".into());
+        };
+        let mcp_eval = evaluate_mcp_record(srv, snap, agent_id, site_domain, agent_registry_policy);
+        if mcp_eval.decision == CapabilityDecision::Deny {
+            return deny(mcp_eval.reason);
+        }
+        if srv.connection_status != "connected" {
+            return deny(format!("mcp_status:{}", srv.connection_status));
+        }
+        parent_mcp_eval_decision = mcp_eval.decision;
+
+        let mcp_tool_pol = policies
+            .mcp_tools
+            .iter()
+            .find(|p| p.tool_id == tool.id)
+            .map(|p| parse_policy_mode(&p.mode));
+        if mcp_tool_pol == Some(PolicyMode::Deny) {
+            return deny("mcp_tool_policy_deny".into());
+        }
+        if gov.mcp_tool_enabled.get(&tool.id).copied() == Some(false) {
+            return deny("mcp_tool_disabled".into());
+        }
+    }
+
+    let explicit_tool = gov.tool_enabled.get(&tool.id).copied();
+    if explicit_tool == Some(false) {
+        return deny("tool_disabled".into());
+    }
+
+    let mcp_tool_pol = tool.parent_mcp_id.as_ref().and_then(|_| {
+        policies
+            .mcp_tools
+            .iter()
+            .find(|p| p.tool_id == tool.id)
+            .map(|p| parse_policy_mode(&p.mode))
+    });
+    let explicit_mcp_tool_allow = tool.parent_mcp_id.is_some()
+        && (gov.mcp_tool_enabled.get(&tool.id).copied() == Some(true)
+            || mcp_tool_pol == Some(PolicyMode::Allow));
+    let item_explicit_allow = explicit_tool == Some(true) || explicit_mcp_tool_allow;
+
+    let global_tool_mode = parse_policy_mode(&policies.global.default_tool_policy);
+    if global_tool_mode == PolicyMode::Deny && !item_explicit_allow {
+        return deny("default_tool_policy_deny".into());
+    }
+    if matches!(
+        agent_registry_policy.map(str::trim),
+        Some("disabled" | "deny")
+    ) {
+        return deny("agent_capability_policy_disabled".into());
+    }
+
+    let is_discovery = is_builtin_discovery_tool(tool);
+    let mut matching_webs: Vec<&WebsiteCapabilityPolicy> = Vec::new();
+    if let Some(domain) = site_domain {
+        let d_norm = domain.trim().to_ascii_lowercase();
+        for w in &policies.websites {
+            if w.enabled && domain_matches_policy(&w.domain, &d_norm) {
+                if parse_policy_mode(&w.tool_policy) == PolicyMode::Deny {
+                    return deny(format!("tool denied by website policy ({domain})"));
+                }
+                if tool.parent_mcp_id.is_some()
+                    && parse_policy_mode(&w.mcp_policy) == PolicyMode::Deny
+                {
+                    return deny(format!("mcp tool denied by website policy ({domain})"));
+                }
+                matching_webs.push(w);
+            }
+        }
+    }
+
+    let mut matching_agents: Vec<&AgentClientCapabilityPolicy> = Vec::new();
+    if let Some(aid) = agent_id {
+        for a in &policies.agent_clients {
+            if a.enabled && a.agent_id == aid {
+                if !is_discovery
+                    && !a.allowed_sources.is_empty()
+                    && !a.allowed_sources.iter().any(|s| s == &tool.source)
+                {
+                    return deny(format!(
+                        "tool source '{}' not in agent allowed_sources",
+                        tool.source
+                    ));
+                }
+                if parse_policy_mode(&a.tool_policy) == PolicyMode::Deny {
+                    return deny(format!("tool denied by agent policy ({aid})"));
+                }
+                if tool.parent_mcp_id.is_some()
+                    && parse_policy_mode(&a.mcp_policy) == PolicyMode::Deny
+                {
+                    return deny(format!("mcp tool denied by agent policy ({aid})"));
+                }
+                matching_agents.push(a);
+            }
+        }
+    }
+
+    // 到此没有任何层级 Deny；开始严格按 Ask > Allow 判定（绝不把 Ask 当 Allow）。
+    if mcp_tool_pol == Some(PolicyMode::Ask) {
+        return PolicyEval {
+            decision: CapabilityDecision::Ask,
+            reason: "mcp_tool_policy_ask".into(),
+            revision: rev,
+            capability_version: ver,
+            record: Some(tool.clone()),
+        };
+    }
+
+    if tool.parent_mcp_id.is_some()
+        && parent_mcp_eval_decision == CapabilityDecision::Ask
+        && !item_explicit_allow
+    {
+        return PolicyEval {
+            decision: CapabilityDecision::Ask,
+            reason: "mcp_policy_ask".into(),
+            revision: rev,
+            capability_version: ver,
+            record: Some(tool.clone()),
+        };
+    }
+
+    let scoped_has_ask = matching_webs.iter().any(|w| {
+        parse_policy_mode(&w.tool_policy) == PolicyMode::Ask
+            || (tool.parent_mcp_id.is_some() && parse_policy_mode(&w.mcp_policy) == PolicyMode::Ask)
+    }) || matching_agents.iter().any(|a| {
+        parse_policy_mode(&a.tool_policy) == PolicyMode::Ask
+            || (tool.parent_mcp_id.is_some() && parse_policy_mode(&a.mcp_policy) == PolicyMode::Ask)
+    });
+    if scoped_has_ask {
+        return PolicyEval {
+            decision: CapabilityDecision::Ask,
+            reason: "scoped_tool_policy_ask".into(),
+            revision: rev,
+            capability_version: ver,
+            record: Some(tool.clone()),
+        };
+    }
+
+    let scoped_explicit_allow = matching_webs
+        .iter()
+        .any(|w| parse_policy_mode(&w.tool_policy) == PolicyMode::Allow)
+        || matching_agents
+            .iter()
+            .any(|a| parse_policy_mode(&a.tool_policy) == PolicyMode::Allow);
+    let mcp_server_explicit_allow = tool.parent_mcp_id.as_ref().is_some_and(|mid| {
+        gov.mcp_server_enabled.get(mid).copied() == Some(true)
+            || policies
+                .mcp_servers
+                .iter()
+                .any(|p| p.server_id == *mid && parse_policy_mode(&p.mode) == PolicyMode::Allow)
+    });
+
+    if global_tool_mode == PolicyMode::Ask
+        && !item_explicit_allow
+        && !mcp_server_explicit_allow
+        && !scoped_explicit_allow
+    {
+        if is_discovery {
+            return PolicyEval {
+                decision: CapabilityDecision::Allow,
+                reason: "builtin_discovery_readonly".into(),
+                revision: rev,
+                capability_version: ver,
+                record: Some(tool.clone()),
+            };
+        }
+        return PolicyEval {
+            decision: CapabilityDecision::Ask,
+            reason: "default_tool_policy_ask".into(),
+            revision: rev,
+            capability_version: ver,
+            record: Some(tool.clone()),
+        };
+    }
+
+    PolicyEval {
+        decision: CapabilityDecision::Allow,
+        reason: "policy_allow".into(),
+        revision: rev,
+        capability_version: ver,
+        record: Some(tool.clone()),
+    }
+}
+
+fn apply_runtime_stages(
+    snap: &mut CapabilitySnapshot,
+    plugins: &[PluginRecord],
+    registered_handlers: &BTreeSet<String>,
+) {
+    let base_snap = snap.clone();
+
+    for skill in &mut snap.skills {
+        let eval = evaluate_skill_record(skill, &base_snap, None, None, None);
+        skill.effective_policy = eval.decision.as_str().into();
+        skill.requires_approval = eval.decision == CapabilityDecision::Ask;
+        match eval.decision {
+            CapabilityDecision::Allow => {
+                skill.stage = CapabilityStage::Callable;
+                skill.callable = true;
+                skill.blocked_reason = None;
+            }
+            CapabilityDecision::Ask => {
+                skill.stage = CapabilityStage::Allowed;
+                skill.callable = true;
+                skill.blocked_reason = Some(eval.reason);
+            }
+            CapabilityDecision::Deny => {
+                let parsed_ok = !skill.name.trim().is_empty() && !skill.content.trim().is_empty();
+                skill.stage = if parsed_ok {
+                    CapabilityStage::Registered
+                } else {
+                    CapabilityStage::Discovered
+                };
+                skill.callable = false;
+                skill.blocked_reason = Some(eval.reason);
+            }
+        }
+    }
+
+    for srv in &mut snap.mcp_servers {
+        srv.authorized = !srv.read_only
+            || base_snap.governance.mcp_authorized.get(&srv.id).copied() == Some(true);
+        let eval = evaluate_mcp_record(srv, &base_snap, None, None, None);
+        srv.effective_policy = eval.decision.as_str().into();
+        srv.requires_approval = eval.decision == CapabilityDecision::Ask;
+        if eval.decision == CapabilityDecision::Deny {
+            srv.stage = CapabilityStage::Parsed;
+        } else if srv.connection_status == "connected" {
+            srv.stage = if eval.decision == CapabilityDecision::Allow {
+                CapabilityStage::Callable
+            } else {
+                CapabilityStage::Allowed
+            };
         } else {
             srv.stage = CapabilityStage::Allowed;
-            mcp_blocked.insert(
-                srv.id.clone(),
-                format!("mcp_status:{}", srv.connection_status),
-            );
         }
     }
 
     for tool in &mut snap.tools {
-        let has_handler =
-            registered_handlers.contains(&tool.id) || registered_handlers.contains(&tool.name);
+        let has_handler = has_registered_handler_for(tool, registered_handlers);
         tool.has_handler = has_handler;
+        let eval = evaluate_tool_record(
+            tool,
+            &base_snap,
+            plugins,
+            registered_handlers,
+            None,
+            None,
+            None,
+        );
+        tool.effective_policy = eval.decision.as_str().into();
+        tool.requires_approval = eval.decision == CapabilityDecision::Ask;
         if !has_handler {
             tool.stage = CapabilityStage::Parsed;
             tool.callable = false;
-            tool.blocked_reason = Some(if tool.parent_mcp_id.is_some() {
-                "mcp_handler_not_registered".into()
-            } else {
-                "no_registered_handler".into()
-            });
+            tool.blocked_reason = Some(eval.reason);
             continue;
         }
-
-        if !gov.policies.global.tools_enabled {
-            tool.stage = CapabilityStage::Registered;
-            tool.callable = false;
-            tool.blocked_reason = Some("global_tools_disabled".into());
-            continue;
-        }
-        if !gov.policies.global.external_discovery_enabled && tool.source != "qioqio" {
-            tool.stage = CapabilityStage::Registered;
-            tool.callable = false;
-            tool.blocked_reason = Some("external_discovery_disabled".into());
-            continue;
-        }
-        if let Some(mcp_id) = &tool.parent_mcp_id {
-            if !mcp_ready.contains(mcp_id) {
+        match eval.decision {
+            CapabilityDecision::Allow => {
+                tool.stage = CapabilityStage::Callable;
+                tool.callable = true;
+                tool.blocked_reason = None;
+            }
+            CapabilityDecision::Ask => {
+                tool.stage = CapabilityStage::Allowed;
+                tool.callable = true;
+                tool.blocked_reason = Some(eval.reason);
+            }
+            CapabilityDecision::Deny => {
                 tool.stage = CapabilityStage::Registered;
                 tool.callable = false;
-                tool.blocked_reason = Some(
-                    mcp_blocked
-                        .get(mcp_id)
-                        .cloned()
-                        .unwrap_or_else(|| "mcp_not_connected".into()),
-                );
-                continue;
-            }
-            let mcp_tool_pol = gov
-                .policies
-                .mcp_tools
-                .iter()
-                .find(|p| p.tool_id == tool.id)
-                .map(|p| p.mode.as_str());
-            if mcp_tool_pol == Some("deny") {
-                tool.stage = CapabilityStage::Registered;
-                tool.callable = false;
-                tool.blocked_reason = Some("mcp_tool_policy_deny".into());
-                continue;
-            }
-            if gov.mcp_tool_enabled.get(&tool.id).copied() == Some(false) {
-                tool.stage = CapabilityStage::Registered;
-                tool.callable = false;
-                tool.blocked_reason = Some("mcp_tool_disabled".into());
-                continue;
-            }
-        }
-        let explicit_tool = gov.tool_enabled.get(&tool.id).copied();
-        if explicit_tool == Some(false) {
-            tool.stage = CapabilityStage::Registered;
-            tool.callable = false;
-            tool.blocked_reason = Some("tool_disabled".into());
-            continue;
-        }
-        let explicit_mcp_tool_allow = tool.parent_mcp_id.is_some()
-            && (gov.mcp_tool_enabled.get(&tool.id).copied() == Some(true)
-                || gov
-                    .policies
-                    .mcp_tools
-                    .iter()
-                    .any(|p| p.tool_id == tool.id && p.mode != "deny"));
-        if gov.policies.global.default_tool_policy == "deny"
-            && explicit_tool != Some(true)
-            && !explicit_mcp_tool_allow
-        {
-            tool.stage = CapabilityStage::Registered;
-            tool.callable = false;
-            tool.blocked_reason = Some("default_tool_policy_deny".into());
-            continue;
-        }
-        tool.stage = CapabilityStage::Callable;
-        tool.callable = true;
-        tool.blocked_reason = None;
-    }
-}
-
-fn check_scoped_policy_for_skill(
-    skill: &DiscoveredSkillRecord,
-    policies: &CapabilityPolicies,
-    agent_id: Option<&str>,
-    site_domain: Option<&str>,
-) -> Result<(), String> {
-    if let Some(domain) = site_domain {
-        let d_norm = domain.trim().to_ascii_lowercase();
-        if let Some(web_pol) = policies
-            .websites
-            .iter()
-            .find(|p| p.enabled && domain_matches_policy(&p.domain, &d_norm))
-            && web_pol.skill_policy == "deny"
-        {
-            return Err(format!("skill denied by website policy ({domain})"));
-        }
-    }
-    if let Some(aid) = agent_id
-        && let Some(agent_pol) = policies
-            .agent_clients
-            .iter()
-            .find(|p| p.enabled && p.agent_id == aid)
-    {
-        if !agent_pol.allowed_sources.is_empty()
-            && !agent_pol.allowed_sources.iter().any(|s| s == &skill.source)
-        {
-            return Err(format!(
-                "skill source '{}' not in agent allowed_sources",
-                skill.source
-            ));
-        }
-        if agent_pol.skill_policy == "deny" {
-            return Err(format!("skill denied by agent policy ({aid})"));
-        }
-    }
-    Ok(())
-}
-
-fn check_scoped_policy_for_tool(
-    tool: &DiscoveredToolRecord,
-    policies: &CapabilityPolicies,
-    agent_id: Option<&str>,
-    site_domain: Option<&str>,
-) -> Result<(), String> {
-    let is_mcp = tool.parent_mcp_id.is_some();
-    if let Some(domain) = site_domain {
-        let d_norm = domain.trim().to_ascii_lowercase();
-        if let Some(web_pol) = policies
-            .websites
-            .iter()
-            .find(|p| p.enabled && domain_matches_policy(&p.domain, &d_norm))
-        {
-            if web_pol.tool_policy == "deny" {
-                return Err(format!("tool denied by website policy ({domain})"));
-            }
-            if is_mcp && web_pol.mcp_policy == "deny" {
-                return Err(format!("mcp tool denied by website policy ({domain})"));
+                tool.blocked_reason = Some(eval.reason);
             }
         }
     }
-    if let Some(aid) = agent_id
-        && let Some(agent_pol) = policies
-            .agent_clients
-            .iter()
-            .find(|p| p.enabled && p.agent_id == aid)
-    {
-        if !agent_pol.allowed_sources.is_empty()
-            && tool.source != "qioqio"
-            && !agent_pol.allowed_sources.iter().any(|s| s == &tool.source)
-        {
-            return Err(format!(
-                "tool source '{}' not in agent allowed_sources",
-                tool.source
-            ));
-        }
-        if agent_pol.tool_policy == "deny" {
-            return Err(format!("tool denied by agent policy ({aid})"));
-        }
-        if is_mcp && agent_pol.mcp_policy == "deny" {
-            return Err(format!("mcp tool denied by agent policy ({aid})"));
-        }
-    }
-    Ok(())
 }
 
 fn domain_matches_policy(rule_domain: &str, host: &str) -> bool {
-    let r = rule_domain.trim().to_ascii_lowercase();
+    let mut r = rule_domain.trim().to_ascii_lowercase();
+    while let Some(rest) = r.strip_prefix("*.") {
+        r = rest.to_string();
+    }
+    let r = r.trim_start_matches('.');
     if r.is_empty() {
         return false;
     }
-    host == r || host.ends_with(&format!(".{r}"))
+    let h = host.trim().to_ascii_lowercase();
+    h == r || h.ends_with(&format!(".{r}"))
 }
 
 fn compute_effective_catalog_hash(snap: &CapabilitySnapshot) -> String {
@@ -3238,6 +4370,8 @@ fn compute_effective_catalog_hash(snap: &CapabilitySnapshot) -> String {
                 "id": s.id,
                 "stage": s.stage,
                 "callable": s.callable,
+                "effectivePolicy": s.effective_policy,
+                "requiresApproval": s.requires_approval,
                 "blockedReason": s.blocked_reason,
                 "packageHash": s.package_hash,
                 "contentHash": s.content_hash,
@@ -3255,6 +4389,8 @@ fn compute_effective_catalog_hash(snap: &CapabilitySnapshot) -> String {
                 "id": m.id,
                 "stage": m.stage,
                 "authorized": m.authorized,
+                "effectivePolicy": m.effective_policy,
+                "requiresApproval": m.requires_approval,
                 "status": m.connection_status,
                 "error": m.last_error,
                 "tools": m.declared_tools,
@@ -3275,9 +4411,11 @@ fn compute_effective_catalog_hash(snap: &CapabilitySnapshot) -> String {
                 "version": t.version,
                 "stage": t.stage,
                 "callable": t.callable,
+                "effectivePolicy": t.effective_policy,
+                "requiresApproval": t.requires_approval,
                 "hasHandler": t.has_handler,
                 "blockedReason": t.blocked_reason,
-                "schema": t.schema,
+                "schema": canonical_json_value(&t.schema),
             })
         })
         .collect();
@@ -3335,6 +4473,16 @@ fn compute_catalog_delta(
                         name: ns.name.clone(),
                         detail: ns.blocked_reason.clone(),
                     });
+                } else if ps.effective_policy != ns.effective_policy {
+                    deltas.push(CapabilityDelta {
+                        revision,
+                        at: now_ms,
+                        kind: "policy_changed".into(),
+                        capability_type: "skill".into(),
+                        capability_id: (*id).to_string(),
+                        name: ns.name.clone(),
+                        detail: Some(ns.effective_policy.clone()),
+                    });
                 } else if ps.package_hash != ns.package_hash || ps.content_hash != ns.content_hash {
                     deltas.push(CapabilityDelta {
                         revision,
@@ -3389,6 +4537,16 @@ fn compute_catalog_delta(
                         capability_id: (*id).to_string(),
                         name: nt.name.clone(),
                         detail: nt.blocked_reason.clone(),
+                    });
+                } else if pt.effective_policy != nt.effective_policy {
+                    deltas.push(CapabilityDelta {
+                        revision,
+                        at: now_ms,
+                        kind: "policy_changed".into(),
+                        capability_type: "tool".into(),
+                        capability_id: (*id).to_string(),
+                        name: nt.name.clone(),
+                        detail: Some(nt.effective_policy.clone()),
                     });
                 } else if pt.schema != nt.schema || pt.version != nt.version {
                     deltas.push(CapabilityDelta {
@@ -3487,6 +4645,21 @@ fn compute_catalog_delta(
         }
     }
 
+    // 范围策略（websites / agentClients / allowedSources）变更同样触发 scoped sync 通知，不静默忽略。
+    if serde_json::to_string(&prev.governance.policies).ok()
+        != serde_json::to_string(&next.governance.policies).ok()
+    {
+        deltas.push(CapabilityDelta {
+            revision,
+            at: now_ms,
+            kind: "policy_changed".into(),
+            capability_type: "policy".into(),
+            capability_id: "scoped-policies".into(),
+            name: "scoped-policies".into(),
+            detail: None,
+        });
+    }
+
     deltas
 }
 
@@ -3505,7 +4678,13 @@ fn analyze_mcp_conflicts(servers: &[DiscoveredMcpRecord]) -> Vec<McpConflictGrou
         }
         let targets: BTreeSet<String> = items
             .iter()
-            .map(|s| format!("{}|{}|{}", s.transport, s.command_or_url, s.args.join(" ")))
+            .map(|s| {
+                if !s.equivalence_hash.is_empty() {
+                    s.equivalence_hash.clone()
+                } else {
+                    format!("{}|{}|{}", s.transport, s.command_or_url, s.args.join(" "))
+                }
+            })
             .collect();
         out.push(McpConflictGroup {
             conflict_key: key,
@@ -3528,10 +4707,15 @@ fn analyze_tool_conflicts(tools: &[DiscoveredToolRecord]) -> Vec<ToolConflictGro
         if items.len() < 2 {
             continue;
         }
+        let schemas: BTreeSet<String> = items
+            .iter()
+            .map(|t| serde_json::to_string(&canonical_json_value(&t.schema)).unwrap_or_default())
+            .collect();
         out.push(ToolConflictGroup {
             tool_name: name.to_string(),
             tool_ids: items.iter().map(|t| t.id.clone()).collect(),
             sources: items.iter().map(|t| t.source.clone()).collect(),
+            schema_identical: schemas.len() == 1,
         });
     }
     out
@@ -3559,10 +4743,11 @@ fn analyze_skills(
         if group.len() < 2 {
             continue;
         }
-        let mut by_hash: BTreeMap<&str, Vec<&DiscoveredSkillRecord>> = BTreeMap::new();
+        // 严格按完整包指纹 `package_hash` 去重，避免 SKILL.md 相同但 scripts/references 不同被误合并！
+        let mut by_hash: BTreeMap<String, Vec<&DiscoveredSkillRecord>> = BTreeMap::new();
         for item in group {
             by_hash
-                .entry(item.content_hash.as_str())
+                .entry(skill_capability_version(item))
                 .or_default()
                 .push(*item);
         }
@@ -3575,7 +4760,7 @@ fn analyze_skills(
                     .expect("non-empty");
                 exact_duplicates.push(DuplicateGroup {
                     normalized_name: norm.clone(),
-                    content_hash: (*hash).to_string(),
+                    content_hash: hash.clone(),
                     canonical_skill_id: canonical.id.clone(),
                     skill_ids: dup_items.iter().map(|x| x.id.clone()).collect(),
                     sources: dup_items.iter().map(|x| x.source.clone()).collect(),
@@ -3592,6 +4777,7 @@ fn analyze_skills(
                     source_label: item.source_label.clone(),
                     version: item.version.clone(),
                     content_hash: item.content_hash.clone(),
+                    package_hash: item.package_hash.clone(),
                     file_path: item.file_path.clone(),
                     content: item.content.clone(),
                     read_only: item.read_only,
@@ -4192,6 +5378,226 @@ args = ["--secret", "codex_arg_secret"]
                 .check_tool_callable("qioqio.policy.dry_run", None, None)
                 .is_err()
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pi_skills_same_name_across_pi_and_agents_dirs_surface_to_conflict_analysis() {
+        let tmp = std::env::temp_dir().join(format!("qioqio-pi-conflict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_home = tmp.join("home");
+        fs::create_dir_all(fake_home.join(".pi/agent/skills/shared-skill")).unwrap();
+        fs::create_dir_all(fake_home.join(".agents/skills/shared-skill")).unwrap();
+        fs::write(
+            fake_home.join(".pi/agent/skills/shared-skill/SKILL.md"),
+            "---\nname: shared-skill\ndescription: Pi variant\n---\nBody A\n",
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join(".agents/skills/shared-skill/SKILL.md"),
+            "---\nname: shared-skill\ndescription: Agents variant\n---\nBody B\n",
+        )
+        .unwrap();
+
+        let store = CapabilityStore::load_or_init(tmp.join("capabilities.json"));
+        let snap = store.scan_with_dirs(Some(&fake_home), &[], None, &[], &[], None, 1_000);
+        assert!(
+            snap.conflicts
+                .iter()
+                .any(|c| c.conflict_key == "shared-skill" && c.variants.len() >= 2),
+            "expected shared-skill conflict, got {:?}",
+            snap.conflicts
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_conflict_equivalence_hash_distinguishes_unredacted_secret_diffs_and_stays_unserialized()
+    {
+        let tmp = std::env::temp_dir().join(format!("qioqio-mcp-eq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_home = tmp.join("home");
+        fs::create_dir_all(fake_home.join(".codex")).unwrap();
+
+        // Both configs share the same base URL & query key structure, but have DIFFERENT secret values!
+        fs::write(
+            fake_home.join(".claude.json"),
+            serde_json::to_string(&json!({
+                "mcpServers": {
+                    "shared_api": {
+                        "type": "http",
+                        "url": "https://mcp.example.com/v1?api_key=sk-secret-alpha",
+                        "headers": { "Authorization": "Bearer tok-alpha" }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join(".codex/config.toml"),
+            r#"
+[mcp_servers.shared_api]
+url = "https://mcp.example.com/v1?api_key=sk-secret-beta"
+
+[mcp_servers.shared_api.http_headers]
+Authorization = "Bearer tok-beta"
+"#,
+        )
+        .unwrap();
+
+        let store = CapabilityStore::load_or_init(tmp.join("capabilities.json"));
+        let snap = store.scan_with_dirs(Some(&fake_home), &[], None, &[], &[], None, 1_000);
+        let grp = snap
+            .mcp_conflicts
+            .iter()
+            .find(|g| g.name == "shared_api")
+            .expect("mcp conflict group");
+        assert!(
+            !grp.same_target,
+            "different unredacted secrets must not mark same_target == true"
+        );
+        // Verify equivalence_hash & raw secrets never serialize to snapshot JSON
+        let serialized = serde_json::to_string(&snap).unwrap();
+        assert!(!serialized.contains("equivalenceHash"));
+        assert!(!serialized.contains("tok-alpha"));
+        assert!(!serialized.contains("sk-secret-alpha"));
+
+        // Now make Codex config match identical unredacted URL + headers -> same_target == true across JSON/TOML
+        fs::write(
+            fake_home.join(".codex/config.toml"),
+            r#"
+[mcp_servers.shared_api]
+url = "https://mcp.example.com/v1?api_key=sk-secret-alpha"
+
+[mcp_servers.shared_api.http_headers]
+Authorization = "Bearer tok-alpha"
+"#,
+        )
+        .unwrap();
+        let snap2 = store.scan_with_dirs(Some(&fake_home), &[], None, &[], &[], None, 2_000);
+        let grp2 = snap2
+            .mcp_conflicts
+            .iter()
+            .find(|g| g.name == "shared_api")
+            .expect("mcp conflict group");
+        assert!(grp2.same_target);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn symlink_targets_tcc_dir_detects_downloads_desktop_documents_and_allows_safe_links() {
+        let tmp =
+            std::env::temp_dir().join(format!("qioqio-tcc-guard-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_home = tmp.join("home");
+        let skills_dir = fake_home.join(".claude").join("skills");
+        let dl_skill = fake_home.join("Downloads").join("ext-skill");
+        let dt_skill = fake_home.join("Desktop").join("desk-skill");
+        let doc_skill = fake_home.join("Documents").join("doc-skill");
+        let icloud_skill = fake_home
+            .join("Library")
+            .join("Mobile Documents")
+            .join("cloud-skill");
+        let safe_skill = fake_home.join(".agents").join("skills").join("safe-skill");
+
+        for dir in [
+            &skills_dir,
+            &dl_skill,
+            &dt_skill,
+            &doc_skill,
+            &icloud_skill,
+            &safe_skill,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(
+            dl_skill.join("SKILL.md"),
+            "---\nname: Downloads Skill\n---\n# Downloads Skill\n",
+        )
+        .unwrap();
+        fs::write(
+            safe_skill.join("SKILL.md"),
+            "---\nname: Safe Skill\n---\n# Safe Skill\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let l_dl = skills_dir.join("dl-link");
+            let l_dt = skills_dir.join("dt-link");
+            let l_doc = skills_dir.join("doc-link");
+            let l_icloud = skills_dir.join("icloud-link");
+            let l_rel_chain_b = skills_dir.join(".hidden-hop");
+            let l_chain_a = skills_dir.join("chain-dl");
+            let l_safe = skills_dir.join("safe-link");
+
+            symlink(&dl_skill, &l_dl).unwrap();
+            symlink(&dt_skill, &l_dt).unwrap();
+            symlink(&doc_skill, &l_doc).unwrap();
+            symlink(&icloud_skill, &l_icloud).unwrap();
+            symlink("../../Downloads/ext-skill", &l_rel_chain_b).unwrap();
+            symlink(".hidden-hop", &l_chain_a).unwrap();
+            symlink(&safe_skill, &l_safe).unwrap();
+
+            assert!(symlink_targets_tcc_dir(&l_dl, &fake_home));
+            assert!(symlink_targets_tcc_dir(&l_dt, &fake_home));
+            assert!(symlink_targets_tcc_dir(&l_doc, &fake_home));
+            assert!(symlink_targets_tcc_dir(&l_icloud, &fake_home));
+            assert!(symlink_targets_tcc_dir(&l_chain_a, &fake_home));
+            assert!(!symlink_targets_tcc_dir(&l_safe, &fake_home));
+            assert!(!symlink_targets_tcc_dir(&safe_skill, &fake_home));
+
+            #[cfg(target_os = "macos")]
+            {
+                let store = CapabilityStore::load_or_init(tmp.join("capabilities.json"));
+                let snap = store.scan_with_dirs(Some(&fake_home), &[], None, &[], &[], None, 1_000);
+                assert!(
+                    !snap
+                        .skills
+                        .iter()
+                        .any(|s| s.name == "Downloads Skill" || s.name == "dl-link"),
+                    "TCC Downloads symlink must be skipped during scan"
+                );
+                assert!(
+                    snap.skills
+                        .iter()
+                        .any(|s| s.source == "claude-code" && s.name == "Safe Skill"),
+                    "non-TCC symlink in ~/.agents/skills must still be discovered"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_package_subdir_handles_symlink_cycle_without_looping() {
+        let tmp =
+            std::env::temp_dir().join(format!("qioqio-pkg-cycle-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let pkg_dir = tmp.join("pkg-skill");
+        let refs_dir = pkg_dir.join("references");
+        fs::create_dir_all(&refs_dir).unwrap();
+        fs::write(pkg_dir.join("SKILL.md"), "# Cycle Test\n").unwrap();
+        fs::write(refs_dir.join("guide.md"), "# Guide\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&refs_dir, refs_dir.join("loop-back")).unwrap();
+        }
+
+        let (root, refs, resources, scripts, pkg_hash) =
+            scan_skill_package_assets(&pkg_dir, "deadbeef", Some(&tmp));
+        assert!(root.is_some());
+        assert_eq!(refs, vec!["references/guide.md".to_string()]);
+        assert!(resources.is_empty());
+        assert!(scripts.is_empty());
+        assert_eq!(pkg_hash.len(), 64);
 
         let _ = fs::remove_dir_all(&tmp);
     }

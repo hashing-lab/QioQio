@@ -15,7 +15,8 @@ use http::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::capabilities::CapabilityStore;
+use crate::approvals::ApprovalMode;
+use crate::capabilities::{CapabilityDecision, CapabilityStore};
 use crate::capability_sync::CapabilitySyncService;
 use crate::events::now_unix_ms;
 use crate::skill_runtime::SkillRuntime;
@@ -39,34 +40,19 @@ struct ServerSessionsInner {
 }
 
 impl ServerSessionsInner {
-    fn create(&mut self, id: String, session: McpServerSession) {
-        while self.map.len() >= MAX_MCP_SERVER_SESSIONS {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.map.remove(&oldest);
-        }
-        self.order.push_back(id.clone());
-        self.map.insert(id, session);
-    }
-
-    fn get_or_touch(
+    fn create_session(
         &mut self,
-        id: &str,
+        id: String,
         agent_id: Option<&str>,
         site_domain: Option<&str>,
         rev: u64,
     ) -> McpServerSession {
         let now = now_unix_ms();
-        if let Some(existing) = self.map.get_mut(id) {
-            existing.last_seen_at = now;
-            if let Some(a) = agent_id {
-                existing.agent_id = Some(a.to_string());
-            }
-            if let Some(d) = site_domain {
-                existing.site_domain = Some(d.to_string());
-            }
-            return existing.clone();
+        while self.map.len() >= MAX_MCP_SERVER_SESSIONS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
         }
         let s = McpServerSession {
             agent_id: agent_id.map(str::to_string),
@@ -74,8 +60,39 @@ impl ServerSessionsInner {
             seen_revision: rev,
             last_seen_at: now,
         };
-        self.create(id.to_string(), s.clone());
+        self.order.push_back(id.clone());
+        self.map.insert(id, s.clone());
         s
+    }
+
+    fn validate_and_touch(
+        &mut self,
+        id: &str,
+        req_agent: Option<&str>,
+        req_site: Option<&str>,
+    ) -> Result<McpServerSession, (StatusCode, &'static str)> {
+        let now = now_unix_ms();
+        let Some(existing) = self.map.get_mut(id) else {
+            return Err((StatusCode::NOT_FOUND, "unknown or expired Mcp-Session-Id"));
+        };
+        if let Some(a) = req_agent
+            && existing.agent_id.as_deref() != Some(a)
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "X-QioQio-Agent-Id does not match session bound at initialize",
+            ));
+        }
+        if let Some(d) = req_site
+            && existing.site_domain.as_deref() != Some(d)
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "X-QioQio-Site-Domain does not match session bound at initialize",
+            ));
+        }
+        existing.last_seen_at = now;
+        Ok(existing.clone())
     }
 
     fn remove(&mut self, id: &str) -> bool {
@@ -117,6 +134,30 @@ impl McpServerState {
         })
     }
 
+    #[must_use]
+    pub fn has_session(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map
+            .contains_key(session_id)
+    }
+
+    pub fn validate_session_headers(
+        &self,
+        session_id: &str,
+        req_agent: Option<&str>,
+        req_site: Option<&str>,
+    ) -> Result<(), (StatusCode, &'static str)> {
+        let mut inner = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner
+            .validate_and_touch(session_id, req_agent, req_site)
+            .map(|_| ())
+    }
+
     /// 处理 `POST /api/mcp` JSON-RPC 2.0 请求或通知。
     pub async fn handle_post(
         &self,
@@ -126,28 +167,14 @@ impl McpServerState {
         payload: Option<Value>,
     ) -> McpServerHttpReply {
         let cur_rev = self.capabilities.snapshot().capability_revision;
-        let session_id = incoming_session_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or_else(|| format!("qio-mcp-{}", Uuid::new_v4()), str::to_string);
-
-        let session = {
-            let mut inner = self
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            inner.get_or_touch(&session_id, agent_id, site_domain, cur_rev)
-        };
-        let _ = self.sync.register_or_touch_session(
-            &session_id,
-            session.agent_id.as_deref(),
-            session.site_domain.as_deref(),
-        );
+        let incoming_sid = incoming_session_id.map(str::trim).filter(|s| !s.is_empty());
+        let norm_agent = agent_id.map(str::trim).filter(|s| !s.is_empty());
+        let norm_site = site_domain.map(str::trim).filter(|s| !s.is_empty());
 
         let Some(msg) = payload else {
             return McpServerHttpReply {
                 status: StatusCode::BAD_REQUEST,
-                session_id,
+                session_id: incoming_sid.unwrap_or("").to_string(),
                 capability_revision: cur_rev,
                 body: Some(jsonrpc_error(
                     Value::Null,
@@ -159,7 +186,7 @@ impl McpServerState {
         let Some(obj) = msg.as_object() else {
             return McpServerHttpReply {
                 status: StatusCode::BAD_REQUEST,
-                session_id,
+                session_id: incoming_sid.unwrap_or("").to_string(),
                 capability_revision: cur_rev,
                 body: Some(jsonrpc_error(
                     Value::Null,
@@ -172,19 +199,82 @@ impl McpServerState {
         let id = obj.get("id").cloned();
         let method = obj.get("method").and_then(Value::as_str).unwrap_or("");
         let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+        let err_id = id.clone().unwrap_or(Value::Null);
+
+        let (session_id, session) = if method == "initialize" {
+            if let Some(existing_sid) = incoming_sid {
+                let res = {
+                    let mut inner = self
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    inner.validate_and_touch(existing_sid, norm_agent, norm_site)
+                };
+                match res {
+                    Ok(s) => (existing_sid.to_string(), s),
+                    Err((status, msg)) => {
+                        return McpServerHttpReply {
+                            status,
+                            session_id: existing_sid.to_string(),
+                            capability_revision: cur_rev,
+                            body: Some(jsonrpc_error(err_id, -32001, msg)),
+                        };
+                    }
+                }
+            } else {
+                let new_sid = format!("qio-mcp-{}", Uuid::new_v4());
+                let created = {
+                    let mut inner = self
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    inner.create_session(new_sid.clone(), norm_agent, norm_site, cur_rev)
+                };
+                (new_sid, created)
+            }
+        } else {
+            let Some(existing_sid) = incoming_sid else {
+                return McpServerHttpReply {
+                    status: StatusCode::BAD_REQUEST,
+                    session_id: String::new(),
+                    capability_revision: cur_rev,
+                    body: Some(jsonrpc_error(
+                        err_id,
+                        -32001,
+                        "missing Mcp-Session-Id; call initialize first",
+                    )),
+                };
+            };
+            let res = {
+                let mut inner = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                inner.validate_and_touch(existing_sid, norm_agent, norm_site)
+            };
+            match res {
+                Ok(s) => (existing_sid.to_string(), s),
+                Err((status, msg)) => {
+                    return McpServerHttpReply {
+                        status,
+                        session_id: existing_sid.to_string(),
+                        capability_revision: cur_rev,
+                        body: Some(jsonrpc_error(err_id, -32001, msg)),
+                    };
+                }
+            }
+        };
+
+        let _ = self.sync.register_or_touch_session(
+            &session_id,
+            session.agent_id.as_deref(),
+            session.site_domain.as_deref(),
+        );
 
         // JSON-RPC Notification (no id) -> 202 Accepted
         if id.is_none()
             || matches!(id.as_ref(), Some(Value::Null)) && method.starts_with("notifications/")
         {
-            if method == "notifications/initialized" {
-                return McpServerHttpReply {
-                    status: StatusCode::ACCEPTED,
-                    session_id,
-                    capability_revision: cur_rev,
-                    body: None,
-                };
-            }
             return McpServerHttpReply {
                 status: StatusCode::ACCEPTED,
                 session_id,
@@ -202,8 +292,8 @@ impl McpServerState {
             };
         }
 
-        let eff_agent = session.agent_id.as_deref().or(agent_id);
-        let eff_site = session.site_domain.as_deref().or(site_domain);
+        let eff_agent = session.agent_id.as_deref();
+        let eff_site = session.site_domain.as_deref();
 
         let result: Result<Value, (i64, String)> = match method {
             "initialize" => {
@@ -233,33 +323,47 @@ impl McpServerState {
             "ping" => Ok(json!({})),
             "tools/list" => {
                 let snap = self.capabilities.snapshot();
+                let agent_pol = self.tool_runtime.agent_registry_policy_for(eff_agent);
                 let mut seen_names: BTreeMap<String, usize> = BTreeMap::new();
                 let callable_tools: Vec<_> = snap
                     .tools
                     .iter()
-                    .filter(|t| {
-                        t.callable
-                            && t.has_handler
-                            && self
-                                .capabilities
-                                .check_tool_callable(&t.id, eff_agent, eff_site)
-                                .is_ok()
+                    .filter_map(|t| {
+                        if !t.has_handler {
+                            return None;
+                        }
+                        let eval = self.capabilities.evaluate_tool_policy(
+                            &t.id,
+                            eff_agent,
+                            eff_site,
+                            agent_pol.as_deref(),
+                        );
+                        if eval.decision == CapabilityDecision::Deny {
+                            None
+                        } else {
+                            Some((t, eval.decision == CapabilityDecision::Ask))
+                        }
                     })
                     .collect();
-                for t in &callable_tools {
+                for (t, _) in &callable_tools {
                     *seen_names.entry(t.name.clone()).or_insert(0) += 1;
                 }
                 let list: Vec<Value> = callable_tools
                     .into_iter()
-                    .map(|t| {
+                    .map(|(t, requires_approval)| {
                         let exposed_name = if seen_names.get(&t.name).copied().unwrap_or(0) > 1 {
                             t.id.clone()
                         } else {
                             t.name.clone()
                         };
+                        let approval_tag = if requires_approval {
+                            " [requires approval]"
+                        } else {
+                            ""
+                        };
                         json!({
                             "name": exposed_name,
-                            "description": format!("[{}] {}", t.source_label, t.description),
+                            "description": format!("[{}]{approval_tag} {}", t.source_label, t.description),
                             "inputSchema": t.schema,
                         })
                     })
@@ -273,6 +377,8 @@ impl McpServerState {
                 {
                     entry.seen_revision = snap.capability_revision;
                 }
+                self.sync
+                    .mark_session_synced(&session_id, snap.capability_revision);
                 Ok(json!({ "tools": list }))
             }
             "tools/call" => {
@@ -328,15 +434,15 @@ impl McpServerState {
             }
             "resources/list" => {
                 let snap = self.capabilities.snapshot();
+                let agent_pol = self.tool_runtime.agent_registry_policy_for(eff_agent);
                 let resources: Vec<Value> = snap
                     .skills
                     .into_iter()
                     .filter(|s| {
-                        s.callable
-                            && self
-                                .capabilities
-                                .check_skill_callable(&s.id, eff_agent, eff_site)
-                                .is_ok()
+                        self.capabilities
+                            .evaluate_skill_policy(&s.id, eff_agent, eff_site, agent_pol.as_deref())
+                            .decision
+                            != CapabilityDecision::Deny
                     })
                     .map(|s| {
                         json!({
@@ -373,7 +479,15 @@ impl McpServerState {
                 };
                 match self
                     .skill_runtime
-                    .load_skill(skill_id, ref_path, eff_agent, eff_site)
+                    .load_skill_checked(
+                        skill_id,
+                        ref_path,
+                        eff_agent,
+                        eff_site,
+                        Some(&session_id),
+                        ApprovalMode::default(),
+                    )
+                    .await
                 {
                     Ok(loaded) => {
                         self.sync.record_loaded_skill(&session_id, &loaded.skill_id);
@@ -437,7 +551,7 @@ impl McpServerState {
                         "mcpServers": {
                             "qioqio": {
                                 "command": "qioqio",
-                                "args": ["--home", home_str, "mcp", "serve"]
+                                "args": ["--home", home_str, "mcp", "serve", "--agent", "claude-code"]
                             }
                         }
                     }
@@ -446,7 +560,7 @@ impl McpServerState {
                     "targetFile": "~/.codex/config.toml",
                     "transport": "stdio",
                     "toml": format!(
-                        "[mcp_servers.qioqio]\ncommand = \"qioqio\"\nargs = [\"--home\", \"{home_str}\", \"mcp\", \"serve\"]\nenabled = true\n"
+                        "[mcp_servers.qioqio]\ncommand = \"qioqio\"\nargs = [\"--home\", \"{home_str}\", \"mcp\", \"serve\", \"--agent\", \"codex\"]\nenabled = true\n"
                     )
                 },
                 "pi": {
@@ -456,7 +570,7 @@ impl McpServerState {
                         "mcpServers": {
                             "qioqio": {
                                 "command": "qioqio",
-                                "args": ["--home", home_str, "mcp", "serve"]
+                                "args": ["--home", home_str, "mcp", "serve", "--agent", "pi"]
                             }
                         }
                     }
@@ -468,7 +582,7 @@ impl McpServerState {
                         "mcpServers": {
                             "qioqio": {
                                 "command": "qioqio",
-                                "args": ["--home", home_str, "mcp", "serve"]
+                                "args": ["--home", home_str, "mcp", "serve", "--agent", "cursor"]
                             }
                         }
                     }
@@ -616,6 +730,29 @@ mod tests {
                 .contains("Step 1")
         );
 
+        // Default strict Ask policy: tools/call on non-discovery native op tool fails closed offline
+        let offline_ask = srv
+            .handle_post(
+                Some(&sid),
+                None,
+                None,
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": 40,
+                    "method": "tools/call",
+                    "params": { "name": "qioqio.runtime.status", "arguments": {} }
+                })),
+            )
+            .await;
+        let err_res = offline_ask.body.unwrap();
+        assert_eq!(err_res["result"]["isError"], true);
+        assert!(
+            err_res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("approval_required")
+        );
+
         // Disable skill -> next resources/read fails immediately
         let skill_id = caps.snapshot().skills[0].id.clone();
         caps.set_item_enabled("skill", &skill_id, false, 2_000)
@@ -632,7 +769,77 @@ mod tests {
                 .unwrap()
                 .contains("mcp_servers.qioqio")
         );
+        assert!(
+            snippets["snippets"]["codex"]["toml"]
+                .as_str()
+                .unwrap()
+                .contains("\"--agent\", \"codex\"")
+        );
+        assert!(
+            snippets["snippets"]["claudeCode"]["config"]["mcpServers"]["qioqio"]["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("claude-code"))
+        );
+
+        // Non-initialize without Mcp-Session-Id -> 400 BAD_REQUEST
+        let missing_sid = srv
+            .handle_post(
+                None,
+                None,
+                None,
+                Some(json!({"jsonrpc": "2.0", "id": 91, "method": "tools/list"})),
+            )
+            .await;
+        assert_eq!(missing_sid.status, StatusCode::BAD_REQUEST);
+
+        // Unknown / closed Mcp-Session-Id -> 404 NOT_FOUND
+        let unknown_sid = srv
+            .handle_post(
+                Some("qio-mcp-does-not-exist"),
+                None,
+                None,
+                Some(json!({"jsonrpc": "2.0", "id": 92, "method": "tools/list"})),
+            )
+            .await;
+        assert_eq!(unknown_sid.status, StatusCode::NOT_FOUND);
+
+        // Spoofing X-QioQio-Agent-Id on existing session -> 403 FORBIDDEN
+        let spoofed = srv
+            .handle_post(
+                Some(&sid),
+                Some("spoofed-agent"),
+                None,
+                Some(json!({"jsonrpc": "2.0", "id": 93, "method": "tools/list"})),
+            )
+            .await;
+        assert_eq!(spoofed.status, StatusCode::FORBIDDEN);
+
+        // Same bound agent header succeeds cleanly
+        let same_agent = srv
+            .handle_post(
+                Some(&sid),
+                Some("claude-agent"),
+                None,
+                Some(json!({"jsonrpc": "2.0", "id": 94, "method": "ping"})),
+            )
+            .await;
+        assert_eq!(same_agent.status, StatusCode::OK);
+
         assert!(srv.close_session(&sid));
+        assert!(!srv.has_session(&sid));
+
+        // Closed session is immediately rejected
+        let after_close = srv
+            .handle_post(
+                Some(&sid),
+                None,
+                None,
+                Some(json!({"jsonrpc": "2.0", "id": 95, "method": "ping"})),
+            )
+            .await;
+        assert_eq!(after_close.status, StatusCode::NOT_FOUND);
 
         let _ = fs::remove_dir_all(&tmp);
     }

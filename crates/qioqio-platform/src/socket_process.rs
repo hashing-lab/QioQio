@@ -484,6 +484,21 @@ impl MacosSocketProcessResolver {
         *guard = next;
         guard.lookup(client_port, listener_port)
     }
+
+    fn resolve_socket_owner_via_lsof(
+        &self,
+        client_port: u16,
+        listener_port: u16,
+    ) -> Option<(u32, String)> {
+        let mut guard = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.metrics.lsof_calls.fetch_add(1, Ordering::Relaxed);
+        probe_lsof_snapshot_into(&mut guard, client_port, listener_port, self.self_pid);
+        guard.captured_at = Some(Instant::now());
+        guard.lookup(client_port, listener_port)
+    }
 }
 
 fn start_time_matches(cached: Option<f64>, live_start_secs: u64) -> bool {
@@ -531,12 +546,28 @@ impl SocketProcessResolver for MacosSocketProcessResolver {
             guard.entries.remove(&cache_key);
         }
 
-        let (pid, comm_hint) = self.resolve_socket_owner(client_port, listener_port)?;
-        let Some(start_time_secs) = self.lookup_pid_start_time(pid) else {
-            if !comm_hint.is_empty() {
-                return Some(classify_process(&comm_hint, "", pid, None));
+        let (mut pid, mut comm_hint) = self.resolve_socket_owner(client_port, listener_port)?;
+        let start_time_secs = match self.lookup_pid_start_time(pid) {
+            Some(ts) => ts,
+            None => {
+                // 若 netstat 字段偏移/内核表陈旧返回了无效 PID，立即退回 lsof 二次核实，不直接丢弃。
+                if let Some((lsof_pid, lsof_comm)) =
+                    self.resolve_socket_owner_via_lsof(client_port, listener_port)
+                    && lsof_pid != pid
+                {
+                    pid = lsof_pid;
+                    comm_hint = lsof_comm;
+                }
+                match self.lookup_pid_start_time(pid) {
+                    Some(ts) => ts,
+                    None => {
+                        if !comm_hint.is_empty() {
+                            return Some(classify_process(&comm_hint, "", pid, None));
+                        }
+                        return None;
+                    }
+                }
             }
-            return None;
         };
 
         {
@@ -551,7 +582,28 @@ impl SocketProcessResolver for MacosSocketProcessResolver {
             }
         }
 
-        let process = self.read_process_details(pid, start_time_secs, &comm_hint)?;
+        let process = match self.read_process_details(pid, start_time_secs, &comm_hint) {
+            Some(p) => p,
+            None => {
+                let effective_start = (start_time_secs > 0).then_some(start_time_secs as f64);
+                if !comm_hint.is_empty() {
+                    classify_process(&comm_hint, "", pid, effective_start)
+                } else if pid == std::process::id() {
+                    let exe = std::env::current_exe()
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let comm = Path::new(&exe)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("qioqio")
+                        .to_string();
+                    classify_process(&comm, &exe, pid, effective_start)
+                } else {
+                    return None;
+                }
+            }
+        };
         let mut guard = self
             .cache
             .lock()
@@ -590,10 +642,10 @@ fn probe_netstat_snapshot(self_pid: u32) -> SocketSnapshot {
         return snapshot;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for ((remote_port, local_port), (pid, active)) in
+    for ((remote_port, local_port), (pid, comm_hint, active)) in
         parse_netstat_anv_tcp_entries(&stdout, self_pid)
     {
-        snapshot.insert_owner(remote_port, local_port, pid, String::new(), active);
+        snapshot.insert_owner(remote_port, local_port, pid, comm_hint, active);
     }
     snapshot
 }
@@ -609,26 +661,48 @@ fn probe_lsof_snapshot_into(
     } else {
         format!("-iTCP:{client_port}")
     };
-    let Ok(output) = Command::new(lsof_binary())
+    if let Ok(output) = Command::new(lsof_binary())
         .arg("-nP")
         .arg("-F")
         .arg("pcn")
-        .arg(port_filter)
+        .arg("-a")
+        .arg(&port_filter)
         .arg("-sTCP:ESTABLISHED")
         .output()
-    else {
-        return;
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    visit_lsof_pcn_entries(
-        &stdout,
-        0,
-        self_pid,
-        |remote_port, local_port, pid, comm| {
-            snapshot.insert_owner(remote_port, local_port, pid, comm.to_string(), true);
-            true
-        },
-    );
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        visit_lsof_pcn_entries(
+            &stdout,
+            0,
+            self_pid,
+            |remote_port, local_port, pid, comm| {
+                snapshot.insert_owner(remote_port, local_port, pid, comm.to_string(), true);
+                true
+            },
+        );
+    }
+
+    if snapshot.lookup(client_port, listener_port).is_none() && client_port != 0 {
+        let client_filter = format!("-iTCP:{client_port}");
+        if let Ok(output) = Command::new(lsof_binary())
+            .arg("-nP")
+            .arg("-F")
+            .arg("pcn")
+            .arg(client_filter)
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            visit_lsof_pcn_entries(
+                &stdout,
+                listener_port,
+                self_pid,
+                |remote_port, local_port, pid, comm| {
+                    snapshot.insert_owner(remote_port, local_port, pid, comm.to_string(), true);
+                    true
+                },
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -652,19 +726,50 @@ impl Default for NetstatColumns {
     }
 }
 
+fn is_netstat_header_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("Proto ") || trimmed.starts_with("Proto\t")
+}
+
+fn is_pid_header_col(col: &str) -> bool {
+    let lower = col.to_ascii_lowercase();
+    lower == "pid"
+        || lower.ends_with(":pid")
+        || lower.starts_with("pid:")
+        || lower.starts_with("pid/")
+        || lower == "process"
+}
+
+fn is_epid_header_col(col: &str) -> bool {
+    let lower = col.to_ascii_lowercase();
+    lower == "epid" || lower.ends_with(":epid") || lower.starts_with("epid:")
+}
+
 fn parse_netstat_header(line: &str) -> Option<NetstatColumns> {
-    if !line.contains("Proto") || !line.contains("pid") {
+    if !is_netstat_header_line(line) {
         return None;
     }
     let normalized = line
         .replace("Local Address", "Local_Address")
         .replace("Foreign Address", "Foreign_Address");
     let cols: Vec<&str> = normalized.split_whitespace().collect();
-    let local = cols.iter().position(|&c| c == "Local_Address")?;
-    let foreign = cols.iter().position(|&c| c == "Foreign_Address")?;
-    let state = cols.iter().position(|&c| c == "(state)")?;
-    let pid = cols.iter().position(|&c| c == "pid")?;
-    let epid = cols.iter().position(|&c| c == "epid");
+    let local = cols.iter().position(|&c| {
+        c.eq_ignore_ascii_case("Local_Address") || c.eq_ignore_ascii_case("Local")
+    })?;
+    let foreign = cols.iter().position(|&c| {
+        c.eq_ignore_ascii_case("Foreign_Address") || c.eq_ignore_ascii_case("Foreign")
+    })?;
+    let state = cols
+        .iter()
+        .position(|&c| c.eq_ignore_ascii_case("(state)") || c.eq_ignore_ascii_case("state"))?;
+    let pid = cols.iter().position(|&c| is_pid_header_col(c))?;
+    if pid <= state {
+        return None;
+    }
+    let epid = cols
+        .iter()
+        .position(|&c| is_epid_header_col(c))
+        .filter(|&idx| idx > state);
     Some(NetstatColumns {
         local,
         foreign,
@@ -672,6 +777,24 @@ fn parse_netstat_header(line: &str) -> Option<NetstatColumns> {
         pid,
         epid,
     })
+}
+
+fn is_known_tcp_state(state: &str) -> bool {
+    matches!(
+        state.to_ascii_uppercase().as_str(),
+        "ESTABLISHED"
+            | "SYN_SENT"
+            | "SYN_RCVD"
+            | "FIN_WAIT_1"
+            | "FIN_WAIT_2"
+            | "TIME_WAIT"
+            | "CLOSE_WAIT"
+            | "LAST_ACK"
+            | "CLOSING"
+            | "CLOSED"
+            | "LISTEN"
+            | "BOUND"
+    )
 }
 
 fn is_ignored_netstat_state(state: &str) -> bool {
@@ -688,19 +811,38 @@ fn is_primary_active_netstat_state(state: &str) -> bool {
     )
 }
 
-fn parse_netstat_anv_tcp_entries(output: &str, self_pid: u32) -> BTreeMap<(u16, u16), (u32, bool)> {
-    let mut cols = NetstatColumns::default();
-    let mut map: BTreeMap<(u16, u16), (u32, bool)> = BTreeMap::new();
+fn parse_netstat_pid_token(tok: &str) -> (u32, String) {
+    let trimmed = tok.trim();
+    if let Ok(pid) = trimmed.parse::<u32>() {
+        return (pid, String::new());
+    }
+    if let Some((prefix, suffix)) = trimmed.rsplit_once(':')
+        && let Ok(pid) = suffix.parse::<u32>()
+    {
+        return (pid, prefix.to_string());
+    }
+    (0, String::new())
+}
+
+fn parse_netstat_anv_tcp_entries(
+    output: &str,
+    self_pid: u32,
+) -> BTreeMap<(u16, u16), (u32, String, bool)> {
+    let mut cols: Option<NetstatColumns> = Some(NetstatColumns::default());
+    let mut map: BTreeMap<(u16, u16), (u32, String, bool)> = BTreeMap::new();
 
     for raw_line in output.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
-        if let Some(parsed_cols) = parse_netstat_header(line) {
-            cols = parsed_cols;
+        if is_netstat_header_line(line) {
+            cols = parse_netstat_header(line);
             continue;
         }
+        let Some(active_cols) = cols else {
+            continue;
+        };
         let toks: Vec<&str> = line.split_whitespace().collect();
         let Some(proto) = toks.first().copied() else {
             continue;
@@ -708,39 +850,55 @@ fn parse_netstat_anv_tcp_entries(output: &str, self_pid: u32) -> BTreeMap<(u16, 
         if !proto.starts_with("tcp") {
             continue;
         }
-        let max_idx = [cols.local, cols.foreign, cols.state, cols.pid]
-            .into_iter()
-            .max()
-            .unwrap_or(0);
+        let max_idx = [
+            active_cols.local,
+            active_cols.foreign,
+            active_cols.state,
+            active_cols.pid,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
         if toks.len() <= max_idx {
             continue;
         }
-        let state = toks[cols.state];
-        if is_ignored_netstat_state(state) {
+        let state = toks[active_cols.state];
+        if !is_known_tcp_state(state) || is_ignored_netstat_state(state) {
             continue;
         }
-        let Some(local_port) = extract_port(toks[cols.local]) else {
+        let Some(local_port) = extract_port(toks[active_cols.local]) else {
             continue;
         };
-        let Some(remote_port) = extract_port(toks[cols.foreign]) else {
+        let Some(remote_port) = extract_port(toks[active_cols.foreign]) else {
             continue;
         };
-        let pid_val = toks[cols.pid].parse::<u32>().unwrap_or(0);
-        let epid_val = cols
+        let (pid_val, pid_comm) = parse_netstat_pid_token(toks[active_cols.pid]);
+        let (epid_val, epid_comm) = active_cols
             .epid
             .and_then(|idx| toks.get(idx))
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(0);
-        let pid = if epid_val > 0 { epid_val } else { pid_val };
+            .map(|v| parse_netstat_pid_token(v))
+            .unwrap_or((0, String::new()));
+        let (pid, comm_hint) = if epid_val > 0 {
+            (
+                epid_val,
+                if epid_comm.is_empty() {
+                    pid_comm
+                } else {
+                    epid_comm
+                },
+            )
+        } else {
+            (pid_val, pid_comm)
+        };
         if pid == 0 || pid == self_pid {
             continue;
         }
 
         let active = is_primary_active_netstat_state(state);
-        match map.get(&(remote_port, local_port)).copied() {
-            Some((_, prev_active)) if prev_active && !active => {}
+        match map.get(&(remote_port, local_port)) {
+            Some((_, _, prev_active)) if *prev_active && !active => {}
             _ => {
-                map.insert((remote_port, local_port), (pid, active));
+                map.insert((remote_port, local_port), (pid, comm_hint, active));
             }
         }
     }
@@ -753,7 +911,7 @@ fn parse_netstat_anv_tcp_entries(output: &str, self_pid: u32) -> BTreeMap<(u16, 
 pub fn parse_netstat_anv_tcp(output: &str, self_pid: u32) -> BTreeMap<(u16, u16), u32> {
     parse_netstat_anv_tcp_entries(output, self_pid)
         .into_iter()
-        .map(|(k, (pid, _))| (k, pid))
+        .map(|(k, (pid, _, _))| (k, pid))
         .collect()
 }
 
@@ -867,7 +1025,7 @@ pub fn parse_lsof_pcn(
 }
 
 fn extract_port(endpoint: &str) -> Option<u16> {
-    let trimmed = endpoint.trim();
+    let trimmed = endpoint.split_whitespace().next().unwrap_or("").trim();
     if let Some((prefix, port_part)) = trimmed.rsplit_once(':')
         && !prefix.ends_with(':')
         && !port_part.contains('%')
@@ -1412,5 +1570,39 @@ n127.0.0.1:61003->127.0.0.1:9999
         assert_eq!(metrics.pid_cache_hits, 1);
         assert_eq!(metrics.netstat_calls, 1);
         assert!(metrics.sysinfo_calls >= 3);
+    }
+
+    #[test]
+    fn parse_netstat_anv_tcp_supports_process_pid_colon_and_rejects_unknown_header() {
+        // 模拟 macOS 新版本 `process:pid` 列头与 `name:pid` 字段
+        let process_pid_sample = "\
+Active Internet connections (including servers)
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)      rhiwat  shiwat  process:pid  epid
+tcp4       0      0  127.0.0.1.55101        127.0.0.1.18080        ESTABLISHED  131072  131072  claude:4321  0
+";
+        let parsed = parse_netstat_anv_tcp_entries(process_pid_sample, 100);
+        assert_eq!(
+            parsed.get(&(18080, 55101)),
+            Some(&(4321, "claude".to_string(), true))
+        );
+
+        // 若遇到无法识别 `pid` 列的表头，绝不可回退旧索引把 shiwat/rhiwat 当成 PID
+        let unrecognized_header = "\
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)      rxbytes  txbytes  rhiwat  shiwat  unknown_owner
+tcp4       0      0  127.0.0.1.55102        127.0.0.1.18080        ESTABLISHED  0        0        131072  131072  999999
+";
+        assert!(parse_netstat_anv_tcp(unrecognized_header, 100).is_empty());
+
+        // lsof n 行若附带状态后缀也能干净解析端口
+        let lsof_with_suffix = "\
+p200
+cnode
+n127.0.0.1:61005->127.0.0.1:18080 (ESTABLISHED)
+";
+        let lsof_table = parse_lsof_pcn_table(lsof_with_suffix, 18080, 100);
+        assert_eq!(
+            lsof_table.get(&(18080, 61005)),
+            Some(&(200, "node".to_string()))
+        );
     }
 }
