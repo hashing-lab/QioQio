@@ -24,6 +24,7 @@
 //! 无竞态。token 文件缺失/不可读时注入空 token——daemon 按 §4 只放行
 //! GET /api/health，UI 显示真实离线态（无假绿灯）。
 
+pub mod instance;
 pub mod tray_animator;
 
 use crate::tray_animator::{TrayAnimator, TrayMode};
@@ -967,6 +968,20 @@ pub fn emergency_restore_with(
                 errors: Vec::new(),
             });
         }
+        if before_payload.phase == "failed" {
+            return Ok(LocalEmergencyRestoreResult {
+                status: "already_clean".to_string(),
+                recovered: false,
+                external_change: false,
+                proxy_restored: true,
+                phase: Some(before_payload.phase),
+                reason: "already_rolled_back".to_string(),
+                detail: "先前接管失败并已完整回滚，系统代理无残留，无需重复恢复。".to_string(),
+                restored_services: Vec::new(),
+                conflicting_services: Vec::new(),
+                errors: Vec::new(),
+            });
+        }
         return Ok(LocalEmergencyRestoreResult {
             status: "already_clean".to_string(),
             recovered: false,
@@ -1420,6 +1435,27 @@ async fn restart_daemon() -> Result<DaemonRestartResult, String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     install_panic_hook();
+    let app_home = app_home_dir();
+    let mut primary_lock = match instance::AppInstanceLock::acquire(&app_home) {
+        Ok(instance::AcquireOutcome::Primary(lock)) => Some(lock),
+        Ok(instance::AcquireOutcome::AlreadyRunning { pid, activated }) => {
+            eprintln!(
+                "[host:singleton] QioQio is already running (pid={pid}, activated={activated}); exiting duplicate instance"
+            );
+            return;
+        }
+        Err(err) => {
+            eprintln!(
+                "[host:singleton] failed to acquire app lock under {}: {err}; continuing",
+                app_home.display()
+            );
+            None
+        }
+    };
+    #[cfg(unix)]
+    let activation_listener = primary_lock
+        .as_mut()
+        .and_then(instance::AppInstanceLock::take_activation_listener);
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             app_info,
@@ -1442,7 +1478,7 @@ pub fn run() {
             pick_agent_path,
             quit_app
         ])
-        .setup(|app| {
+        .setup(move |app| {
             app.handle().plugin(
                 tauri_plugin_log::Builder::default()
                     .clear_targets()
@@ -1581,6 +1617,31 @@ pub fn run() {
                 .map_err(std::io::Error::other)?;
             app.manage(animator);
             log::info!("[host:tray] initialized visible={tray_visible}");
+
+            if let Some(lock) = primary_lock.take() {
+                app.manage(lock);
+            }
+            #[cfg(unix)]
+            if let Some(listener) = activation_listener {
+                let app_handle = app.handle().clone();
+                std::thread::Builder::new()
+                    .name("qioqio-app-activate".to_string())
+                    .spawn(move || {
+                        for incoming in listener.incoming() {
+                            let Ok(stream) = incoming else {
+                                break;
+                            };
+                            if let Some(cmd) = instance::read_activation_command(stream) {
+                                log::info!("[host:singleton] received activation command={cmd}");
+                                let handle = app_handle.clone();
+                                let _ = app_handle.run_on_main_thread(move || {
+                                    let _ = show_main_window_internal(&handle, None);
+                                });
+                            }
+                        }
+                    })
+                    .ok();
+            }
 
             spawn_gui_automation_loop(app.handle().clone());
             Ok(())

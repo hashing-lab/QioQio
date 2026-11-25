@@ -1234,6 +1234,28 @@ async fn takeover_apply_failure_rolls_back_and_marks_journal_failed() {
     assert_eq!(body["phase"], "services_only");
     assert_eq!(body["systemProxy"]["state"], "disabled");
 
+    // 回滚完整后的 failed journal 不得死锁后续恢复与重试接管。
+    let restore_resp = http_request(
+        running.port(),
+        "POST",
+        "/api/proxy/restore",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(restore_resp.status, 200, "{}", restore_resp.body);
+
+    let retry_resp = http_request(
+        running.port(),
+        "POST",
+        "/api/takeover",
+        Some(running.token()),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(retry_resp.status, 200, "{}", retry_resp.body);
+    assert_eq!(retry_resp.json()["phase"], "active");
+
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }

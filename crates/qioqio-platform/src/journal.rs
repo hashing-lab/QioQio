@@ -195,10 +195,18 @@ pub struct JournalPayload {
 }
 
 impl JournalPayload {
-    /// 是否处于终态。
+    /// 是否处于终态（已恢复、已让出外部修改，或失败且已完整回滚无残留）。
     #[must_use]
     pub fn is_terminal(&self) -> bool {
-        TERMINAL_PHASES.contains(&self.phase.as_str())
+        TERMINAL_PHASES.contains(&self.phase.as_str()) || self.is_cleanly_rolled_back_failure()
+    }
+
+    /// 是否是「接管失败且已完整回滚无任何残留」的可安全开启新事务的失败态。
+    #[must_use]
+    pub fn is_cleanly_rolled_back_failure(&self) -> bool {
+        self.phase == "failed"
+            && self.applying_service.is_none()
+            && self.rollback.as_ref().is_some_and(|report| report.complete)
     }
 
     /// 是否存在「可能已写过系统」的痕迹（applying/applied 任一非空）。

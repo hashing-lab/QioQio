@@ -35,20 +35,46 @@ impl InstanceLock {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .read(true)
-            .open(path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(false).write(true).read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = file.metadata()?.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+        }
         file.try_lock_exclusive().map_err(|_| {
-            let holder = read_holder(path).unwrap_or(HolderInfo {
+            let mut holder = HolderInfo {
                 pid: 0,
                 start_time: 0.0,
-            });
-            // PID 复用防护：holder 必须 (pid, start_time) 双核对仍指向同一实例。
-            let same_instance = holder.pid != 0 && PsProcessInfo.matches_start_time(holder.pid, Some(holder.start_time));
-            if same_instance || (holder.start_time == 0.0 && holder.pid != 0 && PsProcessInfo.is_alive(holder.pid)) {
+            };
+            // 首个实例拿到 flock 到完成 write+sync 之间有极短窗口；短重试避免误读 pid=0。
+            for attempt in 0..5 {
+                if let Some(found) = read_holder(path) {
+                    holder = found;
+                    break;
+                }
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            // 只要 OS flock 明确被持有：同实例、pid 未知（极端并发窗口）均应返回 InstanceHeld；
+            // 仅当读出明确非零 PID 且该进程已不存活时才报 stale 异常。
+            let same_instance = holder.pid != 0
+                && PsProcessInfo.matches_start_time(holder.pid, Some(holder.start_time));
+            let pid_alive = holder.pid != 0 && PsProcessInfo.is_alive(holder.pid);
+            if holder.pid == 0 || same_instance || (holder.start_time == 0.0 && pid_alive) {
+                DaemonError::InstanceHeld { pid: holder.pid }
+            } else if pid_alive {
+                // start_time 存在微小偏差但进程仍活着且确实持有 OS flock，同样视为已运行。
                 DaemonError::InstanceHeld { pid: holder.pid }
             } else {
                 DaemonError::Other(format!(
@@ -60,6 +86,9 @@ impl InstanceLock {
         })?;
         let start_time = PsProcessInfo.start_time(std::process::id()).unwrap_or(0.0);
         let pid = std::process::id();
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         // 审计信息直接写进已锁定的同一文件句柄：原子 rename 会换 inode，
         // 让 flock 失去保护对象（锁文件绝不走 write_private_atomic）。
         {
@@ -67,7 +96,11 @@ impl InstanceLock {
             let mut locked = file;
             locked.set_len(0)?;
             locked.seek(SeekFrom::Start(0))?;
-            write!(locked, "pid {pid}\nstart_time {start_time:.3}\n")?;
+            if exe.is_empty() {
+                write!(locked, "pid {pid}\nstart_time {start_time:.3}\n")?;
+            } else {
+                write!(locked, "pid {pid}\nstart_time {start_time:.3}\nexe {exe}\n")?;
+            }
             locked.sync_all()?;
             Ok(Self {
                 file: locked,
@@ -134,6 +167,12 @@ mod tests {
     fn second_acquire_on_same_home_is_rejected() {
         let path = temp_lock("held");
         let _first = InstanceLock::acquire(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "daemon.lock must be 0600");
+        }
         let err = InstanceLock::acquire(&path).unwrap_err();
         match err {
             DaemonError::InstanceHeld { pid } => {

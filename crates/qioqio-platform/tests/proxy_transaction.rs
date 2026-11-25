@@ -1216,3 +1216,63 @@ fn transaction_matches_applied_semantics() {
     let active = rig.backend.read_active().unwrap();
     assert!(txn.matches_applied(&active));
 }
+
+#[test]
+fn failed_transaction_with_complete_rollback_can_reopen_without_deadlock() {
+    let rig = TestRig::new("failed-reopen");
+    rig.process.alive(std::process::id(), 900.0);
+    // 第一次尝试因 verify 失败而完整回滚（模拟系统生效代理被外部工具占住）。
+    {
+        let mut txn = rig.open_transaction();
+        txn.begin(rig.begin_plan()).unwrap();
+        txn.apply().unwrap();
+        rig.backend.disable_all();
+        rig.backend.set_active("HTTPEnable", serde_json::json!(1));
+        rig.backend
+            .set_active("HTTPProxy", serde_json::json!("127.0.0.1"));
+        rig.backend.set_active("HTTPPort", serde_json::json!(7890));
+        let err = txn.activate(None).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("effective http=127.0.0.1:7890"),
+            "detail={msg}"
+        );
+        assert_eq!(txn.phase(), Phase::Failed);
+    }
+
+    let failed_payload = rig.journal().load(rig.clock.now()).unwrap().unwrap();
+    assert!(failed_payload.is_cleanly_rolled_back_failure());
+    assert!(failed_payload.is_terminal());
+
+    // 即使同一活进程仍作为上次失败的 owner，也不应死锁报 ActiveTransactionOwned。
+    let mut next_txn =
+        SystemProxyTransaction::open(rig.journal_path(), rig.backend.clone(), rig.ctx()).unwrap();
+    next_txn.begin(rig.begin_plan()).unwrap();
+    assert_eq!(next_txn.payload().generation, 2);
+    next_txn.apply().unwrap();
+    next_txn.activate(None).unwrap();
+    assert_eq!(next_txn.phase(), Phase::Active);
+}
+
+#[test]
+fn failed_transaction_with_incomplete_rollback_still_blocks_open() {
+    let rig = TestRig::new("failed-incomplete");
+    rig.process.alive(std::process::id(), 900.0);
+    rig.backend.fail_verb_on_nth("-setwebproxy", 2);
+    rig.backend.fail_verb_on_nth("-setsecurewebproxystate", 3);
+    {
+        let mut txn = rig.open_transaction();
+        txn.begin(rig.begin_plan()).unwrap();
+        assert!(txn.apply().is_err());
+    }
+    let payload = rig.journal().load(rig.clock.now()).unwrap().unwrap();
+    assert_eq!(payload.phase, "failed");
+    assert!(!payload.is_cleanly_rolled_back_failure());
+    assert!(!payload.is_terminal());
+
+    let reopen = SystemProxyTransaction::open(rig.journal_path(), rig.backend.clone(), rig.ctx());
+    assert!(matches!(
+        reopen.unwrap_err(),
+        qioqio_platform::PlatformError::ActiveTransactionOwned(_)
+    ));
+}

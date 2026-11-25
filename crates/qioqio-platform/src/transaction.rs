@@ -511,9 +511,11 @@ impl SystemProxyTransaction {
         // verify/probe 失败视同 apply 失败：回滚并 phase=failed。
         let mut detail = String::new();
         if !verify.ok {
+            let eff_http = format_effective_scheme(&verify.active, "HTTP");
+            let eff_https = format_effective_scheme(&verify.active, "HTTPS");
             detail.push_str(&format!(
-                "verify http={} https={} socks={:?}",
-                verify.http, verify.https, verify.socks
+                "verify http={} https={} socks={:?} (effective http={} https={})",
+                verify.http, verify.https, verify.socks, eff_http, eff_https
             ));
         }
         if let Some(Err(probe_error)) = probe_result {
@@ -827,6 +829,19 @@ pub fn restore_payload(
         })?;
     }
     Ok(outcome)
+}
+
+fn format_effective_scheme(active: &JsonMap, prefix: &str) -> String {
+    if !boolish(active.get(&format!("{prefix}Enable"))) {
+        return "off".to_string();
+    }
+    let host = string_of(active.get(&format!("{prefix}Proxy")));
+    let port = int_of(active.get(&format!("{prefix}Port")), 0);
+    if host.is_empty() && port <= 0 {
+        "on".to_string()
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 /// 指向性判定的小助手（只依赖 expected 端口）。
