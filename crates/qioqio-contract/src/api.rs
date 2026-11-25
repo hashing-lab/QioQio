@@ -3845,7 +3845,7 @@ pub struct ObservedSiteCandidate {
     pub canonical_host: String,
     pub name: String,
     pub site_url: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub site_domains: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub favicon_url: Option<String>,
@@ -3854,7 +3854,7 @@ pub struct ObservedSiteCandidate {
     pub protocol_capability: WebProtocolCapability,
     pub requests: u64,
     pub last_seen_at: f64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub browsers: Vec<String>,
     pub already_registered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4932,6 +4932,32 @@ mod tests {
             serde_json::from_value::<RequestTimelineEvent>(serde_json::to_value(&ev).unwrap())
                 .unwrap(),
             ev
+        );
+    }
+
+    #[test]
+    fn observed_site_candidate_serializes_empty_arrays_explicitly() {
+        let candidate = ObservedSiteCandidate {
+            host: "open.bigmodel.cn".into(),
+            canonical_host: "open.bigmodel.cn".into(),
+            name: "open.bigmodel.cn".into(),
+            site_url: "https://open.bigmodel.cn".into(),
+            site_domains: Vec::new(),
+            favicon_url: None,
+            site_adapter_id: None,
+            protocol_capability: WebProtocolCapability::ObservedTrafficOnly,
+            requests: 1,
+            last_seen_at: 1000.0,
+            browsers: Vec::new(),
+            already_registered: false,
+            existing_agent_id: None,
+        };
+        let value = serde_json::to_value(&candidate).unwrap();
+        assert_eq!(value.get("browsers"), Some(&serde_json::json!([])));
+        assert_eq!(value.get("siteDomains"), Some(&serde_json::json!([])));
+        assert_eq!(
+            serde_json::from_value::<ObservedSiteCandidate>(value).unwrap(),
+            candidate
         );
     }
 }

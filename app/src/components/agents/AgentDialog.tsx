@@ -106,7 +106,7 @@ const FALLBACK_TEMPLATES: AgentTemplateRecord[] = [
 ];
 
 function webCapBadge(cap?: WebProtocolCapability): string {
-  if (cap === "site_adapter_enhanced") return "协议适配";
+  if (cap === "site_adapter_enhanced") return "协议适配（非 PoW 路径）";
   if (cap === "observed_traffic_only") return "流量观测";
   return "仅注册";
 }
@@ -158,7 +158,13 @@ export function AddAgentDialog() {
         .observedSites()
         .then((res) => {
           if (alive && Array.isArray(res.sites)) {
-            setObservedSites(res.sites);
+            setObservedSites(
+              res.sites.map((site) => ({
+                ...site,
+                siteDomains: Array.isArray(site.siteDomains) ? site.siteDomains : [],
+                browsers: Array.isArray(site.browsers) ? site.browsers : [],
+              })),
+            );
           }
         })
         .catch(() => undefined);
@@ -344,7 +350,7 @@ export function AddAgentDialog() {
                         setTemplateId(undefined);
                         setName(site.name);
                         setSiteUrl(site.siteUrl);
-                        setSiteDomains(site.siteDomains);
+                        setSiteDomains(site.siteDomains ?? []);
                         setFaviconUrl(site.faviconUrl);
                         setSiteAdapterId(site.siteAdapterId);
                         setProtocolCapability(site.protocolCapability);
@@ -353,7 +359,8 @@ export function AddAgentDialog() {
                     >
                       <span>{site.name}</span>
                       <span className="ml-1 text-[10px] opacity-70">
-                        {site.requests} 次{site.browsers.length ? ` · ${site.browsers.join("/")}` : ""}
+                        {site.requests} 次
+                        {(site.browsers ?? []).length ? ` · ${(site.browsers ?? []).join("/")}` : ""}
                         {site.alreadyRegistered ? " · 已添加" : ""}
                       </span>
                     </Button>

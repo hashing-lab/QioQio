@@ -91,7 +91,14 @@ export function Agents() {
     if (offline) return;
     try {
       const res = await api.observedSites();
-      setObservedSites(Array.isArray(res.sites) ? res.sites : []);
+      const sites = Array.isArray(res.sites)
+        ? res.sites.map((site) => ({
+            ...site,
+            siteDomains: Array.isArray(site.siteDomains) ? site.siteDomains : [],
+            browsers: Array.isArray(site.browsers) ? site.browsers : [],
+          }))
+        : [];
+      setObservedSites(sites);
     } catch {
       /* daemon 暂未开启或不支持时不注入模拟数据 */
     }
@@ -197,7 +204,7 @@ export function Agents() {
       kind: "web",
       path: site.siteUrl,
       siteUrl: site.siteUrl,
-      siteDomains: site.siteDomains,
+      siteDomains: site.siteDomains ?? [],
       faviconUrl: site.faviconUrl,
       siteAdapterId: site.siteAdapterId,
       protocolCapability: site.protocolCapability,
@@ -521,7 +528,9 @@ export function Agents() {
                         </div>
                         <div className="truncate font-mono text-[11px] text-fg-3">
                           {site.canonicalHost}
-                          {site.browsers.length > 0 ? ` · ${site.browsers.join("、")}` : ""}
+                          {(site.browsers ?? []).length > 0
+                            ? ` · ${(site.browsers ?? []).join("、")}`
+                            : ""}
                         </div>
                       </div>
                       <div className="text-right text-[11.5px] text-fg-2">

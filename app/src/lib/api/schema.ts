@@ -134,13 +134,13 @@ export type ObservedSiteCandidate = {
   canonicalHost: string;
   name: string;
   siteUrl: string;
-  siteDomains: string[];
+  siteDomains?: string[];
   faviconUrl?: string;
   siteAdapterId?: string;
   protocolCapability: WebProtocolCapability;
   requests: number;
   lastSeenAt: number;
-  browsers: string[];
+  browsers?: string[];
   alreadyRegistered: boolean;
   existingAgentId?: string;
 };

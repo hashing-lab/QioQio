@@ -53,7 +53,29 @@ export type HostAppInfo = {
   controlPort: number;
   hasToken: boolean;
   appHomeDir: string;
+  logFilePath?: string;
 };
+
+export type FrontendLogLevel = "debug" | "info" | "warn" | "error";
+
+export function logFrontendEventToHost(
+  level: FrontendLogLevel,
+  category: string,
+  message: string,
+  detail?: string,
+): void {
+  if (!hasTauriRuntime()) return;
+  void import("@tauri-apps/api/core")
+    .then(({ invoke }) =>
+      invoke("log_frontend_event", {
+        level,
+        category,
+        message,
+        detail: detail ?? null,
+      }),
+    )
+    .catch(() => undefined);
+}
 
 export function hasTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;

@@ -36,9 +36,10 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 
 /// 与 daemon `settings.json` 的 `closeBehavior` 对齐（hide|quit）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
@@ -329,6 +330,116 @@ pub fn compute_popover_position(
     (x.round(), y.round())
 }
 
+pub const DEFAULT_LOG_FILE_NAME: &str = "qioqio-app";
+const MAX_FRONTEND_LOG_CHARS: usize = 4096;
+static PANIC_HOOK_INIT: Once = Once::new();
+
+pub fn log_file_path_in_dir(dir: &Path) -> PathBuf {
+    dir.join(format!("{DEFAULT_LOG_FILE_NAME}.log"))
+}
+
+fn resolved_log_file_path(app: &tauri::AppHandle) -> String {
+    if let Ok(dir) = app.path().app_log_dir() {
+        return log_file_path_in_dir(&dir).display().to_string();
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let fallback = PathBuf::from(home)
+            .join("Library")
+            .join("Logs")
+            .join("com.qioqio.desktop");
+        return log_file_path_in_dir(&fallback).display().to_string();
+    }
+    format!("{DEFAULT_LOG_FILE_NAME}.log")
+}
+
+fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
+    if let Some((idx, _)) = s.char_indices().nth(max_chars) {
+        let mut out = s[..idx].to_string();
+        out.push_str("...[truncated]");
+        return out;
+    }
+    s.to_string()
+}
+
+fn redact_token_prefix(input: &str, prefix: &str, replacement: &str) -> String {
+    let lower_prefix = prefix.to_ascii_lowercase();
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while cursor < input.len() {
+        let Some(rel_idx) = lower[cursor..].find(&lower_prefix) else {
+            out.push_str(&input[cursor..]);
+            break;
+        };
+        let match_start = cursor + rel_idx;
+        out.push_str(&input[cursor..match_start]);
+        let after_prefix = match_start + prefix.len();
+        let mut token_end = after_prefix;
+        for (off, ch) in input[after_prefix..].char_indices() {
+            if ch.is_whitespace()
+                || matches!(ch, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>')
+            {
+                token_end = after_prefix + off;
+                break;
+            }
+            token_end = after_prefix + off + ch.len_utf8();
+        }
+        out.push_str(replacement);
+        cursor = token_end;
+    }
+    out
+}
+
+pub fn redact_log_text_with_token(input: &str, active_token: Option<&str>) -> String {
+    let mut s = input.to_string();
+    if let Some(tok) = active_token.map(str::trim).filter(|t| !t.is_empty()) {
+        s = s.replace(tok, "[REDACTED_TOKEN]");
+    }
+    s = redact_token_prefix(&s, "Bearer ", "Bearer [REDACTED]");
+    s = redact_token_prefix(&s, "sk-", "sk-[REDACTED]");
+    truncate_utf8_chars(&s, MAX_FRONTEND_LOG_CHARS)
+}
+
+pub fn redact_log_text(input: &str) -> String {
+    let token = read_control_token();
+    redact_log_text_with_token(input, token.as_deref())
+}
+
+fn sanitize_log_category(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        "app".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn install_panic_hook() {
+    PANIC_HOOK_INIT.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".to_string());
+            let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            log::error!("[host:panic] at {loc}: {}", redact_log_text(&msg));
+            prev(info);
+        }));
+    });
+}
+
 /// 展示用的应用信息：暴露构建 SHA、API 代次与运行态桥接信息。
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -344,6 +455,7 @@ pub struct AppInfo {
     pub app_home_dir: String,
     pub log_level: String,
     pub capture_loopback: bool,
+    pub log_file_path: String,
 }
 
 #[derive(Serialize)]
@@ -356,7 +468,7 @@ pub struct BridgeStatePayload {
 }
 
 #[tauri::command]
-fn app_info() -> AppInfo {
+fn app_info(app: tauri::AppHandle) -> AppInfo {
     let config = qioqio_core::AppConfig::default();
     AppInfo {
         name: qioqio_core::APP_NAME.to_string(),
@@ -370,6 +482,28 @@ fn app_info() -> AppInfo {
         app_home_dir: app_home_dir().display().to_string(),
         log_level: config.log_level.to_string(),
         capture_loopback: config.capture_loopback,
+        log_file_path: resolved_log_file_path(&app),
+    }
+}
+
+#[tauri::command]
+fn log_frontend_event(level: String, category: String, message: String, detail: Option<String>) {
+    let cat = sanitize_log_category(&category);
+    let msg = redact_log_text(message.trim());
+    let det = detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(redact_log_text);
+    let line = match det {
+        Some(d) => format!("[webview:{cat}] {msg} | {d}"),
+        None => format!("[webview:{cat}] {msg}"),
+    };
+    match level.trim().to_ascii_lowercase().as_str() {
+        "error" => log::error!("{line}"),
+        "warn" | "warning" => log::warn!("{line}"),
+        "debug" | "trace" => log::debug!("{line}"),
+        _ => log::info!("{line}"),
     }
 }
 
@@ -1285,10 +1419,12 @@ async fn restart_daemon() -> Result<DaemonRestartResult, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_panic_hook();
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             app_info,
             refresh_bridge,
+            log_frontend_event,
             e2e_report,
             close_behavior,
             hide_main_window,
@@ -1307,13 +1443,36 @@ pub fn run() {
             quit_app
         ])
         .setup(|app| {
-            if cfg!(debug_assertions) {
-                app.handle().plugin(
-                    tauri_plugin_log::Builder::default()
-                        .level(log::LevelFilter::Info)
-                        .build(),
-                )?;
-            }
+            app.handle().plugin(
+                tauri_plugin_log::Builder::default()
+                    .clear_targets()
+                    .targets([
+                        Target::new(TargetKind::LogDir {
+                            file_name: Some(DEFAULT_LOG_FILE_NAME.into()),
+                        }),
+                        Target::new(TargetKind::Stdout),
+                    ])
+                    .level(log::LevelFilter::Info)
+                    .max_file_size(2 * 1024 * 1024)
+                    .rotation_strategy(RotationStrategy::KeepSome(5))
+                    .timezone_strategy(TimezoneStrategy::UseLocal)
+                    .build(),
+            )?;
+
+            let control_port = resolve_control_port();
+            let has_token = read_control_token().is_some();
+            let log_path = resolved_log_file_path(app.handle());
+            log::info!(
+                "[host:startup] version={} buildId={} gitSha={} apiRev={} controlPort={} hasToken={} logPath={}",
+                qioqio_core::VERSION,
+                qioqio_core::build_id(),
+                qioqio_core::GIT_SHA,
+                qioqio_core::DAEMON_API_REVISION,
+                control_port,
+                has_token,
+                log_path,
+            );
+
             // 主窗口在 Rust 侧创建（tauri.conf.json 的 windows 为空数组），
             // 以便携带 initialization_script 注入认证桥（KNOWN-LIMITATIONS #26）。
             let script = bridge_init_script();
@@ -1337,6 +1496,7 @@ pub fn run() {
                     MACOS_TRAFFIC_LIGHT_Y,
                 ));
             main_builder.build()?;
+            log::info!("[host:window] main webview created");
 
             // 预创建 macOS 原生菜单栏常驻 Popover 窗口（隐藏，点击托盘图标定位显示）。
             let popover_builder = tauri::WebviewWindowBuilder::new(
@@ -1355,6 +1515,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             let popover_builder = popover_builder.transparent(true).shadow(false);
             popover_builder.build()?;
+            log::info!("[host:window] menubar popover webview created");
 
             let tray_menu = tauri::menu::MenuBuilder::new(app)
                 .text("open", "打开 QioQio")
@@ -1391,6 +1552,7 @@ pub fn run() {
                         });
                     }
                     "quit" => {
+                        log::info!("[host:lifecycle] quit requested from tray menu");
                         app.exit(0);
                     }
                     _ => {}
@@ -1418,6 +1580,7 @@ pub fn run() {
             let animator = TrayAnimator::start(app.handle().clone(), TRAY_ID, tray_visible)
                 .map_err(std::io::Error::other)?;
             app.manage(animator);
+            log::info!("[host:tray] initialized visible={tray_visible}");
 
             spawn_gui_automation_loop(app.handle().clone());
             Ok(())
@@ -1432,7 +1595,9 @@ pub fn run() {
                 event: WindowEvent::CloseRequested { api, .. },
                 ..
             } if label == MAIN_WINDOW_LABEL => {
-                if load_close_behavior() == CloseBehavior::Hide {
+                let behavior = load_close_behavior();
+                log::info!("[host:window] main close requested behavior={behavior:?}");
+                if behavior == CloseBehavior::Hide {
                     api.prevent_close();
                     if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) {
                         let _ = window.hide();
@@ -1802,5 +1967,25 @@ mod tests {
     fn launchd_domain_target_formats_gui_service() {
         assert_eq!(launchd_domain_target("501"), "gui/501/com.qioqio.daemon");
         assert_eq!(launchd_domain_target(" 502\n"), "gui/502/com.qioqio.daemon");
+    }
+
+    #[test]
+    fn redact_log_text_strips_secrets_and_truncates_utf8_safely() {
+        let raw = "Authorization: Bearer secret-tok-12345 api=sk-abcdef123456 raw=my-cap-token";
+        let redacted = redact_log_text_with_token(raw, Some("my-cap-token"));
+        assert!(!redacted.contains("secret-tok-12345"));
+        assert!(!redacted.contains("sk-abcdef123456"));
+        assert!(!redacted.contains("my-cap-token"));
+        assert!(redacted.contains("Bearer [REDACTED]"));
+        assert!(redacted.contains("sk-[REDACTED]"));
+        assert!(redacted.contains("[REDACTED_TOKEN]"));
+
+        let long_cn = "中".repeat(MAX_FRONTEND_LOG_CHARS + 32);
+        let truncated = truncate_utf8_chars(&long_cn, MAX_FRONTEND_LOG_CHARS);
+        assert!(truncated.ends_with("...[truncated]"));
+        assert_eq!(
+            log_file_path_in_dir(Path::new("/tmp/logs")),
+            PathBuf::from("/tmp/logs/qioqio-app.log")
+        );
     }
 }

@@ -5,6 +5,7 @@ import { TooltipProvider } from "@/components/ui/controls";
 import { windowRef } from "@/components/ui/window-ref";
 import { ClosedView } from "@/components/shell/ClosedView";
 import { Sidebar, SidebarToggleButton, NAV } from "@/components/shell/Sidebar";
+import { AppErrorBoundary } from "@/components/shell/AppErrorBoundary";
 import { Toolbar } from "@/components/shell/Toolbar";
 import { IncidentBanner } from "@/components/shell/IncidentBanner";
 import { Toasts } from "@/components/shell/Toasts";
@@ -26,6 +27,7 @@ import { DesignNotes } from "@/pages/DesignNotes";
 import { cn } from "@/lib/cn";
 import { DEMO_MODE } from "@/lib/demo/demoMode";
 import { setTrayVisibleFromHost } from "@/lib/api/bridge";
+import { logAppInfo, logAppWarn } from "@/lib/diagnostics/appLogger";
 import type { Page } from "@/data/types";
 import {
   buildAppHash,
@@ -277,6 +279,16 @@ function AppWindow({ dark }: { dark: boolean }) {
   const effectivePage: Page = page === "notes" && !DEMO_MODE ? "home" : page;
   const PageComp = PAGES[effectivePage];
   React.useEffect(() => setSidebarOverlay(false), [page, layout.sidebar]);
+  React.useEffect(() => {
+    logAppInfo("nav.page", `active page=${effectivePage}`, { hash: location.hash });
+  }, [effectivePage]);
+  React.useEffect(() => {
+    if (connection === "offline" || connection === "reconnecting") {
+      logAppWarn("runtime.connection", `connection state=${connection}`);
+    } else if (connection === "open") {
+      logAppInfo("runtime.connection", "connection state=open");
+    }
+  }, [connection]);
 
   const isOverlayMode = layout.sidebar === "hidden";
   const dockedSidebarOpen = !isOverlayMode && !sidebarCollapsed;
@@ -359,7 +371,13 @@ function AppWindow({ dark }: { dark: boolean }) {
             )}
             <IncidentBanner />
             <main key={effectivePage} className="qio-anim-view min-h-0 flex-1">
-              <PageComp />
+              <AppErrorBoundary
+                key={effectivePage}
+                scope={`page:${effectivePage}`}
+                onRecoverHome={() => useQio.getState().setPage("home")}
+              >
+                <PageComp />
+              </AppErrorBoundary>
             </main>
           </div>
           <RequestDrawer />
