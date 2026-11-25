@@ -158,8 +158,9 @@ export async function setTrayVisibleFromHost(visible: boolean): Promise<void> {
 export type TrayMode = "active" | "sleeping" | "alert" | "connecting";
 
 export function isMenubarWindow(): boolean {
-  if (typeof window === "undefined") return false;
-  return new URLSearchParams(window.location.search).get("window") === "menubar";
+  const search = typeof window !== "undefined" ? window.location?.search : undefined;
+  if (!search) return false;
+  return new URLSearchParams(search).get("window") === "menubar";
 }
 
 export async function updateTrayTooltipFromHost(tooltip: string): Promise<void> {

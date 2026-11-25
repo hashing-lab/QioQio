@@ -471,8 +471,7 @@ export function NativeMenuBarApp() {
                         disabled={checks.running}
                         onClick={() => {
                           runChecks();
-                          useQio.getState().setNetworkTab("diagnostics");
-                          void showMainWindowFromHost("diagnostics");
+                          void showMainWindowFromHost("diagnostics/diagnostics");
                         }}
                         className="inline-flex min-h-[26px] py-0.5 cursor-pointer items-center gap-1 rounded-md bg-white/85 px-2 text-[11px] font-medium text-zinc-800 transition-colors hover:bg-white disabled:opacity-50 dark:bg-white/[0.08] dark:text-zinc-100 dark:hover:bg-white/[0.14]"
                       >
@@ -506,8 +505,7 @@ export function NativeMenuBarApp() {
             <button
               type="button"
               onClick={() => {
-                useQio.getState().setCapabilitiesTab("activity");
-                void showMainWindowFromHost("capabilities");
+                void showMainWindowFromHost("capabilities/activity");
               }}
               className="mx-1 mb-1.5 flex w-[calc(100%-8px)] cursor-pointer items-center justify-between rounded-lg bg-amber-500/12 px-2.5 py-1.5 text-left text-[11.5px] font-medium text-amber-900 transition-colors hover:bg-amber-500/18 dark:text-amber-200"
             >

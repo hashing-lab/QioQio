@@ -27,6 +27,14 @@ describe("hashRouting", () => {
   });
 
   test("parses deep subtabs and falls back on unknown subtabs", () => {
+    expect(parseAppHash("#diagnostics/diagnostics")).toEqual({
+      page: "diagnostics",
+      subTab: "diagnostics",
+    });
+    expect(parseAppHash("#capabilities/activity")).toEqual({
+      page: "capabilities",
+      subTab: "activity",
+    });
     expect(parseAppHash("#/capabilities/conflicts")).toEqual({
       page: "capabilities",
       subTab: "conflicts",

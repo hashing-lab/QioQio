@@ -74,7 +74,8 @@ import {
   type AppBuildInfo,
   type DaemonCompatibilityReport,
 } from "@/core/versionCompat";
-import { controlOrigin } from "@/lib/api/bridge";
+import { controlOrigin, isMenubarWindow } from "@/lib/api/bridge";
+import { createWindowScopedStorage } from "@/core/windowStorage";
 import {
   refreshIngress,
   refreshRequests,
@@ -673,29 +674,7 @@ function initialData(): Data {
   };
 }
 
-const safeStorage: StateStorage = {
-  getItem: (k) => {
-    try {
-      return localStorage.getItem(k);
-    } catch {
-      return null;
-    }
-  },
-  setItem: (k, v) => {
-    try {
-      if (localStorage.getItem(k) !== v) localStorage.setItem(k, v);
-    } catch {
-      /* storage unavailable (file:// in some browsers) */
-    }
-  },
-  removeItem: (k) => {
-    try {
-      localStorage.removeItem(k);
-    } catch {
-      /* ignore */
-    }
-  },
-};
+const safeStorage: StateStorage = createWindowScopedStorage(isMenubarWindow);
 
 /**
  * 原型权威持久化 key（rules/settings/models/endpoints/bypass/agentPrefs）已废弃：

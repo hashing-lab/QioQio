@@ -141,15 +141,6 @@ export default function App() {
     return () => clearInterval(t);
   }, []);
 
-  // Keep multiple open copies of the prototype in sync (UI 暂态跨窗口同步；业务状态已在 daemon)。
-  React.useEffect(() => {
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === useQio.persist.getOptions().name) void useQio.persist.rehydrate();
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, []);
-
   // First launch: show onboarding once persisted state is known.
   React.useEffect(() => {
     const open = () => !useQio.getState().onboarded && useQio.getState().setOnboarding(true);
