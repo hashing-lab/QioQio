@@ -1817,6 +1817,39 @@ export type PlatformNetworkCapability = {
   notes: string;
 };
 
+export type LocalProviderSourceCategory = "local_service" | "cc-switch" | "agent" | "magpie";
+
+export type LocalProviderCandidate = {
+  id: string;
+  source: LocalProviderSourceCategory;
+  sourceLabel: string;
+  configPath: string;
+  name: string;
+  baseUrl: string;
+  protocol: "openai-compat" | "openai-chat" | "openai-responses" | "anthropic" | "gemini";
+  local: boolean;
+  hasKey: boolean;
+  apiKeyMasked: string;
+  models: string[];
+  alreadyConfigured: boolean;
+  matchedProviderId?: string;
+};
+
+export type LocalProviderScanResult = {
+  scanId: string;
+  scannedAt: string;
+  items: LocalProviderCandidate[];
+};
+
+export type LocalProviderImportResult = {
+  imported: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+  providerIds: string[];
+  errors: string[];
+};
+
 export type NetworkCompatibilitySnapshot = {
   contractVersion: number;
   watchdog: WatchdogStatusSnapshot;

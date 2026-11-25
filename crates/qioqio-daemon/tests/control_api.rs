@@ -7154,3 +7154,99 @@ async fn custom_protocols_import_syncs_endpoints_and_deletes_cleanly() {
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }
+
+#[tokio::test]
+async fn local_provider_scan_and_import_masks_secrets_and_stores_keys_in_keychain() {
+    let home = temp_home("local-provider-scan");
+    let fake_scan_home = home.join("scan-home");
+    std::fs::create_dir_all(fake_scan_home.join(".claude")).unwrap();
+    std::fs::create_dir_all(fake_scan_home.join(".config/opencode")).unwrap();
+    std::fs::write(
+        fake_scan_home.join(".claude/settings.json"),
+        r#"{"env":{"ANTHROPIC_BASE_URL":"https://claude-relay.local.test","ANTHROPIC_AUTH_TOKEN":"sk-ant-scan-secret-9988","ANTHROPIC_MODEL":"claude-sonnet-4-6"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fake_scan_home.join(".config/opencode/opencode.json"),
+        r#"{"provider":{"zp":{"name":"Zhipu GLM","npm":"@ai-sdk/openai-compatible","options":{"baseURL":"https://zhipu.local.test/v1","apiKey":"sk-zp-scan-secret-7766"},"models":{"glm-4.6":{}}}}}"#,
+    )
+    .unwrap();
+
+    let mut options = support::test_options(&home);
+    options.scan_home_override = Some(fake_scan_home);
+    let running = boot_with(home.clone(), options).await;
+
+    let scan_res = http_request(
+        running.port(),
+        "POST",
+        "/api/providers/scan-local",
+        Some(running.token()),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(scan_res.status, 200, "{}", scan_res.body);
+    assert!(!scan_res.body.contains("sk-ant-scan-secret-9988"));
+    assert!(!scan_res.body.contains("sk-zp-scan-secret-7766"));
+
+    let scan_json = scan_res.json();
+    let scan_id = scan_json["scanId"].as_str().unwrap().to_string();
+    let items = scan_json["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{}", scan_res.body);
+    let item_ids: Vec<String> = items
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect();
+
+    let import_res = http_request(
+        running.port(),
+        "POST",
+        "/api/providers/scan-local/import",
+        Some(running.token()),
+        Some(
+            &serde_json::json!({
+                "scanId": scan_id,
+                "itemIds": item_ids,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(import_res.status, 200, "{}", import_res.body);
+    assert_eq!(import_res.json()["imported"], 2);
+    assert_eq!(import_res.json()["failed"], 0);
+
+    let providers_res = http_request(
+        running.port(),
+        "GET",
+        "/api/providers",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(providers_res.status, 200);
+    let providers = providers_res.json()["providers"].as_array().unwrap().clone();
+    assert!(providers.iter().any(|p| {
+        p["baseUrl"] == "https://claude-relay.local.test" && p["keyStored"] == true
+    }));
+    assert!(
+        providers
+            .iter()
+            .any(|p| p["baseUrl"] == "https://zhipu.local.test/v1" && p["keyStored"] == true)
+    );
+
+    let models_res = http_request(
+        running.port(),
+        "GET",
+        "/api/models/catalog",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(models_res.status, 200);
+    let models = models_res.json()["models"].as_array().unwrap().clone();
+    assert!(models.iter().any(|m| m["id"] == "claude-sonnet-4-6"));
+    assert!(models.iter().any(|m| m["id"] == "glm-4.6"));
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}

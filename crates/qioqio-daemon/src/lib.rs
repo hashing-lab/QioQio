@@ -41,6 +41,7 @@ pub mod media_strip;
 pub mod models;
 pub mod paths;
 pub mod plugins;
+pub mod provider_discovery;
 pub mod providers;
 pub mod proxy;
 pub mod requests;

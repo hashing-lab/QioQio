@@ -1,5 +1,6 @@
 import * as React from "react";
 import {
+  Check,
   CheckCircle2,
   Cpu,
   ExternalLink,
@@ -7,6 +8,7 @@ import {
   MoreHorizontal,
   Pencil,
   Plus,
+  Radar,
   RefreshCw,
   Server,
   Trash2,
@@ -15,6 +17,10 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
+import type {
+  LocalProviderCandidate,
+  LocalProviderSourceCategory,
+} from "@/lib/api/schema";
 import type {
   DeviceAuthStartResponse,
   Model,
@@ -132,6 +138,7 @@ function ProvidersTab({ onViewModels }: { onViewModels: (providerId: string) => 
   >("all");
   const [adding, setAdding] = React.useState(false);
   const [importing, setImporting] = React.useState(false);
+  const [scanning, setScanning] = React.useState(false);
 
   React.useEffect(() => {
     if (!s.focusProviderId) return;
@@ -185,8 +192,11 @@ function ProvidersTab({ onViewModels }: { onViewModels: (providerId: string) => 
           />
         </div>
         <div className="flex items-center gap-2">
+          <Button size="sm" onClick={() => setScanning(true)}>
+            <Radar className="size-3" /> 自动探测
+          </Button>
           <Button size="sm" onClick={() => setImporting(true)}>
-            <Upload className="size-3" /> 导入 JSON
+            <Upload className="size-3" /> 导入凭据
           </Button>
           <Button size="sm" variant="primary" onClick={() => setAdding(true)}>
             <Plus className="size-3" /> 添加 Provider
@@ -208,8 +218,11 @@ function ProvidersTab({ onViewModels }: { onViewModels: (providerId: string) => 
           title="暂无 Provider"
           action={
             <div className="flex items-center gap-2">
+              <Button size="sm" onClick={() => setScanning(true)}>
+                <Radar className="size-3" /> 自动探测
+              </Button>
               <Button size="sm" onClick={() => setImporting(true)}>
-                导入 JSON
+                导入凭据
               </Button>
               <Button size="sm" variant="primary" onClick={() => setAdding(true)}>
                 添加 Provider
@@ -269,6 +282,13 @@ function ProvidersTab({ onViewModels }: { onViewModels: (providerId: string) => 
 
       <AddProvider open={adding} onOpenChange={setAdding} onAdded={setSelectedId} />
       <BatchImportSheet open={importing} onOpenChange={setImporting} />
+      <LocalProviderScanSheet
+        open={scanning}
+        onOpenChange={setScanning}
+        onImported={(firstId) => {
+          if (firstId) setSelectedId(firstId);
+        }}
+      />
     </div>
   );
 }
@@ -1819,8 +1839,8 @@ function BatchImportSheet({
     <Sheet
       open={open}
       onOpenChange={onOpenChange}
-      title="批量导入 Provider JSON"
-      description="从文件或粘贴内容导入 Provider 配置，API Key 仅保存在本机钥匙串。"
+      title="导入凭据"
+      description="从凭据文件或粘贴内容导入供应商配置，API Key 仅保存在本机钥匙串。"
       className="w-[min(620px,calc(100%-32px))]"
       footer={
         <>
@@ -1851,7 +1871,7 @@ function BatchImportSheet({
             className="w-[180px]"
           />
           <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line-strong px-2.5 py-1 text-[12px] hover:bg-hover">
-            <Upload className="size-3.5" /> 选择 JSON 文件
+            <Upload className="size-3.5" /> 选择凭据文件
             <input type="file" accept=".json" className="hidden" onChange={(e) => void onFile(e)} />
           </label>
         </div>
@@ -1882,6 +1902,271 @@ function BatchImportSheet({
               ))}
             </ul>
           </div>
+        )}
+      </div>
+    </Sheet>
+  );
+}
+
+const LOCAL_SCAN_CATEGORY_LABEL: Record<LocalProviderSourceCategory, string> = {
+  local_service: "本机服务",
+  "cc-switch": "cc-switch",
+  agent: "Agent 配置",
+  magpie: "Magpie",
+};
+
+function LocalProviderScanSheet({
+  open,
+  onOpenChange,
+  onImported,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  onImported: (firstProviderId?: string) => void;
+}) {
+  const scanLocalProviders = useQio((x) => x.scanLocalProviders);
+  const importLocalProviders = useQio((x) => x.importLocalProviders);
+  const [scanning, setScanning] = React.useState(false);
+  const [importing, setImporting] = React.useState(false);
+  const [scanId, setScanId] = React.useState<string | null>(null);
+  const [items, setItems] = React.useState<LocalProviderCandidate[]>([]);
+  const [selectedIds, setSelectedIds] = React.useState<Set<string>>(new Set());
+  const [sourceFilter, setSourceFilter] = React.useState<"all" | LocalProviderSourceCategory>("all");
+
+  const runScan = React.useCallback(async () => {
+    setScanning(true);
+    const res = await scanLocalProviders();
+    setScanning(false);
+    if (!res) {
+      setScanId(null);
+      setItems([]);
+      setSelectedIds(new Set());
+      return;
+    }
+    setScanId(res.scanId);
+    setItems(res.items);
+    setSourceFilter("all");
+    setSelectedIds(new Set(res.items.filter((i) => !i.alreadyConfigured).map((i) => i.id)));
+  }, [scanLocalProviders]);
+
+  React.useEffect(() => {
+    if (open) {
+      void runScan();
+    }
+  }, [open, runScan]);
+
+  const categoryOptions = React.useMemo(() => {
+    const counts = new Map<LocalProviderSourceCategory, number>();
+    for (const item of items) {
+      counts.set(item.source, (counts.get(item.source) ?? 0) + 1);
+    }
+    const opts: { value: "all" | LocalProviderSourceCategory; label: string }[] = [
+      { value: "all", label: `全部 · ${items.length}` },
+    ];
+    for (const cat of ["local_service", "agent", "cc-switch", "magpie"] as const) {
+      const c = counts.get(cat) ?? 0;
+      if (c > 0) {
+        opts.push({ value: cat, label: `${LOCAL_SCAN_CATEGORY_LABEL[cat]} · ${c}` });
+      }
+    }
+    return opts;
+  }, [items]);
+
+  const filtered = React.useMemo(
+    () => (sourceFilter === "all" ? items : items.filter((i) => i.source === sourceFilter)),
+    [items, sourceFilter],
+  );
+
+  const toggleItem = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const commit = async () => {
+    if (!scanId || selectedIds.size === 0) return;
+    setImporting(true);
+    const res = await importLocalProviders(scanId, Array.from(selectedIds));
+    setImporting(false);
+    if (res && res.imported + res.updated > 0) {
+      onImported(res.providerIds[0]);
+      onOpenChange(false);
+    }
+  };
+
+  return (
+    <Sheet
+      open={open}
+      onOpenChange={onOpenChange}
+      title="自动探测本机供应商"
+      description="只读扫描本机运行中的模型服务与已安装工具配置，密钥仅脱敏预览并在导入后存入本机钥匙串。"
+      className="w-[min(640px,calc(100%-32px))]"
+      footer={
+        <div className="flex w-full items-center justify-between gap-3">
+          <span className="text-[11.5px] text-fg-3 tabular">
+            已选择 {selectedIds.size} / {items.length} 项
+          </span>
+          <div className="flex items-center gap-2">
+            <Button size="md" onClick={() => void runScan()} disabled={scanning || importing}>
+              <RefreshCw className={cn("size-3", scanning && "animate-spin")} /> 重新探测
+            </Button>
+            <Button size="md" onClick={() => onOpenChange(false)}>
+              取消
+            </Button>
+            <Button
+              size="md"
+              variant="primary"
+              disabled={!scanId || selectedIds.size === 0 || scanning || importing}
+              onClick={() => void commit()}
+            >
+              {importing ? <Spinner /> : null} 导入所选（{selectedIds.size}）
+            </Button>
+          </div>
+        </div>
+      }
+    >
+      <div className="flex flex-col gap-3 px-5 py-3 text-[12px]">
+        {scanning ? (
+          <div className="flex flex-col items-center justify-center gap-2.5 py-12 text-center">
+            <Spinner className="size-5 text-accent" />
+            <div className="text-[12.5px] font-medium text-fg">正在探测本机服务与配置…</div>
+            <div className="font-mono text-[11px] text-fg-3">
+              Ollama / LM Studio / Claude Code / Codex / OpenCode / cc-switch
+            </div>
+          </div>
+        ) : items.length === 0 ? (
+          <EmptyState
+            compact
+            icon={<Radar className="size-5" />}
+            title="未探测到本机供应商"
+            description="未在本机发现运行中的模型服务或包含端点/凭据的客户端配置。"
+            action={
+              <Button size="sm" onClick={() => void runScan()}>
+                <RefreshCw className="size-3" /> 重新探测
+              </Button>
+            }
+          />
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {categoryOptions.length > 2 ? (
+                <Segmented
+                  size="sm"
+                  value={sourceFilter}
+                  onChange={setSourceFilter}
+                  options={categoryOptions}
+                />
+              ) : (
+                <span className="text-[11.5px] text-fg-3">发现 {items.length} 个供应商</span>
+              )}
+              <div className="flex items-center gap-2 text-[11.5px] text-fg-3">
+                <button
+                  type="button"
+                  className="hover:text-fg"
+                  onClick={() =>
+                    setSelectedIds(
+                      new Set(filtered.filter((i) => !i.alreadyConfigured).map((i) => i.id)),
+                    )
+                  }
+                >
+                  仅选新增
+                </button>
+                <span>·</span>
+                <button
+                  type="button"
+                  className="hover:text-fg"
+                  onClick={() => setSelectedIds(new Set(filtered.map((i) => i.id)))}
+                >
+                  全选
+                </button>
+                <span>·</span>
+                <button
+                  type="button"
+                  className="hover:text-fg"
+                  onClick={() => setSelectedIds(new Set())}
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+
+            <div className="max-h-[380px] divide-y divide-line overflow-y-auto rounded-xl border border-line bg-surface">
+              {filtered.map((item) => {
+                const checked = selectedIds.has(item.id);
+                return (
+                  <label
+                    key={item.id}
+                    className={cn(
+                      "flex cursor-pointer items-start gap-3 px-3.5 py-2.5 transition-colors",
+                      checked ? "bg-accent-soft" : "hover:bg-hover",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={checked}
+                      aria-label={`选择 ${item.name}`}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        toggleItem(item.id);
+                      }}
+                      className={cn(
+                        "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded border transition-colors",
+                        checked
+                          ? "border-accent bg-accent text-white"
+                          : "border-line-strong bg-bg",
+                      )}
+                    >
+                      {checked && <Check className="size-3 stroke-[2.5]" />}
+                    </button>
+                    <ProviderGlyph
+                      name={item.name}
+                      baseUrl={item.baseUrl}
+                      protocol={item.protocol}
+                      size="sm"
+                    />
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate text-[12.5px] font-medium text-fg">
+                            {item.name}
+                          </span>
+                          <span className="shrink-0 text-[11px] text-fg-3">
+                            {item.sourceLabel}
+                          </span>
+                        </div>
+                        <span
+                          className={cn(
+                            "shrink-0 text-[11px] font-medium",
+                            item.alreadyConfigured ? "text-fg-3" : "text-ok",
+                          )}
+                        >
+                          {item.alreadyConfigured ? "已存在" : "新增"}
+                        </span>
+                      </div>
+                      <div className="truncate font-mono text-[11px] text-fg-2">
+                        {PROTOCOL_LABEL[item.protocol]} · {item.baseUrl}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10.5px] text-fg-3">
+                        <span className="truncate">{item.configPath}</span>
+                        <span>·</span>
+                        <span>{item.apiKeyMasked}</span>
+                        {item.models.length > 0 && (
+                          <>
+                            <span>·</span>
+                            <span>{item.models.length} 个模型</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          </>
         )}
       </div>
     </Sheet>

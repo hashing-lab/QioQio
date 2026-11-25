@@ -63,6 +63,8 @@ import type {
   IngressState,
   LaunchSession,
   LegacyHealth,
+  LocalProviderImportResult,
+  LocalProviderScanResult,
   PortsConfig,
   ProxySnapshot,
   RuntimeStatus,
@@ -352,6 +354,8 @@ type Actions = {
   removeProviderKey: (id: string) => void;
   testProvider: (id: string) => Promise<{ ok: boolean; latency: number; detail: string; discoveredModels?: string[] }>;
   discoverProviderModels: (id: string) => Promise<void>;
+  scanLocalProviders: () => Promise<LocalProviderScanResult | null>;
+  importLocalProviders: (scanId: string, itemIds: string[]) => Promise<LocalProviderImportResult | null>;
   updateModel: (id: string, p: Partial<Model>) => void;
   upsertModel: (model: Model) => Promise<boolean>;
   removeModel: (id: string) => void;
@@ -1578,6 +1582,40 @@ export const useQio = create<Store>()(
           });
         } catch (e: unknown) {
           toastApiError(get, e);
+        }
+      },
+      scanLocalProviders: async () => {
+        if (demoImpl()) return null;
+        try {
+          return await api.scanLocalProviders();
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return null;
+        }
+      },
+      importLocalProviders: async (scanId, itemIds) => {
+        if (demoImpl()) return null;
+        try {
+          const r = await api.importLocalProviders({ scanId, itemIds });
+          await Promise.all([
+            refreshProviders(),
+            refreshModels(),
+            refreshRouting(),
+            refreshRules(),
+          ]);
+          const parts: string[] = [];
+          if (r.imported > 0) parts.push(`新增 ${r.imported} 个`);
+          if (r.updated > 0) parts.push(`更新 ${r.updated} 个`);
+          const title = parts.length > 0 ? `已导入供应商（${parts.join("，")}）` : "未变更供应商";
+          get().toast({
+            tone: r.failed > 0 ? "warn" : "ok",
+            title,
+            detail: r.errors[0],
+          });
+          return r;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return null;
         }
       },
       updateModel: (id, p) => {

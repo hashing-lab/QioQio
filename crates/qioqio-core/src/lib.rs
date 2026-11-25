@@ -22,7 +22,7 @@ pub const BUILD_PROFILE: &str = env!("QIOQIO_BUILD_PROFILE");
 pub const BUILD_TIMESTAMP: &str = env!("QIOQIO_BUILD_TIMESTAMP");
 
 /// Control API 能力代次号（用于桌面壳与脚本识别旧版 Daemon）。
-pub const DAEMON_API_REVISION: u32 = 14;
+pub const DAEMON_API_REVISION: u32 = 15;
 
 pub const APP_NAME: &str = "qioqio";
 

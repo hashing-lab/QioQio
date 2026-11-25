@@ -719,6 +719,20 @@ export const api = {
   discoverProviderModels: (id: string) =>
     apiRequest<ProviderTestResult>(`/api/providers/${encodeURIComponent(id)}/discover-models`, { method: "POST", body: {}, timeoutMs: 30_000 }),
 
+  scanLocalProviders: () =>
+    apiRequest<import("./schema").LocalProviderScanResult>("/api/providers/scan-local", {
+      method: "POST",
+      body: {},
+      timeoutMs: 15_000,
+    }),
+
+  importLocalProviders: (payload: { scanId: string; itemIds: string[] }) =>
+    apiRequest<import("./schema").LocalProviderImportResult>("/api/providers/scan-local/import", {
+      method: "POST",
+      body: payload,
+      timeoutMs: 15_000,
+    }),
+
   /* §3.8.1 Official Subscriptions (OAuth PKCE / Device Auth) */
 
   subscriptionAdapters: (signal?: AbortSignal) =>

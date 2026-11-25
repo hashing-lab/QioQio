@@ -728,6 +728,12 @@ async fn route(
         (&Method::POST, ["mcp"]) => post_mcp_handler(rt, headers, body, cors).await,
         (&Method::DELETE, ["mcp"]) => delete_mcp_handler(rt, headers, cors),
         (&Method::GET, ["mcp", "client-snippets"]) => get_mcp_client_snippets_handler(rt, cors),
+        (&Method::POST, ["providers", "scan-local"]) => {
+            scan_local_providers_handler(rt, cors).await
+        }
+        (&Method::POST, ["providers", "scan-local", "import"]) => {
+            import_local_providers_handler(rt, body, cors)
+        }
         (&Method::GET, ["providers"]) => json_response(
             StatusCode::OK,
             json!({"providers": provider_views(rt)}),
@@ -4663,6 +4669,283 @@ async fn test_provider_handler(
             cors,
         ),
     }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportLocalProvidersReq {
+    scan_id: String,
+    item_ids: Vec<String>,
+}
+
+async fn scan_local_providers_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let (home_dir, probe_local) = if let Some(ref override_home) = rt.scan_home_override {
+        (Some(override_home.clone()), false)
+    } else if rt.ephemeral {
+        (None, false)
+    } else {
+        (std::env::var_os("HOME").map(std::path::PathBuf::from), true)
+    };
+    let existing = rt.plane.providers();
+    let self_ports = [
+        rt.frontend_listener_port.load(Ordering::Relaxed),
+        rt.control_port.load(Ordering::Relaxed),
+    ];
+    let scanned = crate::provider_discovery::scan_local_providers(
+        home_dir.as_deref(),
+        existing.as_deref(),
+        probe_local,
+        None,
+        &self_ports,
+    )
+    .await;
+    let res = rt.local_provider_scans.store(
+        scanned,
+        crate::provider_discovery::now_unix_rfc3339(),
+    );
+    json_response(StatusCode::OK, serde_json::to_value(res).unwrap_or_default(), cors)
+}
+
+fn import_local_providers_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let req: ImportLocalProvidersReq = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(err) => return bad_request(&format!("invalid local import payload: {err}"), cors),
+    };
+    let selected = match rt
+        .local_provider_scans
+        .get_selected(&req.scan_id, &req.item_ids)
+    {
+        Ok(items) => items,
+        Err(err) => return bad_request(&err, cors),
+    };
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    let now_ms = now_secs * 1000.0;
+    let mut imported = 0usize;
+    let mut updated = 0usize;
+    let mut failed = 0usize;
+    let mut provider_ids = Vec::new();
+    let mut errors = Vec::new();
+    let mut models_updated = false;
+
+    for item in selected {
+        let target_url_key =
+            crate::provider_discovery::normalize_url_key(&item.view.base_url);
+        let reg_snapshot = rt.plane.providers();
+        let existing_id = item
+            .view
+            .matched_provider_id
+            .clone()
+            .filter(|id| {
+                reg_snapshot
+                    .as_ref()
+                    .and_then(|reg| reg.get(id))
+                    .is_some()
+            })
+            .or_else(|| {
+                reg_snapshot.as_ref().and_then(|reg| {
+                    reg.list()
+                        .into_iter()
+                        .find(|p| {
+                            crate::provider_discovery::normalize_url_key(&p.base_url)
+                                == target_url_key
+                        })
+                        .map(|p| p.id.clone())
+                })
+            });
+
+        let hosts = crate::providers::parse_http_url_full(&item.view.base_url)
+            .map(|(h, _, _, _)| vec![h])
+            .unwrap_or_default();
+
+        if let Some(pid) = existing_id {
+            let patch = crate::providers::ProviderPatchInput {
+                name: Some(item.view.name.clone()),
+                base_url: Some(item.view.base_url.clone()),
+                protocol: Some(item.view.protocol),
+                hosts: (!hosts.is_empty()).then_some(hosts),
+                local: Some(item.view.local),
+                enabled: Some(true),
+                ..crate::providers::ProviderPatchInput::default()
+            };
+            match crate::providers::patch_provider(
+                &pid,
+                patch,
+                &rt.plane,
+                &rt.paths.providers_file(),
+                now_ms,
+            ) {
+                Ok(Some(_)) => {
+                    if let Some(ref secret) = item.api_key
+                        && let Err(err) = rt.key_store.set_key(&pid, secret, now_secs)
+                    {
+                        errors.push(format!("{}: save key failed: {err}", item.view.name));
+                    }
+                    updated += 1;
+                    provider_ids.push(pid.clone());
+                    if !item.view.models.is_empty() {
+                        rt.models.merge_discovered(
+                            &pid,
+                            api_family_for_protocol(item.view.protocol),
+                            &item.view.models,
+                        );
+                        models_updated = true;
+                    }
+                }
+                Ok(None) => {
+                    failed += 1;
+                    errors.push(format!("{}: provider '{pid}' disappeared", item.view.name));
+                }
+                Err(err) => {
+                    failed += 1;
+                    errors.push(format!("{}: {err}", item.view.name));
+                }
+            }
+        } else {
+            let new_id = unique_scanned_provider_id(
+                &item.view.name,
+                reg_snapshot.as_deref(),
+                &provider_ids,
+            );
+            let meta = qioqio_policy::providers::ProviderMeta {
+                id: new_id.clone(),
+                name: item.view.name.clone(),
+                base_url: item.view.base_url.clone(),
+                protocol: item.view.protocol,
+                hosts,
+                enabled: true,
+                local: item.view.local,
+                auth_type: Some(
+                    if item.view.local && item.api_key.is_none() {
+                        "none"
+                    } else {
+                        "api_key"
+                    }
+                    .to_string(),
+                ),
+                config_source: Some(format!("local_scan:{}", item.view.source)),
+                discovered_models: (!item.view.models.is_empty())
+                    .then_some(item.view.models.clone()),
+                ..qioqio_policy::providers::ProviderMeta::default()
+            };
+            match crate::providers::create_provider(
+                meta,
+                &rt.plane,
+                &rt.paths.providers_file(),
+                now_ms,
+            ) {
+                Ok(created) => {
+                    if let Some(ref secret) = item.api_key
+                        && let Err(err) = rt.key_store.set_key(&created.id, secret, now_secs)
+                    {
+                        errors.push(format!("{}: save key failed: {err}", item.view.name));
+                    }
+                    imported += 1;
+                    provider_ids.push(created.id.clone());
+                    if !item.view.models.is_empty() {
+                        rt.models.merge_discovered(
+                            &created.id,
+                            api_family_for_protocol(item.view.protocol),
+                            &item.view.models,
+                        );
+                        models_updated = true;
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    errors.push(format!("{}: {err}", item.view.name));
+                }
+            }
+        }
+    }
+
+    if imported + updated > 0 {
+        rt.bus.publish(
+            "provider.updated",
+            qioqio_contract::RuntimeEventSource::Control,
+            qioqio_contract::RuntimeEventScope::System,
+            json!({
+                "action": "local_scan_import",
+                "imported": imported,
+                "updated": updated,
+                "providerIds": provider_ids,
+            }),
+        );
+    }
+    if models_updated {
+        rt.bus.publish(
+            "models.updated",
+            qioqio_contract::RuntimeEventSource::Control,
+            qioqio_contract::RuntimeEventScope::System,
+            json!({ "action": "local_scan_import" }),
+        );
+    }
+
+    let result = crate::provider_discovery::LocalProviderImportResult {
+        imported,
+        updated,
+        skipped: 0,
+        failed,
+        provider_ids,
+        errors,
+    };
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(result).unwrap_or_default(),
+        cors,
+    )
+}
+
+fn unique_scanned_provider_id(
+    name: &str,
+    reg: Option<&qioqio_policy::providers::ProviderRegistry>,
+    pending_ids: &[String],
+) -> String {
+    let mut base = String::new();
+    let mut prev_dash = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            base.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            base.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug = base.trim_matches('-');
+    let root = if slug.is_empty() {
+        "local-provider".to_string()
+    } else {
+        slug.chars().take(36).collect()
+    };
+    let in_use = |cand: &str| {
+        reg.is_some_and(|r| r.get(cand).is_some()) || pending_ids.iter().any(|x| x == cand)
+    };
+    if !in_use(&root) {
+        return root;
+    }
+    for idx in 2..=999 {
+        let cand = format!("{root}-{idx}");
+        if !in_use(&cand) {
+            return cand;
+        }
+    }
+    format!(
+        "{root}-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    )
 }
 
 fn put_models_selection_handler(

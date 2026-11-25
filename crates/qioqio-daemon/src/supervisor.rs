@@ -298,6 +298,8 @@ pub struct DaemonRuntime {
     pub keychain: Arc<dyn qioqio_platform::keychain::KeychainBackend>,
     /// Provider 密钥存在性与时间戳存储（绝不落盘密钥明文）。
     pub key_store: Arc<crate::providers::KeychainKeyStore>,
+    /// 本机自动探测扫描会话缓存（仅暂存进程内内存，含 TTL）。
+    pub local_provider_scans: Arc<crate::provider_discovery::LocalProviderScanStore>,
     /// LLM Gateway 实例（持有热更新的模型选择策略）。
     pub llm: Arc<LlmGateway>,
     /// 分离式 Model Catalog 与 Selection 管理存储。
@@ -1932,6 +1934,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         Arc::clone(&stores.plane),
     );
     let launch = Arc::new(crate::launch::LaunchManager::new());
+    let local_provider_scans = Arc::new(crate::provider_discovery::LocalProviderScanStore::new());
 
     // MITM + Frontend 绑定（任一失败 → control-only 降级 + 诊断，进程存活）。
     let mut health = HealthSnapshot {
@@ -2061,6 +2064,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         launch,
         keychain: keychain_backend,
         key_store,
+        local_provider_scans,
         llm,
         models,
         subscriptions,
