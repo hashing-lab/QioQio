@@ -935,6 +935,18 @@ async fn proxy_restore(
             );
         }
     };
+    let Some(_inflight) =
+        crate::supervisor::TakeoverInflightGuard::try_acquire(&rt.takeover_inflight)
+    else {
+        rt.logger.warn("proxy_restore_in_progress", json!({}));
+        return error_response(
+            StatusCode::CONFLICT,
+            &ApiError::new(codes::TRANSACTION_CONFLICT).with_detail(
+                "a system proxy takeover or restore operation is already in progress; wait for it to finish",
+            ),
+            cors,
+        );
+    };
     // 槽内事务优先（本进程自己的接管）。
     if let Some(transaction) = rt.proxy_transaction.take() {
         return restore_via_transaction(rt, transaction, cors).await;
@@ -1693,6 +1705,16 @@ async fn takeover_apply(
     if let Some(summary) = rt.proxy_transaction.active_summary() {
         return applied_takeover_response(summary.applied_services, cors);
     }
+    if rt.takeover_inflight.load(Ordering::SeqCst) {
+        rt.logger.warn("takeover_in_progress", json!({}));
+        return error_response(
+            StatusCode::CONFLICT,
+            &ApiError::new(codes::TRANSACTION_CONFLICT).with_detail(
+                "a system proxy takeover or restore operation is already in progress; wait for it to finish",
+            ),
+            cors,
+        );
+    }
     match crate::supervisor::execute_takeover_apply(rt, backend).await {
         Ok(services) => applied_takeover_response(services, cors),
         Err((error, _began)) => takeover_chain_error_response(&error, cors),
@@ -1745,6 +1767,7 @@ fn takeover_chain_error_response(
         ),
         PlatformError::ActiveTransactionOwned(_)
         | PlatformError::LockHeld(_)
+        | PlatformError::InProgress(_)
         | PlatformError::InvalidPhase { .. } => (
             StatusCode::CONFLICT,
             ApiError::new(codes::TRANSACTION_CONFLICT).with_detail(error.to_string()),

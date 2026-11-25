@@ -265,6 +265,8 @@ export type Data = {
   /** 派生视图（RuntimeStatus → 原型 gateway/proxy 形状，页面接入步移除）。 */
   gateway: GatewayState;
   proxy: ProxyState;
+  /** 正在执行系统代理接管或恢复（防止前端双触发/重复点击并发调用 daemon）。 */
+  takeoverPending: boolean;
   /** 原型场景开关：生产恒 "normal"，仅 Demo 模式可变。 */
   scenario: Scenario;
 
@@ -613,6 +615,7 @@ function initialData(): Data {
     checks: { running: false, items: [] },
     gateway: { status: "stopped", startedAt: 0 },
     proxy: { status: "inactive", current: [], backup: [], backupAt: 0 },
+    takeoverPending: false,
     scenario: "normal",
 
     endpointsCanonical: [],
@@ -1000,6 +1003,8 @@ export const useQio = create<Store>()(
       setTakeover: (on) => {
         const demo = demoImpl();
         if (demo) return demo.setTakeover(on);
+        if (get().takeoverPending) return;
+        set({ takeoverPending: true });
         if (on) {
           api
             .takeover(false)
@@ -1016,6 +1021,9 @@ export const useQio = create<Store>()(
             .catch((e: unknown) => {
               void refreshStatus();
               toastApiError(get, e);
+            })
+            .finally(() => {
+              set({ takeoverPending: false });
             });
         } else {
           api
@@ -1036,6 +1044,9 @@ export const useQio = create<Store>()(
             .catch((e: unknown) => {
               void refreshStatus();
               toastApiError(get, e);
+            })
+            .finally(() => {
+              set({ takeoverPending: false });
             });
         }
       },
@@ -1043,6 +1054,8 @@ export const useQio = create<Store>()(
       restoreProxy: () => {
         const demo = demoImpl();
         if (demo) return demo.restoreProxy();
+        if (get().takeoverPending) return;
+        set({ takeoverPending: true });
         api
           .proxyRestore()
           .then(async () => {
@@ -1050,18 +1063,26 @@ export const useQio = create<Store>()(
             await refreshEvents();
             get().toast({ tone: "ok", title: "已恢复原始代理配置", detail: "Gateway 仍在运行，CLI Agent 可继续接入" });
           })
-          .catch((e: unknown) => toastApiError(get, e));
+          .catch((e: unknown) => toastApiError(get, e))
+          .finally(() => {
+            set({ takeoverPending: false });
+          });
       },
       retakeProxy: () => {
         const demo = demoImpl();
         if (demo) return demo.retakeProxy();
+        if (get().takeoverPending) return;
+        set({ takeoverPending: true });
         api
           .proxyRetake()
           .then(async () => {
             await refreshStatus();
             get().toast({ tone: "ok", title: "已重新接管系统代理" });
           })
-          .catch((e: unknown) => toastApiError(get, e));
+          .catch((e: unknown) => toastApiError(get, e))
+          .finally(() => {
+            set({ takeoverPending: false });
+          });
       },
       resolveConflict: (c) => {
         const demo = demoImpl();

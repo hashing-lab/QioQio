@@ -127,15 +127,18 @@ pub struct ApplyOutcome {
     pub applied_services: Vec<String>,
 }
 
-/// 服务选择（Python `select_services("active")` 的纯函数版本，只读快照）：
-/// 启用且有网络设备（active）的服务优先；否则退到有持久化代理 config 的
-/// 服务；再否则退到全部名字。空快照 → 空列表（由校验拒绝）。
+/// 服务选择：已启用且具备活动网络设备 **或** 已有代理配置的服务（含已启用的 VPN 如 Tailscale）
+/// 优先；否则退到有持久化代理 config 的服务；再否则退到全部名字。空快照 → 空列表（由校验拒绝）。
 #[must_use]
 pub fn select_takeover_services(snapshot: &ProxySnapshot) -> Vec<String> {
     let active: Vec<String> = snapshot
         .services
         .iter()
-        .filter(|service| service.enabled && !service.device.is_empty())
+        .filter(|service| {
+            service.enabled
+                && !service.name.is_empty()
+                && (!service.device.is_empty() || !service.config.is_empty())
+        })
         .map(|service| service.name.clone())
         .collect();
     if !active.is_empty() {
@@ -943,6 +946,29 @@ mod plan_tests {
         };
         assert_eq!(select_takeover_services(&bare), vec!["USB-LAN".to_string()]);
         assert!(select_takeover_services(&ProxySnapshot::default()).is_empty());
+    }
+
+    #[test]
+    fn select_services_includes_enabled_configured_vpn_alongside_physical() {
+        let mut vpn_cfg = JsonMap::new();
+        vpn_cfg.insert("HTTPPort".into(), json!(7890));
+        let mut disabled_cfg = JsonMap::new();
+        disabled_cfg.insert("HTTPPort".into(), json!(7890));
+        let mut disabled_service = service("DisabledVPN", 2, "", disabled_cfg);
+        disabled_service.enabled = false;
+        let snapshot = ProxySnapshot {
+            services: vec![
+                service("Wi-Fi", 0, "en0", JsonMap::new()),
+                service("Tailscale", 1, "", vpn_cfg),
+                disabled_service,
+                service("EmptyVirtual", 3, "", JsonMap::new()),
+            ],
+            ..ProxySnapshot::default()
+        };
+        assert_eq!(
+            select_takeover_services(&snapshot),
+            vec!["Wi-Fi".to_string(), "Tailscale".to_string()]
+        );
     }
 
     #[test]

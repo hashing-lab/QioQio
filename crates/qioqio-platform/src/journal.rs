@@ -447,25 +447,61 @@ impl JournalLock {
             fs::create_dir_all(parent)?;
         }
         let lock_path = lock_path_for(journal_path);
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).read(true).truncate(false);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&lock_path)?;
+        #[cfg(unix)]
+        {
+            let mode = file.metadata()?.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            }
+        }
         // 非阻塞 flock：被持有时立刻报 LockHeld（绝不阻塞等待——
         // 同进程第二把锁也会阻塞，必须 try_）。
         file.try_lock_exclusive().map_err(|err| {
             if err.kind() == std::io::ErrorKind::WouldBlock {
-                PlatformError::LockHeld(lock_path.display().to_string())
+                let detail = match read_lock_holder_pid(&lock_path) {
+                    Some(pid) if pid == std::process::id() => {
+                        format!(
+                            "{} (held by current process pid {pid})",
+                            lock_path.display()
+                        )
+                    }
+                    Some(pid) => format!("{} (holder pid {pid})", lock_path.display()),
+                    None => lock_path.display().to_string(),
+                };
+                PlatformError::LockHeld(detail)
             } else {
                 PlatformError::Io(err)
             }
         })?;
+        {
+            use std::io::{Seek, SeekFrom};
+            file.set_len(0)?;
+            file.seek(SeekFrom::Start(0))?;
+            writeln!(file, "pid {}", std::process::id())?;
+            file.flush()?;
+        }
         Ok(Self {
             file,
             path: lock_path,
         })
     }
+}
+
+fn read_lock_holder_pid(lock_path: &Path) -> Option<u32> {
+    let text = fs::read_to_string(lock_path).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("pid ")
+            && let Ok(pid) = rest.trim().parse::<u32>()
+        {
+            return Some(pid);
+        }
+    }
+    None
 }
 
 impl Drop for JournalLock {

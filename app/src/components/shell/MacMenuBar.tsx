@@ -91,7 +91,7 @@ function MenuBarExtra() {
         <Switch
           checked={s.proxy.status === "active" || s.proxy.status === "conflict"}
           onChange={(v) => s.setTakeover(v)}
-          disabled={s.gateway.status === "starting" || s.connection !== "open"}
+          disabled={s.gateway.status === "starting" || s.takeoverPending || s.connection !== "open"}
           label="接管"
         />
       </div>

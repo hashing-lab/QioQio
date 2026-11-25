@@ -112,6 +112,7 @@ export function NativeMenuBarApp() {
   const settings = useQio((s) => s.settings);
   const checks = useQio((s) => s.checks);
   const setTakeover = useQio((s) => s.setTakeover);
+  const takeoverPending = useQio((s) => s.takeoverPending);
   const setGlobalTrafficMode = useQio((s) => s.setGlobalTrafficMode);
   const runChecks = useQio((s) => s.runChecks);
 
@@ -254,9 +255,10 @@ export function NativeMenuBarApp() {
     return () => ro.disconnect();
   }, [snapshot.incident, restoreFeedback]);
 
-  const isTransitioning = snapshot.iconState === "transitioning" || reconnecting || restoring;
+  const isTransitioning =
+    snapshot.iconState === "transitioning" || reconnecting || restoring || takeoverPending;
   const proxySwitchDisabled =
-    connection !== "open" || gateway.status === "starting" || restoring;
+    connection !== "open" || gateway.status === "starting" || restoring || takeoverPending;
 
   const handleProxySwitch = (nextChecked: boolean) => {
     setTakeover(nextChecked);

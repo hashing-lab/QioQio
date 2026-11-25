@@ -21,7 +21,7 @@ pub enum PlatformError {
     JournalCorrupt { path: String, detail: String },
     #[error("journal generation mismatch: expected {expected}, current {current}")]
     GenerationMismatch { expected: u64, current: u64 },
-    #[error("journal file lock held by another process: {0}")]
+    #[error("journal file lock is currently held: {0}")]
     LockHeld(String),
     #[error("frontend must bind loopback, got {0:?}")]
     NotLoopback(String),
@@ -47,6 +47,8 @@ pub enum PlatformError {
     Keychain(String),
     #[error("apply failed and rollback left errors: {0}")]
     RollbackIncomplete(String),
+    #[error("{0}")]
+    InProgress(String),
     #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]

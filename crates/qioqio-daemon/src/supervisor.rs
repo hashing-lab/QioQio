@@ -268,6 +268,8 @@ pub struct DaemonRuntime {
     /// 常驻 system proxy 事务槽（t-takeover-apply：接管成功后持有事务与
     /// journal 文件锁，shutdown restore 取出；proxy.rs `TransactionSlot`）。
     pub proxy_transaction: crate::proxy::TransactionSlot,
+    /// 进程内代理接管/恢复在途单飞标记（防止并发请求撞上 JournalLock 误报跨进程锁）。
+    pub takeover_inflight: AtomicBool,
     /// 事务系统上下文（时钟/进程身份/进程控制；测试注入 fake，生产
     /// `SystemContext::real()` 只读 ps）。
     pub system_proxy_context: qioqio_platform::SystemContext,
@@ -725,6 +727,23 @@ struct TakeoverChainFailure {
     began: bool,
 }
 
+/// 进程内接管/恢复在途 RAII 守卫：在 async 边界立即占槽并在异常/提前返回时自动归零。
+pub(crate) struct TakeoverInflightGuard<'a>(&'a AtomicBool);
+
+impl<'a> TakeoverInflightGuard<'a> {
+    pub(crate) fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for TakeoverInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 fn run_takeover_chain(
     backend: Arc<dyn qioqio_platform::backend::SystemProxyBackend>,
     journal_path: std::path::PathBuf,
@@ -850,6 +869,15 @@ pub(crate) async fn execute_takeover_apply(
     if let Some(summary) = rt.proxy_transaction.active_summary() {
         return Ok(summary.applied_services);
     }
+    let Some(_inflight) = TakeoverInflightGuard::try_acquire(&rt.takeover_inflight) else {
+        return Err((
+            qioqio_platform::PlatformError::InProgress(
+                "a system proxy takeover or restore operation is already in progress; wait for it to finish"
+                    .to_string(),
+            ),
+            false,
+        ));
+    };
     let upstream = rt.config.read().await.ports.upstream.clone();
     let journal_path = rt.proxy.journal_path().to_owned();
     let state_file = rt.paths.daemon_state_file().display().to_string();
@@ -1994,6 +2022,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         proxy_transaction: crate::proxy::TransactionSlot::new(),
         system_proxy_context,
         proxy_ensure_embedded_helper: using_production_scproxy,
+        takeover_inflight: AtomicBool::new(false),
         recovery_events: Mutex::new(Vec::new()),
         config: AsyncRwLock::new(config),
         settings: AsyncRwLock::new(settings),

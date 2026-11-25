@@ -108,16 +108,20 @@ function NetworkOverviewTab() {
             <Button
               size="xs"
               variant={s.proxy.status === "active" || s.proxy.status === "conflict" ? "default" : "primary"}
-              disabled={s.connection !== "open" || s.gateway.status === "starting"}
+              disabled={s.connection !== "open" || s.gateway.status === "starting" || s.takeoverPending}
               onClick={() =>
                 s.setTakeover(!(s.proxy.status === "active" || s.proxy.status === "conflict"))
               }
             >
-              <Power className="size-3" />
-              {s.proxy.status === "active" || s.proxy.status === "conflict" ? "停止接管" : "启用接管"}
+              {s.takeoverPending ? <Spinner className="size-3" /> : <Power className="size-3" />}
+              {s.takeoverPending
+                ? "切换中…"
+                : s.proxy.status === "active" || s.proxy.status === "conflict"
+                  ? "停止接管"
+                  : "启用接管"}
             </Button>
             {s.proxy.status !== "inactive" && (
-              <Button size="xs" disabled={s.connection !== "open"} onClick={() => s.restoreProxy()}>
+              <Button size="xs" disabled={s.connection !== "open" || s.takeoverPending} onClick={() => s.restoreProxy()}>
                 <RotateCcw className="size-3" /> 恢复原始代理
               </Button>
             )}

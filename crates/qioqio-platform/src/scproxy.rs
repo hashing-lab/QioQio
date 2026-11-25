@@ -391,6 +391,32 @@ impl ScProxySystemProxyBackend {
         }
         Ok(())
     }
+    fn verify_once(&self, expected: &VerifyExpectation) -> Result<VerifyReport> {
+        // Python verify_active：读 effective dictionary 对拍。
+        let active = self.read_active()?;
+        let http = boolish(active.get("HTTPEnable"))
+            && string_of(active.get("HTTPProxy")) == expected.host
+            && int_of(active.get("HTTPPort"), 0) == i64::from(expected.http_port);
+        let https = boolish(active.get("HTTPSEnable"))
+            && string_of(active.get("HTTPSProxy")) == expected.host
+            && int_of(active.get("HTTPSPort"), 0) == i64::from(expected.http_port);
+        let socks = expected.socks_port.map(|socks_port| {
+            boolish(active.get("SOCKSEnable"))
+                && string_of(active.get("SOCKSProxy")) == expected.host
+                && int_of(active.get("SOCKSPort"), 0) == i64::from(socks_port)
+        });
+        let mut ok = http && https;
+        if let Some(socks_ok) = socks {
+            ok = ok && socks_ok;
+        }
+        Ok(VerifyReport {
+            ok,
+            http,
+            https,
+            socks,
+            active,
+        })
+    }
 }
 
 impl SystemProxyBackend for ScProxySystemProxyBackend {
@@ -486,30 +512,20 @@ impl SystemProxyBackend for ScProxySystemProxyBackend {
     }
 
     fn verify(&self, expected: &VerifyExpectation) -> Result<VerifyReport> {
-        // Python verify_active：读 effective dictionary 对拍。
-        let active = self.read_active()?;
-        let http = boolish(active.get("HTTPEnable"))
-            && string_of(active.get("HTTPProxy")) == expected.host
-            && int_of(active.get("HTTPPort"), 0) == i64::from(expected.http_port);
-        let https = boolish(active.get("HTTPSEnable"))
-            && string_of(active.get("HTTPSProxy")) == expected.host
-            && int_of(active.get("HTTPSPort"), 0) == i64::from(expected.http_port);
-        let socks = expected.socks_port.map(|socks_port| {
-            boolish(active.get("SOCKSEnable"))
-                && string_of(active.get("SOCKSProxy")) == expected.host
-                && int_of(active.get("SOCKSPort"), 0) == i64::from(socks_port)
-        });
-        let mut ok = http && https;
-        if let Some(socks_ok) = socks {
-            ok = ok && socks_ok;
+        let mut report = self.verify_once(expected)?;
+        if report.ok || self.using_custom_runner {
+            return Ok(report);
         }
-        Ok(VerifyReport {
-            ok,
-            http,
-            https,
-            socks,
-            active,
-        })
+        // macOS configd 异步把 networksetup 写入合并进 SCDynamicStoreCopyProxies，
+        // 紧接着读取时短轮询最多 600ms，避免瞬间旧缓存导致误判回滚。
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(150));
+            report = self.verify_once(expected)?;
+            if report.ok {
+                break;
+            }
+        }
+        Ok(report)
     }
 }
 

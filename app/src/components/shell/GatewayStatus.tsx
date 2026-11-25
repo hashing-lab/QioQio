@@ -13,13 +13,14 @@ export function TakeoverSwitch({ compact }: { compact?: boolean }) {
   // 与「Gateway 服务在运行」分开（CLI-only 接入时 Gateway 照样运行）。
   const on = s.proxy.status === "active" || s.proxy.status === "conflict";
   const starting = s.gateway.status === "starting";
+  const pending = s.takeoverPending;
   const offline = s.connection !== "open";
   return (
-    <label className="flex shrink-0 items-center gap-2 rounded-[8px] py-1 pr-1 pl-2 text-[12.5px] font-medium select-none">
-      {starting ? (
+    <div className="flex shrink-0 items-center gap-2 rounded-[8px] py-1 pr-1 pl-2 text-[12.5px] font-medium select-none">
+      {starting || pending ? (
         <span className="flex items-center gap-1.5 text-fg-2">
           <Spinner className="size-2.5" />
-          {!compact && s.gateway.step}
+          {!compact && (starting ? s.gateway.step : "切换中…")}
         </span>
       ) : (
         <span className={cn(on ? "text-fg" : "text-fg-2")}>
@@ -28,17 +29,21 @@ export function TakeoverSwitch({ compact }: { compact?: boolean }) {
       )}
       <Tip
         content={
-          offline ? "后台服务未连接，无法修改接管状态（见顶部状态条）" : "启用或停止接管"
+          offline
+            ? "后台服务未连接，无法修改接管状态（见顶部状态条）"
+            : pending
+              ? "正在切换系统代理接管，请稍候"
+              : "启用或停止接管"
         }
       >
         <Switch
           checked={on}
           onChange={(v) => s.setTakeover(v)}
-          disabled={starting || offline}
+          disabled={starting || pending || offline}
           label="启用或停止接管"
         />
       </Tip>
-    </label>
+    </div>
   );
 }
 

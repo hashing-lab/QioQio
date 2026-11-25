@@ -6962,3 +6962,83 @@ async fn stage12_capability_runtime_control_api_e2e() {
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }
+
+#[tokio::test]
+async fn concurrent_takeover_requests_are_serialized_without_false_cross_process_lock() {
+    use qioqio_platform::backend::{
+        SystemProxyBackend, TakeoverSpec, VerifyExpectation, VerifyReport,
+    };
+    use qioqio_platform::error::Result as PlatformResult;
+    use qioqio_platform::model::{JsonMap, ProxySnapshot};
+
+    struct SlowApplyBackend {
+        inner: qioqio_platform::FakeSystemProxyBackend,
+    }
+
+    impl SystemProxyBackend for SlowApplyBackend {
+        fn read_snapshot(&self) -> PlatformResult<ProxySnapshot> {
+            self.inner.read_snapshot()
+        }
+        fn read_active(&self) -> PlatformResult<JsonMap> {
+            self.inner.read_active()
+        }
+        fn apply(&self, service: &str, spec: &TakeoverSpec) -> PlatformResult<()> {
+            std::thread::sleep(Duration::from_millis(200));
+            self.inner.apply(service, spec)
+        }
+        fn restore(&self, service: &str, config: &JsonMap) -> PlatformResult<()> {
+            self.inner.restore(service, config)
+        }
+        fn verify(&self, expected: &VerifyExpectation) -> PlatformResult<VerifyReport> {
+            self.inner.verify(expected)
+        }
+    }
+
+    let home = temp_home("takeconcurrent");
+    let mut options = support::test_options(&home);
+    options.system_proxy_backend = Some(std::sync::Arc::new(SlowApplyBackend {
+        inner: qioqio_platform::FakeSystemProxyBackend::new(),
+    }));
+    options.system_proxy_context = Some(fake_system_context());
+    let running = boot_with(home, options).await;
+
+    let (r1, r2) = tokio::join!(
+        http_request(
+            running.port(),
+            "POST",
+            "/api/takeover",
+            Some(running.token()),
+            Some("{}"),
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            http_request(
+                running.port(),
+                "POST",
+                "/api/takeover",
+                Some(running.token()),
+                Some("{}"),
+            )
+            .await
+        }
+    );
+
+    let mut statuses = [r1.status, r2.status];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 409], "r1={:?} r2={:?}", r1.body, r2.body);
+    let conflict = if r1.status == 409 { &r1 } else { &r2 };
+    let body = conflict.json();
+    assert_eq!(body["error"], "transaction_conflict", "{}", conflict.body);
+    let detail = body["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("already in progress"),
+        "expected inflight conflict message, got: {detail}"
+    );
+    assert!(
+        !detail.contains("another process"),
+        "must not misreport cross-process lock: {detail}"
+    );
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
