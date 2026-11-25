@@ -19,7 +19,6 @@ import { DEMO_MODE } from "@/lib/demo/demoMode";
 import { cn } from "@/lib/cn";
 import { Dot } from "@/components/ui/controls";
 import { DropdownMenu } from "@/components/ui/menu";
-import { QioLogo } from "@/components/agents/AgentIcon";
 
 function SidebarToggleIcon({ collapsed }: { collapsed: boolean }) {
   return (
@@ -241,18 +240,8 @@ export function Sidebar({
     >
       <div
         data-tauri-drag-region="deep"
-        className={cn(
-          "flex h-12 shrink-0 items-center justify-end border-b border-line pr-3",
-          showTrafficLightInset ? "pl-[122px]" : "pl-[50px]",
-        )}
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          <QioLogo size={18} />
-          <span className="truncate text-[13.5px] font-semibold tracking-tight text-fg">
-            QioQio
-          </span>
-        </div>
-      </div>
+        className="h-12 shrink-0 border-b border-line"
+      />
 
       <div className="thin-scroll flex flex-1 flex-col gap-0.5 overflow-y-auto px-2 py-3">
         {mainItems.map(item)}
