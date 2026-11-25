@@ -51,6 +51,7 @@ export async function persistCapabilityGovernance(
   governance: CapabilityGovernanceState;
   dataSource: CapabilityDataSource;
   capabilityRevision?: number;
+  snapshot?: CapabilitySnapshot;
 }> {
   if (DEMO_MODE) {
     return {
@@ -67,5 +68,6 @@ export async function persistCapabilityGovernance(
     governance: res.governance,
     dataSource: "daemon",
     capabilityRevision: res.capabilityRevision,
+    snapshot: res.snapshot,
   };
 }

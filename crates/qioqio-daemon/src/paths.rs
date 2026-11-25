@@ -251,6 +251,18 @@ impl Paths {
         self.home.join("skills")
     }
 
+    /// 能力上游数据源配置持久化文件（`<home>/config/capability-sources.json`，0600）。
+    #[must_use]
+    pub fn capability_sources_file(&self) -> PathBuf {
+        self.policy_dir.join("capability-sources.json")
+    }
+
+    /// 能力版本检测缓存状态（`<home>/runtime/router/state/capability-updates.json`，0600）。
+    #[must_use]
+    pub fn capability_updates_state_file(&self) -> PathBuf {
+        self.state_dir.join("capability-updates.json")
+    }
+
     /// Control API Bearer token 文件（0600）。
     #[must_use]
     pub fn control_token_file(&self) -> PathBuf {

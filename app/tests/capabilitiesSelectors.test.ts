@@ -6,10 +6,12 @@ import {
   effectiveSkillState,
   effectiveToolState,
   emptyCapabilitySnapshot,
+  isNamedConflictDismissed,
   stageLabel,
   stageTone,
   summarizeCapabilities,
   unresolvedConflicts,
+  unresolvedNamedConflictsCount,
 } from "../src/lib/capabilities/selectors";
 import type { PluginRecord } from "../src/lib/api/schema";
 import type { CapabilitySnapshot } from "../src/lib/capabilities/types";
@@ -224,15 +226,47 @@ describe("capabilities selectors", () => {
       canonicalStatus: "canonical",
       policyMode: "allow",
       requiresApproval: false,
-      reason: "已选定为规范版本",
+      reason: "已选定使用",
     });
     expect(effectiveSkillState(conflictSkillA, dups, conflicts, gov)).toEqual({
       enabled: false,
       canonicalStatus: "conflict_suppressed",
       policyMode: "deny",
       requiresApproval: false,
-      reason: "已在冲突处理中由规范版本替代",
+      reason: "已被选定版本替代",
     });
+
+    gov.resolutions = [
+      {
+        conflictKey: "deploy",
+        strategy: "dismissed",
+        resolvedAt: 2,
+      },
+    ];
+    expect(effectiveSkillState(conflictSkillA, dups, conflicts, gov).canonicalStatus).toBe(
+      "active",
+    );
+    expect(effectiveSkillState(conflictSkillB, dups, conflicts, gov).canonicalStatus).toBe(
+      "active",
+    );
+    const dismissedSnap = emptyCapabilitySnapshot();
+    dismissedSnap.conflicts = conflicts;
+    dismissedSnap.governance = gov;
+    expect(unresolvedConflicts(dismissedSnap).length).toBe(0);
+
+    dismissedSnap.mcpConflicts = [
+      {
+        conflictKey: "ctx7",
+        name: "context7",
+        serverIds: ["m1", "m2"],
+        sources: ["Claude Code", "Codex"],
+        sameTarget: true,
+      },
+    ];
+    expect(unresolvedNamedConflictsCount(dismissedSnap)).toBe(1);
+    dismissedSnap.governance.dismissedConflictKeys = ["mcp:ctx7"];
+    expect(isNamedConflictDismissed(dismissedSnap.governance, "mcp:ctx7")).toBe(true);
+    expect(unresolvedNamedConflictsCount(dismissedSnap)).toBe(0);
   });
 
   test("summarizeCapabilities, unresolvedConflicts, and computeLineDiff compute exact outputs", () => {

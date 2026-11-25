@@ -87,6 +87,7 @@ export function defaultGovernanceState(): CapabilityGovernanceState {
     },
     resolutions: [],
     dismissedSimilarIds: [],
+    dismissedConflictKeys: [],
     activity: [],
   };
 }
@@ -313,6 +314,9 @@ export function isResolutionValid(
   conflict: ConflictGroup,
 ): boolean {
   if (!res || res.stale) return false;
+  if (res.strategy === "dismissed" || res.strategy === "ignored") {
+    return true;
+  }
   if (
     res.strategy === "canonical" &&
     (!res.canonicalSkillId || !conflict.variants.some((v) => v.skillId === res.canonicalSkillId))
@@ -422,7 +426,7 @@ export function effectiveSkillState(
           canonicalStatus: "canonical",
           policyMode,
           requiresApproval,
-          reason: "已选定为规范版本",
+          reason: "已选定使用",
         };
       }
       return {
@@ -430,7 +434,7 @@ export function effectiveSkillState(
         canonicalStatus: "conflict_suppressed",
         policyMode: "deny",
         requiresApproval: false,
-        reason: "已在冲突处理中由规范版本替代",
+        reason: "已被选定版本替代",
       };
     }
   }
@@ -455,11 +459,28 @@ export function effectiveSkillState(
   };
 }
 
+export function isNamedConflictDismissed(
+  governance: CapabilityGovernanceState,
+  key: string,
+): boolean {
+  return (governance.dismissedConflictKeys ?? []).includes(key);
+}
+
 export function unresolvedConflicts(snapshot: CapabilitySnapshot): ConflictGroup[] {
   return snapshot.conflicts.filter((c) => {
     const res = resolutionForConflict(c.conflictKey, snapshot.governance.resolutions);
     return !isResolutionValid(res, c);
   });
+}
+
+export function unresolvedNamedConflictsCount(snapshot: CapabilitySnapshot): number {
+  const mcpCount = (snapshot.mcpConflicts ?? []).filter(
+    (mc) => !isNamedConflictDismissed(snapshot.governance, `mcp:${mc.conflictKey}`),
+  ).length;
+  const toolCount = (snapshot.toolConflicts ?? []).filter(
+    (tc) => !isNamedConflictDismissed(snapshot.governance, `tool:${tc.toolName}`),
+  ).length;
+  return mcpCount + toolCount;
 }
 
 export function summarizeCapabilities(snapshot: CapabilitySnapshot, plugins: PluginRecord[]) {

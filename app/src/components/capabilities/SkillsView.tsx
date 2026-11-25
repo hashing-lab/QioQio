@@ -1,13 +1,31 @@
 import * as React from "react";
-import { Download, Lock, Plus, Sparkles, Trash2, X } from "lucide-react";
+import { ArrowUpCircle, Download, Link2, Lock, Plus, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
 import { useQio } from "@/store/useQio";
 import { effectiveSkillState } from "@/lib/capabilities/selectors";
-import type { DiscoveredSkillRecord, LoadedSkillResult } from "@/lib/capabilities/types";
+import type { CapabilityUpdateItem, DiscoveredSkillRecord, LoadedSkillResult } from "@/lib/capabilities/types";
 import { clock } from "@/lib/format";
+import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
 import { Chip, Input, Select, Switch } from "@/components/ui/controls";
 import { DialogClose, DialogTitle, Drawer, Sheet } from "@/components/ui/dialog";
 import { DisclosureSection, EmptyState, SearchInput, SectionCard } from "@/components/ui/Primitives";
+
+function provenanceLabel(p: string): string {
+  switch (p) {
+    case "qioqio_source":
+      return "已绑定上游";
+    case "skill_lock":
+      return "安装来源记录";
+    case "git_remote":
+      return "Git 仓库";
+    case "frontmatter":
+      return "文档声明";
+    case "curated_catalog":
+      return "内置数据源";
+    default:
+      return "未关联";
+  }
+}
 
 export function SkillsView() {
   const s = useQio();
@@ -23,11 +41,42 @@ export function SkillsView() {
   const [loadingSkill, setLoadingSkill] = React.useState(false);
   const [createOpen, setCreateOpen] = React.useState(false);
   const [metaOpen, setMetaOpen] = React.useState(false);
+  const [bindOpen, setBindOpen] = React.useState(false);
+  const [bindRepo, setBindRepo] = React.useState("");
+  const [bindPath, setBindPath] = React.useState("");
+  const [bindRawUrl, setBindRawUrl] = React.useState("");
+
+  const skillUpdatesById = React.useMemo(() => {
+    const map = new Map<string, CapabilityUpdateItem>();
+    for (const it of s.capabilityUpdates?.items ?? []) {
+      if (it.targetKind === "skill") map.set(it.targetId, it);
+    }
+    return map;
+  }, [s.capabilityUpdates]);
+
+  const availableUpdates = React.useMemo(
+    () =>
+      (s.capabilityUpdates?.items ?? []).filter(
+        (it) => it.targetKind === "skill" && it.status === "update_available",
+      ),
+    [s.capabilityUpdates],
+  );
+  const managedUpdatableCount = React.useMemo(
+    () => availableUpdates.filter((it) => it.managedByQioqio).length,
+    [availableUpdates],
+  );
 
   React.useEffect(() => {
     setLoadedPreview(null);
     setSelectedRefPath("");
     setMetaOpen(false);
+    setBindOpen(false);
+    if (inspectSkill) {
+      const upd = skillUpdatesById.get(inspectSkill.id);
+      setBindRepo(upd?.upstreamRepo ?? "");
+      setBindPath(upd?.upstreamPath ?? "");
+      setBindRawUrl(upd?.rawUrl ?? "");
+    }
   }, [inspectSkill?.id]);
 
   React.useEffect(() => {
@@ -44,6 +93,7 @@ export function SkillsView() {
       .map((skill) => ({
         skill,
         eff: effectiveSkillState(skill, snap.exactDuplicates, snap.conflicts, snap.governance),
+        upd: skillUpdatesById.get(skill.id),
       }))
       .filter(({ skill, eff }) => {
         if (eff.canonicalStatus === "duplicate_suppressed" && statusFilter !== "conflict") {
@@ -65,7 +115,14 @@ export function SkillsView() {
           .toLowerCase()
           .includes(q);
       });
-  }, [snap, query, sourceFilter, statusFilter]);
+  }, [snap, query, sourceFilter, statusFilter, skillUpdatesById]);
+
+  const inspectUpd = inspectSkill ? skillUpdatesById.get(inspectSkill.id) : undefined;
+  const inspectIsManagedDir =
+    inspectSkill !== null &&
+    inspectSkill.source === "qioqio" &&
+    !inspectSkill.readOnly &&
+    !inspectSkill.filePath.startsWith("plugin://");
 
   return (
     <div className="flex flex-col gap-3">
@@ -102,11 +159,37 @@ export function SkillsView() {
           className="w-[125px]"
         />
         <div className="ml-auto flex items-center gap-2">
+          <Button
+            size="sm"
+            disabled={s.capabilityUpdatesChecking}
+            onClick={() => void s.checkCapabilityUpdates()}
+          >
+            <RefreshCw className={cn("size-3", s.capabilityUpdatesChecking && "animate-spin")} />
+            {s.capabilityUpdatesChecking ? "检查中…" : "检查更新"}
+          </Button>
           <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)}>
             <Plus className="size-3" /> 新建 Skill
           </Button>
         </div>
       </div>
+
+      {availableUpdates.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/30 bg-accent/5 px-4 py-2 text-[12px]">
+          <span className="font-medium text-fg">
+            发现 {availableUpdates.length} 个 Skill 有可用更新
+          </span>
+          {managedUpdatableCount > 0 && (
+            <Button
+              size="xs"
+              variant="tinted"
+              disabled={s.capabilityUpdatesChecking}
+              onClick={() => void s.applyAllCapabilityUpdates()}
+            >
+              <ArrowUpCircle className="size-3" /> 一键更新托管项（{managedUpdatableCount}）
+            </Button>
+          )}
+        </div>
+      )}
 
       <SectionCard>
         {enriched.length === 0 ? (
@@ -133,8 +216,9 @@ export function SkillsView() {
           </div>
         ) : (
           <div className="divide-y divide-line">
-            {enriched.map(({ skill, eff }) => {
+            {enriched.map(({ skill, eff, upd }) => {
               const localToggle = snap.governance.skillEnabled[skill.id] !== false;
+              const updating = Boolean(s.capabilityUpdatingIds[`skill:${skill.id}`]);
               const conflictStatus =
                 eff.canonicalStatus === "conflict_unresolved"
                   ? "unresolved"
@@ -161,9 +245,10 @@ export function SkillsView() {
                           <Lock className="size-2.5" /> 只读
                         </span>
                       )}
+                      {upd?.status === "update_available" && <Chip tone="info">有更新</Chip>}
                       {conflictStatus === "unresolved" && <Chip tone="warn">版本冲突</Chip>}
                       {conflictStatus === "suppressed" && (
-                        <span className="text-[11px] text-fg-3">已被规范版本替代</span>
+                        <span className="text-[11px] text-fg-3">已被选定版本替代</span>
                       )}
                     </div>
                     {skill.description && (
@@ -178,6 +263,22 @@ export function SkillsView() {
                     )}
                   </div>
                   <div className="flex shrink-0 items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                    {upd?.status === "update_available" && (
+                      <Button
+                        size="xs"
+                        variant="tinted"
+                        disabled={updating}
+                        title={
+                          upd.managedByQioqio
+                            ? "更新至上游最新版本"
+                            : "外部目录只读，将在 QioQio 中安装最新副本"
+                        }
+                        onClick={() => void s.applyCapabilityUpdate("skill", skill.id)}
+                      >
+                        <ArrowUpCircle className="size-3" />
+                        {updating ? "更新中…" : upd.managedByQioqio ? "更新" : "安装新版"}
+                      </Button>
+                    )}
                     {conflictStatus === "unresolved" && (
                       <Button size="xs" onClick={() => s.setCapabilitiesTab("conflicts")}>
                         处理冲突
@@ -257,6 +358,127 @@ export function SkillsView() {
             <div className="thin-scroll min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[12px]">
               {inspectSkill.description && (
                 <p className="text-[12.5px] text-fg-2">{inspectSkill.description}</p>
+              )}
+
+              {!inspectSkill.filePath.startsWith("plugin://") && (
+                <div className="space-y-2 rounded-lg border border-line bg-surface p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-fg">上游与版本</span>
+                      <span className="text-[11px] text-fg-3">
+                        {inspectUpd ? provenanceLabel(inspectUpd.provenance) : "未关联"}
+                      </span>
+                      {inspectUpd?.status === "update_available" && (
+                        <Chip tone="info">
+                          可更新{inspectUpd.remoteVersion ? ` (${inspectUpd.remoteVersion})` : ""}
+                        </Chip>
+                      )}
+                      {inspectUpd?.status === "up_to_date" && (
+                        <Chip tone="ok">已是最新</Chip>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {inspectIsManagedDir && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => setBindOpen((v) => !v)}
+                        >
+                          <Link2 className="size-3" /> 关联上游
+                        </Button>
+                      )}
+                      <Button
+                        size="xs"
+                        disabled={s.capabilityUpdatesChecking}
+                        onClick={() =>
+                          void s.checkCapabilityUpdates({
+                            targetKind: "skill",
+                            targetId: inspectSkill.id,
+                          })
+                        }
+                      >
+                        <RefreshCw
+                          className={cn("size-3", s.capabilityUpdatesChecking && "animate-spin")}
+                        />
+                        检查
+                      </Button>
+                      {inspectUpd?.status === "update_available" && (
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          disabled={Boolean(s.capabilityUpdatingIds[`skill:${inspectSkill.id}`])}
+                          onClick={() => void s.applyCapabilityUpdate("skill", inspectSkill.id)}
+                        >
+                          <ArrowUpCircle className="size-3" />
+                          {inspectIsManagedDir ? "立即更新" : "安装新版到 QioQio"}
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  {(inspectUpd?.upstreamRepo || inspectUpd?.upstreamUrl || inspectUpd?.error) && (
+                    <div className="space-y-0.5 text-[11px] text-fg-2">
+                      {inspectUpd.sourceLabel && (
+                        <div>来源：{inspectUpd.sourceLabel}</div>
+                      )}
+                      {inspectUpd.upstreamRepo && (
+                        <div className="font-mono">
+                          {inspectUpd.upstreamRepo}
+                          {inspectUpd.upstreamPath ? ` · ${inspectUpd.upstreamPath}` : ""}
+                        </div>
+                      )}
+                      {inspectUpd.error && (
+                        <div className="text-err">检查失败：{inspectUpd.error}</div>
+                      )}
+                    </div>
+                  )}
+                  {bindOpen && inspectIsManagedDir && (
+                    <div className="space-y-2 border-t border-line pt-2.5 text-[11.5px]">
+                      <div className="grid grid-cols-[72px_1fr] items-center gap-2">
+                        <span className="text-fg-3">GitHub 仓库</span>
+                        <Input
+                          value={bindRepo}
+                          onChange={(e) => setBindRepo(e.target.value)}
+                          placeholder="owner/repo"
+                          className="h-7 font-mono"
+                        />
+                        <span className="text-fg-3">文件路径</span>
+                        <Input
+                          value={bindPath}
+                          onChange={(e) => setBindPath(e.target.value)}
+                          placeholder="如 skills/my-skill/SKILL.md"
+                          className="h-7 font-mono"
+                        />
+                        <span className="text-fg-3">或 Raw URL</span>
+                        <Input
+                          value={bindRawUrl}
+                          onChange={(e) => setBindRawUrl(e.target.value)}
+                          placeholder="https://..."
+                          className="h-7 font-mono"
+                        />
+                      </div>
+                      <div className="flex justify-end gap-1.5">
+                        <Button size="xs" onClick={() => setBindOpen(false)}>
+                          取消
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          onClick={async () => {
+                            const ok = await s.bindSkillUpstream({
+                              skillId: inspectSkill.id,
+                              repo: bindRepo.trim() || undefined,
+                              skillPath: bindPath.trim() || undefined,
+                              rawUrl: bindRawUrl.trim() || undefined,
+                            });
+                            if (ok) setBindOpen(false);
+                          }}
+                        >
+                          保存关联
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
 
               {((inspectSkill.references?.length ?? 0) > 0 ||

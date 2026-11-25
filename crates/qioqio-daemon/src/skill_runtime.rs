@@ -628,6 +628,30 @@ impl SkillRuntime {
         Ok(skill_md)
     }
 
+    /// 直接将完整的 `SKILL.md` Markdown 内容写入 QioQio 自有 `<home>/skills/<slug>/SKILL.md`（用于上游同步更新，绝不写入外部 Agent 目录）。
+    ///
+    /// # Errors
+    /// slug 非法、路径越界或写入失败。
+    pub fn write_raw_qioqio_skill(&self, raw_slug: &str, raw_markdown: &str) -> Result<PathBuf, String> {
+        let slug = sanitize_qioqio_slug(raw_slug)?;
+        fs::create_dir_all(&self.qioqio_skills_dir)
+            .map_err(|e| format!("create qioqio skills dir failed: {e}"))?;
+        let base_canon = fs::canonicalize(&self.qioqio_skills_dir)
+            .map_err(|e| format!("canonicalize qioqio skills dir failed: {e}"))?;
+        let pkg_dir = self.qioqio_skills_dir.join(&slug);
+        fs::create_dir_all(&pkg_dir).map_err(|e| format!("create skill dir failed: {e}"))?;
+        let pkg_canon = fs::canonicalize(&pkg_dir)
+            .map_err(|e| format!("canonicalize skill dir failed: {e}"))?;
+        if !pkg_canon.starts_with(&base_canon) {
+            return Err("skill package directory escaped qioqio skills root".into());
+        }
+        let skill_md = pkg_canon.join("SKILL.md");
+        write_private_atomic(&skill_md, raw_markdown.as_bytes())
+            .map_err(|e| format!("write skill failed: {e}"))?;
+        self.invalidate_all();
+        Ok(skill_md)
+    }
+
     /// 仅从 `<home>/skills/` 删除 QioQio 自有 Skill。
     ///
     /// # Errors
@@ -780,7 +804,7 @@ fn validate_relative_package_subpath(raw: &str) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
-fn sanitize_qioqio_slug(raw: &str) -> Result<String, String> {
+pub(crate) fn sanitize_qioqio_slug(raw: &str) -> Result<String, String> {
     let s = raw.trim();
     if s.is_empty() || s.len() > 64 {
         return Err("skill slug must be 1..=64 characters".into());

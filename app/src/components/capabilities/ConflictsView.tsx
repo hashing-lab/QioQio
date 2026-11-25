@@ -1,7 +1,12 @@
 import * as React from "react";
-import { Check, CheckCircle2, GitCompare, History, RotateCcw } from "lucide-react";
+import { Check, CheckCircle2, Eye, EyeOff, GitCompare, History, RotateCcw } from "lucide-react";
 import { useQio } from "@/store/useQio";
-import { computeLineDiff, isResolutionValid, resolutionForConflict } from "@/lib/capabilities/selectors";
+import {
+  computeLineDiff,
+  isNamedConflictDismissed,
+  isResolutionValid,
+  resolutionForConflict,
+} from "@/lib/capabilities/selectors";
 import { clock } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
@@ -18,6 +23,51 @@ export function ConflictsView() {
   const [simOpen, setSimOpen] = React.useState(false);
   const [histOpen, setHistOpen] = React.useState(false);
 
+  const dismissedConflictsCount = React.useMemo(
+    () =>
+      snap.conflicts.filter((c) => {
+        const res = resolutionForConflict(c.conflictKey, snap.governance.resolutions);
+        return res?.strategy === "dismissed" || res?.strategy === "ignored";
+      }).length,
+    [snap.conflicts, snap.governance.resolutions],
+  );
+
+  const visibleConflicts = React.useMemo(
+    () =>
+      snap.conflicts.filter((c) => {
+        if (showDismissed) return true;
+        const res = resolutionForConflict(c.conflictKey, snap.governance.resolutions);
+        return res?.strategy !== "dismissed" && res?.strategy !== "ignored";
+      }),
+    [snap.conflicts, snap.governance.resolutions, showDismissed],
+  );
+
+  const allMcpConflicts = snap.mcpConflicts ?? [];
+  const allToolConflicts = snap.toolConflicts ?? [];
+  const visibleMcpConflicts = React.useMemo(
+    () =>
+      allMcpConflicts.filter(
+        (mc) => showDismissed || !isNamedConflictDismissed(snap.governance, `mcp:${mc.conflictKey}`),
+      ),
+    [allMcpConflicts, snap.governance, showDismissed],
+  );
+  const visibleToolConflicts = React.useMemo(
+    () =>
+      allToolConflicts.filter(
+        (tc) => showDismissed || !isNamedConflictDismissed(snap.governance, `tool:${tc.toolName}`),
+      ),
+    [allToolConflicts, snap.governance, showDismissed],
+  );
+  const dismissedNamedCount =
+    allMcpConflicts.length -
+    allMcpConflicts.filter(
+      (mc) => !isNamedConflictDismissed(snap.governance, `mcp:${mc.conflictKey}`),
+    ).length +
+    (allToolConflicts.length -
+      allToolConflicts.filter(
+        (tc) => !isNamedConflictDismissed(snap.governance, `tool:${tc.toolName}`),
+      ).length);
+
   const visibleSimilar = React.useMemo(
     () =>
       snap.similarCandidates.filter(
@@ -26,23 +76,46 @@ export function ConflictsView() {
     [snap.similarCandidates, snap.governance.dismissedSimilarIds, showDismissed],
   );
 
+  const totalDismissed =
+    dismissedConflictsCount + dismissedNamedCount + snap.governance.dismissedSimilarIds.length;
   const hasMcpOrToolConflicts =
-    (snap.mcpConflicts?.length ?? 0) > 0 || (snap.toolConflicts?.length ?? 0) > 0;
+    visibleMcpConflicts.length > 0 || visibleToolConflicts.length > 0 || (showDismissed && (allMcpConflicts.length > 0 || allToolConflicts.length > 0));
 
   return (
     <div className="flex flex-col gap-3">
+      {totalDismissed > 0 && (
+        <div className="flex justify-end">
+          <Button size="xs" variant="ghost" onClick={() => setShowDismissed((v) => !v)}>
+            {showDismissed ? <EyeOff className="size-3" /> : <Eye className="size-3" />}
+            {showDismissed ? "隐藏已忽略" : `显示已忽略 (${totalDismissed})`}
+          </Button>
+        </div>
+      )}
+
       {snap.conflicts.length === 0 ? (
         <EmptyState
           compact
           icon={<CheckCircle2 className="size-4 text-ok" />}
           title="暂无版本冲突"
         />
+      ) : visibleConflicts.length === 0 ? (
+        <EmptyState
+          compact
+          icon={<CheckCircle2 className="size-4 text-ok" />}
+          title={`已忽略 ${dismissedConflictsCount} 项版本冲突`}
+          action={
+            <Button size="xs" onClick={() => setShowDismissed(true)}>
+              显示已忽略
+            </Button>
+          }
+        />
       ) : (
-        <SectionCard title={`版本冲突（${snap.conflicts.length}）`}>
+        <SectionCard title={`版本冲突（${visibleConflicts.length}）`}>
           <div className="divide-y divide-line">
-            {snap.conflicts.map((conflict) => {
+            {visibleConflicts.map((conflict) => {
               const res = resolutionForConflict(conflict.conflictKey, snap.governance.resolutions);
               const resValid = isResolutionValid(res, conflict);
+              const isDismissed = res?.strategy === "dismissed" || res?.strategy === "ignored";
               const leftId = selectedLeft[conflict.conflictKey] ?? conflict.variants[0]?.skillId;
               const rightId =
                 selectedRight[conflict.conflictKey] ??
@@ -54,35 +127,65 @@ export function ConflictsView() {
                 conflict.variants[1] ??
                 conflict.variants[0];
               const diffLines =
-                leftVar && rightVar ? computeLineDiff(leftVar.content, rightVar.content) : [];
+                leftVar && rightVar && !isDismissed
+                  ? computeLineDiff(leftVar.content, rightVar.content)
+                  : [];
 
               return (
-                <div key={conflict.conflictKey} className="space-y-3 p-4 text-[12px]">
+                <div
+                  key={conflict.conflictKey}
+                  className={cn("space-y-3 p-4 text-[12px]", isDismissed && "opacity-70")}
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <GitCompare className="size-4 text-warn" />
+                      <GitCompare className={cn("size-4", isDismissed ? "text-fg-3" : "text-warn")} />
                       <span className="text-[13.5px] font-semibold text-fg">{conflict.name}</span>
                       <span className="text-[11.5px] text-fg-3">
                         {conflict.variants.length} 个版本
                       </span>
-                      {res && resValid ? (
+                      {isDismissed ? (
+                        <Chip>已忽略</Chip>
+                      ) : res && resValid ? (
                         <Chip tone="ok">
-                          {res.strategy === "canonical" ? "已选定规范版本" : "已保留多版本"}
+                          {res.strategy === "canonical" ? "已选定版本" : "已保留多版本"}
                         </Chip>
                       ) : res && !resValid ? (
-                        <Chip tone="warn">{res.staleReason || "裁决已失效"}</Chip>
+                        <Chip tone="warn">{res.staleReason || "配置已失效"}</Chip>
                       ) : (
                         <Chip tone="warn">待处理</Chip>
                       )}
                     </div>
-                    <Button
-                      size="xs"
-                      onClick={() =>
-                        void s.resolveCapabilityConflict(conflict.conflictKey, "keep_multiple")
-                      }
-                    >
-                      保留多个版本
-                    </Button>
+                    <div className="flex items-center gap-1.5">
+                      {isDismissed ? (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => void s.restoreCapabilityConflict(conflict.conflictKey)}
+                        >
+                          <RotateCcw className="size-3" /> 恢复
+                        </Button>
+                      ) : (
+                        <>
+                          <Button
+                            size="xs"
+                            onClick={() =>
+                              void s.resolveCapabilityConflict(conflict.conflictKey, "keep_multiple")
+                            }
+                          >
+                            保留多个版本
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() =>
+                              void s.resolveCapabilityConflict(conflict.conflictKey, "dismissed")
+                            }
+                          >
+                            忽略
+                          </Button>
+                        </>
+                      )}
+                    </div>
                   </div>
 
                   <div className="grid gap-2 md:grid-cols-2">
@@ -103,7 +206,7 @@ export function ConflictsView() {
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="font-medium text-fg">{v.sourceLabel}</span>
                               <span className="font-mono text-[11px] text-fg-3">v{v.version}</span>
-                              {isCanonical && <Chip tone="ok">规范版本</Chip>}
+                              {isCanonical && <Chip tone="ok">当前使用</Chip>}
                             </div>
                             <div className="mt-1 truncate font-mono text-[10.5px] text-fg-3">
                               {v.filePath}
@@ -121,14 +224,14 @@ export function ConflictsView() {
                             }
                           >
                             {isCanonical ? <Check className="size-3" /> : null}
-                            {isCanonical ? "当前规范" : "设为规范"}
+                            {isCanonical ? "已使用" : "使用它"}
                           </Button>
                         </div>
                       );
                     })}
                   </div>
 
-                  {leftVar && rightVar && conflict.variants.length >= 2 && (
+                  {!isDismissed && leftVar && rightVar && conflict.variants.length >= 2 && (
                     <div className="rounded-lg border border-line bg-black/[0.02] p-3 dark:bg-white/[0.02]">
                       <div className="mb-2 flex flex-wrap items-center gap-2 text-[11.5px]">
                         <span className="font-medium text-fg-2">内容对比：</span>
@@ -184,34 +287,74 @@ export function ConflictsView() {
 
       {hasMcpOrToolConflicts && (
         <div className="grid gap-3 lg:grid-cols-2">
-          {(snap.mcpConflicts?.length ?? 0) > 0 && (
-            <SectionCard title={`MCP 服务重名（${snap.mcpConflicts!.length}）`}>
+          {visibleMcpConflicts.length > 0 && (
+            <SectionCard title={`MCP 服务重名（${visibleMcpConflicts.length}）`}>
               <div className="divide-y divide-line">
-                {snap.mcpConflicts!.map((mc) => (
-                  <div key={mc.conflictKey} className="px-4 py-2.5 text-[12px]">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium text-fg">{mc.name}</span>
-                      <Chip tone={mc.sameTarget ? "ok" : "warn"}>
-                        {mc.sameTarget ? "同目标" : "配置不同"}
-                      </Chip>
-                      <span className="text-[11px] text-fg-3">{mc.sources.join("、")}</span>
+                {visibleMcpConflicts.map((mc) => {
+                  const key = `mcp:${mc.conflictKey}`;
+                  const dismissed = isNamedConflictDismissed(snap.governance, key);
+                  return (
+                    <div
+                      key={mc.conflictKey}
+                      className={cn(
+                        "flex items-center justify-between gap-2 px-4 py-2.5 text-[12px]",
+                        dismissed && "opacity-60",
+                      )}
+                    >
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <span className="font-medium text-fg">{mc.name}</span>
+                        <Chip tone={mc.sameTarget ? "ok" : "warn"}>
+                          {mc.sameTarget ? "同目标" : "配置不同"}
+                        </Chip>
+                        <span className="truncate text-[11px] text-fg-3">
+                          {mc.sources.join("、")}
+                        </span>
+                      </div>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => void s.dismissNamedConflict(key, !dismissed)}
+                      >
+                        {dismissed ? <RotateCcw className="size-3" /> : null}
+                        {dismissed ? "恢复" : "忽略"}
+                      </Button>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </SectionCard>
           )}
-          {(snap.toolConflicts?.length ?? 0) > 0 && (
-            <SectionCard title={`Tool 重名（${snap.toolConflicts!.length}）`}>
+          {visibleToolConflicts.length > 0 && (
+            <SectionCard title={`Tool 重名（${visibleToolConflicts.length}）`}>
               <div className="divide-y divide-line">
-                {snap.toolConflicts!.map((tc) => (
-                  <div key={tc.toolName} className="px-4 py-2.5 text-[12px]">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono font-medium text-fg">{tc.toolName}</span>
-                      <span className="text-[11px] text-warn">{tc.sources.join("、")}</span>
+                {visibleToolConflicts.map((tc) => {
+                  const key = `tool:${tc.toolName}`;
+                  const dismissed = isNamedConflictDismissed(snap.governance, key);
+                  return (
+                    <div
+                      key={tc.toolName}
+                      className={cn(
+                        "flex items-center justify-between gap-2 px-4 py-2.5 text-[12px]",
+                        dismissed && "opacity-60",
+                      )}
+                    >
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <span className="font-mono font-medium text-fg">{tc.toolName}</span>
+                        <span className="truncate text-[11px] text-warn">
+                          {tc.sources.join("、")}
+                        </span>
+                      </div>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => void s.dismissNamedConflict(key, !dismissed)}
+                      >
+                        {dismissed ? <RotateCcw className="size-3" /> : null}
+                        {dismissed ? "恢复" : "忽略"}
+                      </Button>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </SectionCard>
           )}
@@ -255,15 +398,6 @@ export function ConflictsView() {
         onToggle={() => setSimOpen((v) => !v)}
       >
         <div className="space-y-2">
-          {snap.governance.dismissedSimilarIds.length > 0 && (
-            <div className="flex justify-end">
-              <Button size="xs" variant="ghost" onClick={() => setShowDismissed((v) => !v)}>
-                {showDismissed
-                  ? "隐藏已忽略"
-                  : `显示已忽略 (${snap.governance.dismissedSimilarIds.length})`}
-              </Button>
-            </div>
-          )}
           {visibleSimilar.length === 0 ? (
             <div className="text-[12px] text-fg-3">暂无相似候选。</div>
           ) : (
@@ -305,13 +439,13 @@ export function ConflictsView() {
       </DisclosureSection>
 
       <DisclosureSection
-        title="裁决历史"
+        title="处理历史"
         badge={<Chip>{snap.governance.resolutions.length}</Chip>}
         open={histOpen}
         onToggle={() => setHistOpen((v) => !v)}
       >
         {snap.governance.resolutions.length === 0 ? (
-          <div className="text-[12px] text-fg-3">暂无裁决记录。</div>
+          <div className="text-[12px] text-fg-3">暂无处理记录。</div>
         ) : (
           <div className="divide-y divide-line">
             {snap.governance.resolutions.map((rec) => (
@@ -323,10 +457,12 @@ export function ConflictsView() {
                 <span className="font-medium text-fg">{rec.conflictKey}</span>
                 <span className="text-[11.5px] text-fg-2">
                   {rec.strategy === "canonical"
-                    ? "规范版本"
+                    ? "已选定版本"
                     : rec.strategy === "keep_multiple"
                       ? "保留多版本"
-                      : rec.strategy}
+                      : rec.strategy === "dismissed" || rec.strategy === "ignored"
+                        ? "已忽略"
+                        : rec.strategy}
                 </span>
                 {rec.stale && <Chip tone="warn">已失效</Chip>}
                 {(rec.staleReason || rec.note) && (

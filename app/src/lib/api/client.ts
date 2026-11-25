@@ -646,15 +646,13 @@ export const api = {
       simulateFailure?: boolean;
     },
   ) =>
-    apiRequest<{
-      updated: boolean;
-      rolledBack: boolean;
-      error?: string;
-      plugin: import("./schema").PluginRecord;
-    }>(`/api/plugins/${encodeURIComponent(id)}/update`, {
-      method: "POST",
-      body,
-    }),
+    apiRequest<import("./schema").PluginUpdateOutcome>(
+      `/api/plugins/${encodeURIComponent(id)}/update`,
+      {
+        method: "POST",
+        body,
+      },
+    ),
 
   rollbackPlugin: (id: string) =>
     apiRequest<{ plugin: import("./schema").PluginRecord }>(
@@ -966,6 +964,7 @@ export const api = {
       governance: import("@/lib/capabilities/types").CapabilityGovernanceState;
       capabilityRevision?: number;
       catalogChanged?: boolean;
+      snapshot?: import("@/lib/capabilities/types").CapabilitySnapshot;
     }>("/api/capabilities/governance", {
       method: "PUT",
       body: {
@@ -1190,4 +1189,96 @@ export const api = {
 
   mcpClientSnippets: () =>
     apiRequest<import("@/lib/capabilities/types").McpClientSnippets>("/api/mcp/client-snippets"),
+
+  capabilityUpdates: (signal?: AbortSignal) =>
+    apiRequest<import("@/lib/capabilities/types").CapabilityUpdatesSnapshot>(
+      "/api/capabilities/updates",
+      { signal },
+    ),
+
+  checkCapabilityUpdates: (input?: { targetKind?: string; targetId?: string }) =>
+    apiRequest<import("@/lib/capabilities/types").CapabilityUpdatesSnapshot>(
+      "/api/capabilities/updates/check",
+      {
+        method: "POST",
+        body: input ?? {},
+        timeoutMs: 45_000,
+      },
+    ),
+
+  applyCapabilityUpdate: (input: { targetKind: string; targetId: string }) =>
+    apiRequest<{
+      ok: boolean;
+      installedAsQioqioCopy: boolean;
+      path?: string;
+      pluginOutcome?: import("./schema").PluginUpdateOutcome;
+      snapshot: import("@/lib/capabilities/types").CapabilitySnapshot;
+      updates: import("@/lib/capabilities/types").CapabilityUpdatesSnapshot;
+      error?: string;
+    }>("/api/capabilities/updates/apply", {
+      method: "POST",
+      body: input,
+      timeoutMs: 45_000,
+    }),
+
+  applyAllCapabilityUpdates: () =>
+    apiRequest<{
+      ok: boolean;
+      updatedCount: number;
+      failedCount: number;
+      results: import("@/lib/capabilities/types").CapabilityUpdateApplyResult[];
+      snapshot: import("@/lib/capabilities/types").CapabilitySnapshot;
+      updates: import("@/lib/capabilities/types").CapabilityUpdatesSnapshot;
+    }>("/api/capabilities/updates/apply-all", {
+      method: "POST",
+      body: {},
+      timeoutMs: 90_000,
+    }),
+
+  putCapabilityUpdateConfig: (
+    config: import("@/lib/capabilities/types").CapabilityUpdateConfig,
+  ) =>
+    apiRequest<{
+      config: import("@/lib/capabilities/types").CapabilityUpdateConfig;
+      updates: import("@/lib/capabilities/types").CapabilityUpdatesSnapshot;
+    }>("/api/capabilities/updates/config", {
+      method: "PUT",
+      body: config,
+    }),
+
+  upsertCapabilityUpstreamSource: (
+    source: import("@/lib/capabilities/types").UpstreamSourceSpec,
+  ) =>
+    apiRequest<{
+      source: import("@/lib/capabilities/types").UpstreamSourceSpec;
+      updates: import("@/lib/capabilities/types").CapabilityUpdatesSnapshot;
+    }>("/api/capabilities/updates/sources", {
+      method: "POST",
+      body: source,
+    }),
+
+  deleteCapabilityUpstreamSource: (id: string) =>
+    apiRequest<{
+      ok: true;
+      updates: import("@/lib/capabilities/types").CapabilityUpdatesSnapshot;
+    }>(`/api/capabilities/updates/sources/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  bindSkillUpstream: (input: {
+    skillId?: string;
+    slug?: string;
+    repo?: string;
+    skillPath?: string;
+    branch?: string;
+    rawUrl?: string;
+    sourceId?: string;
+  }) =>
+    apiRequest<{
+      ok: true;
+      updates: import("@/lib/capabilities/types").CapabilityUpdatesSnapshot;
+    }>("/api/capabilities/updates/bind", {
+      method: "POST",
+      body: input,
+    }),
 };

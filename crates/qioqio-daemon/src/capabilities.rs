@@ -477,6 +477,8 @@ pub struct CapabilityGovernanceState {
     pub policies: CapabilityPolicies,
     pub resolutions: Vec<ConflictResolutionRecord>,
     pub dismissed_similar_ids: Vec<String>,
+    #[serde(default)]
+    pub dismissed_conflict_keys: Vec<String>,
     pub activity: Vec<CapabilityActivityEvent>,
 }
 
@@ -493,6 +495,7 @@ impl Default for CapabilityGovernanceState {
             policies: CapabilityPolicies::default(),
             resolutions: Vec::new(),
             dismissed_similar_ids: Vec::new(),
+            dismissed_conflict_keys: Vec::new(),
             activity: Vec::new(),
         }
     }
@@ -2192,15 +2195,21 @@ fn scan_skills_dir(
 }
 
 #[derive(Default)]
-struct SkillFrontmatter {
-    name: Option<String>,
-    description: Option<String>,
-    version: Option<String>,
-    tags: Vec<String>,
+pub(crate) struct SkillFrontmatter {
+    pub(crate) name: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) source: Option<String>,
+    pub(crate) repository: Option<String>,
+    pub(crate) upstream: Option<String>,
+    pub(crate) update_url: Option<String>,
+    pub(crate) tags: Vec<String>,
 }
 
-fn parse_skill_frontmatter(content: &str) -> SkillFrontmatter {
+pub(crate) fn parse_skill_frontmatter(content: &str) -> SkillFrontmatter {
     let mut fm = SkillFrontmatter::default();
+    let mut metadata_version: Option<String> = None;
+    let mut in_metadata = false;
     let trimmed = content.trim_start_matches('\u{feff}');
     let Some(rest) = trimmed
         .strip_prefix("---\n")
@@ -2215,21 +2224,53 @@ fn parse_skill_frontmatter(content: &str) -> SkillFrontmatter {
         return fm;
     };
     for line in yaml_block.lines() {
-        let Some((k, v)) = line.split_once(':') else {
+        let trimmed_line = line.trim();
+        if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
+            continue;
+        }
+        let indented = line.starts_with(' ') || line.starts_with('\t');
+        if !indented {
+            in_metadata = false;
+        }
+        let Some((k, v)) = trimmed_line.split_once(':') else {
             continue;
         };
         let key = k.trim();
         let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+        if !indented && key == "metadata" && val.is_empty() {
+            in_metadata = true;
+            continue;
+        }
         if val.is_empty() {
+            continue;
+        }
+        if in_metadata && indented {
+            match key {
+                "version" => metadata_version = Some(val),
+                "source" if fm.source.is_none() => fm.source = Some(val),
+                "repository" | "repo" if fm.repository.is_none() => fm.repository = Some(val),
+                "upstream" if fm.upstream.is_none() => fm.upstream = Some(val),
+                "update_url" | "updateUrl" | "update-url" if fm.update_url.is_none() => {
+                    fm.update_url = Some(val);
+                }
+                _ => {}
+            }
             continue;
         }
         match key {
             "name" => fm.name = Some(val),
             "description" => fm.description = Some(val),
             "version" => fm.version = Some(val),
+            "source" => fm.source = Some(val),
+            "repository" | "repo" => fm.repository = Some(val),
+            "upstream" => fm.upstream = Some(val),
+            "update_url" | "updateUrl" | "update-url" => fm.update_url = Some(val),
             "license" => fm.tags.push(format!("license:{val}")),
             _ => {}
         }
+    }
+    if fm.version.is_none() {
+        fm.version = metadata_version;
     }
     fm
 }
@@ -2979,7 +3020,10 @@ fn validate_conflict_resolutions(
                     )
                 })
                 .collect();
-            if res.strategy == "canonical"
+            if matches!(res.strategy.as_str(), "dismissed" | "ignored") {
+                res.stale = false;
+                res.stale_reason = None;
+            } else if res.strategy == "canonical"
                 && !res
                     .canonical_skill_id
                     .as_deref()
@@ -3616,6 +3660,16 @@ fn merge_older_governance_conservatively(
     for (k, &v) in &cur.mcp_authorized {
         if !v {
             next.mcp_authorized.insert(k.clone(), false);
+        }
+    }
+    for key in &cur.dismissed_conflict_keys {
+        if !next.dismissed_conflict_keys.contains(key) {
+            next.dismissed_conflict_keys.push(key.clone());
+        }
+    }
+    for id in &cur.dismissed_similar_ids {
+        if !next.dismissed_similar_ids.contains(id) {
+            next.dismissed_similar_ids.push(id.clone());
         }
     }
 }
@@ -4860,7 +4914,7 @@ pub(crate) fn normalize_skill_name(raw: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut s = String::with_capacity(64);
     for b in digest {
@@ -5298,6 +5352,8 @@ args = ["--secret", "codex_arg_secret"]
                 config_schema: json!({"type": "object", "properties": {"apiKey": {"type": "string"}}}),
                 integrity: None,
                 ui_slot: None,
+                update_url: None,
+                homepage: None,
             },
             origin: qioqio_contract::PluginOrigin::BuiltinOfficial,
             trust_boundary: qioqio_contract::PluginTrustBoundary::InProcessBuiltin,
@@ -5600,5 +5656,85 @@ Authorization = "Bearer tok-alpha"
         assert_eq!(pkg_hash.len(), 64);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dismissed_conflict_strategy_stays_non_stale_and_unblocked() {
+        let tmp = std::env::temp_dir().join(format!("qioqio-cap-dismiss-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_home = tmp.join("home");
+        fs::create_dir_all(fake_home.join(".claude/skills/deploy")).unwrap();
+        fs::create_dir_all(fake_home.join(".codex/skills/deploy")).unwrap();
+        fs::write(
+            fake_home.join(".claude/skills/deploy/SKILL.md"),
+            "---\nname: deploy\nversion: 1.0.0\n---\nClaude v1\n",
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join(".codex/skills/deploy/SKILL.md"),
+            "---\nname: deploy\nversion: 2.0.0\n---\nCodex v2\n",
+        )
+        .unwrap();
+
+        let store = CapabilityStore::load_or_init(tmp.join("capabilities.json"));
+        let snap1 = store.scan_with_dirs(Some(&fake_home), &[], None, &[], &[], None, 1_000);
+        assert_eq!(snap1.conflicts.len(), 1);
+
+        let mut gov = snap1.governance.clone();
+        gov.resolutions.push(ConflictResolutionRecord {
+            conflict_key: "deploy".into(),
+            strategy: "dismissed".into(),
+            canonical_skill_id: None,
+            note: Some("ignored by user".into()),
+            resolved_at: 2_000,
+            ..ConflictResolutionRecord::default()
+        });
+        gov.dismissed_conflict_keys.push("mcp:context7".into());
+        let (saved, outcome) = store
+            .update_governance_checked(gov, Some(snap1.governance.revision), None, 2_000)
+            .unwrap();
+        assert!(!saved.resolutions[0].stale);
+        assert_eq!(
+            saved.dismissed_conflict_keys,
+            vec!["mcp:context7".to_string()]
+        );
+        assert!(
+            outcome
+                .snapshot
+                .skills
+                .iter()
+                .filter(|s| s.normalized_name == "deploy")
+                .all(|s| s.blocked_reason.is_none())
+        );
+
+        // 修改其中一个变体内容后重扫，dismissed 裁决依然保持非 stale
+        fs::write(
+            fake_home.join(".claude/skills/deploy/SKILL.md"),
+            "---\nname: deploy\nversion: 1.1.0\n---\nClaude v1.1\n",
+        )
+        .unwrap();
+        let after_edit = store.scan_with_dirs(Some(&fake_home), &[], None, &[], &[], None, 3_000);
+        assert!(!after_edit.governance.resolutions[0].stale);
+
+        let reloaded = CapabilityStore::load_or_init(tmp.join("capabilities.json"));
+        assert_eq!(
+            reloaded.snapshot().governance.dismissed_conflict_keys,
+            vec!["mcp:context7".to_string()]
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_skill_frontmatter_extracts_nested_metadata_version_and_upstream_fields() {
+        let md = "---\nname: impeccable\ndescription: \"Design skill\"\nsource: pbakaus/impeccable\nmetadata:\n  version: 4.8.2\n  update_url: https://example.com/impeccable/SKILL.md\n---\nBody\n";
+        let fm = parse_skill_frontmatter(md);
+        assert_eq!(fm.name.as_deref(), Some("impeccable"));
+        assert_eq!(fm.version.as_deref(), Some("4.8.2"));
+        assert_eq!(fm.source.as_deref(), Some("pbakaus/impeccable"));
+        assert_eq!(
+            fm.update_url.as_deref(),
+            Some("https://example.com/impeccable/SKILL.md")
+        );
     }
 }

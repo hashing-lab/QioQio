@@ -2154,6 +2154,10 @@ pub struct PluginManifest {
     pub integrity: Option<PluginIntegrityMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_slot: Option<PluginUiSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homepage: Option<String>,
 }
 
 /// 升级前快照（支持失败自动回滚与显式版本回滚）。
@@ -4730,6 +4734,8 @@ mod tests {
                 signer: Some("QioQio Release Key".into()),
             }),
             ui_slot: Some(PluginUiSlot::TrafficAnalytics),
+            update_url: None,
+            homepage: None,
         };
         let mj = serde_json::to_value(&manifest).unwrap();
         assert_eq!(mj["pluginApiVersion"], PLUGIN_API_VERSION);

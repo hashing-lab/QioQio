@@ -25,6 +25,7 @@ pub mod ca;
 pub mod capabilities;
 pub mod capability_bridge;
 pub mod capability_sync;
+pub mod capability_updates;
 pub mod config;
 pub mod control;
 pub mod error;

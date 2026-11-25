@@ -441,6 +441,7 @@ export type CapabilityGovernanceState = {
   policies: CapabilityPolicies;
   resolutions: ConflictResolutionRecord[];
   dismissedSimilarIds: string[];
+  dismissedConflictKeys?: string[];
   activity: CapabilityActivityEvent[];
 };
 
@@ -463,3 +464,83 @@ export type CapabilitySnapshot = {
 };
 
 export type CapabilityDataSource = "none" | "daemon" | "mock_fallback" | "demo";
+
+export type KnownSkillMapping = {
+  slug: string;
+  skillPath: string;
+  description?: string;
+};
+
+export type UpstreamSourceSpec = {
+  id: string;
+  name: string;
+  kind: "github_repo" | "https_registry" | "plugin_registry" | string;
+  url: string;
+  repo?: string;
+  branch: string;
+  skillsPrefix?: string;
+  knownSkills: KnownSkillMapping[];
+  builtin: boolean;
+  trusted: boolean;
+  enabled: boolean;
+  description: string;
+};
+
+export type CapabilityUpdateConfig = {
+  autoCheckEnabled: boolean;
+  autoUpdateManagedSkills: boolean;
+  autoUpdatePlugins: boolean;
+  checkIntervalHours: number;
+  disabledBuiltinSourceIds: string[];
+  customSources: UpstreamSourceSpec[];
+};
+
+export type CapabilityUpdateStatus =
+  | "up_to_date"
+  | "update_available"
+  | "untracked"
+  | "builtin_managed"
+  | "error"
+  | "unchecked"
+  | string;
+
+export type CapabilityUpdateItem = {
+  targetKind: "skill" | "plugin" | string;
+  targetId: string;
+  name: string;
+  readOnly: boolean;
+  managedByQioqio: boolean;
+  provenance: string;
+  sourceId?: string;
+  sourceLabel?: string;
+  upstreamRepo?: string;
+  upstreamPath?: string;
+  upstreamUrl?: string;
+  rawUrl?: string;
+  branch?: string;
+  localVersion: string;
+  localHash: string;
+  remoteVersion?: string;
+  remoteHash?: string;
+  status: CapabilityUpdateStatus;
+  checkedAt: number;
+  error?: string;
+};
+
+export type CapabilityUpdatesSnapshot = {
+  config: CapabilityUpdateConfig;
+  sources: UpstreamSourceSpec[];
+  items: CapabilityUpdateItem[];
+  lastCheckedAt: number;
+  checking: boolean;
+};
+
+export type CapabilityUpdateApplyResult = {
+  ok: boolean;
+  targetKind: string;
+  targetId: string;
+  installedAsQioqioCopy: boolean;
+  path?: string;
+  pluginOutcome?: import("@/lib/api/schema").PluginUpdateOutcome;
+  error?: string;
+};

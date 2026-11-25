@@ -235,6 +235,14 @@ export function refreshPlugins(): Promise<boolean> {
   });
 }
 
+export function refreshCapabilityUpdates(): Promise<boolean> {
+  if (DEMO_MODE) return Promise.resolve(true);
+  return swallow("capabilityUpdates", async () => {
+    const upd = await api.capabilityUpdates();
+    useQio.setState({ capabilityUpdates: upd });
+  });
+}
+
 export function refreshCapabilities(): Promise<boolean> {
   return swallow("capabilities", async () => {
     const st = useQio.getState();
@@ -243,6 +251,12 @@ export function refreshCapabilities(): Promise<boolean> {
       capabilities: res.snapshot,
       capabilitiesSource: res.dataSource,
     });
+    if (!DEMO_MODE) {
+      void api
+        .capabilityUpdates()
+        .then((upd) => useQio.setState({ capabilityUpdates: upd }))
+        .catch(() => undefined);
+    }
   });
 }
 

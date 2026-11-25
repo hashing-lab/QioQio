@@ -1373,6 +1373,8 @@ export type PluginManifest = {
   configSchema: Record<string, unknown>;
   integrity?: PluginIntegrityMetadata;
   uiSlot?: PluginUiSlot;
+  updateUrl?: string;
+  homepage?: string;
 };
 
 export type PluginVersionRecord = {
@@ -1410,6 +1412,13 @@ export type PluginValidationResult = {
   valid: boolean;
   errors: string[];
   grantedPermissions: string[];
+};
+
+export type PluginUpdateOutcome = {
+  updated: boolean;
+  rolledBack: boolean;
+  error?: string;
+  plugin: PluginRecord;
 };
 
 export type ExternalMcpServerConfig = {

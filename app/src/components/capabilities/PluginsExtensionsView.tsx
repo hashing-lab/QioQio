@@ -1,8 +1,21 @@
 import * as React from "react";
-import { ArrowUpRight, Blocks, History, Plus, RotateCcw, SlidersHorizontal, Trash2, X } from "lucide-react";
+import {
+  ArrowUpCircle,
+  ArrowUpRight,
+  Blocks,
+  History,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from "lucide-react";
 import type { PluginManifest, PluginRecord, PluginValidationResult } from "@/lib/api/schema";
+import type { CapabilityUpdateItem } from "@/lib/capabilities/types";
 import { useQio } from "@/store/useQio";
 import { clock } from "@/lib/format";
+import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
 import { Chip, Switch } from "@/components/ui/controls";
 import { DialogClose, DialogTitle, Drawer, Sheet } from "@/components/ui/dialog";
@@ -17,6 +30,14 @@ export function PluginsExtensionsView() {
   const [configDraft, setConfigDraft] = React.useState("{}");
   const [detailPlugin, setDetailPlugin] = React.useState<PluginRecord | null>(null);
   const [techOpen, setTechOpen] = React.useState(false);
+
+  const pluginUpdatesById = React.useMemo(() => {
+    const map = new Map<string, CapabilityUpdateItem>();
+    for (const it of s.capabilityUpdates?.items ?? []) {
+      if (it.targetKind === "plugin") map.set(it.targetId, it);
+    }
+    return map;
+  }, [s.capabilityUpdates]);
 
   const filteredPlugins = React.useMemo(() => {
     const q = pluginQuery.trim().toLowerCase();
@@ -78,6 +99,14 @@ export function PluginsExtensionsView() {
           className="w-[220px]"
         />
         <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            disabled={s.capabilityUpdatesChecking}
+            onClick={() => void s.checkCapabilityUpdates()}
+          >
+            <RefreshCw className={cn("size-3", s.capabilityUpdatesChecking && "animate-spin")} />
+            {s.capabilityUpdatesChecking ? "检查中…" : "检查更新"}
+          </Button>
           <Button size="sm" variant="ghost" onClick={goRoutingExtensions}>
             路由扩展 <ArrowUpRight className="size-3" />
           </Button>
@@ -111,6 +140,8 @@ export function PluginsExtensionsView() {
           <div className="divide-y divide-line">
             {filteredPlugins.map((p) => {
               const enabled = p.state === "enabled";
+              const upd = pluginUpdatesById.get(p.manifest.pluginId);
+              const updating = Boolean(s.capabilityUpdatingIds[`plugin:${p.manifest.pluginId}`]);
               return (
                 <div
                   key={p.manifest.pluginId}
@@ -131,6 +162,11 @@ export function PluginsExtensionsView() {
                         label={enabled ? "已启用" : p.lastError ? "异常" : "已停用"}
                         compact
                       />
+                      {upd?.status === "update_available" && (
+                        <Chip tone="info">
+                          有更新{upd.remoteVersion ? ` v${upd.remoteVersion}` : ""}
+                        </Chip>
+                      )}
                     </div>
                     {p.manifest.description && (
                       <div className="mt-0.5 text-[11.5px] text-fg-2">{p.manifest.description}</div>
@@ -143,6 +179,16 @@ export function PluginsExtensionsView() {
                     className="flex flex-wrap items-center gap-2"
                     onClick={(e) => e.stopPropagation()}
                   >
+                    {upd?.status === "update_available" && (
+                      <Button
+                        size="xs"
+                        variant="tinted"
+                        disabled={updating}
+                        onClick={() => void s.applyCapabilityUpdate("plugin", p.manifest.pluginId)}
+                      >
+                        <ArrowUpCircle className="size-3" /> {updating ? "更新中…" : "更新"}
+                      </Button>
+                    )}
                     <Button size="xs" onClick={() => openConfig(p)}>
                       <SlidersHorizontal className="size-3" /> 配置
                     </Button>
@@ -322,6 +368,11 @@ export function PluginsExtensionsView() {
                   <div>能力：{detailPlugin.manifest.capabilities.join(", ") || "—"}</div>
                   <div>已授权限：{detailPlugin.grantedPermissions.join(", ") || "无"}</div>
                   <div>隔离边界：{detailPlugin.trustBoundary}</div>
+                  {detailPlugin.manifest.updateUrl && (
+                    <div className="break-all">
+                      更新地址：<span className="font-mono">{detailPlugin.manifest.updateUrl}</span>
+                    </div>
+                  )}
                   {detailPlugin.registeredResources.length > 0 && (
                     <div>注册资源：{detailPlugin.registeredResources.join(", ")}</div>
                   )}

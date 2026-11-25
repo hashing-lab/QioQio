@@ -322,6 +322,8 @@ pub struct DaemonRuntime {
     pub capability_sync: Arc<crate::capability_sync::CapabilitySyncService>,
     /// Stage 12：QioQio Streamable HTTP MCP Server (`/api/mcp`)。
     pub mcp_server: Arc<crate::mcp_server::McpServerState>,
+    /// Skill 与 Plugin 上游数据源与自动更新服务。
+    pub capability_updates: Arc<crate::capability_updates::CapabilityUpdateService>,
     /// Stage 08：防抖 System Proxy Watchdog（瞬态 RPC 免疫、外部修改绝不覆盖）。
     pub watchdog: Mutex<qioqio_platform::SystemProxyWatchdog>,
     /// Stage 08：UDP/QUIC 安全透传与被动 Initial JA4 观测器。
@@ -408,6 +410,8 @@ impl StartedRuntime {
         let mut control_task =
             tokio::spawn(crate::control::run_control_server(Arc::clone(&runtime)));
         let supervision_task = tokio::spawn(run_supervision(Arc::clone(&runtime)));
+        let capability_updater_task =
+            tokio::spawn(run_capability_auto_updater(Arc::clone(&runtime)));
         let mut shutdown_rx = self.shutdown_rx;
 
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -436,6 +440,7 @@ impl StartedRuntime {
                         break;
                     }
                     supervision_task.abort();
+                    capability_updater_task.abort();
                     result
                         .map_err(|err| DaemonError::Other(format!("control task panicked: {err}")))?
                         .map_err(|err| DaemonError::Other(err.to_string()))?;
@@ -447,6 +452,7 @@ impl StartedRuntime {
         }
         control_task.abort();
         supervision_task.abort();
+        capability_updater_task.abort();
         // 优雅收尾：先恢复系统代理（`POST /api/shutdown`、SIGTERM、SIGINT
         // 汇流到同一路径），再停监听。restore 失败绝不阻塞退出——journal
         // 留非终态给启动期恢复（t-takeover-restore）。
@@ -1912,6 +1918,12 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         Arc::clone(&tool_runtime),
         Arc::clone(&capability_sync),
     );
+    let capability_updates = crate::capability_updates::CapabilityUpdateService::load_or_init(
+        Some(paths.capability_sources_file()),
+        Some(paths.capability_updates_state_file()),
+        paths.skills_dir(),
+        options.scan_home_override.clone(),
+    );
     let capability_bridge = crate::capability_bridge::DaemonCapabilityBridge::new(
         Arc::clone(&capabilities),
         Arc::clone(&tool_runtime),
@@ -2061,6 +2073,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         mcp_client,
         capability_sync,
         mcp_server,
+        capability_updates,
         watchdog: Mutex::new(qioqio_platform::SystemProxyWatchdog::default()),
         quic_observer,
         tls_compat,
@@ -2300,6 +2313,103 @@ fn write_daemon_state(runtime: &DaemonRuntime, phase: RuntimePhase) {
             "daemon_state_write_failed",
             serde_json::json!({"error": err.to_string()}),
         );
+    }
+}
+
+async fn run_capability_auto_updater(runtime: Arc<DaemonRuntime>) {
+    if runtime.ephemeral {
+        return;
+    }
+    let mut shutdown_rx = runtime.shutdown_tx.subscribe();
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(90)) => {}
+        _ = shutdown_rx.changed() => {
+            if *shutdown_rx.borrow() { return; }
+        }
+    }
+
+    loop {
+        if runtime.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let cfg = runtime.capability_updates.config_snapshot();
+        if cfg.auto_check_enabled {
+            let now_ms = crate::events::now_unix_ms();
+            let last_ms = runtime.capability_updates.last_checked_at();
+            let interval_ms = u64::from(cfg.check_interval_hours.max(1)) * 3_600_000;
+            if now_ms.saturating_sub(last_ms) >= interval_ms {
+                let cap_snap = runtime.capabilities.snapshot();
+                let plugins_list = runtime.plugins.list_plugins();
+                let upstream_route = runtime.resolved_upstream.read().await.clone();
+                if let Ok(checked) = runtime
+                    .capability_updates
+                    .check_updates(&cap_snap, &plugins_list, &upstream_route, None, now_ms)
+                    .await
+                {
+                    let mut any_skill_updated = false;
+                    let mut any_plugin_updated = false;
+                    for item in checked.items {
+                        if item.status != "update_available" {
+                            continue;
+                        }
+                        let should_apply = (item.target_kind == "skill"
+                            && item.managed_by_qioqio
+                            && cfg.auto_update_managed_skills)
+                            || (item.target_kind == "plugin"
+                                && item.managed_by_qioqio
+                                && cfg.auto_update_plugins);
+                        if !should_apply {
+                            continue;
+                        }
+                        if let Ok(res) = runtime
+                            .capability_updates
+                            .apply_update(
+                                &item.target_kind,
+                                &item.target_id,
+                                &cap_snap,
+                                &runtime.plugins,
+                                &runtime.extensions,
+                                &runtime.skill_runtime,
+                                &upstream_route,
+                                crate::events::now_unix_ms(),
+                            )
+                            .await
+                            && res.ok
+                        {
+                            if item.target_kind == "plugin" {
+                                any_plugin_updated = true;
+                            } else {
+                                any_skill_updated = true;
+                            }
+                        }
+                    }
+                    if any_skill_updated || any_plugin_updated {
+                        let _ = runtime.scan_and_sync_capabilities().await;
+                        if any_plugin_updated {
+                            runtime.bus.publish(
+                                "plugins.updated",
+                                qioqio_contract::RuntimeEventSource::Control,
+                                qioqio_contract::RuntimeEventScope::System,
+                                serde_json::json!({ "action": "auto_updated" }),
+                            );
+                        }
+                        runtime.bus.publish(
+                            "capabilities.updated",
+                            qioqio_contract::RuntimeEventSource::Control,
+                            qioqio_contract::RuntimeEventScope::System,
+                            serde_json::json!({ "action": "auto_updated" }),
+                        );
+                    }
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(900)) => {}
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() { return; }
+            }
+        }
     }
 }
 

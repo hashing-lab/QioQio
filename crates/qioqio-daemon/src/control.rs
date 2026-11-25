@@ -700,6 +700,30 @@ async fn route(
         (&Method::PUT, ["capabilities", "mcp", id, "secrets"]) => {
             put_capability_mcp_secrets_handler(rt, &percent_decode_path(id), body, cors)
         }
+        (&Method::GET, ["capabilities", "updates"]) => {
+            get_capabilities_updates_handler(rt, cors)
+        }
+        (&Method::POST, ["capabilities", "updates", "check"]) => {
+            check_capabilities_updates_handler(rt, body, cors).await
+        }
+        (&Method::POST, ["capabilities", "updates", "apply"]) => {
+            apply_capability_update_handler(rt, body, cors).await
+        }
+        (&Method::POST, ["capabilities", "updates", "apply-all"]) => {
+            apply_all_capability_updates_handler(rt, cors).await
+        }
+        (&Method::PUT, ["capabilities", "updates", "config"]) => {
+            put_capability_update_config_handler(rt, body, cors)
+        }
+        (&Method::POST, ["capabilities", "updates", "sources"]) => {
+            upsert_capability_upstream_source_handler(rt, body, cors)
+        }
+        (&Method::DELETE, ["capabilities", "updates", "sources", id]) => {
+            delete_capability_upstream_source_handler(rt, &percent_decode_path(id), cors)
+        }
+        (&Method::POST, ["capabilities", "updates", "bind"]) => {
+            bind_skill_upstream_handler(rt, body, cors)
+        }
         (&Method::GET, ["mcp"]) => get_mcp_sse_handler(rt, headers, cors),
         (&Method::POST, ["mcp"]) => post_mcp_handler(rt, headers, body, cors).await,
         (&Method::DELETE, ["mcp"]) => delete_mcp_handler(rt, headers, cors),
@@ -6190,6 +6214,7 @@ async fn put_capabilities_governance_handler(
                     "governance": saved,
                     "capabilityRevision": outcome.snapshot.capability_revision,
                     "catalogChanged": outcome.catalog_changed,
+                    "snapshot": outcome.snapshot,
                 }),
                 cors,
             )
@@ -6211,6 +6236,345 @@ async fn put_capabilities_governance_handler(
             &ApiError::new(codes::INTERNAL).with_detail(detail),
             cors,
         ),
+    }
+}
+
+fn get_capabilities_updates_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let cap_snap = rt.capabilities.snapshot();
+    let plugins = rt.plugins.list_plugins();
+    let upd = rt.capability_updates.snapshot(&cap_snap, &plugins);
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(upd).unwrap_or_default(),
+        cors,
+    )
+}
+
+#[derive(Debug, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct CheckUpdatesPayload {
+    target_kind: Option<String>,
+    target_id: Option<String>,
+}
+
+async fn check_capabilities_updates_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let payload: CheckUpdatesPayload = body
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let cap_snap = rt.capabilities.snapshot();
+    let plugins = rt.plugins.list_plugins();
+    let upstream_route = rt.resolved_upstream.read().await.clone();
+    let filter = match (
+        payload.target_kind.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        payload.target_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(k), Some(id)) => Some((k, id)),
+        _ => None,
+    };
+    let now_ms = crate::events::now_unix_ms();
+    match rt
+        .capability_updates
+        .check_updates(&cap_snap, &plugins, &upstream_route, filter, now_ms)
+        .await
+    {
+        Ok(upd) => json_response(
+            StatusCode::OK,
+            serde_json::to_value(upd).unwrap_or_default(),
+            cors,
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(err),
+            cors,
+        ),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyUpdatePayload {
+    target_kind: String,
+    target_id: String,
+}
+
+async fn apply_capability_update_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let payload: ApplyUpdatePayload = match serde_json::from_value(body) {
+        Ok(p) => p,
+        Err(err) => return bad_request(&format!("invalid apply update payload: {err}"), cors),
+    };
+    let cap_snap = rt.capabilities.snapshot();
+    let upstream_route = rt.resolved_upstream.read().await.clone();
+    let now_ms = crate::events::now_unix_ms();
+    match rt
+        .capability_updates
+        .apply_update(
+            payload.target_kind.trim(),
+            payload.target_id.trim(),
+            &cap_snap,
+            &rt.plugins,
+            &rt.extensions,
+            &rt.skill_runtime,
+            &upstream_route,
+            now_ms,
+        )
+        .await
+    {
+        Ok(res) => {
+            let outcome = rt.scan_and_sync_capabilities().await;
+            let plugins = rt.plugins.list_plugins();
+            let updates = rt
+                .capability_updates
+                .snapshot(&outcome.snapshot, &plugins);
+            if payload.target_kind.trim() == "plugin" {
+                rt.bus.publish(
+                    "plugins.updated",
+                    qioqio_contract::RuntimeEventSource::Control,
+                    qioqio_contract::RuntimeEventScope::System,
+                    json!({ "action": "updated", "pluginId": payload.target_id }),
+                );
+            }
+            rt.bus.publish(
+                "capabilities.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "action": "capability_updated" }),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "ok": res.ok,
+                    "installedAsQioqioCopy": res.installed_as_qioqio_copy,
+                    "path": res.path,
+                    "pluginOutcome": res.plugin_outcome,
+                    "error": res.error,
+                    "snapshot": outcome.snapshot,
+                    "updates": updates,
+                }),
+                cors,
+            )
+        }
+        Err(err) => bad_request(&err, cors),
+    }
+}
+
+async fn apply_all_capability_updates_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let initial_cap = rt.capabilities.snapshot();
+    let initial_plugins = rt.plugins.list_plugins();
+    let current = rt
+        .capability_updates
+        .snapshot(&initial_cap, &initial_plugins);
+    let upstream_route = rt.resolved_upstream.read().await.clone();
+    let targets: Vec<(String, String)> = current
+        .items
+        .into_iter()
+        .filter(|it| it.status == "update_available" && it.managed_by_qioqio)
+        .map(|it| (it.target_kind, it.target_id))
+        .collect();
+
+    let mut results = Vec::new();
+    let mut updated_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut any_plugin = false;
+
+    for (kind, id) in targets {
+        let now_ms = crate::events::now_unix_ms();
+        match rt
+            .capability_updates
+            .apply_update(
+                &kind,
+                &id,
+                &initial_cap,
+                &rt.plugins,
+                &rt.extensions,
+                &rt.skill_runtime,
+                &upstream_route,
+                now_ms,
+            )
+            .await
+        {
+            Ok(res) => {
+                if res.ok {
+                    updated_count += 1;
+                    if kind == "plugin" {
+                        any_plugin = true;
+                    }
+                } else {
+                    failed_count += 1;
+                }
+                results.push(res);
+            }
+            Err(err) => {
+                failed_count += 1;
+                results.push(crate::capability_updates::ApplyCapabilityUpdateResult {
+                    ok: false,
+                    target_kind: kind,
+                    target_id: id,
+                    installed_as_qioqio_copy: false,
+                    path: None,
+                    plugin_outcome: None,
+                    error: Some(err),
+                });
+            }
+        }
+    }
+
+    let outcome = rt.scan_and_sync_capabilities().await;
+    let plugins = rt.plugins.list_plugins();
+    let updates = rt
+        .capability_updates
+        .snapshot(&outcome.snapshot, &plugins);
+    if updated_count > 0 {
+        if any_plugin {
+            rt.bus.publish(
+                "plugins.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "action": "batch_updated", "count": updated_count }),
+            );
+        }
+        rt.bus.publish(
+            "capabilities.updated",
+            qioqio_contract::RuntimeEventSource::Control,
+            qioqio_contract::RuntimeEventScope::System,
+            json!({ "action": "batch_updated", "count": updated_count }),
+        );
+    }
+
+    json_response(
+        StatusCode::OK,
+        json!({
+            "ok": failed_count == 0,
+            "updatedCount": updated_count,
+            "failedCount": failed_count,
+            "results": results,
+            "snapshot": outcome.snapshot,
+            "updates": updates,
+        }),
+        cors,
+    )
+}
+
+fn put_capability_update_config_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let cfg: crate::capability_updates::CapabilityUpdateConfig =
+        match serde_json::from_value(body) {
+            Ok(c) => c,
+            Err(err) => return bad_request(&format!("invalid update config: {err}"), cors),
+        };
+    match rt.capability_updates.update_config(cfg) {
+        Ok(saved) => {
+            let cap_snap = rt.capabilities.snapshot();
+            let plugins = rt.plugins.list_plugins();
+            let updates = rt.capability_updates.snapshot(&cap_snap, &plugins);
+            json_response(
+                StatusCode::OK,
+                json!({ "config": saved, "updates": updates }),
+                cors,
+            )
+        }
+        Err(err) => bad_request(&err, cors),
+    }
+}
+
+fn upsert_capability_upstream_source_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let spec: crate::capability_updates::UpstreamSourceSpec = match serde_json::from_value(body) {
+        Ok(s) => s,
+        Err(err) => return bad_request(&format!("invalid upstream source payload: {err}"), cors),
+    };
+    match rt.capability_updates.upsert_custom_source(spec) {
+        Ok(saved) => {
+            let cap_snap = rt.capabilities.snapshot();
+            let plugins = rt.plugins.list_plugins();
+            let updates = rt.capability_updates.snapshot(&cap_snap, &plugins);
+            json_response(
+                StatusCode::OK,
+                json!({ "source": saved, "updates": updates }),
+                cors,
+            )
+        }
+        Err(err) => bad_request(&err, cors),
+    }
+}
+
+fn delete_capability_upstream_source_handler(
+    rt: &Arc<DaemonRuntime>,
+    id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    match rt.capability_updates.delete_custom_source(id) {
+        Ok(()) => {
+            let cap_snap = rt.capabilities.snapshot();
+            let plugins = rt.plugins.list_plugins();
+            let updates = rt.capability_updates.snapshot(&cap_snap, &plugins);
+            json_response(
+                StatusCode::OK,
+                json!({ "ok": true, "updates": updates }),
+                cors,
+            )
+        }
+        Err(err) => bad_request(&err, cors),
+    }
+}
+
+fn bind_skill_upstream_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let input: crate::capability_updates::BindSkillUpstreamInput =
+        match serde_json::from_value(body) {
+            Ok(p) => p,
+            Err(err) => return bad_request(&format!("invalid bind upstream payload: {err}"), cors),
+        };
+    let cap_snap = rt.capabilities.snapshot();
+    let now_ms = crate::events::now_unix_ms();
+    match rt
+        .capability_updates
+        .bind_qioqio_skill_upstream(input, &cap_snap, now_ms)
+    {
+        Ok(_) => {
+            let plugins = rt.plugins.list_plugins();
+            let updates = rt.capability_updates.snapshot(&cap_snap, &plugins);
+            json_response(
+                StatusCode::OK,
+                json!({ "ok": true, "updates": updates }),
+                cors,
+            )
+        }
+        Err(err) => bad_request(&err, cors),
     }
 }
 

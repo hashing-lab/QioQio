@@ -92,6 +92,7 @@ import {
   refreshExtensions,
   refreshPlugins,
   refreshCapabilities,
+  refreshCapabilityUpdates,
   refreshToolExecutions,
   refreshCapabilityApprovals,
   refreshSubscriptions,
@@ -119,12 +120,15 @@ import type {
   CapabilityGovernanceState,
   CapabilityPolicies,
   CapabilitySnapshot,
+  CapabilityUpdateConfig,
+  CapabilityUpdatesSnapshot,
   ConflictResolutionStrategy,
   LoadedSkillResult,
   McpClientSnippets,
   QioqioSkillWriteInput,
   ToolExecutionRecord,
   ToolExecutionResult,
+  UpstreamSourceSpec,
 } from "@/lib/capabilities/types";
 import { DEMO_MODE } from "@/lib/demo/demoMode";
 import { emptyCapabilitySnapshot } from "@/lib/capabilities/selectors";
@@ -242,6 +246,9 @@ export type Data = {
   capabilities: CapabilitySnapshot;
   capabilitiesSource: CapabilityDataSource;
   capabilitiesScanning: boolean;
+  capabilityUpdates: CapabilityUpdatesSnapshot | null;
+  capabilityUpdatesChecking: boolean;
+  capabilityUpdatingIds: Record<string, boolean>;
   toolExecutions: { active: ActiveToolSummary[]; recent: ToolExecutionRecord[] };
   capabilityApprovals: ApprovalsSnapshot;
   mcpClientSnippets: McpClientSnippets | null;
@@ -525,9 +532,27 @@ type Actions = {
     canonicalSkillId?: string,
     note?: string,
   ) => Promise<void>;
+  restoreCapabilityConflict: (conflictKey: string) => Promise<void>;
+  dismissNamedConflict: (key: string, dismissed?: boolean) => Promise<void>;
   dismissSimilarCandidate: (candidateId: string, dismissed?: boolean) => Promise<void>;
   updateCapabilityPolicies: (policies: CapabilityPolicies, note?: string) => Promise<void>;
   clearCapabilityActivity: () => Promise<void>;
+  refreshCapabilityUpdates: () => Promise<void>;
+  checkCapabilityUpdates: (target?: { targetKind: string; targetId: string }) => Promise<void>;
+  applyCapabilityUpdate: (targetKind: string, targetId: string) => Promise<boolean>;
+  applyAllCapabilityUpdates: () => Promise<void>;
+  saveCapabilityUpdateConfig: (config: CapabilityUpdateConfig) => Promise<boolean>;
+  saveCapabilityUpstreamSource: (source: UpstreamSourceSpec) => Promise<boolean>;
+  deleteCapabilityUpstreamSource: (id: string) => Promise<boolean>;
+  bindSkillUpstream: (input: {
+    skillId?: string;
+    slug?: string;
+    repo?: string;
+    skillPath?: string;
+    branch?: string;
+    rawUrl?: string;
+    sourceId?: string;
+  }) => Promise<boolean>;
   setAgentBabelTele: (agentKey: string, mode: BabelTeleMode) => void;
   setBabelTeleOptions: (opts: Partial<BabelTeleOptions>) => void;
   clearBabelTele: () => void;
@@ -606,6 +631,9 @@ function initialData(): Data {
     capabilities: emptyCapabilitySnapshot(),
     capabilitiesSource: "none",
     capabilitiesScanning: false,
+    capabilityUpdates: null,
+    capabilityUpdatesChecking: false,
+    capabilityUpdatingIds: {},
     toolExecutions: { active: [], recent: [] },
     capabilityApprovals: { pending: [], recent: [] },
     mcpClientSnippets: null,
@@ -2057,16 +2085,14 @@ export const useQio = create<Store>()(
           );
           return;
         }
-        const cur = get().capabilities;
-        const skill = cur.skills.find((x) => x.id === skillId);
-        const nextGov: CapabilityGovernanceState = {
-          ...cur.governance,
-          skillEnabled: { ...cur.governance.skillEnabled, [skillId]: enabled },
-        };
+        const skill = get().capabilities.skills.find((x) => x.id === skillId);
         await commitCapabilityGovernance(
           set,
           get,
-          nextGov,
+          (cur) => ({
+            ...cur.governance,
+            skillEnabled: { ...cur.governance.skillEnabled, [skillId]: enabled },
+          }),
           {
             id: `act-skill-${Date.now()}`,
             at: Date.now(),
@@ -2089,16 +2115,14 @@ export const useQio = create<Store>()(
           );
           return;
         }
-        const cur = get().capabilities;
-        const tool = cur.tools.find((x) => x.id === toolId);
-        const nextGov: CapabilityGovernanceState = {
-          ...cur.governance,
-          toolEnabled: { ...cur.governance.toolEnabled, [toolId]: enabled },
-        };
+        const tool = get().capabilities.tools.find((x) => x.id === toolId);
         await commitCapabilityGovernance(
           set,
           get,
-          nextGov,
+          (cur) => ({
+            ...cur.governance,
+            toolEnabled: { ...cur.governance.toolEnabled, [toolId]: enabled },
+          }),
           {
             id: `act-tool-${Date.now()}`,
             at: Date.now(),
@@ -2120,16 +2144,14 @@ export const useQio = create<Store>()(
           );
           return;
         }
-        const cur = get().capabilities;
-        const srv = cur.mcpServers.find((x) => x.id === serverId);
-        const nextGov: CapabilityGovernanceState = {
-          ...cur.governance,
-          mcpServerEnabled: { ...cur.governance.mcpServerEnabled, [serverId]: enabled },
-        };
+        const srv = get().capabilities.mcpServers.find((x) => x.id === serverId);
         await commitCapabilityGovernance(
           set,
           get,
-          nextGov,
+          (cur) => ({
+            ...cur.governance,
+            mcpServerEnabled: { ...cur.governance.mcpServerEnabled, [serverId]: enabled },
+          }),
           {
             id: `act-mcp-${Date.now()}`,
             at: Date.now(),
@@ -2154,16 +2176,14 @@ export const useQio = create<Store>()(
           );
           return;
         }
-        const cur = get().capabilities;
-        const tool = cur.tools.find((x) => x.id === toolId);
-        const nextGov: CapabilityGovernanceState = {
-          ...cur.governance,
-          mcpToolEnabled: { ...cur.governance.mcpToolEnabled, [toolId]: enabled },
-        };
+        const tool = get().capabilities.tools.find((x) => x.id === toolId);
         await commitCapabilityGovernance(
           set,
           get,
-          nextGov,
+          (cur) => ({
+            ...cur.governance,
+            mcpToolEnabled: { ...cur.governance.mcpToolEnabled, [toolId]: enabled },
+          }),
           {
             id: `act-mcptool-${Date.now()}`,
             at: Date.now(),
@@ -2372,95 +2392,284 @@ export const useQio = create<Store>()(
         }
       },
       resolveCapabilityConflict: async (conflictKey, strategy, canonicalSkillId, note) => {
-        const cur = get().capabilities;
-        const group = cur.conflicts.find((c) => c.conflictKey === conflictKey);
-        const resolvedVariantHashes = group
-          ? Object.fromEntries(group.variants.map((v) => [v.skillId, v.contentHash]))
-          : undefined;
-        const nextRes = [
-          ...cur.governance.resolutions.filter((r) => r.conflictKey !== conflictKey),
-          {
-            conflictKey,
-            strategy,
-            canonicalSkillId,
-            note,
-            resolvedAt: Date.now(),
-            resolvedVariantHashes,
-            stale: false,
-          },
-        ];
-        const nextGov: CapabilityGovernanceState = {
-          ...cur.governance,
-          resolutions: nextRes,
-        };
+        const strategyLabel =
+          strategy === "canonical"
+            ? "已选定版本"
+            : strategy === "dismissed"
+              ? "已忽略冲突"
+              : "已保留多版本";
         await commitCapabilityGovernance(
           set,
           get,
-          nextGov,
+          (cur) => {
+            const group = cur.conflicts.find((c) => c.conflictKey === conflictKey);
+            const resolvedVariantHashes = group
+              ? Object.fromEntries(group.variants.map((v) => [v.skillId, v.contentHash]))
+              : undefined;
+            const nextRes = [
+              ...cur.governance.resolutions.filter((r) => r.conflictKey !== conflictKey),
+              {
+                conflictKey,
+                strategy,
+                canonicalSkillId,
+                note,
+                resolvedAt: Date.now(),
+                resolvedVariantHashes,
+                stale: false,
+              },
+            ];
+            return {
+              ...cur.governance,
+              resolutions: nextRes,
+            };
+          },
           {
             id: `act-conflict-${Date.now()}`,
             at: Date.now(),
             kind: "conflict",
-            title: `处理冲突「${conflictKey}」→ ${strategy === "canonical" ? "指定规范版本" : "保留多版本"}`,
-            detail: canonicalSkillId ? `规范 ID: ${canonicalSkillId}` : note,
+            title: `处理冲突「${conflictKey}」→ ${strategyLabel}`,
+            detail: canonicalSkillId ? `已选用：${canonicalSkillId}` : note,
             source: "qioqio",
             level: "ok",
           },
-          `已处理冲突「${conflictKey}」`,
+          strategy === "dismissed" ? `已忽略「${conflictKey}」冲突` : `已保存「${conflictKey}」设置`,
         );
       },
-      dismissSimilarCandidate: async (candidateId, dismissed = true) => {
-        const cur = get().capabilities;
-        const nextDismissed = dismissed
-          ? Array.from(new Set([...cur.governance.dismissedSimilarIds, candidateId]))
-          : cur.governance.dismissedSimilarIds.filter((x) => x !== candidateId);
-        const nextGov: CapabilityGovernanceState = {
-          ...cur.governance,
-          dismissedSimilarIds: nextDismissed,
-        };
+      restoreCapabilityConflict: async (conflictKey) => {
         await commitCapabilityGovernance(
           set,
           get,
-          nextGov,
+          (cur) => ({
+            ...cur.governance,
+            resolutions: cur.governance.resolutions.filter((r) => r.conflictKey !== conflictKey),
+          }),
+          {
+            id: `act-conflict-restore-${Date.now()}`,
+            at: Date.now(),
+            kind: "conflict",
+            title: `已恢复冲突「${conflictKey}」`,
+            source: "qioqio",
+            level: "info",
+          },
+          `已恢复「${conflictKey}」冲突提醒`,
+        );
+      },
+      dismissNamedConflict: async (key, dismissed = true) => {
+        await commitCapabilityGovernance(
+          set,
+          get,
+          (cur) => {
+            const prev = cur.governance.dismissedConflictKeys ?? [];
+            const nextKeys = dismissed
+              ? Array.from(new Set([...prev, key]))
+              : prev.filter((k) => k !== key);
+            return {
+              ...cur.governance,
+              dismissedConflictKeys: nextKeys,
+            };
+          },
+          {
+            id: `act-named-conflict-${Date.now()}`,
+            at: Date.now(),
+            kind: "conflict",
+            title: dismissed ? `已忽略重名提醒 ${key}` : `已恢复重名提醒 ${key}`,
+            source: "qioqio",
+            level: "info",
+          },
+          dismissed ? "已忽略该冲突" : "已恢复显示",
+        );
+      },
+      dismissSimilarCandidate: async (candidateId, dismissed = true) => {
+        await commitCapabilityGovernance(
+          set,
+          get,
+          (cur) => {
+            const nextDismissed = dismissed
+              ? Array.from(new Set([...cur.governance.dismissedSimilarIds, candidateId]))
+              : cur.governance.dismissedSimilarIds.filter((x) => x !== candidateId);
+            return {
+              ...cur.governance,
+              dismissedSimilarIds: nextDismissed,
+            };
+          },
           {
             id: `act-dedup-${Date.now()}`,
             at: Date.now(),
             kind: "dedup",
-            title: dismissed ? `已忽略相似能力候选项 ${candidateId}` : `已恢复相似候选项 ${candidateId}`,
+            title: dismissed ? `已忽略相似项 ${candidateId}` : `已恢复相似项 ${candidateId}`,
             source: "qioqio",
             level: "info",
           },
         );
       },
       updateCapabilityPolicies: async (policies, note) => {
-        const cur = get().capabilities;
-        const nextGov: CapabilityGovernanceState = {
-          ...cur.governance,
-          policies,
-        };
         await commitCapabilityGovernance(
           set,
           get,
-          nextGov,
+          (cur) => ({
+            ...cur.governance,
+            policies,
+          }),
           {
             id: `act-policy-${Date.now()}`,
             at: Date.now(),
             kind: "policy",
-            title: "已更新 Capability 使用策略",
-            detail: note ?? `网站 ${policies.websites.length} · Agent ${policies.agentClients.length} · MCP Server ${policies.mcpServers.length}`,
+            title: "已更新能力使用策略",
+            detail:
+              note ??
+              `网站 ${policies.websites.length} · Agent ${policies.agentClients.length} · MCP ${policies.mcpServers.length}`,
             source: "qioqio",
             level: "ok",
           },
-          "Capability 策略已保存",
+          "已保存",
         );
       },
       clearCapabilityActivity: async () => {
-        const cur = get().capabilities;
-        const nextGov: CapabilityGovernanceState = {
-          ...cur.governance,
-          activity: [],
-        };
-        await commitCapabilityGovernance(set, get, nextGov, undefined, "已清空能力活动记录");
+        await commitCapabilityGovernance(
+          set,
+          get,
+          (cur) => ({
+            ...cur.governance,
+            activity: [],
+          }),
+          undefined,
+          "已清空活动记录",
+        );
+      },
+      refreshCapabilityUpdates: async () => {
+        if (DEMO_MODE) return;
+        await refreshCapabilityUpdates();
+      },
+      checkCapabilityUpdates: async (target) => {
+        if (DEMO_MODE) return;
+        set({ capabilityUpdatesChecking: true });
+        try {
+          const upd = await api.checkCapabilityUpdates(target);
+          set({ capabilityUpdates: upd });
+          const availCount = upd.items.filter((i) => i.status === "update_available").length;
+          get().toast({
+            tone: availCount > 0 ? "info" : "ok",
+            title: availCount > 0 ? `发现 ${availCount} 项可用更新` : "已是最新版本",
+          });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        } finally {
+          set({ capabilityUpdatesChecking: false });
+        }
+      },
+      applyCapabilityUpdate: async (targetKind, targetId) => {
+        if (DEMO_MODE) return false;
+        const key = `${targetKind}:${targetId}`;
+        set((prev) => ({
+          capabilityUpdatingIds: { ...prev.capabilityUpdatingIds, [key]: true },
+        }));
+        try {
+          const res = await api.applyCapabilityUpdate({ targetKind, targetId });
+          set({
+            capabilities: res.snapshot,
+            capabilitiesSource: "daemon",
+            capabilityUpdates: res.updates,
+          });
+          if (targetKind === "plugin") {
+            await Promise.all([refreshPlugins(), refreshExtensions()]);
+          }
+          if (res.ok) {
+            get().toast({
+              tone: "ok",
+              title: res.installedAsQioqioCopy ? "已安装最新版本到 QioQio" : "已更新到最新版本",
+              detail: res.path,
+            });
+          } else {
+            get().toast({
+              tone: "err",
+              title: "更新失败",
+              detail: res.error,
+            });
+          }
+          return res.ok;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        } finally {
+          set((prev) => {
+            const next = { ...prev.capabilityUpdatingIds };
+            delete next[key];
+            return { capabilityUpdatingIds: next };
+          });
+        }
+      },
+      applyAllCapabilityUpdates: async () => {
+        if (DEMO_MODE) return;
+        set({ capabilityUpdatesChecking: true });
+        try {
+          const res = await api.applyAllCapabilityUpdates();
+          set({
+            capabilities: res.snapshot,
+            capabilitiesSource: "daemon",
+            capabilityUpdates: res.updates,
+          });
+          await Promise.all([refreshPlugins(), refreshExtensions()]);
+          get().toast({
+            tone: res.failedCount > 0 ? "warn" : "ok",
+            title:
+              res.updatedCount > 0
+                ? `已更新 ${res.updatedCount} 项`
+                : "暂无可自动更新的托管条目",
+            detail: res.failedCount > 0 ? `${res.failedCount} 项更新失败` : undefined,
+          });
+        } catch (e: unknown) {
+          toastApiError(get, e);
+        } finally {
+          set({ capabilityUpdatesChecking: false });
+        }
+      },
+      saveCapabilityUpdateConfig: async (config) => {
+        if (DEMO_MODE) return false;
+        try {
+          const res = await api.putCapabilityUpdateConfig(config);
+          set({ capabilityUpdates: res.updates });
+          get().toast({ tone: "ok", title: "已保存更新设置" });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      saveCapabilityUpstreamSource: async (source) => {
+        if (DEMO_MODE) return false;
+        try {
+          const res = await api.upsertCapabilityUpstreamSource(source);
+          set({ capabilityUpdates: res.updates });
+          get().toast({ tone: "ok", title: `已保存数据源「${res.source.name}」` });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      deleteCapabilityUpstreamSource: async (id) => {
+        if (DEMO_MODE) return false;
+        try {
+          const res = await api.deleteCapabilityUpstreamSource(id);
+          set({ capabilityUpdates: res.updates });
+          get().toast({ tone: "ok", title: "已删除数据源" });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      bindSkillUpstream: async (input) => {
+        if (DEMO_MODE) return false;
+        try {
+          const res = await api.bindSkillUpstream(input);
+          set({ capabilityUpdates: res.updates });
+          get().toast({ tone: "ok", title: "已关联上游仓库" });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
       },
       setHosts: (list, hosts) => {
         const demo = demoImpl();
@@ -2669,38 +2878,59 @@ export const useQio = create<Store>()(
 async function commitCapabilityGovernance(
   set: (partial: Partial<Store> | ((s: Store) => Partial<Store>)) => void,
   get: () => Store,
-  nextGov: CapabilityGovernanceState,
+  buildNextGov: (cur: CapabilitySnapshot) => CapabilityGovernanceState,
   event?: CapabilityActivityEvent,
   toastTitle?: string,
 ) {
-  try {
+  const applyOnce = async () => {
+    const cur = get().capabilities;
+    const nextGov = buildNextGov(cur);
     const res = await persistCapabilityGovernance(
       nextGov,
       event,
-      get().capabilities.capabilityRevision ?? get().capabilities.governance.revision,
+      cur.governance.revision,
     );
     set((prev) => ({
-      capabilities: {
-        ...prev.capabilities,
-        governance: res.governance,
-        ...(res.capabilityRevision !== undefined
-          ? { capabilityRevision: res.capabilityRevision }
-          : {}),
-      },
+      capabilities: res.snapshot
+        ? res.snapshot
+        : {
+            ...prev.capabilities,
+            governance: res.governance,
+            ...(res.capabilityRevision !== undefined
+              ? { capabilityRevision: res.capabilityRevision }
+              : {}),
+          },
       capabilitiesSource: res.dataSource,
     }));
+  };
+
+  try {
+    await applyOnce();
     if (toastTitle) {
       get().toast({ tone: "ok", title: toastTitle });
     }
   } catch (e: unknown) {
     if (e instanceof ApiError && e.status === 409) {
       await refreshCapabilities();
-      get().toast({
-        tone: "warn",
-        title: "治理配置版本冲突（409）",
-        detail: "后台能力版本已更新，已重新同步最新快照，请重试操作。",
-      });
-      return;
+      try {
+        await applyOnce();
+        if (toastTitle) {
+          get().toast({ tone: "ok", title: toastTitle });
+        }
+        return;
+      } catch (retryErr: unknown) {
+        if (retryErr instanceof ApiError && retryErr.status === 409) {
+          await refreshCapabilities();
+          get().toast({
+            tone: "warn",
+            title: "配置已更新",
+            detail: "请重试",
+          });
+          return;
+        }
+        toastApiError(get, retryErr);
+        return;
+      }
     }
     toastApiError(get, e);
   }
