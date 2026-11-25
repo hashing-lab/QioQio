@@ -302,12 +302,113 @@ export type Endpoint = {
   hosts: string[];
   ports: number[];
   protocols: ("https" | "websocket")[];
-  /** openai_responses | openai_chat | anthropic | … */
+  /** openai_responses | openai_chat | anthropic | custom_web | … */
   adapter: string;
   routes: EndpointRoute[];
   enabled: boolean;
   /** custom=false 为内置（endpoints.json 5 内置）。 */
   custom: boolean;
+};
+
+export type CustomOperationKind =
+  | "chat_send"
+  | "chat_edit"
+  | "chat_regenerate"
+  | "chat_stop"
+  | "file_upload"
+  | "file_download"
+  | "session_manage"
+  | "model_list"
+  | "feedback"
+  | "auth_challenge";
+
+export type CustomStreamingMode = "sse" | "ndjson" | "json" | "binary" | "websocket" | "none";
+
+export type CustomPreambleMode =
+  | "prepend_prompt"
+  | "prepend_system_message"
+  | "append_system_message"
+  | "none";
+
+export type CustomUsageMapping = {
+  inputTokensPointer?: string;
+  outputTokensPointer?: string;
+  totalTokensPointer?: string;
+};
+
+export type CustomRequestMapping = {
+  promptPath?: string;
+  messagesPath?: string;
+  modelPath?: string;
+  sessionIdPath?: string;
+  parentMessageIdPath?: string;
+  attachmentsPath?: string;
+  preambleMode?: CustomPreambleMode;
+};
+
+export type CustomResponseMapping = {
+  sseEventField?: string;
+  contentPointers?: string[];
+  thinkingPointers?: string[];
+  messageIdPointers?: string[];
+  doneMarkers?: string[];
+  doneEvents?: string[];
+  jsonTextPointers?: string[];
+  usage?: CustomUsageMapping;
+};
+
+export type CustomFilePolicy = {
+  passthroughStream: boolean;
+  maxSizeMb?: number;
+  fileIdResponsePointer?: string;
+  redactFilename: boolean;
+  auditOnly: boolean;
+};
+
+export type CustomSafetyPolicy = {
+  passthroughChallengeHeaders: string[];
+  passthroughChallengeStatuses: number[];
+  redactHeaders: string[];
+  preserveUnknownFields: boolean;
+};
+
+export type CustomProtocolOperation = {
+  id: string;
+  kind: CustomOperationKind;
+  label?: string;
+  methods: string[];
+  path: string;
+  protocols: string[];
+  streaming: CustomStreamingMode;
+  contentType?: string;
+  requestMapping?: CustomRequestMapping;
+  responseMapping?: CustomResponseMapping;
+  filePolicy?: CustomFilePolicy;
+  capabilityEnhance: boolean;
+  enabled: boolean;
+};
+
+export type CustomProtocolSpec = {
+  $schema?: string;
+  id: string;
+  name: string;
+  description?: string;
+  version: number;
+  enabled: boolean;
+  hosts: string[];
+  ports: number[];
+  protocols: string[];
+  provider: string;
+  operations: CustomProtocolOperation[];
+  safety?: CustomSafetyPolicy;
+  notes?: string[];
+};
+
+export type CustomProtocolsResponse = {
+  version: number;
+  schema: string;
+  protocols: CustomProtocolSpec[];
+  template?: CustomProtocolSpec;
 };
 
 export type BypassScope = "global" | "app" | "endpoint";

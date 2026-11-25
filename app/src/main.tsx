@@ -5,6 +5,7 @@ import { NativeMenuBarApp } from "./components/shell/NativeMenuBarPopover";
 import { AppErrorBoundary } from "./components/shell/AppErrorBoundary";
 import { installGlobalErrorLogging, logAppError } from "./lib/diagnostics/appLogger";
 import { initFontSizeSync } from "./core/fontScale";
+import { initGlobalInputDefaults } from "./core/inputDefaults";
 import "./index.css";
 import { useQio } from "./store/useQio";
 
@@ -13,6 +14,7 @@ if (import.meta.env.DEV) (window as unknown as { __qio: typeof useQio }).__qio =
 
 installGlobalErrorLogging();
 initFontSizeSync();
+initGlobalInputDefaults();
 
 const isMenubarWindow =
   typeof window !== "undefined" &&

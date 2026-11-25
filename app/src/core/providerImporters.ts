@@ -1,4 +1,4 @@
-import type { Protocol, Provider } from "@/data/types";
+import type { Provider } from "@/data/types";
 
 export type ImportFormatId = "auto" | "cpa" | "sub2api" | "codex-auth" | "openai-json";
 export type ConcreteImportFormat = Exclude<ImportFormatId, "auto">;
@@ -15,7 +15,7 @@ export interface ParsedProviderCandidate {
   baseUrl: string;
   apiKey: string;
   apiKeyMasked: string;
-  protocol: Protocol;
+  protocol: Provider["protocol"];
   hosts: string[];
   detectedFormat: ConcreteImportFormat;
   sourceFileName: string;
@@ -53,7 +53,7 @@ function hostFromUrl(url: string): string[] {
   }
 }
 
-function inferProtocol(raw: unknown, baseUrl = ""): Protocol {
+function inferProtocol(raw: unknown, baseUrl = ""): Provider["protocol"] {
   const str = String(raw ?? "").toLowerCase();
   const u = baseUrl.toLowerCase();
   if (str.includes("anthropic") || str.includes("claude") || u.includes("anthropic")) {
@@ -113,7 +113,7 @@ function parseCpa(data: unknown, fileName: string): ParsedProviderCandidate[] {
     name: string,
     baseUrl: string,
     rawKey: string,
-    protocol: Protocol,
+    protocol: Provider["protocol"],
     idx: number,
   ) => {
     const cleanUrl = baseUrl.trim();

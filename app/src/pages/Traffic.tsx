@@ -11,12 +11,18 @@ import {
   ArrowDown,
   ArrowUp,
   Clock,
+  Copy,
   Download,
+  Eye,
+  FileJson,
+  Filter,
   Lock,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   Search,
+  ShieldOff,
 } from "lucide-react";
 import type { RequestLog } from "@/data/types";
 import { useQio } from "@/store/useQio";
@@ -38,6 +44,17 @@ import { Button } from "@/components/ui/button";
 import { Chip, Input, Segmented, Select, Spinner, Switch } from "@/components/ui/controls";
 import { AppCell, ModelFlow, ProviderCell, StatusCell } from "@/components/requests/cells";
 import { AgentIcon } from "@/components/agents/AgentIcon";
+import {
+  CustomProtocolModal,
+  type CustomProtocolModalState,
+} from "@/components/network/CustomProtocolModal";
+import {
+  CUSTOM_OPERATION_META,
+  appendOperationToProtocol,
+  buildCustomProtocolDraftFromRequest,
+  inferOperationKindFromRequest,
+  stripQuery,
+} from "@/core/customProtocolPresets";
 
 const PAGE_LIMIT = 200;
 
@@ -108,6 +125,34 @@ function RequestsTab() {
   const [loading, setLoading] = React.useState(true);
   const [appending, setAppending] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const [ctxMenu, setCtxMenu] = React.useState<{
+    x: number;
+    y: number;
+    row: RequestLog;
+  } | null>(null);
+  const [modalState, setModalState] = React.useState<CustomProtocolModalState>({ kind: "closed" });
+  const customProtocols = useQio((s) => s.customProtocols);
+  const saveCustomProtocol = useQio((s) => s.saveCustomProtocol);
+  const setHosts = useQio((s) => s.setHosts);
+  const bypassList = useQio((s) => s.bypass);
+  const toast = useQio((s) => s.toast);
+
+  React.useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCtxMenu(null);
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [ctxMenu]);
+
   React.useEffect(() => setApp(trafficApp ?? "all"), [trafficApp]);
 
   React.useEffect(() => {
@@ -562,10 +607,20 @@ function RequestsTab() {
               <tr
                 key={row.id}
                 onClick={() => openRequest(row.original.id)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  openRequest(row.original.id);
+                  const menuW = 264;
+                  const menuH = 260;
+                  const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 8));
+                  const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 8));
+                  setCtxMenu({ x, y, row: row.original });
+                }}
                 className={cn(
                   "h-8.5 cursor-default border-b border-line/60 hover:bg-hover",
                   i % 2 === 1 && "bg-black/[0.014] dark:bg-white/[0.012]",
                   drawerReqId === row.original.id && "bg-accent-soft!",
+                  ctxMenu?.row.id === row.original.id && "bg-accent-soft!",
                   now - row.original.ts < 1600 && "qq-row-in",
                 )}
               >
@@ -607,8 +662,139 @@ function RequestsTab() {
         )}
       </div>
       <p className="mt-1.5 text-[11px] text-fg-3">
-        支持 ↑ / ↓ / j / k 键盘切换选中记录；费用缺失价格表时统一展示 Unknown。
+        支持 ↑ / ↓ / j / k 键盘切换选中记录，右键条目可快速加入 LLM 注册表或生成自定义 Web 协议；费用缺失价格表时统一展示 Unknown。
       </p>
+
+      {ctxMenu && (() => {
+        const target = ctxMenu.row;
+        const host = target.endpoint.trim().toLowerCase();
+        const existingCustom = customProtocols.find((p) =>
+          p.hosts.some((h) => h.toLowerCase() === host),
+        );
+        const inferredKind = inferOperationKindFromRequest(
+          target.method,
+          target.path,
+          target.protocol,
+        );
+        const cleanPath = stripQuery(target.path);
+        const closeMenu = () => setCtxMenu(null);
+        const menuItemCls =
+          "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-fg hover:bg-hover";
+        return (
+          <div
+            role="menu"
+            style={{ left: ctxMenu.x, top: ctxMenu.y }}
+            onClick={(e) => e.stopPropagation()}
+            className="shadow-pop fixed z-[90] w-[264px] rounded-xl border border-line-strong bg-raised/98 p-1.5 backdrop-blur-xl"
+          >
+            <div className="truncate border-b border-line px-2.5 py-1.5 font-mono text-[11px] text-fg-3">
+              {target.method ?? "POST"} {host}
+              {cleanPath}
+            </div>
+            <div className="py-1">
+              <button
+                type="button"
+                className={menuItemCls}
+                onClick={() => {
+                  closeMenu();
+                  setModalState({ kind: "quick-endpoint", request: target });
+                }}
+              >
+                <Plus className="size-3.5 text-accent" />
+                快速加入 LLM 注册表…
+              </button>
+              {existingCustom && (
+                <button
+                  type="button"
+                  className={menuItemCls}
+                  onClick={() => {
+                    closeMenu();
+                    const updated = appendOperationToProtocol(existingCustom, target);
+                    void saveCustomProtocol(updated, true);
+                  }}
+                >
+                  <FileJson className="size-3.5 text-ok" />
+                  <span className="truncate">
+                    追加到「{existingCustom.name}」({CUSTOM_OPERATION_META[inferredKind].short})
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                className={menuItemCls}
+                onClick={() => {
+                  closeMenu();
+                  const draft = existingCustom
+                    ? appendOperationToProtocol(existingCustom, target)
+                    : buildCustomProtocolDraftFromRequest(target);
+                  setModalState({ kind: "custom-protocol", initialSpec: draft, isNew: !existingCustom });
+                }}
+              >
+                <FileJson className="size-3.5 text-fg-2" />
+                {existingCustom ? "编辑该主机的自定义协议 JSON…" : "基于此请求创建自定义 Web/LLM 协议…"}
+              </button>
+            </div>
+            <div className="my-0.5 h-px bg-line" />
+            <div className="py-0.5">
+              <button
+                type="button"
+                className={menuItemCls}
+                onClick={() => {
+                  closeMenu();
+                  openRequest(target.id);
+                }}
+              >
+                <Eye className="size-3.5 text-fg-2" />
+                查看请求详情
+              </button>
+              <button
+                type="button"
+                className={menuItemCls}
+                onClick={() => {
+                  closeMenu();
+                  setQ(host);
+                }}
+              >
+                <Filter className="size-3.5 text-fg-2" />
+                按主机 {host} 筛选
+              </button>
+              <button
+                type="button"
+                className={menuItemCls}
+                onClick={() => {
+                  closeMenu();
+                  void navigator.clipboard?.writeText(`${host}${cleanPath}`);
+                  toast({ tone: "ok", title: "已复制主机与路径" });
+                }}
+              >
+                <Copy className="size-3.5 text-fg-2" />
+                复制 Host + Path
+              </button>
+              <button
+                type="button"
+                className={menuItemCls}
+                onClick={() => {
+                  closeMenu();
+                  if (!host) return;
+                  if (bypassList.some((b) => b.host === host && b.enabled)) {
+                    toast({ tone: "info", title: `${host} 已在 Bypass 绕过表中` });
+                    return;
+                  }
+                  setHosts("bypass", [
+                    ...bypassList,
+                    { id: `bp-${Date.now()}`, host, enabled: true },
+                  ]);
+                }}
+              >
+                <ShieldOff className="size-3.5 text-warn" />
+                加入 Bypass 绕过表
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      <CustomProtocolModal state={modalState} onClose={() => setModalState({ kind: "closed" })} />
     </div>
   );
 }

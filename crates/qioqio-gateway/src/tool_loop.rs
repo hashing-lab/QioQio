@@ -31,9 +31,7 @@ use crate::forward::{BoxBody, BoxError, ForwardSpec, forward_request, full_body}
 use crate::prompt_tool::{
     PromptToolCall, PromptToolEvent, PromptToolStreamParser, format_tool_result_message,
 };
-use crate::site_adapter::{
-    AdapterCapabilityLevel, SiteAdapter, SiteSessionState, SiteSseFrame, match_site_adapter,
-};
+use crate::site_adapter::{AdapterCapabilityLevel, SiteAdapter, SiteSessionState, SiteSseFrame};
 use crate::tls::UpstreamTls;
 use crate::upstream::UpstreamConnector;
 
@@ -93,6 +91,7 @@ pub struct CapabilityLoopContext {
     pub egress: Option<Arc<EgressTransportManager>>,
     pub fingerprints: Option<Arc<ConnectionFingerprintStore>>,
     pub connection_id: String,
+    pub custom_protocols: Option<Arc<qioqio_policy::CustomProtocolRegistry>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -110,6 +109,41 @@ pub fn try_prepare_enhancement(
     raw_body: &[u8],
     session_id: &str,
 ) -> Option<(Bytes, PreparedEnhanceParams)> {
+    try_prepare_enhancement_with_custom(
+        bridge,
+        traffic_normal,
+        decision_to_gateway,
+        identity,
+        origin_host,
+        referer_host,
+        host,
+        443,
+        path,
+        method,
+        headers,
+        raw_body,
+        session_id,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_prepare_enhancement_with_custom(
+    bridge: Option<&Arc<dyn CapabilityLoopBridge>>,
+    traffic_normal: bool,
+    decision_to_gateway: bool,
+    identity: &AppIdentity,
+    origin_host: Option<&str>,
+    referer_host: Option<&str>,
+    host: &str,
+    port: u16,
+    path: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    raw_body: &[u8],
+    session_id: &str,
+    custom: Option<&qioqio_policy::CustomProtocolRegistry>,
+) -> Option<(Bytes, PreparedEnhanceParams)> {
     if !traffic_normal || !decision_to_gateway {
         return None;
     }
@@ -117,7 +151,14 @@ pub fn try_prepare_enhancement(
     if has_client_native_tools(raw_body) {
         return None;
     }
-    let site_adapter = match_site_adapter(host, path)?;
+    let site_adapter = crate::site_adapter::match_site_adapter_with_custom(
+        host,
+        port,
+        method.as_str(),
+        path,
+        false,
+        custom,
+    )?;
     if site_adapter.capability_level() != AdapterCapabilityLevel::ProtocolEnhanced {
         return None;
     }
@@ -158,7 +199,7 @@ pub fn try_prepare_enhancement(
         Bytes::from(modified),
         PreparedEnhanceParams {
             bridge: Arc::clone(bridge),
-            adapter_id: site_adapter.id().to_string(),
+            adapter_id: site_adapter.adapter_key(),
             session_id: resolved_sid,
             agent_id,
             site_domain,
@@ -187,10 +228,30 @@ pub async fn maybe_run_tool_loop(
         .path_and_query
         .as_ref()
         .map_or("/", http::uri::PathAndQuery::as_str);
-    let Some(adapter) = crate::site_adapter::match_site_adapter_by_id(&ctx.adapter_id)
-        .or_else(|| match_site_adapter(&ctx.origin_host, path_str))
-        .or_else(|| match_site_adapter(ctx.target.host(), path_str))
-    else {
+    let Some(adapter) = crate::site_adapter::match_site_adapter_by_key(
+        &ctx.adapter_id,
+        ctx.custom_protocols.as_deref(),
+    )
+    .or_else(|| {
+        crate::site_adapter::match_site_adapter_with_custom(
+            &ctx.origin_host,
+            ctx.target.port(),
+            ctx.method.as_str(),
+            path_str,
+            false,
+            ctx.custom_protocols.as_deref(),
+        )
+    })
+    .or_else(|| {
+        crate::site_adapter::match_site_adapter_with_custom(
+            ctx.target.host(),
+            ctx.target.port(),
+            ctx.method.as_str(),
+            path_str,
+            false,
+            ctx.custom_protocols.as_deref(),
+        )
+    }) else {
         return response;
     };
     if adapter
@@ -1253,6 +1314,7 @@ mod tests {
             egress: None,
             fingerprints: None,
             connection_id: "conn-1".into(),
+            custom_protocols: None,
         };
 
         // Turn 1 upstream request via real forward_request
@@ -1343,6 +1405,7 @@ mod tests {
             egress: None,
             fingerprints: None,
             connection_id: "conn-test".into(),
+            custom_protocols: None,
         }
     }
 

@@ -2018,6 +2018,9 @@ function ExtensionsTab() {
       >
         <div className="grid gap-3 p-4 lg:grid-cols-2 text-[12px]">
           <textarea
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             value={previewInput}
             onChange={(e) => setPreviewInput(e.target.value)}
             rows={5}
@@ -2280,6 +2283,9 @@ function MiddlewareFormSheet({
         />
         <label className="self-start pt-1 text-right text-fg-2">Config JSON</label>
         <textarea
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
           value={configText}
           onChange={(e) => setConfigText(e.target.value)}
           rows={4}

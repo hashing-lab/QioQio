@@ -19,6 +19,7 @@ pub const PROTOCOL_ANTHROPIC_MESSAGES: &str = "anthropic_messages";
 pub const PROTOCOL_OPENAI_RESPONSES: &str = "openai_responses";
 pub const PROTOCOL_OPENAI_CHAT: &str = "openai_chat";
 pub const PROTOCOL_GEMINI: &str = "gemini";
+pub const PROTOCOL_CUSTOM_WEB: &str = "custom_web";
 
 /// 适配器 → wire 协议（`ADAPTER_PROTOCOLS`）。
 pub fn adapter_wire_protocol(adapter: &str) -> Option<&'static str> {
@@ -28,6 +29,7 @@ pub fn adapter_wire_protocol(adapter: &str) -> Option<&'static str> {
         "openai_compat" => Some(PROTOCOL_OPENAI_CHAT),
         "anthropic_messages" => Some(PROTOCOL_ANTHROPIC_MESSAGES),
         "gemini" => Some(PROTOCOL_GEMINI),
+        "custom_web" => Some(PROTOCOL_CUSTOM_WEB),
         _ => None,
     }
 }
@@ -139,6 +141,22 @@ pub static ADAPTER_CAPABILITIES: &[AdapterCapability] = &[
         cancellation: "client disconnect (raw tunnel)",
         gateway_support: false,
         note: "Gemini traffic is identified and logged but never rewritten: no compatible adapter is implemented, so it is a safe passthrough",
+    },
+    AdapterCapability {
+        adapter: "custom_web",
+        protocol: PROTOCOL_CUSTOM_WEB,
+        contract_protocol: "custom-web",
+        methods: &["GET", "POST", "PUT", "PATCH", "DELETE"],
+        paths: &["/*"],
+        streaming: true,
+        websocket: true,
+        subprotocols: &[],
+        request_schema: "qioqio.custom-llm-protocol/v1 (JSON pointer mappings for chat/edit/upload/download)",
+        response_schema: "qioqio.custom-llm-protocol/v1 (SSE/NDJSON/JSON/Binary stream)",
+        usage_schema: "custom JSON pointer usage mapping or passthrough",
+        cancellation: "custom chat_stop operation or client disconnect",
+        gateway_support: true,
+        note: "User-defined Web/LLM protocol driven by custom-protocols.json; binary uploads/downloads and anti-bot challenges always stream-passthrough cleanly",
     },
 ];
 

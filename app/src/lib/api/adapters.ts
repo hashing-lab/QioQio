@@ -225,6 +225,7 @@ const ADAPTER_TO_PROTOCOL: Record<string, import("@/data/types").Protocol | unde
   openai_responses: "openai-responses",
   openai_compat: "openai-compat",
   gemini: "gemini",
+  custom_web: "custom-web",
 };
 
 const PROTOCOL_TO_ADAPTER: Record<import("@/data/types").Protocol, string> = {
@@ -233,6 +234,7 @@ const PROTOCOL_TO_ADAPTER: Record<import("@/data/types").Protocol, string> = {
   "openai-responses": "openai_responses",
   "openai-compat": "openai_compat",
   gemini: "gemini",
+  "custom-web": "custom_web",
 };
 
 export function endpointToHostEntry(e: Endpoint): HostEntry {

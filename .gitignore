@@ -17,6 +17,8 @@ app/src-tauri/gen/schemas/
 .env
 .env.*
 *.log
+.dev-app.pid
+.dev-app.log
 
 # 任务输入副本（实施 Prompt Pack，原始文件不在仓库中）
 .qioqio-pack/

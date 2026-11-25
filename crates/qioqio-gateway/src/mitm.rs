@@ -1160,7 +1160,14 @@ async fn forward_http_request(
     let capability_possible = deps.capability_bridge.is_some()
         && deps.policy.traffic_mode() == qioqio_contract::GlobalTrafficMode::NormalRouting
         && (has_enhance_header || authorized_web_target)
-        && crate::site_adapter::supports_protocol_enhancement(origin.host(), &path);
+        && crate::site_adapter::supports_protocol_enhancement_with_custom(
+            origin.host(),
+            origin.port(),
+            &method,
+            &path,
+            false,
+            Some(deps.policy.custom_protocols().as_ref()),
+        );
     let needs_body_inspection = (adapter.is_some() || capability_possible)
         && is_json_content_type(content_type.as_deref())
         && matches!(method.as_str(), "POST" | "PUT" | "PATCH")
@@ -1835,20 +1842,23 @@ async fn forward_http_request(
     let mut prepared_cap_loop = None;
     if mode_b_ctx.is_none()
         && let Some(raw_cap) = enhance_candidate.as_deref()
-        && let Some((enhanced_bytes, params)) = crate::tool_loop::try_prepare_enhancement(
-            deps.capability_bridge.as_ref(),
-            traffic_normal,
-            decision.to_gateway(),
-            identity,
-            header_provenance.origin_host.as_deref(),
-            header_provenance.referer_host.as_deref(),
-            origin.host(),
-            &path,
-            &req_method(&method),
-            &headers,
-            raw_cap,
-            &session_key,
-        )
+        && let Some((enhanced_bytes, params)) =
+            crate::tool_loop::try_prepare_enhancement_with_custom(
+                deps.capability_bridge.as_ref(),
+                traffic_normal,
+                decision.to_gateway(),
+                identity,
+                header_provenance.origin_host.as_deref(),
+                header_provenance.referer_host.as_deref(),
+                origin.host(),
+                origin.port(),
+                &path,
+                &req_method(&method),
+                &headers,
+                raw_cap,
+                &session_key,
+                Some(deps.policy.custom_protocols().as_ref()),
+            )
     {
         headers.insert(
             http::header::ACCEPT_ENCODING,
@@ -1891,6 +1901,7 @@ async fn forward_http_request(
                 egress: deps.egress.clone(),
                 fingerprints: deps.fingerprints.clone(),
                 connection_id: connection_id.to_string(),
+                custom_protocols: Some(deps.policy.custom_protocols()),
             },
         );
 

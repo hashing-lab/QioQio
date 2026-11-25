@@ -17,8 +17,8 @@ use qioqio_contract::{
     PolicyPhase, Strategy, TraceStep,
 };
 use qioqio_policy::{
-    AppIdentity, BypassConfig, EndpointRegistry, EvaluateInput, OrderedRuleStore, PolicyEvaluator,
-    ProviderRegistry,
+    AppIdentity, BypassConfig, CustomProtocolRegistry, EndpointRegistry, EvaluateInput,
+    OrderedRuleStore, PolicyEvaluator, ProviderRegistry,
 };
 
 use crate::events::now_unix;
@@ -118,6 +118,7 @@ pub struct PolicySnapshot {
     pub bypass: Arc<BypassConfig>,
     pub rules: Arc<OrderedRuleStore>,
     pub endpoints: Arc<EndpointRegistry>,
+    pub custom_protocols: Arc<CustomProtocolRegistry>,
     pub providers: Option<Arc<ProviderRegistry>>,
     pub web_targets: Arc<Vec<RegisteredWebTarget>>,
 }
@@ -138,6 +139,7 @@ impl PolicyPlane {
             bypass: Arc::new(bypass),
             rules: Arc::new(rules),
             endpoints: Arc::new(endpoints),
+            custom_protocols: Arc::new(CustomProtocolRegistry::default()),
             providers: None,
             web_targets: Arc::new(Vec::new()),
         });
@@ -206,6 +208,22 @@ impl PolicyPlane {
     #[must_use]
     pub fn endpoints(&self) -> Arc<EndpointRegistry> {
         Arc::clone(&self.snapshot().endpoints)
+    }
+
+    #[must_use]
+    pub fn custom_protocols(&self) -> Arc<CustomProtocolRegistry> {
+        Arc::clone(&self.snapshot().custom_protocols)
+    }
+
+    /// 原子替换自定义 Web/LLM 协议注册表（控制面更新 → 立即生效于后续新请求）。
+    pub fn update_custom_protocols(&self, registry: CustomProtocolRegistry) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = (**guard).clone();
+        next.custom_protocols = Arc::new(registry);
+        *guard = Arc::new(next);
     }
 
     /// provider 注册表视图（LLM Gateway route 解析用；未装配 → None）。
@@ -565,7 +583,14 @@ impl PolicyPlane {
         if mode == GlobalTrafficMode::NormalRouting
             && decision.reason == "unknown_endpoint"
             && let Some((resolved, true)) = &web_resolved
-            && crate::site_adapter::supports_protocol_enhancement(host, path)
+            && crate::site_adapter::supports_protocol_enhancement_with_custom(
+                host,
+                port,
+                method,
+                path,
+                websocket,
+                Some(snap.custom_protocols.as_ref()),
+            )
         {
             let legacy_policy = snap
                 .bypass

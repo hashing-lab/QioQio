@@ -263,6 +263,9 @@ export function PluginsExtensionsView() {
             </pre>
           )}
           <textarea
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             value={configDraft}
             onChange={(e) => setConfigDraft(e.target.value)}
             rows={8}
@@ -419,6 +422,9 @@ function InstallPluginSheet({
       <div className="flex flex-col gap-3 px-5 py-3 text-[12px]">
         <label className="text-[11.5px] font-medium text-fg-2">Plugin Manifest JSON</label>
         <textarea
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
           value={manifestText}
           onChange={(e) => setManifestText(e.target.value)}
           rows={11}
@@ -426,6 +432,9 @@ function InstallPluginSheet({
         />
         <label className="text-[11.5px] font-medium text-fg-2">初始 Config JSON</label>
         <textarea
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
           value={configText}
           onChange={(e) => setConfigText(e.target.value)}
           rows={2}

@@ -290,6 +290,9 @@ export function ToolsView() {
                   />
                 </div>
                 <textarea
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   value={argsJson}
                   onChange={(e) => setArgsJson(e.target.value)}
                   rows={4}

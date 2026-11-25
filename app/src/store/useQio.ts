@@ -56,6 +56,7 @@ import type {
   BabelTeleOptions,
   BypassSnapshot,
   ConflictAction,
+  CustomProtocolSpec,
   Endpoint,
   GlobalTrafficMode,
   IngressMode,
@@ -79,6 +80,7 @@ import {
   refreshRequests,
   refreshRules,
   refreshEndpoints,
+  refreshCustomProtocols,
   refreshBypass,
   refreshProviders,
   refreshDiscovery,
@@ -272,6 +274,8 @@ export type Data = {
 
   /* ---- server 原始快照（PUT 无损重建用，非权威展示数据） ---- */
   endpointsCanonical: Endpoint[];
+  customProtocols: CustomProtocolSpec[];
+  customProtocolTemplate: CustomProtocolSpec | null;
   bypassSnapshot: BypassSnapshot | null;
   proxyCurrentSnapshot: ProxySnapshot | null;
   proxyBackupSnapshot: ProxySnapshot | null;
@@ -437,6 +441,13 @@ type Actions = {
   upsertExternalMcp: (server: ExternalMcpServerConfig) => Promise<boolean>;
   deleteExternalMcp: (id: string) => void;
   setHosts: (list: "endpoints" | "bypass", hosts: HostEntry[]) => void;
+  quickRegisterEndpoint: (endpoint: Endpoint) => Promise<boolean>;
+  saveCustomProtocol: (protocol: CustomProtocolSpec, syncEndpoint?: boolean) => Promise<boolean>;
+  importCustomProtocolsJson: (
+    payload: string | Record<string, unknown> | unknown[],
+    syncEndpoints?: boolean,
+  ) => Promise<number | null>;
+  deleteCustomProtocol: (id: string, removeEndpoint?: boolean) => Promise<boolean>;
   /** Console Launch：启动会话（POST /api/launch）与停止（POST /api/launch/{id}/stop）。 */
   launchStart: (body: { executable: string; name?: string }) => void;
   launchStop: (id: string) => void;
@@ -619,6 +630,8 @@ function initialData(): Data {
     scenario: "normal",
 
     endpointsCanonical: [],
+    customProtocols: [],
+    customProtocolTemplate: null,
     bypassSnapshot: null,
     proxyCurrentSnapshot: null,
     proxyBackupSnapshot: null,
@@ -2507,6 +2520,65 @@ export const useQio = create<Store>()(
               }
             })
             .catch((e: unknown) => toastApiError(get, e));
+        }
+      },
+      quickRegisterEndpoint: async (endpoint) => {
+        try {
+          const saved = await api.createEndpoint(endpoint);
+          await refreshEndpoints();
+          get().toast({
+            tone: "ok",
+            title: `已加入 LLM 注册表：${saved.hosts.join(", ") || saved.id}`,
+            detail: `适配器 ${saved.adapter} · 已立即生效于后续请求`,
+          });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      saveCustomProtocol: async (protocol, syncEndpoint = true) => {
+        try {
+          const res = await api.upsertCustomProtocol(protocol, syncEndpoint);
+          await Promise.all([refreshCustomProtocols(), refreshEndpoints()]);
+          get().toast({
+            tone: "ok",
+            title: `已保存自定义协议：${res.protocol.name}`,
+            detail:
+              res.endpointsSynced > 0
+                ? `已同步注册到 LLM Endpoint (${res.protocol.hosts.join(", ")})`
+                : undefined,
+          });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
+        }
+      },
+      importCustomProtocolsJson: async (payload, syncEndpoints = true) => {
+        try {
+          const res = await api.importCustomProtocols(payload, syncEndpoints);
+          await Promise.all([refreshCustomProtocols(), refreshEndpoints()]);
+          get().toast({
+            tone: "ok",
+            title: `已导入 ${res.imported} 条自定义 Web/LLM 协议`,
+            detail: `同步更新 ${res.endpointsSynced} 条 LLM Endpoint`,
+          });
+          return res.imported;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return null;
+        }
+      },
+      deleteCustomProtocol: async (id, removeEndpoint = true) => {
+        try {
+          await api.deleteCustomProtocol(id, removeEndpoint);
+          await Promise.all([refreshCustomProtocols(), refreshEndpoints()]);
+          get().toast({ tone: "ok", title: "已删除自定义协议" });
+          return true;
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          return false;
         }
       },
 

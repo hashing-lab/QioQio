@@ -205,13 +205,14 @@ export type Protocol =
   | "openai-chat"
   | "openai-responses"
   | "gemini"
-  | "openai-compat";
+  | "openai-compat"
+  | "custom-web";
 
 export type Provider = {
   id: string;
   name: string;
   baseUrl: string;
-  protocol: Protocol;
+  protocol: Exclude<Protocol, "custom-web">;
   hosts: string[];
   /** 只报布尔，永不回显 Key（ARCH §10）。 */
   keyStored: boolean;

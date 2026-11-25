@@ -7042,3 +7042,115 @@ async fn concurrent_takeover_requests_are_serialized_without_false_cross_process
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }
+
+#[tokio::test]
+async fn custom_protocols_import_syncs_endpoints_and_deletes_cleanly() {
+    let home = temp_home("customproto");
+    let running = boot_with(home.clone(), support::test_options(&home)).await;
+
+    // 1. GET /api/custom-protocols returns template & empty list initially
+    let list_resp = http_request(
+        running.port(),
+        "GET",
+        "/api/custom-protocols",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(list_resp.status, 200, "{}", list_resp.body);
+    let list_json = list_resp.json();
+    assert_eq!(list_json["schema"], "qioqio.custom-llm-protocol/v1");
+    assert!(list_json["template"]["operations"].is_array());
+
+    // 2. Import external JSON covering chat_send, chat_edit, file_upload, file_download
+    let external_json = serde_json::json!({
+        "json": serde_json::json!({
+            "id": "web-ai-demo",
+            "name": "Web AI Demo",
+            "hosts": ["chat.demo.local"],
+            "ports": [443],
+            "protocols": ["https"],
+            "operations": [
+                {
+                    "id": "send",
+                    "kind": "chat_send",
+                    "methods": ["POST"],
+                    "path": "/v2/chat/send",
+                    "streaming": "sse",
+                    "capabilityEnhance": true
+                },
+                {
+                    "id": "edit",
+                    "kind": "chat_edit",
+                    "methods": ["PUT", "PATCH"],
+                    "path": "/v2/chat/edit/*",
+                    "streaming": "sse",
+                    "capabilityEnhance": true
+                },
+                {
+                    "id": "upload",
+                    "kind": "file_upload",
+                    "methods": ["POST"],
+                    "path": "/v2/files/upload",
+                    "streaming": "json"
+                },
+                {
+                    "id": "download",
+                    "kind": "file_download",
+                    "methods": ["GET"],
+                    "path": "/v2/files/*/download",
+                    "streaming": "binary"
+                }
+            ]
+        }).to_string()
+    });
+    let import_resp = http_request(
+        running.port(),
+        "POST",
+        "/api/custom-protocols/import",
+        Some(running.token()),
+        Some(&external_json.to_string()),
+    )
+    .await;
+    assert_eq!(import_resp.status, 200, "{}", import_resp.body);
+    let imp_json = import_resp.json();
+    assert_eq!(imp_json["imported"], 1);
+    assert_eq!(imp_json["endpointsSynced"], 1);
+
+    // 3. Verify custom_web endpoint synced into GET /api/endpoints
+    let eps_resp = http_request(
+        running.port(),
+        "GET",
+        "/api/endpoints",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(eps_resp.status, 200, "{}", eps_resp.body);
+    let eps = eps_resp.json()["endpoints"].as_array().unwrap().clone();
+    let synced = eps.iter().find(|e| e["id"] == "web-ai-demo").unwrap();
+    assert_eq!(synced["adapter"], "custom_web");
+    assert_eq!(synced["routes"].as_array().unwrap().len(), 4);
+
+    // 4. Verify persisted on disk
+    assert!(
+        home.join("config/custom-protocols.json").is_file(),
+        "custom-protocols.json must persist"
+    );
+
+    // 5. Delete custom protocol + removeEndpoint=true
+    let del_resp = http_request(
+        running.port(),
+        "DELETE",
+        "/api/custom-protocols/web-ai-demo?removeEndpoint=true",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(del_resp.status, 200, "{}", del_resp.body);
+    assert_eq!(del_resp.json()["deleted"], true);
+    assert_eq!(del_resp.json()["endpointRemoved"], true);
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}

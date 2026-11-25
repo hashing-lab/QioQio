@@ -491,6 +491,9 @@ function QioqioSkillSheet({
         />
         <label className="pt-1.5 text-right text-fg-2">SKILL.md 正文</label>
         <textarea
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
           value={body}
           onChange={(e) => setBody(e.target.value)}
           rows={6}
@@ -507,6 +510,9 @@ function QioqioSkillSheet({
           <>
             <label className="pt-1.5 text-right text-fg-2">参考文件内容</label>
             <textarea
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               value={refBody}
               onChange={(e) => setRefBody(e.target.value)}
               rows={3}

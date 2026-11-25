@@ -1,5 +1,6 @@
 //! Web Site Adapter abstraction, PoW/anti-bot honesty boundary, and protocol extraction.
 
+pub mod custom_json;
 pub mod deepseek_web;
 pub mod known_sites;
 
@@ -38,6 +39,10 @@ pub enum SiteSseFrame {
 
 pub trait SiteAdapter: Send + Sync {
     fn id(&self) -> &'static str;
+
+    fn adapter_key(&self) -> String {
+        self.id().to_string()
+    }
 
     fn capability_level(&self) -> AdapterCapabilityLevel;
 
@@ -171,6 +176,52 @@ pub fn match_site_adapter_by_id(id: &str) -> Option<Box<dyn SiteAdapter>> {
 #[must_use]
 pub fn supports_protocol_enhancement(host: &str, path: &str) -> bool {
     match_site_adapter(host, path)
+        .is_some_and(|a| a.capability_level() == AdapterCapabilityLevel::ProtocolEnhanced)
+}
+
+#[must_use]
+pub fn match_site_adapter_with_custom(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    websocket: bool,
+    custom: Option<&qioqio_policy::CustomProtocolRegistry>,
+) -> Option<Box<dyn SiteAdapter>> {
+    if let Some(builtin) = match_site_adapter(host, path) {
+        return Some(builtin);
+    }
+    let reg = custom?;
+    reg.match_operation(host, port, method, path, websocket)
+        .map(|m| {
+            Box::new(custom_json::CustomJsonSiteAdapter::from_match(m)) as Box<dyn SiteAdapter>
+        })
+}
+
+#[must_use]
+pub fn match_site_adapter_by_key(
+    adapter_key: &str,
+    custom: Option<&qioqio_policy::CustomProtocolRegistry>,
+) -> Option<Box<dyn SiteAdapter>> {
+    if let Some(builtin) = match_site_adapter_by_id(adapter_key) {
+        return Some(builtin);
+    }
+    let reg = custom?;
+    reg.find_by_adapter_key(adapter_key).map(|m| {
+        Box::new(custom_json::CustomJsonSiteAdapter::from_match(m)) as Box<dyn SiteAdapter>
+    })
+}
+
+#[must_use]
+pub fn supports_protocol_enhancement_with_custom(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    websocket: bool,
+    custom: Option<&qioqio_policy::CustomProtocolRegistry>,
+) -> bool {
+    match_site_adapter_with_custom(host, port, method, path, websocket, custom)
         .is_some_and(|a| a.capability_level() == AdapterCapabilityLevel::ProtocolEnhanced)
 }
 

@@ -19,6 +19,7 @@
 //! 未命中默认 keep（首次接触默认，ARCH §9）。
 
 pub mod bypass;
+pub mod custom_protocol;
 pub mod defaults;
 pub mod endpoints;
 pub mod error;
@@ -32,6 +33,12 @@ pub mod routing_engine;
 pub mod rules;
 
 pub use bypass::{BypassConfig, LegacyPolicy};
+pub use custom_protocol::{
+    CUSTOM_PROTOCOL_SCHEMA, CustomFilePolicy, CustomOperationKind, CustomPreambleMode,
+    CustomProtocolDocument, CustomProtocolMatch, CustomProtocolOperation, CustomProtocolRegistry,
+    CustomProtocolSpec, CustomRequestMapping, CustomResponseMapping, CustomSafetyPolicy,
+    CustomStreamingMode, CustomUsageMapping,
+};
 pub use endpoints::{EndpointDocument, EndpointMatch, EndpointRegistry, EndpointRule};
 pub use error::PolicyError;
 pub use evaluator::{EvaluateInput, PolicyEvaluator};

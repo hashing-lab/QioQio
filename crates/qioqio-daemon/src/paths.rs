@@ -143,6 +143,12 @@ impl Paths {
         self.policy_dir.join("endpoints.json")
     }
 
+    /// 自定义 Web/LLM 协议规范文件（`<home>/config/custom-protocols.json`，0600）。
+    #[must_use]
+    pub fn custom_protocols_file(&self) -> PathBuf {
+        self.policy_dir.join("custom-protocols.json")
+    }
+
     /// 全局与 Endpoint Bypass 规则持久化文件（`<home>/config/policy.json`，0600）。
     #[must_use]
     pub fn policy_file(&self) -> PathBuf {

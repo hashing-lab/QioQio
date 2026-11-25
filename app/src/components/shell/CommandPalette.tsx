@@ -168,6 +168,9 @@ export function CommandPalette() {
             <Search className="size-4 text-fg-3" />
             <input
               autoFocus
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               value={q}
               onChange={(e) => {
                 setQ(e.target.value);

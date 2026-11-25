@@ -555,6 +555,14 @@ async fn route(
         (&Method::POST, ["endpoints"]) => create_endpoint_handler(rt, body, cors),
         (&Method::PATCH, ["endpoints", id]) => patch_endpoint_handler(rt, id, body, cors),
         (&Method::DELETE, ["endpoints", id]) => delete_endpoint_handler(rt, id, cors),
+        (&Method::GET, ["custom-protocols"]) => list_custom_protocols_handler(rt, cors),
+        (&Method::POST, ["custom-protocols"]) => upsert_custom_protocol_handler(rt, body, cors),
+        (&Method::POST, ["custom-protocols", "import"]) => {
+            import_custom_protocols_handler(rt, body, cors)
+        }
+        (&Method::DELETE, ["custom-protocols", id]) => {
+            delete_custom_protocol_handler(rt, id, query, cors)
+        }
         (&Method::GET, ["bypass"]) => list_bypass_handler(rt, cors),
         (&Method::PUT, ["bypass"]) => put_bypass_handler(rt, body, cors),
         (&Method::POST, ["bypass"]) => create_bypass_handler(rt, body, cors),
@@ -7427,6 +7435,250 @@ fn delete_endpoint_handler(
             cors,
         ),
     }
+}
+
+fn persist_custom_protocols_doc(
+    rt: &Arc<DaemonRuntime>,
+    reg: &qioqio_policy::CustomProtocolRegistry,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(&reg.to_document())
+        .map_err(|err| format!("serialize custom-protocols failed: {err}"))?;
+    crate::paths::write_private_atomic(&rt.paths.custom_protocols_file(), &bytes)
+        .map_err(|err| format!("persist custom-protocols failed: {err}"))
+}
+
+fn sync_custom_protocol_endpoints(
+    rt: &Arc<DaemonRuntime>,
+    specs: &[qioqio_policy::CustomProtocolSpec],
+) -> Result<usize, String> {
+    if specs.is_empty() {
+        return Ok(0);
+    }
+    let mut endpoints = (*rt.plane.endpoints()).clone();
+    let builtin_ids = endpoints.builtin_ids();
+    let mut synced = 0usize;
+    for spec in specs {
+        let rule = spec.to_endpoint_rule();
+        let cfg = rule.to_contract(&builtin_ids);
+        endpoints
+            .upsert_from_contract(&cfg)
+            .map_err(|err| format!("sync endpoint for '{}' failed: {err}", spec.id))?;
+        synced += 1;
+    }
+    persist_endpoints_doc(rt, &endpoints)?;
+    rt.plane.update_endpoints(endpoints);
+    rt.bus.publish(
+        "endpoints.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "action": "synced_from_custom_protocols", "count": synced }),
+    );
+    Ok(synced)
+}
+
+fn list_custom_protocols_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let reg = rt.plane.custom_protocols();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "version": 1,
+            "schema": qioqio_policy::CUSTOM_PROTOCOL_SCHEMA,
+            "protocols": reg.protocols(),
+            "template": qioqio_policy::CustomProtocolRegistry::builtin_template(),
+        }),
+        cors,
+    )
+}
+
+fn upsert_custom_protocol_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let sync_endpoint = body
+        .get("syncEndpoint")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let payload = body.get("protocol").cloned().unwrap_or(body);
+    let parsed: qioqio_policy::CustomProtocolSpec = match serde_json::from_value(payload) {
+        Ok(spec) => spec,
+        Err(err) => return bad_request(&format!("invalid custom protocol payload: {err}"), cors),
+    };
+    let mut next = (*rt.plane.custom_protocols()).clone();
+    let saved = match next.upsert(parsed) {
+        Ok(spec) => spec,
+        Err(err) => return bad_request(&err.to_string(), cors),
+    };
+    if let Err(detail) = persist_custom_protocols_doc(rt, &next) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        );
+    }
+    rt.plane.update_custom_protocols(next);
+    let endpoints_synced = if sync_endpoint {
+        match sync_custom_protocol_endpoints(rt, std::slice::from_ref(&saved)) {
+            Ok(n) => n,
+            Err(detail) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &ApiError::new(codes::INTERNAL).with_detail(detail),
+                    cors,
+                );
+            }
+        }
+    } else {
+        0
+    };
+    rt.bus.publish(
+        "custom_protocols.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "protocolId": saved.id, "action": "upserted", "endpointsSynced": endpoints_synced }),
+    );
+    json_response(
+        StatusCode::OK,
+        json!({
+            "version": 1,
+            "protocol": saved,
+            "endpointsSynced": endpoints_synced,
+        }),
+        cors,
+    )
+}
+
+fn import_custom_protocols_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let sync_endpoints = body
+        .get("syncEndpoints")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let specs = if let Some(raw_str) = body.get("json").and_then(Value::as_str) {
+        match qioqio_policy::CustomProtocolRegistry::parse_import_json(raw_str) {
+            Ok(list) => list,
+            Err(err) => return bad_request(&err.to_string(), cors),
+        }
+    } else {
+        match qioqio_policy::CustomProtocolRegistry::parse_import_value(&body) {
+            Ok(list) => list,
+            Err(err) => return bad_request(&err.to_string(), cors),
+        }
+    };
+    let mut next = (*rt.plane.custom_protocols()).clone();
+    let mut imported = Vec::with_capacity(specs.len());
+    for spec in specs {
+        match next.upsert(spec) {
+            Ok(saved) => imported.push(saved),
+            Err(err) => return bad_request(&err.to_string(), cors),
+        }
+    }
+    if let Err(detail) = persist_custom_protocols_doc(rt, &next) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        );
+    }
+    rt.plane.update_custom_protocols(next);
+    let endpoints_synced = if sync_endpoints {
+        match sync_custom_protocol_endpoints(rt, &imported) {
+            Ok(n) => n,
+            Err(detail) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &ApiError::new(codes::INTERNAL).with_detail(detail),
+                    cors,
+                );
+            }
+        }
+    } else {
+        0
+    };
+    rt.bus.publish(
+        "custom_protocols.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "action": "imported", "imported": imported.len(), "endpointsSynced": endpoints_synced }),
+    );
+    json_response(
+        StatusCode::OK,
+        json!({
+            "version": 1,
+            "imported": imported.len(),
+            "protocols": imported,
+            "endpointsSynced": endpoints_synced,
+        }),
+        cors,
+    )
+}
+
+fn delete_custom_protocol_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    query: Option<&str>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    let params = query_params(query);
+    let remove_endpoint = params
+        .iter()
+        .any(|(k, v)| k == "removeEndpoint" && (v == "true" || v == "1"));
+    let mut next = (*rt.plane.custom_protocols()).clone();
+    if !next.delete(&id) {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(format!("custom protocol '{id}' not found")),
+            cors,
+        );
+    }
+    if let Err(detail) = persist_custom_protocols_doc(rt, &next) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        );
+    }
+    rt.plane.update_custom_protocols(next);
+    let mut endpoint_removed = false;
+    if remove_endpoint {
+        let mut endpoints = (*rt.plane.endpoints()).clone();
+        if let Ok(true) = endpoints.delete_custom(&id)
+            && persist_endpoints_doc(rt, &endpoints).is_ok()
+        {
+            rt.plane.update_endpoints(endpoints);
+            endpoint_removed = true;
+            rt.bus.publish(
+                "endpoints.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "endpointId": id, "action": "deleted" }),
+            );
+        }
+    }
+    rt.bus.publish(
+        "custom_protocols.updated",
+        qioqio_contract::RuntimeEventSource::Control,
+        qioqio_contract::RuntimeEventScope::System,
+        json!({ "protocolId": id, "action": "deleted", "endpointRemoved": endpoint_removed }),
+    );
+    json_response(
+        StatusCode::OK,
+        json!({ "deleted": true, "endpointRemoved": endpoint_removed }),
+        cors,
+    )
 }
 
 fn persist_bypass_docs(

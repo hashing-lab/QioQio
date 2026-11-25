@@ -298,4 +298,5 @@ export const PROTOCOL_LABEL: Record<string, string> = {
   "openai-responses": "OpenAI Responses",
   gemini: "Gemini",
   "openai-compat": "OpenAI 兼容",
+  "custom-web": "自定义 Web/LLM",
 };

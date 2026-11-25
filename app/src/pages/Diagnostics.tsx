@@ -3,6 +3,9 @@ import {
   AlertTriangle,
   CheckCircle2,
   Circle,
+  Download,
+  FileJson,
+  Pencil,
   Plus,
   Power,
   RefreshCw,
@@ -10,6 +13,7 @@ import {
   ShieldCheck,
   Stethoscope,
   Trash2,
+  Upload,
   Wrench,
   XCircle,
 } from "lucide-react";
@@ -40,6 +44,15 @@ import {
   SectionCard,
 } from "@/components/ui/Primitives";
 import { healthStateMeta, StatusIndicator } from "@/components/ui/StatusIndicator";
+import {
+  CustomProtocolModal,
+  type CustomProtocolModalState,
+} from "@/components/network/CustomProtocolModal";
+import {
+  CUSTOM_OPERATION_META,
+  CUSTOM_PROTOCOL_SCHEMA_ID,
+  sanitizeSlug,
+} from "@/core/customProtocolPresets";
 
 export function Diagnostics() {
   const s = useQio();
@@ -349,6 +362,41 @@ function NetworkConfigTab() {
 
 function NetworkRulesTab() {
   const s = useQio();
+  const [modalState, setModalState] = React.useState<CustomProtocolModalState>({ kind: "closed" });
+
+  const createFromTemplate = () => {
+    const base = s.customProtocolTemplate ?? {
+      $schema: CUSTOM_PROTOCOL_SCHEMA_ID,
+      id: "custom-web-llm",
+      name: "自定义 Web/LLM 协议",
+      version: 1,
+      enabled: true,
+      hosts: ["ai.example.com"],
+      ports: [443],
+      protocols: ["https"],
+      provider: "custom-web",
+      operations: [],
+    };
+    setModalState({
+      kind: "custom-protocol",
+      isNew: true,
+      initialSpec: { ...structuredClone(base), id: `custom-web-${Date.now()}` },
+    });
+  };
+
+  const downloadTemplate = () => {
+    if (!s.customProtocolTemplate) return;
+    const blob = new Blob([JSON.stringify(s.customProtocolTemplate, null, 2) + "\n"], {
+      type: "application/json;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "qioqio-custom-protocol-template.json";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="flex flex-col gap-5">
       {(s.apiCapabilities.endpoints === "not_implemented" ||
@@ -373,6 +421,106 @@ function NetworkRulesTab() {
           placeholder="例如 *.example.com 或 10.0.0.0/8"
         />
       </div>
+
+      <SectionCard
+        title="自定义 Web / LLM 协议（JSON 规则）"
+        subtitle="为非标网页版 AI 与自定义 API 路径定义 JSON 规则：支持对话、重写编辑会话、上传文件、下载文件、停止、会话管理与风控透传，保存后自动同步注册表。"
+        action={
+          <div className="flex flex-wrap items-center gap-2">
+            {s.customProtocolTemplate && (
+              <Button size="xs" onClick={downloadTemplate}>
+                <Download className="size-3" /> 下载模板
+              </Button>
+            )}
+            <Button
+              size="xs"
+              disabled={s.connection !== "open"}
+              onClick={() => setModalState({ kind: "import-json" })}
+            >
+              <Upload className="size-3" /> 导入外部 JSON
+            </Button>
+            <Button
+              size="xs"
+              variant="primary"
+              disabled={s.connection !== "open"}
+              onClick={createFromTemplate}
+            >
+              <Plus className="size-3" /> 新建协议
+            </Button>
+          </div>
+        }
+      >
+        <div className="p-4">
+          {s.customProtocols.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-line px-4 py-6 text-center text-[12px] text-fg-3">
+              尚未添加自定义 Web/LLM 协议。可在「请求监控」右键任意请求快速生成，或点击右上角从外部 JSON 文件导入。
+            </div>
+          ) : (
+            <div className="divide-y divide-line rounded-lg border border-line">
+              {s.customProtocols.map((spec) => (
+                <div key={spec.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-[12px]">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-fg">{spec.name}</span>
+                      <span className="font-mono text-[11px] text-fg-3">{spec.hosts.join(", ")}</span>
+                      <Chip tone={spec.enabled ? "ok" : "off"}>
+                        {spec.enabled ? "已启用" : "已停用"}
+                      </Chip>
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      {spec.operations.map((op) => (
+                        <Chip key={op.id} mono>
+                          {CUSTOM_OPERATION_META[op.kind]?.short ?? op.kind} · {op.methods.join("/")} {op.path}
+                        </Chip>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      onClick={() =>
+                        setModalState({ kind: "custom-protocol", initialSpec: spec, isNew: false })
+                      }
+                    >
+                      <Pencil className="size-3" /> 编辑
+                    </Button>
+                    <Button
+                      size="xs"
+                      onClick={() => {
+                        const blob = new Blob([JSON.stringify(spec, null, 2) + "\n"], {
+                          type: "application/json;charset=utf-8",
+                        });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement("a");
+                        a.href = url;
+                        a.download = `${sanitizeSlug(spec.id, "custom-protocol")}.json`;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                      }}
+                    >
+                      <FileJson className="size-3" /> 导出
+                    </Button>
+                    <button
+                      type="button"
+                      aria-label={`删除自定义协议 ${spec.name}`}
+                      onClick={() => {
+                        if (window.confirm(`确认删除自定义协议「${spec.name}」并同步移除对应 Endpoint？`)) {
+                          void s.deleteCustomProtocol(spec.id, true);
+                        }
+                      }}
+                      className="rounded p-1.5 text-fg-3 hover:bg-hover hover:text-err"
+                    >
+                      <Trash2 className="size-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </SectionCard>
+
+      <CustomProtocolModal state={modalState} onClose={() => setModalState({ kind: "closed" })} />
     </div>
   );
 }

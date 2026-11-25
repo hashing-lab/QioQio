@@ -300,6 +300,16 @@ export function refreshEndpoints(): Promise<boolean> {
   });
 }
 
+export function refreshCustomProtocols(): Promise<boolean> {
+  return swallow("customProtocols", async () => {
+    const res = await api.customProtocols();
+    useQio.setState({
+      customProtocols: res.protocols ?? [],
+      customProtocolTemplate: res.template ?? null,
+    });
+  });
+}
+
 export function refreshBypass(): Promise<boolean> {
   return swallow("bypass", async () => {
     const snapshot = await api.bypass();
@@ -368,6 +378,7 @@ export async function refreshAll(): Promise<void> {
     refreshModels(),
     refreshSubscriptions(),
     refreshEndpoints(),
+    refreshCustomProtocols(),
     refreshBypass(),
     refreshRequests(),
     refreshEvents(),
@@ -500,6 +511,10 @@ export function connectRuntime(): () => void {
         }
         break;
       case "endpoints.updated":
+        schedule("endpoints", refreshEndpoints);
+        break;
+      case "custom_protocols.updated":
+        schedule("customProtocols", refreshCustomProtocols);
         schedule("endpoints", refreshEndpoints);
         break;
       case "bypass.updated":

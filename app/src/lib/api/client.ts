@@ -381,6 +381,43 @@ export const api = {
   deleteEndpoint: (id: string) =>
     apiRequest<unknown>(`/api/endpoints/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
+  /* §3.5.1 Custom Web/LLM Protocols */
+
+  customProtocols: (signal?: AbortSignal) =>
+    apiRequest<import("./schema").CustomProtocolsResponse>("/api/custom-protocols", { signal }),
+
+  upsertCustomProtocol: (protocol: import("./schema").CustomProtocolSpec, syncEndpoint = true) =>
+    apiRequest<{
+      version: number;
+      protocol: import("./schema").CustomProtocolSpec;
+      endpointsSynced: number;
+    }>("/api/custom-protocols", {
+      method: "POST",
+      body: { protocol, syncEndpoint },
+    }),
+
+  importCustomProtocols: (payload: string | Record<string, unknown> | unknown[], syncEndpoints = true) =>
+    apiRequest<{
+      version: number;
+      imported: number;
+      protocols: import("./schema").CustomProtocolSpec[];
+      endpointsSynced: number;
+    }>("/api/custom-protocols/import", {
+      method: "POST",
+      body:
+        typeof payload === "string"
+          ? { json: payload, syncEndpoints }
+          : Array.isArray(payload)
+            ? { protocols: payload, syncEndpoints }
+            : { ...payload, syncEndpoints },
+    }),
+
+  deleteCustomProtocol: (id: string, removeEndpoint = true) =>
+    apiRequest<{ deleted: boolean; endpointRemoved: boolean }>(
+      `/api/custom-protocols/${encodeURIComponent(id)}${removeEndpoint ? "?removeEndpoint=true" : ""}`,
+      { method: "DELETE" },
+    ),
+
   /* §3.6 Bypass Rules */
 
   bypass: (signal?: AbortSignal) => apiRequest<BypassSnapshot>("/api/bypass", { signal }),

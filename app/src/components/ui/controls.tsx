@@ -288,6 +288,9 @@ export function Segmented<T extends string>({
 export function Input({ className, ...p }: React.InputHTMLAttributes<HTMLInputElement>) {
   return (
     <input
+      autoCapitalize="none"
+      autoCorrect="off"
+      spellCheck={false}
       {...p}
       className={cn(
         "min-h-[30px] py-1 min-w-0 rounded-lg border border-zinc-200/95 bg-white px-2.5 text-[12px] text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition-colors duration-150 outline-none placeholder:text-zinc-400 hover:border-zinc-300 focus:border-zinc-400 focus:ring-2 focus:ring-zinc-900/[0.06] dark:border-white/[0.09] dark:bg-[#101216] dark:text-zinc-100 dark:shadow-none dark:hover:border-white/[0.16] dark:focus:border-white/[0.22] dark:focus:ring-white/[0.08]",

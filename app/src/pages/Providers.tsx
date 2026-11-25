@@ -18,7 +18,6 @@ import {
 import type {
   DeviceAuthStartResponse,
   Model,
-  Protocol,
   Provider,
   SubscriptionAccount,
   SubscriptionAdapterDescriptor,
@@ -75,7 +74,9 @@ const healthLabel = (p: Provider) =>
         ? "降级"
         : "未测试";
 
-const protocolOptions = Object.entries(PROTOCOL_LABEL).map(([value, label]) => ({ value, label }));
+const protocolOptions = Object.entries(PROTOCOL_LABEL)
+  .filter(([value]) => value !== "custom-web")
+  .map(([value, label]) => ({ value, label }));
 
 export function Providers() {
   const s = useQio();
@@ -444,7 +445,7 @@ function ProviderDetail({ p, onViewModels }: { p: Provider; onViewModels: (id: s
           <label className="text-fg-2">协议族</label>
           <Select
             value={p.protocol}
-            onChange={(v) => s.updateProvider(p.id, { protocol: v as Protocol })}
+            onChange={(v) => s.updateProvider(p.id, { protocol: v as Provider["protocol"] })}
             options={protocolOptions}
             size="md"
             className="w-[220px]"
@@ -1833,6 +1834,9 @@ function BatchImportSheet({
           </label>
         </div>
         <textarea
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
           value={raw}
           onChange={(e) => setRaw(e.target.value)}
           rows={8}
@@ -1862,7 +1866,7 @@ function BatchImportSheet({
   );
 }
 
-const PRESETS: { id: string; name: string; baseUrl: string; protocol: Protocol }[] = [
+const PRESETS: { id: string; name: string; baseUrl: string; protocol: Provider["protocol"] }[] = [
   {
     id: "openai",
     name: "OpenAI",
@@ -1897,7 +1901,7 @@ function AddProvider({
   const [preset, setPreset] = React.useState("openai");
   const [name, setName] = React.useState("");
   const [url, setUrl] = React.useState("");
-  const [protocol, setProtocol] = React.useState<Protocol>("openai-responses");
+  const [protocol, setProtocol] = React.useState<Provider["protocol"]>("openai-responses");
   const [key, setKey] = React.useState("");
   React.useEffect(() => {
     const p = PRESETS.find((x) => x.id === preset)!;
@@ -1970,7 +1974,7 @@ function AddProvider({
         <label className="text-right text-fg-2">协议</label>
         <Select
           value={protocol}
-          onChange={(v) => setProtocol(v as Protocol)}
+          onChange={(v) => setProtocol(v as Provider["protocol"])}
           options={protocolOptions}
           size="md"
           className="w-[220px]"

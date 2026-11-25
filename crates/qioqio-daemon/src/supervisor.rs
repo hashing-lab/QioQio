@@ -1406,6 +1406,11 @@ fn load_policy_stores(
         "providers",
     );
     let models_text = read_policy_file(&policy_dir.join("models.json"), &mut degraded, "models");
+    let custom_protocols_text = read_policy_file(
+        &paths.custom_protocols_file(),
+        &mut degraded,
+        "custom-protocols",
+    );
 
     let rules = match rules_text {
         None => OrderedRuleStore::new(),
@@ -1474,8 +1479,18 @@ fn load_policy_stores(
             }),
     };
 
+    let custom_protocols = match custom_protocols_text {
+        None => qioqio_policy::CustomProtocolRegistry::default(),
+        Some(text) => qioqio_policy::CustomProtocolRegistry::from_document_str(&text)
+            .unwrap_or_else(|err| {
+                degraded.push(format!("custom-protocols: parse error: {err}"));
+                qioqio_policy::CustomProtocolRegistry::default()
+            }),
+    };
+
     let plane =
         Arc::new(PolicyPlane::new(bypass, rules, endpoints).with_providers(providers_registry));
+    plane.update_custom_protocols(custom_protocols);
     note_degraded(logger, diagnostics, &degraded);
     PolicyStores { plane, selection }
 }
