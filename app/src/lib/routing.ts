@@ -166,7 +166,7 @@ export type Caps = { gateway: boolean | null; parse: boolean | null; rewrite: bo
 
 export const STRATEGY_META: Record<StrategyKind, { label: string; desc: string; caps: Caps }> = {
   inherit: {
-    label: "继承默认",
+    label: "跟随全局",
     desc: "使用全局默认路由规则",
     caps: { gateway: null, parse: null, rewrite: null },
   },

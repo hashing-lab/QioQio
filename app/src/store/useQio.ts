@@ -39,9 +39,11 @@ import type {
 import {
   agentStrategy,
   actionLabel,
+  defaultRule,
   STRATEGY_META,
   UNKNOWN_ID,
 } from "@/lib/routing";
+import { followGlobalLabel } from "@/components/agents/strategyTag";
 import { ApiError, api } from "@/lib/api/client";
 import {
   hostEntriesToBypass,
@@ -816,10 +818,17 @@ export const useQio = create<Store>()(
             await refreshRules();
             await refreshDiscovery();
             if (!opts?.silent) {
+              const latest = get();
               const label =
                 strategy.kind === "inherit"
-                  ? "继承默认"
-                  : actionLabel(strategy, get().models, get().providers);
+                  ? followGlobalLabel(
+                      defaultRule(latest.rules).action,
+                      latest.agents.find((a) => a.id === id),
+                      latest.models,
+                      latest.providers,
+                      latest.requests,
+                    ).label
+                  : actionLabel(strategy, latest.models, latest.providers);
               get().toast({
                 tone: "ok",
                 title: `已保存 · ${name} → ${label}`,

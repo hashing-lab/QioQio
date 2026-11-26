@@ -327,11 +327,12 @@ export function Home() {
           ) : (
             <div className="grid grid-cols-2 gap-1 p-2 lg:grid-cols-3">
               {featuredAgents.map((a) => {
-                const tag = strategyTag(a, s.rules, s.models, s.settings);
+                const tag = strategyTag(a, s.rules, s.models, s.settings, s.requests);
                 return (
                   <button
                     key={a.id}
                     type="button"
+                    title={tag.title}
                     onClick={() => s.selectAgent(a.id, true)}
                     className="flex items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hover"
                   >
@@ -347,7 +348,15 @@ export function Home() {
                           />
                         )}
                       </div>
-                      <div className="truncate text-[11.5px] text-fg-3">{tag.text}</div>
+                      <div
+                        className={cn(
+                          "truncate text-[11.5px] text-fg-3",
+                          tag.tone === "info" && "text-accent-fg",
+                          tag.tone === "warn" && "text-warn",
+                        )}
+                      >
+                        {tag.text}
+                      </div>
                     </div>
                   </button>
                 );

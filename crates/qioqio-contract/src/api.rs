@@ -349,6 +349,12 @@ pub struct Agent {
     pub api_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_models: Option<Vec<String>>,
+    /// 当前实际/配置使用的模型（只读：来自生效路由规则、最近观测流量或本机 Agent 配置）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model: Option<String>,
+    /// `current_model` 来源：`route_rule` / `default_rule` / `observed` / `local_config`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model_source: Option<String>,
     /// 当前启用的模型/路由 Profile ID（仅路由策略预设，绝不触及凭据或系统代理）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_profile_id: Option<String>,
@@ -4446,6 +4452,8 @@ mod tests {
             endpoint: Some("api.anthropic.com".into()),
             api_path: Some("/v1/messages".into()),
             native_models: Some(vec!["claude-sonnet-4-5".into()]),
+            current_model: None,
+            current_model_source: None,
             active_profile_id: Some("prof-1".into()),
             config_source: Some("builtin_adapter".into()),
             config_health: Some("ok".into()),
@@ -4505,6 +4513,8 @@ mod tests {
             endpoint: Some("chat.deepseek.com".into()),
             api_path: None,
             native_models: None,
+            current_model: None,
+            current_model_source: None,
             active_profile_id: None,
             config_source: Some("web_template".into()),
             config_health: Some("ok".into()),

@@ -29,7 +29,6 @@ import { AgentIcon } from "@/components/agents/AgentIcon";
 import { AgentInspector } from "@/components/agents/AgentInspector";
 import { buildAgentMenu } from "@/components/agents/agentMenu";
 import { strategyTag } from "@/components/agents/strategyTag";
-import { defaultRule, shortModel, STRATEGY_META } from "@/lib/routing";
 import type { Agent } from "@/data/types";
 
 const KIND_LABEL: Record<AgentKind, string> = {
@@ -129,37 +128,25 @@ export function Agents() {
       },
       {
         id: "strategy",
-        label: "当前策略",
+        label: "当前模型",
         defaultVisible: true,
         defaultWeight: 38,
         minPx: 90,
         renderCell: (a) => {
-          const strat = agentStrategy(a, s.rules);
-          const tag = strategyTag(a, s.rules, s.models, s.settings);
-          let text = tag.text;
-          let tone = tag.tone;
-          if (tag.text === "未接入") {
-            if (strat.kind === "inherit") {
-              const d = defaultRule(s.rules).action;
-              text = d.kind === "route" ? `→ ${shortModel(d.model, s.models)}` : "继承默认";
-              tone = "plain";
-            } else if (strat.kind === "route") {
-              text = `→ ${shortModel(strat.model, s.models)}`;
-              tone = "info";
-            } else {
-              text = STRATEGY_META[strat.kind].label;
-              tone = strat.kind === "bypass" ? "warn" : "plain";
-            }
-          }
+          const tag = strategyTag(a, s.rules, s.models, s.settings, s.requests);
           return (
             <span
+              title={tag.title}
               className={cn(
                 "block truncate text-[12px] text-fg-2",
-                tone === "warn" && "text-warn",
-                tone === "ok" && "text-ok",
+                tag.tone === "info" && "text-accent-fg",
+                tag.tone === "warn" && "text-warn",
+                tag.tone === "ok" && "text-ok",
+                tag.tone === "violet" && "text-fg-2",
+                tag.tone === "off" && "text-fg-3",
               )}
             >
-              {text}
+              {tag.text}
             </span>
           );
         },

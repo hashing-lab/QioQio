@@ -290,7 +290,7 @@ export function Routing() {
                 { type: "separator" },
                 {
                   type: "item",
-                  label: r.origin === "agent" ? "删除（Agent 改为继承默认）" : "删除规则",
+                  label: r.origin === "agent" ? "删除（恢复跟随全局规则）" : "删除规则",
                   danger: true,
                   onSelect: () => {
                     if (window.confirm(`确认删除规则「${r.name}」？`)) {

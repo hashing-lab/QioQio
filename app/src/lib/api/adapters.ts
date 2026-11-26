@@ -88,6 +88,8 @@ export function agentFromCanonical(a: CanonicalAgent): Agent {
     endpoint: a.endpoint ?? "",
     apiPath: a.apiPath ?? "",
     nativeModels: a.nativeModels ?? [],
+    currentModel: a.currentModel,
+    currentModelSource: a.currentModelSource,
     // 模拟器专用权重：真实 Agent 恒 0（生产路径不参与任何随机生成）。
     weight: 0,
     // canonical 透传，供页面接入步直接使用。

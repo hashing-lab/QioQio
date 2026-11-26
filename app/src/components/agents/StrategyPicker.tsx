@@ -1,8 +1,9 @@
 import * as React from "react";
 import { Info, ArrowUpRight } from "lucide-react";
-import type { Agent, Model, Provider, RuleAction, Strategy, StrategyKind } from "@/data/types";
+import type { Agent, Model, Provider, RequestLog, RuleAction, Strategy, StrategyKind } from "@/data/types";
 import { cn } from "@/lib/cn";
-import { STRATEGY_META, actionLabel, type Caps } from "@/lib/routing";
+import { STRATEGY_META, type Caps } from "@/lib/routing";
+import { followGlobalLabel } from "./strategyTag";
 import { Select, type OptGroup } from "@/components/ui/controls";
 
 export function CapabilityRow(_props: { caps: Caps; size?: "sm" | "xs" }) {
@@ -44,6 +45,8 @@ export function StrategyPicker({
   bypass,
   onBypassAlternative,
   recentModel,
+  agent,
+  requests,
 }: {
   value: Strategy;
   onChange: (s: Strategy) => void;
@@ -55,6 +58,7 @@ export function StrategyPicker({
   onBypassAlternative?: () => void;
   recentModel?: string;
   agent?: Agent;
+  requests?: RequestLog[];
 }) {
   const kinds: StrategyKind[] = allowInherit
     ? ["inherit", "route", "keep", "passthrough", "bypass"]
@@ -89,10 +93,12 @@ export function StrategyPicker({
         const meta = STRATEGY_META[k];
         const selected = value.kind === k;
         const disabled = k === "bypass" && !bypass.ok;
-        const desc =
+        const followGlobal =
           k === "inherit"
-            ? `当前默认：${actionLabel(defaultAction, models, providers)}`
-            : meta.desc;
+            ? followGlobalLabel(defaultAction, agent, models, providers, requests)
+            : null;
+        const title = followGlobal ? followGlobal.label : meta.label;
+        const desc = followGlobal ? followGlobal.desc : meta.desc;
         return (
           <div
             key={k}
@@ -127,7 +133,7 @@ export function StrategyPicker({
                 {selected && <span className="size-[5px] rounded-full bg-white" />}
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block text-[13px] font-medium text-fg">{meta.label}</span>
+                <span className="block text-[13px] font-medium text-fg">{title}</span>
                 {k === "inherit" && (
                   <span className="mt-0.5 block text-[11.5px] leading-snug text-fg-2">{desc}</span>
                 )}

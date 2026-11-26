@@ -160,6 +160,8 @@ export type Agent = {
   endpoint: string;
   apiPath: string;
   nativeModels: string[];
+  currentModel?: string;
+  currentModelSource?: string;
   /** ⚠deprecated 仅 Demo 模拟器使用；真实 Agent 恒 0。 */
   weight: number;
   isNew?: boolean;

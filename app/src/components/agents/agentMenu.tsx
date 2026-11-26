@@ -21,6 +21,7 @@ import {
   modelName,
   UNKNOWN_ID,
 } from "@/lib/routing";
+import { followGlobalLabel } from "./strategyTag";
 
 /** One menu definition for both right-click and the ··· button. */
 export function buildAgentMenu(agent: Agent, s: Store): MenuEntry[] {
@@ -89,7 +90,11 @@ export function buildAgentMenu(agent: Agent, s: Store): MenuEntry[] {
         if (v === "bypass") set({ kind: "bypass" });
       },
       options: [
-        { value: "inherit", label: "继承默认", hint: actionLabel(def, s.models, s.providers) },
+        {
+          value: "inherit",
+          label: followGlobalLabel(def, agent, s.models, s.providers, s.requests).label,
+          hint: followGlobalLabel(def, agent, s.models, s.providers, s.requests).desc,
+        },
         { value: "route", label: "指定模型", hint: routeHint, sub: modelEntries },
         { value: "keep", label: "保持原模型" },
         { value: "passthrough", label: "透传", hint: "不解密" },

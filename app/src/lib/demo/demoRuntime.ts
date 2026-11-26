@@ -30,7 +30,14 @@ import {
   takeoverProxy,
 } from "@/data/mock";
 import { makeRequest, seedRequests, type Source } from "@/lib/simulator";
-import { agentAccess, agentRuleId, agentStrategy, actionLabel, UNKNOWN_ID } from "@/lib/routing";
+import {
+  agentAccess,
+  agentRuleId,
+  agentStrategy,
+  actionLabel,
+  defaultRule,
+  UNKNOWN_ID,
+} from "@/lib/routing";
 import { DEFAULT_PORTS, type IngressState } from "@/lib/api/schema";
 
 const DEMO_FRONTEND_PORT = DEFAULT_PORTS.frontend; // 18080，绝不使用 7890
@@ -596,7 +603,7 @@ function discoverNewAgent() {
   useQio.getState().toast({
     tone: "info",
     title: "发现新 Agent：Crush",
-    detail: "CLI · /opt/homebrew/bin/crush · 正在运行，默认继承全局策略",
+    detail: "CLI · /opt/homebrew/bin/crush · 正在运行，跟随全局路由规则",
     action: { label: "设置策略", run: () => useQio.getState().selectAgent("crush") },
   });
 }
@@ -642,8 +649,11 @@ function setAgentStrategy(id: string, strategy: Strategy, opts?: { silent?: bool
     commits: { ...s.commits, [id]: { at: Date.now(), inFlight, expected: true } },
   });
   if (!opts?.silent) {
+    const def = defaultRule(rules).action;
     const label =
-      strategy.kind === "inherit" ? "继承默认" : actionLabel(strategy, s.models, s.providers);
+      strategy.kind === "inherit"
+        ? `跟随全局（${actionLabel(def, s.models, s.providers)}）`
+        : actionLabel(strategy, s.models, s.providers);
     useQio.getState().toast({
       tone: "ok",
       title: `已保存 · ${name} → ${label}`,
@@ -683,7 +693,7 @@ function addAgent({ name, kind, path }: { name: string; kind: Agent["kind"]; pat
     inspectorOpen: true,
     addAgentOpen: false,
   });
-  useQio.getState().toast({ tone: "ok", title: `已添加 ${name}`, detail: "默认继承全局策略" });
+  useQio.getState().toast({ tone: "ok", title: `已添加 ${name}`, detail: "跟随全局路由规则" });
 }
 
 function removeAgent(id: string) {
@@ -781,7 +791,7 @@ export function startDemo(): () => void {
       useQio.getState().toast({
         tone: "info",
         title: `已删除规则「${rule.name}」`,
-        detail: rule.origin === "agent" ? "该 Agent 改为继承默认策略" : undefined,
+        detail: rule.origin === "agent" ? "该 Agent 恢复跟随全局路由规则" : undefined,
         action: {
           label: "撤销",
           run: () => {
@@ -801,7 +811,7 @@ export function startDemo(): () => void {
       useQio.getState().toast({
         tone: "ok",
         title: `默认策略 → ${actionLabel(a, useQio.getState().models, useQio.getState().providers)}`,
-        detail: "所有「继承默认」的 Agent 与未匹配请求随之改变",
+        detail: "所有跟随全局规则的 Agent 与未匹配请求随之改变",
       });
     },
     updateSettings,

@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use qioqio_contract::{
     Agent, AgentInstance, AgentKind, AgentProfile, AgentTemplateRecord, Attribution,
     AttributionConfidence, AttributionSource, IngressMode, ObservedEndpoint, ObservedSiteCandidate,
-    PathInspectResult, Strategy, StrategyKind, UnknownProcess, WebProtocolCapability,
+    PathInspectResult, RuleAction, Strategy, StrategyKind, UnknownProcess, WebProtocolCapability,
 };
 use qioqio_gateway::flow::FlowRecord;
 use qioqio_gateway::{PolicyPlane, RegisteredWebTarget};
@@ -2951,8 +2951,13 @@ fn update_agent_observation(
     };
     if let Some(model) = observed_model {
         let list = def.native_models.get_or_insert_with(Vec::new);
-        if !list.iter().any(|m| m == model) && list.len() < 32 {
-            list.push(model.to_string());
+        if let Some(pos) = list.iter().position(|m| m == model) {
+            list.remove(pos);
+        }
+        list.push(model.to_string());
+        if list.len() > 32 {
+            let overflow = list.len() - 32;
+            list.drain(0..overflow);
         }
     }
 }
@@ -3100,6 +3105,351 @@ fn record_unknown_flow(
     uid
 }
 
+fn file_mtime_ms(path: &Path) -> Option<f64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(dur.as_secs_f64() * 1000.0)
+}
+
+fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn strip_jsonc_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < len {
+        let ch = chars[i];
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < len && chars[i + 1] == '/' {
+            i += 2;
+            while i < len && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < len && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < len && !(chars[i] == '*' && chars[i + 1] == '/') {
+                if chars[i] == '\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            if i + 1 < len {
+                i += 2;
+            }
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn strip_hash_or_quote_comment(raw: &str) -> String {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut end = raw.len();
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_single && !in_double => {
+                end = idx;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let trimmed = raw[..end].trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn read_json_value(path: &Path) -> Option<serde_json::Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .or_else(|| serde_json::from_str::<serde_json::Value>(&strip_jsonc_comments(&raw)).ok())
+}
+
+fn extract_claude_local_model(home: &Path) -> Option<(String, Option<f64>)> {
+    let path = home.join(".claude/settings.json");
+    let json = read_json_value(&path)?;
+    let env = json.get("env").and_then(|v| v.as_object());
+    let model = non_empty_trimmed(json.get("model").and_then(|v| v.as_str()))
+        .or_else(|| {
+            env.and_then(|e| non_empty_trimmed(e.get("ANTHROPIC_MODEL").and_then(|v| v.as_str())))
+        })
+        .or_else(|| {
+            env.and_then(|e| {
+                non_empty_trimmed(
+                    e.get("ANTHROPIC_DEFAULT_SONNET_MODEL")
+                        .and_then(|v| v.as_str()),
+                )
+            })
+        })
+        .or_else(|| {
+            env.and_then(|e| {
+                non_empty_trimmed(
+                    e.get("ANTHROPIC_DEFAULT_OPUS_MODEL")
+                        .and_then(|v| v.as_str()),
+                )
+            })
+        })
+        .or_else(|| {
+            env.and_then(|e| {
+                non_empty_trimmed(
+                    e.get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
+                        .and_then(|v| v.as_str()),
+                )
+            })
+        })?;
+    Some((model, file_mtime_ms(&path)))
+}
+
+fn extract_codex_local_model(home: &Path) -> Option<(String, Option<f64>)> {
+    let path = home.join(".codex/config.toml");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            break;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim() == "model" {
+            let val = strip_hash_or_quote_comment(v);
+            if !val.is_empty() {
+                return Some((val, file_mtime_ms(&path)));
+            }
+        }
+    }
+    None
+}
+
+fn extract_pi_local_model(home: &Path) -> Option<(String, Option<f64>)> {
+    let path = home.join(".pi/agent/settings.json");
+    let json = read_json_value(&path)?;
+    let model = non_empty_trimmed(json.get("defaultModel").and_then(|v| v.as_str()))
+        .or_else(|| non_empty_trimmed(json.get("model").and_then(|v| v.as_str())))?;
+    Some((model, file_mtime_ms(&path)))
+}
+
+fn strip_provider_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((_, rest)) = trimmed.split_once('/')
+        && !rest.trim().is_empty()
+    {
+        return rest.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+fn extract_opencode_local_model(home: &Path) -> Option<(String, Option<f64>)> {
+    let cfg_path = home.join(".config/opencode/opencode.json");
+    let cfg = read_json_value(&cfg_path);
+    if let Some(model) = cfg
+        .as_ref()
+        .and_then(|j| non_empty_trimmed(j.get("model").and_then(|v| v.as_str())))
+    {
+        return Some((strip_provider_prefix(&model), file_mtime_ms(&cfg_path)));
+    }
+    let state_path = home.join(".local/state/opencode/model.json");
+    if let Some(state) = read_json_value(&state_path)
+        && let Some(first) = state
+            .get("recent")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+        && let Some(model) = non_empty_trimmed(
+            first
+                .get("modelID")
+                .or_else(|| first.get("model"))
+                .and_then(|v| v.as_str()),
+        )
+    {
+        return Some((strip_provider_prefix(&model), file_mtime_ms(&state_path)));
+    }
+    if let Some(providers) = cfg
+        .as_ref()
+        .and_then(|j| j.get("provider"))
+        .and_then(|v| v.as_object())
+    {
+        for p in providers.values() {
+            if let Some(models) = p.get("models").and_then(|v| v.as_object())
+                && let Some(first_key) = models.keys().find(|k| !k.trim().is_empty())
+            {
+                return Some((first_key.trim().to_string(), file_mtime_ms(&cfg_path)));
+            }
+        }
+    }
+    None
+}
+
+fn extract_gemini_local_model(home: &Path) -> Option<(String, Option<f64>)> {
+    let path = home.join(".gemini/settings.json");
+    let json = read_json_value(&path)?;
+    let model = json
+        .get("model")
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| {
+                    v.get("name")
+                        .and_then(|n| n.as_str())
+                        .map(str::to_string)
+                })
+        })
+        .and_then(|s| non_empty_trimmed(Some(s.as_str())))
+        .or_else(|| non_empty_trimmed(json.get("selectedModel").and_then(|v| v.as_str())))?;
+    Some((model, file_mtime_ms(&path)))
+}
+
+fn extract_aider_local_model(home: &Path) -> Option<(String, Option<f64>)> {
+    let path = home.join(".aider.conf.yml");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || line.starts_with([' ', '\t']) {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("model:") {
+            let val = strip_hash_or_quote_comment(rest);
+            if !val.is_empty() {
+                return Some((val, file_mtime_ms(&path)));
+            }
+        }
+    }
+    None
+}
+
+fn extract_zed_local_model(home: &Path) -> Option<(String, Option<f64>)> {
+    let path = home.join(".config/zed/settings.json");
+    let json = read_json_value(&path)?;
+    let model = json
+        .get("agent")
+        .and_then(|a| a.get("default_model"))
+        .and_then(|m| m.get("model"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            json.get("assistant")
+                .and_then(|a| a.get("default_model"))
+                .and_then(|m| m.get("model"))
+                .and_then(|v| v.as_str())
+        })
+        .and_then(|s| non_empty_trimmed(Some(s)))?;
+    Some((model, file_mtime_ms(&path)))
+}
+
+fn detect_local_configured_model_in_home(
+    adapter_id: &str,
+    home: &Path,
+) -> Option<(String, Option<f64>)> {
+    match adapter_id {
+        "claude" | "claude-desktop" => extract_claude_local_model(home),
+        "codex" => extract_codex_local_model(home),
+        "pi" => extract_pi_local_model(home),
+        "opencode" => extract_opencode_local_model(home),
+        "gemini" => extract_gemini_local_model(home),
+        "aider" => extract_aider_local_model(home),
+        "zed" => extract_zed_local_model(home),
+        _ => None,
+    }
+}
+
+fn resolve_agent_current_model(
+    def: &StoredAgentDef,
+    rules: &OrderedRuleStore,
+    home: Option<&Path>,
+) -> (Option<String>, Option<String>) {
+    let rule_id = agent_rule_id(&def.stable_key);
+    if let Some(rule) = rules.rule(&rule_id).filter(|r| r.enabled) {
+        if let RuleAction::Route { model, .. } = &rule.action
+            && !model.trim().is_empty()
+        {
+            return (Some(model.clone()), Some("route_rule".to_string()));
+        }
+    } else if let RuleAction::Route { model, .. } = rules.default_action()
+        && !model.trim().is_empty()
+    {
+        return (Some(model.clone()), Some("default_rule".to_string()));
+    }
+
+    let adapter_id = def.adapter_id.as_deref().or_else(|| {
+        match_adapter(
+            &def.path,
+            &def.name,
+            def.bundle_id.as_deref().unwrap_or(""),
+            "",
+        )
+        .map(|s| s.id)
+    });
+    let observed = def
+        .native_models
+        .as_ref()
+        .and_then(|v| v.last())
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let local = home.and_then(|h| {
+        adapter_id.and_then(|aid| detect_local_configured_model_in_home(aid, h))
+    });
+
+    match (observed, local) {
+        (Some(obs), Some((loc, loc_mtime))) => {
+            if loc_mtime.is_some_and(|mt| mt > def.last_used_at.unwrap_or(0.0)) {
+                (Some(loc), Some("local_config".to_string()))
+            } else {
+                (Some(obs), Some("observed".to_string()))
+            }
+        }
+        (Some(obs), None) => (Some(obs), Some("observed".to_string())),
+        (None, Some((loc, _))) => (Some(loc), Some("local_config".to_string())),
+        (None, None) => (None, None),
+    }
+}
+
 fn materialize_agent(
     def: &StoredAgentDef,
     instances: &BTreeMap<(u32, Option<u64>), TrackedInstance>,
@@ -3144,6 +3494,9 @@ fn materialize_agent(
         def.observed_endpoints.values().cloned().collect();
 
     let (config_health, executable_exists, install_state) = evaluate_install_state(def);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let (current_model, current_model_source) =
+        resolve_agent_current_model(def, rules, home.as_deref());
 
     Agent {
         id: def.id.clone(),
@@ -3165,6 +3518,8 @@ fn materialize_agent(
         endpoint: def.endpoint.clone(),
         api_path: def.api_path.clone(),
         native_models: def.native_models.clone(),
+        current_model,
+        current_model_source,
         active_profile_id: def.active_profile_id.clone(),
         config_source: Some(def.config_source.clone()),
         config_health: Some(config_health),
@@ -4548,6 +4903,199 @@ mod tests {
         assert!(found.exists);
         assert_eq!(found.kind, AgentKind::Cli);
         assert!(!found.already_registered);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detect_local_configured_model_reads_agent_configs_safely() {
+        let tmp = std::env::temp_dir().join(format!(
+            "qioqio-agent-models-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(tmp.join(".claude")).unwrap();
+        std::fs::create_dir_all(tmp.join(".codex")).unwrap();
+        std::fs::create_dir_all(tmp.join(".pi/agent")).unwrap();
+        std::fs::create_dir_all(tmp.join(".config/opencode")).unwrap();
+        std::fs::create_dir_all(tmp.join(".local/state/opencode")).unwrap();
+        std::fs::create_dir_all(tmp.join(".gemini")).unwrap();
+        std::fs::create_dir_all(tmp.join(".config/zed")).unwrap();
+
+        // 1. Claude: top-level model takes precedence; fallback to env.ANTHROPIC_MODEL
+        std::fs::write(
+            tmp.join(".claude/settings.json"),
+            r#"{"model":"glm-5.3[1m]","env":{"ANTHROPIC_MODEL":"glm-5.3-flash","ANTHROPIC_AUTH_TOKEN":"sk-secret"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_local_configured_model_in_home("claude", &tmp).map(|(m, _)| m),
+            Some("glm-5.3[1m]".to_string())
+        );
+        std::fs::write(
+            tmp.join(".claude/settings.json"),
+            r#"{"env":{"ANTHROPIC_MODEL":"glm-5.3-flash"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_local_configured_model_in_home("claude", &tmp).map(|(m, _)| m),
+            Some("glm-5.3-flash".to_string())
+        );
+
+        // 2. Codex: top-level model only (stops before [section])
+        std::fs::write(
+            tmp.join(".codex/config.toml"),
+            "model = \"gpt-6.1-terra\" # comment\nmodel_provider = \"custom\"\n[model_providers.custom]\nmodel = \"wrong\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_local_configured_model_in_home("codex", &tmp).map(|(m, _)| m),
+            Some("gpt-6.1-terra".to_string())
+        );
+
+        // 3. Pi: defaultModel
+        std::fs::write(
+            tmp.join(".pi/agent/settings.json"),
+            r#"{"defaultProvider":"zai-coding-cn","defaultModel":"glm-5.3"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_local_configured_model_in_home("pi", &tmp).map(|(m, _)| m),
+            Some("glm-5.3".to_string())
+        );
+
+        // 4. OpenCode: fallback from recent model state, then explicit top-level model
+        std::fs::write(tmp.join(".config/opencode/opencode.json"), r#"{"provider":{}}"#).unwrap();
+        std::fs::write(
+            tmp.join(".local/state/opencode/model.json"),
+            r#"{"recent":[{"providerID":"opencode-go","modelID":"claude-haiku-5-5"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_local_configured_model_in_home("opencode", &tmp).map(|(m, _)| m),
+            Some("claude-haiku-5-5".to_string())
+        );
+        std::fs::write(
+            tmp.join(".config/opencode/opencode.json"),
+            r#"{"model":"zai/glm-5.2"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_local_configured_model_in_home("opencode", &tmp).map(|(m, _)| m),
+            Some("glm-5.2".to_string())
+        );
+
+        // 5. Gemini
+        std::fs::write(
+            tmp.join(".gemini/settings.json"),
+            r#"{"model":{"name":"gemini-2.5-pro"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_local_configured_model_in_home("gemini", &tmp).map(|(m, _)| m),
+            Some("gemini-2.5-pro".to_string())
+        );
+
+        // 6. Zed JSONC (preserves URLs inside string literals)
+        std::fs::write(
+            tmp.join(".config/zed/settings.json"),
+            "// Zed config\n{\n  /* block comment */\n  \"base_url\": \"https://api.example.com/v1\",\n  \"agent\": { \"default_model\": { \"model\": \"claude-3-7-sonnet\" } }\n}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_local_configured_model_in_home("zed", &tmp).map(|(m, _)| m),
+            Some("claude-3-7-sonnet".to_string())
+        );
+
+        // 7. resolve_agent_current_model priority: route_rule > default_rule > observed/local_config > None
+        let mut def = StoredAgentDef {
+            id: "app-codex".into(),
+            stable_key: "exec:/opt/homebrew/bin/codex".into(),
+            name: "Codex CLI".into(),
+            kind: AgentKind::Cli,
+            path: "/opt/homebrew/bin/codex".into(),
+            bundle_id: None,
+            signing_identifier: None,
+            pinned: false,
+            hidden_from_dock: false,
+            ingress_sources: vec![IngressMode::CliWrapper],
+            attribution: Attribution {
+                source: AttributionSource::CliWrapper,
+                confidence: AttributionConfidence::Authoritative,
+            },
+            last_seen_at: None,
+            last_used_at: Some(9_999_999_999_999.0),
+            endpoint: None,
+            api_path: None,
+            native_models: Some(vec!["older-model".into(), "gpt-6.0-observed".into()]),
+            adapter_id: Some("codex".into()),
+            active_profile_id: None,
+            config_source: "builtin_adapter".into(),
+            access_note: None,
+            observed_endpoints: BTreeMap::new(),
+            site_url: None,
+            site_domains: None,
+            favicon_url: None,
+            site_adapter_id: None,
+            protocol_capability: None,
+            mitm_authorized: None,
+            capability_policy: None,
+        };
+
+        let keep_rules = OrderedRuleStore::default();
+        // last_used_at > local mtime => prefers latest observed
+        assert_eq!(
+            resolve_agent_current_model(&def, &keep_rules, Some(&tmp)),
+            (Some("gpt-6.0-observed".into()), Some("observed".into()))
+        );
+        // local_config newer than last_used_at => prefers local_config
+        def.last_used_at = Some(1.0);
+        assert_eq!(
+            resolve_agent_current_model(&def, &keep_rules, Some(&tmp)),
+            (Some("gpt-6.1-terra".into()), Some("local_config".into()))
+        );
+        // No observed & no local_config => None
+        let empty_tmp = tmp.join("empty-home");
+        std::fs::create_dir_all(&empty_tmp).unwrap();
+        let no_model_def = StoredAgentDef {
+            native_models: None,
+            last_used_at: None,
+            ..def.clone()
+        };
+        assert_eq!(
+            resolve_agent_current_model(&no_model_def, &keep_rules, Some(&empty_tmp)),
+            (None, None)
+        );
+
+        // default_rule Route overrides observed/local_config
+        let mut default_route_rules = OrderedRuleStore::default();
+        default_route_rules
+            .set_default_action(RuleAction::Route {
+                model: "claude-sonnet-4-5".into(),
+                provider: "anthropic".into(),
+                fallback_provider: None,
+            })
+            .unwrap();
+        assert_eq!(
+            resolve_agent_current_model(&def, &default_route_rules, Some(&tmp)),
+            (Some("claude-sonnet-4-5".into()), Some("default_rule".into()))
+        );
+
+        // Agent-specific Route rule overrides default_rule
+        default_route_rules
+            .upsert_agent_rule(
+                &def.stable_key,
+                RuleAction::Route {
+                    model: "deepseek-reasoner".into(),
+                    provider: "deepseek".into(),
+                    fallback_provider: None,
+                },
+                1_000.0,
+            )
+            .unwrap();
+        assert_eq!(
+            resolve_agent_current_model(&def, &default_route_rules, Some(&tmp)),
+            (Some("deepseek-reasoner".into()), Some("route_rule".into()))
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

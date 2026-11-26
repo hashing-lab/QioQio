@@ -211,6 +211,8 @@ export type CanonicalAgent = {
   endpoint?: string;
   apiPath?: string;
   nativeModels?: string[];
+  currentModel?: string;
+  currentModelSource?: string;
   activeProfileId?: string;
   configSource?: string;
   configHealth?: string;

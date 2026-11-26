@@ -205,6 +205,8 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
             models={s.models}
             providers={s.providers}
             bypass={bypass}
+            agent={agent}
+            requests={s.requests}
             recentModel={
               agent.nativeModels.find((m) => s.models.some((x) => x.id === m)) ?? s.recentModels[0]
             }
