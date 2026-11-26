@@ -233,6 +233,14 @@ body {
   font-size: 12px;
   font-weight: 500;
   padding: 6px 10px 8px;
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.14s ease, transform 0.12s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.tab:active {
+  transform: scale(0.96);
+}
   border-bottom: 2px solid transparent;
   cursor: pointer;
   display: inline-flex;
@@ -352,13 +360,13 @@ body {
 }
 
 .card {
-  padding: 9px 10px;
+  padding: 8px 9px;
   border-radius: 9px;
   border: 1px solid var(--line);
   background: var(--surface);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 
 .card-top {
@@ -429,10 +437,27 @@ body {
   background: var(--surface);
   color: var(--fg);
   cursor: pointer;
+  user-select: none;
+  transition:
+    transform 0.12s cubic-bezier(0.2, 0.8, 0.2, 1),
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    box-shadow 0.14s ease,
+    opacity 0.14s ease;
 }
 
-.btn:hover {
+.btn:hover:not(:disabled) {
   background: var(--sunken);
+  border-color: color-mix(in srgb, var(--fg) 22%, transparent);
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .btn:disabled {
@@ -446,9 +471,10 @@ body {
   border-color: transparent;
 }
 
-.btn-primary:hover {
+.btn-primary:hover:not(:disabled) {
   opacity: 0.92;
   background: var(--primary);
+  border-color: transparent;
 }
 
 .btn-ghost {
@@ -680,4 +706,29 @@ body {
   padding: 3px 8px;
   font-size: 11px;
   flex-shrink: 0;
+}
+
+.icon-btn {
+  transition:
+    transform 0.12s cubic-bezier(0.2, 0.8, 0.2, 1),
+    background-color 0.14s ease,
+    opacity 0.14s ease;
+  user-select: none;
+}
+
+.icon-btn:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn,
+  .tab,
+  .icon-btn {
+    transition: none;
+  }
+  .btn:active:not(:disabled),
+  .tab:active,
+  .icon-btn:active:not(:disabled) {
+    transform: none;
+  }
 }

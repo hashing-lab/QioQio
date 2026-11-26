@@ -47,7 +47,7 @@
           <img src="icons/icon-128.png" alt="QioQio" class="login-logo" />
           <h1 class="login-title">一键登录 QioQio</h1>
           <p class="login-desc">
-            将通过 <code>qioqio://</code> 私有协议唤起本机 QioQio 桌面端完成授权，无需手动复制口令。
+            点击下方按钮通过桌面端完成一键授权登录。
           </p>
 
           <div id="login-idle-actions" class="login-actions">
@@ -76,10 +76,10 @@
       <div id="main-app" class="main-app">
         <div id="workspace-bar" class="workspace-bar">
           <div class="workspace-bar-info">
-            <span class="workspace-bar-label">当前目录</span>
-            <span id="workspace-label" class="workspace-bar-path" title="">未选择（按需询问）</span>
+            <span class="workspace-bar-label">工作目录</span>
+            <span id="workspace-label" class="workspace-bar-path" title="">未选择</span>
           </div>
-          <button id="btn-pick-workspace" class="btn btn-sm" type="button">选择目录…</button>
+          <button id="btn-pick-workspace" class="btn btn-sm" type="button">选择目录</button>
         </div>
         <nav class="tabs" role="tablist">
           <button class="tab active" data-tab="capabilities" role="tab" aria-selected="true">能力</button>
@@ -128,21 +128,6 @@
           <section id="panel-calls" class="panel">
             <div class="toolbar">
               <button id="btn-rescan" class="btn btn-xs">扫描当前回复</button>
-              <span class="muted small-note">自动化流程开关</span>
-            </div>
-            <div class="prefs-bar">
-              <label class="inline-toggle">
-                <input id="chk-auto-inject" type="checkbox" checked />
-                <span>首轮自动注入</span>
-              </label>
-              <label class="inline-toggle">
-                <input id="chk-auto-exec" type="checkbox" checked />
-                <span>自动执行调用</span>
-              </label>
-              <label class="inline-toggle">
-                <input id="chk-auto-send" type="checkbox" checked />
-                <span>自动发送结果</span>
-              </label>
             </div>
 
             <div id="run-progress-section" class="sub-section hidden">

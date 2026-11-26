@@ -6,15 +6,16 @@
  * - Shadow DOM 隔离的轻量 HUD，不干扰原站排版。
  */
 (() => {
-  const CONTENT_INSTANCE_ID = "qioqio-content-v3";
-  if (window.__QIOQIO_CONTENT_ID__ === CONTENT_INSTANCE_ID) {
-    window.dispatchEvent(new CustomEvent("qioqio-refresh-context"));
-    return;
-  }
-  window.__QIOQIO_CONTENT_ID__ = CONTENT_INSTANCE_ID;
+  const INSTANCE_TOKEN = `qio-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const ROOT_INSTANCE_ATTR = "qioqioInstance";
 
-  const existingHud = document.getElementById("qioqio-page-hud");
-  if (existingHud) existingHud.remove();
+  if (document.documentElement) {
+    document.documentElement.dataset[ROOT_INSTANCE_ATTR] = INSTANCE_TOKEN;
+  }
+  window.dispatchEvent(
+    new CustomEvent("qioqio-instance-replaced", { detail: { token: INSTANCE_TOKEN } }),
+  );
+  document.querySelectorAll("#qioqio-page-hud").forEach((node) => node.remove());
 
   const TOOL_CALL_START = "<<<QIOQIO_TOOL_CALL>>>";
   const TOOL_CALL_END = "<<<END_QIOQIO_TOOL_CALL>>>";
@@ -43,6 +44,7 @@
 
   let hudState = {
     expanded: false,
+    activationDismissed: false,
     status: "idle", // idle | running | approval | error
     message: "",
     runningTool: "",
@@ -55,7 +57,13 @@
     pendingComposerSend: false,
     promptHighlight: false,
     loginPending: false,
+    copiedNotice: false,
   };
+
+  let tornDown = false;
+  let routeTimerId = null;
+  let lastSurfaceMode = "none"; // "none" | "panel" | "bubble"
+  const pendingDecisionIds = new Set();
 
   let isDispatchingProgrammaticSend = false;
   let stoppedUntilNextUserMessage = false;
@@ -68,6 +76,19 @@
   let lastDecisionEvent = null; // { path, decision, at }
   const injectedPaths = new Set();
   const processedTurnKeys = new Set();
+
+  function isExtensionContextAlive() {
+    return Boolean(typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id);
+  }
+
+  function isActiveInstance() {
+    return (
+      !tornDown &&
+      isExtensionContextAlive() &&
+      (!document.documentElement ||
+        document.documentElement.dataset[ROOT_INSTANCE_ATTR] === INSTANCE_TOKEN)
+    );
+  }
 
   function loadConversationDecisions() {
     try {
@@ -117,6 +138,10 @@
   }
 
   function syncConversationRoute() {
+    if (!isActiveInstance()) {
+      teardownInstance();
+      return;
+    }
     const curPath = window.location.pathname || "/";
     if (curPath === lastKnownPath) return;
     const prevPath = lastKnownPath;
@@ -151,6 +176,9 @@
 
     consecutiveAutoTurns = 0;
     stoppedUntilNextUserMessage = false;
+    pendingDecisionIds.clear();
+    hudState.expanded = false;
+    hudState.activationDismissed = false;
     hudState.pendingComposerSend = false;
     hudState.promptHighlight = false;
     hudState.pendingManualTurn = null;
@@ -591,8 +619,10 @@
   }
 
   async function enableConversation({ sendPending = false } = {}) {
+    if (!isActiveInstance()) return;
     setConversationDecision("enabled");
     hudState.promptHighlight = false;
+    hudState.activationDismissed = false;
     const site = currentSite();
     chrome.runtime
       .sendMessage({
@@ -615,7 +645,6 @@
         hudState.steps = [];
         if (
           pageContext.connected &&
-          pageContext.prefs?.autoInjectOnFirstTurn &&
           pageContext.preamble &&
           !conversationHasPreamble() &&
           !userText.includes(CAPABILITY_PREAMBLE_MARKER)
@@ -633,8 +662,11 @@
   }
 
   function disableConversation({ sendPending = false } = {}) {
+    if (!isActiveInstance()) return;
     setConversationDecision("disabled");
     hudState.promptHighlight = false;
+    hudState.activationDismissed = false;
+    hudState.expanded = false;
     const wasPending = hudState.pendingComposerSend || sendPending;
     hudState.pendingComposerSend = false;
     renderHud();
@@ -652,6 +684,7 @@
   }
 
   function maybeInterceptFirstTurnSend(event, composer) {
+    if (!isActiveInstance()) return false;
     if (isDispatchingProgrammaticSend) return false;
     syncConversationRoute();
     consecutiveAutoTurns = 0;
@@ -668,6 +701,7 @@
       event.preventDefault();
       event.stopImmediatePropagation();
       hudState.pendingComposerSend = true;
+      hudState.activationDismissed = false;
       hudState.promptHighlight = true;
       renderHud();
       return true;
@@ -678,7 +712,7 @@
       hudState.steps = [];
     }
 
-    if (!pageContext.connected || !pageContext.prefs?.autoInjectOnFirstTurn || !pageContext.preamble) {
+    if (!pageContext.connected || !pageContext.preamble) {
       return false;
     }
     if (conversationHasPreamble()) {
@@ -705,36 +739,42 @@
   }
 
   // Capture user Enter press on composer
-  document.addEventListener(
-    "keydown",
-    (e) => {
-      if (isDispatchingProgrammaticSend) return;
-      if (e.key !== "Enter" || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) {
-        return;
-      }
-      const composer = findComposerElement();
-      if (!composer) return;
-      if (e.target !== composer && !composer.contains(e.target)) return;
-      maybeInterceptFirstTurnSend(e, composer);
-    },
-    true,
-  );
+  function onDocKeydown(e) {
+    if (!isActiveInstance()) {
+      teardownInstance();
+      return;
+    }
+    if (isDispatchingProgrammaticSend) return;
+    if (e.key !== "Enter" || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) {
+      return;
+    }
+    const composer = findComposerElement();
+    if (!composer) return;
+    if (e.target !== composer && !composer.contains(e.target)) return;
+    maybeInterceptFirstTurnSend(e, composer);
+  }
+  document.addEventListener("keydown", onDocKeydown, true);
 
   // Capture user click on Send button
-  document.addEventListener(
-    "click",
-    (e) => {
-      if (isDispatchingProgrammaticSend) return;
-      const composer = findComposerElement();
-      if (!composer) return;
-      const btn = findSendButton(composer);
-      if (!btn || (e.target !== btn && !btn.contains(e.target))) return;
-      maybeInterceptFirstTurnSend(e, composer);
-    },
-    true,
-  );
+  function onDocClick(e) {
+    if (!isActiveInstance()) {
+      teardownInstance();
+      return;
+    }
+    if (isDispatchingProgrammaticSend) return;
+    const composer = findComposerElement();
+    if (!composer) return;
+    const btn = findSendButton(composer);
+    if (!btn || (e.target !== btn && !btn.contains(e.target))) return;
+    maybeInterceptFirstTurnSend(e, composer);
+  }
+  document.addEventListener("click", onDocClick, true);
 
   function evaluateLatestTurn() {
+    if (!isActiveInstance()) {
+      teardownInstance();
+      return;
+    }
     syncConversationRoute();
     if (stoppedUntilNextUserMessage) {
       return;
@@ -802,32 +842,34 @@
   }
 
   const observer = new MutationObserver((mutations) => {
-    const hudHost = document.getElementById("qioqio-page-hud");
+    if (!isActiveInstance()) {
+      teardownInstance();
+      return;
+    }
+    const hud = document.getElementById("qioqio-page-hud");
     if (
-      hudHost &&
-      mutations.every((m) => m.target === hudHost || hudHost.contains(m.target))
+      hud &&
+      mutations.every((m) => m.target === hud || hud.contains(m.target))
     ) {
       return;
     }
     scheduleTurnCheck(950);
   });
 
+  function onDomReadyStartObserver() {
+    if (isActiveInstance() && document.body) {
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    }
+  }
+
   if (document.body) {
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-    });
+    onDomReadyStartObserver();
   } else {
-    document.addEventListener("DOMContentLoaded", () => {
-      if (document.body) {
-        observer.observe(document.body, {
-          childList: true,
-          subtree: true,
-          characterData: true,
-        });
-      }
-    });
+    document.addEventListener("DOMContentLoaded", onDomReadyStartObserver, { once: true });
   }
 
   async function waitUntilGenerationStops(maxWaitMs = 4000) {
@@ -925,9 +967,20 @@
 
   function shortDirName(dir) {
     const clean = String(dir || "").trim().replace(/\/+$/, "");
-    if (!clean) return "按需询问";
+    if (!clean) return "未选择";
     const parts = clean.split("/").filter(Boolean);
     return parts[parts.length - 1] || clean;
+  }
+
+  function shortToolName(id) {
+    return String(id || "").replace(/^qioqio\./, "");
+  }
+
+  function compactApprovalArgs(raw) {
+    const clean = String(raw || "").trim();
+    if (!clean) return "";
+    const stripped = clean.replace(/^目录:\s*\(默认工作区\)\s*\n?/, "").trim();
+    return stripped || clean;
   }
 
   async function selectWorkspaceForTab(dir, { retryPendingTurn = false } = {}) {
@@ -1032,8 +1085,8 @@
     const pathEl = document.createElement("span");
     pathEl.className = "ws-path";
     const active = pageContext.activeWorkspace || "";
-    pathEl.textContent = active ? shortDirName(active) : "未选择（按需询问）";
-    pathEl.title = active || "点击右侧选择本对话工作目录";
+    pathEl.textContent = active ? shortDirName(active) : "未选择";
+    pathEl.title = active || "选择本对话默认工作目录";
     info.append(lbl, pathEl);
 
     const pickBtn = document.createElement("button");
@@ -1041,8 +1094,8 @@
     pickBtn.textContent = hudState.pickingWorkspace
       ? "选择中…"
       : active
-        ? "切换…"
-        : "选择目录…";
+        ? "切换"
+        : "选择";
     pickBtn.disabled = hudState.pickingWorkspace;
     pickBtn.addEventListener("click", () => void pickWorkspaceForTab({ retryPendingTurn }));
     wrap.append(info, pickBtn);
@@ -1053,9 +1106,50 @@
   let hudHost = null;
   let hudRoot = null;
 
+  function teardownInstance() {
+    if (tornDown) return;
+    tornDown = true;
+    observer.disconnect();
+    if (routeTimerId) {
+      clearInterval(routeTimerId);
+      routeTimerId = null;
+    }
+    if (approvalTickerId) {
+      clearInterval(approvalTickerId);
+      approvalTickerId = null;
+    }
+    if (settleTimer) {
+      clearTimeout(settleTimer);
+      settleTimer = null;
+    }
+    document.removeEventListener("keydown", onDocKeydown, true);
+    document.removeEventListener("click", onDocClick, true);
+    document.removeEventListener("DOMContentLoaded", onDomReadyStartObserver);
+    document.removeEventListener("DOMContentLoaded", bootHud);
+    window.removeEventListener("popstate", onRouteChange);
+    window.removeEventListener("hashchange", onRouteChange);
+    window.removeEventListener("qioqio-refresh-context", onRefreshEvent);
+    window.removeEventListener("qioqio-instance-replaced", onInstanceReplaced);
+    if (hudHost && hudHost.dataset?.[ROOT_INSTANCE_ATTR] === INSTANCE_TOKEN) {
+      hudHost.remove();
+    }
+    hudHost = null;
+    hudRoot = null;
+  }
+
   function ensureHud() {
+    if (!isActiveInstance()) {
+      teardownInstance();
+      return null;
+    }
     const mountTarget = document.documentElement || document.body;
     if (!mountTarget) return null;
+
+    document.querySelectorAll("#qioqio-page-hud").forEach((node) => {
+      if (node !== hudHost || node.dataset?.[ROOT_INSTANCE_ATTR] !== INSTANCE_TOKEN) {
+        node.remove();
+      }
+    });
 
     if (hudHost && hudRoot) {
       if (!hudHost.isConnected) {
@@ -1066,6 +1160,7 @@
 
     const host = document.createElement("div");
     host.id = "qioqio-page-hud";
+    host.dataset[ROOT_INSTANCE_ATTR] = INSTANCE_TOKEN;
     host.style.cssText =
       "position:fixed;right:16px;bottom:16px;z-index:2147483000;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;";
     const shadow = host.attachShadow({ mode: "open" });
@@ -1075,42 +1170,57 @@
       :host {
         --bg: #fdfbf7;
         --sunken: #efe8df;
+        --hover: rgba(62,45,37,0.06);
         --fg: #2e221d;
         --fg2: #6b574c;
         --line: rgba(120,90,78,0.2);
+        --line-strong: rgba(120,90,78,0.38);
         --primary: #3e2d25;
         --primary-fg: #fffcf8;
         --warn: #b4690e;
         --ok: #1f7a4c;
         --err: #b8382c;
+        --shadow: 0 12px 32px rgba(0,0,0,0.18);
       }
       @media (prefers-color-scheme: dark) {
         :host {
           --bg: #212023;
           --sunken: #2a282c;
+          --hover: rgba(255,255,255,0.08);
           --fg: #f3f1ee;
           --fg2: #b8b1a9;
           --line: rgba(255,255,255,0.14);
+          --line-strong: rgba(255,255,255,0.28);
           --primary: #e7ddd3;
           --primary-fg: #1d1815;
           --warn: #e5a94c;
           --ok: #58c98a;
           --err: #ee7468;
+          --shadow: 0 12px 32px rgba(0,0,0,0.36);
         }
       }
-      .wrap { display:flex; flex-direction:column; align-items:flex-end; gap:8px; color:var(--fg); font-size:12px; }
+      @keyframes qioPopIn {
+        from { opacity: 0; transform: translateY(6px) scale(0.98); }
+        to { opacity: 1; transform: translateY(0) scale(1); }
+      }
+      @keyframes qioPulse {
+        0%, 100% { box-shadow: 0 0 0 0 rgba(180,105,14,0.45); }
+        50% { box-shadow: 0 0 0 4px rgba(180,105,14,0); }
+      }
+      .wrap { display:flex; flex-direction:column; align-items:flex-end; gap:7px; color:var(--fg); font-size:12px; }
+      .enter { animation: qioPopIn 0.16s cubic-bezier(0.16, 1, 0.3, 1); }
       .panel {
-        width: 316px;
-        max-height: 70vh;
+        width: 276px;
+        max-height: 68vh;
         overflow-y: auto;
         background: var(--bg);
         border: 1px solid var(--line);
-        border-radius: 16px;
-        box-shadow: 0 12px 32px rgba(0,0,0,0.18);
-        padding: 12px;
+        border-radius: 14px;
+        box-shadow: var(--shadow);
+        padding: 10px;
         display: flex;
         flex-direction: column;
-        gap: 8px;
+        gap: 6px;
       }
       .pill-btn {
         display: inline-flex;
@@ -1124,44 +1234,72 @@
         font-size: 11.5px;
         font-weight: 500;
         cursor: pointer;
+        user-select: none;
+        -webkit-user-select: none;
         box-shadow: 0 6px 18px rgba(0,0,0,0.14);
-        transition: transform 0.14s ease, box-shadow 0.14s ease;
+        transition: transform 0.12s cubic-bezier(0.2, 0.8, 0.2, 1), background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
       }
       .pill-btn:hover {
         transform: translateY(-1px);
+        border-color: var(--line-strong);
         box-shadow: 0 8px 22px rgba(0,0,0,0.18);
       }
+      .pill-btn:active { transform: scale(0.95); }
+      .pill-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
       .pill-icon {
-        width: 18px;
-        height: 18px;
+        width: 17px;
+        height: 17px;
         object-fit: contain;
         flex-shrink: 0;
+        pointer-events: none;
       }
-      .dot { width:7px; height:7px; border-radius:999px; background:var(--fg2); }
+      .dot { width:7px; height:7px; border-radius:999px; background:var(--fg2); flex-shrink:0; }
       .dot.ok { background:var(--ok); }
-      .dot.warn { background:var(--warn); }
+      .dot.warn { background:var(--warn); animation: qioPulse 1.6s ease-in-out infinite; }
       .dot.err { background:var(--err); }
-      .hdr { display:flex; align-items:center; justify-content:space-between; font-weight:600; font-size:12.5px; }
-      .card { background:var(--sunken); border-radius:8px; padding:8px; display:flex; flex-direction:column; gap:6px; }
-      .card-title { font-weight:600; font-size:12px; word-break:break-word; }
+      .hdr {
+        display:flex; align-items:center; justify-content:space-between;
+        font-weight:600; font-size:12px; gap:6px;
+        user-select:none; -webkit-user-select:none;
+      }
+      .hdr-title { display:flex; align-items:center; gap:5px; min-width:0; }
+      .badge {
+        font-size:10px; font-weight:500; color:var(--fg2);
+        background:var(--sunken); border-radius:999px; padding:1px 6px;
+      }
+      .card { background:var(--sunken); border-radius:9px; padding:7px 8px; display:flex; flex-direction:column; gap:5px; }
+      .card-top { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+      .card-title { font-weight:600; font-size:11.5px; word-break:break-word; }
+      .countdown {
+        font-size:10.5px; font-weight:600; color:var(--warn);
+        font-variant-numeric: tabular-nums; flex-shrink:0;
+      }
       .hint { font-size:11px; color:var(--fg2); }
       .pre {
-        margin:0; padding:6px; border-radius:6px; background:var(--bg); border:1px solid var(--line);
-        font-family:ui-monospace,Menlo,monospace; font-size:10.5px; white-space:pre-wrap; word-break:break-word;
-        max-height:160px; overflow-y:auto;
+        margin:0; padding:5px 7px; border-radius:6px; background:var(--bg); border:1px solid var(--line);
+        font-family:ui-monospace,Menlo,monospace; font-size:10.5px; line-height:1.35;
+        white-space:pre-wrap; word-break:break-word; max-height:76px; overflow-y:auto;
       }
-      .row { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+      .row { display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
       .btn {
-        border:1px solid var(--line); border-radius:6px; padding:4px 9px; font-size:11px;
+        border:1px solid var(--line); border-radius:6px; padding:4px 8px; font-size:11px;
         font-weight:500; background:var(--bg); color:var(--fg); cursor:pointer;
+        user-select:none; -webkit-user-select:none;
+        transition: transform 0.12s cubic-bezier(0.2, 0.8, 0.2, 1), background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
       }
+      .btn:hover:not(:disabled) { background: var(--hover); border-color: var(--line-strong); }
+      .btn:active:not(:disabled) { transform: scale(0.95); }
+      .btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+      .btn:disabled { opacity: 0.55; cursor: not-allowed; }
       .btn-primary { background:var(--primary); color:var(--primary-fg); border-color:transparent; }
+      .btn-primary:hover:not(:disabled) { background:var(--primary); border-color:transparent; opacity:0.92; box-shadow: 0 2px 8px rgba(0,0,0,0.14); }
+      .btn-subtle { padding:3px 7px; font-size:10.5px; color:var(--fg2); }
       .btn-danger {
-        background: rgba(184, 56, 44, 0.14);
+        background: rgba(184, 56, 44, 0.12);
         color: var(--err);
-        border-color: rgba(184, 56, 44, 0.42);
+        border-color: rgba(184, 56, 44, 0.36);
       }
-      .btn-danger:hover { background: rgba(184, 56, 44, 0.24); }
+      .btn-danger:hover:not(:disabled) { background: rgba(184, 56, 44, 0.22); border-color: rgba(184, 56, 44, 0.52); }
       .pill-row { display:flex; align-items:center; gap:6px; }
       .pill-stop {
         display:inline-flex; align-items:center; gap:4px;
@@ -1169,19 +1307,23 @@
         border:1px solid rgba(184, 56, 44, 0.45);
         background: var(--bg); color: var(--err);
         font-size:11.5px; font-weight:600; cursor:pointer;
+        user-select:none; -webkit-user-select:none;
         box-shadow: 0 6px 18px rgba(0,0,0,0.14);
+        transition: transform 0.12s cubic-bezier(0.2, 0.8, 0.2, 1), background-color 0.14s ease, box-shadow 0.14s ease;
       }
-      .pill-stop:hover { background: rgba(184, 56, 44, 0.12); }
+      .pill-stop:hover { background: rgba(184, 56, 44, 0.12); transform: translateY(-1px); }
+      .pill-stop:active { transform: scale(0.95); }
+      .pill-stop:focus-visible { outline: 2px solid var(--err); outline-offset: 2px; }
       .prompt-card {
-        width: 288px;
+        width: 256px;
         background: var(--bg);
         border: 1px solid var(--line);
         border-radius: 14px;
-        box-shadow: 0 10px 28px rgba(0,0,0,0.18);
-        padding: 11px 12px;
+        box-shadow: var(--shadow);
+        padding: 10px;
         display:flex;
         flex-direction:column;
-        gap:8px;
+        gap:7px;
       }
       .prompt-card.highlight {
         border-color: var(--warn);
@@ -1193,7 +1335,7 @@
         font-size:11px; padding:4px 6px; border-radius:6px; background:var(--bg); border:1px solid var(--line);
       }
       .step-name { font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-      .step-tag { font-size:10px; color:var(--fg2); flex-shrink:0; }
+      .step-tag { font-size:10px; color:var(--fg2); flex-shrink:0; font-variant-numeric: tabular-nums; }
       .step-tag.ok { color:var(--ok); }
       .step-tag.err { color:var(--err); }
       .step-tag.run { color:var(--warn); }
@@ -1206,9 +1348,13 @@
         font-size:11px; font-weight:500; color:var(--fg);
         overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
       }
-      .row-wrap { display:flex; flex-wrap:wrap; align-items:center; gap:5px; }
+      .row-wrap { display:flex; flex-wrap:wrap; align-items:center; gap:4px; }
       .btn-chip { padding:2px 7px; font-size:10.5px; border-radius:999px; }
-      label.chk { display:flex; align-items:center; gap:6px; font-size:11.5px; cursor:pointer; }
+      @media (prefers-reduced-motion: reduce) {
+        .enter, .dot.warn { animation: none; }
+        .pill-btn, .pill-stop, .btn { transition: none; }
+        .pill-btn:hover, .pill-btn:active, .pill-stop:hover, .pill-stop:active, .btn:active:not(:disabled) { transform: none; }
+      }
     `;
     const container = document.createElement("div");
     container.className = "wrap";
@@ -1219,24 +1365,29 @@
     return hudRoot;
   }
 
-  function updatePref(patch) {
-    chrome.runtime
-      .sendMessage({ type: "QIOQIO_UPDATE_PREFS", prefs: patch })
-      .then((res) => {
-        if (res?.prefs) {
-          pageContext.prefs = res.prefs;
-          renderHud();
-        }
-      })
-      .catch(() => {});
+  function updateApprovalCountdownsInPlace() {
+    if (!isActiveInstance()) {
+      teardownInstance();
+      return;
+    }
+    if (!hudRoot) return;
+    const now = Date.now();
+    hudRoot.querySelectorAll("[data-approval-expires-at]").forEach((el) => {
+      const exp = Number(el.getAttribute("data-approval-expires-at"));
+      if (Number.isFinite(exp) && exp > 0) {
+        el.textContent = `${Math.max(0, Math.ceil((exp - now) / 1000))}s`;
+      }
+    });
   }
 
   function ensureApprovalTicker(count) {
+    if (!isActiveInstance()) {
+      teardownInstance();
+      return;
+    }
     if (count > 0) {
       if (!approvalTickerId) {
-        approvalTickerId = window.setInterval(() => {
-          renderHud();
-        }, 1000);
+        approvalTickerId = window.setInterval(updateApprovalCountdownsInPlace, 1000);
       }
     } else if (approvalTickerId) {
       clearInterval(approvalTickerId);
@@ -1263,9 +1414,6 @@
       Boolean(hudState.pendingDeliveryText) ||
       (decision === "enabled" && isSiteGenerating());
 
-    const showActivationBubble =
-      pageContext.connected && decision === "undecided" && !hudState.expanded;
-
     const hasActionable =
       approvals.length > 0 ||
       Boolean(hudState.pendingWorkspaceTurn) ||
@@ -1274,20 +1422,42 @@
       hudState.status === "running" ||
       hudState.status === "error";
 
-    if (hudState.expanded || hasActionable) {
+    const showActivationBubble =
+      pageContext.connected &&
+      decision === "undecided" &&
+      !hasActionable &&
+      !hudState.activationDismissed;
+
+    const showPanel =
+      hasActionable ||
+      (hudState.expanded && !(pageContext.connected && decision === "undecided"));
+
+    const surfaceMode = showPanel ? "panel" : showActivationBubble ? "bubble" : "none";
+    const animateEnter = surfaceMode !== "none" && surfaceMode !== lastSurfaceMode;
+    lastSurfaceMode = surfaceMode;
+
+    if (showPanel) {
       const panel = document.createElement("div");
-      panel.className = "panel";
+      panel.className = animateEnter ? "panel enter" : "panel";
 
       const hdr = document.createElement("div");
       hdr.className = "hdr";
+      const hdrLeft = document.createElement("div");
+      hdrLeft.className = "hdr-title";
       const title = document.createElement("span");
       title.textContent = !pageContext.connected
-        ? "QioQio · 未登录桌面端"
+        ? "QioQio · 未连接"
         : decision === "disabled"
-          ? "QioQio · 本对话未启用"
-          : decision === "undecided"
-            ? "QioQio · 等待确认启用"
-            : `QioQio · 已选 ${pageContext.selectedToolsCount + pageContext.selectedSkillsCount} 项能力`;
+          ? "QioQio · 未接管"
+          : "QioQio";
+      hdrLeft.appendChild(title);
+      if (pageContext.connected && decision === "enabled") {
+        const capBadge = document.createElement("span");
+        capBadge.className = "badge";
+        capBadge.textContent = `${pageContext.selectedToolsCount + pageContext.selectedSkillsCount}`;
+        capBadge.title = `已选 ${pageContext.selectedToolsCount + pageContext.selectedSkillsCount} 项能力`;
+        hdrLeft.appendChild(capBadge);
+      }
 
       const hdrRight = document.createElement("div");
       hdrRight.className = "row";
@@ -1299,7 +1469,7 @@
         hdrRight.appendChild(stopHdrBtn);
       }
       const closeBtn = document.createElement("button");
-      closeBtn.className = "btn";
+      closeBtn.className = "btn btn-subtle";
       closeBtn.textContent = "收起";
       closeBtn.addEventListener("click", () => {
         hudState.expanded = false;
@@ -1309,7 +1479,7 @@
         renderHud();
       });
       hdrRight.appendChild(closeBtn);
-      hdr.append(title, hdrRight);
+      hdr.append(hdrLeft, hdrRight);
       panel.appendChild(hdr);
 
       if (!pageContext.connected && !pageContext.loggedIn) {
@@ -1317,15 +1487,10 @@
         loginCard.className = "card";
         const lt = document.createElement("div");
         lt.className = "card-title";
-        lt.textContent = "连接本机 QioQio 桌面端";
-        const ld = document.createElement("div");
-        ld.className = "hint";
-        ld.textContent = hudState.loginPending
-          ? "请在弹出的 QioQio 桌面端窗口中确认登录…"
-          : "一键授权后即可在网页对话中使用本地工具与技能。";
+        lt.textContent = "连接桌面端";
         const loginBtn = document.createElement("button");
         loginBtn.className = "btn btn-primary";
-        loginBtn.textContent = hudState.loginPending ? "等待桌面端确认…" : "一键登录桌面端";
+        loginBtn.textContent = hudState.loginPending ? "等待确认…" : "一键登录";
         loginBtn.disabled = hudState.loginPending;
         loginBtn.addEventListener("click", () => {
           hudState.loginPending = true;
@@ -1344,37 +1509,13 @@
               renderHud();
             });
         });
-        loginCard.append(lt, ld, loginBtn);
+        loginCard.append(lt, loginBtn);
         panel.appendChild(loginCard);
       }
 
-      if (pageContext.connected && decision === "undecided") {
-        const actCard = document.createElement("div");
-        actCard.className = "card";
-        const at = document.createElement("div");
-        at.className = "card-title";
-        at.textContent = hudState.pendingComposerSend
-          ? "请先确认是否在当前对话启用 QioQio"
-          : "是否在当前对话启用 QioQio 能力？";
-        const ad = document.createElement("div");
-        ad.className = "hint";
-        ad.textContent = "启用后可在本对话调用本地文件、Git、命令等授权能力；仅作用于当前会话。";
-        const aRow = document.createElement("div");
-        aRow.className = "row";
-        const enableBtn = document.createElement("button");
-        enableBtn.className = "btn btn-primary";
-        enableBtn.textContent = hudState.pendingComposerSend ? "启用并发送" : "启用（本对话）";
-        enableBtn.addEventListener("click", () => void enableConversation());
-        const skipBtn = document.createElement("button");
-        skipBtn.className = "btn";
-        skipBtn.textContent = hudState.pendingComposerSend ? "暂不启用并发送" : "暂不启用";
-        skipBtn.addEventListener("click", () => disableConversation());
-        aRow.append(enableBtn, skipBtn);
-        actCard.append(at, ad, buildWorkspaceBadgeRow({ compact: true }), aRow);
-        panel.appendChild(actCard);
-      }
-
-      if (hudState.message) {
+      const suppressMsg =
+        Array.isArray(hudState.steps) && hudState.steps.length > 0 && hudState.status === "running";
+      if (hudState.message && !suppressMsg) {
         const msgEl = document.createElement("div");
         msgEl.className = "hint";
         msgEl.textContent = hudState.message;
@@ -1384,9 +1525,6 @@
       if (Array.isArray(hudState.steps) && hudState.steps.length > 0) {
         const stepCard = document.createElement("div");
         stepCard.className = "card";
-        const stTitle = document.createElement("div");
-        stTitle.className = "card-title";
-        stTitle.textContent = "本轮执行进度";
         const stepList = document.createElement("div");
         stepList.className = "step-list";
         for (const step of hudState.steps) {
@@ -1394,7 +1532,9 @@
           item.className = "step-item";
           const left = document.createElement("span");
           left.className = "step-name";
-          left.textContent = step.argsSummary ? `${step.name} · ${step.argsSummary}` : step.name;
+          const sName = shortToolName(step.name);
+          left.textContent = step.argsSummary ? `${sName} · ${step.argsSummary}` : sName;
+          left.title = step.argsSummary ? `${step.name} · ${step.argsSummary}` : step.name;
           const tag = document.createElement("span");
           tag.className = `step-tag ${
             step.status === "ok"
@@ -1420,7 +1560,7 @@
           item.append(left, tag);
           stepList.appendChild(item);
         }
-        stepCard.append(stTitle, stepList);
+        stepCard.appendChild(stepList);
         panel.appendChild(stepCard);
       }
 
@@ -1428,47 +1568,61 @@
       for (const ap of approvals) {
         const isWorkspaceGrant = ap.capabilityKind === "workspace_root";
         const remainingSec = ap.expiresAt ? Math.max(0, Math.ceil((ap.expiresAt - nowMs) / 1000)) : null;
+        const isBusy = pendingDecisionIds.has(ap.approvalId);
 
         const card = document.createElement("div");
         card.className = "card";
+        const top = document.createElement("div");
+        top.className = "card-top";
         const ct = document.createElement("div");
         ct.className = "card-title";
-        ct.textContent = isWorkspaceGrant
-          ? `${ap.capabilityName}${remainingSec !== null ? ` (${remainingSec}s)` : ""}`
-          : `待你确认：${ap.capabilityName || ap.capabilityId}${remainingSec !== null ? ` (${remainingSec}s)` : ""}`;
-        card.appendChild(ct);
-        if (ap.sideEffectsHint) {
-          const hint = document.createElement("div");
-          hint.className = "hint";
-          hint.textContent = ap.sideEffectsHint;
-          card.appendChild(hint);
+        const rawLabel = ap.capabilityName || shortToolName(ap.capabilityId);
+        ct.textContent = isWorkspaceGrant ? "允许访问目录" : `确认 · ${shortToolName(rawLabel)}`;
+        ct.title = [ap.capabilityId, ap.sideEffectsHint].filter(Boolean).join(" — ");
+        top.appendChild(ct);
+        if (remainingSec !== null) {
+          const timerEl = document.createElement("span");
+          timerEl.className = "countdown";
+          timerEl.setAttribute("data-approval-expires-at", String(ap.expiresAt));
+          timerEl.textContent = `${remainingSec}s`;
+          top.appendChild(timerEl);
         }
-        if (ap.argumentsSummary) {
+        card.appendChild(top);
+
+        const compactArgs = compactApprovalArgs(ap.argumentsSummary);
+        if (compactArgs) {
           const pre = document.createElement("pre");
           pre.className = "pre";
-          pre.textContent = ap.argumentsSummary;
+          pre.textContent = compactArgs;
           card.appendChild(pre);
         }
         const actions = document.createElement("div");
         actions.className = "row";
         const btnDefs = isWorkspaceGrant
           ? [
-              ["allow_persist", "允许并加入白名单", "btn btn-primary"],
-              ["allow_session", "本对话允许", "btn"],
-              ["allow_once", "仅本次允许", "btn"],
+              ["allow_persist", "加入白名单", "btn btn-primary"],
+              ["allow_session", "本对话", "btn"],
+              ["allow_once", "本次", "btn"],
               ["deny_once", "拒绝", "btn"],
             ]
           : [
-              ["allow_once", "允许本次", "btn btn-primary"],
-              ["allow_session", "本对话允许", "btn"],
-              ["allow_persist", "始终允许", "btn"],
+              ["allow_once", "本次", "btn btn-primary"],
+              ["allow_session", "本对话", "btn"],
+              ["allow_persist", "始终", "btn"],
               ["deny_once", "拒绝", "btn"],
             ];
         for (const [decisionKind, label, cls] of btnDefs) {
           const b = document.createElement("button");
           b.className = cls;
-          b.textContent = label;
+          b.textContent = isBusy ? "…" : label;
+          b.disabled = isBusy;
           b.addEventListener("click", () => {
+            if (pendingDecisionIds.has(ap.approvalId)) return;
+            pendingDecisionIds.add(ap.approvalId);
+            b.textContent = "处理中…";
+            actions.querySelectorAll("button").forEach((btn) => {
+              btn.disabled = true;
+            });
             chrome.runtime
               .sendMessage({
                 type: "QIOQIO_DECIDE_APPROVAL",
@@ -1476,12 +1630,16 @@
                 decision: decisionKind,
               })
               .then((res) => {
+                pendingDecisionIds.delete(ap.approvalId);
                 if (res?.pendingApprovals) {
                   hudState.pendingApprovals = res.pendingApprovals;
                 }
                 renderHud();
               })
-              .catch(() => {});
+              .catch(() => {
+                pendingDecisionIds.delete(ap.approvalId);
+                renderHud();
+              });
           });
           actions.appendChild(b);
         }
@@ -1495,12 +1653,10 @@
         card.className = "card";
         const ct = document.createElement("div");
         ct.className = "card-title";
-        ct.textContent = "需要选择本对话的工作目录";
+        ct.textContent = "选择工作目录";
         const hint = document.createElement("div");
         hint.className = "hint";
-        hint.textContent = turn.failedTool
-          ? `工具 ${turn.failedTool} 未指定路径且尚未设置工作目录，请选择本对话默认访问的文件夹。`
-          : "当前未设置工作目录，请选择本对话默认访问的文件夹。";
+        hint.textContent = "请选择本对话要访问的文件夹";
         card.append(ct, hint);
 
         const quickRoots = (pageContext.workspaceRoots || []).slice(0, 3);
@@ -1525,14 +1681,14 @@
         wRow.className = "row";
         const pickBtn = document.createElement("button");
         pickBtn.className = "btn btn-primary";
-        pickBtn.textContent = hudState.pickingWorkspace ? "正在选择…" : "选择文件夹并继续";
+        pickBtn.textContent = hudState.pickingWorkspace ? "选择中…" : "选择目录";
         pickBtn.disabled = hudState.pickingWorkspace;
         pickBtn.addEventListener("click", () =>
           void pickWorkspaceForTab({ retryPendingTurn: true }),
         );
         const skipBtn = document.createElement("button");
         skipBtn.className = "btn";
-        skipBtn.textContent = "暂不选择";
+        skipBtn.textContent = "跳过";
         skipBtn.disabled = hudState.pickingWorkspace;
         skipBtn.addEventListener("click", () => {
           const pending = hudState.pendingWorkspaceTurn;
@@ -1565,10 +1721,10 @@
         card.className = "card";
         const ct = document.createElement("div");
         ct.className = "card-title";
-        ct.textContent = `检测到 ${turn.calls.length} 个工具调用`;
+        ct.textContent = `待执行 (${turn.calls.length})`;
         const runBtn = document.createElement("button");
         runBtn.className = "btn btn-primary";
-        runBtn.textContent = "立即执行并回传";
+        runBtn.textContent = "执行";
         runBtn.addEventListener("click", () => {
           hudState.pendingManualTurn = null;
           hudState.status = "running";
@@ -1594,7 +1750,7 @@
         row.className = "row";
         const sendNowBtn = document.createElement("button");
         sendNowBtn.className = "btn btn-primary";
-        sendNowBtn.textContent = "填入并发送结果";
+        sendNowBtn.textContent = "发送结果";
         sendNowBtn.addEventListener("click", async () => {
           const txt = hudState.pendingDeliveryText;
           const res = fillComposer(txt, true);
@@ -1608,9 +1764,16 @@
         });
         const copyBtn = document.createElement("button");
         copyBtn.className = "btn";
-        copyBtn.textContent = "复制";
+        copyBtn.textContent = hudState.copiedNotice ? "已复制" : "复制";
         copyBtn.addEventListener("click", () => {
           void navigator.clipboard.writeText(hudState.pendingDeliveryText);
+          hudState.copiedNotice = true;
+          renderHud();
+          setTimeout(() => {
+            if (!isActiveInstance()) return;
+            hudState.copiedNotice = false;
+            renderHud();
+          }, 1200);
         });
         row.append(sendNowBtn, copyBtn);
         card.appendChild(row);
@@ -1621,56 +1784,23 @@
         if (pageContext.connected && decision === "disabled") {
           const reEnableBtn = document.createElement("button");
           reEnableBtn.className = "btn btn-primary";
-          reEnableBtn.textContent = "在当前对话启用 QioQio";
+          reEnableBtn.textContent = "恢复接管";
           reEnableBtn.addEventListener("click", () => void enableConversation());
           panel.appendChild(reEnableBtn);
         }
 
         if (decision === "enabled") {
-          for (const [key, label] of [
-            ["autoInjectOnFirstTurn", "首轮发送自动附带能力"],
-            ["autoExecuteCalls", "自动执行已放行调用"],
-            ["autoSendResults", "执行后自动填入并发送"],
-          ]) {
-            const lbl = document.createElement("label");
-            lbl.className = "chk";
-            const cb = document.createElement("input");
-            cb.type = "checkbox";
-            cb.checked = Boolean(pageContext.prefs?.[key]);
-            cb.addEventListener("change", () => updatePref({ [key]: cb.checked }));
-            const sp = document.createElement("span");
-            sp.textContent = label;
-            lbl.append(cb, sp);
-            panel.appendChild(lbl);
-          }
-
           panel.appendChild(
             buildWorkspaceBadgeRow({ retryPendingTurn: Boolean(hudState.pendingWorkspaceTurn) }),
           );
 
           const quickRow = document.createElement("div");
           quickRow.className = "row";
-          const injectNow = document.createElement("button");
-          injectNow.className = "btn";
-          injectNow.textContent = "立即填入能力声明";
-          injectNow.disabled = !pageContext.preamble;
-          injectNow.addEventListener("click", () => {
-            if (pageContext.preamble) {
-              fillComposer(pageContext.preamble, true);
-              markConversationInjected();
-              hudState.expanded = false;
-              renderHud();
-            }
-          });
           const disableConvBtn = document.createElement("button");
-          disableConvBtn.className = "btn";
-          disableConvBtn.textContent = "本对话停用";
+          disableConvBtn.className = "btn btn-subtle";
+          disableConvBtn.textContent = "停止接管";
           disableConvBtn.addEventListener("click", () => disableConversation());
-          const refreshCtx = document.createElement("button");
-          refreshCtx.className = "btn";
-          refreshCtx.textContent = "刷新同步";
-          refreshCtx.addEventListener("click", () => void refreshPageContext(true));
-          quickRow.append(injectNow, disableConvBtn, refreshCtx);
+          quickRow.appendChild(disableConvBtn);
           panel.appendChild(quickRow);
         }
       }
@@ -1678,29 +1808,24 @@
       container.appendChild(panel);
     } else if (showActivationBubble) {
       const bubble = document.createElement("div");
-      bubble.className = `prompt-card${hudState.promptHighlight ? " highlight" : ""}`;
+      bubble.className = `prompt-card${animateEnter ? " enter" : ""}${hudState.promptHighlight ? " highlight" : ""}`;
       const bt = document.createElement("div");
       bt.className = "card-title";
       bt.textContent = hudState.pendingComposerSend
-        ? "发送前请先确认是否启用 QioQio"
-        : "是否在当前对话启用 QioQio 扩展？";
-      const bd = document.createElement("div");
-      bd.className = "hint";
-      bd.textContent = hudState.pendingComposerSend
-        ? "选择后将自动发出刚才的消息。"
-        : "新对话默认不注入，确认启用后方可调用本地工具与能力。";
+        ? "启用并发送？"
+        : "本对话启用 QioQio？";
       const bRow = document.createElement("div");
       bRow.className = "row";
       const yesBtn = document.createElement("button");
       yesBtn.className = "btn btn-primary";
-      yesBtn.textContent = hudState.pendingComposerSend ? "启用并发送" : "启用（本对话）";
+      yesBtn.textContent = hudState.pendingComposerSend ? "启用并发送" : "启用";
       yesBtn.addEventListener("click", () => void enableConversation());
       const noBtn = document.createElement("button");
       noBtn.className = "btn";
-      noBtn.textContent = hudState.pendingComposerSend ? "暂不启用并发送" : "暂不启用";
+      noBtn.textContent = hudState.pendingComposerSend ? "直接发送" : "暂不";
       noBtn.addEventListener("click", () => disableConversation());
       bRow.append(yesBtn, noBtn);
-      bubble.append(bt, bd, buildWorkspaceBadgeRow({ compact: true }), bRow);
+      bubble.append(bt, buildWorkspaceBadgeRow({ compact: true }), bRow);
       container.appendChild(bubble);
     }
 
@@ -1711,7 +1836,7 @@
       const stopPill = document.createElement("button");
       stopPill.className = "pill-stop";
       stopPill.textContent = "■ 停止";
-      stopPill.title = "停止当前对话的 Agent 与本地工具";
+      stopPill.title = "停止当前对话工具调用";
       stopPill.addEventListener("click", (e) => {
         e.stopPropagation();
         void stopAgentRun();
@@ -1744,17 +1869,22 @@
     txt.textContent = !pageContext.connected
       ? "未连接"
       : approvals.length > 0
-        ? `待审批 (${approvals.length})`
+        ? `待确认 (${approvals.length})`
         : hudState.status === "running"
-          ? `执行中 (${hudState.runningTool || "…"})`
+          ? "执行中"
           : decision === "disabled"
-            ? "本对话未启用"
+            ? "未接管"
             : decision === "undecided"
-              ? "待确认启用"
+              ? "待确认"
               : `已就绪 (${total})`;
     pill.append(dot, txt);
     pill.addEventListener("click", () => {
-      hudState.expanded = !hudState.expanded;
+      if (pageContext.connected && decision === "undecided" && !hasActionable) {
+        hudState.activationDismissed = !hudState.activationDismissed;
+        hudState.expanded = false;
+      } else {
+        hudState.expanded = !hudState.expanded;
+      }
       renderHud();
     });
     pillRow.appendChild(pill);
@@ -1791,10 +1921,14 @@
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (!isActiveInstance()) {
+      teardownInstance();
+      return false;
+    }
     if (!message || typeof message !== "object") return false;
 
     if (message.type === "QIOQIO_PING") {
-      sendResponse({ ok: true, id: CONTENT_INSTANCE_ID });
+      sendResponse({ ok: true, id: INSTANCE_TOKEN });
       return false;
     }
 
@@ -1915,23 +2049,43 @@
   });
 
   function bootHud() {
+    if (!isActiveInstance()) {
+      teardownInstance();
+      return;
+    }
     ensureHud();
     renderHud();
     void refreshPageContext(false, 0);
   }
 
-  window.setInterval(syncConversationRoute, 700);
-  window.addEventListener("popstate", syncConversationRoute);
-  window.addEventListener("hashchange", syncConversationRoute);
+  function onRouteChange() {
+    syncConversationRoute();
+  }
 
-  window.addEventListener("qioqio-refresh-context", () => {
+  function onRefreshEvent() {
+    if (!isActiveInstance()) {
+      teardownInstance();
+      return;
+    }
     ensureHud();
     renderHud();
     void refreshPageContext(false, 0);
-  });
+  }
+
+  function onInstanceReplaced(event) {
+    if (event?.detail?.token && event.detail.token !== INSTANCE_TOKEN) {
+      teardownInstance();
+    }
+  }
+
+  routeTimerId = window.setInterval(syncConversationRoute, 700);
+  window.addEventListener("popstate", onRouteChange);
+  window.addEventListener("hashchange", onRouteChange);
+  window.addEventListener("qioqio-refresh-context", onRefreshEvent);
+  window.addEventListener("qioqio-instance-replaced", onInstanceReplaced);
 
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", bootHud);
+    document.addEventListener("DOMContentLoaded", bootHud, { once: true });
   } else {
     bootHud();
   }

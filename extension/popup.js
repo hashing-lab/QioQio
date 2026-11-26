@@ -10,7 +10,6 @@ import {
   loadPrefs,
   loadSelection,
   saveConfig,
-  savePrefs,
   saveSelectionData,
 } from "./lib/api.js";
 import {
@@ -166,12 +165,17 @@ function callableSkills() {
 
 function applyPrefsToInputs(prefs) {
   state.prefs = normalizeExtensionPrefs(prefs);
-  const inj = el("chk-auto-inject");
-  const exec = el("chk-auto-exec");
-  const send = el("chk-auto-send");
-  if (inj) inj.checked = state.prefs.autoInjectOnFirstTurn;
-  if (exec) exec.checked = state.prefs.autoExecuteCalls;
-  if (send) send.checked = state.prefs.autoSendResults;
+}
+
+function shortToolName(id) {
+  return String(id || "").replace(/^qioqio\./, "");
+}
+
+function compactApprovalArgs(raw) {
+  const clean = String(raw || "").trim();
+  if (!clean) return "";
+  const stripped = clean.replace(/^目录:\s*\(默认工作区\)\s*\n?/, "").trim();
+  return stripped || clean;
 }
 
 function notifyBackgroundSync() {
@@ -231,11 +235,11 @@ function renderWorkspaceBar() {
   if (dir) {
     lbl.textContent = shortWorkspaceName(dir);
     lbl.title = dir;
-    if (btn && !btn.disabled) btn.textContent = "切换目录…";
+    if (btn && !btn.disabled) btn.textContent = "切换";
   } else {
-    lbl.textContent = "未选择（按需询问）";
-    lbl.title = "未绑定工作目录，调用文件系统工具时按需选择";
-    if (btn && !btn.disabled) btn.textContent = "选择目录…";
+    lbl.textContent = "未选择";
+    lbl.title = "未绑定工作目录";
+    if (btn && !btn.disabled) btn.textContent = "选择目录";
   }
 }
 
@@ -430,6 +434,18 @@ function syncStopControls() {
   }
 }
 
+function updatePopupApprovalCountdowns() {
+  const list = el("approvals-list");
+  if (!list) return;
+  const now = Date.now();
+  list.querySelectorAll("[data-approval-expires-at]").forEach((node) => {
+    const exp = Number(node.getAttribute("data-approval-expires-at"));
+    if (Number.isFinite(exp) && exp > 0) {
+      node.textContent = `${Math.max(0, Math.ceil((exp - now) / 1000))}s`;
+    }
+  });
+}
+
 function ensureApprovalTicker() {
   if (state.pendingApprovals.length > 0) {
     if (!state.approvalTimerId) {
@@ -439,7 +455,7 @@ function ensureApprovalTicker() {
           state.approvalTimerId = null;
           return;
         }
-        renderCalls();
+        updatePopupApprovalCountdowns();
       }, 1000);
     }
   } else if (state.approvalTimerId) {
@@ -502,42 +518,58 @@ function renderCalls() {
       top.className = "card-top";
       const title = document.createElement("div");
       title.className = "card-title";
-      title.textContent = isWorkspaceGrant
-        ? ap.capabilityName
-        : `审批：${ap.capabilityName || ap.capabilityId}`;
+      const rawLabel = ap.capabilityName || shortToolName(ap.capabilityId);
+      title.textContent = isWorkspaceGrant ? "允许访问目录" : `确认 · ${shortToolName(rawLabel)}`;
+      title.title = [ap.capabilityId, ap.sideEffectsHint].filter(Boolean).join(" — ");
       const pill = document.createElement("span");
       pill.className = "pill pill-warn";
-      pill.textContent = remainingSec !== null ? `剩余 ${remainingSec}s` : ap.sideEffectsHint || "待确认";
+      if (remainingSec !== null) {
+        pill.setAttribute("data-approval-expires-at", String(ap.expiresAt));
+        pill.textContent = `${remainingSec}s`;
+      } else {
+        pill.textContent = "待确认";
+      }
       top.append(title, pill);
+      card.appendChild(top);
 
-      const pre = document.createElement("pre");
-      pre.className = "code-block";
-      pre.textContent = ap.argumentsSummary || "{}";
+      const compactArgs = compactApprovalArgs(ap.argumentsSummary);
+      if (compactArgs) {
+        const pre = document.createElement("pre");
+        pre.className = "code-block";
+        pre.textContent = compactArgs;
+        card.appendChild(pre);
+      }
 
       const actions = document.createElement("div");
       actions.className = "card-actions";
       const buttons = isWorkspaceGrant
         ? [
-            ["allow_persist", "允许并加入白名单", "btn btn-primary btn-xs"],
-            ["allow_session", "本对话允许", "btn btn-xs"],
-            ["allow_once", "仅本次允许", "btn btn-xs btn-ghost"],
+            ["allow_persist", "加入白名单", "btn btn-primary btn-xs"],
+            ["allow_session", "本对话", "btn btn-xs"],
+            ["allow_once", "本次", "btn btn-xs btn-ghost"],
             ["deny_once", "拒绝", "btn btn-xs btn-ghost"],
           ]
         : [
-            ["allow_once", "允许本次", "btn btn-primary btn-xs"],
-            ["allow_session", "本对话允许", "btn btn-xs"],
-            ["allow_persist", "始终允许", "btn btn-xs"],
+            ["allow_once", "本次", "btn btn-primary btn-xs"],
+            ["allow_session", "本对话", "btn btn-xs"],
+            ["allow_persist", "始终", "btn btn-xs"],
             ["deny_once", "拒绝", "btn btn-xs btn-ghost"],
           ];
       for (const [decision, label, cls] of buttons) {
         const b = document.createElement("button");
         b.className = cls;
         b.textContent = label;
-        b.addEventListener("click", () => void handleApprovalDecision(ap.approvalId, decision));
+        b.addEventListener("click", () => {
+          b.textContent = "处理中…";
+          actions.querySelectorAll("button").forEach((btn) => {
+            btn.disabled = true;
+          });
+          void handleApprovalDecision(ap.approvalId, decision);
+        });
         actions.appendChild(b);
       }
 
-      card.append(top, pre, actions);
+      card.appendChild(actions);
       approvalsList.appendChild(card);
     }
   } else {
@@ -1008,21 +1040,6 @@ function wireEvents() {
     void copyText(computeCurrentPreamble(), "能力声明已复制到剪贴板");
   });
   el("btn-rescan").addEventListener("click", () => void scanActivePage());
-  for (const [id, key] of [
-    ["chk-auto-inject", "autoInjectOnFirstTurn"],
-    ["chk-auto-exec", "autoExecuteCalls"],
-    ["chk-auto-send", "autoSendResults"],
-  ]) {
-    el(id)?.addEventListener("change", (e) => {
-      void savePrefs({ [key]: Boolean(e.target.checked) }).then((next) => {
-        applyPrefsToInputs(next);
-        notifyBackgroundSync();
-        if (key === "autoExecuteCalls" && next.autoExecuteCalls) {
-          maybeAutoExecuteCalls(state.detectedCalls);
-        }
-      });
-    });
-  }
   el("btn-refresh-history").addEventListener("click", () => void refreshHistory());
   el("btn-parse-manual").addEventListener("click", () => {
     const raw = el("manual-call-input").value || "";
