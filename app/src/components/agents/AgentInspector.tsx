@@ -174,9 +174,7 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
           <div className="flex items-center justify-between gap-3 rounded-lg border border-line px-3 py-2.5">
             <div className="min-w-0">
               <div className="text-[12.5px] font-medium text-fg">允许内容解析</div>
-              <div className="text-[11px] text-fg-3">
-                关闭时仅记录站点访问，不解密内容
-              </div>
+              <div className="text-[11px] text-fg-3">关闭时不解密站点内容</div>
             </div>
             <Switch
               size="sm"

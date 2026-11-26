@@ -58,7 +58,7 @@ export function ToolsView() {
           value={query}
           onChange={setQuery}
           placeholder="搜索 Tool"
-          className="w-[220px]"
+          className="min-w-[140px] max-w-[220px] flex-1"
         />
         <Select
           ariaLabel="按来源类型筛选"
@@ -107,12 +107,12 @@ export function ToolsView() {
                 <div
                   key={tool.id}
                   onClick={() => setInspectTool(tool)}
-                  className="flex cursor-default flex-wrap items-center justify-between gap-3 px-4 py-3 text-[12px] hover:bg-hover"
+                  className="flex cursor-default items-center justify-between gap-3 px-4 py-3 text-[12px] hover:bg-hover"
                 >
-                  <div className="min-w-[240px] flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-[13px] font-medium text-fg">{tool.name}</span>
-                      <span className="text-[11.5px] text-fg-3">{tool.sourceLabel}</span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate font-mono text-[13px] font-medium text-fg">{tool.name}</span>
+                      <span className="shrink-0 text-[11.5px] text-fg-3">{tool.sourceLabel}</span>
                       {eff.requiresApproval && <Chip tone="warn">需审批</Chip>}
                     </div>
                     {tool.description && (

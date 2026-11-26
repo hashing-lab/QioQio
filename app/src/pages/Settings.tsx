@@ -247,7 +247,7 @@ export function Settings() {
         <Group title="隐私与存储">
           <Item
             label="HTTPS 解析"
-            desc="解密已登记的 LLM 域名请求，需先在系统信任本地证书"
+            desc="需先在系统信任本地证书"
           >
             <Switch
               checked={st.httpsInspection}
@@ -256,7 +256,7 @@ export function Settings() {
               label="HTTPS 解析"
             />
           </Item>
-          <Item label="保存请求正文" desc="关闭后仅记录元数据，不保存对话内容">
+          <Item label="保存请求正文" desc="关闭后仅记录元数据">
             <Switch
               checked={st.storeBodies}
               disabled={offline}
@@ -264,7 +264,7 @@ export function Settings() {
               label="保存请求正文"
             />
           </Item>
-          <Item label="脱敏敏感凭据" desc="自动掩码 API Key、Authorization 与 Cookie">
+          <Item label="脱敏敏感凭据" desc="掩码请求中的密钥与 Cookie">
             <Switch
               checked={st.redact}
               disabled={offline}
@@ -308,9 +308,9 @@ export function Settings() {
           />
         </Group>
 
-        <DisclosureSection variant="card" title="高级设置" summary="连接参数、开发模式与配置备份">
+        <DisclosureSection variant="card" title="高级设置" summary="开发模式、连接参数与备份">
           <div className="divide-y divide-line">
-            <Item label="开发模式" desc="保留完整请求正文及上下游原始请求头">
+            <Item label="开发模式" desc="保留完整请求头与正文">
               <Switch
                 checked={st.devMode}
                 disabled={offline}
@@ -354,7 +354,7 @@ export function Settings() {
               desc={
                 Object.keys(st.babelTeleAgents ?? {}).length > 0
                   ? `已为 ${Object.keys(st.babelTeleAgents ?? {}).length} 个 Agent 启用`
-                  : "可在 Agent 详情页单独启用"
+                  : undefined
               }
             >
               <div className="flex items-center gap-2">
@@ -379,7 +379,7 @@ export function Settings() {
                 )}
               </div>
             </Item>
-            <Item label="配置快照" desc="导出当前规则、路由与设置（不含密钥）">
+            <Item label="配置快照" desc="导出规则与设置（不含密钥）">
               <div className="flex items-center gap-2">
                 <Button size="xs" onClick={exportConfig}>
                   <Download className="size-3" /> 导出

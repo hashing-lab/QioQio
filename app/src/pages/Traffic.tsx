@@ -1,16 +1,5 @@
 import * as React from "react";
 import {
-  createColumnHelper,
-  flexRender,
-  getCoreRowModel,
-  getSortedRowModel,
-  useReactTable,
-  type SortingState,
-  type VisibilityState,
-} from "@tanstack/react-table";
-import {
-  ArrowDown,
-  ArrowUp,
   Clock,
   Columns3,
   Copy,
@@ -42,7 +31,13 @@ import { clock, ms, tokens } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
 import { Chip, Input, Pop, Segmented, Select, Spinner, Switch } from "@/components/ui/controls";
-import { DropdownMenu } from "@/components/ui/menu";
+import {
+  DataTable,
+  useTableColumnPrefs,
+  type DataTableColumn,
+  type DataTableSort,
+} from "@/components/ui/DataTable";
+import { DropdownMenu, type MenuEntry } from "@/components/ui/menu";
 import { DisclosureSection } from "@/components/ui/Primitives";
 import { AppCell, ModelFlow, ProviderCell, StatusCell } from "@/components/requests/cells";
 import { AgentIcon } from "@/components/agents/AgentIcon";
@@ -83,39 +78,6 @@ export function Traffic() {
   );
 }
 
-const col = createColumnHelper<RequestLog>();
-
-const COLUMN_PREFS_KEY = "qioqio-traffic-columns-v1";
-
-const DEFAULT_COLUMN_VISIBILITY: VisibilityState = {
-  endpoint: false,
-  provider: false,
-  protocol: false,
-  ruleName: false,
-  ttft: false,
-  cost: false,
-};
-
-const TOGGLEABLE_COLUMNS: { id: string; label: string }[] = [
-  { id: "endpoint", label: "Endpoint" },
-  { id: "provider", label: "Provider" },
-  { id: "protocol", label: "协议" },
-  { id: "ruleName", label: "命中规则" },
-  { id: "ttft", label: "TTFT" },
-  { id: "cost", label: "费用" },
-];
-
-function loadColumnVisibility(): VisibilityState {
-  try {
-    const raw = window.localStorage.getItem(COLUMN_PREFS_KEY);
-    if (!raw) return DEFAULT_COLUMN_VISIBILITY;
-    const parsed = JSON.parse(raw) as Record<string, boolean>;
-    return { ...DEFAULT_COLUMN_VISIBILITY, ...parsed };
-  } catch {
-    return DEFAULT_COLUMN_VISIBILITY;
-  }
-}
-
 /** 判断是否属于模型调用请求。 */
 function isModelInvocationRequest(r: RequestLog): boolean {
   if (r.status === "tunnel") return false;
@@ -147,43 +109,19 @@ function RequestsTab() {
   const [status, setStatus] = React.useState("all");
   const [rewrittenOnly, setRewrittenOnly] = React.useState(false);
   const [showNonModel, setShowNonModel] = React.useState(false);
-  const [sorting, setSorting] = React.useState<SortingState>([]);
-  const [columnVisibility, setColumnVisibility] = React.useState<VisibilityState>(
-    () => loadColumnVisibility(),
-  );
+  const [sort, setSort] = React.useState<DataTableSort>(null);
   const [rows, setRows] = React.useState<RequestLog[]>([]);
   const [nextSinceId, setNextSinceId] = React.useState<string | undefined>();
   const [totalMatched, setTotalMatched] = React.useState<number | undefined>();
   const [loading, setLoading] = React.useState(true);
   const [appending, setAppending] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
-  const [ctxMenu, setCtxMenu] = React.useState<{
-    x: number;
-    y: number;
-    row: RequestLog;
-  } | null>(null);
   const [modalState, setModalState] = React.useState<CustomProtocolModalState>({ kind: "closed" });
   const customProtocols = useQio((s) => s.customProtocols);
   const saveCustomProtocol = useQio((s) => s.saveCustomProtocol);
   const setHosts = useQio((s) => s.setHosts);
   const bypassList = useQio((s) => s.bypass);
   const toast = useQio((s) => s.toast);
-
-  React.useEffect(() => {
-    if (!ctxMenu) return;
-    const close = () => setCtxMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setCtxMenu(null);
-    };
-    window.addEventListener("click", close);
-    window.addEventListener("scroll", close, true);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("click", close);
-      window.removeEventListener("scroll", close, true);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [ctxMenu]);
 
   React.useEffect(() => setApp(trafficApp ?? "all"), [trafficApp]);
 
@@ -361,114 +299,198 @@ function RequestsTab() {
     .filter((name) => Boolean(name && name !== "unknown"));
   const appIds = Array.from(new Set([...agents.map((a) => a.id), ...fusedApps, "unknown"]));
 
-  const columns = React.useMemo(
+  const requestColumns = React.useMemo<DataTableColumn<RequestLog>[]>(
     () => [
-      col.accessor("ts", {
-        header: "时间",
-        cell: (c) => (
-          <span className="font-mono text-[11px] text-fg-2 tabular">{clock(c.getValue())}</span>
+      {
+        id: "ts",
+        label: "时间",
+        sortable: true,
+        defaultWeight: 14,
+        minPx: 60,
+        renderCell: (r) => (
+          <span className="font-mono text-[11px] text-fg-2 tabular">{clock(r.ts)}</span>
         ),
-        size: 72,
-      }),
-      col.accessor("app", {
-        header: "应用",
-        cell: (c) => <AppCell r={c.row.original} />,
-        size: 135,
-      }),
-      col.accessor("endpoint", {
-        header: "Endpoint",
-        cell: (c) => (
-          <span className="truncate font-mono text-[11px] text-fg-2">{c.getValue()}</span>
+      },
+      {
+        id: "app",
+        label: "应用",
+        sortable: true,
+        defaultWeight: 22,
+        minPx: 80,
+        renderCell: (r) => <AppCell r={r} />,
+      },
+      {
+        id: "endpoint",
+        label: "Endpoint",
+        defaultVisible: false,
+        sortable: true,
+        defaultWeight: 26,
+        minPx: 88,
+        renderCell: (r) => (
+          <span className="block truncate font-mono text-[11px] text-fg-2">{r.endpoint}</span>
         ),
-        size: 165,
-      }),
-      col.accessor((r) => r.originalModel ?? "", {
+      },
+      {
         id: "model",
-        header: "原始 → 实际模型",
-        cell: (c) => <ModelFlow r={c.row.original} />,
-        size: 240,
-      }),
-      col.accessor("provider", {
-        header: "Provider",
-        cell: (c) => <ProviderCell r={c.row.original} />,
-        size: 105,
-      }),
-      col.accessor((r) => r.protocol ?? (r.status === "tunnel" ? "tunnel" : "http"), {
+        label: "模型",
+        sortable: true,
+        defaultWeight: 34,
+        minPx: 100,
+        renderCell: (r) => <ModelFlow r={r} />,
+      },
+      {
+        id: "provider",
+        label: "Provider",
+        defaultVisible: false,
+        sortable: true,
+        defaultWeight: 18,
+        minPx: 72,
+        renderCell: (r) => <ProviderCell r={r} />,
+      },
+      {
         id: "protocol",
-        header: "协议",
-        cell: (c) => (
-          <Chip mono tone={c.getValue() === "sse" ? "info" : c.getValue() === "tunnel" ? "violet" : "neutral"}>
-            {String(c.getValue()).toUpperCase()}
-          </Chip>
-        ),
-        size: 74,
-      }),
-      col.accessor("ruleName", {
-        header: "命中规则",
-        cell: (c) => <span className="truncate text-fg-2">{c.getValue()}</span>,
-        size: 135,
-      }),
-      col.accessor("status", {
-        header: "状态",
-        cell: (c) => <StatusCell r={c.row.original} />,
-        size: 80,
-      }),
-      col.accessor("latency", {
-        header: "延迟",
-        cell: (c) => (
+        label: "协议",
+        defaultVisible: false,
+        sortable: true,
+        defaultWeight: 14,
+        minPx: 56,
+        renderCell: (r) => {
+          const proto = r.protocol ?? (r.status === "tunnel" ? "tunnel" : "http");
+          return (
+            <Chip mono tone={proto === "sse" ? "info" : proto === "tunnel" ? "violet" : "neutral"}>
+              {String(proto).toUpperCase()}
+            </Chip>
+          );
+        },
+      },
+      {
+        id: "ruleName",
+        label: "命中规则",
+        defaultVisible: false,
+        sortable: true,
+        defaultWeight: 22,
+        minPx: 76,
+        renderCell: (r) => <span className="block truncate text-fg-2">{r.ruleName}</span>,
+      },
+      {
+        id: "status",
+        label: "状态",
+        sortable: true,
+        defaultWeight: 15,
+        minPx: 62,
+        renderCell: (r) => <StatusCell r={r} />,
+      },
+      {
+        id: "latency",
+        label: "延迟",
+        sortable: true,
+        defaultWeight: 13,
+        minPx: 54,
+        align: "right",
+        renderCell: (r) => (
           <span className="font-mono text-[11px] tabular">
-            {c.row.original.status === "streaming"
-              ? "…"
-              : c.row.original.latencyMeasured
-                ? ms(c.getValue())
-                : "—"}
+            {r.status === "streaming" ? "…" : r.latencyMeasured ? ms(r.latency) : "—"}
           </span>
         ),
-        size: 68,
-      }),
-      col.accessor("ttft", {
-        header: "TTFT",
-        cell: (c) => (
+      },
+      {
+        id: "ttft",
+        label: "TTFT",
+        defaultVisible: false,
+        sortable: true,
+        defaultWeight: 13,
+        minPx: 54,
+        align: "right",
+        renderCell: (r) => (
           <span className="font-mono text-[11px] text-fg-2 tabular">
-            {c.row.original.ttftMeasured ? ms(c.getValue()) : "—"}
+            {r.ttftMeasured ? ms(r.ttft) : "—"}
           </span>
         ),
-        size: 68,
-      }),
-      col.accessor((r) => r.tokensIn + r.tokensOut, {
+      },
+      {
         id: "tokens",
-        header: "Token 入/出",
-        cell: (c) =>
-          c.row.original.action === "passthrough" || !c.row.original.hasUsage ? (
+        label: "Token",
+        sortable: true,
+        defaultWeight: 18,
+        minPx: 72,
+        align: "right",
+        renderCell: (r) =>
+          r.action === "passthrough" || !r.hasUsage ? (
             <span className="text-fg-3">—</span>
           ) : (
             <span className="font-mono text-[11px] tabular">
-              {tokens(c.row.original.tokensIn)} / {tokens(c.row.original.tokensOut)}
+              {tokens(r.tokensIn)} / {tokens(r.tokensOut)}
             </span>
           ),
-        size: 105,
-      }),
-      col.accessor((r) => r.costEstimate ?? -1, {
+      },
+      {
         id: "cost",
-        header: "费用",
-        cell: (c) => (
+        label: "费用",
+        defaultVisible: false,
+        sortable: true,
+        defaultWeight: 15,
+        minPx: 60,
+        align: "right",
+        renderCell: (r) => (
           <span
             className={cn(
               "font-mono text-[11px] tabular",
-              c.row.original.costEstimate == null ? "text-fg-3" : "text-fg",
+              r.costEstimate == null ? "text-fg-3" : "text-fg",
             )}
           >
-            {formatCostHonest(c.row.original.costEstimate)}
+            {formatCostHonest(r.costEstimate)}
           </span>
         ),
-        size: 82,
-      }),
+      },
     ],
     [],
   );
 
+  const colPrefs = useTableColumnPrefs("traffic-requests", requestColumns);
+
+  const sortedData = React.useMemo(() => {
+    if (!sort) return data;
+    const dir = sort.desc ? -1 : 1;
+    const val = (r: RequestLog): number | string => {
+      switch (sort.id) {
+        case "ts":
+          return r.ts;
+        case "app":
+          return r.app;
+        case "endpoint":
+          return r.endpoint;
+        case "model":
+          return r.originalModel ?? r.actualModel ?? "";
+        case "provider":
+          return r.provider;
+        case "protocol":
+          return r.protocol ?? (r.status === "tunnel" ? "tunnel" : "http");
+        case "ruleName":
+          return r.ruleName;
+        case "status":
+          return r.status;
+        case "latency":
+          return r.latencyMeasured ? r.latency : -1;
+        case "ttft":
+          return r.ttftMeasured ? r.ttft : -1;
+        case "tokens":
+          return r.tokensIn + r.tokensOut;
+        case "cost":
+          return r.costEstimate ?? -1;
+        default:
+          return 0;
+      }
+    };
+    return [...data].sort((a, b) => {
+      const av = val(a);
+      const bv = val(b);
+      if (typeof av === "number" && typeof bv === "number") return (av - bv) * dir;
+      return String(av).localeCompare(String(bv)) * dir;
+    });
+  }, [data, sort]);
+
   const exportRedacted = () => {
-    const content = formatRedactedExportJsonl(data);
+    const content = formatRedactedExportJsonl(sortedData);
     const blob = new Blob([content], { type: "application/x-ndjson;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -477,30 +499,90 @@ function RequestsTab() {
     a.click();
     URL.revokeObjectURL(url);
   };
-  const table = useReactTable({
-    data,
-    columns,
-    state: { sorting },
-    onSortingChange: setSorting,
-    onColumnVisibilityChange: (updater) => {
-      setColumnVisibility((prev) => {
-        const next = typeof updater === "function" ? updater(prev) : updater;
-        try {
-          window.localStorage.setItem(COLUMN_PREFS_KEY, JSON.stringify(next));
-        } catch {
-          /* ignore */
-        }
-        return next;
-      });
+
+  const getRowContextMenu = React.useCallback(
+    (target: RequestLog): MenuEntry[] => {
+      const host = target.endpoint.trim().toLowerCase();
+      const existingCustom = customProtocols.find((p) =>
+        p.hosts.some((h) => h.toLowerCase() === host),
+      );
+      const inferredKind = inferOperationKindFromRequest(
+        target.method,
+        target.path,
+        target.protocol,
+      );
+      const cleanPath = stripQuery(target.path);
+      return [
+        { type: "label", label: `${target.method ?? "POST"} ${host}${cleanPath}` },
+        {
+          type: "item",
+          label: "快速加入 LLM 注册表…",
+          icon: <Plus className="text-accent" />,
+          onSelect: () => setModalState({ kind: "quick-endpoint", request: target }),
+        },
+        ...(existingCustom
+          ? [
+              {
+                type: "item" as const,
+                label: `追加到「${existingCustom.name}」(${CUSTOM_OPERATION_META[inferredKind].short})`,
+                icon: <FileJson className="text-ok" />,
+                onSelect: () => {
+                  const updated = appendOperationToProtocol(existingCustom, target);
+                  void saveCustomProtocol(updated, true);
+                },
+              },
+            ]
+          : []),
+        {
+          type: "item",
+          label: existingCustom ? "编辑自定义协议 JSON…" : "创建自定义 Web/LLM 协议…",
+          icon: <FileJson />,
+          onSelect: () => {
+            const draft = existingCustom
+              ? appendOperationToProtocol(existingCustom, target)
+              : buildCustomProtocolDraftFromRequest(target);
+            setModalState({ kind: "custom-protocol", initialSpec: draft, isNew: !existingCustom });
+          },
+        },
+        { type: "separator" },
+        {
+          type: "item",
+          label: "查看请求详情",
+          icon: <Eye />,
+          onSelect: () => openRequest(target.id),
+        },
+        {
+          type: "item",
+          label: `按主机 ${host} 筛选`,
+          icon: <Filter />,
+          onSelect: () => setQ(host),
+        },
+        {
+          type: "item",
+          label: "复制 Host + Path",
+          icon: <Copy />,
+          onSelect: () => {
+            void navigator.clipboard?.writeText(`${host}${cleanPath}`);
+            toast({ tone: "ok", title: "已复制主机与路径" });
+          },
+        },
+        {
+          type: "item",
+          label: "加入 Bypass 绕过表",
+          icon: <ShieldOff className="text-warn" />,
+          onSelect: () => {
+            if (!host) return;
+            if (bypassList.some((b) => b.host === host && b.enabled)) {
+              toast({ tone: "info", title: `${host} 已在 Bypass 绕过表中` });
+              return;
+            }
+            setHosts("bypass", [...bypassList, { id: `bp-${Date.now()}`, host, enabled: true }]);
+          },
+        },
+      ];
     },
-    getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
-  });
-  // Sync columnVisibility into table state via initial + state override
-  table.setOptions((prev) => ({
-    ...prev,
-    state: { ...prev.state, columnVisibility },
-  }));
+    [customProtocols, saveCustomProtocol, openRequest, toast, bypassList, setHosts],
+  );
 
   const moreFilterCount = [
     timeRange !== "all",
@@ -510,188 +592,161 @@ function RequestsTab() {
     rewrittenOnly,
     showNonModel,
   ].filter(Boolean).length;
-  const visibleColCount = table.getVisibleLeafColumns().length;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col px-5 pb-4">
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <div className="relative">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-fg-3" />
-          <Input
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            placeholder="搜索应用、模型或域名"
-            className="w-[210px] pl-8"
-            aria-label="搜索请求"
-          />
-        </div>
-        <Select
-          ariaLabel="应用"
-          value={app}
-          onChange={(v) => {
-            setApp(v);
-            useQio.setState({ trafficApp: v === "all" ? null : v });
-          }}
-          options={[
-            { value: "all", label: "全部应用" },
-            ...appIds.map((id) => ({ value: id, label: agentName(id) })),
-          ]}
-          className="w-[125px]"
-        />
-        <Select
-          ariaLabel="状态"
-          value={status}
-          onChange={setStatus}
-          options={[
-            { value: "all", label: "全部状态" },
-            { value: "ok", label: "成功" },
-            { value: "error", label: "错误" },
-            { value: "streaming", label: "流式中" },
-            { value: "tunnel", label: "透传" },
-          ]}
-          className="w-[100px]"
-        />
-        <Pop
-          align="start"
-          className="w-[280px] border border-line p-3"
-          trigger={
-            <Button size="sm" variant={moreFilterCount > 0 ? "primary" : "default"}>
-              <Filter className="size-3" /> 筛选
-              {moreFilterCount > 0 ? ` (${moreFilterCount})` : ""}
-            </Button>
-          }
-        >
-          <div className="flex flex-col gap-2.5 text-[12px]">
-            <div className="grid grid-cols-[64px_1fr] items-center gap-2">
-              <span className="text-fg-2">时间</span>
-              <Select
-                ariaLabel="时间范围"
-                value={timeRange}
-                onChange={(v) => setTimeRange(v as typeof timeRange)}
-                options={[
-                  { value: "all", label: "全部时间" },
-                  { value: "15m", label: "近 15 分钟" },
-                  { value: "1h", label: "近 1 小时" },
-                  { value: "24h", label: "近 24 小时" },
-                ]}
-                className="w-full"
-              />
-              <span className="text-fg-2">模型</span>
-              <Select
-                ariaLabel="模型"
-                value={model}
-                onChange={setModel}
-                options={[
-                  { value: "all", label: "全部模型" },
-                  ...seenModels.map((m) => ({ value: m, label: m })),
-                ]}
-                className="w-full"
-              />
-              <span className="text-fg-2">Provider</span>
-              <Select
-                ariaLabel="Provider"
-                value={provider}
-                onChange={setProvider}
-                options={[
-                  { value: "all", label: "全部 Provider" },
-                  ...seenProviders.map((p) => ({ value: p, label: providerName(p) })),
-                ]}
-                className="w-full"
-              />
-              <span className="text-fg-2">协议</span>
-              <Select
-                ariaLabel="协议"
-                value={protocolFilter}
-                onChange={(v) => setProtocolFilter(v as typeof protocolFilter)}
-                options={[
-                  { value: "all", label: "全部协议" },
-                  { value: "http", label: "HTTP/SSE" },
-                  { value: "ws", label: "WebSocket" },
-                  { value: "tunnel", label: "透传隧道" },
-                ]}
-                className="w-full"
-              />
-            </div>
-            <div className="flex flex-col gap-2 border-t border-line pt-2.5">
-              <label className="flex items-center justify-between text-fg-2">
-                <span>仅查看已改写请求</span>
-                <Switch
-                  size="sm"
-                  checked={rewrittenOnly}
-                  onChange={setRewrittenOnly}
-                  label="仅查看已改写请求"
-                />
-              </label>
-              <label className="flex items-center justify-between text-fg-2">
-                <span>显示非模型调用请求</span>
-                <Switch
-                  size="sm"
-                  checked={showNonModel}
-                  onChange={setShowNonModel}
-                  label="显示非模型调用请求"
-                />
-              </label>
-            </div>
+      <div className="mb-3 flex items-start justify-between gap-2.5">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <div className="relative min-w-[140px] max-w-[210px] flex-1">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-fg-3" />
+            <Input
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder="搜索应用、模型或域名"
+              className="w-full pl-8"
+              aria-label="搜索请求"
+            />
           </div>
-        </Pop>
-        <Pop
-          align="start"
-          className="w-[210px] border border-line p-3"
-          trigger={
-            <Button size="sm">
-              <Columns3 className="size-3" /> 列
-            </Button>
-          }
-        >
-          <div className="flex flex-col gap-2 text-[12px]">
-            <div className="text-[11px] font-medium text-fg-3">显示额外列</div>
-            {TOGGLEABLE_COLUMNS.map((c) => {
-              const checked = columnVisibility[c.id] ?? true;
-              return (
-                <label key={c.id} className="flex items-center justify-between text-fg-2">
-                  <span>{c.label}</span>
+          <Select
+            ariaLabel="应用"
+            value={app}
+            onChange={(v) => {
+              setApp(v);
+              useQio.setState({ trafficApp: v === "all" ? null : v });
+            }}
+            options={[
+              { value: "all", label: "全部应用" },
+              ...appIds.map((id) => ({ value: id, label: agentName(id) })),
+            ]}
+            className="w-[115px]"
+          />
+          <Select
+            ariaLabel="状态"
+            value={status}
+            onChange={setStatus}
+            options={[
+              { value: "all", label: "全部状态" },
+              { value: "ok", label: "成功" },
+              { value: "error", label: "错误" },
+              { value: "streaming", label: "流式中" },
+              { value: "tunnel", label: "透传" },
+            ]}
+            className="w-[96px]"
+          />
+          <Pop
+            align="start"
+            className="w-[280px] border border-line p-3"
+            trigger={
+              <Button size="sm" variant={moreFilterCount > 0 ? "primary" : "default"}>
+                <Filter className="size-3" /> 筛选
+                {moreFilterCount > 0 ? ` (${moreFilterCount})` : ""}
+              </Button>
+            }
+          >
+            <div className="flex flex-col gap-2.5 text-[12px]">
+              <div className="grid grid-cols-[64px_1fr] items-center gap-2">
+                <span className="text-fg-2">时间</span>
+                <Select
+                  ariaLabel="时间范围"
+                  value={timeRange}
+                  onChange={(v) => setTimeRange(v as typeof timeRange)}
+                  options={[
+                    { value: "all", label: "全部时间" },
+                    { value: "15m", label: "近 15 分钟" },
+                    { value: "1h", label: "近 1 小时" },
+                    { value: "24h", label: "近 24 小时" },
+                  ]}
+                  className="w-full"
+                />
+                <span className="text-fg-2">模型</span>
+                <Select
+                  ariaLabel="模型"
+                  value={model}
+                  onChange={setModel}
+                  options={[
+                    { value: "all", label: "全部模型" },
+                    ...seenModels.map((m) => ({ value: m, label: m })),
+                  ]}
+                  className="w-full"
+                />
+                <span className="text-fg-2">Provider</span>
+                <Select
+                  ariaLabel="Provider"
+                  value={provider}
+                  onChange={setProvider}
+                  options={[
+                    { value: "all", label: "全部 Provider" },
+                    ...seenProviders.map((p) => ({ value: p, label: providerName(p) })),
+                  ]}
+                  className="w-full"
+                />
+                <span className="text-fg-2">协议</span>
+                <Select
+                  ariaLabel="协议"
+                  value={protocolFilter}
+                  onChange={(v) => setProtocolFilter(v as typeof protocolFilter)}
+                  options={[
+                    { value: "all", label: "全部协议" },
+                    { value: "http", label: "HTTP/SSE" },
+                    { value: "ws", label: "WebSocket" },
+                    { value: "tunnel", label: "透传隧道" },
+                  ]}
+                  className="w-full"
+                />
+              </div>
+              <div className="flex flex-col gap-2 border-t border-line pt-2.5">
+                <label className="flex items-center justify-between text-fg-2">
+                  <span>仅查看已改写请求</span>
                   <Switch
                     size="sm"
-                    checked={checked}
-                    onChange={(v) => {
-                      const next = { ...columnVisibility, [c.id]: v };
-                      setColumnVisibility(next);
-                      try {
-                        window.localStorage.setItem(COLUMN_PREFS_KEY, JSON.stringify(next));
-                      } catch {
-                        /* ignore */
-                      }
-                    }}
-                    label={`显示${c.label}`}
+                    checked={rewrittenOnly}
+                    onChange={setRewrittenOnly}
+                    label="仅查看已改写请求"
                   />
                 </label>
-              );
-            })}
-          </div>
-        </Pop>
-        {hasFilters && (
-          <Button size="sm" variant="ghost" onClick={resetFilters}>
-            清除筛选
-          </Button>
-        )}
-        <div className="ml-auto flex items-center gap-2">
+                <label className="flex items-center justify-between text-fg-2">
+                  <span>显示非模型调用请求</span>
+                  <Switch
+                    size="sm"
+                    checked={showNonModel}
+                    onChange={setShowNonModel}
+                    label="显示非模型调用请求"
+                  />
+                </label>
+              </div>
+            </div>
+          </Pop>
+          {hasFilters && (
+            <Button size="sm" variant="ghost" onClick={resetFilters}>
+              清除筛选
+            </Button>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
           <span className="text-[11.5px] text-fg-3 tabular">
-            {data.length}
-            {totalMatched != null && totalMatched > data.length ? ` / ${totalMatched}` : ""} 条
+            {sortedData.length}
+            {totalMatched != null && totalMatched > sortedData.length ? ` / ${totalMatched}` : ""} 条
             {nextSinceId ? "+" : ""}
           </span>
           <Button size="sm" onClick={() => setPaused(!pausedAt)}>
             {pausedAt ? <Play className="size-3" /> : <Pause className="size-3" />}
-            {pausedAt ? "继续实时" : "暂停实时"}
+            {pausedAt ? "继续" : "暂停"}
           </Button>
           <DropdownMenu
             align="end"
             trigger={
-              <Button size="sm" aria-label="更多操作">
+              <Button size="sm" icon aria-label="更多操作">
                 <MoreHorizontal className="size-3.5" />
               </Button>
             }
             entries={[
+              {
+                type: "sub",
+                label: "显示列",
+                icon: <Columns3 />,
+                entries: colPrefs.buildColumnMenuEntries(),
+              },
+              { type: "separator" },
               {
                 type: "item",
                 label: "刷新列表",
@@ -700,7 +755,7 @@ function RequestsTab() {
               {
                 type: "item",
                 label: "导出脱敏日志",
-                disabled: data.length === 0,
+                disabled: sortedData.length === 0,
                 onSelect: exportRedacted,
               },
             ]}
@@ -708,225 +763,56 @@ function RequestsTab() {
         </div>
       </div>
 
-      <div className="thin-scroll min-h-0 flex-1 overflow-auto rounded-xl border border-line bg-raised">
-        <table
-          className={cn(
-            "w-full table-fixed border-collapse text-[12px]",
-            visibleColCount > 7 ? "min-w-[1120px]" : "min-w-[680px]",
-          )}
-        >
-          <thead className="sticky top-0 z-10 bg-raised/95 backdrop-blur">
-            {table.getHeaderGroups().map((hg) => (
-              <tr key={hg.id} className="h-8 border-b border-line text-left text-[11px] text-fg-3">
-                {hg.headers.map((h) => (
-                  <th key={h.id} style={{ width: h.getSize() }} className="px-3 font-medium">
-                    <button
-                      className="flex items-center gap-1 hover:text-fg"
-                      onClick={h.column.getToggleSortingHandler()}
-                    >
-                      {flexRender(h.column.columnDef.header, h.getContext())}
-                      {h.column.getIsSorted() === "asc" ? (
-                        <ArrowUp className="size-3" />
-                      ) : h.column.getIsSorted() === "desc" ? (
-                        <ArrowDown className="size-3" />
-                      ) : null}
-                    </button>
-                  </th>
-                ))}
-              </tr>
-            ))}
-          </thead>
-          <tbody>
-            {table.getRowModel().rows.map((row, i) => (
-              <tr
-                key={row.id}
-                onClick={() => openRequest(row.original.id)}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  openRequest(row.original.id);
-                  const menuW = 264;
-                  const menuH = 260;
-                  const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 8));
-                  const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 8));
-                  setCtxMenu({ x, y, row: row.original });
-                }}
-                className={cn(
-                  "h-8.5 cursor-default border-b border-line/60 hover:bg-hover",
-                  i % 2 === 1 && "bg-black/[0.014] dark:bg-white/[0.012]",
-                  drawerReqId === row.original.id && "bg-accent-soft!",
-                  ctxMenu?.row.id === row.original.id && "bg-accent-soft!",
-                  now - row.original.ts < 1600 && "qq-row-in",
-                )}
-              >
-                {row.getVisibleCells().map((c) => (
-                  <td key={c.id} className="overflow-hidden px-3 whitespace-nowrap">
-                    {flexRender(c.column.columnDef.cell, c.getContext())}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        {loading && rows.length === 0 && (
-          <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-fg-3">
-            <Spinner className="size-3.5" /> 正在从后台加载请求…
-          </div>
-        )}
-        {!loading && error && rows.length === 0 && (
-          <div className="flex flex-col items-center gap-2 py-12 text-[12px] text-fg-2">
-            <span>加载请求失败：{error}</span>
-            <Button size="sm" onClick={() => void load("reset")}>
-              重试
-            </Button>
-          </div>
-        )}
-        {!loading && !error && data.length === 0 && (
-          <div className="py-12 text-center text-[12px] text-fg-3">
-            {showNonModel
-              ? "没有匹配的请求"
-              : "暂无模型请求（可在筛选中开启「显示非模型调用请求」）"}
-          </div>
-        )}
-        {nextSinceId && data.length > 0 && (
-          <div className="flex items-center justify-center gap-2 border-t border-line py-2">
-            <Button size="sm" disabled={appending} onClick={() => void load("more")}>
-              {appending ? <Spinner className="size-3" /> : null} 加载更多
-            </Button>
-          </div>
-        )}
+      <div className="thin-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto rounded-xl border border-line bg-raised">
+        <DataTable
+          tableId="traffic-requests"
+          stickyHeader
+          columnPrefs={colPrefs}
+          columns={requestColumns}
+          rows={sortedData}
+          rowKey={(r) => r.id}
+          sort={sort}
+          onSortChange={setSort}
+          onRowClick={(r) => openRequest(r.id)}
+          getRowContextMenu={getRowContextMenu}
+          tableClassName="text-[12px]"
+          rowClassName={(r, i) =>
+            cn(
+              "h-8.5 border-b border-line/60",
+              i % 2 === 1 && "bg-black/[0.014] dark:bg-white/[0.012]",
+              drawerReqId === r.id && "bg-accent-soft!",
+              now - r.ts < 1600 && "qq-row-in",
+            )
+          }
+          empty={
+            loading && rows.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-fg-3">
+                <Spinner className="size-3.5" /> 正在从后台加载请求…
+              </div>
+            ) : !loading && error && rows.length === 0 ? (
+              <div className="flex flex-col items-center gap-2 py-12 text-[12px] text-fg-2">
+                <span>加载请求失败：{error}</span>
+                <Button size="sm" onClick={() => void load("reset")}>
+                  重试
+                </Button>
+              </div>
+            ) : !loading && !error ? (
+              <div className="py-12 text-center text-[12px] text-fg-3">
+                {showNonModel ? "没有匹配的请求" : "暂无模型请求"}
+              </div>
+            ) : null
+          }
+          footer={
+            nextSinceId && sortedData.length > 0 ? (
+              <div className="flex items-center justify-center gap-2 border-t border-line py-2">
+                <Button size="sm" disabled={appending} onClick={() => void load("more")}>
+                  {appending ? <Spinner className="size-3" /> : null} 加载更多
+                </Button>
+              </div>
+            ) : null
+          }
+        />
       </div>
-      <p className="mt-1.5 text-[11px] text-fg-3">
-        ↑ / ↓ 切换请求，右键可快速加入 LLM 注册表或生成自定义协议。
-      </p>
-
-      {ctxMenu && (() => {
-        const target = ctxMenu.row;
-        const host = target.endpoint.trim().toLowerCase();
-        const existingCustom = customProtocols.find((p) =>
-          p.hosts.some((h) => h.toLowerCase() === host),
-        );
-        const inferredKind = inferOperationKindFromRequest(
-          target.method,
-          target.path,
-          target.protocol,
-        );
-        const cleanPath = stripQuery(target.path);
-        const closeMenu = () => setCtxMenu(null);
-        const menuItemCls =
-          "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-fg hover:bg-hover";
-        return (
-          <div
-            role="menu"
-            style={{ left: ctxMenu.x, top: ctxMenu.y }}
-            onClick={(e) => e.stopPropagation()}
-            className="shadow-pop fixed z-[90] w-[264px] rounded-xl border border-line-strong bg-raised/98 p-1.5 backdrop-blur-xl"
-          >
-            <div className="truncate border-b border-line px-2.5 py-1.5 font-mono text-[11px] text-fg-3">
-              {target.method ?? "POST"} {host}
-              {cleanPath}
-            </div>
-            <div className="py-1">
-              <button
-                type="button"
-                className={menuItemCls}
-                onClick={() => {
-                  closeMenu();
-                  setModalState({ kind: "quick-endpoint", request: target });
-                }}
-              >
-                <Plus className="size-3.5 text-accent" />
-                快速加入 LLM 注册表…
-              </button>
-              {existingCustom && (
-                <button
-                  type="button"
-                  className={menuItemCls}
-                  onClick={() => {
-                    closeMenu();
-                    const updated = appendOperationToProtocol(existingCustom, target);
-                    void saveCustomProtocol(updated, true);
-                  }}
-                >
-                  <FileJson className="size-3.5 text-ok" />
-                  <span className="truncate">
-                    追加到「{existingCustom.name}」({CUSTOM_OPERATION_META[inferredKind].short})
-                  </span>
-                </button>
-              )}
-              <button
-                type="button"
-                className={menuItemCls}
-                onClick={() => {
-                  closeMenu();
-                  const draft = existingCustom
-                    ? appendOperationToProtocol(existingCustom, target)
-                    : buildCustomProtocolDraftFromRequest(target);
-                  setModalState({ kind: "custom-protocol", initialSpec: draft, isNew: !existingCustom });
-                }}
-              >
-                <FileJson className="size-3.5 text-fg-2" />
-                {existingCustom ? "编辑该主机的自定义协议 JSON…" : "基于此请求创建自定义 Web/LLM 协议…"}
-              </button>
-            </div>
-            <div className="my-0.5 h-px bg-line" />
-            <div className="py-0.5">
-              <button
-                type="button"
-                className={menuItemCls}
-                onClick={() => {
-                  closeMenu();
-                  openRequest(target.id);
-                }}
-              >
-                <Eye className="size-3.5 text-fg-2" />
-                查看请求详情
-              </button>
-              <button
-                type="button"
-                className={menuItemCls}
-                onClick={() => {
-                  closeMenu();
-                  setQ(host);
-                }}
-              >
-                <Filter className="size-3.5 text-fg-2" />
-                按主机 {host} 筛选
-              </button>
-              <button
-                type="button"
-                className={menuItemCls}
-                onClick={() => {
-                  closeMenu();
-                  void navigator.clipboard?.writeText(`${host}${cleanPath}`);
-                  toast({ tone: "ok", title: "已复制主机与路径" });
-                }}
-              >
-                <Copy className="size-3.5 text-fg-2" />
-                复制 Host + Path
-              </button>
-              <button
-                type="button"
-                className={menuItemCls}
-                onClick={() => {
-                  closeMenu();
-                  if (!host) return;
-                  if (bypassList.some((b) => b.host === host && b.enabled)) {
-                    toast({ tone: "info", title: `${host} 已在 Bypass 绕过表中` });
-                    return;
-                  }
-                  setHosts("bypass", [
-                    ...bypassList,
-                    { id: `bp-${Date.now()}`, host, enabled: true },
-                  ]);
-                }}
-              >
-                <ShieldOff className="size-3.5 text-warn" />
-                加入 Bypass 绕过表
-              </button>
-            </div>
-          </div>
-        );
-      })()}
 
       <CustomProtocolModal state={modalState} onClose={() => setModalState({ kind: "closed" })} />
     </div>
@@ -1099,57 +985,107 @@ function UsageTab() {
 
       <h3 className="mt-5 mb-2 text-[13px] font-semibold">分组明细 · {groupLabel}</h3>
       <div className="overflow-hidden rounded-xl border border-line bg-raised">
-        <table className="w-full text-[12px]">
-          <thead>
-            <tr className="h-7.5 border-b border-line text-left text-[11px] text-fg-3">
-              <th className="px-3 font-medium">维度</th>
-              <th className="px-3 text-right font-medium">请求</th>
-              <th className="px-3 text-right font-medium">错误率</th>
-              <th className="px-3 text-right font-medium">输入</th>
-              <th className="px-3 text-right font-medium">缓存</th>
-              <th className="px-3 text-right font-medium">输出</th>
-              <th className="px-3 text-right font-medium">费用</th>
-            </tr>
-          </thead>
-          <tbody>
-            {sortedBuckets.map((b) => {
-              const errRate = b.requests > 0 ? `${((b.errors / b.requests) * 100).toFixed(1)}%` : "0.0%";
-              const partialUnpriced = b.costEstimate != null && (b.unpricedRequests ?? 0) > 0;
-              const agentObj =
-                groupBy === "agent"
-                  ? b.key === "unknown"
-                    ? UNKNOWN_AGENT
-                    : s.agents.find((x) => x.id === b.key || x.name === b.key)
-                  : undefined;
-              return (
-                <tr key={b.key} className="h-8.5 border-b border-line last:border-0">
-                  <td className="flex h-8.5 items-center gap-2 px-3 font-mono text-[11.5px]">
+        <DataTable
+          tableId="traffic-usage"
+          columns={[
+            {
+              id: "dimension",
+              label: "维度",
+              hideable: false,
+              defaultWeight: 32,
+              minPx: 100,
+              cellClassName: "font-mono text-[11.5px]",
+              renderCell: (b) => {
+                const agentObj =
+                  groupBy === "agent"
+                    ? b.key === "unknown"
+                      ? UNKNOWN_AGENT
+                      : s.agents.find((x) => x.id === b.key || x.name === b.key)
+                    : undefined;
+                return (
+                  <div className="flex min-w-0 items-center gap-2">
                     {agentObj && <AgentIcon agent={agentObj} size={15} />}
                     <span className="truncate">{bucketLabel(b.key)}</span>
-                  </td>
-                  <td className="px-3 text-right tabular">{b.requests}</td>
-                  <td className={cn("px-3 text-right tabular", b.errors > 0 ? "text-err" : "text-fg-3")}>
-                    {errRate}
-                  </td>
-                  <td className="px-3 text-right tabular">{tokens(b.tokensIn)}</td>
-                  <td className="px-3 text-right tabular">{tokens(b.cached)}</td>
-                  <td className="px-3 text-right tabular">{tokens(b.tokensOut)}</td>
-                  <td className={cn("px-3 text-right font-mono text-[11.5px] tabular", b.costEstimate == null ? "text-fg-3" : "text-fg")}>
+                  </div>
+                );
+              },
+            },
+            {
+              id: "requests",
+              label: "请求",
+              defaultWeight: 14,
+              minPx: 54,
+              align: "right",
+              cellClassName: "tabular",
+              renderCell: (b) => b.requests,
+            },
+            {
+              id: "errRate",
+              label: "错误率",
+              defaultVisible: false,
+              defaultWeight: 14,
+              minPx: 58,
+              align: "right",
+              cellClassName: "tabular",
+              renderCell: (b) => {
+                const errRate =
+                  b.requests > 0 ? `${((b.errors / b.requests) * 100).toFixed(1)}%` : "0.0%";
+                return <span className={b.errors > 0 ? "text-err" : "text-fg-3"}>{errRate}</span>;
+              },
+            },
+            {
+              id: "tokensIn",
+              label: "输入",
+              defaultWeight: 16,
+              minPx: 60,
+              align: "right",
+              cellClassName: "tabular",
+              renderCell: (b) => tokens(b.tokensIn),
+            },
+            {
+              id: "cached",
+              label: "缓存",
+              defaultVisible: false,
+              defaultWeight: 16,
+              minPx: 60,
+              align: "right",
+              cellClassName: "tabular",
+              renderCell: (b) => tokens(b.cached),
+            },
+            {
+              id: "tokensOut",
+              label: "输出",
+              defaultWeight: 16,
+              minPx: 60,
+              align: "right",
+              cellClassName: "tabular",
+              renderCell: (b) => tokens(b.tokensOut),
+            },
+            {
+              id: "cost",
+              label: "费用",
+              defaultWeight: 20,
+              minPx: 72,
+              align: "right",
+              cellClassName: "font-mono text-[11.5px] tabular",
+              renderCell: (b) => {
+                const partialUnpriced = b.costEstimate != null && (b.unpricedRequests ?? 0) > 0;
+                return (
+                  <span className={b.costEstimate == null ? "text-fg-3" : "text-fg"}>
                     {formatCostHonest(b.costEstimate)}
                     {partialUnpriced ? ` (+${b.unpricedRequests} Unknown)` : ""}
-                  </td>
-                </tr>
-              );
-            })}
-            {sortedBuckets.length === 0 && (
-              <tr>
-                <td colSpan={7} className="px-3 py-8 text-center text-[12px] text-fg-3">
-                  暂无用量记录
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+                  </span>
+                );
+              },
+            },
+          ]}
+          rows={sortedBuckets}
+          rowKey={(b) => b.key}
+          tableClassName="text-[12px]"
+          headerRowClassName="h-7.5"
+          rowClassName={() => "h-8.5"}
+          empty={<div className="px-3 py-8 text-center text-[12px] text-fg-3">暂无用量记录</div>}
+        />
       </div>
     </div>
   );

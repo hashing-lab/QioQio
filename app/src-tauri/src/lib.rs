@@ -1555,7 +1555,7 @@ pub fn run() {
 
             let tray_menu = tauri::menu::MenuBuilder::new(app)
                 .text("open", "打开 QioQio")
-                .text("settings", "偏好设置...")
+                .text("settings", "设置...")
                 .text("emergency_restore", "紧急恢复系统代理")
                 .separator()
                 .text("quit", "退出 QioQio")

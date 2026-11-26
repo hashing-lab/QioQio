@@ -20,6 +20,7 @@ import { ago, clock } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
 import { Chip, Input, Segmented, Select, Spinner, Switch } from "@/components/ui/controls";
+import { DataTable, type DataTableColumn } from "@/components/ui/DataTable";
 import { DropdownMenu } from "@/components/ui/menu";
 import { Drawer } from "@/components/ui/dialog";
 import { DisclosureSection, EmptyState, SearchInput, SectionCard } from "@/components/ui/Primitives";
@@ -28,6 +29,8 @@ import { AgentIcon } from "@/components/agents/AgentIcon";
 import { AgentInspector } from "@/components/agents/AgentInspector";
 import { buildAgentMenu } from "@/components/agents/agentMenu";
 import { strategyTag } from "@/components/agents/strategyTag";
+import { defaultRule, shortModel, STRATEGY_META } from "@/lib/routing";
+import type { Agent } from "@/data/types";
 
 const KIND_LABEL: Record<AgentKind, string> = {
   cli: "CLI",
@@ -107,6 +110,184 @@ export function Agents() {
 
   const discoveredTotal = pendingUnknown.length + pendingWebSites.length;
 
+  const agentColumns = React.useMemo<DataTableColumn<Agent>[]>(
+    () => [
+      {
+        id: "name",
+        label: "Agent",
+        hideable: false,
+        defaultWeight: 44,
+        minPx: 110,
+        headerClassName: "pl-4",
+        cellClassName: "pl-4 py-2",
+        renderCell: (a) => (
+          <div className="flex min-w-0 items-center gap-2.5">
+            <AgentIcon agent={a} size={22} />
+            <span className="truncate font-medium text-fg">{a.name}</span>
+          </div>
+        ),
+      },
+      {
+        id: "strategy",
+        label: "当前策略",
+        defaultVisible: true,
+        defaultWeight: 38,
+        minPx: 90,
+        renderCell: (a) => {
+          const strat = agentStrategy(a, s.rules);
+          const tag = strategyTag(a, s.rules, s.models, s.settings);
+          let text = tag.text;
+          let tone = tag.tone;
+          if (tag.text === "未接入") {
+            if (strat.kind === "inherit") {
+              const d = defaultRule(s.rules).action;
+              text = d.kind === "route" ? `→ ${shortModel(d.model, s.models)}` : "继承默认";
+              tone = "plain";
+            } else if (strat.kind === "route") {
+              text = `→ ${shortModel(strat.model, s.models)}`;
+              tone = "info";
+            } else {
+              text = STRATEGY_META[strat.kind].label;
+              tone = strat.kind === "bypass" ? "warn" : "plain";
+            }
+          }
+          return (
+            <span
+              className={cn(
+                "block truncate text-[12px] text-fg-2",
+                tone === "warn" && "text-warn",
+                tone === "ok" && "text-ok",
+              )}
+            >
+              {text}
+            </span>
+          );
+        },
+      },
+      {
+        id: "status",
+        label: "运行状态",
+        defaultVisible: false,
+        defaultWeight: 20,
+        minPx: 72,
+        renderCell: (a) => (
+          <StatusIndicator
+            tone={
+              a.running
+                ? "emerald"
+                : a.installState === "missing"
+                  ? "red"
+                  : a.installState === "config_only"
+                    ? "amber"
+                    : "zinc"
+            }
+            label={
+              a.running
+                ? "运行中"
+                : a.installState === "missing"
+                  ? "路径失效"
+                  : a.installState === "config_only"
+                    ? "仅配置"
+                    : "空闲"
+            }
+            compact
+          />
+        ),
+      },
+      {
+        id: "kind",
+        label: "类型",
+        defaultVisible: false,
+        defaultWeight: 16,
+        minPx: 56,
+        renderCell: (a) => <span className="text-[12px] text-fg-2">{KIND_LABEL[a.kind]}</span>,
+      },
+      {
+        id: "ingress",
+        label: "接入方式",
+        defaultVisible: false,
+        defaultWeight: 28,
+        minPx: 84,
+        renderCell: (a) => (
+          <span
+            className="block truncate text-[12px] text-fg-3"
+            title={agentIngressText(a, s.settings)}
+          >
+            {agentIngressText(a, s.settings)}
+          </span>
+        ),
+      },
+      {
+        id: "lastUsed",
+        label: "最近活跃",
+        defaultVisible: false,
+        defaultWeight: 20,
+        minPx: 72,
+        renderCell: (a) => {
+          const t = trafficOf(a.id, s.requests, s.now);
+          return (
+            <span className="text-[11.5px] text-fg-3 tabular">
+              {t.lastAt ? ago(t.lastAt, s.now) : "—"}
+            </span>
+          );
+        },
+      },
+      {
+        id: "takeover",
+        label: "接管",
+        defaultVisible: true,
+        resizable: false,
+        fixedPx: 64,
+        align: "right",
+        renderCell: (a) => {
+          const takenOver = agentStrategy(a, s.rules).kind !== "bypass";
+          return (
+            <div className="inline-flex justify-end" onClick={(e) => e.stopPropagation()}>
+              <Switch
+                size="sm"
+                checked={takenOver}
+                disabled={offline}
+                onChange={(v) =>
+                  s.setAgentStrategy(a.id, v ? { kind: "inherit" } : { kind: "bypass" })
+                }
+                label={`接管 ${a.name}`}
+              />
+            </div>
+          );
+        },
+      },
+      {
+        id: "actions",
+        label: "操作",
+        hideable: false,
+        resizable: false,
+        fixedPx: 44,
+        align: "right",
+        headerClassName: "pr-3",
+        cellClassName: "pr-3",
+        renderHeader: () => null,
+        renderCell: (a) => (
+          <div className="inline-flex justify-end" onClick={(e) => e.stopPropagation()}>
+            <DropdownMenu
+              align="end"
+              entries={buildAgentMenu(a, s)}
+              trigger={
+                <button
+                  type="button"
+                  aria-label={`操作 ${a.name}`}
+                  className="inline-flex size-7 items-center justify-center rounded-md text-fg-3 hover:bg-hover hover:text-fg"
+                >
+                  <MoreHorizontal className="size-4" />
+                </button>
+              }
+            />
+          </div>
+        ),
+      },
+    ],
+    [s, offline],
+  );
+
   const filteredAgents = React.useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = s.agents.filter((a) => {
@@ -161,13 +342,13 @@ export function Agents() {
   return (
     <div className="thin-scroll h-full overflow-y-auto px-5 py-5">
       <div className="mx-auto flex max-w-[1280px] flex-col gap-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-start justify-between gap-2.5">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
             <SearchInput
               value={search}
               onChange={setSearch}
               placeholder="搜索 Agent、域名或模型"
-              className="w-[210px]"
+              className="min-w-[150px] max-w-[210px] flex-1"
             />
             <Segmented
               value={kindFilter}
@@ -189,7 +370,7 @@ export function Agents() {
                 { value: "taken", label: "已接管" },
                 { value: "bypassed", label: "已绕过" },
               ]}
-              className="w-[105px]"
+              className="w-[100px]"
             />
             {hiddenCount > 0 && (
               <Button
@@ -201,7 +382,7 @@ export function Agents() {
               </Button>
             )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <Button
               size="sm"
               icon
@@ -335,113 +516,21 @@ export function Agents() {
               />
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[680px] table-fixed border-collapse text-[12.5px]">
-                <thead>
-                  <tr className="h-8 border-b border-line text-left text-[11px] text-fg-3">
-                    <th className="w-[205px] px-4 font-medium">Agent</th>
-                    <th className="w-[195px] px-3 font-medium">类型与接入</th>
-                    <th className="w-[155px] px-3 font-medium">当前策略</th>
-                    <th className="w-[80px] px-3 text-right font-medium">接管</th>
-                    <th className="w-[46px] px-2 text-right font-medium" />
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {filteredAgents.map((a) => {
-                    const tag = strategyTag(a, s.rules, s.models, s.settings);
-                    const strat = agentStrategy(a, s.rules);
-                    const t = trafficOf(a.id, s.requests, s.now);
-                    const takenOver = strat.kind !== "bypass";
-                    return (
-                      <tr
-                        key={a.id}
-                        onClick={() => s.selectAgent(a.id, true)}
-                        className={cn(
-                          "h-11.5 cursor-default hover:bg-hover",
-                          s.selectedAgentId === a.id && s.inspectorOpen && "bg-accent-soft",
-                          a.hiddenFromDock && "opacity-65",
-                        )}
-                      >
-                        <td className="px-4">
-                          <div className="flex min-w-0 items-center gap-2.5">
-                            <AgentIcon agent={a} size={24} />
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="truncate font-medium text-fg">{a.name}</span>
-                                <StatusIndicator
-                                  tone={
-                                    a.running
-                                      ? "emerald"
-                                      : a.installState === "missing"
-                                        ? "red"
-                                        : a.installState === "config_only"
-                                          ? "amber"
-                                          : "zinc"
-                                  }
-                                  label={
-                                    a.running
-                                      ? "运行中"
-                                      : a.kind === "web"
-                                        ? "Web"
-                                        : a.installState === "missing"
-                                          ? "路径失效"
-                                          : a.installState === "config_only"
-                                            ? "仅配置"
-                                            : t.lastAt
-                                              ? ago(t.lastAt, s.now)
-                                              : "空闲"
-                                  }
-                                  compact
-                                />
-                              </div>
-                            </div>
-                          </div>
-                        </td>
-                        <td
-                          className="truncate overflow-hidden px-3 text-[12px] whitespace-nowrap text-fg-2"
-                          title={`${KIND_LABEL[a.kind]} · ${agentIngressText(a, s.settings)}`}
-                        >
-                          <span className="text-fg">{KIND_LABEL[a.kind]}</span>
-                          <span className="mx-1 text-fg-3">·</span>
-                          <span className="text-fg-3">{agentIngressText(a, s.settings)}</span>
-                        </td>
-                        <td className="px-3 truncate text-[12px] text-fg-2">
-                          <span className={cn(tag.tone === "warn" && "text-warn", tag.tone === "ok" && "text-ok")}>
-                            {tag.text}
-                          </span>
-                        </td>
-                        <td className="px-3 text-right" onClick={(e) => e.stopPropagation()}>
-                          <Switch
-                            size="sm"
-                            checked={takenOver}
-                            disabled={offline}
-                            onChange={(v) =>
-                              s.setAgentStrategy(a.id, v ? { kind: "inherit" } : { kind: "bypass" })
-                            }
-                            label={`接管 ${a.name}`}
-                          />
-                        </td>
-                        <td className="px-2 text-right" onClick={(e) => e.stopPropagation()}>
-                          <DropdownMenu
-                            align="end"
-                            entries={buildAgentMenu(a, s)}
-                            trigger={
-                              <button
-                                type="button"
-                                aria-label={`操作 ${a.name}`}
-                                className="inline-flex size-7 items-center justify-center rounded-md text-fg-3 hover:bg-hover hover:text-fg"
-                              >
-                                <MoreHorizontal className="size-4" />
-                              </button>
-                            }
-                          />
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <DataTable
+              tableId="agents-list"
+              columns={agentColumns}
+              rows={filteredAgents}
+              rowKey={(a) => a.id}
+              onRowClick={(a) => s.selectAgent(a.id, true)}
+              getRowContextMenu={(a) => buildAgentMenu(a, s)}
+              rowClassName={(a) =>
+                cn(
+                  "h-11",
+                  s.selectedAgentId === a.id && s.inspectorOpen && "bg-accent-soft",
+                  a.hiddenFromDock && "opacity-65",
+                )
+              }
+            />
           )}
         </SectionCard>
 

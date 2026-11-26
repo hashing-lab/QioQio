@@ -61,39 +61,41 @@ export function McpServersView() {
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <SearchInput
-          value={query}
-          onChange={setQuery}
-          placeholder="搜索 MCP Server"
-          className="w-[210px]"
-        />
-        <Select
-          ariaLabel="按来源筛选 MCP"
-          value={sourceFilter}
-          onChange={setSourceFilter}
-          options={[
-            { value: "all", label: "全部来源" },
-            ...snap.sources.map((src) => ({
-              value: src.id,
-              label: src.label,
-            })),
-          ]}
-          className="w-[140px]"
-        />
-        <Select
-          ariaLabel="按传输筛选 MCP"
-          value={transportFilter}
-          onChange={setTransportFilter}
-          options={[
-            { value: "all", label: "全部传输" },
-            { value: "stdio", label: "stdio" },
-            { value: "sse", label: "sse" },
-            { value: "streamable_http", label: "streamable_http" },
-          ]}
-          className="w-[135px]"
-        />
-        <div className="ml-auto flex flex-wrap items-center gap-2">
+      <div className="flex items-start justify-between gap-2.5">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <SearchInput
+            value={query}
+            onChange={setQuery}
+            placeholder="搜索 MCP Server"
+            className="min-w-[140px] max-w-[210px] flex-1"
+          />
+          <Select
+            ariaLabel="按来源筛选 MCP"
+            value={sourceFilter}
+            onChange={setSourceFilter}
+            options={[
+              { value: "all", label: "全部来源" },
+              ...snap.sources.map((src) => ({
+                value: src.id,
+                label: src.label,
+              })),
+            ]}
+            className="w-[130px]"
+          />
+          <Select
+            ariaLabel="按传输筛选 MCP"
+            value={transportFilter}
+            onChange={setTransportFilter}
+            options={[
+              { value: "all", label: "全部传输" },
+              { value: "stdio", label: "stdio" },
+              { value: "sse", label: "sse" },
+              { value: "streamable_http", label: "streamable_http" },
+            ]}
+            className="w-[130px]"
+          />
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
           <Button size="sm" onClick={() => setSnippetsOpen(true)}>
             <Link2 className="size-3" /> 连接外部 Agent
           </Button>
@@ -155,28 +157,28 @@ export function McpServersView() {
                       : "未连接";
               return (
                 <div key={srv.id} className="px-4 py-3 text-[12px]">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="min-w-[240px] flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
                         <button
                           type="button"
                           onClick={() =>
                             setExpanded((prev) => ({ ...prev, [srv.id]: !prev[srv.id] }))
                           }
-                          className="inline-flex items-center gap-1 text-[13px] font-medium text-fg hover:text-accent"
+                          className="inline-flex min-w-0 items-center gap-1 text-[13px] font-medium text-fg hover:text-accent"
                         >
                           {isOpen ? (
-                            <ChevronDown className="size-3.5 text-fg-3" />
+                            <ChevronDown className="size-3.5 shrink-0 text-fg-3" />
                           ) : (
-                            <ChevronRight className="size-3.5 text-fg-3" />
+                            <ChevronRight className="size-3.5 shrink-0 text-fg-3" />
                           )}
-                          <span>{srv.name}</span>
+                          <span className="truncate">{srv.name}</span>
                         </button>
-                        <span className="text-[11.5px] text-fg-3">
+                        <span className="shrink-0 text-[11.5px] text-fg-3">
                           {srv.sourceLabel} · {srv.transport}
                         </span>
                         {srv.readOnly && (
-                          <span className="inline-flex items-center gap-0.5 text-[11px] text-fg-3">
+                          <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] text-fg-3">
                             <Lock className="size-2.5" /> 只读
                           </span>
                         )}
@@ -190,7 +192,7 @@ export function McpServersView() {
                       )}
                     </div>
 
-                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <div className="flex shrink-0 items-center gap-2">
                       <Button
                         size="xs"
                         variant="ghost"
@@ -390,7 +392,7 @@ export function McpServersView() {
         open={snippetsOpen}
         onOpenChange={setSnippetsOpen}
         title="连接外部 Agent"
-        description="复制以下配置片段，将本地 Agent 连接到 QioQio MCP 服务。"
+        description="复制片段以接入 QioQio MCP"
         className="w-[min(680px,calc(100%-32px))]"
         footer={
           <>

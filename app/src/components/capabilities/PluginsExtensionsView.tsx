@@ -91,14 +91,14 @@ export function PluginsExtensionsView() {
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex items-start justify-between gap-2.5">
         <SearchInput
           value={pluginQuery}
           onChange={setPluginQuery}
           placeholder="搜索插件"
-          className="w-[220px]"
+          className="min-w-[140px] max-w-[220px] flex-1"
         />
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <Button
             size="sm"
             disabled={s.capabilityUpdatesChecking}
@@ -149,12 +149,12 @@ export function PluginsExtensionsView() {
                     setTechOpen(false);
                     setDetailPlugin(p);
                   }}
-                  className="flex cursor-default flex-wrap items-center justify-between gap-3 px-4 py-3 text-[12px] hover:bg-hover"
+                  className="flex cursor-default items-center justify-between gap-3 px-4 py-3 text-[12px] hover:bg-hover"
                 >
-                  <div className="min-w-[240px] flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[13px] font-medium text-fg">{p.manifest.name}</span>
-                      <span className="text-[11.5px] text-fg-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate text-[13px] font-medium text-fg">{p.manifest.name}</span>
+                      <span className="shrink-0 text-[11.5px] text-fg-3">
                         v{p.manifest.version} · {p.origin === "builtin_official" ? "内置" : "本地"}
                       </span>
                       <StatusIndicator
@@ -169,14 +169,14 @@ export function PluginsExtensionsView() {
                       )}
                     </div>
                     {p.manifest.description && (
-                      <div className="mt-0.5 text-[11.5px] text-fg-2">{p.manifest.description}</div>
+                      <div className="mt-0.5 line-clamp-1 text-[11.5px] text-fg-2">{p.manifest.description}</div>
                     )}
                     {p.lastError && (
-                      <div className="mt-0.5 font-mono text-[11px] text-err">{p.lastError}</div>
+                      <div className="mt-0.5 truncate font-mono text-[11px] text-err">{p.lastError}</div>
                     )}
                   </div>
                   <div
-                    className="flex flex-wrap items-center gap-2"
+                    className="flex shrink-0 items-center gap-2"
                     onClick={(e) => e.stopPropagation()}
                   >
                     {upd?.status === "update_available" && (

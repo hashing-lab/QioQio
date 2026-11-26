@@ -124,7 +124,7 @@ export const NAV: { page: Page; label: string; icon: React.ReactNode; key: strin
   { page: "routing", label: "路由规则", icon: <GitBranch />, key: "5" },
   { page: "providers", label: "模型供应商", icon: <Cpu />, key: "6" },
   { page: "diagnostics", label: "网络与接入", icon: <Network />, key: "7" },
-  { page: "settings", label: "偏好设置", icon: <Cog />, key: "8" },
+  { page: "settings", label: "设置", icon: <Cog />, key: "8" },
 ];
 
 export function Sidebar({

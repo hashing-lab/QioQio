@@ -19,6 +19,14 @@ export type MenuEntry =
       danger?: boolean;
     }
   | {
+      type: "checkbox";
+      label: React.ReactNode;
+      checked: boolean;
+      onCheckedChange: (checked: boolean) => void;
+      disabled?: boolean;
+      hint?: React.ReactNode;
+    }
+  | {
       type: "radio";
       label: string;
       value: string;
@@ -72,6 +80,25 @@ function Entries({ kit: K, entries }: { kit: Kit; entries: MenuEntry[] }) {
               <span className="flex-1 truncate">{e.label}</span>
               {e.hint && <span className="pl-4 text-[11px] opacity-55">{e.hint}</span>}
             </K.Item>
+          );
+        if (e.type === "checkbox")
+          return (
+            <K.CheckboxItem
+              key={i}
+              checked={e.checked}
+              disabled={e.disabled}
+              closeOnClick={false}
+              onCheckedChange={(checked) => e.onCheckedChange(Boolean(checked))}
+              className={itemCls}
+            >
+              <span className="flex w-4 justify-center">
+                <K.CheckboxItemIndicator>
+                  <Check className="size-3.5" strokeWidth={2.5} />
+                </K.CheckboxItemIndicator>
+              </span>
+              <span className="flex-1 truncate">{e.label}</span>
+              {e.hint && <span className="pl-4 text-[11px] opacity-55">{e.hint}</span>}
+            </K.CheckboxItem>
           );
         if (e.type === "sub")
           return (
@@ -199,5 +226,54 @@ export function ContextMenuArea({
         </ContextMenu.Positioner>
       </ContextMenu.Portal>
     </ContextMenu.Root>
+  );
+}
+
+export function FloatingMenu({
+  open,
+  anchorPoint,
+  onOpenChange,
+  entries,
+}: {
+  open: boolean;
+  anchorPoint: { x: number; y: number } | null;
+  onOpenChange: (v: boolean) => void;
+  entries: MenuEntry[];
+}) {
+  const anchor = React.useMemo(() => {
+    if (!anchorPoint) return null;
+    const { x, y } = anchorPoint;
+    return {
+      getBoundingClientRect: () => ({
+        width: 0,
+        height: 0,
+        top: y,
+        bottom: y,
+        left: x,
+        right: x,
+        x,
+        y,
+        toJSON: () => ({}),
+      }),
+    };
+  }, [anchorPoint]);
+
+  return (
+    <Menu.Root open={open} onOpenChange={(v) => onOpenChange(v)}>
+      <Menu.Portal>
+        <Menu.Positioner
+          anchor={anchor}
+          side="bottom"
+          align="start"
+          sideOffset={2}
+          collisionPadding={8}
+          className="z-[90] outline-none"
+        >
+          <Menu.Popup className={popupCls}>
+            <Entries kit={Menu} entries={entries} />
+          </Menu.Popup>
+        </Menu.Positioner>
+      </Menu.Portal>
+    </Menu.Root>
   );
 }

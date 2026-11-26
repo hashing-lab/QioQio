@@ -39,8 +39,8 @@ export function Capabilities() {
   return (
     <div className="thin-scroll h-full overflow-y-auto px-5 py-5">
       <div className="mx-auto flex max-w-[1280px] flex-col gap-4 pb-8">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
             <SegmentedControl<CapabilityTab>
               ariaLabel="能力中心视图"
               value={isSecondary ? "skills" : tab}
@@ -67,7 +67,7 @@ export function Capabilities() {
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             {summary.unresolvedConflictsCount > 0 && (
               <Button
                 size="sm"
@@ -78,20 +78,6 @@ export function Capabilities() {
                 <span>冲突处理</span>
               </Button>
             )}
-            <Button
-              size="sm"
-              variant={tab === "sources" ? "tinted" : "default"}
-              onClick={() => setTab("sources")}
-            >
-              来源
-            </Button>
-            <Button
-              size="sm"
-              variant={tab === "policies" ? "tinted" : "default"}
-              onClick={() => setTab("policies")}
-            >
-              使用策略
-            </Button>
             <DropdownMenu
               align="end"
               entries={[

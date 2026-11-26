@@ -80,7 +80,7 @@ const PAGE_TITLES: Record<Page, string> = {
   routing: "路由规则",
   providers: "模型供应商",
   diagnostics: "网络与接入",
-  settings: "偏好设置",
+  settings: "设置",
   notes: "设计说明",
 };
 

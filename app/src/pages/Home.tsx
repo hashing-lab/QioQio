@@ -7,13 +7,14 @@ import { useQio } from "@/store/useQio";
 import { strategyTag } from "@/components/agents/strategyTag";
 import { AgentIcon } from "@/components/agents/AgentIcon";
 import { AgentInspector } from "@/components/agents/AgentInspector";
-import { AppCell, ModelFlow, StatusCell } from "@/components/requests/cells";
+import { AppCell, ModelFlow, ProviderCell, StatusCell } from "@/components/requests/cells";
 import { Drawer } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { DataTable, type DataTableColumn } from "@/components/ui/DataTable";
 import { EmptyState, SectionCard, StatPill } from "@/components/ui/Primitives";
-import { StatusIndicator } from "@/components/ui/StatusIndicator";
 import { clock, ms, tokens } from "@/lib/format";
 import { cn } from "@/lib/cn";
+import type { RequestLog } from "@/data/types";
 
 export function Home() {
   const s = useQio();
@@ -89,6 +90,75 @@ export function Home() {
 
   const recentRequests = React.useMemo(() => s.requests.slice(0, 8), [s.requests]);
   const offline = s.connection !== "open";
+
+  const recentColumns = React.useMemo<DataTableColumn<RequestLog>[]>(
+    () => [
+      {
+        id: "ts",
+        label: "时间",
+        defaultWeight: 15,
+        minPx: 62,
+        headerClassName: "pl-4",
+        cellClassName: "pl-4 font-mono text-[11px] text-fg-2 tabular",
+        renderCell: (r) => clock(r.ts),
+      },
+      {
+        id: "agent",
+        label: "Agent",
+        defaultWeight: 25,
+        minPx: 88,
+        renderCell: (r) => <AppCell r={r} />,
+      },
+      {
+        id: "model",
+        label: "模型",
+        defaultWeight: 32,
+        minPx: 100,
+        renderCell: (r) => <ModelFlow r={r} />,
+      },
+      {
+        id: "provider",
+        label: "Provider",
+        defaultVisible: false,
+        defaultWeight: 20,
+        minPx: 76,
+        renderCell: (r) => <ProviderCell r={r} />,
+      },
+      {
+        id: "status",
+        label: "状态",
+        defaultWeight: 14,
+        minPx: 60,
+        renderCell: (r) => <StatusCell r={r} />,
+      },
+      {
+        id: "tokens",
+        label: "Token",
+        defaultVisible: false,
+        defaultWeight: 20,
+        minPx: 74,
+        align: "right",
+        cellClassName: "font-mono text-[11px] text-fg-2 tabular",
+        renderCell: (r) =>
+          r.action === "passthrough" || !r.hasUsage ? (
+            <span className="text-fg-3">—</span>
+          ) : (
+            `${tokens(r.tokensIn)} / ${tokens(r.tokensOut)}`
+          ),
+      },
+      {
+        id: "latency",
+        label: "耗时",
+        defaultWeight: 14,
+        minPx: 58,
+        align: "right",
+        headerClassName: "pr-4",
+        cellClassName: "pr-4 font-mono text-[11px] text-fg-2 tabular",
+        renderCell: (r) => (r.status === "streaming" ? "…" : ms(r.latency)),
+      },
+    ],
+    [],
+  );
 
   return (
     <div className="thin-scroll h-full overflow-y-auto px-5 py-5">
@@ -190,7 +260,7 @@ export function Home() {
           </div>
         )}
 
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="grid grid-cols-4 gap-2.5">
           <StatPill
             label="今日请求"
             value={String(serverTodayReqs)}
@@ -233,7 +303,7 @@ export function Home() {
               />
             </div>
           ) : (
-            <div className="grid divide-y divide-line sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-3">
+            <div className="grid grid-cols-2 gap-1 p-2 lg:grid-cols-3">
               {featuredAgents.map((a) => {
                 const tag = strategyTag(a, s.rules, s.models, s.settings);
                 return (
@@ -241,17 +311,19 @@ export function Home() {
                     key={a.id}
                     type="button"
                     onClick={() => s.selectAgent(a.id, true)}
-                    className="flex items-center gap-3 border-b border-line px-4 py-2.5 text-left transition-colors last:border-b-0 hover:bg-hover sm:border-r sm:nth-[3n]:border-r-0"
+                    className="flex items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hover"
                   >
                     <AgentIcon agent={a} size={24} />
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1.5">
                         <span className="truncate text-[13px] font-medium text-fg">{a.name}</span>
-                        <StatusIndicator
-                          tone={a.running ? "emerald" : "zinc"}
-                          label={a.running ? "运行中" : "空闲"}
-                          compact
-                        />
+                        {a.running && (
+                          <span
+                            className="size-1.5 shrink-0 rounded-full bg-emerald-500"
+                            title="运行中"
+                            aria-label="运行中"
+                          />
+                        )}
                       </div>
                       <div className="truncate text-[11.5px] text-fg-3">{tag.text}</div>
                     </div>
@@ -279,45 +351,16 @@ export function Home() {
               />
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[640px] table-fixed border-collapse text-[12px]">
-                <thead>
-                  <tr className="h-7.5 border-b border-line text-left text-[11px] text-fg-3">
-                    <th className="w-[74px] px-4 font-medium">时间</th>
-                    <th className="w-[150px] px-3 font-medium">Agent</th>
-                    <th className="px-3 font-medium">模型</th>
-                    <th className="w-[84px] px-3 font-medium">状态</th>
-                    <th className="w-[92px] px-4 text-right font-medium">耗时</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {recentRequests.map((r) => (
-                    <tr
-                      key={r.id}
-                      onClick={() => s.openRequest(r.id)}
-                      className={cn(
-                        "h-9 cursor-default hover:bg-hover",
-                        s.drawerReqId === r.id && "bg-accent-soft",
-                      )}
-                    >
-                      <td className="px-4 font-mono text-[11px] text-fg-2 whitespace-nowrap tabular">{clock(r.ts)}</td>
-                      <td className="overflow-hidden px-3 whitespace-nowrap">
-                        <AppCell r={r} />
-                      </td>
-                      <td className="overflow-hidden px-3 whitespace-nowrap">
-                        <ModelFlow r={r} />
-                      </td>
-                      <td className="px-3 whitespace-nowrap">
-                        <StatusCell r={r} />
-                      </td>
-                      <td className="px-4 text-right font-mono text-[11px] text-fg-2 whitespace-nowrap tabular">
-                        {r.status === "streaming" ? "…" : ms(r.latency)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <DataTable
+              tableId="home-recent-requests"
+              columns={recentColumns}
+              rows={recentRequests}
+              rowKey={(r) => r.id}
+              tableClassName="text-[12px]"
+              headerRowClassName="h-7.5"
+              onRowClick={(r) => s.openRequest(r.id)}
+              rowClassName={(r) => cn("h-9", s.drawerReqId === r.id && "bg-accent-soft")}
+            />
           )}
         </SectionCard>
       </div>

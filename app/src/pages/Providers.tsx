@@ -57,6 +57,7 @@ import { cn } from "@/lib/cn";
 import { ModelGlyph, ProviderGlyph, SubscriptionGlyph } from "@/components/ui/BrandIcons";
 import { Button } from "@/components/ui/button";
 import { Chip, Input, Segmented, Select, Spinner, Switch } from "@/components/ui/controls";
+import { DataTable, type DataTableColumn } from "@/components/ui/DataTable";
 import { Sheet } from "@/components/ui/dialog";
 import { DropdownMenu } from "@/components/ui/menu";
 import { DisclosureSection, EmptyState, SearchInput, SectionCard } from "@/components/ui/Primitives";
@@ -168,13 +169,13 @@ function ProvidersTab({ onViewModels }: { onViewModels: (providerId: string) => 
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="flex items-start justify-between gap-2.5">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           <SearchInput
             value={search}
             onChange={setSearch}
             placeholder="搜索 Provider 名称、ID 或 URL"
-            className="w-[220px]"
+            className="min-w-[150px] max-w-[220px] flex-1"
           />
           <Select
             ariaLabel="按健康状态筛选 Provider"
@@ -188,10 +189,10 @@ function ProvidersTab({ onViewModels }: { onViewModels: (providerId: string) => 
               { value: "unknown", label: "未测试" },
               { value: "disabled", label: "已禁用" },
             ]}
-            className="w-[140px]"
+            className="w-[130px]"
           />
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <Button size="sm" onClick={() => setScanning(true)}>
             <Radar className="size-3" /> 自动探测
           </Button>
@@ -209,7 +210,6 @@ function ProvidersTab({ onViewModels }: { onViewModels: (providerId: string) => 
           compact
           icon={<Server className="size-5" />}
           title="后台服务未连接"
-          description="连接服务后可管理供应商并保存密钥。"
         />
       ) : s.providers.length === 0 ? (
         <EmptyState
@@ -488,7 +488,7 @@ function ProviderDetail({ p, onViewModels }: { p: Provider; onViewModels: (id: s
                   type="password"
                   value={key}
                   onChange={(e) => setKey(e.target.value)}
-                  placeholder="粘贴新的 API Key（提交后前端不留存）"
+                  placeholder="粘贴新的 API Key"
                   className="h-7.5 min-w-[200px] flex-1 font-mono"
                 />
                 <Button
@@ -651,51 +651,216 @@ function ModelsTab({
     return formatProviderPrice(providerFallback?.price);
   };
 
+  const modelColumns = React.useMemo<DataTableColumn<Model>[]>(
+    () => [
+      {
+        id: "model",
+        label: "模型",
+        hideable: false,
+        defaultWeight: 38,
+        minPx: 120,
+        headerClassName: "pl-4",
+        cellClassName: "pl-4 py-2.5 align-top",
+        renderCell: (m) => {
+          const firstProv = s.providers.find((p) => m.providers.includes(p.id));
+          return (
+            <div className="flex min-w-0 items-center gap-2">
+              <ModelGlyph
+                modelId={m.id}
+                providerName={firstProv?.name}
+                providerBaseUrl={firstProv?.baseUrl}
+                size="xs"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="truncate font-mono text-[12px] font-medium text-fg">{m.id}</div>
+                {m.label !== m.id && (
+                  <div className="truncate text-[11px] text-fg-3">{m.label}</div>
+                )}
+              </div>
+            </div>
+          );
+        },
+      },
+      {
+        id: "provider",
+        label: "Provider",
+        defaultWeight: 38,
+        minPx: 110,
+        cellClassName: "py-2.5 align-top text-[12px] text-fg-2",
+        renderCell: (m) => {
+          const entries = m.providerEntries ?? [];
+          if (entries.length === 0) {
+            return (
+              <span className="block truncate">
+                {m.providers
+                  .map((pid) => s.providers.find((p) => p.id === pid)?.name ?? pid)
+                  .join("、") || "—"}
+              </span>
+            );
+          }
+          return (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {entries.map((e) => {
+                const prov = s.providers.find((p) => p.id === e.providerId);
+                return (
+                  <span
+                    key={`${e.providerId}:${e.providerModelId}`}
+                    className="inline-flex max-w-full items-center gap-1 rounded border border-line bg-surface px-1.5 py-0.5 text-[11.5px]"
+                  >
+                    <ProviderGlyph
+                      name={prov?.name ?? e.providerId}
+                      baseUrl={prov?.baseUrl}
+                      protocol={prov?.protocol}
+                      size="xs"
+                    />
+                    <span className="truncate">{prov?.name ?? e.providerId}</span>
+                  </span>
+                );
+              })}
+            </div>
+          );
+        },
+      },
+      {
+        id: "alias",
+        label: "别名",
+        defaultVisible: false,
+        defaultWeight: 20,
+        minPx: 72,
+        cellClassName: "py-2.5 align-top font-mono text-[11.5px] text-fg-3",
+        renderCell: (m) => (m.alias ? `@${m.alias}` : "—"),
+      },
+      {
+        id: "price",
+        label: "价格",
+        defaultVisible: false,
+        defaultWeight: 28,
+        minPx: 100,
+        cellClassName: "py-2.5 align-top text-[11.5px] text-fg-3 tabular",
+        renderCell: (m) => {
+          const entries = m.providerEntries ?? [];
+          const firstProv = s.providers.find((p) => m.providers.includes(p.id));
+          if (entries.length === 0) return formatProviderPrice(firstProv?.price);
+          return (
+            <div className="flex flex-col gap-0.5">
+              {entries.map((e) => (
+                <div key={`${e.providerId}-price`} className="truncate">
+                  {formatEntryPrice(e, s.providers.find((p) => p.id === e.providerId))}
+                </div>
+              ))}
+            </div>
+          );
+        },
+      },
+      {
+        id: "enabled",
+        label: "启用",
+        resizable: false,
+        fixedPx: 64,
+        align: "right",
+        cellClassName: "py-2.5 align-top",
+        renderCell: (m) => (
+          <div className="inline-flex justify-end" onClick={(ev) => ev.stopPropagation()}>
+            <Switch
+              size="sm"
+              checked={m.enabled}
+              onChange={(v) => s.updateModel(m.id, { enabled: v })}
+              label={`启用 ${m.id}`}
+            />
+          </div>
+        ),
+      },
+      {
+        id: "actions",
+        label: "操作",
+        hideable: false,
+        resizable: false,
+        fixedPx: 72,
+        align: "right",
+        headerClassName: "pr-4",
+        cellClassName: "pr-4 py-2.5 align-top",
+        renderCell: (m) => (
+          <div className="inline-flex items-center gap-1" onClick={(ev) => ev.stopPropagation()}>
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => {
+                setEditingModel(m);
+                setModelSheetOpen(true);
+              }}
+              aria-label={`编辑 ${m.id}`}
+            >
+              <Pencil className="size-3" />
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              className="text-err"
+              onClick={() => {
+                if (window.confirm(`确认删除模型「${m.id}」？`)) {
+                  s.removeModel(m.id);
+                }
+              }}
+              aria-label={`删除 ${m.id}`}
+            >
+              <Trash2 className="size-3" />
+            </Button>
+          </div>
+        ),
+      },
+    ],
+    [s],
+  );
+
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center gap-2.5">
-        <SearchInput
-          value={search}
-          onChange={setSearch}
-          placeholder="搜索模型 ID、名称、别名或 Provider"
-          className="w-[220px]"
-        />
-        <Select
-          ariaLabel="筛选 Provider"
-          value={providerFilter}
-          onChange={onProviderFilterChange}
-          options={[
-            { value: "all", label: "全部 Provider" },
-            ...s.providers.map((p) => ({ value: p.id, label: p.name })),
-          ]}
-          className="w-[155px]"
-        />
-        <Select
-          ariaLabel="模型排序"
-          value={sortBy}
-          onChange={(v) => setSortBy(v as typeof sortBy)}
-          options={[
-            { value: "id", label: "按模型 ID" },
-            { value: "label", label: "按展示名称" },
-            { value: "providers", label: "按绑定数降序" },
-          ]}
-          className="w-[125px]"
-        />
-        <label className="flex items-center gap-1.5 text-[12px] text-fg-2">
-          <Switch size="sm" checked={onlyEnabled} onChange={setOnlyEnabled} label="仅显示已启用" />
-          仅已启用
-        </label>
-        <span className="ml-auto text-[11.5px] text-fg-3 tabular">{filtered.length} 个模型</span>
-        <Button
-          size="sm"
-          variant="primary"
-          onClick={() => {
-            setEditingModel(null);
-            setModelSheetOpen(true);
-          }}
-        >
-          <Plus className="size-3" /> 添加模型
-        </Button>
+      <div className="flex items-start justify-between gap-2.5">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <SearchInput
+            value={search}
+            onChange={setSearch}
+            placeholder="搜索模型 ID、名称、别名或 Provider"
+            className="min-w-[150px] max-w-[220px] flex-1"
+          />
+          <Select
+            ariaLabel="筛选 Provider"
+            value={providerFilter}
+            onChange={onProviderFilterChange}
+            options={[
+              { value: "all", label: "全部 Provider" },
+              ...s.providers.map((p) => ({ value: p.id, label: p.name })),
+            ]}
+            className="w-[140px]"
+          />
+          <Select
+            ariaLabel="模型排序"
+            value={sortBy}
+            onChange={(v) => setSortBy(v as typeof sortBy)}
+            options={[
+              { value: "id", label: "按模型 ID" },
+              { value: "label", label: "按展示名称" },
+              { value: "providers", label: "按绑定数降序" },
+            ]}
+            className="w-[120px]"
+          />
+          <label className="flex items-center gap-1.5 text-[12px] text-fg-2">
+            <Switch size="sm" checked={onlyEnabled} onChange={setOnlyEnabled} label="仅显示已启用" />
+            仅已启用
+          </label>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="text-[11.5px] text-fg-3 tabular">{filtered.length} 个模型</span>
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={() => {
+              setEditingModel(null);
+              setModelSheetOpen(true);
+            }}
+          >
+            <Plus className="size-3" /> 添加模型
+          </Button>
+        </div>
       </div>
 
       {sliced.items.length === 0 ? (
@@ -703,146 +868,21 @@ function ModelsTab({
           compact
           icon={<Cpu className="size-5" />}
           title="暂无模型"
-          description="可先为供应商探测并发现模型，或手动添加。"
+          description="探测供应商模型或手动添加"
         />
       ) : (
         <SectionCard>
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[680px] text-[12.5px]">
-              <thead>
-                <tr className="h-8 border-b border-line text-left text-[11px] text-fg-3">
-                  <th className="px-4 font-medium">模型</th>
-                  <th className="px-3 font-medium">Provider</th>
-                  <th className="px-3 font-medium">价格</th>
-                  <th className="px-3 font-medium">启用</th>
-                  <th className="px-4 text-right font-medium">操作</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {sliced.items.map((m) => {
-                  const entries = m.providerEntries ?? [];
-                  const firstProv = s.providers.find((p) => m.providers.includes(p.id));
-                  return (
-                    <tr
-                      key={m.id}
-                      onClick={() => {
-                        setEditingModel(m);
-                        setModelSheetOpen(true);
-                      }}
-                      className="cursor-pointer hover:bg-hover"
-                    >
-                      <td className="px-4 py-2.5 align-top">
-                        <div className="flex items-center gap-2">
-                          <ModelGlyph
-                            modelId={m.id}
-                            providerName={firstProv?.name}
-                            providerBaseUrl={firstProv?.baseUrl}
-                            size="xs"
-                          />
-                          <div className="min-w-0">
-                            <div className="truncate font-mono text-[12px] font-medium text-fg">
-                              {m.id}
-                            </div>
-                            {(m.label !== m.id || m.alias) && (
-                              <div className="truncate text-[11px] text-fg-3">
-                                {m.label !== m.id ? m.label : ""}
-                                {m.alias ? ` @${m.alias}` : ""}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5 align-top text-[12px] text-fg-2">
-                        {entries.length > 0 ? (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {entries.map((e) => {
-                              const prov = s.providers.find((p) => p.id === e.providerId);
-                              return (
-                                <span
-                                  key={`${e.providerId}:${e.providerModelId}`}
-                                  className="inline-flex items-center gap-1 rounded border border-line bg-surface px-1.5 py-0.5 text-[11.5px]"
-                                >
-                                  <ProviderGlyph
-                                    name={prov?.name ?? e.providerId}
-                                    baseUrl={prov?.baseUrl}
-                                    protocol={prov?.protocol}
-                                    size="xs"
-                                  />
-                                  <span>{prov?.name ?? e.providerId}</span>
-                                </span>
-                              );
-                            })}
-                          </div>
-                        ) : (
-                          m.providers
-                            .map((pid) => s.providers.find((p) => p.id === pid)?.name ?? pid)
-                            .join("、") || "—"
-                        )}
-                      </td>
-                      <td className="px-3 py-2.5 align-top text-[11.5px] text-fg-3 tabular">
-                        {entries.length > 0 ? (
-                          <div className="flex flex-col gap-0.5">
-                            {entries.map((e) => (
-                              <div key={`${e.providerId}-price`}>
-                                {formatEntryPrice(
-                                  e,
-                                  s.providers.find((p) => p.id === e.providerId),
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        ) : (
-                          formatProviderPrice(firstProv?.price)
-                        )}
-                      </td>
-                      <td
-                        className="px-3 py-2.5 align-top"
-                        onClick={(ev) => ev.stopPropagation()}
-                      >
-                        <Switch
-                          size="sm"
-                          checked={m.enabled}
-                          onChange={(v) => s.updateModel(m.id, { enabled: v })}
-                          label={`启用 ${m.id}`}
-                        />
-                      </td>
-                      <td
-                        className="px-4 py-2.5 align-top text-right"
-                        onClick={(ev) => ev.stopPropagation()}
-                      >
-                        <div className="inline-flex items-center gap-1">
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            onClick={() => {
-                              setEditingModel(m);
-                              setModelSheetOpen(true);
-                            }}
-                            aria-label={`编辑 ${m.id}`}
-                          >
-                            <Pencil className="size-3" />
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            className="text-err"
-                            onClick={() => {
-                              if (window.confirm(`确认删除模型「${m.id}」？`)) {
-                                s.removeModel(m.id);
-                              }
-                            }}
-                            aria-label={`删除 ${m.id}`}
-                          >
-                            <Trash2 className="size-3" />
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          <DataTable
+            tableId="providers-models"
+            columns={modelColumns}
+            rows={sliced.items}
+            rowKey={(m) => m.id}
+            onRowClick={(m) => {
+              setEditingModel(m);
+              setModelSheetOpen(true);
+            }}
+            rowClassName={() => "cursor-pointer"}
+          />
           {sliced.totalPages > 1 && (
             <div className="flex items-center justify-between border-t border-line px-4 py-2 text-[11.5px] text-fg-3">
               <span>
@@ -1194,26 +1234,28 @@ function SubscriptionsTab() {
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center gap-2">
-        <SearchInput
-          value={subSearch}
-          onChange={setSubSearch}
-          placeholder="搜索订阅账号或模型…"
-          className="w-[220px]"
-        />
-        <Select
-          ariaLabel="筛选订阅账号"
-          value={subFilter}
-          onChange={(v) => setSubFilter(v as typeof subFilter)}
-          options={[
-            { value: "all", label: `全部 · ${s.subscriptions.length}` },
-            { value: "active", label: "已授权" },
-            { value: "needs_auth", label: "待授权 / 异常" },
-            { value: "disabled", label: "已禁用" },
-          ]}
-          className="w-[140px]"
-        />
-        <Button size="sm" variant="primary" className="ml-auto" onClick={() => setAdding(true)}>
+      <div className="flex items-start justify-between gap-2.5">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <SearchInput
+            value={subSearch}
+            onChange={setSubSearch}
+            placeholder="搜索订阅账号或模型…"
+            className="min-w-[150px] max-w-[220px] flex-1"
+          />
+          <Select
+            ariaLabel="筛选订阅账号"
+            value={subFilter}
+            onChange={(v) => setSubFilter(v as typeof subFilter)}
+            options={[
+              { value: "all", label: `全部 · ${s.subscriptions.length}` },
+              { value: "active", label: "已授权" },
+              { value: "needs_auth", label: "待授权 / 异常" },
+              { value: "disabled", label: "已禁用" },
+            ]}
+            className="w-[140px]"
+          />
+        </div>
+        <Button size="sm" variant="primary" className="shrink-0" onClick={() => setAdding(true)}>
           <Plus className="size-3" /> 添加订阅账号
         </Button>
       </div>
@@ -1294,40 +1336,18 @@ function SubscriptionsTab() {
         </SectionCard>
       )}
 
-      {s.subscriptions.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2">
-          <SearchInput
-            value={subSearch}
-            onChange={setSubSearch}
-            placeholder="搜索订阅账号标签、Provider 或身份"
-            className="w-[240px]"
-          />
-          <Select
-            ariaLabel="按状态筛选订阅账号"
-            value={subFilter}
-            onChange={(v) => setSubFilter(v as typeof subFilter)}
-            options={[
-              { value: "all", label: `全部 · ${s.subscriptions.length}` },
-              { value: "active", label: "已授权且启用" },
-              { value: "needs_auth", label: "待授权 / 需重连" },
-              { value: "disabled", label: "已禁用" },
-            ]}
-            className="w-[155px]"
-          />
-        </div>
-      )}
-
       {s.subscriptions.length === 0 ? (
         <EmptyState
+          compact
           icon={<UserCheck className="size-5" />}
           title="暂无官方订阅账号"
-          description="点击「添加订阅账号」选择官方适配器（GitHub Copilot、OpenAI Codex、Sign in with ChatGPT 等）并完成授权绑定。"
+          description="添加并授权官方订阅账号"
         />
       ) : filteredSubs.length === 0 ? (
         <EmptyState
+          compact
           icon={<UserCheck className="size-5" />}
           title="无匹配订阅账号"
-          description="请调整搜索关键字或筛选条件。"
         />
       ) : (
         <div className="grid gap-3 md:grid-cols-2">
@@ -1840,7 +1860,7 @@ function BatchImportSheet({
       open={open}
       onOpenChange={onOpenChange}
       title="导入凭据"
-      description="从凭据文件或粘贴内容导入供应商配置，API Key 仅保存在本机钥匙串。"
+      description="API Key 仅保存在本机钥匙串。"
       className="w-[min(620px,calc(100%-32px))]"
       footer={
         <>
@@ -2002,7 +2022,7 @@ function LocalProviderScanSheet({
       open={open}
       onOpenChange={onOpenChange}
       title="自动探测本机供应商"
-      description="只读扫描本机运行中的模型服务与已安装工具配置，密钥仅脱敏预览并在导入后存入本机钥匙串。"
+      description="只读扫描本机服务与工具配置，密钥导入后存入本机钥匙串。"
       className="w-[min(640px,calc(100%-32px))]"
       footer={
         <div className="flex w-full items-center justify-between gap-3">

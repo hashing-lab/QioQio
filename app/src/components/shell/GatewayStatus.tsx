@@ -13,7 +13,6 @@ export function TakeoverSwitch({ compact }: { compact?: boolean }) {
   const starting = s.gateway.status === "starting";
   const pending = s.takeoverPending;
   const offline = s.connection !== "open";
-  const labelText = compact ? "接管" : on ? "已接管系统代理" : "接管系统代理";
   return (
     <div className="flex shrink-0 items-center gap-2 rounded-[8px] py-1 pr-1 pl-2 text-[12px] font-medium select-none">
       {starting || pending ? (
@@ -22,7 +21,7 @@ export function TakeoverSwitch({ compact }: { compact?: boolean }) {
           {!compact && (starting ? s.gateway.step : "切换中…")}
         </span>
       ) : (
-        <span className={cn(on ? "text-fg" : "text-fg-2")}>{labelText}</span>
+        <span className={cn("whitespace-nowrap", on ? "text-fg" : "text-fg-2")}>系统代理</span>
       )}
       <Tip
         content={
@@ -54,13 +53,13 @@ function summarizeGlobalStatus(s: Store): Status {
     return { tone: "err", label: "服务离线", detail: "后台服务未连接" };
   }
   if (g.tone === "err" || g.label === "无响应") {
-    return { tone: "err", label: "Gateway 无响应", detail: g.detail };
+    return { tone: "err", label: "服务无响应", detail: g.detail };
   }
   if (p.tone === "warn" && s.proxy.status === "conflict") {
     return { tone: "warn", label: "代理冲突", detail: p.detail };
   }
   if (p.tone === "warn" && s.proxy.status === "temp-restored") {
-    return { tone: "warn", label: "代理已临时恢复", detail: p.detail };
+    return { tone: "warn", label: "代理已恢复", detail: p.detail };
   }
   if (n.tone === "err") {
     return { tone: "err", label: "网络中断", detail: n.detail };
@@ -75,12 +74,12 @@ function summarizeGlobalStatus(s: Store): Status {
     return { tone: "neutral", label: "已停止", detail: g.detail };
   }
   if (s.proxy.status === "active") {
-    return { tone: "ok", label: "运行中 · 已接管", detail: p.detail };
+    return { tone: "ok", label: "已接管", detail: p.detail };
   }
-  return { tone: "ok", label: "运行中 · 未接管", detail: n.detail };
+  return { tone: "ok", label: "运行中", detail: n.detail };
 }
 
-export function StatusPills({ compact }: { compact: boolean }) {
+export function StatusPills({ compact: _compact }: { compact?: boolean }) {
   const s = useQio();
   const g = gatewayStatus(s);
   const p = proxyStatus(s);
@@ -106,13 +105,7 @@ export function StatusPills({ compact }: { compact: boolean }) {
                   : "text-fg-2",
             )}
           >
-            {compact
-              ? summary.tone === "ok"
-                ? s.proxy.status === "active"
-                  ? "已接管"
-                  : "运行中"
-                : summary.label
-              : summary.label}
+            {summary.label}
           </span>
         </button>
       }

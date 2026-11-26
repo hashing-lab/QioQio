@@ -336,7 +336,7 @@ function HeadersTab({ detail, redact }: { detail: RequestDetail | null; redact: 
   if (!dev) {
     return (
       <Note>
-        未记录协议头详情（需在「偏好设置」中开启开发模式并重启 daemon，或该连接为未解密透传）。
+        未记录协议头详情（需在「设置」中开启开发模式并重启后台服务，或为透传连接）。
       </Note>
     );
   }

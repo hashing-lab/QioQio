@@ -126,39 +126,41 @@ export function SkillsView() {
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <SearchInput
-          value={query}
-          onChange={setQuery}
-          placeholder="搜索 Skill"
-          className="w-[220px]"
-        />
-        <Select
-          ariaLabel="按来源筛选 Skills"
-          value={sourceFilter}
-          onChange={setSourceFilter}
-          options={[
-            { value: "all", label: "全部来源" },
-            ...snap.sources.map((src) => ({
-              value: src.id,
-              label: src.label,
-            })),
-          ]}
-          className="w-[140px]"
-        />
-        <Select
-          ariaLabel="按状态筛选 Skills"
-          value={statusFilter}
-          onChange={(v) => setStatusFilter(v as typeof statusFilter)}
-          options={[
-            { value: "all", label: "全部状态" },
-            { value: "enabled", label: "已启用" },
-            { value: "disabled", label: "已禁用" },
-            { value: "conflict", label: "版本冲突" },
-          ]}
-          className="w-[125px]"
-        />
-        <div className="ml-auto flex items-center gap-2">
+      <div className="flex items-start justify-between gap-2.5">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <SearchInput
+            value={query}
+            onChange={setQuery}
+            placeholder="搜索 Skill"
+            className="min-w-[140px] max-w-[220px] flex-1"
+          />
+          <Select
+            ariaLabel="按来源筛选 Skills"
+            value={sourceFilter}
+            onChange={setSourceFilter}
+            options={[
+              { value: "all", label: "全部来源" },
+              ...snap.sources.map((src) => ({
+                value: src.id,
+                label: src.label,
+              })),
+            ]}
+            className="w-[130px]"
+          />
+          <Select
+            ariaLabel="按状态筛选 Skills"
+            value={statusFilter}
+            onChange={(v) => setStatusFilter(v as typeof statusFilter)}
+            options={[
+              { value: "all", label: "全部状态" },
+              { value: "enabled", label: "已启用" },
+              { value: "disabled", label: "已禁用" },
+              { value: "conflict", label: "版本冲突" },
+            ]}
+            className="w-[115px]"
+          />
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
           <Button
             size="sm"
             disabled={s.capabilityUpdatesChecking}
@@ -231,12 +233,12 @@ export function SkillsView() {
                 <div
                   key={skill.id}
                   onClick={() => setInspectSkill(skill)}
-                  className="flex cursor-default flex-wrap items-center justify-between gap-3 px-4 py-3 text-[12px] hover:bg-hover"
+                  className="flex cursor-default items-center justify-between gap-3 px-4 py-3 text-[12px] hover:bg-hover"
                 >
-                  <div className="min-w-[240px] flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[13px] font-medium text-fg">{skill.name}</span>
-                      <span className="text-[11.5px] text-fg-3">{skill.sourceLabel}</span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate text-[13px] font-medium text-fg">{skill.name}</span>
+                      <span className="shrink-0 text-[11.5px] text-fg-3">{skill.sourceLabel}</span>
                       {skill.readOnly && (
                         <span
                           className="inline-flex items-center gap-0.5 text-[11px] text-fg-3"

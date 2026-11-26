@@ -54,6 +54,7 @@ import { ago } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/button";
 import { Chip, Input, Segmented, Select, Spinner, Switch, Tip } from "@/components/ui/controls";
+import { DataTable, type DataTableColumn } from "@/components/ui/DataTable";
 import { DropdownMenu } from "@/components/ui/menu";
 import { Drawer, DialogClose, DialogTitle, Sheet } from "@/components/ui/dialog";
 import { EmptyState, DisclosureSection, SearchInput, SectionCard } from "@/components/ui/Primitives";
@@ -122,6 +123,198 @@ export function Routing() {
     hits24h: 0,
   });
 
+  const ruleColumns = React.useMemo<DataTableColumn<Rule>[]>(
+    () => [
+      {
+        id: "priority",
+        label: "优先级",
+        hideable: false,
+        resizable: false,
+        fixedPx: 64,
+        renderCell: (r, i) => (
+          <span className="flex items-center gap-0.5 text-fg-3">
+            <GripVertical
+              className={cn(
+                "size-3.5 opacity-50",
+                isFiltered ? "cursor-not-allowed opacity-25" : "cursor-grab group-hover:opacity-100",
+              )}
+              aria-hidden
+            />
+            <span className="w-4 font-mono text-[11px] tabular">{i + 1}</span>
+            <span
+              className="flex flex-col opacity-0 group-hover:opacity-100 focus-within:opacity-100"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                aria-label="上移"
+                disabled={isFiltered || i === 0}
+                onClick={() => s.moveRule(r.id, -1)}
+                className="disabled:opacity-30"
+              >
+                <ArrowUp className="size-3" />
+              </button>
+              <button
+                aria-label="下移"
+                disabled={isFiltered || i === filteredRules.length - 1}
+                onClick={() => s.moveRule(r.id, 1)}
+                className="disabled:opacity-30"
+              >
+                <ArrowDown className="size-3" />
+              </button>
+            </span>
+          </span>
+        ),
+      },
+      {
+        id: "name",
+        label: "名称",
+        hideable: false,
+        defaultWeight: 28,
+        minPx: 100,
+        renderCell: (r) => {
+          const agent = r.match.app
+            ? r.match.app === UNKNOWN_ID
+              ? UNKNOWN_AGENT
+              : s.agents.find((a) => a.id === r.match.app)
+            : undefined;
+          return (
+            <button
+              type="button"
+              onClick={() => setEditing(r)}
+              className="flex w-full min-w-0 items-center gap-2 text-left"
+            >
+              {r.origin === "agent" && agent && (
+                <AgentIcon agent={agent} size={18} className="shrink-0 text-fg-2" />
+              )}
+              <span className="min-w-0 flex-1">
+                <span className="block truncate font-medium">{r.name}</span>
+                {r.origin === "agent" && (
+                  <span className="block text-[10.5px] text-accent-fg">Agent 策略</span>
+                )}
+              </span>
+            </button>
+          );
+        },
+      },
+      {
+        id: "match",
+        label: "匹配条件",
+        defaultWeight: 34,
+        minPx: 110,
+        renderCell: (r) => (
+          <span className="flex min-w-0 flex-wrap gap-1">
+            {describeMatch(r.match, s.agents).map((m) => (
+              <Chip key={m.k} mono={m.k !== "应用"}>
+                <span className="font-sans text-fg-3">{m.k}</span> {m.v}
+              </Chip>
+            ))}
+          </span>
+        ),
+      },
+      {
+        id: "action",
+        label: "动作",
+        defaultWeight: 28,
+        minPx: 96,
+        renderCell: (r) => (
+          <span className="block truncate">
+            <ActionTag action={r.action} />
+          </span>
+        ),
+      },
+      {
+        id: "origin",
+        label: "来源",
+        defaultVisible: false,
+        defaultWeight: 16,
+        minPx: 64,
+        renderCell: (r) => (
+          <span className="text-[11.5px] text-fg-3">
+            {r.origin === "agent" ? "Agent" : "自定义"}
+          </span>
+        ),
+      },
+      {
+        id: "hits24h",
+        label: "24h 命中",
+        defaultVisible: false,
+        defaultWeight: 16,
+        minPx: 64,
+        align: "right",
+        cellClassName: "font-mono text-[11px] text-fg-3 tabular",
+        renderCell: (r) => r.hits24h,
+      },
+      {
+        id: "enabled",
+        label: "启用",
+        resizable: false,
+        fixedPx: 56,
+        align: "right",
+        renderCell: (r) => (
+          <div className="inline-flex justify-end" onClick={(e) => e.stopPropagation()}>
+            <Switch
+              size="sm"
+              checked={r.enabled}
+              onChange={(v) => s.updateRule(r.id, { enabled: v })}
+              label={`启用 ${r.name}`}
+            />
+          </div>
+        ),
+      },
+      {
+        id: "actions",
+        label: "操作",
+        hideable: false,
+        resizable: false,
+        fixedPx: 40,
+        align: "right",
+        renderHeader: () => null,
+        renderCell: (r, i) => (
+          <div className="inline-flex justify-end" onClick={(e) => e.stopPropagation()}>
+            <DropdownMenu
+              align="end"
+              entries={[
+                { type: "item", label: "编辑…", onSelect: () => setEditing(r) },
+                {
+                  type: "item",
+                  label: "上移",
+                  onSelect: () => s.moveRule(r.id, -1),
+                  disabled: isFiltered || i === 0,
+                },
+                {
+                  type: "item",
+                  label: "下移",
+                  onSelect: () => s.moveRule(r.id, 1),
+                  disabled: isFiltered || i === filteredRules.length - 1,
+                },
+                { type: "separator" },
+                {
+                  type: "item",
+                  label: r.origin === "agent" ? "删除（Agent 改为继承默认）" : "删除规则",
+                  danger: true,
+                  onSelect: () => {
+                    if (window.confirm(`确认删除规则「${r.name}」？`)) {
+                      s.deleteRule(r.id);
+                    }
+                  },
+                },
+              ]}
+              trigger={
+                <button
+                  aria-label="规则操作"
+                  className="flex size-6 items-center justify-center rounded-[6px] text-fg-3 hover:bg-hover hover:text-fg"
+                >
+                  <MoreHorizontal className="size-4" />
+                </button>
+              }
+            />
+          </div>
+        ),
+      },
+    ],
+    [isFiltered, filteredRules.length, s],
+  );
+
   return (
     <div className="flex h-full flex-col">
       <div className="flex flex-wrap items-center gap-3 border-b border-line px-5 py-3">
@@ -170,13 +363,13 @@ export function Routing() {
                 <DefaultRow rule={def} focused={s.focusRuleId === def.id} />
               </SectionCard>
 
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-start justify-between gap-2.5">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                   <SearchInput
                     value={ruleSearch}
                     onChange={setRuleSearch}
                     placeholder="搜索规则、Agent、模型或域名"
-                    className="w-[220px]"
+                    className="min-w-[150px] max-w-[220px] flex-1"
                   />
                   <Select
                     ariaLabel="按动作筛选规则"
@@ -189,10 +382,10 @@ export function Routing() {
                       { value: "passthrough", label: "透传" },
                       { value: "bypass", label: "绕过网关" },
                     ]}
-                    className="w-[140px]"
+                    className="w-[135px]"
                   />
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex shrink-0 items-center gap-2">
                   <Button
                     size="sm"
                     onClick={() => {
@@ -213,11 +406,6 @@ export function Routing() {
                   compact
                   icon={<RouteIcon className="size-5" />}
                   title={isFiltered ? "没有匹配的规则" : "暂无自定义规则"}
-                  description={
-                    isFiltered
-                      ? undefined
-                      : "未命中自定义规则的请求将使用上方的默认回退策略。"
-                  }
                   action={
                     isFiltered ? (
                       <Button
@@ -234,59 +422,60 @@ export function Routing() {
                 />
               ) : (
                 <SectionCard>
-                  <div className="overflow-x-auto">
-                    <div className="min-w-[720px]">
-                      <div className="grid h-8 grid-cols-[52px_minmax(150px,1.2fr)_minmax(160px,1.4fr)_minmax(150px,1.1fr)_44px_32px] items-center gap-3 border-b border-line bg-black/[0.02] px-3 text-[11px] font-medium text-fg-3 dark:bg-white/[0.02]">
-                        <span>优先级</span>
-                        <span>名称</span>
-                        <span>匹配条件</span>
-                        <span>动作</span>
-                        <span>启用</span>
-                        <span />
-                      </div>
-                      {filteredRules.map((r, i) => (
-                        <RuleRow
-                          key={r.id}
-                          rule={r}
-                          index={i}
-                          last={i === filteredRules.length - 1}
-                          reorderDisabled={isFiltered}
-                          focused={s.focusRuleId === r.id}
-                          dragging={dragId === r.id}
-                          dropTarget={overIdx === i && dragId !== r.id}
-                          onEdit={() => setEditing(r)}
-                          onDragStart={() => {
-                            if (!isFiltered) setDragId(r.id);
-                          }}
-                          onDragOver={() => {
-                            if (!isFiltered) setOverIdx(i);
-                          }}
-                          onDrop={() => {
-                            if (dragId && !isFiltered)
-                              s.reorderRule(
-                                dragId,
-                                s.rules.findIndex((x) => x.id === r.id),
-                              );
-                            setDragId(null);
-                            setOverIdx(null);
-                          }}
-                          onDragEnd={() => {
-                            setDragId(null);
-                            setOverIdx(null);
-                          }}
-                        />
-                      ))}
-                    </div>
-                  </div>
+                  <DataTable
+                    tableId="routing-rules"
+                    columns={ruleColumns}
+                    rows={filteredRules}
+                    rowKey={(r) => r.id}
+                    headerRowClassName="bg-black/[0.02] dark:bg-white/[0.02]"
+                    rowClassName={(r, i) =>
+                      cn(
+                        "group min-h-[44px]",
+                        !r.enabled && "text-fg-3",
+                        s.focusRuleId === r.id && "bg-accent-soft",
+                        dragId === r.id && "opacity-40",
+                        overIdx === i &&
+                          dragId !== r.id &&
+                          "shadow-[inset_0_2px_0_var(--qq-accent)]",
+                      )
+                    }
+                    rowProps={(r, i) =>
+                      ({
+                        "data-rule": r.id,
+                        draggable: !isFiltered,
+                        onDragStart: (e: React.DragEvent<HTMLTableRowElement>) => {
+                          if (isFiltered) return;
+                          e.dataTransfer.effectAllowed = "move";
+                          setDragId(r.id);
+                        },
+                        onDragOver: (e: React.DragEvent<HTMLTableRowElement>) => {
+                          if (isFiltered) return;
+                          e.preventDefault();
+                          setOverIdx(i);
+                        },
+                        onDrop: () => {
+                          if (dragId && !isFiltered) {
+                            s.reorderRule(
+                              dragId,
+                              s.rules.findIndex((x) => x.id === r.id),
+                            );
+                          }
+                          setDragId(null);
+                          setOverIdx(null);
+                        },
+                        onDragEnd: () => {
+                          setDragId(null);
+                          setOverIdx(null);
+                        },
+                        onDoubleClick: () => setEditing(r),
+                      }) as React.HTMLAttributes<HTMLTableRowElement>
+                    }
+                  />
                 </SectionCard>
               )}
 
-              {rules.length > 0 && (
-                <p className="text-[11.5px] text-fg-3">
-                  {isFiltered
-                    ? "清除筛选后可拖拽或调整规则顺序。"
-                    : "按从上到下顺序匹配，双击行可编辑详情。"}
-                </p>
+              {rules.length > 0 && isFiltered && (
+                <p className="text-[11.5px] text-fg-3">筛选状态下已暂停拖拽排序</p>
               )}
             </>
           )}
@@ -304,157 +493,6 @@ export function Routing() {
           setTab("advanced");
           s.setRoutingAdvancedTab("test");
         }}
-      />
-    </div>
-  );
-}
-
-function RuleRow({
-  rule,
-  index,
-  last,
-  reorderDisabled,
-  focused,
-  dragging,
-  dropTarget,
-  onEdit,
-  onDragStart,
-  onDragOver,
-  onDrop,
-  onDragEnd,
-}: {
-  rule: Rule;
-  index: number;
-  last: boolean;
-  reorderDisabled: boolean;
-  focused: boolean;
-  dragging: boolean;
-  dropTarget: boolean;
-  onEdit: () => void;
-  onDragStart: () => void;
-  onDragOver: () => void;
-  onDrop: () => void;
-  onDragEnd: () => void;
-}) {
-  const s = useQio();
-  const agent = rule.match.app
-    ? rule.match.app === UNKNOWN_ID
-      ? UNKNOWN_AGENT
-      : s.agents.find((a) => a.id === rule.match.app)
-    : undefined;
-  return (
-    <div
-      data-rule={rule.id}
-      draggable={!reorderDisabled}
-      onDragStart={(e) => {
-        if (reorderDisabled) return;
-        e.dataTransfer.effectAllowed = "move";
-        onDragStart();
-      }}
-      onDragOver={(e) => {
-        if (reorderDisabled) return;
-        e.preventDefault();
-        onDragOver();
-      }}
-      onDrop={() => {
-        if (!reorderDisabled) onDrop();
-      }}
-      onDragEnd={onDragEnd}
-      onDoubleClick={onEdit}
-      className={cn(
-        "group grid min-h-[44px] grid-cols-[52px_minmax(150px,1.2fr)_minmax(160px,1.4fr)_minmax(150px,1.1fr)_44px_32px] items-center gap-3 border-b border-line px-3 py-1.5 text-[12.5px] transition-colors last:border-b-0 hover:bg-hover",
-        !rule.enabled && "text-fg-3",
-        focused && "bg-accent-soft",
-        dragging && "opacity-40",
-        dropTarget && "shadow-[inset_0_2px_0_var(--qq-accent)]",
-      )}
-    >
-      <span className="flex items-center gap-0.5 text-fg-3">
-        <GripVertical
-          className={cn(
-            "size-3.5 opacity-50",
-            reorderDisabled ? "cursor-not-allowed opacity-25" : "cursor-grab group-hover:opacity-100",
-          )}
-          aria-hidden
-        />
-        <span className="w-4 font-mono text-[11px] tabular">{index + 1}</span>
-        <span className="flex flex-col opacity-0 group-hover:opacity-100 focus-within:opacity-100">
-          <button
-            aria-label="上移"
-            disabled={reorderDisabled || index === 0}
-            onClick={() => s.moveRule(rule.id, -1)}
-            className="disabled:opacity-30"
-          >
-            <ArrowUp className="size-3" />
-          </button>
-          <button
-            aria-label="下移"
-            disabled={reorderDisabled || last}
-            onClick={() => s.moveRule(rule.id, 1)}
-            className="disabled:opacity-30"
-          >
-            <ArrowDown className="size-3" />
-          </button>
-        </span>
-      </span>
-      <button onClick={onEdit} className="flex min-w-0 items-center gap-2 text-left">
-        {rule.origin === "agent" && agent && (
-          <AgentIcon agent={agent} size={18} className="text-fg-2" />
-        )}
-        <span className="min-w-0">
-          <span className="block truncate font-medium">{rule.name}</span>
-          {rule.origin === "agent" && (
-            <span className="block text-[10.5px] text-accent-fg">Agent 策略</span>
-          )}
-        </span>
-      </button>
-      <span className="flex min-w-0 flex-wrap gap-1">
-        {describeMatch(rule.match, s.agents).map((m) => (
-          <Chip key={m.k} mono={m.k !== "应用"}>
-            <span className="font-sans text-fg-3">{m.k}</span> {m.v}
-          </Chip>
-        ))}
-      </span>
-      <span className="truncate">
-        <ActionTag action={rule.action} />
-      </span>
-      <Switch
-        size="sm"
-        checked={rule.enabled}
-        onChange={(v) => s.updateRule(rule.id, { enabled: v })}
-        label={`启用 ${rule.name}`}
-      />
-      <DropdownMenu
-        align="end"
-        entries={[
-          { type: "item", label: "编辑…", onSelect: onEdit },
-          {
-            type: "item",
-            label: "上移",
-            onSelect: () => s.moveRule(rule.id, -1),
-            disabled: reorderDisabled || index === 0,
-          },
-          { type: "item", label: "下移", onSelect: () => s.moveRule(rule.id, 1), disabled: reorderDisabled || last },
-          { type: "separator" },
-          {
-            type: "item",
-            label: rule.origin === "agent" ? "删除（Agent 改为继承默认）" : "删除规则",
-            danger: true,
-            onSelect: () => {
-              if (window.confirm(`确认删除规则「${rule.name}」？`)) {
-                s.deleteRule(rule.id);
-              }
-            },
-          },
-        ]}
-        trigger={
-          <button
-            aria-label="规则操作"
-            className="flex size-6 items-center justify-center rounded-[6px] text-fg-3 hover:bg-hover hover:text-fg"
-          >
-            <MoreHorizontal className="size-4" />
-          </button>
-        }
       />
     </div>
   );

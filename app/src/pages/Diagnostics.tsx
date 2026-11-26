@@ -232,7 +232,7 @@ function NetworkAccessTab() {
             <div className="flex items-center justify-between gap-3 px-4 py-3">
               <div>
                 <div className="text-[12.5px] font-medium">控制台端口池</div>
-                <div className="text-[11px] text-fg-3">启动临时会话时的端口范围</div>
+                <div className="text-[11px] text-fg-3">临时会话端口范围</div>
               </div>
               <LaunchPoolInput
                 value={st.ports.launchPool}
@@ -303,21 +303,21 @@ function NetworkRulesTab() {
         <HostListSection
           list="endpoints"
           title="LLM Endpoint 注册表"
-          desc="已登记的域名将启用模型识别与路由；其余 HTTPS 流量直接透传。"
+          desc="仅解析已登记域名，其余直接透传"
           placeholder="例如 api.mistral.ai"
           withProtocol
         />
         <HostListSection
           list="bypass"
           title="Bypass 绕过规则"
-          desc="匹配以下域名或网段的连接将直接绕过代理。"
+          desc="匹配域名或网段直接绕过代理"
           placeholder="例如 *.example.com 或 10.0.0.0/8"
         />
       </div>
 
       <SectionCard
         title="自定义协议（JSON）"
-        subtitle="为网页版 AI 或自定义 API 路径配置解析与文件传输规则。"
+        subtitle="配置自定义站点或 API 解析规则"
         action={
           <div className="flex flex-wrap items-center gap-2">
             {s.customProtocolTemplate && (
@@ -1443,49 +1443,55 @@ function ProxyDiff({
     bypass: "例外",
   };
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full min-w-[460px] text-[12px]">
-        <thead>
-          <tr className="text-left text-[11px] text-fg-3">
-            <th className="py-1 pr-3 font-medium">网络服务</th>
-            <th className="py-1 pr-3 font-medium">项</th>
-            <th className="py-1 pr-3 font-medium">当前</th>
-            <th className="py-1 font-medium">{afterLabel}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {current.map((c) => {
-            const bRow = backup.find((x) => x.name === c.name);
-            return fields.map((f, j) => {
-              const b = bRow?.[f] ?? "—";
-              const diff = c[f] !== b;
-              return (
-                <tr key={c.name + f} className={cn(j === 0 && "border-t border-line")}>
-                  <td className="py-1 pr-3 font-medium">{j === 0 ? c.name : ""}</td>
-                  <td className="py-1 pr-3 text-fg-3">{label[f]}</td>
-                  <td
-                    className={cn(
-                      "max-w-[200px] truncate py-1 pr-3 font-mono text-[11.5px]",
-                      diff ? "text-warn" : "text-fg-2",
-                    )}
-                  >
-                    {c[f]}
-                  </td>
-                  <td
-                    className={cn(
-                      "max-w-[200px] truncate py-1 font-mono text-[11.5px]",
-                      diff ? "text-ok" : "text-fg-3",
-                    )}
-                  >
-                    {b}
-                  </td>
-                </tr>
-              );
-            });
-          })}
-        </tbody>
-      </table>
-    </div>
+    <table className="w-full table-fixed border-collapse text-[12px]">
+      <colgroup>
+        <col style={{ width: "22%" }} />
+        <col style={{ width: "14%" }} />
+        <col style={{ width: "32%" }} />
+        <col style={{ width: "32%" }} />
+      </colgroup>
+      <thead>
+        <tr className="text-left text-[11px] text-fg-3">
+          <th className="py-1 pr-3 font-medium">网络服务</th>
+          <th className="py-1 pr-3 font-medium">项</th>
+          <th className="py-1 pr-3 font-medium">当前</th>
+          <th className="py-1 font-medium">{afterLabel}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {current.map((c) => {
+          const bRow = backup.find((x) => x.name === c.name);
+          return fields.map((f, j) => {
+            const b = bRow?.[f] ?? "—";
+            const diff = c[f] !== b;
+            return (
+              <tr key={c.name + f} className={cn(j === 0 && "border-t border-line")}>
+                <td className="truncate py-1 pr-3 font-medium">{j === 0 ? c.name : ""}</td>
+                <td className="truncate py-1 pr-3 text-fg-3">{label[f]}</td>
+                <td
+                  title={c[f]}
+                  className={cn(
+                    "truncate py-1 pr-3 font-mono text-[11.5px]",
+                    diff ? "text-warn" : "text-fg-2",
+                  )}
+                >
+                  {c[f]}
+                </td>
+                <td
+                  title={b}
+                  className={cn(
+                    "truncate py-1 font-mono text-[11.5px]",
+                    diff ? "text-ok" : "text-fg-3",
+                  )}
+                >
+                  {b}
+                </td>
+              </tr>
+            );
+          });
+        })}
+      </tbody>
+    </table>
   );
 }
 

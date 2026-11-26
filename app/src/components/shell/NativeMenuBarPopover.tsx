@@ -572,7 +572,7 @@ export function NativeMenuBarApp() {
             >
               <span className="flex items-center gap-2">
                 <Settings className="size-3.5 text-zinc-500 dark:text-zinc-400" />
-                <span>偏好设置...</span>
+                <span>设置...</span>
               </span>
               <span className="font-mono text-[10.5px] text-zinc-400 dark:text-zinc-500">⌘,</span>
             </button>

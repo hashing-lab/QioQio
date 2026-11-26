@@ -69,9 +69,9 @@ export function StatPill({
           ? "text-err"
           : "text-fg";
   return (
-    <div className="rounded-xl border border-line bg-raised px-3.5 py-2.5">
-      <div className="text-[11px] font-medium text-fg-3">{label}</div>
-      <div className={cn("mt-1 text-[18px] font-semibold tracking-tight tabular", valCls)}>
+    <div className="min-w-0 rounded-xl border border-line bg-raised px-3.5 py-2.5">
+      <div className="truncate text-[11px] font-medium text-fg-3">{label}</div>
+      <div className={cn("mt-1 truncate text-[18px] font-semibold tracking-tight tabular", valCls)}>
         {value}
       </div>
       {hint && <div className="mt-0.5 truncate text-[11px] text-fg-3">{hint}</div>}

@@ -60,7 +60,7 @@ export function Toolbar({
         <Tip
           content={
             <span>
-              偏好设置 <Kbd>⌘,</Kbd>
+              设置 <Kbd>⌘,</Kbd>
             </span>
           }
           side="bottom"
@@ -75,7 +75,7 @@ export function Toolbar({
                 : undefined
             }
             onClick={() => s.setPage("settings")}
-            aria-label="偏好设置"
+            aria-label="设置"
           >
             <Settings className="size-3.5" />
           </Button>
