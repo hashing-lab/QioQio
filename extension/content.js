@@ -6,7 +6,7 @@
  * - Shadow DOM 隔离的轻量 HUD，不干扰原站排版。
  */
 (() => {
-  const CONTENT_INSTANCE_ID = "qioqio-content-v2";
+  const CONTENT_INSTANCE_ID = "qioqio-content-v3";
   if (window.__QIOQIO_CONTENT_ID__ === CONTENT_INSTANCE_ID) {
     window.dispatchEvent(new CustomEvent("qioqio-refresh-context"));
     return;
@@ -687,14 +687,14 @@
       }
       .wrap { display:flex; flex-direction:column; align-items:flex-end; gap:8px; color:var(--fg); font-size:12px; }
       .panel {
-        width: 310px;
+        width: 316px;
         max-height: 70vh;
         overflow-y: auto;
         background: var(--bg);
         border: 1px solid var(--line);
-        border-radius: 12px;
-        box-shadow: 0 10px 30px rgba(0,0,0,0.16);
-        padding: 10px 12px;
+        border-radius: 16px;
+        box-shadow: 0 12px 32px rgba(0,0,0,0.18);
+        padding: 12px;
         display: flex;
         flex-direction: column;
         gap: 8px;
@@ -703,7 +703,7 @@
         display: inline-flex;
         align-items: center;
         gap: 6px;
-        padding: 6px 11px;
+        padding: 5px 11px 5px 7px;
         border-radius: 999px;
         border: 1px solid var(--line);
         background: var(--bg);
@@ -711,7 +711,18 @@
         font-size: 11.5px;
         font-weight: 500;
         cursor: pointer;
-        box-shadow: 0 4px 14px rgba(0,0,0,0.12);
+        box-shadow: 0 6px 18px rgba(0,0,0,0.14);
+        transition: transform 0.14s ease, box-shadow 0.14s ease;
+      }
+      .pill-btn:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 8px 22px rgba(0,0,0,0.18);
+      }
+      .pill-icon {
+        width: 18px;
+        height: 18px;
+        object-fit: contain;
+        flex-shrink: 0;
       }
       .dot { width:7px; height:7px; border-radius:999px; background:var(--fg2); }
       .dot.ok { background:var(--ok); }
@@ -953,6 +964,14 @@
 
     const pill = document.createElement("button");
     pill.className = "pill-btn";
+    const iconUrl = chrome.runtime?.getURL ? chrome.runtime.getURL("icons/icon-48.png") : "";
+    if (iconUrl) {
+      const img = document.createElement("img");
+      img.src = iconUrl;
+      img.alt = "QioQio";
+      img.className = "pill-icon";
+      pill.appendChild(img);
+    }
     const dot = document.createElement("span");
     const total = pageContext.selectedToolsCount + pageContext.selectedSkillsCount;
     dot.className = `dot ${
@@ -964,12 +983,12 @@
     }`;
     const txt = document.createElement("span");
     txt.textContent = !pageContext.connected
-      ? "QioQio · 未连接"
+      ? "未连接"
       : approvals.length > 0
-        ? `QioQio · 待审批 (${approvals.length})`
+        ? `待审批 (${approvals.length})`
         : hudState.status === "running"
-          ? `QioQio · 执行中…`
-          : `QioQio · 已就绪 (${total})`;
+          ? "执行中…"
+          : `已就绪 (${total})`;
     pill.append(dot, txt);
     pill.addEventListener("click", () => {
       hudState.expanded = !hudState.expanded;

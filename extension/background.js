@@ -6,13 +6,17 @@ import {
   loadConfig,
   loadPrefs,
   loadSelection,
+  pollExtensionPair,
+  saveConfig,
   savePrefs,
   saveSelectionData,
+  startExtensionPair,
 } from "./lib/api.js";
 import {
   buildCapabilityPreamble,
   detectSiteFromUrl,
   formatToolResultsBatch,
+  normalizeExtensionLoginUri,
   selectDefaultSkillIds,
   selectDefaultToolIds,
 } from "./lib/protocol.js";
@@ -21,23 +25,180 @@ const SNAPSHOT_TTL_MS = 10_000;
 let snapshotCache = { at: 0, token: "", port: 0, snapshot: null };
 const inFlightTurns = new Set();
 
-function enableActionOpenSidePanel() {
-  if (chrome.sidePanel?.setPanelBehavior) {
-    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+// Background pairing state survives popup auto-close when QioQio Desktop takes focus
+let activePairing = null; // { pairId, pollSecret, loginUri, expiresAt, helperTabId, timerId, status, error }
+
+function updateActionBadge(pendingCount = 0, isRunning = false) {
+  if (!chrome.action?.setBadgeText) return;
+  if (pendingCount > 0) {
+    chrome.action.setBadgeText({ text: String(pendingCount) }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: "#b4690e" }).catch(() => {});
+  } else if (isRunning) {
+    chrome.action.setBadgeText({ text: "…" }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: "#3a73a8" }).catch(() => {});
+  } else {
+    chrome.action.setBadgeText({ text: "" }).catch(() => {});
   }
 }
 
+function sanitizedPairingState(override = {}) {
+  if (!activePairing && !override.status) {
+    return { active: false, status: "idle", error: "" };
+  }
+  return {
+    active: Boolean(activePairing),
+    pairId: activePairing?.pairId || "",
+    loginUri: activePairing?.loginUri || "",
+    expiresAt: activePairing?.expiresAt || 0,
+    status: override.status || activePairing?.status || "waiting",
+    error: override.error || activePairing?.error || "",
+  };
+}
+
+function broadcastPairingState(override = {}) {
+  chrome.runtime
+    .sendMessage({
+      type: "QIOQIO_PAIRING_STATE",
+      pairing: sanitizedPairingState(override),
+    })
+    .catch(() => {});
+}
+
+function stopBackgroundPairing({ closeHelperTab = false, finalStatus = "idle", error = "" } = {}) {
+  const cur = activePairing;
+  if (cur?.timerId) {
+    clearTimeout(cur.timerId);
+  }
+  if (closeHelperTab && cur?.helperTabId && chrome.tabs?.remove) {
+    chrome.tabs.remove(cur.helperTabId).catch(() => {});
+  }
+  activePairing = null;
+  broadcastPairingState({ status: finalStatus, error });
+}
+
+async function openHelperTabForUri(loginUri) {
+  const normalized = normalizeExtensionLoginUri(loginUri);
+  if (!normalized) {
+    throw new Error("无效的桌面端登录链接");
+  }
+  if (!chrome.tabs?.create) return null;
+  const tab = await chrome.tabs.create({ url: normalized, active: true });
+  const helperTabId = tab?.id ?? null;
+  if (helperTabId && chrome.tabs?.remove) {
+    setTimeout(() => {
+      chrome.tabs.get(helperTabId, (t) => {
+        if (chrome.runtime.lastError || !t) return;
+        if (!t.url || t.url === "about:blank" || t.url.startsWith("qioqio://")) {
+          chrome.tabs.remove(helperTabId).catch(() => {});
+        }
+      });
+    }, 2500);
+  }
+  return helperTabId;
+}
+
+function scheduleBackgroundPairingPoll() {
+  if (!activePairing) return;
+  const cur = activePairing;
+  cur.timerId = setTimeout(async () => {
+    if (!activePairing || activePairing.pairId !== cur.pairId) return;
+    if (Date.now() >= cur.expiresAt) {
+      stopBackgroundPairing({
+        closeHelperTab: true,
+        finalStatus: "expired",
+        error: "登录授权已超时，请重新点击「一键从桌面端登录」",
+      });
+      return;
+    }
+
+    try {
+      const cfg = await loadConfig();
+      const res = await pollExtensionPair(cfg, {
+        pairId: cur.pairId,
+        pollSecret: cur.pollSecret,
+      });
+      if (!activePairing || activePairing.pairId !== cur.pairId) return;
+
+      if (res?.status === "approved" && res?.token) {
+        const saved = await saveConfig({
+          controlPort: res.controlPort || cfg.controlPort,
+          token: res.token,
+        });
+        snapshotCache.at = 0;
+        stopBackgroundPairing({ closeHelperTab: true, finalStatus: "approved" });
+        await pushContextToSupportedTabs();
+        chrome.runtime.sendMessage({ type: "QIOQIO_CONFIG_UPDATED", config: saved }).catch(() => {});
+        return;
+      }
+
+      if (res?.status === "rejected") {
+        stopBackgroundPairing({
+          closeHelperTab: true,
+          finalStatus: "rejected",
+          error: "桌面端已拒绝此次登录请求",
+        });
+        return;
+      }
+
+      if (res?.status === "expired") {
+        stopBackgroundPairing({
+          closeHelperTab: true,
+          finalStatus: "expired",
+          error: "登录授权已过期，请重试",
+        });
+        return;
+      }
+
+      scheduleBackgroundPairingPoll();
+    } catch (err) {
+      if (!activePairing || activePairing.pairId !== cur.pairId) return;
+      if (err?.status === 404) {
+        stopBackgroundPairing({
+          closeHelperTab: true,
+          finalStatus: "expired",
+          error: "配对会话已失效，请重新发起登录",
+        });
+        return;
+      }
+      scheduleBackgroundPairingPoll();
+    }
+  }, 1200);
+}
+
+async function startBackgroundPairing(browserHint = "") {
+  stopBackgroundPairing({ closeHelperTab: true });
+  const cfg = await loadConfig();
+  const started = await startExtensionPair(cfg, {
+    extensionName: "QioQio 能力协作助手",
+    browserHint,
+  });
+  const loginUri = normalizeExtensionLoginUri(started.loginUri);
+  if (!loginUri) {
+    throw new Error("服务端返回的登录协议链接无效");
+  }
+  const helperTabId = await openHelperTabForUri(loginUri);
+  activePairing = {
+    pairId: started.pairId,
+    pollSecret: started.pollSecret,
+    loginUri,
+    expiresAt: started.expiresAt,
+    helperTabId,
+    timerId: null,
+    status: "waiting",
+    error: "",
+  };
+  broadcastPairingState();
+  scheduleBackgroundPairingPoll();
+  return sanitizedPairingState();
+}
+
 chrome.runtime.onInstalled.addListener(() => {
-  enableActionOpenSidePanel();
   void pushContextToSupportedTabs();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  enableActionOpenSidePanel();
   void pushContextToSupportedTabs();
 });
-
-enableActionOpenSidePanel();
 
 function broadcastActiveTab(tab) {
   if (!tab?.id) return;
@@ -107,6 +268,7 @@ async function fetchSnapshotCached(cfg, forceRefresh = false) {
 async function buildPageContext(forceRefresh = false, siteLabel = "") {
   const [cfg, prefs, selection] = await Promise.all([loadConfig(), loadPrefs(), loadSelection()]);
   if (!cfg.token) {
+    updateActionBadge(0, false);
     return {
       connected: false,
       loggedIn: false,
@@ -149,6 +311,9 @@ async function buildPageContext(forceRefresh = false, siteLabel = "") {
           })
         : "";
 
+    const pendingApprovals = Array.isArray(approvalsSnap?.pending) ? approvalsSnap.pending : [];
+    updateActionBadge(pendingApprovals.length, inFlightTurns.size > 0);
+
     return {
       connected: true,
       loggedIn: true,
@@ -157,9 +322,10 @@ async function buildPageContext(forceRefresh = false, siteLabel = "") {
       selectedToolsCount: tools.length,
       selectedSkillsCount: skills.length,
       preamble,
-      pendingApprovals: Array.isArray(approvalsSnap?.pending) ? approvalsSnap.pending : [],
+      pendingApprovals,
     };
   } catch (err) {
+    updateActionBadge(0, false);
     return {
       connected: false,
       loggedIn: Boolean(cfg.token),
@@ -243,7 +409,7 @@ async function executeTurnCalls(tabId, msg) {
     await sendToTab(tabId, {
       type: "QIOQIO_HUD_STATE",
       status: "error",
-      message: "请先在 QioQio 扩展侧栏完成一键登录",
+      message: "请点击浏览器工具栏 QioQio 图标完成一键登录",
     });
     return { ok: false, reason: "missing_token" };
   }
@@ -268,6 +434,7 @@ async function executeTurnCalls(tabId, msg) {
   }
 
   inFlightTurns.add(dedupeKey);
+  updateActionBadge(0, true);
   const siteDomain = msg?.siteDomain || undefined;
   const sessionId = `ext:${siteDomain || "web"}:${tabId}`;
   const results = [];
@@ -285,6 +452,7 @@ async function executeTurnCalls(tabId, msg) {
         try {
           const snap = await listApprovals(cfg);
           const pending = Array.isArray(snap?.pending) ? snap.pending : [];
+          updateActionBadge(pending.length, true);
           await sendToTab(tabId, {
             type: "QIOQIO_HUD_STATE",
             status: pending.length > 0 ? "approval" : "running",
@@ -329,6 +497,7 @@ async function executeTurnCalls(tabId, msg) {
 
     const latestApprovals = await listApprovals(cfg).catch(() => ({ pending: [] }));
     const pending = Array.isArray(latestApprovals?.pending) ? latestApprovals.pending : [];
+    updateActionBadge(pending.length, false);
     await sendToTab(tabId, {
       type: "QIOQIO_HUD_STATE",
       status: pending.length > 0 ? "approval" : "idle",
@@ -363,6 +532,38 @@ async function executeTurnCalls(tabId, msg) {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return false;
 
+  if (msg.type === "QIOQIO_PAIRING_START") {
+    void startBackgroundPairing(msg.browserHint || "")
+      .then((pairing) => sendResponse({ ok: true, pairing }))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || "发起授权失败" }));
+    return true;
+  }
+
+  if (msg.type === "QIOQIO_PAIRING_STATUS") {
+    sendResponse(sanitizedPairingState());
+    return false;
+  }
+
+  if (msg.type === "QIOQIO_PAIRING_CANCEL") {
+    stopBackgroundPairing({ closeHelperTab: true, finalStatus: "cancelled" });
+    sendResponse(sanitizedPairingState({ status: "cancelled" }));
+    return false;
+  }
+
+  if (msg.type === "QIOQIO_PAIRING_REOPEN") {
+    if (!activePairing?.loginUri) {
+      sendResponse({ ok: false, error: "当前没有等待中的登录会话" });
+      return false;
+    }
+    void openHelperTabForUri(activePairing.loginUri)
+      .then((helperTabId) => {
+        if (activePairing && helperTabId) activePairing.helperTabId = helperTabId;
+        sendResponse({ ok: true });
+      })
+      .catch((err) => sendResponse({ ok: false, error: err?.message || "唤起失败" }));
+    return true;
+  }
+
   if (msg.type === "QIOQIO_GET_PAGE_CONTEXT") {
     void buildPageContext(Boolean(msg.force), msg.siteLabel || "").then(sendResponse);
     return true;
@@ -389,6 +590,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await decideApproval(cfg, msg.approvalId, msg.decision, msg.reason);
         const snap = await listApprovals(cfg).catch(() => ({ pending: [] }));
         const pending = Array.isArray(snap?.pending) ? snap.pending : [];
+        updateActionBadge(pending.length, inFlightTurns.size > 0);
         if (sender?.tab?.id) {
           await sendToTab(sender.tab.id, {
             type: "QIOQIO_HUD_STATE",

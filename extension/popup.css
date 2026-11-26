@@ -40,7 +40,9 @@ html,
 body {
   margin: 0;
   padding: 0;
-  height: 100%;
+  width: 372px;
+  height: 548px;
+  overflow: hidden;
   background: var(--bg);
   color: var(--fg);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
@@ -51,7 +53,8 @@ body {
 .shell {
   display: flex;
   flex-direction: column;
-  height: 100vh;
+  width: 372px;
+  height: 548px;
 }
 
 .topbar {
@@ -72,9 +75,9 @@ body {
 }
 
 .brand-logo {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
+  width: 30px;
+  height: 30px;
+  object-fit: contain;
   flex-shrink: 0;
 }
 
@@ -513,9 +516,9 @@ body {
 }
 
 .login-logo {
-  width: 52px;
-  height: 52px;
-  border-radius: 12px;
+  width: 60px;
+  height: 60px;
+  object-fit: contain;
 }
 
 .login-title {

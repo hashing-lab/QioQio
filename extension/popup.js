@@ -9,17 +9,14 @@ import {
   loadConfig,
   loadPrefs,
   loadSelection,
-  pollExtensionPair,
   saveConfig,
   savePrefs,
   saveSelectionData,
-  startExtensionPair,
 } from "./lib/api.js";
 import {
   buildCapabilityPreamble,
   detectSiteFromUrl,
   formatToolResultBlock,
-  normalizeExtensionLoginUri,
   normalizeExtensionPrefs,
   parseToolCallsFromText,
   selectDefaultSkillIds,
@@ -41,7 +38,8 @@ const state = {
   pendingApprovals: [],
   history: [],
   activeTab: "capabilities",
-  pairing: null, // { pairId, pollSecret, loginUri, expiresAt, helperTabId, timerId }
+  pairing: null, // { active, pairId, loginUri, expiresAt, status, error }
+  pairingTicker: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -71,10 +69,10 @@ function setLoggedInMode(loggedIn) {
 }
 
 function updatePairingView() {
-  const active = Boolean(state.pairing);
+  const active = Boolean(state.pairing?.active);
   el("login-idle-actions").classList.toggle("hidden", active);
   el("login-waiting").classList.toggle("hidden", !active);
-  if (state.pairing) {
+  if (active && state.pairing?.expiresAt) {
     const secs = Math.max(0, Math.ceil((state.pairing.expiresAt - Date.now()) / 1000));
     el("waiting-countdown").textContent = `等待确认（剩余 ${secs} 秒）`;
   } else {
@@ -82,137 +80,62 @@ function updatePairingView() {
   }
 }
 
-function stopPairing({ closeHelperTab = false } = {}) {
-  const current = state.pairing;
-  if (!current) return;
-  if (current.timerId) {
-    clearTimeout(current.timerId);
+function stopPairingUiTicker() {
+  if (state.pairingTicker) {
+    clearInterval(state.pairingTicker);
+    state.pairingTicker = null;
   }
-  if (closeHelperTab && current.helperTabId && chrome.tabs?.remove) {
-    chrome.tabs.remove(current.helperTabId).catch(() => {});
-  }
-  state.pairing = null;
-  updatePairingView();
 }
 
-async function launchPrivateUri(loginUri) {
-  const normalized = normalizeExtensionLoginUri(loginUri);
-  if (!normalized) {
-    throw new Error("无效的桌面端登录链接");
+function applyBackgroundPairingState(pairing) {
+  state.pairing = pairing?.active ? pairing : null;
+  updatePairingView();
+  if (state.pairing?.active) {
+    renderTopStatus(false, "等待桌面端授权");
+    if (!state.pairingTicker) {
+      state.pairingTicker = setInterval(() => {
+        if (!state.pairing?.active) {
+          stopPairingUiTicker();
+          return;
+        }
+        updatePairingView();
+      }, 1000);
+    }
+    return;
   }
-  if (chrome.tabs?.create) {
-    const tab = await chrome.tabs.create({ url: normalized, active: true });
-    return tab?.id ?? null;
+
+  stopPairingUiTicker();
+  if (pairing?.status === "approved") {
+    void loadConfig().then(async (saved) => {
+      state.config = saved;
+      el("cfg-port").value = String(saved.controlPort);
+      el("login-port").value = String(saved.controlPort);
+      showBanner("已通过桌面端完成登录", "ok");
+      await refreshAll();
+    });
+  } else if (pairing?.status === "rejected" || pairing?.status === "expired") {
+    renderTopStatus(false, "未登录");
+    if (pairing.error) {
+      showBanner(pairing.error, "err");
+    }
   }
-  window.location.href = normalized;
-  return null;
 }
 
 async function startOneClickLogin() {
-  stopPairing({ closeHelperTab: true });
   showBanner("");
-
   try {
-    const started = await startExtensionPair(state.config, {
-      extensionName: "QioQio 能力协作侧栏",
+    const res = await chrome.runtime.sendMessage({
+      type: "QIOQIO_PAIRING_START",
       browserHint: detectBrowserHint(),
     });
-    const loginUri = normalizeExtensionLoginUri(started.loginUri);
-    if (!loginUri) {
-      throw new Error("服务端返回的登录协议链接无效");
+    if (!res?.ok) {
+      throw new Error(res?.error || "发起授权失败");
     }
-
-    const helperTabId = await launchPrivateUri(loginUri);
-    // Clean up blank protocol trampoline tab if still around after handoff
-    if (helperTabId && chrome.tabs?.remove) {
-      setTimeout(() => {
-        chrome.tabs.get(helperTabId, (tab) => {
-          if (chrome.runtime.lastError || !tab) return;
-          if (!tab.url || tab.url === "about:blank" || tab.url.startsWith("qioqio://")) {
-            chrome.tabs.remove(helperTabId).catch(() => {});
-          }
-        });
-      }, 2500);
-    }
-
-    state.pairing = {
-      pairId: started.pairId,
-      pollSecret: started.pollSecret,
-      loginUri,
-      expiresAt: started.expiresAt,
-      helperTabId,
-      timerId: null,
-    };
-    renderTopStatus(false, "等待桌面端授权");
-    updatePairingView();
-    schedulePairingPoll();
+    applyBackgroundPairingState(res.pairing);
   } catch (err) {
     renderTopStatus(false, "未连接");
     showBanner(err.message, "err");
   }
-}
-
-function schedulePairingPoll() {
-  if (!state.pairing) return;
-  updatePairingView();
-  state.pairing.timerId = setTimeout(async () => {
-    const active = state.pairing;
-    if (!active) return;
-
-    if (Date.now() >= active.expiresAt) {
-      stopPairing({ closeHelperTab: true });
-      renderTopStatus(false, "未登录");
-      showBanner("登录授权已超时，请重新点击「一键从桌面端登录」", "err");
-      return;
-    }
-
-    try {
-      const res = await pollExtensionPair(state.config, {
-        pairId: active.pairId,
-        pollSecret: active.pollSecret,
-      });
-      if (!state.pairing || state.pairing.pairId !== active.pairId) return;
-
-      if (res?.status === "approved" && res?.token) {
-        const saved = await saveConfig({
-          controlPort: res.controlPort || state.config.controlPort,
-          token: res.token,
-        });
-        state.config = saved;
-        el("cfg-port").value = String(saved.controlPort);
-        el("login-port").value = String(saved.controlPort);
-        stopPairing({ closeHelperTab: true });
-        showBanner("已通过桌面端完成登录", "ok");
-        await refreshAll();
-        return;
-      }
-
-      if (res?.status === "rejected") {
-        stopPairing({ closeHelperTab: true });
-        renderTopStatus(false, "未登录");
-        showBanner("桌面端已拒绝此次登录请求", "err");
-        return;
-      }
-
-      if (res?.status === "expired") {
-        stopPairing({ closeHelperTab: true });
-        renderTopStatus(false, "未登录");
-        showBanner("登录授权已过期，请重试", "err");
-        return;
-      }
-
-      schedulePairingPoll();
-    } catch (err) {
-      if (!state.pairing || state.pairing.pairId !== active.pairId) return;
-      if (err?.status === 404) {
-        stopPairing({ closeHelperTab: true });
-        renderTopStatus(false, "未登录");
-        showBanner("配对会话已失效，请重新发起登录", "err");
-        return;
-      }
-      schedulePairingPoll();
-    }
-  }, 1200);
 }
 
 function sessionIdForActiveTab() {
@@ -825,26 +748,33 @@ function wireEvents() {
   });
 
   el("btn-logout").addEventListener("click", async () => {
-    stopPairing({ closeHelperTab: true });
+    await chrome.runtime.sendMessage({ type: "QIOQIO_PAIRING_CANCEL" }).catch(() => {});
+    stopPairingUiTicker();
+    state.pairing = null;
     state.config = await clearToken();
     state.snapshot = null;
     notifyBackgroundSync();
     el("settings-drawer").classList.add("hidden");
     setLoggedInMode(false);
+    updatePairingView();
     renderTopStatus(false, "未登录");
     showBanner("已退出登录");
   });
 
   el("btn-oneclick-login").addEventListener("click", () => void startOneClickLogin());
   el("btn-reopen-uri").addEventListener("click", () => {
-    if (state.pairing?.loginUri) {
-      void launchPrivateUri(state.pairing.loginUri).catch((err) => showBanner(err.message, "err"));
-    }
+    void chrome.runtime.sendMessage({ type: "QIOQIO_PAIRING_REOPEN" }).then((res) => {
+      if (res && !res.ok && res.error) showBanner(res.error, "err");
+    });
   });
   el("btn-cancel-login").addEventListener("click", () => {
-    stopPairing({ closeHelperTab: true });
-    renderTopStatus(false, "未登录");
-    showBanner("已取消登录授权");
+    void chrome.runtime.sendMessage({ type: "QIOQIO_PAIRING_CANCEL" }).then(() => {
+      stopPairingUiTicker();
+      state.pairing = null;
+      updatePairingView();
+      renderTopStatus(false, "未登录");
+      showBanner("已取消登录授权");
+    });
   });
 
   el("btn-refresh").addEventListener("click", () => void refreshAll());
@@ -929,6 +859,13 @@ function wireEvents() {
       void refreshHistory();
     } else if (msg.type === "QIOQIO_PREFS_UPDATED" && msg.prefs) {
       applyPrefsToInputs(msg.prefs);
+    } else if (msg.type === "QIOQIO_PAIRING_STATE" && msg.pairing) {
+      applyBackgroundPairingState(msg.pairing);
+    } else if (msg.type === "QIOQIO_CONFIG_UPDATED" && msg.config) {
+      state.config = msg.config;
+      el("cfg-port").value = String(msg.config.controlPort);
+      el("login-port").value = String(msg.config.controlPort);
+      void refreshAll();
     }
   });
 }
@@ -939,6 +876,14 @@ async function init() {
   el("cfg-port").value = String(state.config.controlPort);
   el("login-port").value = String(state.config.controlPort);
   setLoggedInMode(Boolean(state.config.token));
+  if (!state.config.token) {
+    const pairing = await chrome.runtime
+      .sendMessage({ type: "QIOQIO_PAIRING_STATUS" })
+      .catch(() => null);
+    if (pairing) {
+      applyBackgroundPairingState(pairing);
+    }
+  }
   await restoreSelection();
   await syncActiveTab();
   await refreshAll();
