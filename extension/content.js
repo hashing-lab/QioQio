@@ -6,6 +6,16 @@
  * - Shadow DOM 隔离的轻量 HUD，不干扰原站排版。
  */
 (() => {
+  const CONTENT_INSTANCE_ID = "qioqio-content-v2";
+  if (window.__QIOQIO_CONTENT_ID__ === CONTENT_INSTANCE_ID) {
+    window.dispatchEvent(new CustomEvent("qioqio-refresh-context"));
+    return;
+  }
+  window.__QIOQIO_CONTENT_ID__ = CONTENT_INSTANCE_ID;
+
+  const existingHud = document.getElementById("qioqio-page-hud");
+  if (existingHud) existingHud.remove();
+
   const TOOL_CALL_START = "<<<QIOQIO_TOOL_CALL>>>";
   const TOOL_CALL_END = "<<<END_QIOQIO_TOOL_CALL>>>";
   const TOOL_RESULT_START = "<<<QIOQIO_TOOL_RESULT>>>";
@@ -554,6 +564,16 @@
       subtree: true,
       characterData: true,
     });
+  } else {
+    document.addEventListener("DOMContentLoaded", () => {
+      if (document.body) {
+        observer.observe(document.body, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+        });
+      }
+    });
   }
 
   async function waitUntilGenerationStops(maxWaitMs = 4000) {
@@ -617,11 +637,20 @@
   }
 
   // ---------- Shadow DOM HUD ----------
+  let hudHost = null;
   let hudRoot = null;
 
   function ensureHud() {
-    if (hudRoot) return hudRoot;
-    if (!document.body) return null;
+    const mountTarget = document.documentElement || document.body;
+    if (!mountTarget) return null;
+
+    if (hudHost && hudRoot) {
+      if (!hudHost.isConnected) {
+        mountTarget.appendChild(hudHost);
+      }
+      return hudRoot;
+    }
+
     const host = document.createElement("div");
     host.id = "qioqio-page-hud";
     host.style.cssText =
@@ -708,7 +737,8 @@
     const container = document.createElement("div");
     container.className = "wrap";
     shadow.append(style, container);
-    document.body.appendChild(host);
+    mountTarget.appendChild(host);
+    hudHost = host;
     hudRoot = container;
     return hudRoot;
   }
@@ -948,7 +978,9 @@
     container.appendChild(pill);
   }
 
-  async function refreshPageContext(force = false) {
+  const retryDelaysMs = [600, 1400, 2600];
+
+  async function refreshPageContext(force = false, attempt = 0) {
     try {
       const site = currentSite();
       const ctx = await chrome.runtime.sendMessage({
@@ -962,14 +994,26 @@
           hudState.pendingApprovals = ctx.pendingApprovals;
         }
         renderHud();
+        return;
       }
+      throw new Error("empty_context");
     } catch {
-      // Background worker might be waking up
+      renderHud();
+      if (attempt < retryDelaysMs.length) {
+        setTimeout(() => {
+          void refreshPageContext(force, attempt + 1);
+        }, retryDelaysMs[attempt]);
+      }
     }
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || typeof message !== "object") return false;
+
+    if (message.type === "QIOQIO_PING") {
+      sendResponse({ ok: true, id: CONTENT_INSTANCE_ID });
+      return false;
+    }
 
     if (message.type === "QIOQIO_SCAN_PAGE") {
       sendResponse({
@@ -1034,13 +1078,21 @@
     return false;
   });
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", () => {
-      ensureHud();
-      void refreshPageContext(false);
-    });
-  } else {
+  function bootHud() {
     ensureHud();
-    void refreshPageContext(false);
+    renderHud();
+    void refreshPageContext(false, 0);
+  }
+
+  window.addEventListener("qioqio-refresh-context", () => {
+    ensureHud();
+    renderHud();
+    void refreshPageContext(false, 0);
+  });
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bootHud);
+  } else {
+    bootHud();
   }
 })();

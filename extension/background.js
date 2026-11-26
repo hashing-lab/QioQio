@@ -29,10 +29,12 @@ function enableActionOpenSidePanel() {
 
 chrome.runtime.onInstalled.addListener(() => {
   enableActionOpenSidePanel();
+  void pushContextToSupportedTabs();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   enableActionOpenSidePanel();
+  void pushContextToSupportedTabs();
 });
 
 enableActionOpenSidePanel();
@@ -48,6 +50,9 @@ function broadcastActiveTab(tab) {
       site,
     })
     .catch(() => {});
+  if (site) {
+    void ensureContentScriptAndPushContext(tab.id, site.label);
+  }
 }
 
 chrome.tabs.onActivated.addListener(async ({ tabId }) => {
@@ -177,6 +182,33 @@ async function sendToTab(tabId, payload) {
   }
 }
 
+async function ensureContentScriptOnTab(tabId) {
+  if (!tabId) return false;
+  try {
+    const pong = await chrome.tabs.sendMessage(tabId, { type: "QIOQIO_PING" });
+    if (pong?.ok) return true;
+  } catch {
+    // Not injected yet on an already-open tab after extension reload
+  }
+  if (!chrome.scripting?.executeScript) return false;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["content.js"],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureContentScriptAndPushContext(tabId, siteLabel = "") {
+  const ready = await ensureContentScriptOnTab(tabId);
+  if (!ready) return;
+  const ctx = await buildPageContext(false, siteLabel);
+  await sendToTab(tabId, { type: "QIOQIO_CONTEXT_UPDATED", context: ctx });
+}
+
 async function pushContextToSupportedTabs() {
   if (!chrome.tabs?.query) return;
   const tabs = await chrome.tabs.query({});
@@ -187,7 +219,10 @@ async function pushContextToSupportedTabs() {
 
   const ctx = await buildPageContext(false);
   await Promise.all(
-    targets.map(({ tab }) => sendToTab(tab.id, { type: "QIOQIO_CONTEXT_UPDATED", context: ctx })),
+    targets.map(async ({ tab }) => {
+      await ensureContentScriptOnTab(tab.id);
+      await sendToTab(tab.id, { type: "QIOQIO_CONTEXT_UPDATED", context: ctx });
+    }),
   );
 }
 
