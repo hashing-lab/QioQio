@@ -208,7 +208,7 @@ export function Sidebar({
         aria-current={active ? "page" : undefined}
         aria-label={n.label}
         className={cn(
-          "group relative flex min-h-8.5 py-1.5 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13px] font-medium outline-none",
+          "group relative flex min-h-7.5 py-1 w-full items-center gap-2 rounded-lg px-2 text-[12.5px] font-medium outline-none",
           active
             ? "bg-raised text-fg shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:shadow-none"
             : "text-fg-2 hover:bg-hover hover:text-fg",
@@ -216,7 +216,7 @@ export function Sidebar({
       >
         <span
           className={cn(
-            "flex size-4 shrink-0 items-center justify-center transition-transform duration-150 group-hover:scale-105 [&_svg]:size-[15px]",
+            "flex size-4 shrink-0 items-center justify-center transition-transform duration-150 group-hover:scale-105 [&_svg]:size-[14px]",
             active ? "text-fg" : "text-fg-2 group-hover:text-fg",
           )}
         >
@@ -238,7 +238,7 @@ export function Sidebar({
       aria-label="主导航"
       className={cn(
         "flex h-full shrink-0 flex-col border-r border-line bg-side select-none",
-        showTrafficLightInset ? "w-[224px]" : "w-[212px]",
+        showTrafficLightInset ? "w-[188px]" : "w-[180px]",
       )}
     >
       <div
@@ -246,7 +246,7 @@ export function Sidebar({
         className="h-12 shrink-0 border-b border-line"
       />
 
-      <div className="thin-scroll flex flex-1 flex-col gap-0.5 overflow-y-auto px-2 py-3">
+      <div className="thin-scroll flex flex-1 flex-col gap-0.5 overflow-y-auto px-2 py-2">
         {mainItems.map(item)}
       </div>
 

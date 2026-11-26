@@ -122,8 +122,8 @@ export function Agents() {
         headerClassName: "pl-4",
         cellClassName: "pl-4 py-2",
         renderCell: (a) => (
-          <div className="flex min-w-0 items-center gap-2.5">
-            <AgentIcon agent={a} size={22} />
+          <div className="flex min-w-0 items-center gap-2">
+            <AgentIcon agent={a} size={20} />
             <span className="truncate font-medium text-fg">{a.name}</span>
           </div>
         ),
@@ -436,8 +436,8 @@ export function Agents() {
   };
 
   return (
-    <div className="thin-scroll h-full overflow-y-auto px-5 py-5">
-      <div className="mx-auto flex max-w-[1280px] flex-col gap-4">
+    <div className="thin-scroll h-full overflow-y-auto px-4 py-3.5">
+      <div className="mx-auto flex max-w-[1280px] flex-col gap-3">
         <div className="flex items-start justify-between gap-2.5">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
             <SearchInput
@@ -646,7 +646,7 @@ export function Agents() {
               getRowContextMenu={(a) => buildAgentMenu(a, s)}
               rowClassName={(a) =>
                 cn(
-                  "h-11",
+                  "h-9.5",
                   s.selectedAgentId === a.id && s.inspectorOpen && "bg-accent-soft",
                   a.hiddenFromDock && "opacity-65",
                 )
@@ -675,7 +675,7 @@ export function Agents() {
         open={s.inspectorOpen}
         onOpenChange={s.setInspectorOpen}
         label="Agent 详情"
-        width={400}
+        width={360}
         modal={false}
       >
         <AgentInspector onClose={() => s.setInspectorOpen(false)} />

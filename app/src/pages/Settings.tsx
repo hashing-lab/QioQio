@@ -152,8 +152,8 @@ export function Settings() {
   };
 
   return (
-    <div className="thin-scroll h-full overflow-y-auto px-5 py-5">
-      <div className="mx-auto flex max-w-[740px] flex-col gap-6 pb-8">
+    <div className="thin-scroll h-full overflow-y-auto px-4 py-3.5">
+      <div className="mx-auto flex max-w-[740px] flex-col gap-4 pb-6">
         {offline && (
           <div className="flex items-center gap-2 rounded-xl border border-warn/30 bg-warn-soft px-4 py-2.5 text-[12px] text-fg">
             <AlertTriangle className="size-4 shrink-0 text-warn" />

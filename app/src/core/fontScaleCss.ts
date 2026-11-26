@@ -1,4 +1,4 @@
-export const DEFAULT_FONT_SCALE_NUMBER = 1.18;
+export const DEFAULT_FONT_SCALE_NUMBER = 1.04;
 
 const BARE_PX_FONT_SIZE_RE = /(?<![a-zA-Z0-9_-])font-size\s*:\s*([0-9]+(?:\.[0-9]+)?)px\b/g;
 

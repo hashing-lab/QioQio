@@ -330,7 +330,7 @@ export function Routing() {
         />
       </div>
 
-      <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-5">
+      <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-4 py-3.5">
         <div key={tab} className="qio-anim-view mx-auto flex max-w-[1360px] flex-col gap-4">
           {tab === "rules" && (
             <>
@@ -660,9 +660,9 @@ function RuleEditor({
   ];
 
   return (
-    <Drawer open={!!rule} onOpenChange={(v) => !v && onClose()} label="编辑规则" width={460}>
-      <div className="flex items-center gap-2 border-b border-line px-5 py-3.5">
-        <DialogTitle className="flex-1 text-[15px] font-semibold">
+    <Drawer open={!!rule} onOpenChange={(v) => !v && onClose()} label="编辑规则" width={430}>
+      <div className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-2.5">
+        <DialogTitle className="flex-1 text-[14px] font-semibold">
           {exists ? "编辑规则" : "新建规则"}
         </DialogTitle>
         <DialogClose
@@ -672,7 +672,7 @@ function RuleEditor({
           <X className="size-4" />
         </DialogClose>
       </div>
-      <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[12.5px]">
+      <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-4 py-3 text-[12px]">
         {isAgent && (
           <div className="mb-3 rounded-[9px] bg-accent-soft px-3 py-2 text-[12px]">
             关联 Agent 策略，匹配条件固定为该应用。

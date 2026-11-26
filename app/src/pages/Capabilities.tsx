@@ -37,8 +37,8 @@ export function Capabilities() {
   const isSecondary = tab === "sources" || tab === "conflicts" || tab === "policies";
 
   return (
-    <div className="thin-scroll h-full overflow-y-auto px-5 py-5">
-      <div className="mx-auto flex max-w-[1280px] flex-col gap-4 pb-8">
+    <div className="thin-scroll h-full overflow-y-auto px-4 py-3.5">
+      <div className="mx-auto flex max-w-[1280px] flex-col gap-3.5 pb-6">
         <div className="flex items-start justify-between gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
             <SegmentedControl<CapabilityTab>

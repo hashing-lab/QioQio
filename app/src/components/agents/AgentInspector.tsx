@@ -53,7 +53,11 @@ const WEB_CAP_LABEL: Record<NonNullable<Agent["protocolCapability"]>, string> = 
 export function AgentInspector({ onClose }: { onClose?: () => void }) {
   const s = useQio();
   const [techOpen, setTechOpen] = React.useState(false);
+  const bodyScrollRef = React.useRef<HTMLDivElement>(null);
   const agent = getAgent(s, s.selectedAgentId) ?? s.agents[0];
+  React.useEffect(() => {
+    if (bodyScrollRef.current) bodyScrollRef.current.scrollTop = 0;
+  }, [agent?.id]);
   if (!agent) return null;
   const isUnknown = agent.id === UNKNOWN_ID;
   const t = trafficOf(agent.id, s.requests, s.now);
@@ -104,26 +108,26 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
             : "空闲";
 
   return (
-    <div className="flex h-full flex-col" aria-label={`${agent.name} 详情`}>
-      <header className="flex items-center gap-3 border-b border-line px-4 py-3.5">
-        <AgentIcon agent={agent} size={36} className={isUnknown ? "text-fg-2" : ""} />
+    <div className="flex h-full min-h-0 flex-col" aria-label={`${agent.name} 详情`}>
+      <header className="flex shrink-0 items-center gap-2.5 border-b border-line px-3.5 py-2.5">
+        <AgentIcon agent={agent} size={28} className={isUnknown ? "text-fg-2" : ""} />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <h2 className="truncate text-[15px] font-semibold">{agent.name}</h2>
+            <h2 className="truncate text-[14px] font-semibold">{agent.name}</h2>
             <StatusIndicator tone={statusTone} label={statusLabel} compact />
           </div>
-          <div className="mt-0.5 flex items-center gap-2 text-[11.5px] text-fg-3">
-            <span>{KIND_LABEL[agent.kind]}</span>
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-fg-3">
+            <span className="whitespace-nowrap">{KIND_LABEL[agent.kind]}</span>
             {!isUnknown && (
               <>
-                <span>·</span>
-                <span>{ACCESS_LABEL[access]}</span>
+                <span aria-hidden="true">·</span>
+                <span className="whitespace-nowrap">{ACCESS_LABEL[access]}</span>
               </>
             )}
             {t.lastAt && (
               <>
-                <span>·</span>
-                <span>最近 {ago(t.lastAt, s.now)}</span>
+                <span aria-hidden="true">·</span>
+                <span className="whitespace-nowrap">最近 {ago(t.lastAt, s.now)}</span>
               </>
             )}
           </div>
@@ -151,8 +155,7 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
         )}
       </header>
 
-      <div className="thin-scroll min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
-        {agent.accessNote && <Notice tone="info">{agent.accessNote}</Notice>}
+      <div ref={bodyScrollRef} className="thin-scroll min-h-0 flex-1 space-y-3 overflow-y-auto px-3.5 py-3">
 
         {access === "none" && !isUnknown && (
           <Notice tone="warn">
@@ -299,7 +302,8 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
             open={techOpen}
             onToggle={() => setTechOpen((v) => !v)}
           >
-            <div className="space-y-4 pt-1 text-[12px]">
+            <div className="space-y-3 pt-1 text-[11.5px]">
+              {agent.accessNote && <Notice tone="info">{agent.accessNote}</Notice>}
               <dl className="grid grid-cols-[72px_1fr] gap-x-2 gap-y-1.5">
                 <dt className="text-fg-3">{agent.kind === "web" ? "站点" : "路径"}</dt>
                 <dd className="min-w-0">

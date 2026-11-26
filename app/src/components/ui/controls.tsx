@@ -128,7 +128,7 @@ export function Select({
         aria-label={ariaLabel}
         className={cn(
           "group/select inline-flex min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg border border-zinc-200/95 bg-white pr-2 pl-2.5 text-left text-zinc-800 shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition-colors duration-150 outline-none select-none hover:border-zinc-300 hover:bg-zinc-50/70 data-disabled:cursor-not-allowed data-disabled:opacity-45 data-popup-open:border-zinc-400/90 data-popup-open:ring-2 data-popup-open:ring-zinc-900/[0.06] dark:border-white/[0.09] dark:bg-[#101216] dark:text-zinc-200 dark:shadow-none dark:hover:border-white/[0.17] dark:hover:bg-[#14171D] dark:data-popup-open:border-white/[0.22] dark:data-popup-open:ring-white/[0.08]",
-          size === "sm" ? "min-h-[30px] py-1 text-[12px]" : "min-h-8 py-1 text-[12.5px]",
+          size === "sm" ? "min-h-[27px] py-0.5 text-[11.5px]" : "min-h-[30px] py-0.5 text-[12px]",
           className,
         )}
       >
@@ -272,7 +272,7 @@ export function Segmented<T extends string>({
           onClick={() => onChange(o.value)}
           className={cn(
             "cursor-pointer rounded-md px-2.5 font-medium whitespace-nowrap transition-colors duration-150",
-            size === "sm" ? "min-h-[26px] py-0.5 text-[12px]" : "min-h-7 py-0.5 text-[12.5px]",
+            size === "sm" ? "min-h-[23px] py-0.5 px-2 text-[11.5px]" : "min-h-[26px] py-0.5 text-[12px]",
             value === o.value
               ? "bg-white text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,0.06)] dark:bg-[#272B33] dark:text-zinc-100 dark:shadow-none"
               : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200",
@@ -293,7 +293,7 @@ export function Input({ className, ...p }: React.InputHTMLAttributes<HTMLInputEl
       spellCheck={false}
       {...p}
       className={cn(
-        "min-h-[30px] py-1 min-w-0 rounded-lg border border-zinc-200/95 bg-white px-2.5 text-[12px] text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition-colors duration-150 outline-none placeholder:text-zinc-400 hover:border-zinc-300 focus:border-zinc-400 focus:ring-2 focus:ring-zinc-900/[0.06] dark:border-white/[0.09] dark:bg-[#101216] dark:text-zinc-100 dark:shadow-none dark:hover:border-white/[0.16] dark:focus:border-white/[0.22] dark:focus:ring-white/[0.08]",
+        "min-h-[27px] py-0.5 min-w-0 rounded-lg border border-zinc-200/95 bg-white px-2.5 text-[11.5px] text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition-colors duration-150 outline-none placeholder:text-zinc-400 hover:border-zinc-300 focus:border-zinc-400 focus:ring-2 focus:ring-zinc-900/[0.06] dark:border-white/[0.09] dark:bg-[#101216] dark:text-zinc-100 dark:shadow-none dark:hover:border-white/[0.16] dark:focus:border-white/[0.22] dark:focus:ring-white/[0.08]",
         className,
       )}
     />
@@ -368,7 +368,7 @@ export function Chip({
   return (
     <span
       className={cn(
-        "inline-flex min-h-[20px] py-[2px] max-w-full shrink-0 items-center gap-1 rounded-[5px] px-1.5 text-[11px] leading-[1.25] font-medium whitespace-nowrap",
+        "inline-flex min-h-[18px] py-[1px] max-w-full shrink-0 items-center gap-1 rounded-[5px] px-1.5 text-[10.5px] leading-[1.2] font-medium whitespace-nowrap",
         chipTone[tone],
         mono && "font-mono",
         className,

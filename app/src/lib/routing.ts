@@ -251,7 +251,7 @@ export function bypassAvailability(
   }
   return {
     ok: false,
-    reason: `${agent.name} 通过系统代理接入，而系统代理无法按应用设置例外。可改用「透传」，或把它的域名加入绕过列表（ARCH §5）。`,
+    reason: `系统代理无法按单个应用绕过，可改用「透传」或按域名绕过。`,
   };
 }
 

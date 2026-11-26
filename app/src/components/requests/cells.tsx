@@ -65,12 +65,12 @@ export function ModelCell({
   highlight?: boolean;
 }) {
   const models = useQio((s) => s.models);
-  if (!id) return <span className="text-fg-3">— 未解析</span>;
+  if (!id) return <span className="text-fg-3">—</span>;
   return (
     <Tip content={modelName(id, models)}>
       <span
         className={cn(
-          "truncate font-mono text-[11.5px]",
+          "truncate font-mono text-[11px]",
           muted && "text-fg-2",
           highlight && "font-semibold text-accent-fg",
         )}
@@ -82,17 +82,18 @@ export function ModelCell({
 }
 
 export function ModelFlow({ r }: { r: RequestLog }) {
-  if (r.action === "passthrough") return <span className="text-fg-3">— 未解析（透传）</span>;
-  const rewritten = r.originalModel !== r.actualModel;
+  if (r.action === "passthrough") return <span className="text-fg-3">— 透传</span>;
+  const orig = r.originalModel?.trim() || null;
+  const actual = r.actualModel?.trim() || null;
+  const rewritten = Boolean(orig && actual && orig !== actual);
+  if (!rewritten) {
+    return <ModelCell id={actual ?? orig} />;
+  }
   return (
     <span className="flex min-w-0 items-center gap-1">
-      <ModelCell id={r.originalModel} muted={rewritten} />
-      {rewritten && (
-        <>
-          <ArrowRight className="size-3 shrink-0 text-accent" />
-          <ModelCell id={r.actualModel} highlight />
-        </>
-      )}
+      <ModelCell id={orig} muted />
+      <ArrowRight className="size-3 shrink-0 text-accent" />
+      <ModelCell id={actual} highlight />
     </span>
   );
 }

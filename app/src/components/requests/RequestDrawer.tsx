@@ -41,9 +41,12 @@ export function RequestDrawer() {
   const [tab, setTab] = React.useState<Tab>("content");
   const [copiedSummary, setCopiedSummary] = React.useState(false);
 
+  const bodyScrollRef = React.useRef<HTMLDivElement>(null);
+
   React.useEffect(() => {
     setTab(isConnectionOnly ? "details" : "content");
     setCopiedSummary(false);
+    if (bodyScrollRef.current) bodyScrollRef.current.scrollTop = 0;
   }, [s.drawerReqId, isConnectionOnly]);
 
   const copySummary = async () => {
@@ -59,10 +62,10 @@ export function RequestDrawer() {
   };
 
   return (
-    <Drawer open={!!s.drawerReqId} onOpenChange={(v) => !v && s.openRequest(null)} label="请求详情" width={580}>
+    <Drawer open={!!s.drawerReqId} onOpenChange={(v) => !v && s.openRequest(null)} label="请求详情" width={520}>
       {!r && s.drawerReqId && (
-        <div className="flex h-full flex-col">
-          <div className="flex items-center justify-between border-b border-line px-5 pt-4 pb-3">
+        <div className="flex h-full min-h-0 flex-col">
+          <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-2.5">
             <DialogTitle className="font-mono text-[13px] font-semibold">
               {s.drawerReqId}
             </DialogTitle>
@@ -89,17 +92,17 @@ export function RequestDrawer() {
       )}
       {r && (
         <>
-          <div className="flex items-start gap-3 border-b border-line px-5 pt-4 pb-3">
+          <div className="flex shrink-0 items-start gap-2.5 border-b border-line px-4 pt-3 pb-2.5">
             <div className="min-w-0 flex-1">
-              <DialogTitle className="flex flex-wrap items-center gap-2 text-[15px] font-semibold">
-                <span className="font-mono text-[13px]">{r.id}</span>
+              <DialogTitle className="flex flex-wrap items-center gap-2 text-[14px] font-semibold">
+                <span className="font-mono text-[12.5px]">{r.id}</span>
                 <StatusCell r={r} />
                 {r.protocol && <Chip mono>{r.protocol.toUpperCase()}</Chip>}
-                <span className="font-mono text-[11.5px] font-normal text-fg-3 tabular">
+                <span className="font-mono text-[11px] font-normal text-fg-3 tabular">
                   {r.status === "streaming" ? "进行中…" : r.latencyMeasured ? ms(r.latency) : "—"}
                 </span>
               </DialogTitle>
-              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-fg-2">
+              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-fg-2">
                 <AppCell r={r} />
                 <span className="truncate font-mono text-[11px]">
                   {r.endpoint}
@@ -120,7 +123,7 @@ export function RequestDrawer() {
               <X className="size-4" />
             </DialogClose>
           </div>
-          <div className="no-scrollbar overflow-x-auto border-b border-line px-5 py-2">
+          <div className="no-scrollbar shrink-0 overflow-x-auto border-b border-line px-4 py-1.5">
             <Segmented
               value={tab}
               onChange={setTab}
@@ -132,7 +135,7 @@ export function RequestDrawer() {
               ]}
             />
           </div>
-          <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[12.5px]">
+          <div ref={bodyScrollRef} className="thin-scroll min-h-0 flex-1 overflow-y-auto px-4 py-3 text-[12px]">
             {detail?.state === "loading" && (
               <div className="mb-3 rounded-lg bg-black/[0.03] px-3 py-1.5 text-[11.5px] text-fg-3 dark:bg-white/[0.04]">
                 正在加载请求详情…

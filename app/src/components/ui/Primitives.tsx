@@ -30,16 +30,16 @@ export function SectionCard({
         <div
           className={cn(
             "flex items-center justify-between gap-3",
-            variant === "card" ? "border-b border-line px-4 py-3" : "px-0.5 pb-1",
+            variant === "card" ? "border-b border-line px-3.5 py-2" : "px-0.5 pb-1",
           )}
         >
           <div className="min-w-0">
             {title && (
-              <h3 className="flex min-w-0 items-center gap-2 truncate text-[13px] font-semibold text-fg">
+              <h3 className="flex min-w-0 items-center gap-2 truncate text-[12.5px] font-semibold text-fg">
                 {title}
               </h3>
             )}
-            {subtitle && <p className="mt-0.5 truncate text-[11.5px] text-fg-3">{subtitle}</p>}
+            {subtitle && <p className="mt-0.5 truncate text-[11px] text-fg-3">{subtitle}</p>}
           </div>
           {action && <div className="shrink-0">{action}</div>}
         </div>
@@ -69,9 +69,9 @@ export function StatPill({
           ? "text-err"
           : "text-fg";
   return (
-    <div className="min-w-0 rounded-xl border border-line bg-raised px-3.5 py-2.5">
+    <div className="min-w-0 rounded-xl border border-line bg-raised px-3 py-2">
       <div className="truncate text-[11px] font-medium text-fg-3">{label}</div>
-      <div className={cn("mt-1 truncate text-[18px] font-semibold tracking-tight tabular", valCls)}>
+      <div className={cn("mt-0.5 truncate text-[16px] font-semibold tracking-tight tabular", valCls)}>
         {value}
       </div>
       {hint && <div className="mt-0.5 truncate text-[11px] text-fg-3">{hint}</div>}
@@ -105,7 +105,7 @@ export function SearchInput({
         placeholder={placeholder}
         aria-label={ariaLabel ?? placeholder}
         className={cn(
-          "min-h-[30px] py-1 w-full rounded-lg border border-zinc-200/95 bg-white text-[12px] text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition-colors duration-150 outline-none placeholder:text-zinc-400 hover:border-zinc-300 focus:border-zinc-400 focus:ring-2 focus:ring-zinc-900/[0.06] dark:border-white/[0.09] dark:bg-[#101216] dark:text-zinc-100 dark:shadow-none dark:hover:border-white/[0.16] dark:focus:border-white/[0.22] dark:focus:ring-white/[0.08]",
+          "min-h-[27px] py-0.5 w-full rounded-lg border border-zinc-200/95 bg-white text-[11.5px] text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition-colors duration-150 outline-none placeholder:text-zinc-400 hover:border-zinc-300 focus:border-zinc-400 focus:ring-2 focus:ring-zinc-900/[0.06] dark:border-white/[0.09] dark:bg-[#101216] dark:text-zinc-100 dark:shadow-none dark:hover:border-white/[0.16] dark:focus:border-white/[0.22] dark:focus:ring-white/[0.08]",
           value ? "pr-7 pl-8" : "pr-2.5 pl-8",
         )}
       />
@@ -277,7 +277,7 @@ export function SegmentedControl<T extends string>({
               "inline-flex items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap transition-colors duration-150",
               disabled ? "cursor-not-allowed" : "cursor-pointer",
               fullWidth && "flex-1",
-              compact ? "min-h-[24px] py-0.5 px-2 text-[11px]" : "min-h-[26px] py-0.5 px-2.5 text-[12px]",
+              compact ? "min-h-[22px] py-0.5 px-2 text-[11px]" : "min-h-[24px] py-0.5 px-2 text-[11.5px]",
               active
                 ? "bg-white text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,0.06)] dark:bg-[#272B33] dark:text-zinc-100 dark:shadow-none"
                 : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200",

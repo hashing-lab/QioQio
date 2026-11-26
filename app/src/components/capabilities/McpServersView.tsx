@@ -156,7 +156,7 @@ export function McpServersView() {
                       ? "连接失败"
                       : "未连接";
               return (
-                <div key={srv.id} className="px-4 py-3 text-[12px]">
+                <div key={srv.id} className="px-3.5 py-2 text-[12px]">
                   <div className="flex items-center justify-between gap-3">
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">

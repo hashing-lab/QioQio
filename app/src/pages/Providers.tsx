@@ -105,7 +105,7 @@ export function Providers() {
         />
       </div>
 
-      <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-5 py-5">
+      <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-4 py-3.5">
         <div key={tab} className="qio-anim-view mx-auto max-w-[1360px]">
           {tab === "providers" && (
             <ProvidersTab

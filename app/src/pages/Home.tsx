@@ -135,47 +135,47 @@ export function Home() {
       {
         id: "ts",
         label: "时间",
-        defaultWeight: 15,
-        minPx: 62,
-        headerClassName: "pl-4",
-        cellClassName: "pl-4 font-mono text-[11px] text-fg-2 tabular",
+        defaultWeight: 14,
+        minPx: 58,
+        headerClassName: "pl-3.5",
+        cellClassName: "pl-3.5 font-mono text-[11px] text-fg-2 tabular",
         renderCell: (r) => clock(r.ts),
       },
       {
         id: "agent",
         label: "Agent",
-        defaultWeight: 25,
-        minPx: 88,
+        defaultWeight: 22,
+        minPx: 76,
         renderCell: (r) => <AppCell r={r} />,
       },
       {
         id: "model",
         label: "模型",
-        defaultWeight: 32,
-        minPx: 100,
+        defaultWeight: 38,
+        minPx: 110,
         renderCell: (r) => <ModelFlow r={r} />,
       },
       {
         id: "provider",
         label: "Provider",
         defaultVisible: false,
-        defaultWeight: 20,
-        minPx: 76,
+        defaultWeight: 18,
+        minPx: 72,
         renderCell: (r) => <ProviderCell r={r} />,
       },
       {
         id: "status",
         label: "状态",
-        defaultWeight: 14,
-        minPx: 60,
+        defaultWeight: 13,
+        minPx: 56,
         renderCell: (r) => <StatusCell r={r} />,
       },
       {
         id: "tokens",
         label: "Token",
         defaultVisible: false,
-        defaultWeight: 20,
-        minPx: 74,
+        defaultWeight: 18,
+        minPx: 70,
         align: "right",
         cellClassName: "font-mono text-[11px] text-fg-2 tabular",
         renderCell: (r) =>
@@ -188,11 +188,11 @@ export function Home() {
       {
         id: "latency",
         label: "耗时",
-        defaultWeight: 14,
-        minPx: 58,
+        defaultWeight: 13,
+        minPx: 54,
         align: "right",
-        headerClassName: "pr-4",
-        cellClassName: "pr-4 font-mono text-[11px] text-fg-2 tabular",
+        headerClassName: "pr-3.5",
+        cellClassName: "pr-3.5 font-mono text-[11px] text-fg-2 tabular",
         renderCell: (r) => (r.status === "streaming" ? "…" : ms(r.latency)),
       },
     ],
@@ -200,8 +200,8 @@ export function Home() {
   );
 
   return (
-    <div className="thin-scroll h-full overflow-y-auto px-5 py-5">
-      <div className="mx-auto flex max-w-[1280px] flex-col gap-5">
+    <div className="thin-scroll h-full overflow-y-auto px-4 py-3.5">
+      <div className="mx-auto flex max-w-[1280px] flex-col gap-3.5">
         {hasActionItems && (
           <div className="divide-y divide-line overflow-hidden rounded-xl border border-warn/30 bg-warn-soft/70 text-[12.5px]">
             {pendingApprovals > 0 && (
@@ -375,7 +375,7 @@ export function Home() {
               />
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-1 p-2 lg:grid-cols-3">
+            <div className="grid grid-cols-2 gap-1 p-1.5 lg:grid-cols-3">
               {featuredAgents.map((a) => {
                 const tag = strategyTag(a, s.rules, s.models, s.settings, s.requests);
                 return (
@@ -384,12 +384,12 @@ export function Home() {
                     type="button"
                     title={tag.title}
                     onClick={() => s.selectAgent(a.id, true)}
-                    className="flex items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hover"
+                    className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-hover"
                   >
-                    <AgentIcon agent={a} size={24} />
+                    <AgentIcon agent={a} size={22} />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
-                        <span className="truncate text-[13px] font-medium text-fg">{a.name}</span>
+                        <span className="truncate text-[12.5px] font-medium text-fg">{a.name}</span>
                         {a.running && (
                           <span
                             className="size-1.5 shrink-0 rounded-full bg-emerald-500"
@@ -400,7 +400,7 @@ export function Home() {
                       </div>
                       <div
                         className={cn(
-                          "truncate text-[11.5px] text-fg-3",
+                          "truncate text-[11px] text-fg-3",
                           tag.tone === "info" && "text-accent-fg",
                           tag.tone === "warn" && "text-warn",
                         )}
@@ -437,10 +437,10 @@ export function Home() {
               columns={recentColumns}
               rows={recentRequests}
               rowKey={(r) => r.id}
-              tableClassName="text-[12px]"
-              headerRowClassName="h-7.5"
+              tableClassName="text-[11.5px]"
+              headerRowClassName="h-7"
               onRowClick={(r) => s.openRequest(r.id)}
-              rowClassName={(r) => cn("h-9", s.drawerReqId === r.id && "bg-accent-soft")}
+              rowClassName={(r) => cn("h-8", s.drawerReqId === r.id && "bg-accent-soft")}
             />
           )}
         </SectionCard>
@@ -450,7 +450,7 @@ export function Home() {
         open={s.inspectorOpen}
         onOpenChange={s.setInspectorOpen}
         label="Agent 详情"
-        width={380}
+        width={350}
         modal={false}
       >
         <AgentInspector onClose={() => s.setInspectorOpen(false)} />

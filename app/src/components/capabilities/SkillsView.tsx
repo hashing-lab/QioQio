@@ -47,6 +47,7 @@ export function SkillsView() {
   const [bindPath, setBindPath] = React.useState("");
   const [bindRawUrl, setBindRawUrl] = React.useState("");
   const [updatesOpen, setUpdatesOpen] = React.useState(false);
+  const bodyScrollRef = React.useRef<HTMLDivElement>(null);
 
   const skillById = React.useMemo(() => {
     const map = new Map<string, DiscoveredSkillRecord>();
@@ -101,6 +102,7 @@ export function SkillsView() {
     setSelectedRefPath("");
     setMetaOpen(false);
     setBindOpen(false);
+    if (bodyScrollRef.current) bodyScrollRef.current.scrollTop = 0;
     if (inspectSkill) {
       const upd = skillUpdatesById.get(inspectSkill.id);
       setBindRepo(upd?.upstreamRepo ?? "");
@@ -370,7 +372,7 @@ export function SkillsView() {
                 <div
                   key={skill.id}
                   onClick={() => setInspectSkill(skill)}
-                  className="flex cursor-default items-center justify-between gap-3 px-4 py-3 text-[12px] hover:bg-hover"
+                  className="flex cursor-default items-center justify-between gap-3 px-3.5 py-2 text-[12px] hover:bg-hover"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
@@ -475,16 +477,16 @@ export function SkillsView() {
         open={Boolean(inspectSkill)}
         onOpenChange={(v) => !v && setInspectSkill(null)}
         label="Skill 详情"
-        width={540}
+        width={450}
       >
         {inspectSkill && (
-          <div className="flex h-full flex-col">
-            <div className="flex items-center gap-2 border-b border-line px-5 py-3.5">
+          <div className="flex h-full min-h-0 flex-col">
+            <div className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-2.5">
               <div className="min-w-0 flex-1">
-                <DialogTitle className="truncate text-[15px] font-semibold">
+                <DialogTitle className="truncate text-[14px] font-semibold">
                   {inspectSkill.name}
                 </DialogTitle>
-                <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px] text-fg-3">
+                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-fg-3">
                   <span>{inspectSkill.sourceLabel}</span>
                   <span>·</span>
                   <span>v{inspectSkill.version}</span>
@@ -503,13 +505,16 @@ export function SkillsView() {
                 <X className="size-4" />
               </DialogClose>
             </div>
-            <div className="thin-scroll min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[12px]">
+            <div
+              ref={bodyScrollRef}
+              className="thin-scroll min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3 text-[11.5px]"
+            >
               {inspectSkill.description && (
-                <p className="text-[12.5px] text-fg-2">{inspectSkill.description}</p>
+                <p className="text-[12px] text-fg-2">{inspectSkill.description}</p>
               )}
 
               {!inspectSkill.filePath.startsWith("plugin://") && (
-                <div className="space-y-2 rounded-lg border border-line bg-surface p-3">
+                <div className="space-y-1.5 rounded-lg border border-line bg-surface p-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium text-fg">上游与版本</span>
@@ -647,7 +652,7 @@ export function SkillsView() {
               {((inspectSkill.references?.length ?? 0) > 0 ||
                 (inspectSkill.resources?.length ?? 0) > 0 ||
                 (inspectSkill.scripts?.length ?? 0) > 0) && (
-                <div className="space-y-1.5 rounded-lg border border-line bg-surface p-3 text-[11.5px]">
+                <div className="space-y-1.5 rounded-lg border border-line bg-surface p-2.5 text-[11.5px]">
                   {(inspectSkill.references?.length ?? 0) > 0 && (
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-fg-3">References:</span>
@@ -675,7 +680,7 @@ export function SkillsView() {
                 </div>
               )}
 
-              <div className="space-y-2 rounded-lg border border-line bg-surface p-3">
+              <div className="space-y-1.5 rounded-lg border border-line bg-surface p-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium text-fg">按需加载预览</span>
                   <Button
@@ -711,7 +716,7 @@ export function SkillsView() {
                   />
                 )}
                 {loadedPreview && (
-                  <div className="space-y-1.5 rounded border border-line bg-raised p-2.5 text-[11.5px]">
+                  <div className="space-y-1.5 rounded border border-line bg-raised p-2 text-[11.5px]">
                     <div className="flex flex-wrap items-center gap-2 text-fg-2">
                       <span>{loadedPreview.fromCache ? "命中缓存" : "磁盘读取"}</span>
                       {loadedPreview.referencePath && (
@@ -738,8 +743,8 @@ export function SkillsView() {
                 </div>
               )}
               <div>
-                <div className="mb-1.5 text-[11px] font-semibold text-fg-3">SKILL.md</div>
-                <pre className="thin-scroll overflow-x-auto rounded-lg border border-line bg-black/[0.025] p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-fg dark:bg-white/[0.03]">
+                <div className="mb-1 text-[11px] font-semibold text-fg-3">SKILL.md</div>
+                <pre className="thin-scroll max-h-[45vh] overflow-auto rounded-lg border border-line bg-black/[0.025] p-2.5 font-mono text-[11px] leading-snug break-words whitespace-pre-wrap text-fg dark:bg-white/[0.03]">
                   {inspectSkill.content || "（文件内容为空）"}
                 </pre>
               </div>

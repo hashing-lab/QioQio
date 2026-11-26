@@ -25,12 +25,14 @@ export function ToolsView() {
   const [runResult, setRunResult] = React.useState<ToolExecutionResult | null>(null);
   const [runJsonError, setRunJsonError] = React.useState<string | null>(null);
   const [techOpen, setTechOpen] = React.useState(false);
+  const bodyScrollRef = React.useRef<HTMLDivElement>(null);
 
   React.useEffect(() => {
     setArgsJson("{}");
     setRunResult(null);
     setRunJsonError(null);
     setTechOpen(false);
+    if (bodyScrollRef.current) bodyScrollRef.current.scrollTop = 0;
   }, [inspectTool?.id]);
 
   const enriched = React.useMemo(() => {
@@ -107,7 +109,7 @@ export function ToolsView() {
                 <div
                   key={tool.id}
                   onClick={() => setInspectTool(tool)}
-                  className="flex cursor-default items-center justify-between gap-3 px-4 py-3 text-[12px] hover:bg-hover"
+                  className="flex cursor-default items-center justify-between gap-3 px-3.5 py-2 text-[12px] hover:bg-hover"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
@@ -160,16 +162,16 @@ export function ToolsView() {
         open={Boolean(inspectTool)}
         onOpenChange={(v) => !v && setInspectTool(null)}
         label="Tool 详情"
-        width={520}
+        width={450}
       >
         {inspectTool && (
-          <div className="flex h-full flex-col">
-            <div className="flex items-center gap-2 border-b border-line px-5 py-3.5">
+          <div className="flex h-full min-h-0 flex-col">
+            <div className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-2.5">
               <div className="min-w-0 flex-1">
-                <DialogTitle className="truncate font-mono text-[15px] font-semibold">
+                <DialogTitle className="truncate font-mono text-[14px] font-semibold">
                   {inspectTool.name}
                 </DialogTitle>
-                <div className="mt-0.5 text-[11.5px] text-fg-3">
+                <div className="mt-0.5 text-[11px] text-fg-3">
                   {inspectTool.sourceLabel}
                   {inspectTool.version ? ` · v${inspectTool.version}` : ""}
                 </div>
@@ -181,7 +183,10 @@ export function ToolsView() {
                 <X className="size-4" />
               </DialogClose>
             </div>
-            <div className="thin-scroll min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[12px]">
+            <div
+              ref={bodyScrollRef}
+              className="thin-scroll min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3 text-[11.5px]"
+            >
               {inspectTool.description && (
                 <p className="text-[12.5px] text-fg-2">{inspectTool.description}</p>
               )}

@@ -88,7 +88,7 @@ export function StrategyPicker({
   };
 
   return (
-    <div role="radiogroup" aria-label="路由策略" className="flex flex-col gap-1" onKeyDown={onKey}>
+    <div role="radiogroup" aria-label="路由策略" className="flex flex-col gap-0.5" onKeyDown={onKey}>
       {kinds.map((k) => {
         const meta = STRATEGY_META[k];
         const selected = value.kind === k;
@@ -103,7 +103,7 @@ export function StrategyPicker({
           <div
             key={k}
             className={cn(
-              "rounded-[9px] transition-colors duration-100",
+              "rounded-[8px] transition-colors duration-100",
               selected
                 ? "bg-accent-soft shadow-[inset_0_0_0_1px_var(--qq-accent)]"
                 : "hover:bg-hover",
@@ -118,13 +118,13 @@ export function StrategyPicker({
               tabIndex={selected ? 0 : -1}
               onClick={() => !disabled && choose(k)}
               className={cn(
-                "flex w-full items-start gap-2.5 px-2.5 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent/50 rounded-[9px]",
+                "flex w-full items-start gap-2 px-2.5 py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent/50 rounded-[8px]",
                 disabled && "opacity-50",
               )}
             >
               <span
                 className={cn(
-                  "mt-[2px] flex size-[14px] shrink-0 items-center justify-center rounded-full",
+                  "mt-[2px] flex size-[13px] shrink-0 items-center justify-center rounded-full",
                   selected
                     ? "bg-accent"
                     : "bg-surface shadow-[inset_0_0_0_1px_var(--qq-line-strong)] dark:bg-white/5",
@@ -133,9 +133,9 @@ export function StrategyPicker({
                 {selected && <span className="size-[5px] rounded-full bg-white" />}
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block text-[13px] font-medium text-fg">{title}</span>
+                <span className="block text-[12.5px] font-medium text-fg">{title}</span>
                 {k === "inherit" && (
-                  <span className="mt-0.5 block text-[11.5px] leading-snug text-fg-2">{desc}</span>
+                  <span className="mt-0.5 block text-[11px] leading-snug text-fg-2">{desc}</span>
                 )}
               </span>
             </button>
@@ -148,7 +148,7 @@ export function StrategyPicker({
               />
             )}
             {disabled && bypass.reason && (
-              <div className="flex gap-1.5 px-2.5 pb-2 pl-[34px] text-[11.5px] leading-snug text-fg-2">
+              <div className="flex gap-1.5 px-2.5 pb-1.5 pl-[30px] text-[11px] leading-snug text-fg-2">
                 <Info className="mt-px size-3 shrink-0 text-fg-3" />
                 <span>
                   {bypass.reason}{" "}

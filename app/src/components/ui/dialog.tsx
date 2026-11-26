@@ -73,7 +73,7 @@ export function Drawer({
   open,
   onOpenChange,
   children,
-  width = 460,
+  width = 440,
   modal = true,
   label,
 }: {
@@ -87,11 +87,12 @@ export function Drawer({
   return (
     <Dialog.Root open={open} onOpenChange={(v) => onOpenChange(v)} modal={modal}>
       <Dialog.Portal container={windowRef}>
-        <Dialog.Backdrop className="absolute inset-0 top-[52px] z-[55] bg-black/[0.06] transition-opacity duration-150 data-ending-style:opacity-0 data-starting-style:opacity-0 dark:bg-black/25" />
+        <Dialog.Backdrop className="absolute inset-0 top-12 z-[55] bg-black/[0.06] transition-opacity duration-150 data-ending-style:opacity-0 data-starting-style:opacity-0 dark:bg-black/25" />
         <Dialog.Popup
           aria-label={label}
+          initialFocus={false}
           style={{ width: `min(${width}px, calc(100% - 24px))` }}
-          className="shadow-pop absolute top-[52px] right-0 bottom-0 z-[56] flex flex-col overflow-hidden rounded-tl-[10px] bg-raised text-fg outline-none transition-[opacity,transform] duration-200 ease-out data-ending-style:translate-x-6 data-ending-style:opacity-0 data-starting-style:translate-x-6 data-starting-style:opacity-0"
+          className="shadow-pop absolute top-12 right-0 bottom-0 z-[56] flex flex-col overflow-hidden rounded-tl-[10px] bg-raised text-fg outline-none transition-[opacity,transform] duration-200 ease-out data-ending-style:translate-x-6 data-ending-style:opacity-0 data-starting-style:translate-x-6 data-starting-style:opacity-0 [&>*]:min-h-0"
         >
           {children}
         </Dialog.Popup>

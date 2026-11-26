@@ -35,7 +35,7 @@
 }
 
 :root {
-  --qq-font-scale: 1.18;
+  --qq-font-scale: 1.04;
   --text-xs: calc(0.75rem * var(--qq-font-scale));
   --text-sm: calc(0.875rem * var(--qq-font-scale));
   --text-base: calc(1rem * var(--qq-font-scale));

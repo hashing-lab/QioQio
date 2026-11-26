@@ -14,12 +14,12 @@ import {
 } from "../src/core/fontScaleCss";
 
 describe("fontScale", () => {
-  it("defaults to standard preset with 1.18x scale and 15px body size", () => {
+  it("defaults to standard preset with 1.04x scale and 13.5px body size", () => {
     expect(DEFAULT_FONT_SIZE_PRESET).toBe("standard");
-    expect(DEFAULT_FONT_SCALE_NUMBER).toBe(1.18);
+    expect(DEFAULT_FONT_SCALE_NUMBER).toBe(1.04);
     const std = getFontSizeOption("standard");
-    expect(std.scale).toBe(1.18);
-    expect(std.bodyPx).toBe(15);
+    expect(std.scale).toBe(1.04);
+    expect(std.bodyPx).toBe(13.5);
   });
 
   it("orders presets with strictly increasing scale factors", () => {
@@ -61,7 +61,7 @@ describe("fontScale", () => {
     } as unknown as HTMLElement;
 
     applyFontSizePresetToDom("large", fakeRoot);
-    expect(props.get("--qq-font-scale")).toBe("1.28");
+    expect(props.get("--qq-font-scale")).toBe("1.16");
     expect(fakeRoot.dataset.fontSize).toBe("large");
   });
 });
@@ -74,14 +74,14 @@ describe("scalePxFontSizesInCss", () => {
       ".c{font-size:12px!important}",
     ].join("\n");
     const output = scalePxFontSizesInCss(input);
-    expect(output).toContain("font-size:calc(11px * var(--qq-font-scale, 1.18));");
-    expect(output).toContain("font-size:calc(11.5px * var(--qq-font-scale, 1.18))");
-    expect(output).toContain("font-size:calc(12px * var(--qq-font-scale, 1.18))!important");
+    expect(output).toContain("font-size:calc(11px * var(--qq-font-scale, 1.04));");
+    expect(output).toContain("font-size:calc(11.5px * var(--qq-font-scale, 1.04))");
+    expect(output).toContain("font-size:calc(12px * var(--qq-font-scale, 1.04))!important");
   });
 
   it("preserves calc(), var(), relative units, and custom properties idempotently", () => {
     const input = [
-      ":root{--qq-font-scale:1.18;--foo-font-size:12px}",
+      ":root{--qq-font-scale:1.04;--foo-font-size:12px}",
       "body{font-size:calc(13px * var(--qq-font-scale))}",
       ".xs{font-size:var(--text-xs)}",
       ".em{font-size:1em}",

@@ -33,6 +33,11 @@ export function PluginsExtensionsView() {
   const [detailPlugin, setDetailPlugin] = React.useState<PluginRecord | null>(null);
   const [techOpen, setTechOpen] = React.useState(false);
   const [updatesOpen, setUpdatesOpen] = React.useState(false);
+  const bodyScrollRef = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    if (bodyScrollRef.current) bodyScrollRef.current.scrollTop = 0;
+  }, [detailPlugin?.manifest.pluginId]);
 
   const pluginById = React.useMemo(() => {
     const map = new Map<string, PluginRecord>();
@@ -263,7 +268,7 @@ export function PluginsExtensionsView() {
                     setTechOpen(false);
                     setDetailPlugin(p);
                   }}
-                  className="flex cursor-default items-center justify-between gap-3 px-4 py-3 text-[12px] hover:bg-hover"
+                  className="flex cursor-default items-center justify-between gap-3 px-3.5 py-2 text-[12px] hover:bg-hover"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
@@ -407,12 +412,12 @@ export function PluginsExtensionsView() {
         open={Boolean(detailPlugin)}
         onOpenChange={(v) => !v && setDetailPlugin(null)}
         label="插件详情"
-        width={480}
+        width={440}
       >
         {detailPlugin && (
-          <div className="flex h-full flex-col">
-            <div className="flex items-center gap-2 border-b border-line px-5 py-3.5">
-              <DialogTitle className="flex-1 truncate text-[15px] font-semibold">
+          <div className="flex h-full min-h-0 flex-col">
+            <div className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-2.5">
+              <DialogTitle className="flex-1 truncate text-[14px] font-semibold">
                 {detailPlugin.manifest.name}
               </DialogTitle>
               <DialogClose
@@ -422,7 +427,10 @@ export function PluginsExtensionsView() {
                 <X className="size-4" />
               </DialogClose>
             </div>
-            <div className="thin-scroll min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[12px]">
+            <div
+              ref={bodyScrollRef}
+              className="thin-scroll min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3 text-[11.5px]"
+            >
               {detailPlugin.manifest.description && (
                 <p className="text-[12.5px] text-fg-2">{detailPlugin.manifest.description}</p>
               )}

@@ -59,7 +59,7 @@ export function Traffic() {
   const tab = useQio((s) => s.trafficTab);
   return (
     <div className="flex h-full flex-col">
-      <div className="flex flex-wrap items-center gap-3 px-5 pt-4 pb-3">
+      <div className="flex flex-wrap items-center gap-3 px-4 pt-3 pb-2.5">
         <Segmented
           size="md"
           value={tab}
