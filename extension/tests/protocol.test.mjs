@@ -45,16 +45,18 @@ describe("extension protocol helpers", () => {
           name: "qioqio.skills.search",
           origin: "builtin",
           description: "Search skills",
-          policyDecision: "allow",
+          effectivePolicy: "allow",
+          requiresApproval: false,
         },
         {
           name: "mcp.fs.write",
           origin: "mcp",
           description: "Write file",
-          policyDecision: "ask",
+          effectivePolicy: "ask",
+          requiresApproval: true,
         },
       ],
-      skills: [{ id: "pdf", name: "PDF Helper", policyDecision: "allow" }],
+      skills: [{ id: "pdf", name: "PDF Helper", effectivePolicy: "allow" }],
     });
     expect(text).toContain("[QioQio Dynamic Capabilities v1 (rev 7)]");
     expect(text).toContain(TOOL_CALL_START);

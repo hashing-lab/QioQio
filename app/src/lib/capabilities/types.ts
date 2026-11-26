@@ -1,6 +1,6 @@
 export type CapabilitySourceId = "qioqio" | "claude-code" | "pi" | "codex";
 
-export type PolicyDecisionMode = "allow" | "ask" | "deny";
+export type PolicyDecisionMode = "always_allow" | "allow" | "auto" | "ask" | "deny";
 
 export type CapabilityStage = "discovered" | "parsed" | "registered" | "allowed" | "callable";
 
@@ -350,6 +350,7 @@ export type GlobalCapabilityPolicy = {
   defaultSkillPolicy: PolicyDecisionMode | string;
   defaultToolPolicy: PolicyDecisionMode | string;
   defaultMcpPolicy: PolicyDecisionMode | string;
+  workspaceRoots?: string[];
 };
 
 export type WebsiteCapabilityPolicy = {
@@ -435,6 +436,8 @@ export type CapabilityGovernanceState = {
   revision?: number;
   skillEnabled: Record<string, boolean>;
   toolEnabled: Record<string, boolean>;
+  skillPolicies?: Record<string, PolicyDecisionMode | string>;
+  toolPolicies?: Record<string, PolicyDecisionMode | string>;
   mcpServerEnabled: Record<string, boolean>;
   mcpToolEnabled: Record<string, boolean>;
   mcpAuthorized?: Record<string, boolean>;

@@ -74,8 +74,8 @@ export function detectSiteFromUrl(rawUrl) {
 /**
  * Build compact capability preamble aligned with daemon `CapabilityLoopBridge`.
  * @param {{
- *   tools?: Array<{ id?: string, name: string, origin?: string, source?: string, description?: string, policyDecision?: string }>,
- *   skills?: Array<{ id: string, name: string, description?: string, policyDecision?: string }>,
+ *   tools?: Array<{ id?: string, name: string, origin?: string, source?: string, description?: string, policyDecision?: string, effectivePolicy?: string, requiresApproval?: boolean }>,
+ *   skills?: Array<{ id: string, name: string, description?: string, policyDecision?: string, effectivePolicy?: string, requiresApproval?: boolean }>,
  *   revision?: number,
  *   siteName?: string,
  * }} opts
@@ -87,13 +87,15 @@ export function buildCapabilityPreamble(opts = {}) {
 
   const toolLines = tools.slice(0, 32).map((t) => {
     const origin = t.origin || t.source || "local";
-    const approvalHint = t.policyDecision === "ask" ? " [requires approval]" : "";
+    const eff = t.effectivePolicy || t.policyDecision;
+    const approvalHint = t.requiresApproval || eff === "ask" ? " [requires approval]" : "";
     const desc = String(t.description || "").replace(/\s+/g, " ").trim();
     return `- ${t.name} (${origin})${approvalHint} : ${desc}`;
   });
 
   const skillHints = skills.slice(0, 20).map((s) => {
-    const approvalHint = s.policyDecision === "ask" ? " | requires approval" : "";
+    const eff = s.effectivePolicy || s.policyDecision;
+    const approvalHint = s.requiresApproval || eff === "ask" ? " | requires approval" : "";
     return `${s.name} [${s.id}${approvalHint}]`;
   });
 

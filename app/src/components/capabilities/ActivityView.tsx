@@ -23,12 +23,14 @@ function approvalStatusLabel(st: string): { label: string; tone: UnifiedActivity
   switch (st) {
     case "approved_once":
       return { label: "已允许一次", tone: "emerald" };
+    case "approved_persist":
     case "approved_persisted":
-      return { label: "已设为允许", tone: "emerald" };
+      return { label: "已设为始终允许", tone: "emerald" };
     case "denied_once":
       return { label: "已拒绝", tone: "red" };
+    case "denied_persist":
     case "denied_persisted":
-      return { label: "已设为拒绝", tone: "red" };
+      return { label: "已设为始终拒绝", tone: "red" };
     case "timed_out":
       return { label: "已超时", tone: "amber" };
     case "invalidated":
@@ -194,7 +196,7 @@ export function ActivityView() {
                   <div className="text-[11.5px] text-fg-2">{ap.sideEffectsHint}</div>
                 )}
                 {ap.argumentsSummary && (
-                  <pre className="thin-scroll max-h-24 overflow-auto rounded border border-line bg-raised px-2.5 py-1.5 font-mono text-[11px] text-fg">
+                  <pre className="thin-scroll max-h-48 overflow-auto whitespace-pre-wrap rounded border border-line bg-raised px-2.5 py-1.5 font-mono text-[11px] text-fg">
                     {ap.argumentsSummary}
                   </pre>
                 )}

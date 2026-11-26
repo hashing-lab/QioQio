@@ -705,7 +705,10 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(
+            tools.len(),
+            crate::capabilities::default_builtin_handler_ids().len()
+        );
 
         let res_list = srv
             .handle_post(

@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ use tokio::sync::{Notify, watch};
 use crate::agents::AgentRegistry;
 use crate::approvals::{
     ApprovalDecisionKind, ApprovalManager, ApprovalMode, ApprovalOutcome, ApprovalRequest,
-    ApprovalStatus, side_effects_hint_for_tool, summarize_args,
+    ApprovalStatus, side_effects_hint_for_tool,
 };
 use crate::capabilities::{
     CapabilityDecision, CapabilityStage, CapabilityStore, DiscoveredToolRecord,
@@ -241,6 +241,7 @@ pub struct ToolRuntime {
     admission: Mutex<AdmissionState>,
     recent: Mutex<VecDeque<ToolExecutionRecord>>,
     seq: AtomicU64,
+    blocked_control_port: Arc<AtomicU16>,
     probe: RwLock<Option<Arc<AdmissionProbe>>>,
 }
 
@@ -260,6 +261,7 @@ impl ToolRuntime {
             admission: Mutex::new(AdmissionState::default()),
             recent: Mutex::new(VecDeque::new()),
             seq: AtomicU64::new(1),
+            blocked_control_port: Arc::new(AtomicU16::new(18082)),
             probe: RwLock::new(None),
         });
 
@@ -336,11 +338,22 @@ impl ToolRuntime {
                     plane: Arc::clone(&deps.plane),
                 }),
             );
+            crate::local_tools::register_local_tool_handlers(
+                |name, handler| {
+                    handlers.insert(name, handler);
+                },
+                Arc::clone(&deps.capabilities),
+                Arc::clone(&rt.blocked_control_port),
+            );
         }
 
         rt.capabilities
             .sync_registered_handlers(rt.registered_ids(), now_unix_ms());
         rt
+    }
+
+    pub fn set_blocked_control_port(&self, port: u16) {
+        self.blocked_control_port.store(port, Ordering::Relaxed);
     }
 
     #[must_use]
@@ -754,7 +767,11 @@ impl ToolRuntime {
                 agent_id: agent_id.map(str::to_string),
                 site_domain: site_domain.map(str::to_string),
                 session_id: session_id.map(str::to_string),
-                arguments_summary: summarize_args(&normalized_args),
+                arguments_summary: crate::local_tools::format_approval_summary(
+                    &tool.name,
+                    &normalized_args,
+                    &self.capabilities.workspace_roots(),
+                ),
                 side_effects_hint: side_effects_hint_for_tool(
                     &tool.origin,
                     tool.read_only,
@@ -2022,7 +2039,10 @@ mod tests {
             .execute_tool("qioqio.runtime.status", json!({}), None, None, None, None)
             .await;
         assert!(status.ok, "{status:?}");
-        assert_eq!(status.output["callableToolCount"], 10);
+        assert_eq!(
+            status.output["callableToolCount"],
+            crate::capabilities::default_builtin_handler_ids().len()
+        );
 
         let sid = found.output["skills"][0]["id"]
             .as_str()

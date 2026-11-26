@@ -20,6 +20,7 @@ import {
 } from "./lib/protocol.js";
 
 const SELECTION_KEY = "qioqio_extension_selected_v1";
+const AUTO_RUN_KEY = "qioqio_extension_auto_run_v1";
 
 const state = {
   config: { controlPort: 18082, token: "" },
@@ -31,6 +32,8 @@ const state = {
   searchQuery: "",
   detectedCalls: [],
   callResults: new Map(),
+  autoExecutedKeys: new Set(),
+  autoRunAllowed: false,
   pendingApprovals: [],
   history: [],
   activeTab: "capabilities",
@@ -214,15 +217,19 @@ function sessionIdForActiveTab() {
   return `ext:${domain}:${tab}`;
 }
 
+function effectiveToolPolicy(tool) {
+  return tool.effectivePolicy || tool.policyDecision || "ask";
+}
+
 function callableTools() {
   return (state.snapshot?.tools || []).filter(
-    (t) => t.hasHandler && t.callable && t.policyDecision !== "deny",
+    (t) => t.hasHandler && t.callable && effectiveToolPolicy(t) !== "deny",
   );
 }
 
 function callableSkills() {
   return (state.snapshot?.skills || []).filter(
-    (s) => s.callable && s.policyDecision !== "deny",
+    (s) => s.callable && (s.effectivePolicy || s.policyDecision) !== "deny",
   );
 }
 
@@ -238,29 +245,47 @@ async function saveSelection() {
 
 async function restoreSelection() {
   if (!chrome.storage?.local) return;
-  const raw = await chrome.storage.local.get(SELECTION_KEY);
+  const raw = await chrome.storage.local.get([SELECTION_KEY, AUTO_RUN_KEY]);
   const saved = raw?.[SELECTION_KEY];
   if (saved) {
     state.selectedToolIds = new Set(Array.isArray(saved.tools) ? saved.tools : []);
     state.selectedSkillIds = new Set(Array.isArray(saved.skills) ? saved.skills : []);
   }
+  state.autoRunAllowed = Boolean(raw?.[AUTO_RUN_KEY]);
+  const chk = el("chk-auto-run");
+  if (chk) chk.checked = state.autoRunAllowed;
 }
+
+const COMMON_TOOL_ORDER = [
+  "qioqio.fs.list_dir",
+  "qioqio.fs.find_files",
+  "qioqio.fs.read_file",
+  "qioqio.fs.search",
+  "qioqio.fs.edit_file",
+  "qioqio.fs.write_file",
+  "qioqio.git.status",
+  "qioqio.git.diff",
+  "qioqio.git.log",
+  "qioqio.shell.exec",
+  "qioqio.skills.search",
+  "qioqio.skills.load",
+];
 
 function selectCommonDefaults() {
   const tools = callableTools();
   const nextTools = new Set();
+  for (const name of COMMON_TOOL_ORDER) {
+    const found = tools.find((t) => t.name === name);
+    if (found) nextTools.add(found.id);
+  }
   for (const t of tools) {
-    if (
-      t.name.startsWith("qioqio.skills.") ||
-      t.name.startsWith("qioqio.tools.") ||
-      t.origin === "mcp"
-    ) {
+    if (nextTools.size >= 16) break;
+    if (t.name.startsWith("qioqio.tools.") || t.origin === "mcp") {
       nextTools.add(t.id);
     }
-    if (nextTools.size >= 12) break;
   }
   if (nextTools.size === 0) {
-    for (const t of tools.slice(0, 8)) {
+    for (const t of tools.slice(0, 10)) {
       nextTools.add(t.id);
     }
   }
@@ -333,7 +358,15 @@ function renderCapabilities() {
       main.className = "check-main";
       const title = document.createElement("div");
       title.className = "check-title";
-      title.textContent = `${tool.name}${tool.policyDecision === "ask" ? " · 需审批" : ""}`;
+      const rawCfgMode = state.snapshot?.governance?.toolPolicies?.[tool.id];
+      const badgeText = tool.requiresApproval || effectiveToolPolicy(tool) === "ask"
+        ? " · 需审批"
+        : rawCfgMode === "always_allow"
+          ? " · 始终允许"
+          : rawCfgMode === "auto" || state.snapshot?.governance?.policies?.global?.defaultToolPolicy === "auto"
+            ? " · 自动放行"
+            : "";
+      title.textContent = `${tool.name}${badgeText}`;
       const sub = document.createElement("div");
       sub.className = "check-sub";
       sub.textContent = tool.description || tool.sourceLabel || tool.source;
@@ -456,7 +489,7 @@ function renderCalls() {
   }
 
   for (const call of state.detectedCalls) {
-    const key = `${call.id}::${call.name}`;
+    const key = callDedupeKey(call);
     const resState = state.callResults.get(key);
 
     const card = document.createElement("div");
@@ -597,6 +630,25 @@ async function fillActiveTab(text, okMsg) {
   }
 }
 
+function callDedupeKey(call) {
+  return `${call.id}::${call.name}::${JSON.stringify(call.arguments || {})}`;
+}
+
+function maybeAutoExecuteCalls(calls) {
+  if (!state.autoRunAllowed || !state.config.token || !Array.isArray(calls)) return;
+  const tools = callableTools();
+  for (const call of calls) {
+    const key = callDedupeKey(call);
+    if (state.autoExecutedKeys.has(key) || state.callResults.has(key)) continue;
+    const matched = tools.find((t) => t.name === call.name || t.id === call.name);
+    const eff = matched ? effectiveToolPolicy(matched) : "ask";
+    if (matched && eff === "allow" && !matched.requiresApproval) {
+      state.autoExecutedKeys.add(key);
+      void handleExecuteCall(call);
+    }
+  }
+}
+
 async function scanActivePage() {
   if (!state.activeTabId || !state.activeSite) {
     state.detectedCalls = [];
@@ -608,6 +660,7 @@ async function scanActivePage() {
     if (res?.ok && res.text) {
       state.detectedCalls = parseToolCallsFromText(res.text);
       renderCalls();
+      maybeAutoExecuteCalls(state.detectedCalls);
     }
   } catch {
     // Content script might not be injected yet on a stale tab
@@ -647,7 +700,7 @@ async function handleApprovalDecision(approvalId, decision) {
 }
 
 async function handleExecuteCall(call) {
-  const key = `${call.id}::${call.name}`;
+  const key = callDedupeKey(call);
   state.callResults.set(key, { running: true });
   renderCalls();
 
@@ -821,6 +874,15 @@ function wireEvents() {
     void copyText(computeCurrentPreamble(), "能力声明已复制到剪贴板");
   });
   el("btn-rescan").addEventListener("click", () => void scanActivePage());
+  el("chk-auto-run").addEventListener("change", (e) => {
+    state.autoRunAllowed = Boolean(e.target.checked);
+    if (chrome.storage?.local) {
+      void chrome.storage.local.set({ [AUTO_RUN_KEY]: state.autoRunAllowed });
+    }
+    if (state.autoRunAllowed) {
+      maybeAutoExecuteCalls(state.detectedCalls);
+    }
+  });
   el("btn-refresh-history").addEventListener("click", () => void refreshHistory());
   el("btn-parse-manual").addEventListener("click", () => {
     const raw = el("manual-call-input").value || "";
@@ -850,6 +912,7 @@ function wireEvents() {
       if (parsed.length > 0) {
         state.detectedCalls = parsed;
         renderCalls();
+        maybeAutoExecuteCalls(parsed);
       }
     }
   });

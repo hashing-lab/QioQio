@@ -380,8 +380,19 @@ body {
   font-size: 11px;
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 140px;
+  max-height: 220px;
   overflow-y: auto;
+}
+
+.inline-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--fg-2);
+  cursor: pointer;
+  user-select: none;
 }
 
 .sticky-footer {

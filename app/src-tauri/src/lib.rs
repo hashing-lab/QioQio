@@ -1275,6 +1275,45 @@ async fn pick_agent_path(kind: Option<String>) -> Result<PickedAgentPath, String
         .map_err(|e| e.to_string())
 }
 
+#[cfg(target_os = "macos")]
+fn pick_workspace_directory_blocking() -> Result<Option<String>, String> {
+    let script = "try\nPOSIX path of (choose folder with prompt \"选择允许 QioQio 访问的工作区目录\")\non error number -128\nreturn \"__QIO_CANCELLED__\"\nend try";
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .output()
+        .map_err(|e| format!("无法打开目录选择器：{e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "目录选择器调用失败".to_string()
+        } else {
+            stderr
+        });
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() || text == "__QIO_CANCELLED__" {
+        return Ok(None);
+    }
+    let clean = text.trim_end_matches('/');
+    Ok(Some(if clean.is_empty() {
+        "/".to_string()
+    } else {
+        clean.to_string()
+    }))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pick_workspace_directory_blocking() -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+#[tauri::command]
+async fn pick_workspace_directory() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(pick_workspace_directory_blocking)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn emergency_restore_proxy_local(force: bool) -> Result<LocalEmergencyRestoreResult, String> {
     tauri::async_runtime::spawn_blocking(move || emergency_restore_local_guarded(force))
@@ -1554,6 +1593,7 @@ pub fn run() {
             emergency_restore_proxy_local,
             restart_daemon,
             pick_agent_path,
+            pick_workspace_directory,
             take_pending_extension_login,
             quit_app
         ])

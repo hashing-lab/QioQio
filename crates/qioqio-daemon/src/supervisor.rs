@@ -1904,6 +1904,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
             process: Arc::clone(&system_proxy_context.process),
             bus: Arc::clone(&bus),
         });
+    tool_runtime.set_blocked_control_port(control_port);
     let mcp_client = crate::mcp_client::McpClientManager::new(
         paths.mcp_secrets_file(),
         Arc::clone(&capabilities),

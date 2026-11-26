@@ -35,6 +35,7 @@ pub mod extensions;
 pub mod health;
 pub mod instance;
 pub mod launch;
+pub mod local_tools;
 pub mod logging;
 pub mod mcp_client;
 pub mod mcp_server;

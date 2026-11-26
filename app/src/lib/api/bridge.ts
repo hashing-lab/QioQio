@@ -333,6 +333,14 @@ export async function pickAgentPathFromHost(kind?: "app" | "cli"): Promise<Picke
   return await invoke<PickedAgentPath>("pick_agent_path", { kind: kind ?? null });
 }
 
+export async function pickWorkspaceDirectoryFromHost(): Promise<string | null> {
+  if (!hasTauriRuntime()) {
+    return null;
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return await invoke<string | null>("pick_workspace_directory");
+}
+
 export function controlOrigin(): string {
   const b = getBridge();
   if (b.baseUrl) return b.baseUrl.replace(/\/$/, "");

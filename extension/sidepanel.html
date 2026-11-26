@@ -120,7 +120,10 @@
           <section id="panel-calls" class="panel">
             <div class="toolbar">
               <button id="btn-rescan" class="btn btn-xs">扫描当前回复</button>
-              <span class="muted small-note">仅由你确认后执行</span>
+              <label class="inline-toggle" title="仅自动执行无需审批的工具；需审批的操作仍会弹出确认卡片">
+                <input id="chk-auto-run" type="checkbox" />
+                <span>自动执行已放行工具</span>
+              </label>
             </div>
 
             <div id="approvals-section" class="sub-section hidden">

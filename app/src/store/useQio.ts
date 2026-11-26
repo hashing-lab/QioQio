@@ -579,6 +579,10 @@ type Actions = {
   ) => void;
   restoreProviderAlerts: (providerIds: string[]) => void;
   updateCapabilityPolicies: (policies: CapabilityPolicies, note?: string) => Promise<void>;
+  setToolPolicyMode: (
+    toolId: string,
+    mode: "inherit" | "always_allow" | "allow" | "auto" | "ask" | "deny",
+  ) => Promise<void>;
   clearCapabilityActivity: () => Promise<void>;
   refreshCapabilityUpdates: () => Promise<void>;
   checkCapabilityUpdates: (target?: { targetKind: string; targetId: string }) => Promise<void>;
@@ -2646,6 +2650,74 @@ export const useQio = create<Store>()(
             detail:
               note ??
               `网站 ${policies.websites.length} · Agent ${policies.agentClients.length} · MCP ${policies.mcpServers.length}`,
+            source: "qioqio",
+            level: "ok",
+          },
+          "已保存",
+        );
+      },
+      setToolPolicyMode: async (toolId, mode) => {
+        const snap = get().capabilities;
+        const tool = snap.tools.find((t) => t.id === toolId);
+        const toolName = tool?.name ?? toolId;
+        await commitCapabilityGovernance(
+          set,
+          get,
+          (cur) => {
+            const nextToolPolicies = { ...(cur.governance.toolPolicies ?? {}) };
+            const nextToolEnabled = { ...cur.governance.toolEnabled };
+            const nextMcpToolEnabled = { ...cur.governance.mcpToolEnabled };
+            let nextMcpTools = cur.governance.policies.mcpTools;
+
+            if (mode === "inherit") {
+              delete nextToolPolicies[toolId];
+              delete nextToolEnabled[toolId];
+              delete nextMcpToolEnabled[toolId];
+              if (tool?.parentMcpId) {
+                nextMcpTools = nextMcpTools.filter((p) => p.toolId !== toolId);
+              }
+            } else {
+              nextToolPolicies[toolId] = mode;
+              if (mode === "always_allow" || mode === "allow") {
+                nextToolEnabled[toolId] = true;
+                if (tool?.parentMcpId) nextMcpToolEnabled[toolId] = true;
+              } else if (mode === "deny") {
+                nextToolEnabled[toolId] = false;
+                if (tool?.parentMcpId) nextMcpToolEnabled[toolId] = false;
+              } else {
+                delete nextToolEnabled[toolId];
+                delete nextMcpToolEnabled[toolId];
+              }
+              if (tool?.parentMcpId) {
+                nextMcpTools = [
+                  ...nextMcpTools.filter((p) => p.toolId !== toolId),
+                  {
+                    toolId,
+                    serverId: tool.parentMcpId,
+                    toolName: tool.name,
+                    mode,
+                  },
+                ];
+              }
+            }
+
+            return {
+              ...cur.governance,
+              toolPolicies: nextToolPolicies,
+              toolEnabled: nextToolEnabled,
+              mcpToolEnabled: nextMcpToolEnabled,
+              policies: {
+                ...cur.governance.policies,
+                mcpTools: nextMcpTools,
+              },
+            };
+          },
+          {
+            id: `act-tool-pol-${Date.now()}`,
+            at: Date.now(),
+            kind: "policy",
+            title: `工具权限变更：${toolName}`,
+            detail: mode === "inherit" ? "恢复继承默认" : mode,
             source: "qioqio",
             level: "ok",
           },

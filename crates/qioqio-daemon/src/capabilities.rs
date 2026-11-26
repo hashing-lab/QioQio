@@ -89,7 +89,9 @@ impl CapabilityDecision {
 /// 配置策略模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyMode {
+    AlwaysAllow,
     Allow,
+    Auto,
     Ask,
     Deny,
     Inherit,
@@ -98,11 +100,32 @@ pub enum PolicyMode {
 #[must_use]
 pub fn parse_policy_mode(raw: &str) -> PolicyMode {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "always_allow" | "always-allow" | "alwaysallow" => PolicyMode::AlwaysAllow,
         "allow" => PolicyMode::Allow,
+        "auto" => PolicyMode::Auto,
         "ask" => PolicyMode::Ask,
         "deny" => PolicyMode::Deny,
         _ => PolicyMode::Inherit,
     }
+}
+
+/// 归一化受支持的配置策略字符串；未知值返回 `None`。
+#[must_use]
+pub fn normalize_policy_mode_str(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "always_allow" | "always-allow" | "alwaysallow" => Some("always_allow"),
+        "allow" => Some("allow"),
+        "auto" => Some("auto"),
+        "ask" => Some("ask"),
+        "deny" => Some("deny"),
+        _ => None,
+    }
+}
+
+/// 判断工具在 `auto` 模式下是否可自动放行（只读且非剪贴板读取类工具自动放行；写操作/命令执行/本地请求/剪贴板需审批）。
+#[must_use]
+pub fn is_auto_allowed_tool(tool: &DiscoveredToolRecord) -> bool {
+    tool.read_only && tool.name != "qioqio.clipboard.read"
 }
 
 /// 权威权限评估结果（附带版本与快照 Revision 供执行准入二次核验）。
@@ -354,6 +377,8 @@ pub struct GlobalCapabilityPolicy {
     pub default_skill_policy: String,
     pub default_tool_policy: String,
     pub default_mcp_policy: String,
+    #[serde(default)]
+    pub workspace_roots: Vec<String>,
 }
 
 impl Default for GlobalCapabilityPolicy {
@@ -366,6 +391,7 @@ impl Default for GlobalCapabilityPolicy {
             default_skill_policy: "allow".into(),
             default_tool_policy: "ask".into(),
             default_mcp_policy: "allow".into(),
+            workspace_roots: Vec::new(),
         }
     }
 }
@@ -470,6 +496,10 @@ pub struct CapabilityGovernanceState {
     pub revision: u64,
     pub skill_enabled: BTreeMap<String, bool>,
     pub tool_enabled: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub skill_policies: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tool_policies: BTreeMap<String, String>,
     pub mcp_server_enabled: BTreeMap<String, bool>,
     pub mcp_tool_enabled: BTreeMap<String, bool>,
     #[serde(default)]
@@ -489,6 +519,8 @@ impl Default for CapabilityGovernanceState {
             revision: 0,
             skill_enabled: BTreeMap::new(),
             tool_enabled: BTreeMap::new(),
+            skill_policies: BTreeMap::new(),
+            tool_policies: BTreeMap::new(),
             mcp_server_enabled: BTreeMap::new(),
             mcp_tool_enabled: BTreeMap::new(),
             mcp_authorized: BTreeMap::new(),
@@ -613,6 +645,19 @@ impl CapabilityStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .snapshot
+            .clone()
+    }
+
+    #[must_use]
+    pub fn workspace_roots(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot
+            .governance
+            .policies
+            .global
+            .workspace_roots
             .clone()
     }
 
@@ -1248,7 +1293,7 @@ impl CapabilityStore {
         let _ = self.persist_governance_strict(gov);
     }
 
-    /// 显式将单项能力或 MCP Tool 的决策持久化为 `"allow"` / `"ask"` / `"deny"`（供 Ask 审批「始终允许 / 始终拒绝」使用）。
+    /// 显式将单项能力或 MCP Tool 的决策持久化为 `"always_allow"` / `"allow"` / `"auto"` / `"ask"` / `"deny"`。
     ///
     /// # Errors
     /// 非法 `kind`/`mode` 或磁盘持久化失败时返回错误。
@@ -1259,12 +1304,12 @@ impl CapabilityStore {
         mode: &str,
         now_ms: u64,
     ) -> Result<(CapabilityGovernanceState, CapabilityScanOutcome), CapabilityUpdateError> {
-        let normalized_mode = mode.trim().to_ascii_lowercase();
-        if !matches!(normalized_mode.as_str(), "allow" | "ask" | "deny") {
+        let Some(normalized_str) = normalize_policy_mode_str(mode) else {
             return Err(CapabilityUpdateError::Validation(format!(
                 "unsupported policy mode '{mode}'"
             )));
-        }
+        };
+        let normalized_mode = normalized_str.to_string();
 
         let _write_guard = self
             .write_lock
@@ -1280,17 +1325,22 @@ impl CapabilityStore {
         next_gov.revision = next_gov.revision.saturating_add(1);
 
         match kind {
-            "skill" => match normalized_mode.as_str() {
-                "allow" => {
-                    next_gov.skill_enabled.insert(id.to_string(), true);
+            "skill" => {
+                next_gov
+                    .skill_policies
+                    .insert(id.to_string(), normalized_mode.clone());
+                match normalized_mode.as_str() {
+                    "always_allow" | "allow" => {
+                        next_gov.skill_enabled.insert(id.to_string(), true);
+                    }
+                    "deny" => {
+                        next_gov.skill_enabled.insert(id.to_string(), false);
+                    }
+                    _ => {
+                        next_gov.skill_enabled.remove(id);
+                    }
                 }
-                "deny" => {
-                    next_gov.skill_enabled.insert(id.to_string(), false);
-                }
-                _ => {
-                    next_gov.skill_enabled.remove(id);
-                }
-            },
+            }
             "tool" => {
                 let maybe_mcp = guard
                     .snapshot
@@ -1302,8 +1352,11 @@ impl CapabilityStore {
                             .as_ref()
                             .map(|mid| (mid.clone(), t.name.clone()))
                     });
+                next_gov
+                    .tool_policies
+                    .insert(id.to_string(), normalized_mode.clone());
                 match normalized_mode.as_str() {
-                    "allow" => {
+                    "always_allow" | "allow" => {
                         next_gov.tool_enabled.insert(id.to_string(), true);
                         if maybe_mcp.is_some() {
                             next_gov.mcp_tool_enabled.insert(id.to_string(), true);
@@ -1340,7 +1393,7 @@ impl CapabilityStore {
             }
             "mcp_server" | "mcp" => {
                 match normalized_mode.as_str() {
-                    "allow" => {
+                    "always_allow" | "allow" => {
                         next_gov.mcp_server_enabled.insert(id.to_string(), true);
                     }
                     "deny" => {
@@ -3126,6 +3179,19 @@ pub fn default_builtin_handler_ids() -> BTreeSet<String> {
         "qioqio.agents.list",
         "qioqio.requests.recent",
         "qioqio.policy.dry_run",
+        "qioqio.fs.list_dir",
+        "qioqio.fs.find_files",
+        "qioqio.fs.read_file",
+        "qioqio.fs.search",
+        "qioqio.fs.edit_file",
+        "qioqio.fs.write_file",
+        "qioqio.git.status",
+        "qioqio.git.diff",
+        "qioqio.git.log",
+        "qioqio.shell.exec",
+        "qioqio.clipboard.read",
+        "qioqio.clipboard.write",
+        "qioqio.http.local_request",
     ]
     .into_iter()
     .map(str::to_string)
@@ -3363,6 +3429,241 @@ fn build_tools_catalog(
                     "agentId": { "type": "string" }
                 },
                 "required": ["host", "port"],
+                "additionalProperties": false
+            }),
+        ),
+        builtin_tool_record(
+            "tool-native-fs-list-dir",
+            "qioqio.fs.list_dir",
+            "列出工作区白名单目录内的文件与子目录结构（自动跳过依赖与构建产物目录）",
+            "native",
+            "qioqio-daemon::LocalFsTools",
+            true,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "maxDepth": { "type": "integer", "minimum": 1, "maximum": 5 },
+                    "maxEntries": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "includeHidden": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        builtin_tool_record(
+            "tool-native-fs-find-files",
+            "qioqio.fs.find_files",
+            "在工作区白名单目录内按 glob 模式查找文件（如 **/*.rs、src/*.ts）",
+            "native",
+            "qioqio-daemon::LocalFsTools",
+            true,
+            json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "minLength": 1 },
+                    "path": { "type": "string" },
+                    "maxResults": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "includeHidden": { "type": "boolean" }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }),
+        ),
+        builtin_tool_record(
+            "tool-native-fs-read-file",
+            "qioqio.fs.read_file",
+            "按起止行号读取工作区白名单目录内的文本文件（自动拒绝敏感凭证与二进制文件）",
+            "native",
+            "qioqio-daemon::LocalFsTools",
+            true,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "minLength": 1 },
+                    "startLine": { "type": "integer", "minimum": 1 },
+                    "endLine": { "type": "integer", "minimum": 1 },
+                    "maxBytes": { "type": "integer", "minimum": 256, "maximum": 64000 }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        ),
+        builtin_tool_record(
+            "tool-native-fs-search",
+            "qioqio.fs.search",
+            "在工作区白名单目录内按文本或正则搜索文件内容，返回命中文件路径、行号与片段",
+            "native",
+            "qioqio-daemon::LocalFsTools",
+            true,
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "minLength": 1 },
+                    "path": { "type": "string" },
+                    "filePattern": { "type": "string" },
+                    "isRegex": { "type": "boolean" },
+                    "caseSensitive": { "type": "boolean" },
+                    "maxMatches": { "type": "integer", "minimum": 1, "maximum": 200 }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+        ),
+        builtin_tool_record(
+            "tool-native-fs-edit-file",
+            "qioqio.fs.edit_file",
+            "精准替换工作区白名单目录内文件中的指定文本片段（原子写入，审批时展示 Diff）",
+            "native",
+            "qioqio-daemon::LocalFsTools",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "minLength": 1 },
+                    "oldText": { "type": "string", "minLength": 1 },
+                    "newText": { "type": "string" },
+                    "replaceAll": { "type": "boolean" }
+                },
+                "required": ["path", "oldText", "newText"],
+                "additionalProperties": false
+            }),
+        ),
+        builtin_tool_record(
+            "tool-native-fs-write-file",
+            "qioqio.fs.write_file",
+            "在工作区白名单目录内新建或覆写文本文件（默认禁止意外覆盖，审批时展示预览）",
+            "native",
+            "qioqio-daemon::LocalFsTools",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "minLength": 1 },
+                    "content": { "type": "string" },
+                    "overwrite": { "type": "boolean" },
+                    "createDirs": { "type": "boolean" }
+                },
+                "required": ["path", "content"],
+                "additionalProperties": false
+            }),
+        ),
+        builtin_tool_record(
+            "tool-native-git-status",
+            "qioqio.git.status",
+            "只读查询工作区 Git 仓库当前分支、暂存区、未暂存改动与未跟踪文件",
+            "native",
+            "qioqio-daemon::LocalGitTools",
+            true,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        builtin_tool_record(
+            "tool-native-git-diff",
+            "qioqio.git.diff",
+            "只读查询工作区 Git 仓库的未提交变更、暂存区或指定提交的 Diff",
+            "native",
+            "qioqio-daemon::LocalGitTools",
+            true,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "staged": { "type": "boolean" },
+                    "commit": { "type": "string" },
+                    "filePath": { "type": "string" },
+                    "statOnly": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        builtin_tool_record(
+            "tool-native-git-log",
+            "qioqio.git.log",
+            "只读查询工作区 Git 仓库最近的提交历史摘要",
+            "native",
+            "qioqio-daemon::LocalGitTools",
+            true,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "filePath": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        builtin_tool_record(
+            "tool-native-shell-exec",
+            "qioqio.shell.exec",
+            "在工作区白名单目录内执行本机 Shell 命令（支持超时控制与输出截断）",
+            "native",
+            "qioqio-daemon::LocalShellTool",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "minLength": 1 },
+                    "cwd": { "type": "string" },
+                    "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 120000 }
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }),
+        ),
+        builtin_tool_record(
+            "tool-native-clipboard-read",
+            "qioqio.clipboard.read",
+            "读取当前系统剪贴板文本内容（受隐私保护，auto 模式下仍需人工确认）",
+            "native",
+            "qioqio-daemon::LocalClipboardTools",
+            true,
+            json!({
+                "type": "object",
+                "properties": {
+                    "maxChars": { "type": "integer", "minimum": 64, "maximum": 64000 }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        builtin_tool_record(
+            "tool-native-clipboard-write",
+            "qioqio.clipboard.write",
+            "将文本内容写入当前系统剪贴板",
+            "native",
+            "qioqio-daemon::LocalClipboardTools",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string" }
+                },
+                "required": ["content"],
+                "additionalProperties": false
+            }),
+        ),
+        builtin_tool_record(
+            "tool-native-http-local-request",
+            "qioqio.http.local_request",
+            "向本机回环开发服务（127.0.0.1 / localhost）发起 HTTP 联调请求（禁止访问控制端口与重定向）",
+            "native",
+            "qioqio-daemon::LocalHttpTool",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "minLength": 1 },
+                    "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"] },
+                    "headers": { "type": "object" },
+                    "body": { "type": "string" },
+                    "timeoutMs": { "type": "integer", "minimum": 500, "maximum": 30000 }
+                },
+                "required": ["url"],
                 "additionalProperties": false
             }),
         ),
@@ -3647,6 +3948,16 @@ fn merge_older_governance_conservatively(
             next.tool_enabled.insert(k.clone(), false);
         }
     }
+    for (k, v) in &cur.skill_policies {
+        if parse_policy_mode(v) == PolicyMode::Deny {
+            next.skill_policies.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in &cur.tool_policies {
+        if parse_policy_mode(v) == PolicyMode::Deny {
+            next.tool_policies.insert(k.clone(), v.clone());
+        }
+    }
     for (k, &v) in &cur.mcp_server_enabled {
         if !v {
             next.mcp_server_enabled.insert(k.clone(), false);
@@ -3853,8 +4164,20 @@ fn evaluate_skill_record(
     if explicit == Some(false) {
         return deny("skill_disabled".into());
     }
+    let item_skill_pol = gov
+        .skill_policies
+        .get(&skill.id)
+        .map(|raw| parse_policy_mode(raw));
+    if item_skill_pol == Some(PolicyMode::Deny) {
+        return deny("skill_policy_deny".into());
+    }
+    let item_explicit_allow = explicit == Some(true)
+        || matches!(
+            item_skill_pol,
+            Some(PolicyMode::AlwaysAllow | PolicyMode::Allow)
+        );
     let global_mode = parse_policy_mode(&policies.global.default_skill_policy);
-    if global_mode == PolicyMode::Deny && explicit != Some(true) {
+    if global_mode == PolicyMode::Deny && !item_explicit_allow {
         return deny("default_skill_policy_deny".into());
     }
     if matches!(
@@ -3897,13 +4220,47 @@ fn evaluate_skill_record(
         }
     }
 
-    if matching_webs
+    if item_skill_pol == Some(PolicyMode::AlwaysAllow) {
+        return PolicyEval {
+            decision: CapabilityDecision::Allow,
+            reason: "skill_policy_always_allow".into(),
+            revision: rev,
+            capability_version: ver,
+            record: Some(skill.clone()),
+        };
+    }
+    if item_skill_pol == Some(PolicyMode::Ask) {
+        return PolicyEval {
+            decision: CapabilityDecision::Ask,
+            reason: "skill_policy_ask".into(),
+            revision: rev,
+            capability_version: ver,
+            record: Some(skill.clone()),
+        };
+    }
+    if item_skill_pol == Some(PolicyMode::Auto) {
+        return PolicyEval {
+            decision: CapabilityDecision::Allow,
+            reason: "skill_policy_auto".into(),
+            revision: rev,
+            capability_version: ver,
+            record: Some(skill.clone()),
+        };
+    }
+
+    let scoped_always_allow = matching_webs
+        .iter()
+        .any(|w| parse_policy_mode(&w.skill_policy) == PolicyMode::AlwaysAllow)
+        || matching_agents
+            .iter()
+            .any(|a| parse_policy_mode(&a.skill_policy) == PolicyMode::AlwaysAllow);
+    let scoped_ask = matching_webs
         .iter()
         .any(|w| parse_policy_mode(&w.skill_policy) == PolicyMode::Ask)
         || matching_agents
             .iter()
-            .any(|a| parse_policy_mode(&a.skill_policy) == PolicyMode::Ask)
-    {
+            .any(|a| parse_policy_mode(&a.skill_policy) == PolicyMode::Ask);
+    if scoped_ask && !scoped_always_allow {
         return PolicyEval {
             decision: CapabilityDecision::Ask,
             reason: "scoped_skill_policy_ask".into(),
@@ -3913,14 +4270,15 @@ fn evaluate_skill_record(
         };
     }
 
-    let scoped_explicit_allow = matching_webs
-        .iter()
-        .any(|w| parse_policy_mode(&w.skill_policy) == PolicyMode::Allow)
+    let scoped_explicit_allow = scoped_always_allow
+        || matching_webs
+            .iter()
+            .any(|w| matches!(parse_policy_mode(&w.skill_policy), PolicyMode::Allow | PolicyMode::Auto))
         || matching_agents
             .iter()
-            .any(|a| parse_policy_mode(&a.skill_policy) == PolicyMode::Allow);
+            .any(|a| matches!(parse_policy_mode(&a.skill_policy), PolicyMode::Allow | PolicyMode::Auto));
 
-    if global_mode == PolicyMode::Ask && explicit != Some(true) && !scoped_explicit_allow {
+    if global_mode == PolicyMode::Ask && !item_explicit_allow && !scoped_explicit_allow {
         return PolicyEval {
             decision: CapabilityDecision::Ask,
             reason: "default_skill_policy_ask".into(),
@@ -3986,7 +4344,10 @@ fn evaluate_mcp_record(
     }
     let global_mcp_mode = parse_policy_mode(&policies.global.default_mcp_policy);
     if global_mcp_mode == PolicyMode::Deny
-        && server_pol != Some(PolicyMode::Allow)
+        && !matches!(
+            server_pol,
+            Some(PolicyMode::AlwaysAllow | PolicyMode::Allow)
+        )
         && explicit != Some(true)
     {
         return deny("default_mcp_policy_deny".into());
@@ -4031,13 +4392,30 @@ fn evaluate_mcp_record(
         }
     }
 
-    if server_pol == Some(PolicyMode::Ask)
-        || matching_webs
-            .iter()
-            .any(|w| parse_policy_mode(&w.mcp_policy) == PolicyMode::Ask)
+    if server_pol == Some(PolicyMode::AlwaysAllow) {
+        return PolicyEval {
+            decision: CapabilityDecision::Allow,
+            reason: "mcp_policy_always_allow".into(),
+            revision: rev,
+            capability_version: ver,
+            record: Some(srv.clone()),
+        };
+    }
+
+    let scoped_always_allow = matching_webs
+        .iter()
+        .any(|w| parse_policy_mode(&w.mcp_policy) == PolicyMode::AlwaysAllow)
         || matching_agents
             .iter()
-            .any(|a| parse_policy_mode(&a.mcp_policy) == PolicyMode::Ask)
+            .any(|a| parse_policy_mode(&a.mcp_policy) == PolicyMode::AlwaysAllow);
+    if server_pol == Some(PolicyMode::Ask)
+        || (!scoped_always_allow
+            && (matching_webs
+                .iter()
+                .any(|w| parse_policy_mode(&w.mcp_policy) == PolicyMode::Ask)
+                || matching_agents
+                    .iter()
+                    .any(|a| parse_policy_mode(&a.mcp_policy) == PolicyMode::Ask)))
     {
         return PolicyEval {
             decision: CapabilityDecision::Ask,
@@ -4048,15 +4426,19 @@ fn evaluate_mcp_record(
         };
     }
 
-    let scoped_explicit_allow = matching_webs
-        .iter()
-        .any(|w| parse_policy_mode(&w.mcp_policy) == PolicyMode::Allow)
+    let scoped_explicit_allow = scoped_always_allow
+        || matching_webs
+            .iter()
+            .any(|w| matches!(parse_policy_mode(&w.mcp_policy), PolicyMode::Allow | PolicyMode::Auto))
         || matching_agents
             .iter()
-            .any(|a| parse_policy_mode(&a.mcp_policy) == PolicyMode::Allow);
+            .any(|a| matches!(parse_policy_mode(&a.mcp_policy), PolicyMode::Allow | PolicyMode::Auto));
 
     if global_mcp_mode == PolicyMode::Ask
-        && server_pol != Some(PolicyMode::Allow)
+        && !matches!(
+            server_pol,
+            Some(PolicyMode::AlwaysAllow | PolicyMode::Allow | PolicyMode::Auto)
+        )
         && explicit != Some(true)
         && !scoped_explicit_allow
     {
@@ -4153,6 +4535,14 @@ fn evaluate_tool_record(
         return deny("tool_disabled".into());
     }
 
+    let item_tool_pol = gov
+        .tool_policies
+        .get(&tool.id)
+        .map(|raw| parse_policy_mode(raw));
+    if item_tool_pol == Some(PolicyMode::Deny) {
+        return deny("tool_policy_deny".into());
+    }
+
     let mcp_tool_pol = tool.parent_mcp_id.as_ref().and_then(|_| {
         policies
             .mcp_tools
@@ -4160,10 +4550,19 @@ fn evaluate_tool_record(
             .find(|p| p.tool_id == tool.id)
             .map(|p| parse_policy_mode(&p.mode))
     });
+    let explicit_item_pol = item_tool_pol.or(mcp_tool_pol);
     let explicit_mcp_tool_allow = tool.parent_mcp_id.is_some()
         && (gov.mcp_tool_enabled.get(&tool.id).copied() == Some(true)
-            || mcp_tool_pol == Some(PolicyMode::Allow));
-    let item_explicit_allow = explicit_tool == Some(true) || explicit_mcp_tool_allow;
+            || matches!(
+                mcp_tool_pol,
+                Some(PolicyMode::AlwaysAllow | PolicyMode::Allow)
+            ));
+    let item_explicit_allow = explicit_tool == Some(true)
+        || explicit_mcp_tool_allow
+        || matches!(
+            item_tool_pol,
+            Some(PolicyMode::AlwaysAllow | PolicyMode::Allow)
+        );
 
     let global_tool_mode = parse_policy_mode(&policies.global.default_tool_policy);
     if global_tool_mode == PolicyMode::Deny && !item_explicit_allow {
@@ -4221,14 +4620,48 @@ fn evaluate_tool_record(
         }
     }
 
-    // 到此没有任何层级 Deny；开始严格按 Ask > Allow 判定（绝不把 Ask 当 Allow）。
-    if mcp_tool_pol == Some(PolicyMode::Ask) {
+    // 到此没有任何层级 Deny；开始严格按单项 AlwaysAllow/Ask/Auto > 作用域 > 全局策略判定。
+    if explicit_item_pol == Some(PolicyMode::AlwaysAllow) {
         return PolicyEval {
-            decision: CapabilityDecision::Ask,
-            reason: "mcp_tool_policy_ask".into(),
+            decision: CapabilityDecision::Allow,
+            reason: "tool_policy_always_allow".into(),
             revision: rev,
             capability_version: ver,
             record: Some(tool.clone()),
+        };
+    }
+
+    if explicit_item_pol == Some(PolicyMode::Ask) {
+        return PolicyEval {
+            decision: CapabilityDecision::Ask,
+            reason: if mcp_tool_pol == Some(PolicyMode::Ask) {
+                "mcp_tool_policy_ask".into()
+            } else {
+                "tool_policy_ask".into()
+            },
+            revision: rev,
+            capability_version: ver,
+            record: Some(tool.clone()),
+        };
+    }
+
+    if explicit_item_pol == Some(PolicyMode::Auto) {
+        return if is_auto_allowed_tool(tool) {
+            PolicyEval {
+                decision: CapabilityDecision::Allow,
+                reason: "tool_policy_auto_readonly".into(),
+                revision: rev,
+                capability_version: ver,
+                record: Some(tool.clone()),
+            }
+        } else {
+            PolicyEval {
+                decision: CapabilityDecision::Ask,
+                reason: "tool_policy_auto_requires_approval".into(),
+                revision: rev,
+                capability_version: ver,
+                record: Some(tool.clone()),
+            }
         };
     }
 
@@ -4245,6 +4678,43 @@ fn evaluate_tool_record(
         };
     }
 
+    let parent_mcp_server_pol = tool.parent_mcp_id.as_ref().and_then(|mid| {
+        policies
+            .mcp_servers
+            .iter()
+            .find(|p| p.server_id == *mid)
+            .map(|p| parse_policy_mode(&p.mode))
+    });
+    if parent_mcp_server_pol == Some(PolicyMode::Auto) && !item_explicit_allow {
+        return if is_auto_allowed_tool(tool) {
+            PolicyEval {
+                decision: CapabilityDecision::Allow,
+                reason: "mcp_policy_auto_readonly".into(),
+                revision: rev,
+                capability_version: ver,
+                record: Some(tool.clone()),
+            }
+        } else {
+            PolicyEval {
+                decision: CapabilityDecision::Ask,
+                reason: "mcp_policy_auto_requires_approval".into(),
+                revision: rev,
+                capability_version: ver,
+                record: Some(tool.clone()),
+            }
+        };
+    }
+
+    let scoped_has_always_allow = matching_webs.iter().any(|w| {
+        parse_policy_mode(&w.tool_policy) == PolicyMode::AlwaysAllow
+            || (tool.parent_mcp_id.is_some()
+                && parse_policy_mode(&w.mcp_policy) == PolicyMode::AlwaysAllow)
+    }) || matching_agents.iter().any(|a| {
+        parse_policy_mode(&a.tool_policy) == PolicyMode::AlwaysAllow
+            || (tool.parent_mcp_id.is_some()
+                && parse_policy_mode(&a.mcp_policy) == PolicyMode::AlwaysAllow)
+    });
+
     let scoped_has_ask = matching_webs.iter().any(|w| {
         parse_policy_mode(&w.tool_policy) == PolicyMode::Ask
             || (tool.parent_mcp_id.is_some() && parse_policy_mode(&w.mcp_policy) == PolicyMode::Ask)
@@ -4252,7 +4722,18 @@ fn evaluate_tool_record(
         parse_policy_mode(&a.tool_policy) == PolicyMode::Ask
             || (tool.parent_mcp_id.is_some() && parse_policy_mode(&a.mcp_policy) == PolicyMode::Ask)
     });
-    if scoped_has_ask {
+
+    if scoped_has_always_allow && !item_explicit_allow {
+        return PolicyEval {
+            decision: CapabilityDecision::Allow,
+            reason: "scoped_tool_policy_always_allow".into(),
+            revision: rev,
+            capability_version: ver,
+            record: Some(tool.clone()),
+        };
+    }
+
+    if scoped_has_ask && !item_explicit_allow {
         return PolicyEval {
             decision: CapabilityDecision::Ask,
             reason: "scoped_tool_policy_ask".into(),
@@ -4262,19 +4743,75 @@ fn evaluate_tool_record(
         };
     }
 
+    let scoped_has_auto = matching_webs.iter().any(|w| {
+        parse_policy_mode(&w.tool_policy) == PolicyMode::Auto
+            || (tool.parent_mcp_id.is_some() && parse_policy_mode(&w.mcp_policy) == PolicyMode::Auto)
+    }) || matching_agents.iter().any(|a| {
+        parse_policy_mode(&a.tool_policy) == PolicyMode::Auto
+            || (tool.parent_mcp_id.is_some() && parse_policy_mode(&a.mcp_policy) == PolicyMode::Auto)
+    });
+
     let scoped_explicit_allow = matching_webs
         .iter()
         .any(|w| parse_policy_mode(&w.tool_policy) == PolicyMode::Allow)
         || matching_agents
             .iter()
             .any(|a| parse_policy_mode(&a.tool_policy) == PolicyMode::Allow);
+
+    if scoped_has_auto && !scoped_explicit_allow && !item_explicit_allow {
+        return if is_auto_allowed_tool(tool) {
+            PolicyEval {
+                decision: CapabilityDecision::Allow,
+                reason: "scoped_tool_policy_auto_readonly".into(),
+                revision: rev,
+                capability_version: ver,
+                record: Some(tool.clone()),
+            }
+        } else {
+            PolicyEval {
+                decision: CapabilityDecision::Ask,
+                reason: "scoped_tool_policy_auto_requires_approval".into(),
+                revision: rev,
+                capability_version: ver,
+                record: Some(tool.clone()),
+            }
+        };
+    }
+
     let mcp_server_explicit_allow = tool.parent_mcp_id.as_ref().is_some_and(|mid| {
         gov.mcp_server_enabled.get(mid).copied() == Some(true)
-            || policies
-                .mcp_servers
-                .iter()
-                .any(|p| p.server_id == *mid && parse_policy_mode(&p.mode) == PolicyMode::Allow)
+            || policies.mcp_servers.iter().any(|p| {
+                p.server_id == *mid
+                    && matches!(
+                        parse_policy_mode(&p.mode),
+                        PolicyMode::AlwaysAllow | PolicyMode::Allow
+                    )
+            })
     });
+
+    if global_tool_mode == PolicyMode::Auto
+        && !item_explicit_allow
+        && !mcp_server_explicit_allow
+        && !scoped_explicit_allow
+    {
+        return if is_auto_allowed_tool(tool) {
+            PolicyEval {
+                decision: CapabilityDecision::Allow,
+                reason: "default_tool_policy_auto_readonly".into(),
+                revision: rev,
+                capability_version: ver,
+                record: Some(tool.clone()),
+            }
+        } else {
+            PolicyEval {
+                decision: CapabilityDecision::Ask,
+                reason: "default_tool_policy_auto_requires_approval".into(),
+                revision: rev,
+                capability_version: ver,
+                record: Some(tool.clone()),
+            }
+        };
+    }
 
     if global_tool_mode == PolicyMode::Ask
         && !item_explicit_allow
@@ -4301,7 +4838,11 @@ fn evaluate_tool_record(
 
     PolicyEval {
         decision: CapabilityDecision::Allow,
-        reason: "policy_allow".into(),
+        reason: if global_tool_mode == PolicyMode::AlwaysAllow {
+            "default_tool_policy_always_allow".into()
+        } else {
+            "policy_allow".into()
+        },
         revision: rev,
         capability_version: ver,
         record: Some(tool.clone()),
@@ -4484,6 +5025,8 @@ fn compute_effective_catalog_hash(snap: &CapabilitySnapshot) -> String {
         "tools": tools,
         "resolutions": resolutions,
         "policies": snap.governance.policies,
+        "toolPolicies": snap.governance.tool_policies,
+        "skillPolicies": snap.governance.skill_policies,
     });
     sha256_hex(
         serde_json::to_string(&payload)
@@ -5402,7 +5945,10 @@ args = ["--secret", "codex_arg_secret"]
                 .iter()
                 .any(|t| t.parent_plugin_id.as_deref() == Some("decl-only"))
         );
-        assert_eq!(outcome.snapshot.tools.len(), 10);
+        assert_eq!(
+            outcome.snapshot.tools.len(),
+            default_builtin_handler_ids().len()
+        );
         assert!(
             outcome
                 .snapshot
@@ -5735,6 +6281,89 @@ Authorization = "Bearer tok-alpha"
         assert_eq!(
             fm.update_url.as_deref(),
             Some("https://example.com/impeccable/SKILL.md")
+        );
+    }
+
+    #[test]
+    fn five_mode_policy_handles_auto_and_always_allow_accurately() {
+        let store = CapabilityStore::in_memory();
+        let mut snap = store.snapshot();
+        snap.governance.policies.global.default_tool_policy = "auto".into();
+        snap.governance.policies.websites.push(WebsiteCapabilityPolicy {
+            id: "site-ds".into(),
+            domain: "chat.deepseek.com".into(),
+            skill_policy: "allow".into(),
+            tool_policy: "ask".into(),
+            mcp_policy: "allow".into(),
+            enabled: true,
+            note: None,
+        });
+        store.update_governance(snap.governance, None).unwrap();
+
+        // Under global "auto": read-only fs/git tools allow, side-effect or clipboard.read ask
+        assert_eq!(
+            store
+                .evaluate_tool_policy("qioqio.fs.read_file", None, None, None)
+                .decision,
+            CapabilityDecision::Allow
+        );
+        assert_eq!(
+            store
+                .evaluate_tool_policy("qioqio.git.diff", None, None, None)
+                .decision,
+            CapabilityDecision::Allow
+        );
+        assert_eq!(
+            store
+                .evaluate_tool_policy("qioqio.shell.exec", None, None, None)
+                .decision,
+            CapabilityDecision::Ask
+        );
+        assert_eq!(
+            store
+                .evaluate_tool_policy("qioqio.fs.edit_file", None, None, None)
+                .decision,
+            CapabilityDecision::Ask
+        );
+        assert_eq!(
+            store
+                .evaluate_tool_policy("qioqio.clipboard.read", None, None, None)
+                .decision,
+            CapabilityDecision::Ask
+        );
+        assert_eq!(
+            store
+                .evaluate_tool_policy("qioqio.http.local_request", None, None, None)
+                .decision,
+            CapabilityDecision::Ask
+        );
+
+        // Under website policy "ask", normal read tool asks unless item is set to "always_allow"
+        assert_eq!(
+            store
+                .evaluate_tool_policy("qioqio.fs.read_file", None, Some("chat.deepseek.com"), None)
+                .decision,
+            CapabilityDecision::Ask
+        );
+        store
+            .set_policy_decision("tool", "tool-native-fs-read-file", "always_allow", 5_000)
+            .unwrap();
+        assert_eq!(
+            store
+                .evaluate_tool_policy("qioqio.fs.read_file", None, Some("chat.deepseek.com"), None)
+                .decision,
+            CapabilityDecision::Allow
+        );
+
+        // Explicit item "deny" blocks regardless of website or global policy
+        store
+            .set_policy_decision("tool", "tool-native-fs-read-file", "deny", 6_000)
+            .unwrap();
+        assert_eq!(
+            store
+                .evaluate_tool_policy("qioqio.fs.read_file", None, Some("chat.deepseek.com"), None)
+                .decision,
+            CapabilityDecision::Deny
         );
     }
 }

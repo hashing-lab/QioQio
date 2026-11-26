@@ -23,9 +23,32 @@ const BUILTIN_DISCOVERY_TOOL_NAMES = new Set([
 
 function normalizePolicyMode(raw?: string): PolicyDecisionMode {
   const clean = (raw ?? "").trim().toLowerCase();
+  if (clean === "always_allow" || clean === "always-allow" || clean === "alwaysallow") {
+    return "always_allow";
+  }
   if (clean === "allow") return "allow";
+  if (clean === "auto") return "auto";
   if (clean === "deny") return "deny";
   return "ask";
+}
+
+export function policyModeLabel(mode?: string): string {
+  switch (normalizePolicyMode(mode)) {
+    case "always_allow":
+      return "始终允许";
+    case "allow":
+      return "允许";
+    case "auto":
+      return "自动";
+    case "ask":
+      return "询问";
+    case "deny":
+      return "拒绝";
+  }
+}
+
+export function isAutoAllowedTool(tool: Pick<DiscoveredToolRecord, "name" | "readOnly">): boolean {
+  return tool.readOnly !== false && tool.name !== "qioqio.clipboard.read";
 }
 
 export function stageLabel(stage?: CapabilityStage | string): string {
@@ -67,6 +90,8 @@ export function defaultGovernanceState(): CapabilityGovernanceState {
     revision: 0,
     skillEnabled: {},
     toolEnabled: {},
+    skillPolicies: {},
+    toolPolicies: {},
     mcpServerEnabled: {},
     mcpToolEnabled: {},
     mcpAuthorized: {},
@@ -79,6 +104,7 @@ export function defaultGovernanceState(): CapabilityGovernanceState {
         defaultSkillPolicy: "allow",
         defaultToolPolicy: "ask",
         defaultMcpPolicy: "allow",
+        workspaceRoots: [],
       },
       websites: [],
       agentClients: [],
@@ -274,38 +300,60 @@ export function effectiveToolState(
       reason: "工具已手动禁用",
     };
   }
-  const explicitAllow =
-    governance.toolEnabled[tool.id] === true ||
-    governance.mcpToolEnabled[tool.id] === true ||
-    explicitMcpToolMode === "allow";
-  if (governance.policies.global.defaultToolPolicy === "deny" && !explicitAllow) {
+  const rawItemMode = governance.toolPolicies?.[tool.id];
+  const itemMode = rawItemMode ? normalizePolicyMode(rawItemMode) : explicitMcpToolMode;
+  if (itemMode === "deny") {
     return {
       enabled: false,
       policyMode: "deny",
       requiresApproval: false,
       unconditionallyEnabled: false,
-      reason: "全局默认 Tool 策略为 Deny",
+      reason: "工具策略设为拒绝",
+    };
+  }
+  const explicitAllow =
+    governance.toolEnabled[tool.id] === true ||
+    governance.mcpToolEnabled[tool.id] === true ||
+    itemMode === "always_allow" ||
+    itemMode === "allow";
+  const globalMode = normalizePolicyMode(governance.policies.global.defaultToolPolicy);
+  if (globalMode === "deny" && !explicitAllow) {
+    return {
+      enabled: false,
+      policyMode: "deny",
+      requiresApproval: false,
+      unconditionallyEnabled: false,
+      reason: "全局默认 Tool 策略为拒绝",
     };
   }
   let policyMode: PolicyDecisionMode;
-  if (explicitMcpToolMode === "ask" || (mcpServerRequiresApproval && explicitMcpToolMode !== "allow")) {
+  if (itemMode === "always_allow") {
+    policyMode = "always_allow";
+  } else if (itemMode === "ask") {
+    policyMode = "ask";
+  } else if (itemMode === "auto") {
+    policyMode = "auto";
+  } else if (mcpServerRequiresApproval && !explicitAllow) {
     policyMode = "ask";
   } else if (explicitAllow) {
-    policyMode = "allow";
+    policyMode = itemMode === "allow" ? "allow" : "allow";
   } else if (BUILTIN_DISCOVERY_TOOL_NAMES.has(tool.name)) {
     policyMode = "allow";
+  } else if (globalMode === "auto" || globalMode === "always_allow" || globalMode === "allow" || globalMode === "ask") {
+    policyMode = globalMode;
   } else if (tool.effectivePolicy) {
     policyMode = normalizePolicyMode(tool.effectivePolicy);
   } else {
-    policyMode = normalizePolicyMode(governance.policies.global.defaultToolPolicy);
+    policyMode = globalMode;
   }
-  const requiresApproval = policyMode === "ask";
+  const requiresApproval =
+    policyMode === "ask" || (policyMode === "auto" && !isAutoAllowedTool(tool));
   return {
     enabled: true,
     policyMode,
     requiresApproval,
     unconditionallyEnabled: !requiresApproval,
-    ...(requiresApproval ? { reason: "执行前需用户审批确认 (Ask)" } : {}),
+    ...(requiresApproval ? { reason: policyMode === "auto" ? "自动模式下需审批确认" : "执行前需用户审批确认" } : {}),
   };
 }
 
@@ -386,10 +434,10 @@ export function effectiveSkillState(
       canonicalStatus: "disabled",
       policyMode: "deny",
       requiresApproval: false,
-      reason: "全局默认 Skill 策略为 Deny",
+      reason: "全局默认 Skill 策略为拒绝",
     };
   }
-  if (governance.skillEnabled[skill.id] === false) {
+  if (governance.skillEnabled[skill.id] === false || governance.skillPolicies?.[skill.id] === "deny") {
     return {
       enabled: false,
       canonicalStatus: "disabled",
@@ -399,8 +447,10 @@ export function effectiveSkillState(
     };
   }
 
-  const policyMode: PolicyDecisionMode =
-    governance.skillEnabled[skill.id] === true
+  const rawItemSkill = governance.skillPolicies?.[skill.id];
+  const policyMode: PolicyDecisionMode = rawItemSkill
+    ? normalizePolicyMode(rawItemSkill)
+    : governance.skillEnabled[skill.id] === true
       ? "allow"
       : skill.effectivePolicy
         ? normalizePolicyMode(skill.effectivePolicy)

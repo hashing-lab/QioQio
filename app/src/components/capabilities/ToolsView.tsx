@@ -1,8 +1,8 @@
 import * as React from "react";
 import { Play, Wrench, X } from "lucide-react";
 import { useQio } from "@/store/useQio";
-import { effectiveToolState, stageLabel, stageTone } from "@/lib/capabilities/selectors";
-import type { DiscoveredToolRecord, ToolExecutionResult } from "@/lib/capabilities/types";
+import { effectiveToolState, policyModeLabel, stageLabel, stageTone } from "@/lib/capabilities/selectors";
+import type { DiscoveredToolRecord, PolicyDecisionMode, ToolExecutionResult } from "@/lib/capabilities/types";
 import { Button } from "@/components/ui/button";
 import { Chip, Input, Select, Switch } from "@/components/ui/controls";
 import { DialogClose, DialogTitle, Drawer } from "@/components/ui/dialog";
@@ -132,7 +132,17 @@ export function ToolsView() {
                   >
                     <StatusIndicator
                       tone={!callable ? "zinc" : eff.requiresApproval ? "amber" : "emerald"}
-                      label={!callable ? "不可执行" : eff.requiresApproval ? "询问" : "可执行"}
+                      label={
+                        !callable
+                          ? "不可执行"
+                          : eff.requiresApproval
+                            ? "询问"
+                            : eff.policyMode === "always_allow"
+                              ? "始终允许"
+                              : eff.policyMode === "auto"
+                                ? "自动放行"
+                                : "可执行"
+                      }
                       compact
                     />
                     <Button size="xs" variant="ghost" onClick={() => setInspectTool(tool)}>
@@ -195,6 +205,38 @@ export function ToolsView() {
                   {inspectTool.blockedReason}
                 </div>
               )}
+
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface px-3 py-2">
+                <div>
+                  <div className="font-medium text-fg">执行权限策略</div>
+                  <div className="text-[11px] text-fg-3">
+                    当前生效：
+                    {(() => {
+                      const cur = snap.governance.toolPolicies?.[inspectTool.id];
+                      return cur ? policyModeLabel(cur) : `继承（${policyModeLabel(effectiveToolState(inspectTool, snap.mcpServers, s.plugins, snap.governance).policyMode)}）`;
+                    })()}
+                  </div>
+                </div>
+                <Select
+                  ariaLabel="工具权限策略"
+                  value={snap.governance.toolPolicies?.[inspectTool.id] ?? "inherit"}
+                  onChange={(v) =>
+                    void s.setToolPolicyMode(
+                      inspectTool.id,
+                      v as "inherit" | PolicyDecisionMode,
+                    )
+                  }
+                  options={[
+                    { value: "inherit", label: "继承默认" },
+                    { value: "always_allow", label: "始终允许" },
+                    { value: "allow", label: "允许" },
+                    { value: "auto", label: "自动" },
+                    { value: "ask", label: "询问" },
+                    { value: "deny", label: "拒绝" },
+                  ]}
+                  className="w-[120px]"
+                />
+              </div>
 
               <div>
                 <div className="mb-1.5 text-[11px] font-semibold text-fg-3">参数 Schema</div>

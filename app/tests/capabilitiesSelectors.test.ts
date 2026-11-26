@@ -570,4 +570,51 @@ describe("capabilities selectors", () => {
     expect(askSummary.allowTools).toBe(1);
     expect(askSummary.askTools).toBe(1);
   });
+
+  test("effectiveToolState supports 5 modes including auto and always_allow", () => {
+    const gov = defaultGovernanceState();
+    gov.policies.global.defaultToolPolicy = "auto";
+    const readTool = {
+      id: "tool-native-fs-read-file",
+      name: "qioqio.fs.read_file",
+      description: "read",
+      origin: "native",
+      source: "qioqio",
+      sourceLabel: "QioQio Native",
+      executionSource: "LocalFsTools",
+      runtimeStatus: "runtime_builtin",
+      readOnly: true,
+      schema: {},
+      hasHandler: true,
+    };
+    const shellTool = {
+      ...readTool,
+      id: "tool-native-shell-exec",
+      name: "qioqio.shell.exec",
+      readOnly: false,
+    };
+    const clipboardRead = {
+      ...readTool,
+      id: "tool-native-clipboard-read",
+      name: "qioqio.clipboard.read",
+      readOnly: true,
+    };
+
+    const effRead = effectiveToolState(readTool, [], [], gov);
+    expect(effRead.policyMode).toBe("auto");
+    expect(effRead.requiresApproval).toBe(false);
+
+    const effShell = effectiveToolState(shellTool, [], [], gov);
+    expect(effShell.policyMode).toBe("auto");
+    expect(effShell.requiresApproval).toBe(true);
+
+    const effClip = effectiveToolState(clipboardRead, [], [], gov);
+    expect(effClip.policyMode).toBe("auto");
+    expect(effClip.requiresApproval).toBe(true);
+
+    gov.toolPolicies = { "tool-native-shell-exec": "always_allow" };
+    const effAlways = effectiveToolState(shellTool, [], [], gov);
+    expect(effAlways.policyMode).toBe("always_allow");
+    expect(effAlways.requiresApproval).toBe(false);
+  });
 });

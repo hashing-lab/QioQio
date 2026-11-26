@@ -22,7 +22,7 @@ use crate::events::{EventBus, now_unix_ms};
 
 pub const DEFAULT_APPROVAL_TIMEOUT_MS: u64 = 60_000;
 const MAX_RECENT_APPROVALS: usize = 64;
-const MAX_ARGS_SUMMARY_CHARS: usize = 512;
+const MAX_ARGS_SUMMARY_CHARS: usize = 1_400;
 
 /// 审批等待模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,7 +444,7 @@ impl ApprovalManager {
             ApprovalDecisionKind::AllowPersist | ApprovalDecisionKind::DenyPersist
         ) {
             let mode_str = if decision == ApprovalDecisionKind::AllowPersist {
-                "allow"
+                "always_allow"
             } else {
                 "deny"
             };
@@ -673,10 +673,18 @@ pub fn side_effects_hint_for_tool(origin: &str, read_only: bool, name: &str) -> 
             name
         );
     }
-    if read_only {
-        return "Read-only local QioQio runtime inspection (metadata only)".into();
+    match name {
+        "qioqio.shell.exec" => "将在工作区白名单目录内执行本机 Shell 命令（可能修改文件或进程状态）".into(),
+        "qioqio.fs.edit_file" => "将在工作区白名单目录内原子修改目标文件内容".into(),
+        "qioqio.fs.write_file" => "将在工作区白名单目录内新建或覆写文件".into(),
+        "qioqio.clipboard.read" => "将读取本机剪贴板当前内容（可能包含敏感文本）".into(),
+        "qioqio.clipboard.write" => "将覆盖本机剪贴板当前内容".into(),
+        "qioqio.http.local_request" => "将向本机回环开发端口（127.0.0.1 / localhost）发送 HTTP 请求".into(),
+        _ if name.starts_with("qioqio.fs.") => "只读访问工作区白名单目录内的目录或文件".into(),
+        _ if name.starts_with("qioqio.git.") => "只读查询工作区白名单仓库内的 Git 状态、Diff 或提交记录".into(),
+        _ if read_only => "Read-only local QioQio runtime inspection (metadata only)".into(),
+        _ => format!("Tool '{}' may access or mutate runtime state", name),
     }
-    format!("Tool '{}' may access or mutate runtime state", name)
 }
 
 fn redact_json_secrets(val: &Value) -> Value {

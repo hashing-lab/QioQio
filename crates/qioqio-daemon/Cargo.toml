@@ -24,6 +24,7 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+regex.workspace = true
 # 单实例 flock（fs2；与 platform journal 同源）
 fs2.workspace = true
 flate2.workspace = true

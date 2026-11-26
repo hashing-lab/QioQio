@@ -1,6 +1,7 @@
 import * as React from "react";
-import { Plus, Trash2 } from "lucide-react";
+import { FolderOpen, Plus, Trash2 } from "lucide-react";
 import { useQio } from "@/store/useQio";
+import { hasTauriRuntime, pickWorkspaceDirectoryFromHost } from "@/lib/api/bridge";
 import type {
   AgentClientCapabilityPolicy,
   CapabilityPolicies,
@@ -13,9 +14,16 @@ import { Chip, Input, Select, Switch } from "@/components/ui/controls";
 import { DisclosureSection, SectionCard, SegmentedControl } from "@/components/ui/Primitives";
 
 const MODE_OPTIONS: { value: PolicyDecisionMode; label: string }[] = [
+  { value: "always_allow", label: "始终允许" },
   { value: "allow", label: "允许" },
+  { value: "auto", label: "自动" },
   { value: "ask", label: "询问" },
   { value: "deny", label: "拒绝" },
+];
+
+const ITEM_MODE_OPTIONS: { value: "inherit" | PolicyDecisionMode; label: string }[] = [
+  { value: "inherit", label: "继承默认" },
+  ...MODE_OPTIONS,
 ];
 
 const EXTERNAL_SOURCE_IDS: { id: CapabilitySourceId; label: string }[] = [
@@ -25,13 +33,14 @@ const EXTERNAL_SOURCE_IDS: { id: CapabilitySourceId; label: string }[] = [
   { id: "codex", label: "Codex" },
 ];
 
-type OverrideScope = "agent" | "website" | "mcp_server" | "mcp_tool";
+type OverrideScope = "agent" | "website" | "tool" | "mcp_server" | "mcp_tool";
 
 export function PoliciesView() {
   const s = useQio();
   const snap = s.capabilities;
   const pol = snap.governance.policies;
 
+  const [workspaceInput, setWorkspaceInput] = React.useState("");
   const [siteDomain, setSiteDomain] = React.useState("");
   const [siteNote, setSiteNote] = React.useState("");
   const [siteMode, setSiteMode] = React.useState<PolicyDecisionMode>("allow");
@@ -43,6 +52,39 @@ export function PoliciesView() {
 
   const [overridesOpen, setOverridesOpen] = React.useState(false);
   const [overrideScope, setOverrideScope] = React.useState<OverrideScope>("agent");
+
+  const workspaceRoots = pol.global.workspaceRoots ?? [];
+
+  const addWorkspaceRoot = (rawPath: string) => {
+    const clean = rawPath.trim().replace(/\/+$/, "") || (rawPath.trim() === "/" ? "/" : "");
+    if (!clean) return;
+    if (workspaceRoots.includes(clean)) {
+      setWorkspaceInput("");
+      return;
+    }
+    commit(
+      {
+        ...pol,
+        global: {
+          ...pol.global,
+          workspaceRoots: [...workspaceRoots, clean],
+        },
+      },
+      `添加工作区目录 ${clean}`,
+    );
+    setWorkspaceInput("");
+  };
+
+  const handlePickWorkspaceFolder = async () => {
+    try {
+      const picked = await pickWorkspaceDirectoryFromHost();
+      if (picked) {
+        addWorkspaceRoot(picked);
+      }
+    } catch (err) {
+      s.toast({ tone: "err", title: "选择目录失败", detail: String(err) });
+    }
+  };
 
   React.useEffect(() => {
     if (!selectedAgentId && s.agents[0]?.id) {
@@ -148,8 +190,14 @@ export function PoliciesView() {
   };
 
   const mcpToolsList = snap.tools.filter((t) => Boolean(t.parentMcpId));
+  const builtinToolsList = snap.tools.filter((t) => !t.parentMcpId);
+  const toolOverridesCount = Object.keys(snap.governance.toolPolicies ?? {}).length;
   const overrideCount =
-    pol.websites.length + pol.agentClients.length + pol.mcpServers.length + pol.mcpTools.length;
+    pol.websites.length +
+    pol.agentClients.length +
+    toolOverridesCount +
+    pol.mcpServers.length +
+    pol.mcpTools.length;
 
   return (
     <div className="flex flex-col gap-4">
@@ -170,7 +218,7 @@ export function PoliciesView() {
                   )
                 }
                 options={MODE_OPTIONS}
-                className="w-[110px]"
+                className="w-[116px]"
               />
               <Switch
                 size="sm"
@@ -186,6 +234,7 @@ export function PoliciesView() {
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
             <div>
               <div className="font-medium text-fg">Tools 默认策略</div>
+              <div className="text-[11px] text-fg-3">「自动」模式会自动放行只读工具，修改文件与命令执行仍需人工确认</div>
             </div>
             <div className="flex items-center gap-3">
               <Select
@@ -198,7 +247,7 @@ export function PoliciesView() {
                   )
                 }
                 options={MODE_OPTIONS}
-                className="w-[110px]"
+                className="w-[116px]"
               />
               <Switch
                 size="sm"
@@ -226,7 +275,7 @@ export function PoliciesView() {
                   )
                 }
                 options={MODE_OPTIONS}
-                className="w-[110px]"
+                className="w-[116px]"
               />
               <Switch
                 size="sm"
@@ -259,10 +308,69 @@ export function PoliciesView() {
         </div>
       </SectionCard>
 
+      <SectionCard title="工作区目录白名单">
+        <div className="space-y-3 p-4 text-[12px]">
+          <form
+            className="flex flex-wrap items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              addWorkspaceRoot(workspaceInput);
+            }}
+          >
+            <Input
+              value={workspaceInput}
+              onChange={(e) => setWorkspaceInput(e.target.value)}
+              placeholder="添加允许访问的本地目录，如 /Volumes/data/git/my-project"
+              className="h-7 min-w-[240px] flex-1 font-mono"
+            />
+            {hasTauriRuntime() && (
+              <Button size="sm" type="button" onClick={() => void handlePickWorkspaceFolder()}>
+                <FolderOpen className="size-3" /> 选择目录
+              </Button>
+            )}
+            <Button size="sm" type="submit" disabled={!workspaceInput.trim()}>
+              <Plus className="size-3" /> 添加
+            </Button>
+          </form>
+          {workspaceRoots.length === 0 ? (
+            <div className="text-fg-3">
+              本地文件、Git 与命令工具仅在以上目录内运行，敏感凭证文件默认受保护。
+            </div>
+          ) : (
+            <div className="divide-y divide-line rounded-lg border border-line">
+              {workspaceRoots.map((dir) => (
+                <div key={dir} className="flex items-center justify-between gap-2 px-3 py-2">
+                  <span className="truncate font-mono text-fg">{dir}</span>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="text-err"
+                    onClick={() =>
+                      commit(
+                        {
+                          ...pol,
+                          global: {
+                            ...pol.global,
+                            workspaceRoots: workspaceRoots.filter((x) => x !== dir),
+                          },
+                        },
+                        `移除工作区目录 ${dir}`,
+                      )
+                    }
+                  >
+                    <Trash2 className="size-3" />
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </SectionCard>
+
       <DisclosureSection
         title="覆盖策略（按对象集中管理）"
         badge={overrideCount > 0 ? <Chip>{overrideCount}</Chip> : undefined}
-        summary="Agent、网站、MCP 服务与单个工具权限"
+        summary="Agent、网站、内置工具、MCP 服务权限"
         open={overridesOpen}
         onToggle={() => setOverridesOpen((v) => !v)}
       >
@@ -275,6 +383,7 @@ export function PoliciesView() {
             options={[
               { value: "agent", label: "Agent", count: pol.agentClients.length },
               { value: "website", label: "网站", count: pol.websites.length },
+              { value: "tool", label: "内置工具", count: builtinToolsList.length },
               { value: "mcp_server", label: "MCP Server", count: snap.mcpServers.length },
               { value: "mcp_tool", label: "MCP Tool", count: mcpToolsList.length },
             ]}
@@ -587,6 +696,35 @@ export function PoliciesView() {
                     </div>
                   ))}
                 </div>
+              )}
+            </div>
+          )}
+
+          {overrideScope === "tool" && (
+            <div className="divide-y divide-line rounded-lg border border-line">
+              {builtinToolsList.length === 0 ? (
+                <div className="p-3 text-fg-3">暂无内置工具。</div>
+              ) : (
+                builtinToolsList.map((t) => {
+                  const curMode = snap.governance.toolPolicies?.[t.id] ?? "inherit";
+                  return (
+                    <div key={t.id} className="flex items-center justify-between gap-2 px-3 py-2">
+                      <div className="min-w-0">
+                        <div className="truncate font-mono font-medium text-fg">{t.name}</div>
+                        <div className="truncate text-[11px] text-fg-3">{t.description}</div>
+                      </div>
+                      <Select
+                        ariaLabel={`${t.name} 权限策略`}
+                        value={curMode}
+                        onChange={(v) =>
+                          void s.setToolPolicyMode(t.id, v as "inherit" | PolicyDecisionMode)
+                        }
+                        options={ITEM_MODE_OPTIONS}
+                        className="w-[120px]"
+                      />
+                    </div>
+                  );
+                })
               )}
             </div>
           )}
