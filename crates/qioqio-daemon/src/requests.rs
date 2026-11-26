@@ -251,6 +251,7 @@ pub struct RequestFilter {
     pub status: Option<RequestStatus>,
     pub modified_only: bool,
     pub model_only: bool,
+    pub exclude_passthrough: bool,
     pub q: Option<String>,
     pub from: Option<u64>,
     pub to: Option<u64>,
@@ -1117,6 +1118,16 @@ fn effective_protocol(log: &RequestLog) -> &str {
     "http"
 }
 
+fn is_passthrough_request(log: &RequestLog) -> bool {
+    log.strategy == RequestStrategy::Passthrough
+        || log.status == RequestStatus::Tunnel
+        || effective_protocol(log).eq_ignore_ascii_case("tunnel")
+        || log
+            .method
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("CONNECT"))
+}
+
 fn matches_filter(log: &RequestLog, filter: &RequestFilter, needle: Option<&str>) -> bool {
     if let Some(from) = filter.from
         && log.ts < from
@@ -1147,6 +1158,9 @@ fn matches_filter(log: &RequestLog, filter: &RequestFilter, needle: Option<&str>
         return false;
     }
     if filter.model_only && !log.is_model_invocation() {
+        return false;
+    }
+    if filter.exclude_passthrough && is_passthrough_request(log) {
         return false;
     }
     if let Some(provider) = filter.provider.as_deref()
@@ -2492,5 +2506,112 @@ mod tests {
             .unwrap();
         assert_eq!(detail.requests.len(), 1);
         assert!(detail.requests[0].request_body.is_none());
+    }
+
+    #[test]
+    fn query_filtered_exclude_passthrough_filters_tunnels_and_passthrough_strategy() {
+        let store = std::sync::Arc::new(RequestStore::new());
+        let bus = std::sync::Arc::new(crate::events::EventBus::default());
+        let bridge = FlowBridge::new(std::sync::Arc::clone(&store), bus);
+
+        bridge.record(FlowRecord {
+            connection_id: "conn-route".into(),
+            listener: "mitm",
+            kind: FlowKind::Http,
+            decision: "route".into(),
+            method: "POST".into(),
+            host: "route.example.com".into(),
+            port: 443,
+            path: "/v1/messages".into(),
+            status: 200,
+            outcome: FlowOutcome::Completed,
+            ..FlowRecord::default()
+        });
+        bridge.record(FlowRecord {
+            connection_id: "conn-keep".into(),
+            listener: "mitm",
+            kind: FlowKind::Http,
+            decision: "keep".into(),
+            method: "POST".into(),
+            host: "keep.example.com".into(),
+            port: 443,
+            path: "/v1/chat/completions".into(),
+            status: 200,
+            outcome: FlowOutcome::Completed,
+            ..FlowRecord::default()
+        });
+        bridge.record(FlowRecord {
+            connection_id: "conn-bypass".into(),
+            listener: "mitm",
+            kind: FlowKind::Http,
+            decision: "bypass".into(),
+            method: "GET".into(),
+            host: "bypass.example.com".into(),
+            port: 443,
+            path: "/health".into(),
+            status: 200,
+            outcome: FlowOutcome::Completed,
+            ..FlowRecord::default()
+        });
+        bridge.record(FlowRecord {
+            connection_id: "conn-pt-http".into(),
+            listener: "mitm",
+            kind: FlowKind::Http,
+            decision: "passthrough".into(),
+            method: "POST".into(),
+            host: "pt-http.example.com".into(),
+            port: 443,
+            path: "/v1/messages".into(),
+            status: 200,
+            outcome: FlowOutcome::Completed,
+            ..FlowRecord::default()
+        });
+        bridge.record(FlowRecord {
+            connection_id: "conn-tunnel".into(),
+            listener: "frontend",
+            kind: FlowKind::Tunnel,
+            decision: "keep".into(),
+            method: "POST".into(),
+            host: "tunnel-kind.example.com".into(),
+            port: 443,
+            status: 200,
+            outcome: FlowOutcome::Completed,
+            ..FlowRecord::default()
+        });
+        bridge.record(FlowRecord {
+            connection_id: "conn-connect".into(),
+            listener: "frontend",
+            kind: FlowKind::Http,
+            decision: "keep".into(),
+            method: "CONNECT".into(),
+            host: "connect-method.example.com".into(),
+            port: 443,
+            status: 200,
+            outcome: FlowOutcome::Completed,
+            ..FlowRecord::default()
+        });
+
+        let (all_rows, _, all_total) = store.query_filtered(&RequestFilter {
+            limit: 20,
+            ..RequestFilter::default()
+        });
+        assert_eq!(all_total, 6);
+        assert_eq!(all_rows.len(), 6);
+
+        let (filtered_rows, _, filtered_total) = store.query_filtered(&RequestFilter {
+            limit: 20,
+            exclude_passthrough: true,
+            ..RequestFilter::default()
+        });
+        assert_eq!(filtered_total, 3);
+        let hosts: Vec<&str> = filtered_rows.iter().map(|r| r.host.as_str()).collect();
+        assert_eq!(
+            hosts,
+            vec![
+                "bypass.example.com",
+                "keep.example.com",
+                "route.example.com"
+            ]
+        );
     }
 }

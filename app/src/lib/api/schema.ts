@@ -973,6 +973,7 @@ export type RequestsQuery = {
   status?: ReqStatus;
   modifiedOnly?: boolean;
   modelOnly?: boolean;
+  excludePassthrough?: boolean;
   q?: string;
   from?: number;
   to?: number;

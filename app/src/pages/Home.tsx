@@ -2,6 +2,8 @@ import * as React from "react";
 import { Activity, AlertTriangle, ArrowRight, Bot, ShieldAlert } from "lucide-react";
 import type { UsageReport } from "@/lib/api/schema";
 import { api } from "@/lib/api/client";
+import { requestFromCanonical } from "@/lib/api/adapters";
+import { isPassthroughRequest } from "@/core/requestFilters";
 import { summarizeCapabilities } from "@/lib/capabilities/selectors";
 import { useQio } from "@/store/useQio";
 import { strategyTag } from "@/components/agents/strategyTag";
@@ -88,7 +90,27 @@ export function Home() {
     [s.agents],
   );
 
-  const recentRequests = React.useMemo(() => s.requests.slice(0, 8), [s.requests]);
+  const [serverRecentRequests, setServerRecentRequests] = React.useState<RequestLog[] | null>(
+    null,
+  );
+
+  React.useEffect(() => {
+    if (s.connection !== "open") {
+      setServerRecentRequests(null);
+      return;
+    }
+    const ac = new AbortController();
+    api
+      .requests({ limit: 8, excludePassthrough: true }, ac.signal)
+      .then((res) => setServerRecentRequests(res.requests.map(requestFromCanonical)))
+      .catch(() => undefined);
+    return () => ac.abort();
+  }, [s.connection, s.requestsVersion]);
+
+  const recentRequests = React.useMemo(() => {
+    const source = serverRecentRequests ?? s.requests;
+    return source.filter((r) => !isPassthroughRequest(r)).slice(0, 8);
+  }, [serverRecentRequests, s.requests]);
   const offline = s.connection !== "open";
 
   const recentColumns = React.useMemo<DataTableColumn<RequestLog>[]>(
@@ -347,7 +369,7 @@ export function Home() {
               <EmptyState
                 compact
                 icon={<Activity className="size-4" />}
-                title={offline ? "后台服务未连接" : "暂无请求"}
+                title={offline ? "后台服务未连接" : "暂无非透传请求"}
               />
             </div>
           ) : (

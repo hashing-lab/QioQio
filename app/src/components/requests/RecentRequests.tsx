@@ -3,6 +3,7 @@ import { useQio } from "@/store/useQio";
 import { getAgent } from "@/store/selectors";
 import { clock, ms } from "@/lib/format";
 import { cn } from "@/lib/cn";
+import { isPassthroughRequest } from "@/core/requestFilters";
 import { Button } from "@/components/ui/button";
 import { Segmented } from "@/components/ui/controls";
 import { AppCell, ModelCell, ProviderCell, StatusCell } from "./cells";
@@ -16,7 +17,9 @@ export function RecentRequests() {
   const agent = getAgent(s, s.selectedAgentId);
   const visible = s.requests.filter(
     (r) =>
-      (s.pausedAt ? r.ts <= s.pausedAt : true) && (scope === "all" || r.app === s.selectedAgentId),
+      !isPassthroughRequest(r) &&
+      (s.pausedAt ? r.ts <= s.pausedAt : true) &&
+      (scope === "all" || r.app === s.selectedAgentId),
   );
   const rows = visible.slice(0, 9);
   const showProvider = w >= 980;

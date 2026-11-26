@@ -3469,6 +3469,11 @@ fn requests(
             .find(|(key, _)| key == "modelOnly")
             .and_then(|(_, v)| v.parse().ok())
             .unwrap_or(false),
+        exclude_passthrough: params
+            .iter()
+            .find(|(key, _)| key == "excludePassthrough")
+            .and_then(|(_, v)| v.parse().ok())
+            .unwrap_or(false),
         q: param_str(&params, "q"),
         from: parse_u64("from"),
         to: parse_u64("to"),
