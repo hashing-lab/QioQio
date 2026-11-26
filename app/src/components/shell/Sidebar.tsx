@@ -215,7 +215,7 @@ export function Sidebar({
         className={cn(
           "group relative flex min-h-7.5 py-1 w-full items-center gap-2 rounded-lg px-2 text-[12.5px] font-medium outline-none",
           active
-            ? "bg-raised text-fg shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:shadow-none"
+            ? "bg-raised text-fg shadow-[0_1px_2px_rgba(15,23,42,0.06)] dark:shadow-none cream:ring-1 cream:ring-[var(--qq-blush-soft)] cream:shadow-[0_1px_3px_rgba(120,90,78,0.09)]"
             : "text-fg-2 hover:bg-hover hover:text-fg",
         )}
       >

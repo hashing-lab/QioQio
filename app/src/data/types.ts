@@ -377,7 +377,7 @@ export type Page =
 export type Settings = {
   launchAtLogin: boolean;
   closeBehavior: "hide" | "quit";
-  appearance: "system" | "light" | "dark";
+  appearance: "system" | "light" | "dark" | "cream";
   menubarIcon: boolean;
   /** ⚠deprecated 单选接入方式；由 ingress 派生。真实状态见 `ingress`（可并存）。 */
   accessMode: "system" | "cli";

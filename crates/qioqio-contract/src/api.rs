@@ -3564,6 +3564,7 @@ pub enum Appearance {
     System,
     Light,
     Dark,
+    Cream,
 }
 
 /// 全局流量运行模式（独立于持久化路由规则，切回 `normal_routing` 后完整恢复用户配置）。

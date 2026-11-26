@@ -1512,12 +1512,12 @@ function Choice({
       className={cn(
         "cursor-pointer rounded-lg px-3 py-2 text-left transition-colors duration-150",
         primary
-          ? "bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
-          : "border border-zinc-200/95 bg-white/90 text-zinc-800 hover:border-zinc-300 hover:bg-zinc-100/90 dark:border-white/[0.1] dark:bg-transparent dark:text-zinc-200 dark:hover:border-white/[0.16] dark:hover:bg-white/[0.06]",
+          ? "bg-[var(--qq-primary-bg)] text-[var(--qq-primary-fg)] hover:bg-[var(--qq-primary-hover)]"
+          : "border border-[var(--qq-control-border)] bg-[var(--qq-control)] text-fg hover:border-[var(--qq-control-border-hover)] hover:bg-[var(--qq-control-hover)]",
       )}
     >
       <div className="text-[12.5px] font-medium">{title}</div>
-      <div className={cn("text-[11.5px]", primary ? "text-white/75 dark:text-zinc-700" : "text-fg-2")}>
+      <div className={cn("text-[11.5px]", primary ? "opacity-75" : "text-fg-2")}>
         {desc}
       </div>
     </button>

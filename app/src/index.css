@@ -1,6 +1,7 @@
 @import "tailwindcss";
 
 @custom-variant dark (&:where(.dark, .dark *));
+@custom-variant cream (&:where(.cream, .cream *));
 
 @theme inline {
   --font-sans:
@@ -67,6 +68,27 @@
   --qq-err-soft: rgba(239, 68, 68, 0.11);
   --qq-violet: #7c3aed;
   --qq-violet-soft: rgba(124, 58, 237, 0.11);
+  --qq-control: rgba(255, 255, 255, 0.92);
+  --qq-control-solid: #ffffff;
+  --qq-control-hover: rgba(244, 244, 245, 0.9);
+  --qq-control-active: rgba(228, 228, 231, 0.65);
+  --qq-control-border: rgba(228, 228, 231, 0.95);
+  --qq-control-border-hover: #d4d4d8;
+  --qq-track: rgba(228, 228, 231, 0.7);
+  --qq-track-border: rgba(212, 212, 216, 0.6);
+  --qq-switch-off: #d4d4d8;
+  --qq-primary-bg: #18181b;
+  --qq-primary-hover: #27272a;
+  --qq-primary-active: #09090b;
+  --qq-primary-fg: #ffffff;
+  --qq-popover: rgba(255, 255, 255, 0.98);
+  --qq-menubar-bg: rgba(247, 248, 250, 0.98);
+  --qq-menubar-solid: #f7f8fa;
+  --qq-menubar-border: rgba(212, 212, 216, 0.85);
+  --qq-brand-tint: #3b6b9b;
+  --qq-brand-tint-fg: #2e5882;
+  --qq-blush: transparent;
+  --qq-blush-soft: transparent;
   --qq-shadow-pop:
     0 0 0 0.5px rgba(15, 23, 42, 0.1), 0 12px 32px -6px rgba(15, 23, 42, 0.16),
     0 2px 6px rgba(15, 23, 42, 0.05);
@@ -101,9 +123,85 @@
   --qq-err-soft: rgba(239, 68, 68, 0.16);
   --qq-violet: #a78bfa;
   --qq-violet-soft: rgba(167, 139, 250, 0.16);
+  --qq-control: transparent;
+  --qq-control-solid: #101216;
+  --qq-control-hover: rgba(255, 255, 255, 0.06);
+  --qq-control-active: rgba(255, 255, 255, 0.1);
+  --qq-control-border: rgba(255, 255, 255, 0.1);
+  --qq-control-border-hover: rgba(255, 255, 255, 0.17);
+  --qq-track: #1b1e24;
+  --qq-track-border: rgba(255, 255, 255, 0.06);
+  --qq-switch-off: #3f3f46;
+  --qq-primary-bg: #f4f4f5;
+  --qq-primary-hover: #e4e4e7;
+  --qq-primary-active: #ffffff;
+  --qq-primary-fg: #09090b;
+  --qq-popover: rgba(24, 28, 35, 0.98);
+  --qq-menubar-bg: rgba(27, 31, 39, 0.98);
+  --qq-menubar-solid: #1b1f27;
+  --qq-menubar-border: rgba(255, 255, 255, 0.13);
+  --qq-brand-tint: #5282b4;
+  --qq-brand-tint-fg: #7bb0e6;
+  --qq-blush: transparent;
+  --qq-blush-soft: transparent;
   --qq-shadow-pop: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 12px 36px -6px rgba(0, 0, 0, 0.55);
   --qq-shadow-win: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 28px 80px -10px rgba(0, 0, 0, 0.65);
   color-scheme: dark;
+}
+
+.cream {
+  --qq-desk: #f6f1ea;
+  --qq-win: #fcf9f4;
+  --qq-bar: rgba(253, 250, 245, 0.88);
+  --qq-side: #efe8df;
+  --qq-surface: #f6f1ea;
+  --qq-raised: #fdfbf7;
+  --qq-sunken: #eae1d6;
+  --qq-hover: rgba(120, 90, 78, 0.065);
+  --qq-line: rgba(120, 90, 78, 0.11);
+  --qq-line-strong: rgba(120, 90, 78, 0.2);
+  --qq-fg: #2e221d;
+  --qq-fg-2: #6b574c;
+  --qq-fg-3: #998578;
+  --qq-accent: #3a73a8;
+  --qq-accent-soft: rgba(58, 115, 168, 0.12);
+  --qq-accent-fg: #2a5c8c;
+  --qq-ok: #2e7d5b;
+  --qq-ok-soft: rgba(46, 125, 91, 0.12);
+  --qq-warn: #b86b22;
+  --qq-warn-soft: rgba(184, 107, 34, 0.13);
+  --qq-err: #c94a4a;
+  --qq-err-soft: rgba(201, 74, 74, 0.12);
+  --qq-violet: #8a5a9e;
+  --qq-violet-soft: rgba(138, 90, 158, 0.12);
+  --qq-control: rgba(253, 251, 247, 0.94);
+  --qq-control-solid: #fdfbf7;
+  --qq-control-hover: #f3ece2;
+  --qq-control-active: #ebe2d6;
+  --qq-control-border: rgba(120, 90, 78, 0.18);
+  --qq-control-border-hover: rgba(120, 90, 78, 0.3);
+  --qq-track: rgba(214, 198, 184, 0.56);
+  --qq-track-border: rgba(120, 90, 78, 0.14);
+  --qq-switch-off: #d5c5b8;
+  --qq-primary-bg: #3e2d25;
+  --qq-primary-hover: #4f3a30;
+  --qq-primary-active: #2e211b;
+  --qq-primary-fg: #fdfaf5;
+  --qq-popover: rgba(253, 250, 245, 0.98);
+  --qq-menubar-bg: rgba(250, 244, 236, 0.98);
+  --qq-menubar-solid: #faf4ec;
+  --qq-menubar-border: rgba(120, 90, 78, 0.22);
+  --qq-brand-tint: #3a73a8;
+  --qq-brand-tint-fg: #2a5c8c;
+  --qq-blush: #e8a598;
+  --qq-blush-soft: rgba(240, 174, 162, 0.24);
+  --qq-shadow-pop:
+    0 0 0 0.5px rgba(120, 90, 78, 0.16), 0 12px 32px -6px rgba(92, 62, 46, 0.15),
+    0 2px 6px rgba(92, 62, 46, 0.06);
+  --qq-shadow-win:
+    0 0 0 0.5px rgba(120, 90, 78, 0.18), 0 24px 64px -12px rgba(92, 62, 46, 0.2),
+    0 8px 20px -8px rgba(92, 62, 46, 0.09);
+  color-scheme: light;
 }
 
 @layer base {

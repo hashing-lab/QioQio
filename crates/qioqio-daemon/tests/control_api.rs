@@ -424,6 +424,21 @@ async fn settings_get_patch_roundtrip() {
         serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
     assert_eq!(saved["redact"], false);
     assert_eq!(saved["devMode"], true, "devMode 持久化为 camelCase");
+
+    let cream_res = http_request(
+        running.port(),
+        "PATCH",
+        "/api/settings",
+        Some(running.token()),
+        Some(&json!({ "appearance": "cream" }).to_string()),
+    )
+    .await;
+    assert_eq!(cream_res.status, 200, "{}", cream_res.body);
+    assert_eq!(cream_res.json()["appearance"], "cream");
+    let saved_cream: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+    assert_eq!(saved_cream["appearance"], "cream");
+
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }

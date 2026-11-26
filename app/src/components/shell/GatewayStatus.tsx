@@ -91,7 +91,7 @@ export function StatusPills({ compact: _compact }: { compact?: boolean }) {
       className="w-[332px]"
       trigger={
         <button
-          className="flex h-[30px] cursor-pointer items-center gap-2 rounded-lg border border-zinc-200/90 bg-zinc-50/80 px-2.5 text-[12px] transition-colors outline-none hover:bg-zinc-100 data-popup-open:border-zinc-300 data-popup-open:bg-zinc-100 dark:border-white/[0.08] dark:bg-white/[0.03] dark:hover:bg-white/[0.06] dark:data-popup-open:border-white/[0.16] dark:data-popup-open:bg-white/[0.08]"
+          className="flex h-[30px] cursor-pointer items-center gap-2 rounded-lg border border-[var(--qq-control-border)] bg-[var(--qq-control)] px-2.5 text-[12px] transition-colors outline-none hover:bg-[var(--qq-control-hover)] data-popup-open:border-[var(--qq-control-border-hover)] data-popup-open:bg-[var(--qq-control-hover)]"
           aria-label={`运行状态：Gateway ${g.label}，系统代理 ${p.label}，网络 ${n.label}`}
         >
           <Dot tone={summary.tone} pulse={summary.tone === "err"} />

@@ -31,7 +31,7 @@ export const SETTINGS_META: Record<string, SettingMetaEntry> = {
     key: "appearance",
     label: "主题外观",
     defaultDisplay: "system",
-    consumer: "前端 UI useDarkMode 立即应用",
+    consumer: "前端主题系统立即应用（主窗口与菜单栏同步）",
     effectTiming: "实时生效",
     restartRequired: false,
     tone: "ok",

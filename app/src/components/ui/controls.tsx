@@ -31,13 +31,13 @@ export function Switch({
       disabled={disabled}
       aria-label={label}
       className={cn(
-        "relative inline-flex shrink-0 cursor-pointer items-center rounded-full bg-zinc-300 p-px transition-colors duration-180 data-checked:bg-[#3B6B9B] data-disabled:cursor-not-allowed data-disabled:opacity-45 dark:bg-zinc-700 dark:data-checked:bg-[#5282B4]",
+        "relative inline-flex shrink-0 cursor-pointer items-center rounded-full bg-[var(--qq-switch-off)] p-px transition-colors duration-180 data-checked:bg-[var(--qq-brand-tint)] data-disabled:cursor-not-allowed data-disabled:opacity-45",
         s.root,
       )}
     >
       <BSwitch.Thumb
         className={cn(
-          "block rounded-full bg-white shadow-[0_1px_2px_rgba(0,0,0,0.25),0_0_0_0.5px_rgba(0,0,0,0.06)] transition-transform duration-200 ease-[cubic-bezier(0.34,1.35,0.64,1)]",
+          "block rounded-full bg-white shadow-[0_1px_2px_rgba(0,0,0,0.25),0_0_0_0.5px_rgba(0,0,0,0.06)] transition-transform duration-200 ease-[cubic-bezier(0.34,1.35,0.64,1)] cream:bg-[#FFFDF9]",
           s.thumb,
         )}
       />
@@ -99,9 +99,9 @@ export function Select({
         key={o.value}
         value={o.value}
         disabled={o.disabled}
-        className="grid cursor-pointer grid-cols-[14px_1fr_auto] items-center gap-2 rounded-lg py-1.5 pr-3 pl-2 text-[12px] text-zinc-700 transition-colors duration-120 outline-none select-none data-disabled:cursor-not-allowed data-disabled:opacity-40 data-highlighted:bg-zinc-100/95 data-highlighted:text-zinc-950 data-selected:font-medium data-selected:text-zinc-950 dark:text-zinc-300 dark:data-highlighted:bg-white/[0.07] dark:data-highlighted:text-white dark:data-selected:text-white"
+        className="grid cursor-pointer grid-cols-[14px_1fr_auto] items-center gap-2 rounded-lg py-1.5 pr-3 pl-2 text-[12px] text-fg-2 transition-colors duration-120 outline-none select-none data-disabled:cursor-not-allowed data-disabled:opacity-40 data-highlighted:bg-hover data-highlighted:text-fg data-selected:font-medium data-selected:text-fg"
       >
-        <BSelect.ItemIndicator className="col-start-1 text-[#3B6B9B] dark:text-[#6AA2DC]">
+        <BSelect.ItemIndicator className="col-start-1 text-[var(--qq-brand-tint)]">
           <Check className="size-3.5" strokeWidth={2.5} />
         </BSelect.ItemIndicator>
         <span className="col-start-2 flex min-w-0 items-center gap-1.5">
@@ -127,7 +127,7 @@ export function Select({
       <BSelect.Trigger
         aria-label={ariaLabel}
         className={cn(
-          "group/select inline-flex min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg border border-zinc-200/95 bg-white pr-2 pl-2.5 text-left text-zinc-800 shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition-colors duration-150 outline-none select-none hover:border-zinc-300 hover:bg-zinc-50/70 data-disabled:cursor-not-allowed data-disabled:opacity-45 data-popup-open:border-zinc-400/90 data-popup-open:ring-2 data-popup-open:ring-zinc-900/[0.06] dark:border-white/[0.09] dark:bg-[#101216] dark:text-zinc-200 dark:shadow-none dark:hover:border-white/[0.17] dark:hover:bg-[#14171D] dark:data-popup-open:border-white/[0.22] dark:data-popup-open:ring-white/[0.08]",
+          "group/select inline-flex min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--qq-control-border)] bg-[var(--qq-control-solid)] pr-2 pl-2.5 text-left text-fg shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition-colors duration-150 outline-none select-none hover:border-[var(--qq-control-border-hover)] hover:bg-[var(--qq-control-hover)] data-disabled:cursor-not-allowed data-disabled:opacity-45 data-popup-open:border-[var(--qq-control-border-hover)] data-popup-open:ring-2 data-popup-open:ring-[var(--qq-accent-soft)] dark:shadow-none",
           size === "sm" ? "min-h-[27px] py-0.5 text-[11.5px]" : "min-h-[30px] py-0.5 text-[12px]",
           className,
         )}
@@ -141,7 +141,7 @@ export function Select({
           )}
           <BSelect.Value className="truncate data-placeholder:text-fg-3" placeholder={placeholder} />
         </span>
-        <BSelect.Icon className="flex shrink-0 items-center text-zinc-400 transition-transform duration-150 group-data-popup-open/select:rotate-180 group-data-popup-open/select:text-zinc-700 dark:text-zinc-500 dark:group-data-popup-open/select:text-zinc-200">
+        <BSelect.Icon className="flex shrink-0 items-center text-fg-3 transition-transform duration-150 group-data-popup-open/select:rotate-180 group-data-popup-open/select:text-fg">
           <ChevronDown className="size-3.5" />
         </BSelect.Icon>
       </BSelect.Trigger>
@@ -151,7 +151,7 @@ export function Select({
           sideOffset={4}
           alignItemWithTrigger={false}
         >
-          <BSelect.Popup className="max-h-[var(--available-height)] min-w-[var(--anchor-width)] origin-[var(--transform-origin)] overflow-y-auto rounded-xl border border-zinc-200/95 bg-white/98 p-1 text-fg shadow-[0_14px_34px_-10px_rgba(0,0,0,0.16),0_3px_10px_-3px_rgba(0,0,0,0.06)] backdrop-blur-md transition-[opacity,scale] duration-100 data-ending-style:opacity-0 data-starting-style:scale-[0.98] data-starting-style:opacity-0 dark:border-white/[0.11] dark:bg-[#181C23]/98 dark:shadow-[0_18px_44px_-10px_rgba(0,0,0,0.65)]">
+          <BSelect.Popup className="max-h-[var(--available-height)] min-w-[var(--anchor-width)] origin-[var(--transform-origin)] overflow-y-auto rounded-xl border border-[var(--qq-control-border)] bg-[var(--qq-popover)] p-1 text-fg shadow-[0_14px_34px_-10px_rgba(0,0,0,0.16),0_3px_10px_-3px_rgba(0,0,0,0.06)] backdrop-blur-md transition-[opacity,scale] duration-100 data-ending-style:opacity-0 data-starting-style:scale-[0.98] data-starting-style:opacity-0 dark:shadow-[0_18px_44px_-10px_rgba(0,0,0,0.65)] cream:shadow-pop">
             <BSelect.List>
               {groups
                 ? groups.map((g, i) => (
@@ -260,7 +260,7 @@ export function Segmented<T extends string>({
     <div
       role="tablist"
       className={cn(
-        "inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-zinc-300/60 bg-zinc-200/70 p-0.5 dark:border-white/[0.06] dark:bg-[#1B1E24]",
+        "inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-[var(--qq-track-border)] bg-[var(--qq-track)] p-0.5",
         className,
       )}
     >
@@ -274,8 +274,8 @@ export function Segmented<T extends string>({
             "cursor-pointer rounded-md px-2.5 font-medium whitespace-nowrap transition-colors duration-150",
             size === "sm" ? "min-h-[23px] py-0.5 px-2 text-[11.5px]" : "min-h-[26px] py-0.5 text-[12px]",
             value === o.value
-              ? "bg-white text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,0.06)] dark:bg-[#272B33] dark:text-zinc-100 dark:shadow-none"
-              : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200",
+              ? "bg-raised text-fg shadow-[0_1px_2px_rgba(0,0,0,0.06)] dark:bg-[#272B33] dark:shadow-none cream:shadow-[0_1px_2px_rgba(120,90,78,0.08)]"
+              : "text-fg-2 hover:text-fg",
           )}
         >
           {o.label}
@@ -293,7 +293,7 @@ export function Input({ className, ...p }: React.InputHTMLAttributes<HTMLInputEl
       spellCheck={false}
       {...p}
       className={cn(
-        "min-h-[27px] py-0.5 min-w-0 rounded-lg border border-zinc-200/95 bg-white px-2.5 text-[11.5px] text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition-colors duration-150 outline-none placeholder:text-zinc-400 hover:border-zinc-300 focus:border-zinc-400 focus:ring-2 focus:ring-zinc-900/[0.06] dark:border-white/[0.09] dark:bg-[#101216] dark:text-zinc-100 dark:shadow-none dark:hover:border-white/[0.16] dark:focus:border-white/[0.22] dark:focus:ring-white/[0.08]",
+        "min-h-[27px] py-0.5 min-w-0 rounded-lg border border-[var(--qq-control-border)] bg-[var(--qq-control-solid)] px-2.5 text-[11.5px] text-fg shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition-colors duration-150 outline-none placeholder:text-fg-3 hover:border-[var(--qq-control-border-hover)] focus:border-[var(--qq-control-border-hover)] focus:ring-2 focus:ring-[var(--qq-accent-soft)] dark:shadow-none",
         className,
       )}
     />

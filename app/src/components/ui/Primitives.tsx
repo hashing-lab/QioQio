@@ -21,7 +21,7 @@ export function SectionCard({
     <section
       className={cn(
         variant === "card"
-          ? "rounded-xl border border-line bg-raised shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+          ? "rounded-xl border border-line bg-raised shadow-[0_1px_2px_rgba(15,23,42,0.03)] cream:shadow-[0_1px_3px_rgba(120,90,78,0.06)]"
           : "flex flex-col gap-2",
         className,
       )}
@@ -105,7 +105,7 @@ export function SearchInput({
         placeholder={placeholder}
         aria-label={ariaLabel ?? placeholder}
         className={cn(
-          "min-h-[27px] py-0.5 w-full rounded-lg border border-zinc-200/95 bg-white text-[11.5px] text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition-colors duration-150 outline-none placeholder:text-zinc-400 hover:border-zinc-300 focus:border-zinc-400 focus:ring-2 focus:ring-zinc-900/[0.06] dark:border-white/[0.09] dark:bg-[#101216] dark:text-zinc-100 dark:shadow-none dark:hover:border-white/[0.16] dark:focus:border-white/[0.22] dark:focus:ring-white/[0.08]",
+          "min-h-[27px] py-0.5 w-full rounded-lg border border-[var(--qq-control-border)] bg-[var(--qq-control-solid)] text-[11.5px] text-fg shadow-[0_1px_1px_rgba(0,0,0,0.025)] transition-colors duration-150 outline-none placeholder:text-fg-3 hover:border-[var(--qq-control-border-hover)] focus:border-[var(--qq-control-border-hover)] focus:ring-2 focus:ring-[var(--qq-accent-soft)] dark:shadow-none",
           value ? "pr-7 pl-8" : "pr-2.5 pl-8",
         )}
       />
@@ -114,7 +114,7 @@ export function SearchInput({
           type="button"
           onClick={() => onChange("")}
           aria-label="清除搜索"
-          className="absolute top-1/2 right-1.5 -translate-y-1/2 cursor-pointer rounded p-0.5 text-fg-3 hover:bg-zinc-100 hover:text-fg dark:hover:bg-white/[0.08]"
+          className="absolute top-1/2 right-1.5 -translate-y-1/2 cursor-pointer rounded p-0.5 text-fg-3 hover:bg-hover hover:text-fg"
         >
           <X className="size-3" />
         </button>
@@ -256,7 +256,7 @@ export function SegmentedControl<T extends string>({
       aria-disabled={disabled || undefined}
       className={cn(
         fullWidth ? "flex w-full" : "inline-flex flex-wrap",
-        "items-center gap-0.5 rounded-lg border border-zinc-300/60 bg-zinc-200/70 p-0.5 dark:border-white/[0.06] dark:bg-[#1B1E24]",
+        "items-center gap-0.5 rounded-lg border border-[var(--qq-track-border)] bg-[var(--qq-track)] p-0.5",
         disabled && "opacity-55",
         className,
       )}
@@ -279,8 +279,8 @@ export function SegmentedControl<T extends string>({
               fullWidth && "flex-1",
               compact ? "min-h-[22px] py-0.5 px-2 text-[11px]" : "min-h-[24px] py-0.5 px-2 text-[11.5px]",
               active
-                ? "bg-white text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,0.06)] dark:bg-[#272B33] dark:text-zinc-100 dark:shadow-none"
-                : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200",
+                ? "bg-raised text-fg shadow-[0_1px_2px_rgba(0,0,0,0.06)] dark:bg-[#272B33] dark:shadow-none cream:shadow-[0_1px_2px_rgba(120,90,78,0.08)]"
+                : "text-fg-2 hover:text-fg",
             )}
           >
             <span>{opt.label}</span>
@@ -289,8 +289,8 @@ export function SegmentedControl<T extends string>({
                 className={cn(
                   "rounded-full px-1.5 py-[1px] font-mono text-[10.5px] tabular",
                   active
-                    ? "bg-zinc-900/[0.06] text-zinc-800 dark:bg-white/[0.12] dark:text-zinc-100"
-                    : "bg-zinc-900/[0.045] text-zinc-500 dark:bg-white/[0.06] dark:text-zinc-400",
+                    ? "bg-hover text-fg"
+                    : "bg-hover text-fg-2",
                 )}
               >
                 {opt.count}

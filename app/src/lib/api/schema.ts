@@ -1610,7 +1610,7 @@ export type GlobalTrafficMode = "normal_routing" | "llm_passthrough" | "full_byp
 export type AppSettings = {
   launchAtLogin: boolean;
   closeBehavior: "hide" | "quit";
-  appearance: "system" | "light" | "dark";
+  appearance: "system" | "light" | "dark" | "cream";
   menubarIcon: boolean;
   ingress: IngressState[];
   ports: PortsConfig;

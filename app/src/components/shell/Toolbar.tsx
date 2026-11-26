@@ -71,7 +71,7 @@ export function Toolbar({
             icon
             className={
               s.page === "settings"
-                ? "bg-zinc-100 text-zinc-950 dark:bg-white/[0.08] dark:text-white"
+                ? "bg-hover text-fg cream:bg-sunken/80"
                 : undefined
             }
             onClick={() => s.setPage("settings")}

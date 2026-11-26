@@ -28,6 +28,7 @@ import { cn } from "@/lib/cn";
 import { DEMO_MODE } from "@/lib/demo/demoMode";
 import { setTrayVisibleFromHost } from "@/lib/api/bridge";
 import { logAppInfo, logAppWarn } from "@/lib/diagnostics/appLogger";
+import { useAppearanceTheme } from "@/core/appearance";
 import type { Page } from "@/data/types";
 import {
   buildAppHash,
@@ -40,25 +41,6 @@ import {
   type TrafficTab,
 } from "@/core/hashRouting";
 
-
-function useDarkMode() {
-  const appearance = useQio((s) => s.settings.appearance);
-  const [sysDark, setSysDark] = React.useState(
-    () => window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false,
-  );
-  React.useEffect(() => {
-    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
-    if (!mq) return;
-    const f = () => setSysDark(mq.matches);
-    mq.addEventListener("change", f);
-    return () => mq.removeEventListener("change", f);
-  }, []);
-  const dark = appearance === "dark" || (appearance === "system" && sysDark);
-  React.useLayoutEffect(() => {
-    document.documentElement.classList.toggle("dark", dark);
-  }, [dark]);
-  return dark;
-}
 
 const PAGES: Record<Page, React.ComponentType> = {
   home: Home,
@@ -112,7 +94,7 @@ function currentSubTab(s: {
 }
 
 export default function App() {
-  useDarkMode();
+  useAppearanceTheme();
   const windowState = useQio((s) => s.windowState);
   const menubarIcon = useQio((s) => s.settings.menubarIcon);
 

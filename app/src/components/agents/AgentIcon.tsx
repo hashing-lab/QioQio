@@ -284,7 +284,7 @@ export function AgentIcon({
       <span
         style={{ width: size, height: size }}
         className={cn(
-          "inline-flex shrink-0 items-center justify-center overflow-hidden border border-zinc-200/90 bg-white select-none dark:border-white/[0.12] dark:bg-[#1C2028]",
+          "inline-flex shrink-0 items-center justify-center overflow-hidden border border-[var(--qq-control-border)] bg-[var(--qq-control-solid)] select-none dark:border-white/[0.12] dark:bg-[#1C2028]",
           radiusClass,
           className,
         )}

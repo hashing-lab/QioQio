@@ -196,8 +196,42 @@ export function Settings() {
               onChange={(v) => applySetting("appearance", { appearance: v })}
               options={[
                 { value: "system", label: "跟随系统" },
-                { value: "light", label: "浅色" },
-                { value: "dark", label: "深色" },
+                {
+                  value: "light",
+                  label: (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span
+                        className="size-2.5 shrink-0 rounded-full border border-black/15 bg-white"
+                        aria-hidden="true"
+                      />
+                      <span>浅色</span>
+                    </span>
+                  ),
+                },
+                {
+                  value: "dark",
+                  label: (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span
+                        className="size-2.5 shrink-0 rounded-full border border-white/20 bg-[#181B20]"
+                        aria-hidden="true"
+                      />
+                      <span>深色</span>
+                    </span>
+                  ),
+                },
+                {
+                  value: "cream",
+                  label: (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span
+                        className="size-2.5 shrink-0 rounded-full border border-[#785A4E]/35 bg-[linear-gradient(135deg,#F6F1EA_55%,#E8A598_55%)]"
+                        aria-hidden="true"
+                      />
+                      <span>奶油</span>
+                    </span>
+                  ),
+                },
               ]}
             />
           </Item>

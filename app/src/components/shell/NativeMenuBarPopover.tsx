@@ -38,26 +38,8 @@ import {
   type LocalRecoverySnapshot,
 } from "@/lib/api/bridge";
 import { DEMO_MODE } from "@/lib/demo/demoMode";
+import { useAppearanceTheme } from "@/core/appearance";
 import { cn } from "@/lib/cn";
-
-function usePopoverDarkMode() {
-  const appearance = useQio((s) => s.settings.appearance);
-  const [sysDark, setSysDark] = React.useState(
-    () => window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false,
-  );
-  React.useEffect(() => {
-    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
-    if (!mq) return;
-    const onChange = () => setSysDark(mq.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
-  const dark = appearance === "dark" || (appearance === "system" && sysDark);
-  React.useLayoutEffect(() => {
-    document.documentElement.classList.toggle("dark", dark);
-  }, [dark]);
-  return dark;
-}
 
 function useReduceMotionPreference(): boolean {
   const [reduceMotion, setReduceMotion] = React.useState(
@@ -93,12 +75,12 @@ function toneText(tone: MenuBarTone): string {
     case "red":
       return "text-red-600 dark:text-red-400";
     default:
-      return "text-zinc-500 dark:text-zinc-400";
+      return "text-fg-2";
   }
 }
 
 export function NativeMenuBarApp() {
-  usePopoverDarkMode();
+  useAppearanceTheme();
   const reduceMotion = useReduceMotionPreference();
 
   const connection = useQio((s) => s.connection);
@@ -370,15 +352,15 @@ export function NativeMenuBarApp() {
         {/* Native macOS top caret */}
         <div
           aria-hidden="true"
-          className="absolute -top-[5px] left-1/2 h-2.5 w-2.5 -translate-x-1/2 rotate-45 rounded-[1.5px] border-t border-l border-zinc-300/85 bg-[#F7F8FA] dark:border-white/[0.14] dark:bg-[#1B1F27]"
+          className="absolute -top-[5px] left-1/2 h-2.5 w-2.5 -translate-x-1/2 rotate-45 rounded-[1.5px] border-t border-l border-[var(--qq-menubar-border)] bg-[var(--qq-menubar-solid)]"
         />
 
-        <div className="relative rounded-xl border border-zinc-300/85 bg-[#F7F8FA]/98 p-2 shadow-[0_10px_28px_-8px_rgba(0,0,0,0.22),0_3px_10px_-3px_rgba(0,0,0,0.08)] backdrop-blur-xl dark:border-white/[0.13] dark:bg-[#1B1F27]/98 dark:shadow-[0_14px_34px_-8px_rgba(0,0,0,0.72)]">
+        <div className="relative rounded-xl border border-[var(--qq-menubar-border)] bg-[var(--qq-menubar-bg)] p-2 shadow-[0_10px_28px_-8px_rgba(0,0,0,0.22),0_3px_10px_-3px_rgba(0,0,0,0.08)] backdrop-blur-xl dark:shadow-[0_14px_34px_-8px_rgba(0,0,0,0.72)] cream:shadow-[0_12px_32px_-8px_rgba(92,62,46,0.22),0_3px_10px_-3px_rgba(92,62,46,0.09)]">
           {/* 1. Brand & Concise Runtime Status */}
           <div className="flex items-center gap-2.5 px-2 py-2">
             <QioLogo size={24} className="rounded-[6px]" />
             <div className="min-w-0 flex-1">
-              <div className="text-[13px] leading-tight font-semibold text-zinc-900 dark:text-zinc-100">
+              <div className="text-[13px] leading-tight font-semibold text-fg">
                 QioQio
               </div>
               <div
@@ -426,7 +408,7 @@ export function NativeMenuBarApp() {
                   >
                     {snapshot.incident.title}
                   </div>
-                  <p className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-zinc-600 dark:text-zinc-300">
+                  <p className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-fg-2">
                     {snapshot.incident.detail}
                   </p>
 
@@ -449,7 +431,7 @@ export function NativeMenuBarApp() {
                           type="button"
                           disabled={reconnecting}
                           onClick={() => void handleReconnect()}
-                          className="inline-flex min-h-[26px] py-0.5 cursor-pointer items-center gap-1 rounded-md bg-zinc-900 px-2 text-[11px] font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-50 dark:bg-white/[0.14] dark:hover:bg-white/[0.2]"
+                          className="inline-flex min-h-[26px] py-0.5 cursor-pointer items-center gap-1 rounded-md bg-[var(--qq-primary-bg)] px-2 text-[11px] font-medium text-[var(--qq-primary-fg)] transition-colors hover:bg-[var(--qq-primary-hover)] disabled:opacity-50 dark:bg-white/[0.14] dark:text-white dark:hover:bg-white/[0.2]"
                         >
                           <RefreshCw className={cn("size-3", reconnecting && "animate-spin")} />
                           <span>重新连接</span>
@@ -459,7 +441,7 @@ export function NativeMenuBarApp() {
                             type="button"
                             disabled={reconnecting}
                             onClick={() => void handleRestartDaemon()}
-                            className="inline-flex min-h-[26px] py-0.5 cursor-pointer items-center gap-1 rounded-md bg-white/85 px-2 text-[11px] font-medium text-zinc-800 transition-colors hover:bg-white disabled:opacity-50 dark:bg-white/[0.08] dark:text-zinc-100 dark:hover:bg-white/[0.14]"
+                            className="inline-flex min-h-[26px] py-0.5 cursor-pointer items-center gap-1 rounded-md bg-[var(--qq-control)] px-2 text-[11px] font-medium text-fg transition-colors hover:bg-[var(--qq-control-hover)] disabled:opacity-50 dark:bg-white/[0.08] dark:hover:bg-white/[0.14]"
                           >
                             <span>重启后台服务</span>
                           </button>
@@ -473,7 +455,7 @@ export function NativeMenuBarApp() {
                           runChecks();
                           void showMainWindowFromHost("diagnostics/diagnostics");
                         }}
-                        className="inline-flex min-h-[26px] py-0.5 cursor-pointer items-center gap-1 rounded-md bg-white/85 px-2 text-[11px] font-medium text-zinc-800 transition-colors hover:bg-white disabled:opacity-50 dark:bg-white/[0.08] dark:text-zinc-100 dark:hover:bg-white/[0.14]"
+                        className="inline-flex min-h-[26px] py-0.5 cursor-pointer items-center gap-1 rounded-md bg-[var(--qq-control)] px-2 text-[11px] font-medium text-fg transition-colors hover:bg-[var(--qq-control-hover)] disabled:opacity-50 dark:bg-white/[0.08] dark:hover:bg-white/[0.14]"
                       >
                         <Stethoscope className="size-3" />
                         <span>检测网络</span>
@@ -514,11 +496,11 @@ export function NativeMenuBarApp() {
             </button>
           )}
 
-          <div className="my-1 border-t border-zinc-200/80 dark:border-white/[0.08]" />
+          <div className="my-1 border-t border-line" />
 
           {/* 3. System Proxy Takeover Switch */}
           <div className="flex items-center justify-between gap-3 px-2 py-2">
-            <span className="text-[12.5px] font-medium text-zinc-800 dark:text-zinc-100">
+            <span className="text-[12.5px] font-medium text-fg">
               系统代理接管
             </span>
             <Switch
@@ -531,7 +513,7 @@ export function NativeMenuBarApp() {
 
           {/* 4. Global Traffic Policy Segmented Switcher */}
           <div className="space-y-1.5 px-2 pt-1 pb-2">
-            <div className="text-[11.5px] text-zinc-500 dark:text-zinc-400">全局流量策略</div>
+            <div className="text-[11.5px] text-fg-2">全局流量策略</div>
             <SegmentedControl<GlobalTrafficPolicy>
               ariaLabel="全局流量策略"
               compact
@@ -550,17 +532,17 @@ export function NativeMenuBarApp() {
             />
           </div>
 
-          <div className="my-1 border-t border-zinc-200/80 dark:border-white/[0.08]" />
+          <div className="my-1 border-t border-line" />
 
           {/* 5. Native macOS Menu Actions */}
           <div className="space-y-0.5">
             <button
               type="button"
               onClick={() => void showMainWindowFromHost("home")}
-              className="flex min-h-8 py-1 w-full cursor-pointer items-center justify-between rounded-lg px-2 text-[12.5px] text-zinc-800 transition-colors hover:bg-zinc-900/[0.06] dark:text-zinc-100 dark:hover:bg-white/[0.08]"
+              className="flex min-h-8 py-1 w-full cursor-pointer items-center justify-between rounded-lg px-2 text-[12.5px] text-fg transition-colors hover:bg-hover"
             >
               <span className="flex items-center gap-2">
-                <ExternalLink className="size-3.5 text-zinc-500 dark:text-zinc-400" />
+                <ExternalLink className="size-3.5 text-fg-2" />
                 <span>打开 QioQio</span>
               </span>
             </button>
@@ -568,21 +550,21 @@ export function NativeMenuBarApp() {
             <button
               type="button"
               onClick={() => void showMainWindowFromHost("settings")}
-              className="flex min-h-8 py-1 w-full cursor-pointer items-center justify-between rounded-lg px-2 text-[12.5px] text-zinc-800 transition-colors hover:bg-zinc-900/[0.06] dark:text-zinc-100 dark:hover:bg-white/[0.08]"
+              className="flex min-h-8 py-1 w-full cursor-pointer items-center justify-between rounded-lg px-2 text-[12.5px] text-fg transition-colors hover:bg-hover"
             >
               <span className="flex items-center gap-2">
-                <Settings className="size-3.5 text-zinc-500 dark:text-zinc-400" />
+                <Settings className="size-3.5 text-fg-2" />
                 <span>设置...</span>
               </span>
-              <span className="font-mono text-[10.5px] text-zinc-400 dark:text-zinc-500">⌘,</span>
+              <span className="font-mono text-[10.5px] text-fg-3">⌘,</span>
             </button>
 
-            <div className="my-1 border-t border-zinc-200/80 dark:border-white/[0.08]" />
+            <div className="my-1 border-t border-line" />
 
             <button
               type="button"
               onClick={() => void quitAppFromHost()}
-              className="flex min-h-8 py-1 w-full cursor-pointer items-center justify-between rounded-lg px-2 text-[12.5px] text-zinc-700 transition-colors hover:bg-red-500/10 hover:text-red-600 dark:text-zinc-200 dark:hover:text-red-400"
+              className="flex min-h-8 py-1 w-full cursor-pointer items-center justify-between rounded-lg px-2 text-[12.5px] text-fg-2 transition-colors hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
             >
               <span className="flex items-center gap-2">
                 <LogOut className="size-3.5 opacity-75" />
