@@ -33,6 +33,7 @@ export type ExecutionOutcomeStatus =
 
 export type ApprovalDecisionKind =
   | "allow_once"
+  | "allow_session"
   | "allow_persist"
   | "deny_once"
   | "deny_persist";
@@ -40,6 +41,7 @@ export type ApprovalDecisionKind =
 export type ApprovalStatus =
   | "pending"
   | "approved_once"
+  | "approved_session"
   | "approved_persist"
   | "denied_once"
   | "denied_persist"

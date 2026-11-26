@@ -308,8 +308,11 @@ export function PoliciesView() {
         </div>
       </SectionCard>
 
-      <SectionCard title="工作区目录白名单">
+      <SectionCard title="已授权目录">
         <div className="space-y-3 p-4 text-[12px]">
+          <p className="text-[11.5px] text-fg-3">
+            工具访问本地目录时会自动弹窗确认，允许后自动加入此处列表；可随时撤销，敏感凭证文件始终受保护。
+          </p>
           <form
             className="flex flex-wrap items-center gap-2"
             onSubmit={(e) => {
@@ -320,7 +323,7 @@ export function PoliciesView() {
             <Input
               value={workspaceInput}
               onChange={(e) => setWorkspaceInput(e.target.value)}
-              placeholder="添加允许访问的本地目录，如 /Volumes/data/git/my-project"
+              placeholder="手动补充允许访问的目录，如 /Volumes/data/git/my-project"
               className="h-7 min-w-[240px] flex-1 font-mono"
             />
             {hasTauriRuntime() && (
@@ -334,7 +337,7 @@ export function PoliciesView() {
           </form>
           {workspaceRoots.length === 0 ? (
             <div className="text-fg-3">
-              本地文件、Git 与命令工具仅在以上目录内运行，敏感凭证文件默认受保护。
+              暂无已保存目录；首次调用读取或写入文件时直接弹窗授权即可。
             </div>
           ) : (
             <div className="divide-y divide-line rounded-lg border border-line">

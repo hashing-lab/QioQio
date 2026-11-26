@@ -21,6 +21,7 @@
   const TOOL_RESULT_START = "<<<QIOQIO_TOOL_RESULT>>>";
   const PROTOCOL_VERSION = "qioqio.tool.v1";
   const CAPABILITY_PREAMBLE_MARKER = "[QioQio Dynamic Capabilities";
+  const CONV_DECISIONS_KEY = "qioqio_conv_decisions_v1";
   const MAX_CONSECUTIVE_AUTO_TURNS = 8;
   const HOST = window.location.hostname.toLowerCase();
 
@@ -43,17 +44,118 @@
     status: "idle", // idle | running | approval | error
     message: "",
     runningTool: "",
+    steps: [],
     pendingApprovals: [],
     pendingManualTurn: null, // { turnKey, calls, siteDomain }
     pendingDeliveryText: "",
+    pendingComposerSend: false,
+    promptHighlight: false,
+    loginPending: false,
   };
 
   let isDispatchingProgrammaticSend = false;
+  let stoppedUntilNextUserMessage = false;
   let consecutiveAutoTurns = 0;
   let lastTurnSignature = "";
   let settleTimer = null;
+  let approvalTickerId = null;
+  let knownApprovalIds = new Set();
+  let lastKnownPath = window.location.pathname || "/";
+  let lastDecisionEvent = null; // { path, decision, at }
   const injectedPaths = new Set();
   const processedTurnKeys = new Set();
+
+  function loadConversationDecisions() {
+    try {
+      const raw = window.sessionStorage?.getItem(CONV_DECISIONS_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveConversationDecisions(map) {
+    try {
+      const entries = Object.entries(map).slice(-60);
+      window.sessionStorage?.setItem(CONV_DECISIONS_KEY, JSON.stringify(Object.fromEntries(entries)));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function currentConversationKey() {
+    return `${HOST}:${window.location.pathname || "/"}`;
+  }
+
+  function isRootPath(pathname) {
+    const clean = (pathname || "/").replace(/\/+$/, "") || "/";
+    return clean === "/" || clean === "/app" || clean === "/new" || clean === "/chat";
+  }
+
+  function getConversationDecision(pathname = window.location.pathname) {
+    const key = `${HOST}:${pathname || "/"}`;
+    const map = loadConversationDecisions();
+    const val = map[key];
+    return val === "enabled" || val === "disabled" ? val : "undecided";
+  }
+
+  function setConversationDecision(decision, pathname = window.location.pathname) {
+    const key = `${HOST}:${pathname || "/"}`;
+    const map = loadConversationDecisions();
+    if (decision === "undecided") {
+      delete map[key];
+    } else {
+      map[key] = decision;
+      lastDecisionEvent = { path: pathname || "/", decision, at: Date.now() };
+    }
+    saveConversationDecisions(map);
+  }
+
+  function syncConversationRoute() {
+    const curPath = window.location.pathname || "/";
+    if (curPath === lastKnownPath) return;
+    const prevPath = lastKnownPath;
+    lastKnownPath = curPath;
+
+    const map = loadConversationDecisions();
+    const prevWasRoot = isRootPath(prevPath);
+    const curIsRoot = isRootPath(curPath);
+
+    if (
+      prevWasRoot &&
+      !curIsRoot &&
+      lastDecisionEvent &&
+      lastDecisionEvent.path === prevPath &&
+      Date.now() - lastDecisionEvent.at < 15_000
+    ) {
+      map[`${HOST}:${curPath}`] = lastDecisionEvent.decision;
+      delete map[`${HOST}:${prevPath}`];
+      saveConversationDecisions(map);
+      if (injectedPaths.has(prevPath)) {
+        injectedPaths.add(curPath);
+        injectedPaths.delete(prevPath);
+      }
+      renderHud();
+      return;
+    }
+
+    if (!prevWasRoot && curIsRoot) {
+      delete map[`${HOST}:${curPath}`];
+      saveConversationDecisions(map);
+    }
+
+    consecutiveAutoTurns = 0;
+    stoppedUntilNextUserMessage = false;
+    hudState.pendingComposerSend = false;
+    hudState.promptHighlight = false;
+    hudState.pendingManualTurn = null;
+    hudState.pendingDeliveryText = "";
+    hudState.steps = [];
+    hudState.message = "";
+    hudState.status = "idle";
+    renderHud();
+  }
 
   function currentSite() {
     if (HOST === "chat.deepseek.com" || HOST.endsWith(".deepseek.com")) {
@@ -62,8 +164,29 @@
     if (HOST === "chatgpt.com" || HOST === "chat.openai.com" || HOST.endsWith(".chatgpt.com")) {
       return { siteId: "chatgpt", siteDomain: "chatgpt.com", label: "ChatGPT" };
     }
+    if (HOST === "claude.ai" || HOST.endsWith(".claude.ai")) {
+      return { siteId: "claude", siteDomain: "claude.ai", label: "Claude" };
+    }
     if (HOST === "gemini.google.com") {
       return { siteId: "gemini", siteDomain: "gemini.google.com", label: "Gemini" };
+    }
+    if (HOST === "www.doubao.com" || HOST === "doubao.com" || HOST.endsWith(".doubao.com")) {
+      return { siteId: "doubao", siteDomain: "www.doubao.com", label: "豆包" };
+    }
+    if (HOST === "kimi.moonshot.cn" || HOST === "www.kimi.com" || HOST === "kimi.com" || HOST.endsWith(".kimi.com")) {
+      return { siteId: "kimi", siteDomain: "kimi.moonshot.cn", label: "Kimi" };
+    }
+    if (HOST === "chat.qwen.ai" || HOST === "tongyi.aliyun.com") {
+      return { siteId: "qwen", siteDomain: "chat.qwen.ai", label: "通义千问" };
+    }
+    if (HOST === "yuanbao.tencent.com" || HOST.endsWith(".yuanbao.tencent.com")) {
+      return { siteId: "yuanbao", siteDomain: "yuanbao.tencent.com", label: "腾讯元宝" };
+    }
+    if (HOST === "www.perplexity.ai" || HOST === "perplexity.ai" || HOST.endsWith(".perplexity.ai")) {
+      return { siteId: "perplexity", siteDomain: "www.perplexity.ai", label: "Perplexity" };
+    }
+    if (HOST === "grok.com" || HOST.endsWith(".grok.com")) {
+      return { siteId: "grok", siteDomain: "grok.com", label: "Grok" };
     }
     return { siteId: "unknown", siteDomain: HOST, label: HOST };
   }
@@ -84,6 +207,13 @@
         ),
       );
     }
+    if (siteId === "claude") {
+      return Array.from(
+        document.querySelectorAll(
+          "[data-testid='assistant-message'], .font-claude-message, [data-is-streaming]",
+        ),
+      );
+    }
     if (siteId === "gemini") {
       return Array.from(
         document.querySelectorAll(
@@ -91,7 +221,11 @@
         ),
       );
     }
-    return [];
+    return Array.from(
+      document.querySelectorAll(
+        "[data-message-author-role='assistant'], [class*='markdown'], article",
+      ),
+    );
   }
 
   function extractLatestAssistantTurn() {
@@ -210,6 +344,13 @@
         document.querySelector("textarea")
       );
     }
+    if (siteId === "claude") {
+      return (
+        document.querySelector("div.ProseMirror[contenteditable='true']") ||
+        document.querySelector("[contenteditable='true'][role='textbox']") ||
+        document.querySelector("textarea")
+      );
+    }
     if (siteId === "gemini") {
       return (
         document.querySelector("rich-textarea .ql-editor[contenteditable='true']") ||
@@ -220,7 +361,8 @@
     }
     return (
       document.querySelector("textarea") ||
-      document.querySelector("[contenteditable='true'][role='textbox']")
+      document.querySelector("[contenteditable='true'][role='textbox']") ||
+      document.querySelector("[contenteditable='true']")
     );
   }
 
@@ -343,20 +485,38 @@
     return null;
   }
 
-  function isSiteGenerating() {
+  function findStopButton() {
     const stopSelectors = [
       "button[data-testid='stop-button']",
       "button[aria-label*='Stop' i]",
       "button[aria-label*='停止']",
       "[role='button'][aria-label*='Stop' i]",
       "[role='button'][aria-label*='停止']",
+      "button[title*='Stop' i]",
+      "button[title*='停止']",
     ];
-    return stopSelectors.some((sel) => {
+    for (const sel of stopSelectors) {
       const el = document.querySelector(sel);
-      if (!el) return false;
+      if (!el) continue;
       const style = window.getComputedStyle(el);
-      return style.display !== "none" && style.visibility !== "hidden";
-    });
+      if (style.display !== "none" && style.visibility !== "hidden") {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function isSiteGenerating() {
+    return Boolean(findStopButton());
+  }
+
+  function clickSiteStopButton() {
+    const btn = findStopButton();
+    if (btn && typeof btn.click === "function") {
+      btn.click();
+      return true;
+    }
+    return false;
   }
 
   function dispatchEnterKey(composer) {
@@ -424,9 +584,93 @@
     injectedPaths.add(window.location.pathname);
   }
 
+  async function enableConversation({ sendPending = false } = {}) {
+    setConversationDecision("enabled");
+    hudState.promptHighlight = false;
+    const site = currentSite();
+    chrome.runtime
+      .sendMessage({
+        type: "QIOQIO_ENSURE_WEB_AGENT",
+        siteId: site.siteId,
+        siteDomain: site.siteDomain,
+        url: window.location.href,
+      })
+      .catch(() => {});
+
+    const wasPending = hudState.pendingComposerSend || sendPending;
+    hudState.pendingComposerSend = false;
+    renderHud();
+
+    if (wasPending) {
+      const composer = findComposerElement();
+      const userText = readComposerText(composer).trim();
+      if (composer && userText) {
+        stoppedUntilNextUserMessage = false;
+        hudState.steps = [];
+        if (
+          pageContext.connected &&
+          pageContext.prefs?.autoInjectOnFirstTurn &&
+          pageContext.preamble &&
+          !conversationHasPreamble() &&
+          !userText.includes(CAPABILITY_PREAMBLE_MARKER)
+        ) {
+          fillComposer(`${pageContext.preamble}\n\n${userText}`, false);
+          markConversationInjected();
+        }
+        window.requestAnimationFrame(() => {
+          setTimeout(() => {
+            void triggerNativeSend(composer);
+          }, 60);
+        });
+      }
+    }
+  }
+
+  function disableConversation({ sendPending = false } = {}) {
+    setConversationDecision("disabled");
+    hudState.promptHighlight = false;
+    const wasPending = hudState.pendingComposerSend || sendPending;
+    hudState.pendingComposerSend = false;
+    renderHud();
+
+    if (wasPending) {
+      const composer = findComposerElement();
+      if (composer && readComposerText(composer).trim()) {
+        window.requestAnimationFrame(() => {
+          setTimeout(() => {
+            void triggerNativeSend(composer);
+          }, 40);
+        });
+      }
+    }
+  }
+
   function maybeInterceptFirstTurnSend(event, composer) {
     if (isDispatchingProgrammaticSend) return false;
+    syncConversationRoute();
     consecutiveAutoTurns = 0;
+
+    const userText = readComposerText(composer).trim();
+    if (!userText) return false;
+
+    const decision = getConversationDecision();
+    if (decision === "disabled") {
+      return false;
+    }
+
+    if (decision === "undecided" && pageContext.connected) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      hudState.pendingComposerSend = true;
+      hudState.promptHighlight = true;
+      renderHud();
+      return true;
+    }
+
+    stoppedUntilNextUserMessage = false;
+    if (hudState.steps.length > 0 && hudState.status !== "running") {
+      hudState.steps = [];
+    }
 
     if (!pageContext.connected || !pageContext.prefs?.autoInjectOnFirstTurn || !pageContext.preamble) {
       return false;
@@ -434,9 +678,6 @@
     if (conversationHasPreamble()) {
       return false;
     }
-
-    const userText = readComposerText(composer).trim();
-    if (!userText) return false;
     if (userText.includes(CAPABILITY_PREAMBLE_MARKER) || userText.includes(TOOL_RESULT_START)) {
       markConversationInjected();
       return false;
@@ -488,6 +729,13 @@
   );
 
   function evaluateLatestTurn() {
+    syncConversationRoute();
+    if (stoppedUntilNextUserMessage) {
+      return;
+    }
+    if (getConversationDecision() !== "enabled") {
+      return;
+    }
     const turn = extractLatestAssistantTurn();
     const { text, nodeCount } = turn;
 
@@ -583,7 +831,38 @@
     }
   }
 
+  async function stopAgentRun() {
+    stoppedUntilNextUserMessage = true;
+    if (settleTimer) {
+      clearTimeout(settleTimer);
+      settleTimer = null;
+    }
+    clickSiteStopButton();
+    hudState.pendingDeliveryText = "";
+    hudState.pendingManualTurn = null;
+    hudState.status = "idle";
+    hudState.runningTool = "";
+    hudState.message = "已停止当前 Agent";
+    hudState.steps = (hudState.steps || []).map((s) =>
+      s.status === "pending" || s.status === "running" ? { ...s, status: "stopped" } : s,
+    );
+    renderHud();
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "QIOQIO_STOP_AGENT",
+        siteDomain: currentSite().siteDomain,
+      });
+      if (Array.isArray(res?.pendingApprovals)) {
+        hudState.pendingApprovals = res.pendingApprovals;
+        renderHud();
+      }
+    } catch {
+      // Ignore transient runtime errors when stopping
+    }
+  }
+
   async function handleDeliverResults(msg) {
+    if (stoppedUntilNextUserMessage) return;
     const text = String(msg?.text || "");
     if (!text) return;
     await waitUntilGenerationStops(4000);
@@ -743,6 +1022,47 @@
         font-weight:500; background:var(--bg); color:var(--fg); cursor:pointer;
       }
       .btn-primary { background:var(--primary); color:var(--primary-fg); border-color:transparent; }
+      .btn-danger {
+        background: rgba(184, 56, 44, 0.14);
+        color: var(--err);
+        border-color: rgba(184, 56, 44, 0.42);
+      }
+      .btn-danger:hover { background: rgba(184, 56, 44, 0.24); }
+      .pill-row { display:flex; align-items:center; gap:6px; }
+      .pill-stop {
+        display:inline-flex; align-items:center; gap:4px;
+        padding:5px 10px; border-radius:999px;
+        border:1px solid rgba(184, 56, 44, 0.45);
+        background: var(--bg); color: var(--err);
+        font-size:11.5px; font-weight:600; cursor:pointer;
+        box-shadow: 0 6px 18px rgba(0,0,0,0.14);
+      }
+      .pill-stop:hover { background: rgba(184, 56, 44, 0.12); }
+      .prompt-card {
+        width: 288px;
+        background: var(--bg);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        box-shadow: 0 10px 28px rgba(0,0,0,0.18);
+        padding: 11px 12px;
+        display:flex;
+        flex-direction:column;
+        gap:8px;
+      }
+      .prompt-card.highlight {
+        border-color: var(--warn);
+        box-shadow: 0 10px 30px rgba(180,105,14,0.28);
+      }
+      .step-list { display:flex; flex-direction:column; gap:4px; }
+      .step-item {
+        display:flex; align-items:center; justify-content:space-between; gap:6px;
+        font-size:11px; padding:4px 6px; border-radius:6px; background:var(--bg); border:1px solid var(--line);
+      }
+      .step-name { font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .step-tag { font-size:10px; color:var(--fg2); flex-shrink:0; }
+      .step-tag.ok { color:var(--ok); }
+      .step-tag.err { color:var(--err); }
+      .step-tag.run { color:var(--warn); }
       label.chk { display:flex; align-items:center; gap:6px; font-size:11.5px; cursor:pointer; }
     `;
     const container = document.createElement("div");
@@ -766,6 +1086,19 @@
       .catch(() => {});
   }
 
+  function ensureApprovalTicker(count) {
+    if (count > 0) {
+      if (!approvalTickerId) {
+        approvalTickerId = window.setInterval(() => {
+          renderHud();
+        }, 1000);
+      }
+    } else if (approvalTickerId) {
+      clearInterval(approvalTickerId);
+      approvalTickerId = null;
+    }
+  }
+
   function renderHud() {
     const container = ensureHud();
     if (!container) return;
@@ -774,6 +1107,19 @@
     const approvals = hudState.pendingApprovals.length
       ? hudState.pendingApprovals
       : pageContext.pendingApprovals || [];
+    ensureApprovalTicker(approvals.length);
+
+    const decision = getConversationDecision();
+    const canStop =
+      hudState.status === "running" ||
+      approvals.length > 0 ||
+      Boolean(hudState.pendingManualTurn) ||
+      Boolean(hudState.pendingDeliveryText) ||
+      (decision === "enabled" && isSiteGenerating());
+
+    const showActivationBubble =
+      pageContext.connected && decision === "undecided" && !hudState.expanded;
+
     const hasActionable =
       approvals.length > 0 ||
       Boolean(hudState.pendingManualTurn) ||
@@ -788,9 +1134,23 @@
       const hdr = document.createElement("div");
       hdr.className = "hdr";
       const title = document.createElement("span");
-      title.textContent = pageContext.connected
-        ? `QioQio · 已选 ${pageContext.selectedToolsCount + pageContext.selectedSkillsCount} 项能力`
-        : "QioQio · 未登录桌面端";
+      title.textContent = !pageContext.connected
+        ? "QioQio · 未登录桌面端"
+        : decision === "disabled"
+          ? "QioQio · 本对话未启用"
+          : decision === "undecided"
+            ? "QioQio · 等待确认启用"
+            : `QioQio · 已选 ${pageContext.selectedToolsCount + pageContext.selectedSkillsCount} 项能力`;
+
+      const hdrRight = document.createElement("div");
+      hdrRight.className = "row";
+      if (canStop) {
+        const stopHdrBtn = document.createElement("button");
+        stopHdrBtn.className = "btn btn-danger";
+        stopHdrBtn.textContent = "停止";
+        stopHdrBtn.addEventListener("click", () => void stopAgentRun());
+        hdrRight.appendChild(stopHdrBtn);
+      }
       const closeBtn = document.createElement("button");
       closeBtn.className = "btn";
       closeBtn.textContent = "收起";
@@ -801,8 +1161,71 @@
         }
         renderHud();
       });
-      hdr.append(title, closeBtn);
+      hdrRight.appendChild(closeBtn);
+      hdr.append(title, hdrRight);
       panel.appendChild(hdr);
+
+      if (!pageContext.connected && !pageContext.loggedIn) {
+        const loginCard = document.createElement("div");
+        loginCard.className = "card";
+        const lt = document.createElement("div");
+        lt.className = "card-title";
+        lt.textContent = "连接本机 QioQio 桌面端";
+        const ld = document.createElement("div");
+        ld.className = "hint";
+        ld.textContent = hudState.loginPending
+          ? "请在弹出的 QioQio 桌面端窗口中确认登录…"
+          : "一键授权后即可在网页对话中使用本地工具与技能。";
+        const loginBtn = document.createElement("button");
+        loginBtn.className = "btn btn-primary";
+        loginBtn.textContent = hudState.loginPending ? "等待桌面端确认…" : "一键登录桌面端";
+        loginBtn.disabled = hudState.loginPending;
+        loginBtn.addEventListener("click", () => {
+          hudState.loginPending = true;
+          renderHud();
+          chrome.runtime
+            .sendMessage({ type: "QIOQIO_PAIRING_START", browserHint: navigator.userAgent || "" })
+            .then((res) => {
+              if (!res?.ok) {
+                hudState.loginPending = false;
+                hudState.message = res?.error || "唤起桌面端失败";
+                renderHud();
+              }
+            })
+            .catch(() => {
+              hudState.loginPending = false;
+              renderHud();
+            });
+        });
+        loginCard.append(lt, ld, loginBtn);
+        panel.appendChild(loginCard);
+      }
+
+      if (pageContext.connected && decision === "undecided") {
+        const actCard = document.createElement("div");
+        actCard.className = "card";
+        const at = document.createElement("div");
+        at.className = "card-title";
+        at.textContent = hudState.pendingComposerSend
+          ? "请先确认是否在当前对话启用 QioQio"
+          : "是否在当前对话启用 QioQio 能力？";
+        const ad = document.createElement("div");
+        ad.className = "hint";
+        ad.textContent = "启用后可在本对话调用本地文件、Git、命令等授权能力；仅作用于当前会话。";
+        const aRow = document.createElement("div");
+        aRow.className = "row";
+        const enableBtn = document.createElement("button");
+        enableBtn.className = "btn btn-primary";
+        enableBtn.textContent = hudState.pendingComposerSend ? "启用并发送" : "启用（本对话）";
+        enableBtn.addEventListener("click", () => void enableConversation());
+        const skipBtn = document.createElement("button");
+        skipBtn.className = "btn";
+        skipBtn.textContent = hudState.pendingComposerSend ? "暂不启用并发送" : "暂不启用";
+        skipBtn.addEventListener("click", () => disableConversation());
+        aRow.append(enableBtn, skipBtn);
+        actCard.append(at, ad, aRow);
+        panel.appendChild(actCard);
+      }
 
       if (hudState.message) {
         const msgEl = document.createElement("div");
@@ -811,12 +1234,61 @@
         panel.appendChild(msgEl);
       }
 
+      if (Array.isArray(hudState.steps) && hudState.steps.length > 0) {
+        const stepCard = document.createElement("div");
+        stepCard.className = "card";
+        const stTitle = document.createElement("div");
+        stTitle.className = "card-title";
+        stTitle.textContent = "本轮执行进度";
+        const stepList = document.createElement("div");
+        stepList.className = "step-list";
+        for (const step of hudState.steps) {
+          const item = document.createElement("div");
+          item.className = "step-item";
+          const left = document.createElement("span");
+          left.className = "step-name";
+          left.textContent = step.argsSummary ? `${step.name} · ${step.argsSummary}` : step.name;
+          const tag = document.createElement("span");
+          tag.className = `step-tag ${
+            step.status === "ok"
+              ? "ok"
+              : step.status === "error" || step.status === "stopped"
+                ? "err"
+                : step.status === "running"
+                  ? "run"
+                  : ""
+          }`;
+          tag.textContent =
+            step.status === "ok"
+              ? step.durationMs
+                ? `${step.durationMs}ms`
+                : "完成"
+              : step.status === "running"
+                ? "执行中"
+                : step.status === "stopped"
+                  ? "已停止"
+                  : step.status === "error"
+                    ? "失败"
+                    : "等待";
+          item.append(left, tag);
+          stepList.appendChild(item);
+        }
+        stepCard.append(stTitle, stepList);
+        panel.appendChild(stepCard);
+      }
+
+      const nowMs = Date.now();
       for (const ap of approvals) {
+        const isWorkspaceGrant = ap.capabilityKind === "workspace_root";
+        const remainingSec = ap.expiresAt ? Math.max(0, Math.ceil((ap.expiresAt - nowMs) / 1000)) : null;
+
         const card = document.createElement("div");
         card.className = "card";
         const ct = document.createElement("div");
         ct.className = "card-title";
-        ct.textContent = `待你确认：${ap.capabilityName || ap.capabilityId}`;
+        ct.textContent = isWorkspaceGrant
+          ? `${ap.capabilityName}${remainingSec !== null ? ` (${remainingSec}s)` : ""}`
+          : `待你确认：${ap.capabilityName || ap.capabilityId}${remainingSec !== null ? ` (${remainingSec}s)` : ""}`;
         card.appendChild(ct);
         if (ap.sideEffectsHint) {
           const hint = document.createElement("div");
@@ -832,11 +1304,20 @@
         }
         const actions = document.createElement("div");
         actions.className = "row";
-        for (const [decision, label, cls] of [
-          ["allow_once", "允许本次", "btn btn-primary"],
-          ["allow_persist", "始终允许", "btn"],
-          ["deny_once", "拒绝", "btn"],
-        ]) {
+        const btnDefs = isWorkspaceGrant
+          ? [
+              ["allow_persist", "允许并加入白名单", "btn btn-primary"],
+              ["allow_session", "本对话允许", "btn"],
+              ["allow_once", "仅本次允许", "btn"],
+              ["deny_once", "拒绝", "btn"],
+            ]
+          : [
+              ["allow_once", "允许本次", "btn btn-primary"],
+              ["allow_session", "本对话允许", "btn"],
+              ["allow_persist", "始终允许", "btn"],
+              ["deny_once", "拒绝", "btn"],
+            ];
+        for (const [decisionKind, label, cls] of btnDefs) {
           const b = document.createElement("button");
           b.className = cls;
           b.textContent = label;
@@ -845,7 +1326,7 @@
               .sendMessage({
                 type: "QIOQIO_DECIDE_APPROVAL",
                 approvalId: ap.approvalId,
-                decision,
+                decision: decisionKind,
               })
               .then((res) => {
                 if (res?.pendingApprovals) {
@@ -920,46 +1401,101 @@
       }
 
       if (hudState.expanded) {
-        for (const [key, label] of [
-          ["autoInjectOnFirstTurn", "首轮发送自动附带能力"],
-          ["autoExecuteCalls", "自动执行已放行调用"],
-          ["autoSendResults", "执行后自动填入并发送"],
-        ]) {
-          const lbl = document.createElement("label");
-          lbl.className = "chk";
-          const cb = document.createElement("input");
-          cb.type = "checkbox";
-          cb.checked = Boolean(pageContext.prefs?.[key]);
-          cb.addEventListener("change", () => updatePref({ [key]: cb.checked }));
-          const sp = document.createElement("span");
-          sp.textContent = label;
-          lbl.append(cb, sp);
-          panel.appendChild(lbl);
+        if (pageContext.connected && decision === "disabled") {
+          const reEnableBtn = document.createElement("button");
+          reEnableBtn.className = "btn btn-primary";
+          reEnableBtn.textContent = "在当前对话启用 QioQio";
+          reEnableBtn.addEventListener("click", () => void enableConversation());
+          panel.appendChild(reEnableBtn);
         }
 
-        const quickRow = document.createElement("div");
-        quickRow.className = "row";
-        const injectNow = document.createElement("button");
-        injectNow.className = "btn";
-        injectNow.textContent = "立即填入能力声明";
-        injectNow.disabled = !pageContext.preamble;
-        injectNow.addEventListener("click", () => {
-          if (pageContext.preamble) {
-            fillComposer(pageContext.preamble, true);
-            markConversationInjected();
-            hudState.expanded = false;
-            renderHud();
+        if (decision === "enabled") {
+          for (const [key, label] of [
+            ["autoInjectOnFirstTurn", "首轮发送自动附带能力"],
+            ["autoExecuteCalls", "自动执行已放行调用"],
+            ["autoSendResults", "执行后自动填入并发送"],
+          ]) {
+            const lbl = document.createElement("label");
+            lbl.className = "chk";
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.checked = Boolean(pageContext.prefs?.[key]);
+            cb.addEventListener("change", () => updatePref({ [key]: cb.checked }));
+            const sp = document.createElement("span");
+            sp.textContent = label;
+            lbl.append(cb, sp);
+            panel.appendChild(lbl);
           }
-        });
-        const refreshCtx = document.createElement("button");
-        refreshCtx.className = "btn";
-        refreshCtx.textContent = "刷新同步";
-        refreshCtx.addEventListener("click", () => void refreshPageContext(true));
-        quickRow.append(injectNow, refreshCtx);
-        panel.appendChild(quickRow);
+
+          const quickRow = document.createElement("div");
+          quickRow.className = "row";
+          const injectNow = document.createElement("button");
+          injectNow.className = "btn";
+          injectNow.textContent = "立即填入能力声明";
+          injectNow.disabled = !pageContext.preamble;
+          injectNow.addEventListener("click", () => {
+            if (pageContext.preamble) {
+              fillComposer(pageContext.preamble, true);
+              markConversationInjected();
+              hudState.expanded = false;
+              renderHud();
+            }
+          });
+          const disableConvBtn = document.createElement("button");
+          disableConvBtn.className = "btn";
+          disableConvBtn.textContent = "本对话停用";
+          disableConvBtn.addEventListener("click", () => disableConversation());
+          const refreshCtx = document.createElement("button");
+          refreshCtx.className = "btn";
+          refreshCtx.textContent = "刷新同步";
+          refreshCtx.addEventListener("click", () => void refreshPageContext(true));
+          quickRow.append(injectNow, disableConvBtn, refreshCtx);
+          panel.appendChild(quickRow);
+        }
       }
 
       container.appendChild(panel);
+    } else if (showActivationBubble) {
+      const bubble = document.createElement("div");
+      bubble.className = `prompt-card${hudState.promptHighlight ? " highlight" : ""}`;
+      const bt = document.createElement("div");
+      bt.className = "card-title";
+      bt.textContent = hudState.pendingComposerSend
+        ? "发送前请先确认是否启用 QioQio"
+        : "是否在当前对话启用 QioQio 扩展？";
+      const bd = document.createElement("div");
+      bd.className = "hint";
+      bd.textContent = hudState.pendingComposerSend
+        ? "选择后将自动发出刚才的消息。"
+        : "新对话默认不注入，确认启用后方可调用本地工具与能力。";
+      const bRow = document.createElement("div");
+      bRow.className = "row";
+      const yesBtn = document.createElement("button");
+      yesBtn.className = "btn btn-primary";
+      yesBtn.textContent = hudState.pendingComposerSend ? "启用并发送" : "启用（本对话）";
+      yesBtn.addEventListener("click", () => void enableConversation());
+      const noBtn = document.createElement("button");
+      noBtn.className = "btn";
+      noBtn.textContent = hudState.pendingComposerSend ? "暂不启用并发送" : "暂不启用";
+      noBtn.addEventListener("click", () => disableConversation());
+      bRow.append(yesBtn, noBtn);
+      bubble.append(bt, bd, bRow);
+      container.appendChild(bubble);
+    }
+
+    const pillRow = document.createElement("div");
+    pillRow.className = "pill-row";
+
+    if (canStop) {
+      const stopPill = document.createElement("button");
+      stopPill.className = "pill-stop";
+      stopPill.textContent = "■ 停止";
+      stopPill.title = "停止当前对话的 Agent 与本地工具";
+      stopPill.addEventListener("click", (e) => {
+        e.stopPropagation();
+        void stopAgentRun();
+      });
+      pillRow.appendChild(stopPill);
     }
 
     const pill = document.createElement("button");
@@ -979,7 +1515,9 @@
         ? "err"
         : approvals.length > 0 || hudState.status === "running"
           ? "warn"
-          : "ok"
+          : decision === "enabled"
+            ? "ok"
+            : ""
     }`;
     const txt = document.createElement("span");
     txt.textContent = !pageContext.connected
@@ -987,14 +1525,19 @@
       : approvals.length > 0
         ? `待审批 (${approvals.length})`
         : hudState.status === "running"
-          ? "执行中…"
-          : `已就绪 (${total})`;
+          ? `执行中 (${hudState.runningTool || "…"})`
+          : decision === "disabled"
+            ? "本对话未启用"
+            : decision === "undecided"
+              ? "待确认启用"
+              : `已就绪 (${total})`;
     pill.append(dot, txt);
     pill.addEventListener("click", () => {
       hudState.expanded = !hudState.expanded;
       renderHud();
     });
-    container.appendChild(pill);
+    pillRow.appendChild(pill);
+    container.appendChild(pillRow);
   }
 
   const retryDelaysMs = [600, 1400, 2600];
@@ -1039,12 +1582,16 @@
         ok: true,
         siteId: currentSite().siteId,
         host: HOST,
+        isGenerating: isSiteGenerating(),
         text: extractRecentAssistantText(),
       });
       return false;
     }
 
     if (message.type === "QIOQIO_FILL_COMPOSER") {
+      if (getConversationDecision() === "undecided") {
+        void enableConversation();
+      }
       const res = fillComposer(String(message.text || ""), message.append !== false);
       if (res.ok && String(message.text || "").includes(CAPABILITY_PREAMBLE_MARKER)) {
         markConversationInjected();
@@ -1063,6 +1610,9 @@
 
     if (message.type === "QIOQIO_CONTEXT_UPDATED" && message.context) {
       pageContext = message.context;
+      if (pageContext.connected) {
+        hudState.loginPending = false;
+      }
       renderHud();
       return false;
     }
@@ -1071,8 +1621,36 @@
       if (message.status) hudState.status = message.status;
       if (message.message !== undefined) hudState.message = message.message;
       if (message.runningTool !== undefined) hudState.runningTool = message.runningTool;
+      if (Array.isArray(message.steps)) hudState.steps = message.steps;
+      if (Array.isArray(message.pendingApprovals)) {
+        const nextIds = new Set(message.pendingApprovals.map((a) => a.approvalId));
+        const hasNewApproval = message.pendingApprovals.some(
+          (a) => !knownApprovalIds.has(a.approvalId),
+        );
+        knownApprovalIds = nextIds;
+        hudState.pendingApprovals = message.pendingApprovals;
+        if (hasNewApproval && message.pendingApprovals.length > 0) {
+          hudState.expanded = true;
+        }
+      }
+      renderHud();
+      return false;
+    }
+
+    if (message.type === "QIOQIO_AGENT_STOPPED") {
+      stoppedUntilNextUserMessage = true;
+      clickSiteStopButton();
+      hudState.pendingDeliveryText = "";
+      hudState.pendingManualTurn = null;
+      hudState.status = "idle";
+      hudState.runningTool = "";
+      hudState.message = "已停止当前 Agent";
+      if (Array.isArray(message.steps)) {
+        hudState.steps = message.steps;
+      }
       if (Array.isArray(message.pendingApprovals)) {
         hudState.pendingApprovals = message.pendingApprovals;
+        knownApprovalIds = new Set(message.pendingApprovals.map((a) => a.approvalId));
       }
       renderHud();
       return false;
@@ -1102,6 +1680,10 @@
     renderHud();
     void refreshPageContext(false, 0);
   }
+
+  window.setInterval(syncConversationRoute, 700);
+  window.addEventListener("popstate", syncConversationRoute);
+  window.addEventListener("hashchange", syncConversationRoute);
 
   window.addEventListener("qioqio-refresh-context", () => {
     ensureHud();

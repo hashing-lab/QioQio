@@ -79,6 +79,7 @@ pub struct ToolContext {
     pub session_id: Option<String>,
     pub agent_id: Option<String>,
     pub site_domain: Option<String>,
+    pub extra_workspace_roots: Vec<String>,
     pub cancel_rx: watch::Receiver<bool>,
 }
 
@@ -239,6 +240,8 @@ pub struct ToolRuntime {
     bus: Arc<EventBus>,
     handlers: RwLock<HandlerRegistry>,
     admission: Mutex<AdmissionState>,
+    session_tool_grants: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    session_workspace_grants: Mutex<BTreeMap<String, Vec<String>>>,
     recent: Mutex<VecDeque<ToolExecutionRecord>>,
     seq: AtomicU64,
     blocked_control_port: Arc<AtomicU16>,
@@ -259,6 +262,8 @@ impl ToolRuntime {
             bus: Arc::clone(&deps.bus),
             handlers: RwLock::new(HandlerRegistry::default()),
             admission: Mutex::new(AdmissionState::default()),
+            session_tool_grants: Mutex::new(BTreeMap::new()),
+            session_workspace_grants: Mutex::new(BTreeMap::new()),
             recent: Mutex::new(VecDeque::new()),
             seq: AtomicU64::new(1),
             blocked_control_port: Arc::new(AtomicU16::new(18082)),
@@ -535,6 +540,9 @@ impl ToolRuntime {
             ApprovalStatus::Invalidated,
             "capability policy changed while awaiting approval",
             |rec| {
+                if rec.capability_kind == "workspace_root" {
+                    return !capabilities.snapshot().governance.policies.global.tools_enabled;
+                }
                 let agent_pol = rec
                     .agent_id
                     .as_deref()
@@ -574,6 +582,22 @@ impl ToolRuntime {
         for entry in adm.active.values() {
             let _ = entry.cancel_tx.send(true);
             count += 1;
+        }
+        count
+    }
+
+    pub fn cancel_for_session(&self, session_id: &str, reason: &str) -> usize {
+        let mut count = self.approvals.cancel_for_session(session_id, reason);
+        let mut adm = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        adm.revocation_epoch = adm.revocation_epoch.saturating_add(1);
+        for entry in adm.active.values() {
+            if entry.summary.session_id.as_deref() == Some(session_id) {
+                let _ = entry.cancel_tx.send(true);
+                count += 1;
+            }
         }
         count
     }
@@ -752,10 +776,171 @@ impl ToolRuntime {
             .await;
 
         let normalized_args = if args.is_null() { json!({}) } else { args };
+        if let Err(schema_err) = validate_json_schema(&tool.schema, &normalized_args) {
+            let res = ToolExecutionResult {
+                execution_id,
+                tool_id: tool.id.clone(),
+                tool_name: tool.name.clone(),
+                ok: false,
+                status: ExecutionOutcomeStatus::Failed,
+                approval_id: None,
+                output: Value::Null,
+                error: Some(format!("argument validation failed: {schema_err}")),
+                truncated: false,
+                cancelled: false,
+                timed_out: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
+            self.record_finish(
+                &res,
+                tool.parent_mcp_id.as_deref(),
+                session_id,
+                agent_id,
+                site_domain,
+                started_at,
+            );
+            return res;
+        }
+
+        let mut extra_workspace_roots: Vec<String> = session_id
+            .and_then(|sid| {
+                self.session_workspace_grants
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(sid)
+                    .cloned()
+            })
+            .unwrap_or_default();
+
+        let mut combined_roots = self.capabilities.workspace_roots();
+        for extra in &extra_workspace_roots {
+            if !combined_roots.contains(extra) {
+                combined_roots.push(extra.clone());
+            }
+        }
+
+        match crate::local_tools::detect_missing_workspace_grant(
+            &tool.name,
+            &normalized_args,
+            &combined_roots,
+        ) {
+            Ok(None) => {}
+            Ok(Some(grant)) => {
+                let grant_root_str = grant.grant_root.to_string_lossy().to_string();
+                let ws_req = ApprovalRequest {
+                    capability_kind: "workspace_root".into(),
+                    capability_id: grant_root_str.clone(),
+                    capability_name: format!("目录访问 · {}", grant.display_name),
+                    source: "qioqio".into(),
+                    parent_mcp_id: None,
+                    capability_version: grant_root_str.clone(),
+                    revision_at_request: eval.revision,
+                    agent_id: agent_id.map(str::to_string),
+                    site_domain: site_domain.map(str::to_string),
+                    session_id: session_id.map(str::to_string),
+                    arguments_summary: format!(
+                        "授权目录：{}\n目标路径：{}\n调用工具：{}",
+                        grant.grant_root.display(),
+                        grant.target_path.display(),
+                        tool.name
+                    ),
+                    side_effects_hint:
+                        "允许访问此本地目录；选择「允许并加入白名单」后下次自动放行".into(),
+                };
+                match self
+                    .approvals
+                    .request_approval(ws_req, external_cancel.clone(), approval_mode)
+                    .await
+                {
+                    Ok(out) => {
+                        if !extra_workspace_roots.contains(&grant_root_str) {
+                            extra_workspace_roots.push(grant_root_str.clone());
+                        }
+                        if out.decision == ApprovalDecisionKind::AllowSession
+                            && let Some(sid) = session_id
+                        {
+                            let mut map = self
+                                .session_workspace_grants
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let entry = map.entry(sid.to_string()).or_default();
+                            if !entry.contains(&grant_root_str) {
+                                entry.push(grant_root_str);
+                            }
+                        }
+                    }
+                    Err(rej) => {
+                        let (status, cancelled, timed_out) = match rej.status {
+                            ApprovalStatus::TimedOut => (ExecutionOutcomeStatus::TimedOut, false, true),
+                            ApprovalStatus::Cancelled | ApprovalStatus::Invalidated => {
+                                (ExecutionOutcomeStatus::CancelledConfirmed, true, false)
+                            }
+                            _ => (ExecutionOutcomeStatus::Blocked, false, false),
+                        };
+                        let res = ToolExecutionResult {
+                            execution_id,
+                            tool_id: tool.id.clone(),
+                            tool_name: tool.name.clone(),
+                            ok: false,
+                            status,
+                            approval_id: rej.approval_id,
+                            output: Value::Null,
+                            error: Some(rej.message),
+                            truncated: false,
+                            cancelled,
+                            timed_out,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                        };
+                        self.record_finish(
+                            &res,
+                            tool.parent_mcp_id.as_deref(),
+                            session_id,
+                            agent_id,
+                            site_domain,
+                            started_at,
+                        );
+                        return res;
+                    }
+                }
+            }
+            Err(ws_err) => {
+                let res = ToolExecutionResult {
+                    execution_id,
+                    tool_id: tool.id.clone(),
+                    tool_name: tool.name.clone(),
+                    ok: false,
+                    status: ExecutionOutcomeStatus::Blocked,
+                    approval_id: None,
+                    output: Value::Null,
+                    error: Some(ws_err),
+                    truncated: false,
+                    cancelled: false,
+                    timed_out: false,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                };
+                self.record_finish(
+                    &res,
+                    tool.parent_mcp_id.as_deref(),
+                    session_id,
+                    agent_id,
+                    site_domain,
+                    started_at,
+                );
+                return res;
+            }
+        }
+
         let mut approval_id: Option<String> = None;
         let mut approved_outcome: Option<ApprovalOutcome> = None;
+        let mut session_tool_approved = session_id.is_some_and(|sid| {
+            self.session_tool_grants
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(sid)
+                .is_some_and(|set| set.contains(&tool.id))
+        });
 
-        if eval.decision == CapabilityDecision::Ask {
+        if eval.decision == CapabilityDecision::Ask && !session_tool_approved {
             let req = ApprovalRequest {
                 capability_kind: "tool".into(),
                 capability_id: tool.id.clone(),
@@ -770,7 +955,7 @@ impl ToolRuntime {
                 arguments_summary: crate::local_tools::format_approval_summary(
                     &tool.name,
                     &normalized_args,
-                    &self.capabilities.workspace_roots(),
+                    &combined_roots,
                 ),
                 side_effects_hint: side_effects_hint_for_tool(
                     &tool.origin,
@@ -785,6 +970,17 @@ impl ToolRuntime {
             {
                 Ok(out) => {
                     approval_id = Some(out.approval_id.clone());
+                    if out.decision == ApprovalDecisionKind::AllowSession {
+                        session_tool_approved = true;
+                        if let Some(sid) = session_id {
+                            self.session_tool_grants
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .entry(sid.to_string())
+                                .or_default()
+                                .insert(tool.id.clone());
+                        }
+                    }
                     approved_outcome = Some(out);
                 }
                 Err(rej) => {
@@ -962,7 +1158,10 @@ impl ToolRuntime {
                     ExecutionOutcomeStatus::Blocked,
                     "tool schema or capability version changed before execution".into(),
                 ))
-            } else if live_eval.decision == CapabilityDecision::Ask && approved_outcome.is_none() {
+            } else if live_eval.decision == CapabilityDecision::Ask
+                && approved_outcome.is_none()
+                && !session_tool_approved
+            {
                 Some((
                     ExecutionOutcomeStatus::Blocked,
                     format!("approval_required: {}", live_eval.reason),
@@ -1048,6 +1247,7 @@ impl ToolRuntime {
             session_id: session_id.map(str::to_string),
             agent_id: agent_id.map(str::to_string),
             site_domain: site_domain.map(str::to_string),
+            extra_workspace_roots,
             cancel_rx: cancel_rx.clone(),
         };
         let timeout_dur =
@@ -1991,7 +2191,7 @@ mod tests {
     async fn executes_discovery_and_native_tools_and_enforces_schema_and_revocation() {
         let (tmp, caps, _skill_rt, tool_rt) = test_runtime("exec");
 
-        // Default strict Ask policy: discovery tools work immediately, native op tools fail closed offline!
+        // Default "auto" policy allows read-only tools immediately; explicit Ask fails closed offline.
         let found = tool_rt
             .execute_tool(
                 "qioqio.skills.search",
@@ -2004,6 +2204,13 @@ mod tests {
             .await;
         assert!(found.ok, "{found:?}");
 
+        let status_auto = tool_rt
+            .execute_tool("qioqio.runtime.status", json!({}), None, None, None, None)
+            .await;
+        assert!(status_auto.ok, "{status_auto:?}");
+
+        caps.set_policy_decision("tool", "tool-native-runtime-status", "ask", 1_400)
+            .unwrap();
         let offline_ask = tool_rt
             .execute_tool("qioqio.runtime.status", json!({}), None, None, None, None)
             .await;
@@ -2018,6 +2225,8 @@ mod tests {
         );
 
         // Explicitly allow global tools to verify schema validation, execution, and revocation.
+        caps.set_policy_decision("tool", "tool-native-runtime-status", "allow", 1_450)
+            .unwrap();
         allow_all_tools_globally(&caps, 1_500);
 
         // Schema validation failure (missing required host)
@@ -2719,6 +2928,209 @@ mod tests {
                 .unwrap_or("")
                 .contains("website policy")
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn jit_workspace_grant_session_grant_and_session_cancel_work() {
+        let (tmp, caps, _skill_rt, tool_rt, _agents, _plane, bus) = test_runtime_with_deps("jit");
+        let proj = tmp.join("my-project");
+        let sub = proj.join("src");
+        fs::create_dir_all(proj.join(".git")).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("hello.txt");
+        fs::write(&file, "world\n").unwrap();
+        let env_file = proj.join(".env");
+        fs::write(&env_file, "TOKEN=123\n").unwrap();
+
+        // 0) Sensitive path is rejected immediately without any approval prompt
+        let sens = tool_rt
+            .execute_tool_with_options(
+                "qioqio.fs.read_file",
+                json!({ "path": env_file.to_string_lossy() }),
+                Some("s-jit"),
+                None,
+                None,
+                None,
+                None,
+                ApprovalMode::WaitForDecision {
+                    timeout: Duration::from_secs(2),
+                },
+            )
+            .await;
+        assert!(!sens.ok);
+        assert!(tool_rt.approvals().snapshot().pending.is_empty());
+
+        // 1) AllowOnce on missing workspace_root executes without persisting globally
+        let rt1 = Arc::clone(&tool_rt);
+        let file_str = file.to_string_lossy().to_string();
+        let h1 = tokio::spawn(async move {
+            rt1.execute_tool_with_options(
+                "qioqio.fs.read_file",
+                json!({ "path": file_str }),
+                Some("s-once"),
+                None,
+                None,
+                None,
+                None,
+                ApprovalMode::WaitForDecision {
+                    timeout: Duration::from_secs(5),
+                },
+            )
+            .await
+        });
+        let aid1 = loop {
+            if let Some(p) = tool_rt.approvals().snapshot().pending.first() {
+                assert_eq!(p.capability_kind, "workspace_root");
+                break p.approval_id.clone();
+            }
+            tokio::task::yield_now().await;
+        };
+        tool_rt
+            .approvals()
+            .decide(&aid1, ApprovalDecisionKind::AllowOnce, None)
+            .unwrap();
+        let r1 = h1.await.unwrap();
+        assert!(r1.ok, "{r1:?}");
+        assert!(caps.workspace_roots().is_empty());
+
+        // 2) AllowPersist on workspace_root adds git root to persistent whitelist
+        let rt2 = Arc::clone(&tool_rt);
+        let file_str2 = file.to_string_lossy().to_string();
+        let h2 = tokio::spawn(async move {
+            rt2.execute_tool_with_options(
+                "qioqio.fs.read_file",
+                json!({ "path": file_str2 }),
+                Some("s-persist"),
+                None,
+                None,
+                None,
+                None,
+                ApprovalMode::WaitForDecision {
+                    timeout: Duration::from_secs(5),
+                },
+            )
+            .await
+        });
+        let aid2 = loop {
+            if let Some(p) = tool_rt.approvals().snapshot().pending.first() {
+                break p.approval_id.clone();
+            }
+            tokio::task::yield_now().await;
+        };
+        tool_rt
+            .approvals()
+            .decide(&aid2, ApprovalDecisionKind::AllowPersist, None)
+            .unwrap();
+        let r2 = h2.await.unwrap();
+        assert!(r2.ok, "{r2:?}");
+        assert!(!caps.workspace_roots().is_empty());
+
+        // Subsequent call in workspace needs no prompt
+        let r2_again = tool_rt
+            .execute_tool(
+                "qioqio.fs.read_file",
+                json!({ "path": file.to_string_lossy() }),
+                Some("s-other"),
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert!(r2_again.ok, "{r2_again:?}");
+
+        // 3) AllowSession caches tool approval only for matching session_id
+        let _sub_ev = bus.subscribe();
+        caps.set_policy_decision("tool", "tool-native-runtime-status", "ask", 5_000)
+            .unwrap();
+        let rt3 = Arc::clone(&tool_rt);
+        let h3 = tokio::spawn(async move {
+            rt3.execute_tool_with_options(
+                "qioqio.runtime.status",
+                json!({}),
+                Some("s-sess"),
+                None,
+                None,
+                None,
+                None,
+                ApprovalMode::WaitForDecision {
+                    timeout: Duration::from_secs(5),
+                },
+            )
+            .await
+        });
+        let aid3 = loop {
+            if let Some(p) = tool_rt.approvals().snapshot().pending.first() {
+                break p.approval_id.clone();
+            }
+            tokio::task::yield_now().await;
+        };
+        tool_rt
+            .approvals()
+            .decide(&aid3, ApprovalDecisionKind::AllowSession, None)
+            .unwrap();
+        assert!(h3.await.unwrap().ok);
+        // Same session executes immediately without prompt
+        let r3_same = tool_rt
+            .execute_tool(
+                "qioqio.runtime.status",
+                json!({}),
+                Some("s-sess"),
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert!(r3_same.ok, "{r3_same:?}");
+        // Different session still requires approval
+        let r3_diff = tool_rt
+            .execute_tool_with_options(
+                "qioqio.runtime.status",
+                json!({}),
+                Some("s-diff"),
+                None,
+                None,
+                None,
+                None,
+                ApprovalMode::FailClosed,
+            )
+            .await;
+        assert!(!r3_diff.ok);
+
+        // 4) cancel_for_session cancels pending approval for that session
+        let rt4 = Arc::clone(&tool_rt);
+        let h4 = tokio::spawn(async move {
+            rt4.execute_tool_with_options(
+                "qioqio.runtime.status",
+                json!({}),
+                Some("s-cancel-me"),
+                None,
+                None,
+                None,
+                None,
+                ApprovalMode::WaitForDecision {
+                    timeout: Duration::from_secs(5),
+                },
+            )
+            .await
+        });
+        loop {
+            if tool_rt
+                .approvals()
+                .snapshot()
+                .pending
+                .iter()
+                .any(|p| p.session_id.as_deref() == Some("s-cancel-me"))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let cancelled = tool_rt.cancel_for_session("s-cancel-me", "stopped_by_user");
+        assert!(cancelled >= 1);
+        let r4 = h4.await.unwrap();
+        assert!(r4.cancelled);
 
         let _ = fs::remove_dir_all(&tmp);
     }

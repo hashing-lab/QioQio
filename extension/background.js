@@ -1,5 +1,7 @@
 import {
+  cancelSession,
   decideApproval,
+  ensureWebAgentRegistered,
   executeTool,
   getCapabilitiesSnapshot,
   listApprovals,
@@ -16,6 +18,7 @@ import {
   buildCapabilityPreamble,
   detectSiteFromUrl,
   formatToolResultsBatch,
+  getSiteSpec,
   normalizeExtensionLoginUri,
   selectDefaultSkillIds,
   selectDefaultToolIds,
@@ -24,6 +27,8 @@ import {
 const SNAPSHOT_TTL_MS = 10_000;
 let snapshotCache = { at: 0, token: "", port: 0, snapshot: null };
 const inFlightTurns = new Set();
+const activeTabRuns = new Map(); // tabId -> { sessionId, turnKey, aborted, runningTool, steps }
+const registeredSiteDomains = new Set();
 
 // Background pairing state survives popup auto-close when QioQio Desktop takes focus
 let activePairing = null; // { pairId, pollSecret, loginUri, expiresAt, helperTabId, timerId, status, error }
@@ -392,6 +397,28 @@ async function pushContextToSupportedTabs() {
   );
 }
 
+function summarizeCallArgs(args) {
+  if (!args || typeof args !== "object") return "";
+  const primary = args.path || args.cwd || args.command || args.query || args.url || "";
+  if (typeof primary === "string" && primary.trim()) {
+    const clean = primary.trim();
+    return clean.length > 48 ? `${clean.slice(0, 45)}…` : clean;
+  }
+  return "";
+}
+
+async function ensureWebAgentForSite(cfg, siteHint) {
+  if (!cfg?.token) return;
+  const spec = getSiteSpec(siteHint);
+  if (!spec || registeredSiteDomains.has(spec.siteDomain)) return;
+  registeredSiteDomains.add(spec.siteDomain);
+  try {
+    await ensureWebAgentRegistered(cfg, spec);
+  } catch {
+    registeredSiteDomains.delete(spec.siteDomain);
+  }
+}
+
 async function executeTurnCalls(tabId, msg) {
   const turnKey = String(msg?.turnKey || "").trim();
   const calls = Array.isArray(msg?.calls) ? msg.calls : [];
@@ -409,7 +436,7 @@ async function executeTurnCalls(tabId, msg) {
     await sendToTab(tabId, {
       type: "QIOQIO_HUD_STATE",
       status: "error",
-      message: "请点击浏览器工具栏 QioQio 图标完成一键登录",
+      message: "未登录桌面端，请在下方点击「一键登录桌面端」",
     });
     return { ok: false, reason: "missing_token" };
   }
@@ -434,23 +461,63 @@ async function executeTurnCalls(tabId, msg) {
   }
 
   inFlightTurns.add(dedupeKey);
-  updateActionBadge(0, true);
   const siteDomain = msg?.siteDomain || undefined;
   const sessionId = `ext:${siteDomain || "web"}:${tabId}`;
+  void ensureWebAgentForSite(cfg, siteDomain || msg?.siteId);
+
+  const steps = calls.map((c, idx) => ({
+    id: c.id || `step_${idx + 1}`,
+    name: c.name,
+    argsSummary: summarizeCallArgs(c.arguments),
+    status: "pending",
+    durationMs: 0,
+    error: "",
+  }));
+  const runState = {
+    sessionId,
+    turnKey,
+    aborted: false,
+    runningTool: "",
+    steps,
+  };
+  activeTabRuns.set(tabId, runState);
+  updateActionBadge(0, true);
+  chrome.runtime
+    .sendMessage({ type: "QIOQIO_RUN_STATE", tabId, active: true, runningTool: "", steps })
+    .catch(() => {});
+
   const results = [];
 
   try {
-    for (const call of calls) {
+    for (let i = 0; i < calls.length; i += 1) {
+      if (runState.aborted) break;
+      const call = calls[i];
+      const step = runState.steps[i];
+      step.status = "running";
+      runState.runningTool = call.name;
+
       await sendToTab(tabId, {
         type: "QIOQIO_HUD_STATE",
         status: "running",
         runningTool: call.name,
         message: `正在执行 ${call.name}…`,
+        steps: runState.steps,
       });
+      chrome.runtime
+        .sendMessage({
+          type: "QIOQIO_RUN_STATE",
+          tabId,
+          active: true,
+          runningTool: call.name,
+          steps: runState.steps,
+        })
+        .catch(() => {});
 
       const pollTimer = setInterval(async () => {
+        if (runState.aborted) return;
         try {
           const snap = await listApprovals(cfg);
+          if (runState.aborted) return;
           const pending = Array.isArray(snap?.pending) ? snap.pending : [];
           updateActionBadge(pending.length, true);
           await sendToTab(tabId, {
@@ -458,6 +525,7 @@ async function executeTurnCalls(tabId, msg) {
             status: pending.length > 0 ? "approval" : "running",
             runningTool: call.name,
             pendingApprovals: pending,
+            steps: runState.steps,
           });
           chrome.runtime
             .sendMessage({ type: "QIOQIO_APPROVALS_UPDATED", pending })
@@ -475,18 +543,27 @@ async function executeTurnCalls(tabId, msg) {
           siteDomain,
           waitForApproval: true,
         });
-        results.push({
-          call,
-          result: resp?.result || { ok: false, toolName: call.name, error: "无返回结果" },
-        });
+        const resObj = resp?.result || { ok: false, toolName: call.name, error: "无返回结果" };
+        step.durationMs = Number(resObj.durationMs || 0);
+        if (runState.aborted || resObj.cancelled) {
+          step.status = "stopped";
+          step.error = "已停止";
+          break;
+        }
+        step.status = resObj.ok ? "ok" : "error";
+        step.error = resObj.error || "";
+        results.push({ call, result: resObj });
       } catch (err) {
+        step.status = runState.aborted ? "stopped" : "error";
+        step.error = runState.aborted ? "已停止" : err?.message || "执行工具失败";
+        if (runState.aborted) break;
         results.push({
           call,
           result: {
             ok: false,
             toolName: call.name,
             output: null,
-            error: err?.message || "执行工具失败",
+            error: step.error,
             truncated: false,
           },
         });
@@ -497,14 +574,51 @@ async function executeTurnCalls(tabId, msg) {
 
     const latestApprovals = await listApprovals(cfg).catch(() => ({ pending: [] }));
     const pending = Array.isArray(latestApprovals?.pending) ? latestApprovals.pending : [];
+
+    if (runState.aborted) {
+      for (const s of runState.steps) {
+        if (s.status === "pending" || s.status === "running") s.status = "stopped";
+      }
+      updateActionBadge(pending.length, false);
+      await sendToTab(tabId, {
+        type: "QIOQIO_HUD_STATE",
+        status: "idle",
+        runningTool: "",
+        message: "已停止当前执行",
+        pendingApprovals: pending,
+        steps: runState.steps,
+      });
+      chrome.runtime
+        .sendMessage({
+          type: "QIOQIO_RUN_STATE",
+          tabId,
+          active: false,
+          stopped: true,
+          steps: runState.steps,
+        })
+        .catch(() => {});
+      return { ok: false, aborted: true };
+    }
+
     updateActionBadge(pending.length, false);
     await sendToTab(tabId, {
       type: "QIOQIO_HUD_STATE",
       status: pending.length > 0 ? "approval" : "idle",
+      runningTool: "",
       pendingApprovals: pending,
+      steps: runState.steps,
     });
     chrome.runtime
       .sendMessage({ type: "QIOQIO_APPROVALS_UPDATED", pending })
+      .catch(() => {});
+    chrome.runtime
+      .sendMessage({
+        type: "QIOQIO_RUN_STATE",
+        tabId,
+        active: false,
+        runningTool: "",
+        steps: runState.steps,
+      })
       .catch(() => {});
 
     const formatted = formatToolResultsBatch(results);
@@ -526,6 +640,9 @@ async function executeTurnCalls(tabId, msg) {
     return { ok: true, count: results.length };
   } finally {
     inFlightTurns.delete(dedupeKey);
+    if (activeTabRuns.get(tabId) === runState) {
+      activeTabRuns.delete(tabId);
+    }
   }
 }
 
@@ -588,13 +705,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     void loadConfig()
       .then(async (cfg) => {
         await decideApproval(cfg, msg.approvalId, msg.decision, msg.reason);
+        if (msg.decision === "allow_persist" || msg.decision === "deny_persist") {
+          snapshotCache.at = 0;
+        }
         const snap = await listApprovals(cfg).catch(() => ({ pending: [] }));
         const pending = Array.isArray(snap?.pending) ? snap.pending : [];
         updateActionBadge(pending.length, inFlightTurns.size > 0);
         if (sender?.tab?.id) {
           await sendToTab(sender.tab.id, {
             type: "QIOQIO_HUD_STATE",
-            status: pending.length > 0 ? "approval" : "running",
+            status: pending.length > 0 ? "approval" : activeTabRuns.has(sender.tab.id) ? "running" : "idle",
             pendingApprovals: pending,
           });
         }
@@ -605,6 +725,67 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: err?.message || "审批操作失败" });
       });
     return true;
+  }
+
+  if (msg.type === "QIOQIO_STOP_AGENT") {
+    const tabId = msg.tabId || sender?.tab?.id;
+    void (async () => {
+      const cfg = await loadConfig();
+      const run = tabId ? activeTabRuns.get(tabId) : null;
+      const siteDomain = msg.siteDomain || "web";
+      const sessionId = run?.sessionId || (tabId ? `ext:${siteDomain}:${tabId}` : "");
+      if (run) {
+        run.aborted = true;
+        for (const s of run.steps) {
+          if (s.status === "pending" || s.status === "running") s.status = "stopped";
+        }
+      }
+      if (cfg.token && sessionId) {
+        await cancelSession(cfg, sessionId, "stopped_by_user").catch(() => {});
+      }
+      const snap = cfg.token ? await listApprovals(cfg).catch(() => ({ pending: [] })) : { pending: [] };
+      const pending = Array.isArray(snap?.pending) ? snap.pending : [];
+      updateActionBadge(pending.length, false);
+      if (tabId) {
+        await sendToTab(tabId, {
+          type: "QIOQIO_AGENT_STOPPED",
+          steps: run?.steps || [],
+          pendingApprovals: pending,
+        });
+      }
+      chrome.runtime.sendMessage({ type: "QIOQIO_APPROVALS_UPDATED", pending }).catch(() => {});
+      chrome.runtime
+        .sendMessage({
+          type: "QIOQIO_RUN_STATE",
+          tabId,
+          active: false,
+          stopped: true,
+          steps: run?.steps || [],
+        })
+        .catch(() => {});
+      sendResponse({ ok: true, pendingApprovals: pending });
+    })();
+    return true;
+  }
+
+  if (msg.type === "QIOQIO_ENSURE_WEB_AGENT") {
+    void loadConfig()
+      .then((cfg) => ensureWebAgentForSite(cfg, msg.siteDomain || msg.url || msg.siteId))
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (msg.type === "QIOQIO_GET_TAB_RUN_STATE") {
+    const tabId = msg.tabId;
+    const run = tabId ? activeTabRuns.get(tabId) : null;
+    sendResponse({
+      ok: true,
+      active: Boolean(run && !run.aborted),
+      runningTool: run?.runningTool || "",
+      steps: run?.steps || [],
+    });
+    return false;
   }
 
   if (msg.type === "QIOQIO_PAGE_TURN_CALLS" || msg.type === "QIOQIO_EXECUTE_TURN_CALLS") {

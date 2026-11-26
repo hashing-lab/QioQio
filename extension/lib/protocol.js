@@ -92,23 +92,113 @@ export function normalizeExtensionLoginUri(rawUri) {
 export const SUPPORTED_SITES = [
   {
     siteId: "deepseek",
+    templateId: "deepseek-web",
     label: "DeepSeek",
     siteDomain: "chat.deepseek.com",
+    siteUrl: "https://chat.deepseek.com",
     hosts: ["chat.deepseek.com"],
   },
   {
     siteId: "chatgpt",
+    templateId: "chatgpt-web",
     label: "ChatGPT",
     siteDomain: "chatgpt.com",
+    siteUrl: "https://chatgpt.com",
     hosts: ["chatgpt.com", "chat.openai.com"],
   },
   {
+    siteId: "claude",
+    templateId: "claude-web",
+    label: "Claude",
+    siteDomain: "claude.ai",
+    siteUrl: "https://claude.ai",
+    hosts: ["claude.ai"],
+  },
+  {
     siteId: "gemini",
+    templateId: "gemini-web",
     label: "Gemini",
     siteDomain: "gemini.google.com",
+    siteUrl: "https://gemini.google.com",
     hosts: ["gemini.google.com"],
   },
+  {
+    siteId: "doubao",
+    templateId: "doubao-web",
+    label: "豆包",
+    siteDomain: "www.doubao.com",
+    siteUrl: "https://www.doubao.com",
+    hosts: ["www.doubao.com", "doubao.com"],
+  },
+  {
+    siteId: "kimi",
+    templateId: "kimi-web",
+    label: "Kimi",
+    siteDomain: "kimi.moonshot.cn",
+    siteUrl: "https://kimi.moonshot.cn",
+    hosts: ["kimi.moonshot.cn", "www.kimi.com", "kimi.com"],
+  },
+  {
+    siteId: "qwen",
+    templateId: "qwen-web",
+    label: "通义千问",
+    siteDomain: "chat.qwen.ai",
+    siteUrl: "https://chat.qwen.ai",
+    hosts: ["chat.qwen.ai", "tongyi.aliyun.com"],
+  },
+  {
+    siteId: "yuanbao",
+    templateId: "yuanbao-web",
+    label: "腾讯元宝",
+    siteDomain: "yuanbao.tencent.com",
+    siteUrl: "https://yuanbao.tencent.com",
+    hosts: ["yuanbao.tencent.com"],
+  },
+  {
+    siteId: "perplexity",
+    templateId: "perplexity-web",
+    label: "Perplexity",
+    siteDomain: "www.perplexity.ai",
+    siteUrl: "https://www.perplexity.ai",
+    hosts: ["www.perplexity.ai", "perplexity.ai"],
+  },
+  {
+    siteId: "grok",
+    templateId: "grok-web",
+    label: "Grok",
+    siteDomain: "grok.com",
+    siteUrl: "https://grok.com",
+    hosts: ["grok.com"],
+  },
 ];
+
+/**
+ * Resolve full built-in Web AI site metadata by siteId, siteDomain, or URL.
+ * @param {string | undefined | null} raw
+ */
+export function getSiteSpec(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  let host = trimmed;
+  if (trimmed.includes("://")) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+      host = parsed.hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+  }
+  return (
+    SUPPORTED_SITES.find(
+      (site) =>
+        site.siteId === trimmed ||
+        site.siteDomain === host ||
+        site.hosts.some((h) => host === h || host.endsWith(`.${h}`)),
+    ) || null
+  );
+}
 
 /**
  * Identify supported AI web chat site from a URL.

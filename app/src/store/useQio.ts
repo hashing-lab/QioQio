@@ -2377,11 +2377,13 @@ export const useQio = create<Store>()(
           const label =
             decision === "allow_once"
               ? "已允许本次执行"
-              : decision === "allow_persist"
-                ? "已设为永久允许 (Allow)"
-                : decision === "deny_once"
-                  ? "已拒绝本次执行"
-                  : "已设为永久拒绝 (Deny)";
+              : decision === "allow_session"
+                ? "已在本对话内允许"
+                : decision === "allow_persist"
+                  ? "已设为永久允许 (Allow)"
+                  : decision === "deny_once"
+                    ? "已拒绝本次执行"
+                    : "已设为永久拒绝 (Deny)";
           get().toast({
             tone: decision.startsWith("allow") ? "ok" : "warn",
             title: label,

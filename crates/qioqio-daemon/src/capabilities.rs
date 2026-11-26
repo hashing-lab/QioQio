@@ -125,7 +125,7 @@ pub fn normalize_policy_mode_str(raw: &str) -> Option<&'static str> {
 /// 判断工具在 `auto` 模式下是否可自动放行（只读且非剪贴板读取类工具自动放行；写操作/命令执行/本地请求/剪贴板需审批）。
 #[must_use]
 pub fn is_auto_allowed_tool(tool: &DiscoveredToolRecord) -> bool {
-    tool.read_only && tool.name != "qioqio.clipboard.read"
+    tool.parent_mcp_id.is_none() && tool.read_only && tool.name != "qioqio.clipboard.read"
 }
 
 /// 权威权限评估结果（附带版本与快照 Revision 供执行准入二次核验）。
@@ -389,7 +389,7 @@ impl Default for GlobalCapabilityPolicy {
             mcp_enabled: true,
             external_discovery_enabled: true,
             default_skill_policy: "allow".into(),
-            default_tool_policy: "ask".into(),
+            default_tool_policy: "auto".into(),
             default_mcp_policy: "allow".into(),
             workspace_roots: Vec::new(),
         }
@@ -1293,6 +1293,67 @@ impl CapabilityStore {
         let _ = self.persist_governance_strict(gov);
     }
 
+    /// 运行时交互确认后，动态将一个安全的工作区目录加入全局允许白名单并原子持久化。
+    ///
+    /// # Errors
+    /// 当路径为空、包含空字符、为系统敏感目录或根目录、或磁盘持久化失败时返回错误。
+    pub fn add_workspace_root(
+        &self,
+        raw_root: &str,
+        now_ms: u64,
+    ) -> Result<(Vec<String>, CapabilityScanOutcome), CapabilityUpdateError> {
+        let trimmed = raw_root.trim();
+        let clean = if trimmed == "/" {
+            "/".to_string()
+        } else {
+            trimmed.trim_end_matches('/').to_string()
+        };
+        if clean.is_empty() || clean.contains('\0') {
+            return Err(CapabilityUpdateError::Validation(
+                "workspace root path cannot be empty".into(),
+            ));
+        }
+        let path = Path::new(&clean);
+        if crate::local_tools::is_forbidden_grant_root(path) {
+            return Err(CapabilityUpdateError::Validation(format!(
+                "refusing to add sensitive or system directory '{clean}' to workspace roots"
+            )));
+        }
+
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let mut next_gov = guard.snapshot.governance.clone();
+        if !next_gov.policies.global.workspace_roots.contains(&clean) {
+            next_gov.policies.global.workspace_roots.push(clean.clone());
+        }
+        next_gov.version = SCHEMA_VERSION;
+        next_gov.revision = next_gov.revision.saturating_add(1);
+        push_activity(
+            &mut next_gov.activity,
+            CapabilityActivityEvent {
+                id: format!("cap-ws-{now_ms}-{}", &sha256_hex(clean.as_bytes())[..8]),
+                at: now_ms,
+                kind: "policy".into(),
+                title: format!("已授权访问目录 '{clean}'"),
+                detail: None,
+                source: Some("qioqio".into()),
+                level: "ok".into(),
+            },
+        );
+        self.persist_governance_strict(&next_gov)
+            .map_err(CapabilityUpdateError::Storage)?;
+        guard.snapshot.governance = next_gov.clone();
+        let outcome = recompute_inner_state(&mut guard, now_ms);
+        Ok((next_gov.policies.global.workspace_roots, outcome))
+    }
+
     /// 显式将单项能力或 MCP Tool 的决策持久化为 `"always_allow"` / `"allow"` / `"auto"` / `"ask"` / `"deny"`。
     ///
     /// # Errors
@@ -1310,6 +1371,23 @@ impl CapabilityStore {
             )));
         };
         let normalized_mode = normalized_str.to_string();
+
+        if kind == "workspace_root" {
+            if matches!(normalized_mode.as_str(), "always_allow" | "allow") {
+                let (_, outcome) = self.add_workspace_root(id, now_ms)?;
+                let gov = self.snapshot().governance;
+                return Ok((gov, outcome));
+            }
+            let outcome = self.sync_registered_handlers(
+                self.inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .registered_handlers
+                    .clone(),
+                now_ms,
+            );
+            return Ok((self.snapshot().governance, outcome));
+        }
 
         let _write_guard = self
             .write_lock
@@ -1342,35 +1420,40 @@ impl CapabilityStore {
                 }
             }
             "tool" => {
-                let maybe_mcp = guard
+                let matched_tool = guard
                     .snapshot
                     .tools
                     .iter()
-                    .find(|t| t.id == id)
-                    .and_then(|t| {
-                        t.parent_mcp_id
-                            .as_ref()
-                            .map(|mid| (mid.clone(), t.name.clone()))
-                    });
+                    .find(|t| t.id == id || t.name == id);
+                let canonical_id = matched_tool
+                    .map(|t| t.id.clone())
+                    .unwrap_or_else(|| id.to_string());
+                let maybe_mcp = matched_tool.and_then(|t| {
+                    t.parent_mcp_id
+                        .as_ref()
+                        .map(|mid| (mid.clone(), t.name.clone()))
+                });
                 next_gov
                     .tool_policies
-                    .insert(id.to_string(), normalized_mode.clone());
+                    .insert(canonical_id.clone(), normalized_mode.clone());
                 match normalized_mode.as_str() {
                     "always_allow" | "allow" => {
-                        next_gov.tool_enabled.insert(id.to_string(), true);
+                        next_gov.tool_enabled.insert(canonical_id.clone(), true);
                         if maybe_mcp.is_some() {
-                            next_gov.mcp_tool_enabled.insert(id.to_string(), true);
+                            next_gov.mcp_tool_enabled.insert(canonical_id.clone(), true);
                         }
                     }
                     "deny" => {
-                        next_gov.tool_enabled.insert(id.to_string(), false);
+                        next_gov.tool_enabled.insert(canonical_id.clone(), false);
                         if maybe_mcp.is_some() {
-                            next_gov.mcp_tool_enabled.insert(id.to_string(), false);
+                            next_gov
+                                .mcp_tool_enabled
+                                .insert(canonical_id.clone(), false);
                         }
                     }
                     _ => {
-                        next_gov.tool_enabled.remove(id);
-                        next_gov.mcp_tool_enabled.remove(id);
+                        next_gov.tool_enabled.remove(&canonical_id);
+                        next_gov.mcp_tool_enabled.remove(&canonical_id);
                     }
                 }
                 if let Some((server_id, tool_name)) = maybe_mcp {
@@ -1378,12 +1461,12 @@ impl CapabilityStore {
                         .policies
                         .mcp_tools
                         .iter_mut()
-                        .find(|p| p.tool_id == id)
+                        .find(|p| p.tool_id == canonical_id)
                     {
                         existing.mode = normalized_mode.clone();
                     } else {
                         next_gov.policies.mcp_tools.push(McpToolCapabilityPolicy {
-                            tool_id: id.to_string(),
+                            tool_id: canonical_id,
                             server_id,
                             tool_name,
                             mode: normalized_mode.clone(),

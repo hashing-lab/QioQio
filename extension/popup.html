@@ -20,6 +20,7 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <button id="btn-stop-agent" class="btn btn-xs btn-danger hidden" title="停止当前对话的 Agent 与本地工具">停止</button>
           <button id="btn-refresh" class="icon-btn" title="刷新能力与页面状态" aria-label="刷新">↻</button>
           <button id="btn-settings" class="icon-btn" title="连接设置" aria-label="连接设置">⚙</button>
         </div>
@@ -135,6 +136,14 @@
                 <input id="chk-auto-send" type="checkbox" checked />
                 <span>自动发送结果</span>
               </label>
+            </div>
+
+            <div id="run-progress-section" class="sub-section hidden">
+              <div class="group-header">
+                <span>执行进度</span>
+                <button id="btn-stop-agent-inline" class="btn btn-xs btn-danger">停止 Agent</button>
+              </div>
+              <div id="run-steps-list" class="card-list"></div>
             </div>
 
             <div id="approvals-section" class="sub-section hidden">

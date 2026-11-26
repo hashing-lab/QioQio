@@ -710,6 +710,9 @@ async fn route(
         (&Method::POST, ["capabilities", "tools", "cancel"]) => {
             cancel_capability_tool_handler(rt, body, cors)
         }
+        (&Method::POST, ["capabilities", "sessions", "cancel"]) => {
+            cancel_capability_session_handler(rt, body, cors)
+        }
         (&Method::GET, ["capabilities", "tools", "executions"]) => {
             list_capability_tool_executions_handler(rt, query, cors)
         }
@@ -7584,6 +7587,50 @@ fn cancel_capability_tool_handler(
     json_response(StatusCode::OK, json!({ "cancelled": cancelled }), cors)
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelSessionPayload {
+    session_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn cancel_capability_session_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let payload: CancelSessionPayload = match serde_json::from_value(body) {
+        Ok(p) => p,
+        Err(err) => return bad_request(&format!("invalid session cancel payload: {err}"), cors),
+    };
+    let session_id = payload.session_id.trim();
+    if session_id.is_empty() {
+        return bad_request("sessionId cannot be empty", cors);
+    }
+    let reason = payload
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("stopped_by_user");
+    let cancelled = rt.tool_runtime.cancel_for_session(session_id, reason);
+    let snapshot = rt.tool_runtime.approvals().snapshot();
+    let active = rt.tool_runtime.active_executions();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "cancelled": cancelled,
+            "snapshot": snapshot,
+            "active": active,
+        }),
+        cors,
+    )
+}
+
 fn list_capability_tool_executions_handler(
     rt: &Arc<DaemonRuntime>,
     query: Option<&str>,
@@ -7638,6 +7685,7 @@ async fn decide_capability_approval_handler(
     let normalized = payload.decision.trim().to_ascii_lowercase();
     let kind = match normalized.as_str() {
         "allow_once" | "allowonce" | "allow" => crate::approvals::ApprovalDecisionKind::AllowOnce,
+        "allow_session" | "allowsession" => crate::approvals::ApprovalDecisionKind::AllowSession,
         "allow_persist" | "allowpersist" => crate::approvals::ApprovalDecisionKind::AllowPersist,
         "deny_once" | "denyonce" | "deny" => crate::approvals::ApprovalDecisionKind::DenyOnce,
         "deny_persist" | "denypersist" => crate::approvals::ApprovalDecisionKind::DenyPersist,

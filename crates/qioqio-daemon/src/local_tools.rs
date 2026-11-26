@@ -206,6 +206,216 @@ fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> (String, bool) {
     (input[..end].to_string(), true)
 }
 
+pub(crate) fn effective_roots(capabilities: &CapabilityStore, ctx: &ToolContext) -> Vec<String> {
+    let mut roots = capabilities.workspace_roots();
+    for extra in &ctx.extra_workspace_roots {
+        if !extra.is_empty() && !roots.contains(extra) {
+            roots.push(extra.clone());
+        }
+    }
+    roots
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~"
+        && let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty())
+    {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty())
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+pub(crate) fn is_forbidden_grant_root(path: &Path) -> bool {
+    if is_sensitive_path(path) {
+        return true;
+    }
+    let norm = path.to_string_lossy();
+    let trimmed = if norm == "/" {
+        "/"
+    } else {
+        norm.trim_end_matches('/')
+    };
+    matches!(
+        trimmed,
+        "" | "/"
+            | "/System"
+            | "/Library"
+            | "/usr"
+            | "/bin"
+            | "/sbin"
+            | "/etc"
+            | "/private"
+            | "/private/etc"
+            | "/private/var"
+            | "/var"
+            | "/dev"
+            | "/proc"
+    )
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceGrantRequest {
+    pub target_path: PathBuf,
+    pub grant_root: PathBuf,
+    pub display_name: String,
+}
+
+fn nearest_existing_ancestor(mut path: &Path) -> Result<PathBuf, String> {
+    while !path.exists() {
+        let Some(name) = path.file_name() else {
+            return Err(format!("找不到有效父目录 '{}'", path.display()));
+        };
+        let part = name.to_string_lossy();
+        if part == ".." || part == "." {
+            return Err("路径包含非法相对组件".to_string());
+        }
+        path = path
+            .parent()
+            .ok_or_else(|| format!("路径 '{}' 找不到父目录", path.display()))?;
+    }
+    Ok(path.to_path_buf())
+}
+
+fn infer_grant_root(target: &Path) -> PathBuf {
+    let base_dir = if target.is_dir() {
+        target.to_path_buf()
+    } else {
+        target.parent().unwrap_or(target).to_path_buf()
+    };
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut cur = base_dir.clone();
+    for _ in 0..6 {
+        if let Some(ref h) = home
+            && &cur == h
+        {
+            break;
+        }
+        if is_forbidden_grant_root(&cur) {
+            break;
+        }
+        if cur.join(".git").exists() {
+            return cur;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent.to_path_buf();
+    }
+    base_dir
+}
+
+pub(crate) fn detect_missing_workspace_grant(
+    tool_name: &str,
+    args: &Value,
+    roots: &[String],
+) -> Result<Option<WorkspaceGrantRequest>, String> {
+    let raw_target: Option<&str> = match tool_name {
+        "qioqio.fs.list_dir"
+        | "qioqio.fs.find_files"
+        | "qioqio.fs.read_file"
+        | "qioqio.fs.search"
+        | "qioqio.fs.edit_file"
+        | "qioqio.fs.write_file" => args.get("path").and_then(Value::as_str),
+        "qioqio.git.status" | "qioqio.git.diff" | "qioqio.git.log" => args
+            .get("path")
+            .and_then(Value::as_str)
+            .or_else(|| args.get("repoPath").and_then(Value::as_str)),
+        "qioqio.shell.exec" => args.get("cwd").and_then(Value::as_str),
+        _ => return Ok(None),
+    };
+
+    let requested = raw_target.map(str::trim).filter(|s| !s.is_empty());
+    let Some(raw) = requested else {
+        if roots.is_empty() {
+            return Err(
+                "尚未授权工作区目录，请提供要访问的本地绝对路径（如 /Users/... 或 /Volumes/...），授权后将自动加入白名单"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    };
+
+    if raw.contains('\0') {
+        return Err("路径包含非法空字符".to_string());
+    }
+
+    let expanded = expand_tilde_path(raw);
+    if !expanded.is_absolute() {
+        if roots.is_empty() {
+            return Err(
+                "尚未授权工作区目录，请提供要访问的本地绝对路径（如 /Users/... 或 /Volumes/...），授权后将自动加入白名单"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    }
+
+    if is_sensitive_path(&expanded) {
+        return Err(format!("安全策略禁止访问敏感路径 '{}'", expanded.display()));
+    }
+    if expanded
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("路径不允许包含 '..'".to_string());
+    }
+
+    let canon_target = if expanded.exists() || fs::symlink_metadata(&expanded).is_ok() {
+        fs::canonicalize(&expanded)
+            .map_err(|e| format!("无法访问路径 '{}': {e}", expanded.display()))?
+    } else if tool_name == "qioqio.fs.write_file" {
+        let ancestor = nearest_existing_ancestor(&expanded)?;
+        fs::canonicalize(&ancestor)
+            .map_err(|e| format!("无法校验父目录 '{}': {e}", ancestor.display()))?
+    } else {
+        return Ok(None);
+    };
+
+    if is_sensitive_path(&canon_target) {
+        return Err(format!("安全策略禁止访问敏感路径 '{}'", canon_target.display()));
+    }
+
+    let canon_roots: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|r| {
+            let clean = r.trim();
+            if clean.is_empty() || clean.contains('\0') {
+                return None;
+            }
+            fs::canonicalize(clean).ok().filter(|p| p.is_dir())
+        })
+        .collect();
+
+    if canon_roots.iter().any(|root| canon_target.starts_with(root)) {
+        return Ok(None);
+    }
+
+    let grant_root = infer_grant_root(&canon_target);
+    if is_forbidden_grant_root(&grant_root) {
+        return Err(format!(
+            "安全限制：不允许授权系统目录或敏感目录 '{}'",
+            grant_root.display()
+        ));
+    }
+    let display_name = grant_root
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| grant_root.display().to_string());
+
+    Ok(Some(WorkspaceGrantRequest {
+        target_path: canon_target,
+        grant_root,
+        display_name,
+    }))
+}
+
 fn canonicalize_roots(roots: &[String]) -> Result<Vec<PathBuf>, String> {
     if roots.is_empty() {
         return Err(
@@ -251,7 +461,7 @@ pub(crate) fn resolve_allowed_path(
         return Err("路径包含非法空字符".to_string());
     }
 
-    let raw_path_buf = PathBuf::from(raw);
+    let raw_path_buf = expand_tilde_path(raw);
     let candidate = if raw_path_buf.is_absolute() {
         raw_path_buf
     } else {
@@ -500,8 +710,8 @@ struct FsListDirHandler {
 }
 
 impl ToolHandler for FsListDirHandler {
-    fn call(&self, args: Value, _ctx: ToolContext) -> ToolFuture<'_> {
-        let roots = self.capabilities.workspace_roots();
+    fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
+        let roots = effective_roots(&self.capabilities, &ctx);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || fs_list_dir_impl(&args, &roots))
                 .await
@@ -622,8 +832,8 @@ struct FsFindFilesHandler {
 }
 
 impl ToolHandler for FsFindFilesHandler {
-    fn call(&self, args: Value, _ctx: ToolContext) -> ToolFuture<'_> {
-        let roots = self.capabilities.workspace_roots();
+    fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
+        let roots = effective_roots(&self.capabilities, &ctx);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || fs_find_files_impl(&args, &roots))
                 .await
@@ -729,8 +939,8 @@ struct FsReadFileHandler {
 }
 
 impl ToolHandler for FsReadFileHandler {
-    fn call(&self, args: Value, _ctx: ToolContext) -> ToolFuture<'_> {
-        let roots = self.capabilities.workspace_roots();
+    fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
+        let roots = effective_roots(&self.capabilities, &ctx);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || fs_read_file_impl(&args, &roots))
                 .await
@@ -825,8 +1035,8 @@ struct FsSearchHandler {
 }
 
 impl ToolHandler for FsSearchHandler {
-    fn call(&self, args: Value, _ctx: ToolContext) -> ToolFuture<'_> {
-        let roots = self.capabilities.workspace_roots();
+    fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
+        let roots = effective_roots(&self.capabilities, &ctx);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || fs_search_impl(&args, &roots))
                 .await
@@ -985,8 +1195,8 @@ struct FsEditFileHandler {
 }
 
 impl ToolHandler for FsEditFileHandler {
-    fn call(&self, args: Value, _ctx: ToolContext) -> ToolFuture<'_> {
-        let roots = self.capabilities.workspace_roots();
+    fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
+        let roots = effective_roots(&self.capabilities, &ctx);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || fs_edit_file_impl(&args, &roots))
                 .await
@@ -1061,8 +1271,8 @@ struct FsWriteFileHandler {
 }
 
 impl ToolHandler for FsWriteFileHandler {
-    fn call(&self, args: Value, _ctx: ToolContext) -> ToolFuture<'_> {
-        let roots = self.capabilities.workspace_roots();
+    fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
+        let roots = effective_roots(&self.capabilities, &ctx);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || fs_write_file_impl(&args, &roots))
                 .await
@@ -1164,7 +1374,7 @@ struct GitStatusHandler {
 
 impl ToolHandler for GitStatusHandler {
     fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
-        let roots = self.capabilities.workspace_roots();
+        let roots = effective_roots(&self.capabilities, &ctx);
         Box::pin(async move {
             let repo = resolve_git_repo_path(args.get("path").and_then(Value::as_str), &roots)?;
             let mut cmd = Command::new("git");
@@ -1230,7 +1440,7 @@ struct GitDiffHandler {
 
 impl ToolHandler for GitDiffHandler {
     fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
-        let roots = self.capabilities.workspace_roots();
+        let roots = effective_roots(&self.capabilities, &ctx);
         Box::pin(async move {
             let repo = resolve_git_repo_path(args.get("path").and_then(Value::as_str), &roots)?;
             let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
@@ -1295,7 +1505,7 @@ struct GitLogHandler {
 
 impl ToolHandler for GitLogHandler {
     fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
-        let roots = self.capabilities.workspace_roots();
+        let roots = effective_roots(&self.capabilities, &ctx);
         Box::pin(async move {
             let repo = resolve_git_repo_path(args.get("path").and_then(Value::as_str), &roots)?;
             let limit = usize::try_from(args.get("limit").and_then(Value::as_u64).unwrap_or(20))
@@ -1357,7 +1567,7 @@ struct ShellExecHandler {
 
 impl ToolHandler for ShellExecHandler {
     fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
-        let roots = self.capabilities.workspace_roots();
+        let roots = effective_roots(&self.capabilities, &ctx);
         Box::pin(async move {
             let command = args
                 .get("command")
@@ -1677,6 +1887,7 @@ mod tests {
             session_id: None,
             agent_id: None,
             site_domain: None,
+            extra_workspace_roots: Vec::new(),
             cancel_rx: rx,
         }
     }

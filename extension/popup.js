@@ -36,6 +36,9 @@ const state = {
   callResults: new Map(),
   autoExecutedKeys: new Set(),
   pendingApprovals: [],
+  runState: { active: false, runningTool: "", steps: [] },
+  siteGenerating: false,
+  approvalTimerId: null,
   history: [],
   activeTab: "capabilities",
   pairing: null, // { active, pairId, loginUri, expiresAt, status, error }
@@ -328,7 +331,109 @@ function updateFooterSummary() {
   el("btn-copy-preamble").disabled = count === 0;
 }
 
+function syncStopControls() {
+  const canStop =
+    Boolean(state.runState?.active) ||
+    state.pendingApprovals.length > 0 ||
+    Boolean(state.siteGenerating);
+  el("btn-stop-agent")?.classList.toggle("hidden", !canStop);
+
+  const progressSec = el("run-progress-section");
+  const stepsList = el("run-steps-list");
+  if (!progressSec || !stepsList) return;
+  const steps = Array.isArray(state.runState?.steps) ? state.runState.steps : [];
+  stepsList.replaceChildren();
+  if (steps.length === 0) {
+    progressSec.classList.add("hidden");
+    return;
+  }
+  progressSec.classList.remove("hidden");
+  el("btn-stop-agent-inline")?.classList.toggle("hidden", !canStop);
+
+  for (const step of steps) {
+    const row = document.createElement("div");
+    row.className = "step-row";
+    const main = document.createElement("div");
+    main.className = "step-main";
+    const name = document.createElement("div");
+    name.className = "step-name";
+    name.textContent = step.name;
+    main.appendChild(name);
+    if (step.argsSummary) {
+      const arg = document.createElement("div");
+      arg.className = "step-arg";
+      arg.textContent = step.argsSummary;
+      main.appendChild(arg);
+    }
+    const pill = document.createElement("span");
+    if (step.status === "ok") {
+      pill.className = "pill pill-ok";
+      pill.textContent = step.durationMs ? `完成 · ${step.durationMs}ms` : "完成";
+    } else if (step.status === "running") {
+      pill.className = "pill pill-warn";
+      pill.textContent = "执行中…";
+    } else if (step.status === "stopped") {
+      pill.className = "pill";
+      pill.textContent = "已停止";
+    } else if (step.status === "error") {
+      pill.className = "pill pill-err";
+      pill.textContent = "失败";
+    } else {
+      pill.className = "pill";
+      pill.textContent = "等待中";
+    }
+    row.append(main, pill);
+    stepsList.appendChild(row);
+  }
+}
+
+function ensureApprovalTicker() {
+  if (state.pendingApprovals.length > 0) {
+    if (!state.approvalTimerId) {
+      state.approvalTimerId = setInterval(() => {
+        if (state.pendingApprovals.length === 0) {
+          clearInterval(state.approvalTimerId);
+          state.approvalTimerId = null;
+          return;
+        }
+        renderCalls();
+      }, 1000);
+    }
+  } else if (state.approvalTimerId) {
+    clearInterval(state.approvalTimerId);
+    state.approvalTimerId = null;
+  }
+}
+
+async function handleStopAgent() {
+  try {
+    const res = await chrome.runtime.sendMessage({
+      type: "QIOQIO_STOP_AGENT",
+      tabId: state.activeTabId,
+      siteDomain: state.activeSite?.siteDomain,
+    });
+    if (res?.pendingApprovals) {
+      state.pendingApprovals = res.pendingApprovals;
+    }
+    state.runState = {
+      active: false,
+      runningTool: "",
+      steps: (state.runState.steps || []).map((s) =>
+        s.status === "pending" || s.status === "running" ? { ...s, status: "stopped" } : s,
+      ),
+    };
+    state.siteGenerating = false;
+    renderCalls();
+    showBanner("已停止当前对话的 Agent", "info");
+  } catch (err) {
+    showBanner(err?.message || "停止失败", "err");
+  }
+}
+
 function renderCalls() {
+  syncStopControls();
+  ensureApprovalTicker();
+
   const badge = el("calls-badge");
   const totalBadge = state.detectedCalls.length + state.pendingApprovals.length;
   if (totalBadge > 0) {
@@ -343,17 +448,23 @@ function renderCalls() {
   approvalsList.replaceChildren();
   if (state.pendingApprovals.length > 0) {
     approvalsSec.classList.remove("hidden");
+    const now = Date.now();
     for (const ap of state.pendingApprovals) {
+      const isWorkspaceGrant = ap.capabilityKind === "workspace_root";
+      const remainingSec = ap.expiresAt ? Math.max(0, Math.ceil((ap.expiresAt - now) / 1000)) : null;
+
       const card = document.createElement("div");
       card.className = "card";
       const top = document.createElement("div");
       top.className = "card-top";
       const title = document.createElement("div");
       title.className = "card-title";
-      title.textContent = `审批：${ap.capabilityName || ap.capabilityId}`;
+      title.textContent = isWorkspaceGrant
+        ? ap.capabilityName
+        : `审批：${ap.capabilityName || ap.capabilityId}`;
       const pill = document.createElement("span");
       pill.className = "pill pill-warn";
-      pill.textContent = ap.sideEffectsHint || "待确认";
+      pill.textContent = remainingSec !== null ? `剩余 ${remainingSec}s` : ap.sideEffectsHint || "待确认";
       top.append(title, pill);
 
       const pre = document.createElement("pre");
@@ -362,11 +473,20 @@ function renderCalls() {
 
       const actions = document.createElement("div");
       actions.className = "card-actions";
-      for (const [decision, label, cls] of [
-        ["allow_once", "允许一次", "btn btn-primary btn-xs"],
-        ["allow_persist", "始终允许", "btn btn-xs"],
-        ["deny_once", "拒绝", "btn btn-xs btn-ghost"],
-      ]) {
+      const buttons = isWorkspaceGrant
+        ? [
+            ["allow_persist", "允许并加入白名单", "btn btn-primary btn-xs"],
+            ["allow_session", "本对话允许", "btn btn-xs"],
+            ["allow_once", "仅本次允许", "btn btn-xs btn-ghost"],
+            ["deny_once", "拒绝", "btn btn-xs btn-ghost"],
+          ]
+        : [
+            ["allow_once", "允许本次", "btn btn-primary btn-xs"],
+            ["allow_session", "本对话允许", "btn btn-xs"],
+            ["allow_persist", "始终允许", "btn btn-xs"],
+            ["deny_once", "拒绝", "btn btn-xs btn-ghost"],
+          ];
+      for (const [decision, label, cls] of buttons) {
         const b = document.createElement("button");
         b.className = cls;
         b.textContent = label;
@@ -571,11 +691,22 @@ async function scanActivePage() {
   }
   try {
     const res = await chrome.tabs.sendMessage(state.activeTabId, { type: "QIOQIO_SCAN_PAGE" });
+    state.siteGenerating = Boolean(res?.isGenerating);
     if (res?.ok && res.text) {
       state.detectedCalls = parseToolCallsFromText(res.text);
-      renderCalls();
       maybeAutoExecuteCalls(state.detectedCalls);
     }
+    const runSnap = await chrome.runtime
+      .sendMessage({ type: "QIOQIO_GET_TAB_RUN_STATE", tabId: state.activeTabId })
+      .catch(() => null);
+    if (runSnap?.ok) {
+      state.runState = {
+        active: Boolean(runSnap.active),
+        runningTool: runSnap.runningTool || "",
+        steps: Array.isArray(runSnap.steps) ? runSnap.steps : [],
+      };
+    }
+    renderCalls();
   } catch {
     // Content script might not be injected yet on a stale tab
   }
@@ -777,6 +908,8 @@ function wireEvents() {
     });
   });
 
+  el("btn-stop-agent")?.addEventListener("click", () => void handleStopAgent());
+  el("btn-stop-agent-inline")?.addEventListener("click", () => void handleStopAgent());
   el("btn-refresh").addEventListener("click", () => void refreshAll());
   el("cap-search").addEventListener("input", (e) => {
     state.searchQuery = e.target.value || "";
@@ -848,6 +981,13 @@ function wireEvents() {
       }
     } else if (msg.type === "QIOQIO_APPROVALS_UPDATED" && Array.isArray(msg.pending)) {
       state.pendingApprovals = msg.pending;
+      renderCalls();
+    } else if (msg.type === "QIOQIO_RUN_STATE" && msg.tabId === state.activeTabId) {
+      state.runState = {
+        active: Boolean(msg.active),
+        runningTool: msg.runningTool || "",
+        steps: Array.isArray(msg.steps) ? msg.steps : [],
+      };
       renderCalls();
     } else if (msg.type === "QIOQIO_EXECUTION_COMPLETED" && Array.isArray(msg.results)) {
       for (const item of msg.results) {

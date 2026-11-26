@@ -48,6 +48,7 @@ impl Default for ApprovalMode {
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecisionKind {
     AllowOnce,
+    AllowSession,
     AllowPersist,
     DenyOnce,
     DenyPersist,
@@ -59,6 +60,7 @@ pub enum ApprovalDecisionKind {
 pub enum ApprovalStatus {
     Pending,
     ApprovedOnce,
+    ApprovedSession,
     ApprovedPersist,
     DeniedOnce,
     DeniedPersist,
@@ -73,6 +75,7 @@ impl ApprovalStatus {
         match self {
             Self::Pending => "pending",
             Self::ApprovedOnce => "approved_once",
+            Self::ApprovedSession => "approved_session",
             Self::ApprovedPersist => "approved_persist",
             Self::DeniedOnce => "denied_once",
             Self::DeniedPersist => "denied_persist",
@@ -304,7 +307,9 @@ impl ApprovalManager {
                 drop_guard.disarmed = true;
                 match res {
                     Ok(decision) => match decision {
-                        ApprovalDecisionKind::AllowOnce | ApprovalDecisionKind::AllowPersist => {
+                        ApprovalDecisionKind::AllowOnce
+                        | ApprovalDecisionKind::AllowSession
+                        | ApprovalDecisionKind::AllowPersist => {
                             Ok(ApprovalOutcome {
                                 approval_id: approval_id.clone(),
                                 decision,
@@ -428,6 +433,7 @@ impl ApprovalManager {
                 .ok_or_else(|| format!("approval '{approval_id}' is not pending"))?;
             let status = match decision {
                 ApprovalDecisionKind::AllowOnce => ApprovalStatus::ApprovedOnce,
+                ApprovalDecisionKind::AllowSession => ApprovalStatus::ApprovedSession,
                 ApprovalDecisionKind::AllowPersist => ApprovalStatus::ApprovedPersist,
                 ApprovalDecisionKind::DenyOnce => ApprovalStatus::DeniedOnce,
                 ApprovalDecisionKind::DenyPersist => ApprovalStatus::DeniedPersist,
@@ -439,7 +445,13 @@ impl ApprovalManager {
             removed
         };
 
-        if matches!(
+        if entry.record.capability_kind == "workspace_root" {
+            if decision == ApprovalDecisionKind::AllowPersist {
+                let _ = self
+                    .capabilities
+                    .add_workspace_root(&entry.record.capability_id, now_unix_ms());
+            }
+        } else if matches!(
             decision,
             ApprovalDecisionKind::AllowPersist | ApprovalDecisionKind::DenyPersist
         ) {
@@ -543,6 +555,13 @@ impl ApprovalManager {
     /// 守护进程关机时取消所有等待中的审批。
     pub fn cancel_all(&self, reason: &str) -> usize {
         self.cancel_where(ApprovalStatus::Cancelled, reason, |_| true)
+    }
+
+    /// 停止指定会话的所有等待中审批。
+    pub fn cancel_for_session(&self, session_id: &str, reason: &str) -> usize {
+        self.cancel_where(ApprovalStatus::Cancelled, reason, |rec| {
+            rec.session_id.as_deref() == Some(session_id)
+        })
     }
 
     /// 审批返回后二次准入检查失败（版本变化/能力已被禁用）时，将记录更新为 `Invalidated`。

@@ -733,7 +733,24 @@ mod tests {
                 .contains("Step 1")
         );
 
-        // Default strict Ask policy: tools/call on non-discovery native op tool fails closed offline
+        // Default Auto policy allows read-only tools; explicit Ask fails closed offline
+        let auto_ok = srv
+            .handle_post(
+                Some(&sid),
+                None,
+                None,
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": 39,
+                    "method": "tools/call",
+                    "params": { "name": "qioqio.runtime.status", "arguments": {} }
+                })),
+            )
+            .await;
+        assert_eq!(auto_ok.body.unwrap()["result"]["isError"], false);
+
+        caps.set_policy_decision("tool", "tool-native-runtime-status", "ask", 1_900)
+            .unwrap();
         let offline_ask = srv
             .handle_post(
                 Some(&sid),

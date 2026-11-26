@@ -235,3 +235,26 @@ export function decideApproval(cfg, approvalId, decision, reason) {
 export function listExecutions(cfg, limit = 25) {
   return apiRequest(cfg, `/api/capabilities/tools/executions?limit=${encodeURIComponent(String(limit))}`);
 }
+
+export function cancelSession(cfg, sessionId, reason = "stopped_by_user") {
+  return apiRequest(cfg, "/api/capabilities/sessions/cancel", {
+    method: "POST",
+    body: { sessionId, reason },
+  });
+}
+
+export function ensureWebAgentRegistered(cfg, site) {
+  return apiRequest(cfg, "/api/applications", {
+    method: "POST",
+    body: {
+      name: `${site.label} Web`,
+      kind: "web",
+      path: site.siteUrl,
+      siteUrl: site.siteUrl,
+      siteDomains: site.hosts || [site.siteDomain],
+      templateId: site.templateId,
+      mitmAuthorized: false,
+      capabilityPolicy: "inherit",
+    },
+  });
+}

@@ -6775,7 +6775,7 @@ async fn stage12_capability_runtime_control_api_e2e() {
     .await;
     assert_eq!(tool_schema.status, 200, "{}", tool_schema.body);
 
-    // 3a. Under default strict Ask policy, discovery tool executes immediately while native op tool fails closed offline
+    // 3a. Under default Auto policy, read-only discovery/status tools execute immediately; explicit Ask tool fails closed offline
     let list_exec_resp = http_request(
         running.port(),
         "POST",
@@ -6792,6 +6792,27 @@ async fn stage12_capability_runtime_control_api_e2e() {
         list_exec_resp.body
     );
     assert_eq!(list_exec_json["result"]["status"], "completed");
+
+    let status_auto_resp = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/tools/execute",
+        tok,
+        Some(&serde_json::json!({ "toolId": "qioqio.runtime.status", "args": {} }).to_string()),
+    )
+    .await;
+    assert_eq!(status_auto_resp.status, 200, "{}", status_auto_resp.body);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&status_auto_resp.body).unwrap()["result"]["ok"],
+        true
+    );
+
+    running
+        .runtime
+        .0
+        .capabilities
+        .set_policy_decision("tool", "tool-native-runtime-status", "ask", 50_000)
+        .unwrap();
 
     let ask_offline_resp = http_request(
         running.port(),
@@ -6989,6 +7010,59 @@ async fn stage12_capability_runtime_control_api_e2e() {
             & 0o777;
         assert_eq!(mode, 0o600);
     }
+
+    // 4. Session cancel endpoint cancels pending approval on that session cleanly
+    let cancel_port = running.port();
+    let cancel_tok = running.token().to_string();
+    let cancel_task = tokio::spawn(async move {
+        http_request(
+            cancel_port,
+            "POST",
+            "/api/capabilities/tools/execute",
+            Some(&cancel_tok),
+            Some(
+                &serde_json::json!({
+                    "toolId": "qioqio.runtime.status",
+                    "args": {},
+                    "sessionId": "ext:chat.deepseek.com:99",
+                    "waitForApproval": true
+                })
+                .to_string(),
+            ),
+        )
+        .await
+    });
+    loop {
+        let pending_resp = http_request(
+            running.port(),
+            "GET",
+            "/api/capabilities/approvals",
+            tok,
+            None,
+        )
+        .await;
+        let pj: serde_json::Value = serde_json::from_str(&pending_resp.body).unwrap();
+        if pj["pending"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|p| p["sessionId"] == "ext:chat.deepseek.com:99"))
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let session_cancel_res = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/sessions/cancel",
+        tok,
+        Some(r#"{"sessionId":"ext:chat.deepseek.com:99","reason":"stopped_by_user"}"#),
+    )
+    .await;
+    assert_eq!(session_cancel_res.status, 200, "{}", session_cancel_res.body);
+    assert!(session_cancel_res.json()["cancelled"].as_u64().unwrap_or(0) >= 1);
+    let cancelled_exec = cancel_task.await.unwrap();
+    let cancelled_json: serde_json::Value = serde_json::from_str(&cancelled_exec.body).unwrap();
+    assert_eq!(cancelled_json["result"]["cancelled"], true);
 
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");

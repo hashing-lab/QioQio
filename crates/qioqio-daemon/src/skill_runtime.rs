@@ -398,7 +398,9 @@ impl SkillRuntime {
                 || (recheck.decision == CapabilityDecision::Ask
                     && !matches!(
                         approved.decision,
-                        ApprovalDecisionKind::AllowOnce | ApprovalDecisionKind::AllowPersist
+                        ApprovalDecisionKind::AllowOnce
+                            | ApprovalDecisionKind::AllowSession
+                            | ApprovalDecisionKind::AllowPersist
                     ))
             {
                 approvals.mark_post_approval_invalidated(

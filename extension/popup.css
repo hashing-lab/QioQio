@@ -455,9 +455,50 @@ body {
   background: transparent;
 }
 
+.btn-danger {
+  background: color-mix(in srgb, var(--err) 14%, transparent);
+  color: var(--err);
+  border-color: color-mix(in srgb, var(--err) 42%, transparent);
+}
+
+.btn-danger:hover {
+  background: color-mix(in srgb, var(--err) 22%, transparent);
+}
+
 .btn-xs {
   padding: 3px 8px;
   font-size: 11px;
+}
+
+.step-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 11px;
+}
+
+.step-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.step-name {
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.step-arg {
+  color: var(--fg-3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .muted {

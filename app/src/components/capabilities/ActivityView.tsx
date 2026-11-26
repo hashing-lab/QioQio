@@ -23,6 +23,8 @@ function approvalStatusLabel(st: string): { label: string; tone: UnifiedActivity
   switch (st) {
     case "approved_once":
       return { label: "已允许一次", tone: "emerald" };
+    case "approved_session":
+      return { label: "已在本对话内允许", tone: "emerald" };
     case "approved_persist":
     case "approved_persisted":
       return { label: "已设为始终允许", tone: "emerald" };
@@ -55,11 +57,19 @@ export function ActivityView() {
   const [query, setQuery] = React.useState("");
   const [expandedId, setExpandedId] = React.useState<string | null>(null);
   const [deltasOpen, setDeltasOpen] = React.useState(false);
+  const [nowMs, setNowMs] = React.useState(() => Date.now());
 
   React.useEffect(() => {
     void s.refreshToolExecutions();
     void s.refreshCapabilityApprovals();
   }, []);
+
+  React.useEffect(() => {
+    if (pendingApprovals.length === 0) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [pendingApprovals.length]);
 
   const unified = React.useMemo(() => {
     const items: UnifiedActivityItem[] = [];
@@ -176,70 +186,126 @@ export function ActivityView() {
       {pendingApprovals.length > 0 && (
         <SectionCard title={`待审批（${pendingApprovals.length}）`}>
           <div className="divide-y divide-line">
-            {pendingApprovals.map((ap) => (
-              <div
-                key={ap.approvalId}
-                className="flex flex-col gap-2 bg-warn-soft/50 px-4 py-3 text-[12px]"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
+            {pendingApprovals.map((ap) => {
+              const isWorkspaceGrant = ap.capabilityKind === "workspace_root";
+              const remainingSec = ap.expiresAt
+                ? Math.max(0, Math.ceil((ap.expiresAt - nowMs) / 1000))
+                : null;
+              return (
+                <div
+                  key={ap.approvalId}
+                  className="flex flex-col gap-2 bg-warn-soft/50 px-4 py-3 text-[12px]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <StatusIndicator
+                        tone="amber"
+                        label={isWorkspaceGrant ? "目录授权" : "待审批"}
+                        compact
+                      />
+                      <span className="font-mono font-semibold text-fg">{ap.capabilityName}</span>
+                      <span className="text-[11.5px] text-fg-3">
+                        {ap.source}
+                        {ap.agentId ? ` · ${ap.agentId}` : ""}
+                        {ap.siteDomain ? ` · ${ap.siteDomain}` : ""}
+                      </span>
+                    </div>
+                    {remainingSec !== null && (
+                      <span className="font-mono text-[11px] text-fg-3 tabular">
+                        剩余 {remainingSec}s
+                      </span>
+                    )}
+                  </div>
+                  {ap.sideEffectsHint && (
+                    <div className="text-[11.5px] text-fg-2">{ap.sideEffectsHint}</div>
+                  )}
+                  {ap.argumentsSummary && (
+                    <pre className="thin-scroll max-h-48 overflow-auto whitespace-pre-wrap rounded border border-line bg-raised px-2.5 py-1.5 font-mono text-[11px] text-fg">
+                      {ap.argumentsSummary}
+                    </pre>
+                  )}
                   <div className="flex flex-wrap items-center gap-2">
-                    <StatusIndicator tone="amber" label="待审批" compact />
-                    <span className="font-mono font-semibold text-fg">{ap.capabilityName}</span>
-                    <span className="text-[11.5px] text-fg-3">
-                      {ap.source}
-                      {ap.agentId ? ` · ${ap.agentId}` : ""}
-                      {ap.siteDomain ? ` · ${ap.siteDomain}` : ""}
-                    </span>
+                    {isWorkspaceGrant ? (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          onClick={() => void s.decideCapabilityApproval(ap.approvalId, "allow_persist")}
+                        >
+                          允许并加入白名单
+                        </Button>
+                        <Button
+                          size="xs"
+                          onClick={() => void s.decideCapabilityApproval(ap.approvalId, "allow_session")}
+                        >
+                          本对话允许
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => void s.decideCapabilityApproval(ap.approvalId, "allow_once")}
+                        >
+                          仅本次允许
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="text-err"
+                          onClick={() => void s.decideCapabilityApproval(ap.approvalId, "deny_once")}
+                        >
+                          拒绝
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          onClick={() => void s.decideCapabilityApproval(ap.approvalId, "allow_once")}
+                        >
+                          允许本次
+                        </Button>
+                        <Button
+                          size="xs"
+                          onClick={() => void s.decideCapabilityApproval(ap.approvalId, "allow_session")}
+                        >
+                          本对话允许
+                        </Button>
+                        <Button
+                          size="xs"
+                          onClick={() => void s.decideCapabilityApproval(ap.approvalId, "allow_persist")}
+                        >
+                          始终允许
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="text-err"
+                          onClick={() => void s.decideCapabilityApproval(ap.approvalId, "deny_once")}
+                        >
+                          拒绝
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="text-err"
+                          onClick={() => void s.decideCapabilityApproval(ap.approvalId, "deny_persist")}
+                        >
+                          始终拒绝
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => void s.cancelCapabilityApproval(ap.approvalId)}
+                        >
+                          取消
+                        </Button>
+                      </>
+                    )}
                   </div>
                 </div>
-                {ap.sideEffectsHint && (
-                  <div className="text-[11.5px] text-fg-2">{ap.sideEffectsHint}</div>
-                )}
-                {ap.argumentsSummary && (
-                  <pre className="thin-scroll max-h-48 overflow-auto whitespace-pre-wrap rounded border border-line bg-raised px-2.5 py-1.5 font-mono text-[11px] text-fg">
-                    {ap.argumentsSummary}
-                  </pre>
-                )}
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    size="xs"
-                    variant="primary"
-                    onClick={() => void s.decideCapabilityApproval(ap.approvalId, "allow_once")}
-                  >
-                    允许本次
-                  </Button>
-                  <Button
-                    size="xs"
-                    onClick={() => void s.decideCapabilityApproval(ap.approvalId, "allow_persist")}
-                  >
-                    总是允许
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    className="text-err"
-                    onClick={() => void s.decideCapabilityApproval(ap.approvalId, "deny_once")}
-                  >
-                    拒绝
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    className="text-err"
-                    onClick={() => void s.decideCapabilityApproval(ap.approvalId, "deny_persist")}
-                  >
-                    始终拒绝
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    onClick={() => void s.cancelCapabilityApproval(ap.approvalId)}
-                  >
-                    取消
-                  </Button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </SectionCard>
       )}

@@ -37,6 +37,41 @@ describe("extension protocol helpers", () => {
       label: "Gemini",
       siteDomain: "gemini.google.com",
     });
+    expect(detectSiteFromUrl("https://claude.ai/new")).toEqual({
+      siteId: "claude",
+      label: "Claude",
+      siteDomain: "claude.ai",
+    });
+    expect(detectSiteFromUrl("https://www.doubao.com/chat")).toEqual({
+      siteId: "doubao",
+      label: "豆包",
+      siteDomain: "www.doubao.com",
+    });
+    expect(detectSiteFromUrl("https://kimi.moonshot.cn/")).toEqual({
+      siteId: "kimi",
+      label: "Kimi",
+      siteDomain: "kimi.moonshot.cn",
+    });
+    expect(detectSiteFromUrl("https://chat.qwen.ai/")).toEqual({
+      siteId: "qwen",
+      label: "通义千问",
+      siteDomain: "chat.qwen.ai",
+    });
+    expect(detectSiteFromUrl("https://yuanbao.tencent.com/")).toEqual({
+      siteId: "yuanbao",
+      label: "腾讯元宝",
+      siteDomain: "yuanbao.tencent.com",
+    });
+    expect(detectSiteFromUrl("https://www.perplexity.ai/")).toEqual({
+      siteId: "perplexity",
+      label: "Perplexity",
+      siteDomain: "www.perplexity.ai",
+    });
+    expect(detectSiteFromUrl("https://grok.com/")).toEqual({
+      siteId: "grok",
+      label: "Grok",
+      siteDomain: "grok.com",
+    });
     expect(detectSiteFromUrl("https://example.com")).toBeNull();
     expect(detectSiteFromUrl("not-a-url")).toBeNull();
   });
