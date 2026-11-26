@@ -120,9 +120,20 @@
           <section id="panel-calls" class="panel">
             <div class="toolbar">
               <button id="btn-rescan" class="btn btn-xs">扫描当前回复</button>
-              <label class="inline-toggle" title="仅自动执行无需审批的工具；需审批的操作仍会弹出确认卡片">
-                <input id="chk-auto-run" type="checkbox" />
-                <span>自动执行已放行工具</span>
+              <span class="muted small-note">自动化流程开关</span>
+            </div>
+            <div class="prefs-bar">
+              <label class="inline-toggle">
+                <input id="chk-auto-inject" type="checkbox" checked />
+                <span>首轮自动注入</span>
+              </label>
+              <label class="inline-toggle">
+                <input id="chk-auto-exec" type="checkbox" checked />
+                <span>自动执行调用</span>
+              </label>
+              <label class="inline-toggle">
+                <input id="chk-auto-send" type="checkbox" checked />
+                <span>自动发送结果</span>
               </label>
             </div>
 

@@ -1,9 +1,56 @@
+import { normalizeExtensionPrefs } from "./protocol.js";
+
 export const DEFAULT_CONFIG = {
   controlPort: 18082,
   token: "",
 };
 
 const STORAGE_KEY = "qioqio_extension_config_v1";
+export const PREFS_KEY = "qioqio_extension_prefs_v1";
+export const SELECTION_KEY = "qioqio_extension_selected_v1";
+
+export async function loadPrefs() {
+  if (!globalThis.chrome?.storage?.local) {
+    return normalizeExtensionPrefs();
+  }
+  const stored = await chrome.storage.local.get(PREFS_KEY);
+  return normalizeExtensionPrefs(stored?.[PREFS_KEY]);
+}
+
+export async function savePrefs(partial) {
+  const current = await loadPrefs();
+  const next = normalizeExtensionPrefs({ ...current, ...(partial || {}) });
+  if (globalThis.chrome?.storage?.local) {
+    await chrome.storage.local.set({ [PREFS_KEY]: next });
+  }
+  return next;
+}
+
+export async function loadSelection() {
+  if (!globalThis.chrome?.storage?.local) {
+    return { tools: [], skills: [], initialized: false };
+  }
+  const raw = await chrome.storage.local.get(SELECTION_KEY);
+  const saved = raw?.[SELECTION_KEY];
+  if (!saved || typeof saved !== "object") {
+    return { tools: [], skills: [], initialized: false };
+  }
+  return {
+    tools: Array.isArray(saved.tools) ? saved.tools : [],
+    skills: Array.isArray(saved.skills) ? saved.skills : [],
+    initialized: true,
+  };
+}
+
+export async function saveSelectionData({ tools, skills }) {
+  if (!globalThis.chrome?.storage?.local) return;
+  await chrome.storage.local.set({
+    [SELECTION_KEY]: {
+      tools: Array.isArray(tools) ? tools : [],
+      skills: Array.isArray(skills) ? skills : [],
+    },
+  });
+}
 
 /**
  * Load saved daemon connection settings from `chrome.storage.local`.

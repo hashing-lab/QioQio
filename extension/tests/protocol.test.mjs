@@ -3,8 +3,12 @@ import {
   buildCapabilityPreamble,
   detectSiteFromUrl,
   formatToolResultBlock,
+  formatToolResultsBatch,
+  hasCompletedToolCalls,
   normalizeExtensionLoginUri,
+  normalizeExtensionPrefs,
   parseToolCallsFromText,
+  selectDefaultToolIds,
   TOOL_CALL_END,
   TOOL_CALL_START,
   TOOL_RESULT_END,
@@ -114,5 +118,47 @@ describe("extension protocol helpers", () => {
     expect(normalizeExtensionLoginUri("https://evil.com/login?pairId=pair-abc123")).toBeNull();
     expect(normalizeExtensionLoginUri("qioqio://extension/login?pairId=bad/id")).toBeNull();
     expect(normalizeExtensionLoginUri("qioqio://extension/login")).toBeNull();
+  });
+
+  test("hasCompletedToolCalls waits until every call block is closed and valid", () => {
+    const partial = `${TOOL_CALL_START}\n{"id":"c1","name":"qioqio.fs.list_dir","arguments":{}}`;
+    expect(hasCompletedToolCalls(partial)).toBe(false);
+
+    const complete = `${partial}\n${TOOL_CALL_END}`;
+    expect(hasCompletedToolCalls(complete)).toBe(true);
+
+    const oneClosedOneOpen = `${complete}\n${TOOL_CALL_START}\n{"id":"c2","name":"qioqio.git.status"`;
+    expect(hasCompletedToolCalls(oneClosedOneOpen)).toBe(false);
+  });
+
+  test("formats batched tool results and normalizes extension preferences and default tools", () => {
+    const batched = formatToolResultsBatch([
+      {
+        call: { id: "c1", name: "qioqio.fs.list_dir" },
+        result: { ok: true, toolName: "qioqio.fs.list_dir", output: { entries: [] } },
+      },
+      {
+        call: { id: "c2", name: "qioqio.git.status" },
+        result: { ok: true, toolName: "qioqio.git.status", output: { clean: true } },
+      },
+    ]);
+    expect(batched).toContain(TOOL_RESULT_START);
+    expect(batched).toContain("qioqio.fs.list_dir");
+    expect(batched).toContain("qioqio.git.status");
+    expect(batched).toContain("these real tool results");
+
+    expect(normalizeExtensionPrefs({ autoSendResults: false })).toEqual({
+      autoInjectOnFirstTurn: true,
+      autoExecuteCalls: true,
+      autoSendResults: false,
+    });
+
+    const ids = selectDefaultToolIds([
+      { id: "t-other", name: "qioqio.runtime.status" },
+      { id: "t-fs", name: "qioqio.fs.read_file" },
+      { id: "t-git", name: "qioqio.git.status" },
+    ]);
+    expect(ids[0]).toBe("t-fs");
+    expect(ids).toContain("t-git");
   });
 });

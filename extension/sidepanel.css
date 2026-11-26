@@ -385,7 +385,6 @@ body {
 }
 
 .inline-toggle {
-  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -393,6 +392,13 @@ body {
   color: var(--fg-2);
   cursor: pointer;
   user-select: none;
+}
+
+.prefs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 0 12px 8px;
 }
 
 .sticky-footer {

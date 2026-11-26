@@ -7,8 +7,12 @@ import {
   listApprovals,
   listExecutions,
   loadConfig,
+  loadPrefs,
+  loadSelection,
   pollExtensionPair,
   saveConfig,
+  savePrefs,
+  saveSelectionData,
   startExtensionPair,
 } from "./lib/api.js";
 import {
@@ -16,14 +20,15 @@ import {
   detectSiteFromUrl,
   formatToolResultBlock,
   normalizeExtensionLoginUri,
+  normalizeExtensionPrefs,
   parseToolCallsFromText,
+  selectDefaultSkillIds,
+  selectDefaultToolIds,
 } from "./lib/protocol.js";
-
-const SELECTION_KEY = "qioqio_extension_selected_v1";
-const AUTO_RUN_KEY = "qioqio_extension_auto_run_v1";
 
 const state = {
   config: { controlPort: 18082, token: "" },
+  prefs: normalizeExtensionPrefs(),
   activeTabId: null,
   activeSite: null,
   snapshot: null,
@@ -33,7 +38,6 @@ const state = {
   detectedCalls: [],
   callResults: new Map(),
   autoExecutedKeys: new Set(),
-  autoRunAllowed: false,
   pendingApprovals: [],
   history: [],
   activeTab: "capabilities",
@@ -233,64 +237,40 @@ function callableSkills() {
   );
 }
 
+function applyPrefsToInputs(prefs) {
+  state.prefs = normalizeExtensionPrefs(prefs);
+  const inj = el("chk-auto-inject");
+  const exec = el("chk-auto-exec");
+  const send = el("chk-auto-send");
+  if (inj) inj.checked = state.prefs.autoInjectOnFirstTurn;
+  if (exec) exec.checked = state.prefs.autoExecuteCalls;
+  if (send) send.checked = state.prefs.autoSendResults;
+}
+
+function notifyBackgroundSync() {
+  chrome.runtime?.sendMessage({ type: "QIOQIO_SYNC_BROADCAST" }).catch(() => {});
+}
+
 async function saveSelection() {
-  if (!chrome.storage?.local) return;
-  await chrome.storage.local.set({
-    [SELECTION_KEY]: {
-      tools: Array.from(state.selectedToolIds),
-      skills: Array.from(state.selectedSkillIds),
-    },
+  await saveSelectionData({
+    tools: Array.from(state.selectedToolIds),
+    skills: Array.from(state.selectedSkillIds),
   });
+  notifyBackgroundSync();
 }
 
 async function restoreSelection() {
-  if (!chrome.storage?.local) return;
-  const raw = await chrome.storage.local.get([SELECTION_KEY, AUTO_RUN_KEY]);
-  const saved = raw?.[SELECTION_KEY];
-  if (saved) {
-    state.selectedToolIds = new Set(Array.isArray(saved.tools) ? saved.tools : []);
-    state.selectedSkillIds = new Set(Array.isArray(saved.skills) ? saved.skills : []);
+  const [selection, prefs] = await Promise.all([loadSelection(), loadPrefs()]);
+  if (selection.initialized) {
+    state.selectedToolIds = new Set(selection.tools);
+    state.selectedSkillIds = new Set(selection.skills);
   }
-  state.autoRunAllowed = Boolean(raw?.[AUTO_RUN_KEY]);
-  const chk = el("chk-auto-run");
-  if (chk) chk.checked = state.autoRunAllowed;
+  applyPrefsToInputs(prefs);
 }
 
-const COMMON_TOOL_ORDER = [
-  "qioqio.fs.list_dir",
-  "qioqio.fs.find_files",
-  "qioqio.fs.read_file",
-  "qioqio.fs.search",
-  "qioqio.fs.edit_file",
-  "qioqio.fs.write_file",
-  "qioqio.git.status",
-  "qioqio.git.diff",
-  "qioqio.git.log",
-  "qioqio.shell.exec",
-  "qioqio.skills.search",
-  "qioqio.skills.load",
-];
-
 function selectCommonDefaults() {
-  const tools = callableTools();
-  const nextTools = new Set();
-  for (const name of COMMON_TOOL_ORDER) {
-    const found = tools.find((t) => t.name === name);
-    if (found) nextTools.add(found.id);
-  }
-  for (const t of tools) {
-    if (nextTools.size >= 16) break;
-    if (t.name.startsWith("qioqio.tools.") || t.origin === "mcp") {
-      nextTools.add(t.id);
-    }
-  }
-  if (nextTools.size === 0) {
-    for (const t of tools.slice(0, 10)) {
-      nextTools.add(t.id);
-    }
-  }
-  state.selectedToolIds = nextTools;
-  state.selectedSkillIds = new Set(callableSkills().slice(0, 6).map((s) => s.id));
+  state.selectedToolIds = new Set(selectDefaultToolIds(callableTools()));
+  state.selectedSkillIds = new Set(selectDefaultSkillIds(callableSkills()));
 }
 
 function renderTopStatus(daemonOk, daemonText) {
@@ -548,18 +528,28 @@ function renderCalls() {
           ? resState.result.output
           : JSON.stringify(resState.result.output, null, 2));
 
+      const sendBtn = document.createElement("button");
+      sendBtn.className = "btn btn-xs btn-primary";
+      sendBtn.textContent = "填入并发送";
+      sendBtn.disabled = !state.activeSite;
+      sendBtn.addEventListener("click", () =>
+        void fillActiveTab(envelope, "结果已填入并发送", { autoSend: true }),
+      );
+
       const fillBtn = document.createElement("button");
       fillBtn.className = "btn btn-xs";
-      fillBtn.textContent = "填入结果";
+      fillBtn.textContent = "仅填入";
       fillBtn.disabled = !state.activeSite;
-      fillBtn.addEventListener("click", () => void fillActiveTab(envelope, "结果已填入输入框"));
+      fillBtn.addEventListener("click", () =>
+        void fillActiveTab(envelope, "结果已填入输入框", { autoSend: false }),
+      );
 
       const copyBtn = document.createElement("button");
       copyBtn.className = "btn btn-xs btn-ghost";
-      copyBtn.textContent = "复制结果";
+      copyBtn.textContent = "复制";
       copyBtn.addEventListener("click", () => void copyText(envelope, "结果已复制到剪贴板"));
 
-      actions.append(fillBtn, copyBtn);
+      actions.append(sendBtn, fillBtn, copyBtn);
       card.append(outPre);
     }
 
@@ -606,7 +596,7 @@ async function copyText(text, okMsg) {
   showBanner(okMsg, "ok");
 }
 
-async function fillActiveTab(text, okMsg) {
+async function fillActiveTab(text, okMsg, opts = {}) {
   if (!state.activeTabId) {
     showBanner("未定位到标签页，已自动复制到剪贴板", "info");
     await navigator.clipboard.writeText(text);
@@ -617,6 +607,7 @@ async function fillActiveTab(text, okMsg) {
       type: "QIOQIO_FILL_COMPOSER",
       text,
       append: true,
+      autoSend: Boolean(opts.autoSend),
     });
     if (res?.ok) {
       showBanner(okMsg, "ok");
@@ -635,7 +626,7 @@ function callDedupeKey(call) {
 }
 
 function maybeAutoExecuteCalls(calls) {
-  if (!state.autoRunAllowed || !state.config.token || !Array.isArray(calls)) return;
+  if (!state.prefs.autoExecuteCalls || !state.config.token || !Array.isArray(calls)) return;
   const tools = callableTools();
   for (const call of calls) {
     const key = callDedupeKey(call);
@@ -693,6 +684,7 @@ async function handleApprovalDecision(approvalId, decision) {
   try {
     await decideApproval(state.config, approvalId, decision);
     await refreshApprovals();
+    notifyBackgroundSync();
     showBanner("已提交审批决定", "ok");
   } catch (err) {
     showBanner(err.message, "err");
@@ -752,6 +744,9 @@ async function refreshAll() {
     setLoggedInMode(true);
     if (state.selectedToolIds.size === 0 && state.selectedSkillIds.size === 0) {
       selectCommonDefaults();
+      await saveSelection();
+    } else {
+      notifyBackgroundSync();
     }
     renderTopStatus(true, `已连接 · r${snap.capabilityRevision ?? 1}`);
     renderCapabilities();
@@ -833,6 +828,7 @@ function wireEvents() {
     stopPairing({ closeHelperTab: true });
     state.config = await clearToken();
     state.snapshot = null;
+    notifyBackgroundSync();
     el("settings-drawer").classList.add("hidden");
     setLoggedInMode(false);
     renderTopStatus(false, "未登录");
@@ -874,15 +870,21 @@ function wireEvents() {
     void copyText(computeCurrentPreamble(), "能力声明已复制到剪贴板");
   });
   el("btn-rescan").addEventListener("click", () => void scanActivePage());
-  el("chk-auto-run").addEventListener("change", (e) => {
-    state.autoRunAllowed = Boolean(e.target.checked);
-    if (chrome.storage?.local) {
-      void chrome.storage.local.set({ [AUTO_RUN_KEY]: state.autoRunAllowed });
-    }
-    if (state.autoRunAllowed) {
-      maybeAutoExecuteCalls(state.detectedCalls);
-    }
-  });
+  for (const [id, key] of [
+    ["chk-auto-inject", "autoInjectOnFirstTurn"],
+    ["chk-auto-exec", "autoExecuteCalls"],
+    ["chk-auto-send", "autoSendResults"],
+  ]) {
+    el(id)?.addEventListener("change", (e) => {
+      void savePrefs({ [key]: Boolean(e.target.checked) }).then((next) => {
+        applyPrefsToInputs(next);
+        notifyBackgroundSync();
+        if (key === "autoExecuteCalls" && next.autoExecuteCalls) {
+          maybeAutoExecuteCalls(state.detectedCalls);
+        }
+      });
+    });
+  }
   el("btn-refresh-history").addEventListener("click", () => void refreshHistory());
   el("btn-parse-manual").addEventListener("click", () => {
     const raw = el("manual-call-input").value || "";
@@ -907,13 +909,26 @@ function wireEvents() {
       );
       updateFooterSummary();
       void scanActivePage();
-    } else if (msg.type === "QIOQIO_PAGE_TOOL_CALLS" && msg.text) {
-      const parsed = parseToolCallsFromText(msg.text);
+    } else if (msg.type === "QIOQIO_PAGE_TOOL_CALLS") {
+      const parsed = Array.isArray(msg.calls) ? msg.calls : parseToolCallsFromText(msg.text || "");
       if (parsed.length > 0) {
         state.detectedCalls = parsed;
         renderCalls();
         maybeAutoExecuteCalls(parsed);
       }
+    } else if (msg.type === "QIOQIO_APPROVALS_UPDATED" && Array.isArray(msg.pending)) {
+      state.pendingApprovals = msg.pending;
+      renderCalls();
+    } else if (msg.type === "QIOQIO_EXECUTION_COMPLETED" && Array.isArray(msg.results)) {
+      for (const item of msg.results) {
+        if (item?.call) {
+          state.callResults.set(callDedupeKey(item.call), { running: false, result: item.result });
+        }
+      }
+      renderCalls();
+      void refreshHistory();
+    } else if (msg.type === "QIOQIO_PREFS_UPDATED" && msg.prefs) {
+      applyPrefsToInputs(msg.prefs);
     }
   });
 }

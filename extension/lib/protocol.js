@@ -4,6 +4,74 @@ export const TOOL_RESULT_START = "<<<QIOQIO_TOOL_RESULT>>>";
 export const TOOL_RESULT_END = "<<<END_QIOQIO_TOOL_RESULT>>>";
 export const PROTOCOL_VERSION = "qioqio.tool.v1";
 export const EXTENSION_LOGIN_URI_PREFIX = "qioqio://extension/login?pairId=";
+export const CAPABILITY_PREAMBLE_MARKER = "[QioQio Dynamic Capabilities";
+
+export const DEFAULT_EXTENSION_PREFS = Object.freeze({
+  autoInjectOnFirstTurn: true,
+  autoExecuteCalls: true,
+  autoSendResults: true,
+});
+
+export function normalizeExtensionPrefs(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  return {
+    autoInjectOnFirstTurn:
+      typeof src.autoInjectOnFirstTurn === "boolean"
+        ? src.autoInjectOnFirstTurn
+        : DEFAULT_EXTENSION_PREFS.autoInjectOnFirstTurn,
+    autoExecuteCalls:
+      typeof src.autoExecuteCalls === "boolean"
+        ? src.autoExecuteCalls
+        : DEFAULT_EXTENSION_PREFS.autoExecuteCalls,
+    autoSendResults:
+      typeof src.autoSendResults === "boolean"
+        ? src.autoSendResults
+        : DEFAULT_EXTENSION_PREFS.autoSendResults,
+  };
+}
+
+export const COMMON_TOOL_ORDER = [
+  "qioqio.fs.list_dir",
+  "qioqio.fs.find_files",
+  "qioqio.fs.read_file",
+  "qioqio.fs.search",
+  "qioqio.fs.edit_file",
+  "qioqio.fs.write_file",
+  "qioqio.git.status",
+  "qioqio.git.diff",
+  "qioqio.git.log",
+  "qioqio.shell.exec",
+  "qioqio.skills.search",
+  "qioqio.skills.load",
+];
+
+export function selectDefaultToolIds(tools) {
+  const list = Array.isArray(tools) ? tools : [];
+  const next = new Set();
+  for (const name of COMMON_TOOL_ORDER) {
+    const found = list.find((t) => t.name === name);
+    if (found?.id) next.add(found.id);
+  }
+  for (const t of list) {
+    if (next.size >= 16) break;
+    if (t?.id && (t.name?.startsWith("qioqio.tools.") || t.origin === "mcp")) {
+      next.add(t.id);
+    }
+  }
+  if (next.size === 0) {
+    for (const t of list.slice(0, 10)) {
+      if (t?.id) next.add(t.id);
+    }
+  }
+  return Array.from(next);
+}
+
+export function selectDefaultSkillIds(skills) {
+  return (Array.isArray(skills) ? skills : [])
+    .slice(0, 6)
+    .map((s) => s?.id)
+    .filter(Boolean);
+}
 
 /**
  * Validate and normalize a private `qioqio://` login URI returned by daemon pairing.
@@ -195,11 +263,42 @@ function neutralizeSentinels(str) {
 }
 
 /**
+ * Return true iff `text` contains at least one valid parsed tool call AND every opening
+ * `<<<QIOQIO_TOOL_CALL>>>` has a matching closing `<<<END_QIOQIO_TOOL_CALL>>>`.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function hasCompletedToolCalls(text) {
+  if (!text || typeof text !== "string" || !text.includes(TOOL_CALL_START)) {
+    return false;
+  }
+  let cursor = 0;
+  let blockCount = 0;
+  while (cursor < text.length) {
+    const startIdx = text.indexOf(TOOL_CALL_START, cursor);
+    if (startIdx === -1) break;
+    const bodyStart = startIdx + TOOL_CALL_START.length;
+    const endIdx = text.indexOf(TOOL_CALL_END, bodyStart);
+    if (endIdx === -1) {
+      return false;
+    }
+    blockCount += 1;
+    cursor = endIdx + TOOL_CALL_END.length;
+  }
+  if (blockCount === 0) return false;
+  return parseToolCallsFromText(text).length > 0;
+}
+
+/**
  * Format a daemon tool execution result into a `<<<QIOQIO_TOOL_RESULT>>>` envelope.
  * @param {{ id: string, name: string }} call
  * @param {{ ok: boolean, toolName?: string, output?: unknown, error?: string | null, truncated?: boolean }} result
  */
 export function formatToolResultBlock(call, result) {
+  return `${formatToolResultEnvelope(call, result)}\nContinue your response to the user using this real tool result.`;
+}
+
+function formatToolResultEnvelope(call, result) {
   const payload = {
     protocol: PROTOCOL_VERSION,
     type: "tool_result",
@@ -211,10 +310,19 @@ export function formatToolResultBlock(call, result) {
     truncated: Boolean(result?.truncated),
   };
   const safeJson = neutralizeSentinels(JSON.stringify(payload));
-  return [
-    TOOL_RESULT_START,
-    safeJson,
-    TOOL_RESULT_END,
-    "Continue your response to the user using this real tool result.",
-  ].join("\n");
+  return [TOOL_RESULT_START, safeJson, TOOL_RESULT_END].join("\n");
+}
+
+/**
+ * Format one or more tool execution `{ call, result }` entries as a single follow-up message.
+ * @param {Array<{ call: { id: string, name: string }, result: object }>} entries
+ */
+export function formatToolResultsBatch(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (list.length === 0) return "";
+  if (list.length === 1) {
+    return formatToolResultBlock(list[0].call, list[0].result);
+  }
+  const blocks = list.map((item) => formatToolResultEnvelope(item.call, item.result));
+  return `${blocks.join("\n\n")}\nContinue your response to the user using these real tool results.`;
 }
