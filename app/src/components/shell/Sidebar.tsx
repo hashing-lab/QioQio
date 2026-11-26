@@ -19,6 +19,11 @@ import { cn } from "@/lib/cn";
 import { Dot } from "@/components/ui/controls";
 import { DropdownMenu } from "@/components/ui/menu";
 
+/** Returns the shared fixed width class for both `<Sidebar />` and its docked wrapper. */
+export function sidebarWidthClass(showTrafficLightInset: boolean): string {
+  return showTrafficLightInset ? "w-[188px]" : "w-[180px]";
+}
+
 function SidebarToggleIcon({ collapsed }: { collapsed: boolean }) {
   return (
     <svg viewBox="0 0 18 18" fill="none" aria-hidden="true" className="size-[15px] shrink-0">
@@ -238,7 +243,7 @@ export function Sidebar({
       aria-label="主导航"
       className={cn(
         "flex h-full shrink-0 flex-col border-r border-line bg-side select-none",
-        showTrafficLightInset ? "w-[188px]" : "w-[180px]",
+        sidebarWidthClass(showTrafficLightInset),
       )}
     >
       <div

@@ -4,7 +4,7 @@ import { connectRuntime, refreshAll } from "@/store/serverSync";
 import { TooltipProvider } from "@/components/ui/controls";
 import { windowRef } from "@/components/ui/window-ref";
 import { ClosedView } from "@/components/shell/ClosedView";
-import { Sidebar, SidebarToggleButton, NAV } from "@/components/shell/Sidebar";
+import { Sidebar, SidebarToggleButton, NAV, sidebarWidthClass } from "@/components/shell/Sidebar";
 import { AppErrorBoundary } from "@/components/shell/AppErrorBoundary";
 import { Toolbar } from "@/components/shell/Toolbar";
 import { IncidentBanner } from "@/components/shell/IncidentBanner";
@@ -326,9 +326,7 @@ function AppWindow() {
               className={cn(
                 "h-full shrink-0 overflow-hidden transition-[width,opacity] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]",
                 dockedSidebarOpen
-                  ? chrome.showTrafficLightInset
-                    ? "w-[224px] opacity-100"
-                    : "w-[212px] opacity-100"
+                  ? `${sidebarWidthClass(chrome.showTrafficLightInset)} opacity-100`
                   : "pointer-events-none w-0 opacity-0",
               )}
             >
