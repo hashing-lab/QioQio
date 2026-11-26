@@ -36,6 +36,8 @@
     selectedToolsCount: 0,
     selectedSkillsCount: 0,
     preamble: "",
+    activeWorkspace: "",
+    workspaceRoots: [],
     pendingApprovals: [],
   };
 
@@ -47,6 +49,8 @@
     steps: [],
     pendingApprovals: [],
     pendingManualTurn: null, // { turnKey, calls, siteDomain }
+    pendingWorkspaceTurn: null, // { turnKey, calls, siteId, siteDomain, failedTool }
+    pickingWorkspace: false,
     pendingDeliveryText: "",
     pendingComposerSend: false,
     promptHighlight: false,
@@ -150,6 +154,8 @@
     hudState.pendingComposerSend = false;
     hudState.promptHighlight = false;
     hudState.pendingManualTurn = null;
+    hudState.pendingWorkspaceTurn = null;
+    hudState.pickingWorkspace = false;
     hudState.pendingDeliveryText = "";
     hudState.steps = [];
     hudState.message = "";
@@ -840,6 +846,8 @@
     clickSiteStopButton();
     hudState.pendingDeliveryText = "";
     hudState.pendingManualTurn = null;
+    hudState.pendingWorkspaceTurn = null;
+    hudState.pickingWorkspace = false;
     hudState.status = "idle";
     hudState.runningTool = "";
     hudState.message = "已停止当前 Agent";
@@ -913,6 +921,132 @@
           ? "输入框已有草稿，点击下方按钮发送结果"
           : "工具执行完成，请确认发送结果";
     renderHud();
+  }
+
+  function shortDirName(dir) {
+    const clean = String(dir || "").trim().replace(/\/+$/, "");
+    if (!clean) return "按需询问";
+    const parts = clean.split("/").filter(Boolean);
+    return parts[parts.length - 1] || clean;
+  }
+
+  async function selectWorkspaceForTab(dir, { retryPendingTurn = false } = {}) {
+    if (!dir) return;
+    const pendingTurn = retryPendingTurn ? hudState.pendingWorkspaceTurn : null;
+    hudState.pickingWorkspace = true;
+    renderHud();
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "QIOQIO_SET_WORKSPACE",
+        siteDomain: currentSite().siteDomain,
+        path: dir,
+        persist: false,
+      });
+      if (res?.ok) {
+        pageContext.activeWorkspace = res.path || dir;
+        if (Array.isArray(res.workspaceRoots)) {
+          pageContext.workspaceRoots = res.workspaceRoots;
+        }
+        if (pendingTurn) {
+          hudState.pendingWorkspaceTurn = null;
+          hudState.status = "running";
+          hudState.message = "";
+          renderHud();
+          await chrome.runtime.sendMessage({
+            type: "QIOQIO_EXECUTE_TURN_CALLS",
+            turnKey: pendingTurn.turnKey,
+            calls: pendingTurn.calls,
+            siteId: pendingTurn.siteId,
+            siteDomain: pendingTurn.siteDomain,
+            manual: true,
+          });
+          return;
+        }
+        hudState.message = `已切换工作目录：${shortDirName(pageContext.activeWorkspace)}`;
+      } else {
+        hudState.status = "error";
+        hudState.message = res?.error || "设置工作目录失败";
+      }
+    } catch (err) {
+      hudState.status = "error";
+      hudState.message = err?.message || "设置工作目录失败";
+    } finally {
+      hudState.pickingWorkspace = false;
+      renderHud();
+    }
+  }
+
+  async function pickWorkspaceForTab({ retryPendingTurn = false } = {}) {
+    if (hudState.pickingWorkspace) return;
+    const pendingTurn = retryPendingTurn ? hudState.pendingWorkspaceTurn : null;
+    hudState.pickingWorkspace = true;
+    renderHud();
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "QIOQIO_PICK_WORKSPACE",
+        siteDomain: currentSite().siteDomain,
+        prompt: "选择本对话的工作目录",
+      });
+      if (res?.ok && res.path) {
+        pageContext.activeWorkspace = res.path;
+        if (Array.isArray(res.workspaceRoots)) {
+          pageContext.workspaceRoots = res.workspaceRoots;
+        }
+        if (pendingTurn) {
+          hudState.pendingWorkspaceTurn = null;
+          hudState.status = "running";
+          hudState.message = "";
+          renderHud();
+          await chrome.runtime.sendMessage({
+            type: "QIOQIO_EXECUTE_TURN_CALLS",
+            turnKey: pendingTurn.turnKey,
+            calls: pendingTurn.calls,
+            siteId: pendingTurn.siteId,
+            siteDomain: pendingTurn.siteDomain,
+            manual: true,
+          });
+          return;
+        }
+        hudState.message = `已选定工作目录：${shortDirName(res.path)}`;
+      } else if (res && !res.cancelled && !res.ok) {
+        hudState.status = "error";
+        hudState.message = res.error || "选择工作目录失败";
+      }
+    } catch (err) {
+      hudState.status = "error";
+      hudState.message = err?.message || "选择工作目录失败";
+    } finally {
+      hudState.pickingWorkspace = false;
+      renderHud();
+    }
+  }
+
+  function buildWorkspaceBadgeRow({ retryPendingTurn = false, compact = false } = {}) {
+    const wrap = document.createElement("div");
+    wrap.className = "ws-bar";
+    const info = document.createElement("div");
+    info.className = "ws-info";
+    const lbl = document.createElement("span");
+    lbl.className = "hint";
+    lbl.textContent = compact ? "目录" : "工作目录";
+    const pathEl = document.createElement("span");
+    pathEl.className = "ws-path";
+    const active = pageContext.activeWorkspace || "";
+    pathEl.textContent = active ? shortDirName(active) : "未选择（按需询问）";
+    pathEl.title = active || "点击右侧选择本对话工作目录";
+    info.append(lbl, pathEl);
+
+    const pickBtn = document.createElement("button");
+    pickBtn.className = "btn";
+    pickBtn.textContent = hudState.pickingWorkspace
+      ? "选择中…"
+      : active
+        ? "切换…"
+        : "选择目录…";
+    pickBtn.disabled = hudState.pickingWorkspace;
+    pickBtn.addEventListener("click", () => void pickWorkspaceForTab({ retryPendingTurn }));
+    wrap.append(info, pickBtn);
+    return wrap;
   }
 
   // ---------- Shadow DOM HUD ----------
@@ -1063,6 +1197,17 @@
       .step-tag.ok { color:var(--ok); }
       .step-tag.err { color:var(--err); }
       .step-tag.run { color:var(--warn); }
+      .ws-bar {
+        display:flex; align-items:center; justify-content:space-between; gap:6px;
+        padding:4px 7px; border-radius:8px; background:var(--bg); border:1px solid var(--line);
+      }
+      .ws-info { display:flex; align-items:center; gap:5px; min-width:0; flex:1; }
+      .ws-path {
+        font-size:11px; font-weight:500; color:var(--fg);
+        overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+      }
+      .row-wrap { display:flex; flex-wrap:wrap; align-items:center; gap:5px; }
+      .btn-chip { padding:2px 7px; font-size:10.5px; border-radius:999px; }
       label.chk { display:flex; align-items:center; gap:6px; font-size:11.5px; cursor:pointer; }
     `;
     const container = document.createElement("div");
@@ -1113,6 +1258,7 @@
     const canStop =
       hudState.status === "running" ||
       approvals.length > 0 ||
+      Boolean(hudState.pendingWorkspaceTurn) ||
       Boolean(hudState.pendingManualTurn) ||
       Boolean(hudState.pendingDeliveryText) ||
       (decision === "enabled" && isSiteGenerating());
@@ -1122,6 +1268,7 @@
 
     const hasActionable =
       approvals.length > 0 ||
+      Boolean(hudState.pendingWorkspaceTurn) ||
       Boolean(hudState.pendingManualTurn) ||
       Boolean(hudState.pendingDeliveryText) ||
       hudState.status === "running" ||
@@ -1223,7 +1370,7 @@
         skipBtn.textContent = hudState.pendingComposerSend ? "暂不启用并发送" : "暂不启用";
         skipBtn.addEventListener("click", () => disableConversation());
         aRow.append(enableBtn, skipBtn);
-        actCard.append(at, ad, aRow);
+        actCard.append(at, ad, buildWorkspaceBadgeRow({ compact: true }), aRow);
         panel.appendChild(actCard);
       }
 
@@ -1342,6 +1489,76 @@
         panel.appendChild(card);
       }
 
+      if (hudState.pendingWorkspaceTurn) {
+        const turn = hudState.pendingWorkspaceTurn;
+        const card = document.createElement("div");
+        card.className = "card";
+        const ct = document.createElement("div");
+        ct.className = "card-title";
+        ct.textContent = "需要选择本对话的工作目录";
+        const hint = document.createElement("div");
+        hint.className = "hint";
+        hint.textContent = turn.failedTool
+          ? `工具 ${turn.failedTool} 未指定路径且尚未设置工作目录，请选择本对话默认访问的文件夹。`
+          : "当前未设置工作目录，请选择本对话默认访问的文件夹。";
+        card.append(ct, hint);
+
+        const quickRoots = (pageContext.workspaceRoots || []).slice(0, 3);
+        if (quickRoots.length > 0) {
+          const chips = document.createElement("div");
+          chips.className = "row-wrap";
+          for (const rootDir of quickRoots) {
+            const chip = document.createElement("button");
+            chip.className = "btn btn-chip";
+            chip.textContent = shortDirName(rootDir);
+            chip.title = rootDir;
+            chip.disabled = hudState.pickingWorkspace;
+            chip.addEventListener("click", () =>
+              void selectWorkspaceForTab(rootDir, { retryPendingTurn: true }),
+            );
+            chips.appendChild(chip);
+          }
+          card.appendChild(chips);
+        }
+
+        const wRow = document.createElement("div");
+        wRow.className = "row";
+        const pickBtn = document.createElement("button");
+        pickBtn.className = "btn btn-primary";
+        pickBtn.textContent = hudState.pickingWorkspace ? "正在选择…" : "选择文件夹并继续";
+        pickBtn.disabled = hudState.pickingWorkspace;
+        pickBtn.addEventListener("click", () =>
+          void pickWorkspaceForTab({ retryPendingTurn: true }),
+        );
+        const skipBtn = document.createElement("button");
+        skipBtn.className = "btn";
+        skipBtn.textContent = "暂不选择";
+        skipBtn.disabled = hudState.pickingWorkspace;
+        skipBtn.addEventListener("click", () => {
+          const pending = hudState.pendingWorkspaceTurn;
+          hudState.pendingWorkspaceTurn = null;
+          hudState.status = "running";
+          hudState.message = "";
+          renderHud();
+          if (pending) {
+            chrome.runtime
+              .sendMessage({
+                type: "QIOQIO_EXECUTE_TURN_CALLS",
+                turnKey: pending.turnKey,
+                calls: pending.calls,
+                siteId: pending.siteId,
+                siteDomain: pending.siteDomain,
+                manual: true,
+                allowWorkspaceError: true,
+              })
+              .catch(() => {});
+          }
+        });
+        wRow.append(pickBtn, skipBtn);
+        card.appendChild(wRow);
+        panel.appendChild(card);
+      }
+
       if (hudState.pendingManualTurn) {
         const turn = hudState.pendingManualTurn;
         const card = document.createElement("div");
@@ -1427,6 +1644,10 @@
             panel.appendChild(lbl);
           }
 
+          panel.appendChild(
+            buildWorkspaceBadgeRow({ retryPendingTurn: Boolean(hudState.pendingWorkspaceTurn) }),
+          );
+
           const quickRow = document.createElement("div");
           quickRow.className = "row";
           const injectNow = document.createElement("button");
@@ -1479,7 +1700,7 @@
       noBtn.textContent = hudState.pendingComposerSend ? "暂不启用并发送" : "暂不启用";
       noBtn.addEventListener("click", () => disableConversation());
       bRow.append(yesBtn, noBtn);
-      bubble.append(bt, bd, bRow);
+      bubble.append(bt, bd, buildWorkspaceBadgeRow({ compact: true }), bRow);
       container.appendChild(bubble);
     }
 
@@ -1642,6 +1863,8 @@
       clickSiteStopButton();
       hudState.pendingDeliveryText = "";
       hudState.pendingManualTurn = null;
+      hudState.pendingWorkspaceTurn = null;
+      hudState.pickingWorkspace = false;
       hudState.status = "idle";
       hudState.runningTool = "";
       hudState.message = "已停止当前 Agent";
@@ -1656,7 +1879,23 @@
       return false;
     }
 
+    if (message.type === "QIOQIO_HUD_NEED_WORKSPACE") {
+      hudState.pendingWorkspaceTurn = {
+        turnKey: message.turnKey,
+        calls: message.calls || [],
+        siteId: message.siteId || currentSite().siteId,
+        siteDomain: message.siteDomain || currentSite().siteDomain,
+        failedTool: message.failedTool || "",
+      };
+      hudState.status = "approval";
+      hudState.message = message.message || "需要选择本对话的工作目录";
+      hudState.expanded = true;
+      renderHud();
+      return false;
+    }
+
     if (message.type === "QIOQIO_HUD_PENDING_CALLS") {
+      hudState.pendingWorkspaceTurn = null;
       hudState.pendingManualTurn = {
         turnKey: message.turnKey,
         calls: message.calls || [],

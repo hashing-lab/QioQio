@@ -258,3 +258,25 @@ export function ensureWebAgentRegistered(cfg, site) {
     },
   });
 }
+
+export function pickWorkspaceDirectory(cfg, payload = {}) {
+  return apiRequest(cfg, "/api/capabilities/workspace/pick", {
+    method: "POST",
+    body: {
+      sessionId: payload.sessionId || undefined,
+      persist: payload.persist ?? true,
+      prompt: payload.prompt || undefined,
+    },
+  });
+}
+
+export function setSessionWorkspace(cfg, payload) {
+  return apiRequest(cfg, "/api/capabilities/sessions/workspace", {
+    method: "POST",
+    body: {
+      sessionId: payload.sessionId,
+      path: payload.path ?? null,
+      persist: payload.persist ?? false,
+    },
+  });
+}

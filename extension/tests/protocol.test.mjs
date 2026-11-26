@@ -79,6 +79,7 @@ describe("extension protocol helpers", () => {
   test("builds compact QioQio capability preamble", () => {
     const text = buildCapabilityPreamble({
       revision: 7,
+      defaultWorkspace: "/Volumes/data/git/qioqio",
       tools: [
         {
           name: "qioqio.skills.search",
@@ -98,6 +99,7 @@ describe("extension protocol helpers", () => {
       skills: [{ id: "pdf", name: "PDF Helper", effectivePolicy: "allow" }],
     });
     expect(text).toContain("[QioQio Dynamic Capabilities v1 (rev 7)]");
+    expect(text).toContain("Active Workspace Directory: /Volumes/data/git/qioqio");
     expect(text).toContain(TOOL_CALL_START);
     expect(text).toContain("- qioqio.skills.search (builtin) : Search skills");
     expect(text).toContain("- mcp.fs.write (mcp) [requires approval] : Write file");

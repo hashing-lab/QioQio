@@ -7064,6 +7064,54 @@ async fn stage12_capability_runtime_control_api_e2e() {
     let cancelled_json: serde_json::Value = serde_json::from_str(&cancelled_exec.body).unwrap();
     assert_eq!(cancelled_json["result"]["cancelled"], true);
 
+    // 5. Session workspace API sets per-session default directory cleanly
+    let session_ws_dir = running.home.join("session-ws");
+    std::fs::create_dir_all(&session_ws_dir).unwrap();
+    std::fs::write(session_ws_dir.join("marker.txt"), "ok").unwrap();
+    let set_ws = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/sessions/workspace",
+        tok,
+        Some(
+            &serde_json::json!({
+                "sessionId": "ext:chat.deepseek.com:99",
+                "path": session_ws_dir.to_string_lossy(),
+                "persist": true,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(set_ws.status, 200, "{}", set_ws.body);
+    let list_ws = http_request(
+        running.port(),
+        "POST",
+        "/api/capabilities/tools/execute",
+        tok,
+        Some(
+            &serde_json::json!({
+                "toolId": "qioqio.fs.list_dir",
+                "args": {},
+                "sessionId": "ext:chat.deepseek.com:99"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(list_ws.status, 200, "{}", list_ws.body);
+    let list_ws_json: serde_json::Value = serde_json::from_str(&list_ws.body).unwrap();
+    assert_eq!(list_ws_json["result"]["ok"], true, "{}", list_ws.body);
+    assert!(
+        list_ws_json["result"]["output"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == "marker.txt"),
+        "{}",
+        list_ws.body
+    );
+
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }

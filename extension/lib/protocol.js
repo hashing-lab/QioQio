@@ -242,6 +242,8 @@ export function buildCapabilityPreamble(opts = {}) {
   const tools = Array.isArray(opts.tools) ? opts.tools : [];
   const skills = Array.isArray(opts.skills) ? opts.skills : [];
   const revision = Number.isFinite(opts.revision) ? opts.revision : 1;
+  const defaultWorkspace =
+    typeof opts.defaultWorkspace === "string" ? opts.defaultWorkspace.trim() : "";
 
   const toolLines = tools.slice(0, 32).map((t) => {
     const origin = t.origin || t.source || "local";
@@ -257,19 +259,27 @@ export function buildCapabilityPreamble(opts = {}) {
     return `${s.name} [${s.id}${approvalHint}]`;
   });
 
-  return [
+  const lines = [
     `[QioQio Dynamic Capabilities v1 (rev ${revision})]`,
     "When you need real local runtime tools or on-demand Skills, emit ONLY this protocol block:",
     TOOL_CALL_START,
     `{"protocol":"${PROTOCOL_VERSION}","id":"call_1","name":"TOOL_NAME","arguments":{}}`,
     TOOL_CALL_END,
     `Wait for ${TOOL_RESULT_START} before answering the user. Never fabricate tool outputs.`,
+  ];
+  if (defaultWorkspace) {
+    lines.push(
+      `Active Workspace Directory: ${defaultWorkspace} (omitted or relative file/git/shell paths default here)`,
+    );
+  }
+  lines.push(
     `Callable Tools (${tools.length}):`,
     toolLines.length > 0 ? toolLines.join("\n") : "- (none selected)",
     `On-Demand Skills (${skills.length}): use \`qioqio.skills.search\` / \`qioqio.skills.load\` when relevant (${
       skillHints.length > 0 ? skillHints.join(", ") : "none"
     }).`,
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 function stripOptionalCodeFence(raw) {

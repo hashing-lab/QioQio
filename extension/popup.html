@@ -74,6 +74,13 @@
       </section>
 
       <div id="main-app" class="main-app">
+        <div id="workspace-bar" class="workspace-bar">
+          <div class="workspace-bar-info">
+            <span class="workspace-bar-label">当前目录</span>
+            <span id="workspace-label" class="workspace-bar-path" title="">未选择（按需询问）</span>
+          </div>
+          <button id="btn-pick-workspace" class="btn btn-sm" type="button">选择目录…</button>
+        </div>
         <nav class="tabs" role="tablist">
           <button class="tab active" data-tab="capabilities" role="tab" aria-selected="true">能力</button>
           <button class="tab" data-tab="calls" role="tab" aria-selected="false">

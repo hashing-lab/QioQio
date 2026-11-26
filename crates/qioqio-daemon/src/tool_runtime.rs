@@ -79,6 +79,7 @@ pub struct ToolContext {
     pub session_id: Option<String>,
     pub agent_id: Option<String>,
     pub site_domain: Option<String>,
+    pub default_workspace: Option<String>,
     pub extra_workspace_roots: Vec<String>,
     pub cancel_rx: watch::Receiver<bool>,
 }
@@ -242,6 +243,7 @@ pub struct ToolRuntime {
     admission: Mutex<AdmissionState>,
     session_tool_grants: Mutex<BTreeMap<String, BTreeSet<String>>>,
     session_workspace_grants: Mutex<BTreeMap<String, Vec<String>>>,
+    session_default_workspaces: Mutex<BTreeMap<String, String>>,
     recent: Mutex<VecDeque<ToolExecutionRecord>>,
     seq: AtomicU64,
     blocked_control_port: Arc<AtomicU16>,
@@ -264,6 +266,7 @@ impl ToolRuntime {
             admission: Mutex::new(AdmissionState::default()),
             session_tool_grants: Mutex::new(BTreeMap::new()),
             session_workspace_grants: Mutex::new(BTreeMap::new()),
+            session_default_workspaces: Mutex::new(BTreeMap::new()),
             recent: Mutex::new(VecDeque::new()),
             seq: AtomicU64::new(1),
             blocked_control_port: Arc::new(AtomicU16::new(18082)),
@@ -502,6 +505,30 @@ impl ToolRuntime {
             adm.bump_epoch(&tid);
         }
         count
+    }
+
+    pub fn set_session_workspace(&self, session_id: &str, dir: Option<&str>) {
+        let mut map = self
+            .session_default_workspaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match dir.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(path) => {
+                map.insert(session_id.to_string(), path.to_string());
+            }
+            None => {
+                map.remove(session_id);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn get_session_workspace(&self, session_id: &str) -> Option<String> {
+        self.session_default_workspaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned()
     }
 
     /// 策略变动后对全部活跃执行与等待审批做重新评估：任何不再被 `Allow` 放行的运行中调用立即触发取消！
@@ -802,20 +829,30 @@ impl ToolRuntime {
             return res;
         }
 
-        let mut extra_workspace_roots: Vec<String> = session_id
-            .and_then(|sid| {
-                self.session_workspace_grants
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(sid)
-                    .cloned()
-            })
-            .unwrap_or_default();
+        let session_default_workspace = session_id.and_then(|sid| self.get_session_workspace(sid));
+        let mut extra_workspace_roots: Vec<String> = Vec::new();
+        if let Some(ref ws) = session_default_workspace {
+            extra_workspace_roots.push(ws.clone());
+        }
+        if let Some(sid) = session_id {
+            let grants = self
+                .session_workspace_grants
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(sid)
+                .cloned()
+                .unwrap_or_default();
+            for g in grants {
+                if !extra_workspace_roots.contains(&g) {
+                    extra_workspace_roots.push(g);
+                }
+            }
+        }
 
-        let mut combined_roots = self.capabilities.workspace_roots();
-        for extra in &extra_workspace_roots {
-            if !combined_roots.contains(extra) {
-                combined_roots.push(extra.clone());
+        let mut combined_roots = extra_workspace_roots.clone();
+        for r in self.capabilities.workspace_roots() {
+            if !combined_roots.contains(&r) {
+                combined_roots.push(r);
             }
         }
 
@@ -1247,6 +1284,7 @@ impl ToolRuntime {
             session_id: session_id.map(str::to_string),
             agent_id: agent_id.map(str::to_string),
             site_domain: site_domain.map(str::to_string),
+            default_workspace: session_default_workspace,
             extra_workspace_roots,
             cancel_rx: cancel_rx.clone(),
         };
@@ -3131,6 +3169,29 @@ mod tests {
         assert!(cancelled >= 1);
         let r4 = h4.await.unwrap();
         assert!(r4.cancelled);
+
+        // 5) Session default workspace picks that folder cleanly when path is omitted (even with multiple roots)
+        let ws_a = tmp.join("ws-a");
+        let ws_b = tmp.join("ws-b");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        fs::write(ws_b.join("only-in-b.txt"), "hi").unwrap();
+        caps.add_workspace_root(&ws_a.to_string_lossy(), 6_000).unwrap();
+        caps.add_workspace_root(&ws_b.to_string_lossy(), 6_001).unwrap();
+        tool_rt.set_session_workspace("s-ws-b", Some(&ws_b.to_string_lossy()));
+        let list_b = tool_rt
+            .execute_tool("qioqio.fs.list_dir", json!({}), Some("s-ws-b"), None, None, None)
+            .await;
+        assert!(list_b.ok, "{list_b:?}");
+        assert!(
+            list_b.output["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["path"] == "only-in-b.txt"),
+            "{}",
+            list_b.output
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

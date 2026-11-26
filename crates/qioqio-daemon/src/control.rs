@@ -713,6 +713,12 @@ async fn route(
         (&Method::POST, ["capabilities", "sessions", "cancel"]) => {
             cancel_capability_session_handler(rt, body, cors)
         }
+        (&Method::POST, ["capabilities", "sessions", "workspace"]) => {
+            set_capability_session_workspace_handler(rt, body, cors)
+        }
+        (&Method::POST, ["capabilities", "workspace", "pick"]) => {
+            pick_capability_workspace_handler(rt, body, cors).await
+        }
         (&Method::GET, ["capabilities", "tools", "executions"]) => {
             list_capability_tool_executions_handler(rt, query, cors)
         }
@@ -7626,6 +7632,226 @@ fn cancel_capability_session_handler(
             "cancelled": cancelled,
             "snapshot": snapshot,
             "active": active,
+        }),
+        cors,
+    )
+}
+
+fn capability_update_error_response(
+    err: crate::capabilities::CapabilityUpdateError,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    match err {
+        crate::capabilities::CapabilityUpdateError::RevisionConflict { expected, current } => {
+            error_response(
+                StatusCode::CONFLICT,
+                &ApiError::new(codes::TRANSACTION_CONFLICT).with_detail(format!(
+                    "capabilities governance revision conflict: expected {expected}, current {current}"
+                )),
+                cors,
+            )
+        }
+        crate::capabilities::CapabilityUpdateError::Validation(detail) => bad_request(&detail, cors),
+        crate::capabilities::CapabilityUpdateError::Storage(detail) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        ),
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct PickWorkspacePayload {
+    session_id: Option<String>,
+    persist: Option<bool>,
+    prompt: Option<String>,
+}
+
+async fn pick_capability_workspace_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let payload: PickWorkspacePayload = match body {
+        Some(v) => match serde_json::from_value(v) {
+            Ok(p) => p,
+            Err(err) => return bad_request(&format!("invalid pick workspace payload: {err}"), cors),
+        },
+        None => PickWorkspacePayload::default(),
+    };
+    let prompt = payload.prompt;
+    let picked = match tokio::task::spawn_blocking(move || {
+        crate::local_tools::pick_workspace_directory_native(prompt.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => return bad_request(&err, cors),
+        Err(err) => return bad_request(&format!("workspace picker task failed: {err}"), cors),
+    };
+
+    let Some(raw_path) = picked else {
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "cancelled": true,
+                "path": Value::Null,
+                "workspaceRoots": rt.capabilities.workspace_roots(),
+            }),
+            cors,
+        );
+    };
+
+    let canon = match std::fs::canonicalize(&raw_path) {
+        Ok(p) if p.is_dir() => p.to_string_lossy().to_string(),
+        _ => raw_path,
+    };
+    if crate::local_tools::is_forbidden_grant_root(std::path::Path::new(&canon)) {
+        return bad_request("forbidden workspace root directory", cors);
+    }
+
+    if payload.persist.unwrap_or(true) {
+        if let Err(err) = rt
+            .capabilities
+            .add_workspace_root(&canon, crate::events::now_unix_ms())
+        {
+            return capability_update_error_response(err, cors);
+        }
+        let snap = rt.capabilities.snapshot();
+        rt.bus.publish(
+            "capabilities.updated",
+            qioqio_contract::RuntimeEventSource::Control,
+            qioqio_contract::RuntimeEventScope::System,
+            json!({
+                "action": "workspace_root_picked",
+                "path": canon,
+                "capabilityRevision": snap.capability_revision,
+            }),
+        );
+    }
+
+    if let Some(sid) = payload
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        rt.tool_runtime.set_session_workspace(sid, Some(&canon));
+    }
+
+    json_response(
+        StatusCode::OK,
+        json!({
+            "cancelled": false,
+            "path": canon,
+            "workspaceRoots": rt.capabilities.workspace_roots(),
+        }),
+        cors,
+    )
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetSessionWorkspacePayload {
+    session_id: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    persist: Option<bool>,
+}
+
+fn set_capability_session_workspace_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let payload: SetSessionWorkspacePayload = match serde_json::from_value(body) {
+        Ok(p) => p,
+        Err(err) => {
+            return bad_request(
+                &format!("invalid session workspace payload: {err}"),
+                cors,
+            );
+        }
+    };
+    let sid = payload.session_id.trim();
+    if sid.is_empty() {
+        return bad_request("sessionId cannot be empty", cors);
+    }
+
+    let Some(raw) = payload
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        rt.tool_runtime.set_session_workspace(sid, None);
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "sessionId": sid,
+                "path": Value::Null,
+                "workspaceRoots": rt.capabilities.workspace_roots(),
+            }),
+            cors,
+        );
+    };
+
+    let Ok(canon_path) = std::fs::canonicalize(raw) else {
+        return bad_request(&format!("directory '{raw}' does not exist"), cors);
+    };
+    if !canon_path.is_dir() {
+        return bad_request(&format!("path '{}' is not a directory", canon_path.display()), cors);
+    }
+    if crate::local_tools::is_forbidden_grant_root(&canon_path) {
+        return bad_request("forbidden workspace root directory", cors);
+    }
+    let clean = canon_path.to_string_lossy().to_string();
+
+    if payload.persist.unwrap_or(false) {
+        if let Err(err) = rt
+            .capabilities
+            .add_workspace_root(&clean, crate::events::now_unix_ms())
+        {
+            return capability_update_error_response(err, cors);
+        }
+        let snap = rt.capabilities.snapshot();
+        rt.bus.publish(
+            "capabilities.updated",
+            qioqio_contract::RuntimeEventSource::Control,
+            qioqio_contract::RuntimeEventScope::System,
+            json!({
+                "action": "session_workspace_persisted",
+                "path": clean,
+                "capabilityRevision": snap.capability_revision,
+            }),
+        );
+    } else {
+        let allowed = rt
+            .capabilities
+            .workspace_roots()
+            .into_iter()
+            .filter_map(|r| std::fs::canonicalize(r).ok())
+            .any(|r| canon_path.starts_with(r));
+        if !allowed {
+            return bad_request(
+                "directory is not in workspace roots; pass persist=true to authorize it",
+                cors,
+            );
+        }
+    }
+
+    rt.tool_runtime.set_session_workspace(sid, Some(&clean));
+    json_response(
+        StatusCode::OK,
+        json!({
+            "sessionId": sid,
+            "path": clean,
+            "workspaceRoots": rt.capabilities.workspace_roots(),
         }),
         cors,
     )

@@ -8,10 +8,12 @@ import {
   loadConfig,
   loadPrefs,
   loadSelection,
+  pickWorkspaceDirectory,
   pollExtensionPair,
   saveConfig,
   savePrefs,
   saveSelectionData,
+  setSessionWorkspace,
   startExtensionPair,
 } from "./lib/api.js";
 import {
@@ -29,6 +31,7 @@ let snapshotCache = { at: 0, token: "", port: 0, snapshot: null };
 const inFlightTurns = new Set();
 const activeTabRuns = new Map(); // tabId -> { sessionId, turnKey, aborted, runningTool, steps }
 const registeredSiteDomains = new Set();
+const tabWorkspaces = new Map(); // tabId -> string
 
 // Background pairing state survives popup auto-close when QioQio Desktop takes focus
 let activePairing = null; // { pairId, pollSecret, loginUri, expiresAt, helperTabId, timerId, status, error }
@@ -270,7 +273,7 @@ async function fetchSnapshotCached(cfg, forceRefresh = false) {
   return snap;
 }
 
-async function buildPageContext(forceRefresh = false, siteLabel = "") {
+async function buildPageContext(forceRefresh = false, siteLabel = "", tabId = null) {
   const [cfg, prefs, selection] = await Promise.all([loadConfig(), loadPrefs(), loadSelection()]);
   if (!cfg.token) {
     updateActionBadge(0, false);
@@ -282,6 +285,8 @@ async function buildPageContext(forceRefresh = false, siteLabel = "") {
       selectedSkillsCount: 0,
       preamble: "",
       pendingApprovals: [],
+      activeWorkspace: "",
+      workspaceRoots: [],
     };
   }
 
@@ -292,6 +297,12 @@ async function buildPageContext(forceRefresh = false, siteLabel = "") {
     ]);
     const callableTools = filterCallableTools(snap);
     const callableSkills = filterCallableSkills(snap);
+    const workspaceRoots = Array.isArray(snap?.governance?.policies?.global?.workspaceRoots)
+      ? snap.governance.policies.global.workspaceRoots
+      : [];
+    const savedTabWs = tabId ? tabWorkspaces.get(tabId) || "" : "";
+    const activeWorkspace =
+      savedTabWs || (workspaceRoots.length === 1 ? workspaceRoots[0] : "");
 
     let selectedToolIds = selection.tools;
     let selectedSkillIds = selection.skills;
@@ -313,6 +324,7 @@ async function buildPageContext(forceRefresh = false, siteLabel = "") {
             skills,
             revision: snap?.capabilityRevision ?? 1,
             siteName: siteLabel || undefined,
+            defaultWorkspace: activeWorkspace || undefined,
           })
         : "";
 
@@ -328,6 +340,8 @@ async function buildPageContext(forceRefresh = false, siteLabel = "") {
       selectedSkillsCount: skills.length,
       preamble,
       pendingApprovals,
+      activeWorkspace,
+      workspaceRoots,
     };
   } catch (err) {
     updateActionBadge(0, false);
@@ -340,6 +354,8 @@ async function buildPageContext(forceRefresh = false, siteLabel = "") {
       selectedSkillsCount: 0,
       preamble: "",
       pendingApprovals: [],
+      activeWorkspace: "",
+      workspaceRoots: [],
     };
   }
 }
@@ -376,7 +392,7 @@ async function ensureContentScriptOnTab(tabId) {
 async function ensureContentScriptAndPushContext(tabId, siteLabel = "") {
   const ready = await ensureContentScriptOnTab(tabId);
   if (!ready) return;
-  const ctx = await buildPageContext(false, siteLabel);
+  const ctx = await buildPageContext(false, siteLabel, tabId);
   await sendToTab(tabId, { type: "QIOQIO_CONTEXT_UPDATED", context: ctx });
 }
 
@@ -388,10 +404,10 @@ async function pushContextToSupportedTabs() {
     .filter((entry) => entry.tab?.id && entry.site);
   if (targets.length === 0) return;
 
-  const ctx = await buildPageContext(false);
   await Promise.all(
-    targets.map(async ({ tab }) => {
+    targets.map(async ({ tab, site }) => {
       await ensureContentScriptOnTab(tab.id);
+      const ctx = await buildPageContext(false, site.label, tab.id);
       await sendToTab(tab.id, { type: "QIOQIO_CONTEXT_UPDATED", context: ctx });
     }),
   );
@@ -550,6 +566,23 @@ async function executeTurnCalls(tabId, msg) {
           step.error = "已停止";
           break;
         }
+        if (
+          !resObj.ok &&
+          !msg?.allowWorkspaceError &&
+          typeof resObj.error === "string" &&
+          resObj.error.includes("workspace_required")
+        ) {
+          updateActionBadge(0, false);
+          await sendToTab(tabId, {
+            type: "QIOQIO_HUD_NEED_WORKSPACE",
+            turnKey,
+            calls,
+            siteId: msg?.siteId || "",
+            siteDomain: siteDomain || "",
+            failedTool: call.name,
+          });
+          return { ok: true, workspaceRequired: true };
+        }
         step.status = resObj.ok ? "ok" : "error";
         step.error = resObj.error || "";
         results.push({ call, result: resObj });
@@ -682,7 +715,80 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "QIOQIO_GET_PAGE_CONTEXT") {
-    void buildPageContext(Boolean(msg.force), msg.siteLabel || "").then(sendResponse);
+    const tabId = msg.tabId || sender?.tab?.id || null;
+    void buildPageContext(Boolean(msg.force), msg.siteLabel || "", tabId).then(sendResponse);
+    return true;
+  }
+
+  if (msg.type === "QIOQIO_PICK_WORKSPACE") {
+    const tabId = msg.tabId || sender?.tab?.id || null;
+    const siteDomain = msg.siteDomain || "web";
+    const sessionId = tabId ? `ext:${siteDomain}:${tabId}` : undefined;
+    void loadConfig()
+      .then(async (cfg) => {
+        const res = await pickWorkspaceDirectory(cfg, {
+          sessionId,
+          persist: true,
+          prompt: msg.prompt,
+        });
+        if (!res?.cancelled && res?.path && tabId) {
+          tabWorkspaces.set(tabId, res.path);
+          snapshotCache.at = 0;
+          await ensureContentScriptAndPushContext(tabId);
+          chrome.runtime
+            .sendMessage({
+              type: "QIOQIO_WORKSPACE_UPDATED",
+              tabId,
+              activeWorkspace: res.path,
+              workspaceRoots: res.workspaceRoots || [],
+            })
+            .catch(() => {});
+        }
+        sendResponse({
+          ok: true,
+          cancelled: Boolean(res?.cancelled),
+          path: res?.path || null,
+          workspaceRoots: res?.workspaceRoots || [],
+        });
+      })
+      .catch((err) => sendResponse({ ok: false, error: err?.message || "选择目录失败" }));
+    return true;
+  }
+
+  if (msg.type === "QIOQIO_SET_WORKSPACE") {
+    const tabId = msg.tabId || sender?.tab?.id || null;
+    const siteDomain = msg.siteDomain || "web";
+    const sessionId = tabId ? `ext:${siteDomain}:${tabId}` : "";
+    void loadConfig()
+      .then(async (cfg) => {
+        if (!sessionId) throw new Error("无法定位当前标签页会话");
+        const res = await setSessionWorkspace(cfg, {
+          sessionId,
+          path: msg.path || null,
+          persist: Boolean(msg.persist),
+        });
+        if (msg.path && res?.path) {
+          tabWorkspaces.set(tabId, res.path);
+        } else {
+          tabWorkspaces.delete(tabId);
+        }
+        snapshotCache.at = 0;
+        await ensureContentScriptAndPushContext(tabId);
+        chrome.runtime
+          .sendMessage({
+            type: "QIOQIO_WORKSPACE_UPDATED",
+            tabId,
+            activeWorkspace: res?.path || "",
+            workspaceRoots: res?.workspaceRoots || [],
+          })
+          .catch(() => {});
+        sendResponse({
+          ok: true,
+          path: res?.path || null,
+          workspaceRoots: res?.workspaceRoots || [],
+        });
+      })
+      .catch((err) => sendResponse({ ok: false, error: err?.message || "设置工作目录失败" }));
     return true;
   }
 

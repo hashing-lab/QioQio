@@ -28,6 +28,7 @@ const state = {
   prefs: normalizeExtensionPrefs(),
   activeTabId: null,
   activeSite: null,
+  activeWorkspace: "",
   snapshot: null,
   selectedToolIds: new Set(),
   selectedSkillIds: new Set(),
@@ -212,6 +213,47 @@ function renderTopStatus(daemonOk, daemonText) {
   const daemonPill = el("daemon-pill");
   daemonPill.textContent = daemonText;
   daemonPill.className = `pill ${daemonOk ? "pill-ok" : state.pairing ? "pill-warn" : "pill-err"}`;
+  renderWorkspaceBar();
+}
+
+function shortWorkspaceName(dir) {
+  const clean = String(dir || "").trim().replace(/\/+$/, "");
+  if (!clean) return "";
+  const parts = clean.split("/").filter(Boolean);
+  return parts[parts.length - 1] || clean;
+}
+
+function renderWorkspaceBar() {
+  const lbl = el("workspace-label");
+  const btn = el("btn-pick-workspace");
+  if (!lbl) return;
+  const dir = state.activeWorkspace || "";
+  if (dir) {
+    lbl.textContent = shortWorkspaceName(dir);
+    lbl.title = dir;
+    if (btn && !btn.disabled) btn.textContent = "切换目录…";
+  } else {
+    lbl.textContent = "未选择（按需询问）";
+    lbl.title = "未绑定工作目录，调用文件系统工具时按需选择";
+    if (btn && !btn.disabled) btn.textContent = "选择目录…";
+  }
+}
+
+async function refreshActiveWorkspace() {
+  if (!chrome.runtime?.sendMessage) return;
+  try {
+    const ctx = await chrome.runtime.sendMessage({
+      type: "QIOQIO_GET_PAGE_CONTEXT",
+      tabId: state.activeTabId,
+      siteLabel: state.activeSite?.label,
+    });
+    if (ctx && typeof ctx === "object") {
+      state.activeWorkspace = ctx.activeWorkspace || "";
+      renderWorkspaceBar();
+    }
+  } catch {
+    // Ignore transient context errors
+  }
 }
 
 function computeCurrentPreamble() {
@@ -222,6 +264,7 @@ function computeCurrentPreamble() {
     skills,
     revision: state.snapshot?.capabilityRevision ?? 1,
     siteName: state.activeSite?.label,
+    defaultWorkspace: state.activeWorkspace,
   });
 }
 
@@ -804,7 +847,12 @@ async function refreshAll() {
     }
     renderTopStatus(true, `已连接 · r${snap.capabilityRevision ?? 1}`);
     renderCapabilities();
-    await Promise.all([refreshApprovals(), refreshHistory(), scanActivePage()]);
+    await Promise.all([
+      refreshApprovals(),
+      refreshHistory(),
+      refreshActiveWorkspace(),
+      scanActivePage(),
+    ]);
   } catch (err) {
     if (err.code === "unauthorized" || err.code === "missing_token") {
       state.config = await clearToken();
@@ -828,7 +876,7 @@ async function syncActiveTab() {
     state.snapshot ? `已连接 · r${state.snapshot.capabilityRevision ?? 1}` : state.pairing ? "等待桌面端授权" : "未登录",
   );
   updateFooterSummary();
-  await scanActivePage();
+  await Promise.all([refreshActiveWorkspace(), scanActivePage()]);
 }
 
 function wireEvents() {
@@ -910,6 +958,33 @@ function wireEvents() {
 
   el("btn-stop-agent")?.addEventListener("click", () => void handleStopAgent());
   el("btn-stop-agent-inline")?.addEventListener("click", () => void handleStopAgent());
+  el("btn-pick-workspace")?.addEventListener("click", async () => {
+    const btn = el("btn-pick-workspace");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "选择中…";
+    }
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "QIOQIO_PICK_WORKSPACE",
+        tabId: state.activeTabId,
+        siteDomain: state.activeSite?.siteDomain,
+        prompt: "选择本对话的工作目录",
+      });
+      if (res?.ok && res.path) {
+        state.activeWorkspace = res.path;
+        renderWorkspaceBar();
+        showBanner(`已设置本对话工作目录：${res.path}`, "ok");
+      } else if (res && !res.cancelled && !res.ok) {
+        showBanner(res.error || "选择工作目录失败", "err");
+      }
+    } catch (err) {
+      showBanner(err?.message || "选择工作目录失败", "err");
+    } finally {
+      if (btn) btn.disabled = false;
+      renderWorkspaceBar();
+    }
+  });
   el("btn-refresh").addEventListener("click", () => void refreshAll());
   el("cap-search").addEventListener("input", (e) => {
     state.searchQuery = e.target.value || "";
@@ -971,7 +1046,18 @@ function wireEvents() {
         state.snapshot ? `已连接 · r${state.snapshot.capabilityRevision ?? 1}` : state.pairing ? "等待桌面端授权" : "未登录",
       );
       updateFooterSummary();
+      void refreshActiveWorkspace();
       void scanActivePage();
+    } else if (msg.type === "QIOQIO_CONTEXT_UPDATED" && msg.context) {
+      if (!msg.tabId || msg.tabId === state.activeTabId) {
+        state.activeWorkspace = msg.context.activeWorkspace || "";
+        renderWorkspaceBar();
+      }
+    } else if (msg.type === "QIOQIO_WORKSPACE_UPDATED") {
+      if (!msg.tabId || msg.tabId === state.activeTabId) {
+        state.activeWorkspace = msg.path || "";
+        renderWorkspaceBar();
+      }
     } else if (msg.type === "QIOQIO_PAGE_TOOL_CALLS") {
       const parsed = Array.isArray(msg.calls) ? msg.calls : parseToolCallsFromText(msg.text || "");
       if (parsed.length > 0) {

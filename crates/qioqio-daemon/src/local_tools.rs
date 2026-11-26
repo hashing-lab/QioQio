@@ -207,13 +207,70 @@ fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> (String, bool) {
 }
 
 pub(crate) fn effective_roots(capabilities: &CapabilityStore, ctx: &ToolContext) -> Vec<String> {
-    let mut roots = capabilities.workspace_roots();
+    let mut roots = Vec::new();
+    if let Some(ref default_ws) = ctx.default_workspace {
+        let trimmed = default_ws.trim();
+        if !trimmed.is_empty() {
+            roots.push(trimmed.to_string());
+        }
+    }
     for extra in &ctx.extra_workspace_roots {
         if !extra.is_empty() && !roots.contains(extra) {
             roots.push(extra.clone());
         }
     }
+    for root in capabilities.workspace_roots() {
+        if !root.is_empty() && !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
     roots
+}
+
+/// 唤起系统原生目录选择器并返回选中的目录路径（用户取消返回 `Ok(None)`）。
+///
+/// # Errors
+/// 无法启动或解析目录选择器返回时返回错误。
+pub(crate) fn pick_workspace_directory_native(prompt: Option<&str>) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let label = prompt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("选择当前对话允许 QioQio 访问的工作目录")
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let script = format!(
+            "try\nPOSIX path of (choose folder with prompt \"{label}\")\non error number -128\nreturn \"__QIO_CANCELLED__\"\nend try"
+        );
+        let output = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| format!("无法打开目录选择器：{e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "目录选择器调用失败".to_string()
+            } else {
+                stderr
+            });
+        }
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if text.is_empty() || text == "__QIO_CANCELLED__" {
+            return Ok(None);
+        }
+        let clean = text.trim_end_matches('/');
+        Ok(Some(if clean.is_empty() {
+            "/".to_string()
+        } else {
+            clean.to_string()
+        }))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = prompt;
+        Ok(None)
+    }
 }
 
 fn expand_tilde_path(raw: &str) -> PathBuf {
@@ -334,7 +391,7 @@ pub(crate) fn detect_missing_workspace_grant(
     let Some(raw) = requested else {
         if roots.is_empty() {
             return Err(
-                "尚未授权工作区目录，请提供要访问的本地绝对路径（如 /Users/... 或 /Volumes/...），授权后将自动加入白名单"
+                "workspace_required: 尚未选择当前对话的工作目录，请先点击「选择工作目录」授权文件夹"
                     .to_string(),
             );
         }
@@ -349,7 +406,7 @@ pub(crate) fn detect_missing_workspace_grant(
     if !expanded.is_absolute() {
         if roots.is_empty() {
             return Err(
-                "尚未授权工作区目录，请提供要访问的本地绝对路径（如 /Users/... 或 /Volumes/...），授权后将自动加入白名单"
+                "workspace_required: 尚未选择当前对话的工作目录，请先点击「选择工作目录」授权文件夹"
                     .to_string(),
             );
         }
@@ -712,15 +769,20 @@ struct FsListDirHandler {
 impl ToolHandler for FsListDirHandler {
     fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
         let roots = effective_roots(&self.capabilities, &ctx);
+        let default_ws = ctx.default_workspace.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || fs_list_dir_impl(&args, &roots))
+            tokio::task::spawn_blocking(move || fs_list_dir_impl(&args, &roots, default_ws.as_deref()))
                 .await
                 .map_err(|e| format!("list_dir task failed: {e}"))?
         })
     }
 }
 
-fn fs_list_dir_impl(args: &Value, roots: &[String]) -> Result<Value, String> {
+fn fs_list_dir_impl(
+    args: &Value,
+    roots: &[String],
+    default_workspace: Option<&str>,
+) -> Result<Value, String> {
     let raw_path = args.get("path").and_then(Value::as_str).map(str::trim);
     let max_depth = usize::try_from(args.get("maxDepth").and_then(Value::as_u64).unwrap_or(2))
         .unwrap_or(2)
@@ -730,29 +792,36 @@ fn fs_list_dir_impl(args: &Value, roots: &[String]) -> Result<Value, String> {
         .clamp(1, 500);
     let include_hidden = args.get("includeHidden").and_then(Value::as_bool).unwrap_or(false);
 
-    if raw_path.is_none_or(str::is_empty) {
-        let canon_roots = canonicalize_roots(roots)?;
-        if canon_roots.len() > 1 {
-            let root_entries: Vec<Value> = canon_roots
-                .iter()
-                .map(|r| {
-                    json!({
-                        "name": r.file_name().and_then(|n| n.to_str()).unwrap_or("/"),
-                        "path": r.to_string_lossy(),
-                        "kind": "dir",
-                        "depth": 0,
+    let effective_raw = if raw_path.is_none_or(str::is_empty) {
+        if let Some(ws) = default_workspace.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ws)
+        } else {
+            let canon_roots = canonicalize_roots(roots)?;
+            if canon_roots.len() > 1 {
+                let root_entries: Vec<Value> = canon_roots
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "name": r.file_name().and_then(|n| n.to_str()).unwrap_or("/"),
+                            "path": r.to_string_lossy(),
+                            "kind": "dir",
+                            "depth": 0,
+                        })
                     })
-                })
-                .collect();
-            return Ok(json!({
-                "workspaceRoots": canon_roots.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
-                "entries": root_entries,
-                "truncated": false,
-            }));
+                    .collect();
+                return Ok(json!({
+                    "workspaceRoots": canon_roots.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
+                    "entries": root_entries,
+                    "truncated": false,
+                }));
+            }
+            None
         }
-    }
+    } else {
+        raw_path
+    };
 
-    let (target, root) = resolve_allowed_path(raw_path, roots, true)?;
+    let (target, root) = resolve_allowed_path(effective_raw, roots, true)?;
     if !target.is_dir() {
         return Err(format!("目标路径 '{}' 不是目录", target.display()));
     }
@@ -1887,6 +1956,7 @@ mod tests {
             session_id: None,
             agent_id: None,
             site_domain: None,
+            default_workspace: None,
             extra_workspace_roots: Vec::new(),
             cancel_rx: rx,
         }
@@ -1939,7 +2009,7 @@ mod tests {
 
         let roots = vec![ws.to_string_lossy().to_string()];
 
-        let list = fs_list_dir_impl(&json!({}), &roots).unwrap();
+        let list = fs_list_dir_impl(&json!({}), &roots, None).unwrap();
         let list_paths: Vec<&str> = list["entries"]
             .as_array()
             .unwrap()
