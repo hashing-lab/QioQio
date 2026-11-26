@@ -1,17 +1,21 @@
 import {
   checkHealth,
+  clearToken,
   decideApproval,
   executeTool,
   getCapabilitiesSnapshot,
   listApprovals,
   listExecutions,
   loadConfig,
+  pollExtensionPair,
   saveConfig,
+  startExtensionPair,
 } from "./lib/api.js";
 import {
   buildCapabilityPreamble,
   detectSiteFromUrl,
   formatToolResultBlock,
+  normalizeExtensionLoginUri,
   parseToolCallsFromText,
 } from "./lib/protocol.js";
 
@@ -30,9 +34,18 @@ const state = {
   pendingApprovals: [],
   history: [],
   activeTab: "capabilities",
+  pairing: null, // { pairId, pollSecret, loginUri, expiresAt, helperTabId, timerId }
 };
 
 const el = (id) => document.getElementById(id);
+
+function detectBrowserHint() {
+  const ua = navigator.userAgent || "";
+  if (ua.includes("Edg/")) return "Microsoft Edge";
+  if (ua.includes("Firefox/")) return "Firefox";
+  if (ua.includes("Chrome/")) return "Chrome / Chromium";
+  return "Browser";
+}
 
 function showBanner(msg, tone = "info") {
   const box = el("banner");
@@ -43,6 +56,156 @@ function showBanner(msg, tone = "info") {
   }
   box.textContent = msg;
   box.className = `banner ${tone === "err" ? "banner-err" : tone === "ok" ? "banner-ok" : ""}`;
+}
+
+function setLoggedInMode(loggedIn) {
+  el("login-view").classList.toggle("hidden", loggedIn);
+  el("main-app").classList.toggle("hidden", !loggedIn);
+}
+
+function updatePairingView() {
+  const active = Boolean(state.pairing);
+  el("login-idle-actions").classList.toggle("hidden", active);
+  el("login-waiting").classList.toggle("hidden", !active);
+  if (state.pairing) {
+    const secs = Math.max(0, Math.ceil((state.pairing.expiresAt - Date.now()) / 1000));
+    el("waiting-countdown").textContent = `等待确认（剩余 ${secs} 秒）`;
+  } else {
+    el("waiting-countdown").textContent = "";
+  }
+}
+
+function stopPairing({ closeHelperTab = false } = {}) {
+  const current = state.pairing;
+  if (!current) return;
+  if (current.timerId) {
+    clearTimeout(current.timerId);
+  }
+  if (closeHelperTab && current.helperTabId && chrome.tabs?.remove) {
+    chrome.tabs.remove(current.helperTabId).catch(() => {});
+  }
+  state.pairing = null;
+  updatePairingView();
+}
+
+async function launchPrivateUri(loginUri) {
+  const normalized = normalizeExtensionLoginUri(loginUri);
+  if (!normalized) {
+    throw new Error("无效的桌面端登录链接");
+  }
+  if (chrome.tabs?.create) {
+    const tab = await chrome.tabs.create({ url: normalized, active: true });
+    return tab?.id ?? null;
+  }
+  window.location.href = normalized;
+  return null;
+}
+
+async function startOneClickLogin() {
+  stopPairing({ closeHelperTab: true });
+  showBanner("");
+
+  try {
+    const started = await startExtensionPair(state.config, {
+      extensionName: "QioQio 能力协作侧栏",
+      browserHint: detectBrowserHint(),
+    });
+    const loginUri = normalizeExtensionLoginUri(started.loginUri);
+    if (!loginUri) {
+      throw new Error("服务端返回的登录协议链接无效");
+    }
+
+    const helperTabId = await launchPrivateUri(loginUri);
+    // Clean up blank protocol trampoline tab if still around after handoff
+    if (helperTabId && chrome.tabs?.remove) {
+      setTimeout(() => {
+        chrome.tabs.get(helperTabId, (tab) => {
+          if (chrome.runtime.lastError || !tab) return;
+          if (!tab.url || tab.url === "about:blank" || tab.url.startsWith("qioqio://")) {
+            chrome.tabs.remove(helperTabId).catch(() => {});
+          }
+        });
+      }, 2500);
+    }
+
+    state.pairing = {
+      pairId: started.pairId,
+      pollSecret: started.pollSecret,
+      loginUri,
+      expiresAt: started.expiresAt,
+      helperTabId,
+      timerId: null,
+    };
+    renderTopStatus(false, "等待桌面端授权");
+    updatePairingView();
+    schedulePairingPoll();
+  } catch (err) {
+    renderTopStatus(false, "未连接");
+    showBanner(err.message, "err");
+  }
+}
+
+function schedulePairingPoll() {
+  if (!state.pairing) return;
+  updatePairingView();
+  state.pairing.timerId = setTimeout(async () => {
+    const active = state.pairing;
+    if (!active) return;
+
+    if (Date.now() >= active.expiresAt) {
+      stopPairing({ closeHelperTab: true });
+      renderTopStatus(false, "未登录");
+      showBanner("登录授权已超时，请重新点击「一键从桌面端登录」", "err");
+      return;
+    }
+
+    try {
+      const res = await pollExtensionPair(state.config, {
+        pairId: active.pairId,
+        pollSecret: active.pollSecret,
+      });
+      if (!state.pairing || state.pairing.pairId !== active.pairId) return;
+
+      if (res?.status === "approved" && res?.token) {
+        const saved = await saveConfig({
+          controlPort: res.controlPort || state.config.controlPort,
+          token: res.token,
+        });
+        state.config = saved;
+        el("cfg-port").value = String(saved.controlPort);
+        el("login-port").value = String(saved.controlPort);
+        stopPairing({ closeHelperTab: true });
+        showBanner("已通过桌面端完成登录", "ok");
+        await refreshAll();
+        return;
+      }
+
+      if (res?.status === "rejected") {
+        stopPairing({ closeHelperTab: true });
+        renderTopStatus(false, "未登录");
+        showBanner("桌面端已拒绝此次登录请求", "err");
+        return;
+      }
+
+      if (res?.status === "expired") {
+        stopPairing({ closeHelperTab: true });
+        renderTopStatus(false, "未登录");
+        showBanner("登录授权已过期，请重试", "err");
+        return;
+      }
+
+      schedulePairingPoll();
+    } catch (err) {
+      if (!state.pairing || state.pairing.pairId !== active.pairId) return;
+      if (err?.status === 404) {
+        stopPairing({ closeHelperTab: true });
+        renderTopStatus(false, "未登录");
+        showBanner("配对会话已失效，请重新发起登录", "err");
+        return;
+      }
+      schedulePairingPoll();
+    }
+  }, 1200);
 }
 
 function sessionIdForActiveTab() {
@@ -117,7 +280,7 @@ function renderTopStatus(daemonOk, daemonText) {
 
   const daemonPill = el("daemon-pill");
   daemonPill.textContent = daemonText;
-  daemonPill.className = `pill ${daemonOk ? "pill-ok" : "pill-err"}`;
+  daemonPill.className = `pill ${daemonOk ? "pill-ok" : state.pairing ? "pill-warn" : "pill-err"}`;
 }
 
 function computeCurrentPreamble() {
@@ -150,7 +313,7 @@ function renderCapabilities() {
   if (tools.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty";
-    empty.textContent = state.snapshot ? "无匹配的可用 Tool" : "请先连接本地 QioQio 服务";
+    empty.textContent = state.snapshot ? "无匹配的可用 Tool" : "请先登录本地 QioQio 服务";
     toolsContainer.appendChild(empty);
   } else {
     for (const tool of tools) {
@@ -239,7 +402,6 @@ function renderCalls() {
     badge.classList.add("hidden");
   }
 
-  // Approvals section
   const approvalsSec = el("approvals-section");
   const approvalsList = el("approvals-list");
   approvalsList.replaceChildren();
@@ -283,7 +445,6 @@ function renderCalls() {
     approvalsSec.classList.add("hidden");
   }
 
-  // Tool calls section
   const callsList = el("calls-list");
   callsList.replaceChildren();
   if (state.detectedCalls.length === 0) {
@@ -490,7 +651,6 @@ async function handleExecuteCall(call) {
   state.callResults.set(key, { running: true });
   renderCalls();
 
-  // If tool policy requires approval, fetch pending approvals shortly after starting.
   const pollTimer = setTimeout(() => {
     void refreshApprovals();
   }, 350);
@@ -520,32 +680,37 @@ async function refreshAll() {
   try {
     await checkHealth(state.config);
   } catch (err) {
+    setLoggedInMode(Boolean(state.config.token));
     renderTopStatus(false, "未连接");
     showBanner(err.message, "err");
     return;
   }
 
   if (!state.config.token) {
-    renderTopStatus(false, "待配口令");
-    el("settings-drawer").classList.remove("hidden");
-    renderCapabilities();
+    state.snapshot = null;
+    setLoggedInMode(false);
+    renderTopStatus(false, state.pairing ? "等待桌面端授权" : "未登录");
     return;
   }
 
   try {
     const snap = await getCapabilitiesSnapshot(state.config);
     state.snapshot = snap;
+    setLoggedInMode(true);
     if (state.selectedToolIds.size === 0 && state.selectedSkillIds.size === 0) {
       selectCommonDefaults();
     }
     renderTopStatus(true, `已连接 · r${snap.capabilityRevision ?? 1}`);
-    showBanner("");
     renderCapabilities();
     await Promise.all([refreshApprovals(), refreshHistory(), scanActivePage()]);
   } catch (err) {
-    renderTopStatus(false, "鉴权失败");
     if (err.code === "unauthorized" || err.code === "missing_token") {
-      el("settings-drawer").classList.remove("hidden");
+      state.config = await clearToken();
+      state.snapshot = null;
+      setLoggedInMode(false);
+      renderTopStatus(false, "未登录");
+    } else {
+      renderTopStatus(false, "连接异常");
     }
     showBanner(err.message, "err");
   }
@@ -556,7 +721,10 @@ async function syncActiveTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   state.activeTabId = tab?.id ?? null;
   state.activeSite = detectSiteFromUrl(tab?.url);
-  renderTopStatus(Boolean(state.snapshot), state.snapshot ? `已连接 · r${state.snapshot.capabilityRevision ?? 1}` : "未连接");
+  renderTopStatus(
+    Boolean(state.snapshot),
+    state.snapshot ? `已连接 · r${state.snapshot.capabilityRevision ?? 1}` : state.pairing ? "等待桌面端授权" : "未登录",
+  );
   updateFooterSummary();
   await scanActivePage();
 }
@@ -584,17 +752,50 @@ function wireEvents() {
   el("btn-close-cfg").addEventListener("click", () => {
     el("settings-drawer").classList.add("hidden");
   });
-  el("btn-save-cfg").addEventListener("click", async () => {
+
+  el("btn-save-port").addEventListener("click", async () => {
     const saved = await saveConfig({
       controlPort: Number(el("cfg-port").value),
-      token: el("cfg-token").value,
+      token: state.config.token,
     });
     state.config = saved;
+    el("login-port").value = String(saved.controlPort);
+    el("settings-drawer").classList.add("hidden");
+    showBanner(`已保存端口 ${saved.controlPort}`, "ok");
     await refreshAll();
-    if (state.snapshot) {
-      el("settings-drawer").classList.add("hidden");
-      showBanner("连接成功，配置已保存", "ok");
+  });
+
+  el("btn-login-port-save").addEventListener("click", async () => {
+    const saved = await saveConfig({
+      controlPort: Number(el("login-port").value),
+      token: state.config.token,
+    });
+    state.config = saved;
+    el("cfg-port").value = String(saved.controlPort);
+    showBanner(`已保存端口 ${saved.controlPort}`, "ok");
+    await refreshAll();
+  });
+
+  el("btn-logout").addEventListener("click", async () => {
+    stopPairing({ closeHelperTab: true });
+    state.config = await clearToken();
+    state.snapshot = null;
+    el("settings-drawer").classList.add("hidden");
+    setLoggedInMode(false);
+    renderTopStatus(false, "未登录");
+    showBanner("已退出登录");
+  });
+
+  el("btn-oneclick-login").addEventListener("click", () => void startOneClickLogin());
+  el("btn-reopen-uri").addEventListener("click", () => {
+    if (state.pairing?.loginUri) {
+      void launchPrivateUri(state.pairing.loginUri).catch((err) => showBanner(err.message, "err"));
     }
+  });
+  el("btn-cancel-login").addEventListener("click", () => {
+    stopPairing({ closeHelperTab: true });
+    renderTopStatus(false, "未登录");
+    showBanner("已取消登录授权");
   });
 
   el("btn-refresh").addEventListener("click", () => void refreshAll());
@@ -638,7 +839,10 @@ function wireEvents() {
     if (msg.type === "QIOQIO_ACTIVE_TAB_CHANGED") {
       state.activeTabId = msg.tabId;
       state.activeSite = msg.site;
-      renderTopStatus(Boolean(state.snapshot), state.snapshot ? `已连接 · r${state.snapshot.capabilityRevision ?? 1}` : "未连接");
+      renderTopStatus(
+        Boolean(state.snapshot),
+        state.snapshot ? `已连接 · r${state.snapshot.capabilityRevision ?? 1}` : state.pairing ? "等待桌面端授权" : "未登录",
+      );
       updateFooterSummary();
       void scanActivePage();
     } else if (msg.type === "QIOQIO_PAGE_TOOL_CALLS" && msg.text) {
@@ -655,7 +859,8 @@ async function init() {
   wireEvents();
   state.config = await loadConfig();
   el("cfg-port").value = String(state.config.controlPort);
-  el("cfg-token").value = state.config.token;
+  el("login-port").value = String(state.config.controlPort);
+  setLoggedInMode(Boolean(state.config.token));
   await restoreSelection();
   await syncActiveTab();
   await refreshAll();

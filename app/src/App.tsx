@@ -14,6 +14,7 @@ import { LayoutContext, layoutFor, useElementWidth } from "@/components/shell/la
 import { useWindowChrome } from "@/components/shell/windowChrome";
 import { RequestDrawer } from "@/components/requests/RequestDrawer";
 import { AddAgentDialog, EditAgentDialog } from "@/components/agents/AgentDialog";
+import { ExtensionLoginDialog } from "@/components/capabilities/ExtensionLoginDialog";
 import { Onboarding } from "@/onboarding/Onboarding";
 import { Home } from "@/pages/Home";
 import { Traffic } from "@/pages/Traffic";
@@ -357,6 +358,7 @@ function AppWindow() {
           <CommandPalette />
           <AddAgentDialog />
           <EditAgentDialog />
+          <ExtensionLoginDialog />
           <Onboarding />
           <Toasts />
         </LayoutContext.Provider>

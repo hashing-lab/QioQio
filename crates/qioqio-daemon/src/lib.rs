@@ -30,6 +30,7 @@ pub mod config;
 pub mod control;
 pub mod error;
 pub mod events;
+pub mod extension_pairing;
 pub mod extensions;
 pub mod health;
 pub mod instance;

@@ -1425,6 +1425,77 @@ fn restart_daemon_blocking() -> DaemonRestartResult {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionLoginDeepLink {
+    pub pair_id: String,
+    pub raw_url: String,
+}
+
+#[derive(Default)]
+struct PendingExtensionLogin(Mutex<Option<ExtensionLoginDeepLink>>);
+
+fn is_valid_pair_id(id: &str) -> bool {
+    (4..=80).contains(&id.len())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// 解析私有 URI（`qioqio://extension/login?pairId=<id>`），严格校验 scheme/route/pairId。
+#[must_use]
+pub fn parse_extension_login_uri(raw: &str) -> Option<ExtensionLoginDeepLink> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("qioqio://")?;
+    let (route_part, query) = rest.split_once('?')?;
+    let route = route_part.trim_end_matches('/').to_ascii_lowercase();
+    if route != "extension/login" && route != "extension-login" {
+        return None;
+    }
+    let pair_id = query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        let key = k.trim();
+        (key.eq_ignore_ascii_case("pairId") || key.eq_ignore_ascii_case("pair_id"))
+            .then(|| v.trim())
+    })?;
+    if !is_valid_pair_id(pair_id) {
+        return None;
+    }
+    Some(ExtensionLoginDeepLink {
+        pair_id: pair_id.to_string(),
+        raw_url: trimmed.to_string(),
+    })
+}
+
+fn handle_incoming_deep_link(app_handle: &tauri::AppHandle, raw_url: &str) {
+    let Some(parsed) = parse_extension_login_uri(raw_url) else {
+        log::info!("[host:deeplink] ignored unrecognized uri");
+        return;
+    };
+    log::info!(
+        "[host:deeplink] extension login uri received pairId={}",
+        parsed.pair_id
+    );
+    if let Some(pending) = app_handle.try_state::<PendingExtensionLogin>()
+        && let Ok(mut guard) = pending.0.lock()
+    {
+        *guard = Some(parsed.clone());
+    }
+    let _ = show_main_window_internal(app_handle, None);
+    let _ = app_handle.emit("qioqio://extension-login", &parsed);
+}
+
+#[tauri::command]
+fn take_pending_extension_login(
+    pending: tauri::State<'_, PendingExtensionLogin>,
+) -> Option<ExtensionLoginDeepLink> {
+    pending
+        .0
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
 #[tauri::command]
 async fn restart_daemon() -> Result<DaemonRestartResult, String> {
     tauri::async_runtime::spawn_blocking(restart_daemon_blocking)
@@ -1435,8 +1506,14 @@ async fn restart_daemon() -> Result<DaemonRestartResult, String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     install_panic_hook();
+    let startup_deep_link = std::env::args()
+        .skip(1)
+        .find_map(|arg| parse_extension_login_uri(&arg));
+    let activation_cmd = startup_deep_link
+        .as_ref()
+        .map_or_else(|| "show".to_string(), |d| format!("open {}", d.raw_url));
     let app_home = app_home_dir();
-    let mut primary_lock = match instance::AppInstanceLock::acquire(&app_home) {
+    let mut primary_lock = match instance::AppInstanceLock::acquire_with_command(&app_home, &activation_cmd) {
         Ok(instance::AcquireOutcome::Primary(lock)) => Some(lock),
         Ok(instance::AcquireOutcome::AlreadyRunning { pid, activated }) => {
             eprintln!(
@@ -1457,6 +1534,7 @@ pub fn run() {
         .as_mut()
         .and_then(instance::AppInstanceLock::take_activation_listener);
     tauri::Builder::default()
+        .manage(PendingExtensionLogin(Mutex::new(startup_deep_link)))
         .invoke_handler(tauri::generate_handler![
             app_info,
             refresh_bridge,
@@ -1476,6 +1554,7 @@ pub fn run() {
             emergency_restore_proxy_local,
             restart_daemon,
             pick_agent_path,
+            take_pending_extension_login,
             quit_app
         ])
         .setup(move |app| {
@@ -1632,10 +1711,14 @@ pub fn run() {
                                 break;
                             };
                             if let Some(cmd) = instance::read_activation_command(stream) {
-                                log::info!("[host:singleton] received activation command={cmd}");
+                                log::info!("[host:singleton] received activation command");
                                 let handle = app_handle.clone();
                                 let _ = app_handle.run_on_main_thread(move || {
-                                    let _ = show_main_window_internal(&handle, None);
+                                    if let Some(raw_url) = cmd.strip_prefix("open ") {
+                                        handle_incoming_deep_link(&handle, raw_url.trim());
+                                    } else {
+                                        let _ = show_main_window_internal(&handle, None);
+                                    }
                                 });
                             }
                         }
@@ -1698,6 +1781,12 @@ pub fn run() {
                 {
                     let _ = window.show();
                     let _ = window.set_focus();
+                }
+            }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            RunEvent::Opened { urls } => {
+                for url in urls {
+                    handle_incoming_deep_link(app_handle, url.as_str());
                 }
             }
             _ => {}
@@ -2048,5 +2137,21 @@ mod tests {
             log_file_path_in_dir(Path::new("/tmp/logs")),
             PathBuf::from("/tmp/logs/qioqio-app.log")
         );
+    }
+
+    #[test]
+    fn parse_extension_login_uri_validates_scheme_route_and_pair_id() {
+        let valid = parse_extension_login_uri("qioqio://extension/login?pairId=pair-1234abcd")
+            .expect("valid deep link");
+        assert_eq!(valid.pair_id, "pair-1234abcd");
+
+        let alt = parse_extension_login_uri("qioqio://extension-login/?pair_id=pair_9988&src=ext")
+            .expect("valid alt route");
+        assert_eq!(alt.pair_id, "pair_9988");
+
+        assert!(parse_extension_login_uri("https://extension/login?pairId=pair-1234").is_none());
+        assert!(parse_extension_login_uri("qioqio://other/path?pairId=pair-1234").is_none());
+        assert!(parse_extension_login_uri("qioqio://extension/login?pairId=ab").is_none());
+        assert!(parse_extension_login_uri("qioqio://extension/login?pairId=bad/id").is_none());
     }
 }

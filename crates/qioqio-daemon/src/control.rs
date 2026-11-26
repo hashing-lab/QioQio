@@ -157,8 +157,18 @@ async fn handle_request(rt: Arc<DaemonRuntime>, req: Request<Incoming>) -> Respo
         return cors_preflight(origin_allowed, origin.as_deref());
     }
 
-    // 3. 认证（GET /api/health 匿名）+ 限流（独立桶）。
-    let anonymous = path == "/api/health" && method == Method::GET;
+    // 3. 认证（GET /api/health 匿名；extension pair start/poll 严格校验扩展 Origin）+ 限流。
+    let is_ext_pair_anon_route = method == Method::POST
+        && matches!(path.as_str(), "/api/extension/pair/start" | "/api/extension/pair/poll");
+    if is_ext_pair_anon_route && !origin.as_deref().is_some_and(is_extension_origin) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            &ApiError::new(codes::BAD_REQUEST)
+                .with_detail("extension pairing requires valid browser extension origin"),
+            cors_of(origin_allowed, origin.as_deref()),
+        );
+    }
+    let anonymous = (path == "/api/health" && method == Method::GET) || is_ext_pair_anon_route;
     if !anonymous {
         let provided = headers
             .get(http::header::AUTHORIZATION)
@@ -287,6 +297,10 @@ fn is_valid_moz_extension_origin(origin: &str) -> bool {
             })
 }
 
+fn is_extension_origin(origin: &str) -> bool {
+    is_valid_chrome_extension_origin(origin) || is_valid_moz_extension_origin(origin)
+}
+
 fn origin_allowed(origin: &str) -> bool {
     origin == "tauri://localhost"
         || origin == "http://tauri.localhost"
@@ -294,8 +308,7 @@ fn origin_allowed(origin: &str) -> bool {
         || origin.starts_with("http://127.0.0.1:")
         || origin.starts_with("http://localhost:")
         || origin.starts_with("http://[::1]:")
-        || is_valid_chrome_extension_origin(origin)
-        || is_valid_moz_extension_origin(origin)
+        || is_extension_origin(origin)
 }
 
 fn cors_of(allowed: bool, origin: Option<&str>) -> Option<Vec<(&'static str, String)>> {
@@ -853,6 +866,21 @@ async fn route(
         }
         (&Method::POST, ["network", "upstream", "probe"]) => {
             probe_network_upstream(rt, body, cors).await
+        }
+        (&Method::POST, ["extension", "pair", "start"]) => {
+            start_extension_pair_handler(rt, headers, body, cors)
+        }
+        (&Method::POST, ["extension", "pair", "poll"]) => {
+            poll_extension_pair_handler(rt, headers, body, cors)
+        }
+        (&Method::GET, ["extension", "pair", "pending"]) => {
+            list_extension_pair_pending_handler(rt, cors)
+        }
+        (&Method::POST, ["extension", "pair", "approve"]) => {
+            decide_extension_pair_handler(rt, body, true, cors)
+        }
+        (&Method::POST, ["extension", "pair", "reject"]) => {
+            decide_extension_pair_handler(rt, body, false, cors)
         }
         (method, _) => {
             if let Some(detail) = known_unimplemented(method, path) {
@@ -9297,6 +9325,232 @@ mod takeover_tests {
 
 /// Host 判定纯函数单测（t-host-header）：判定必须 fail-closed——缺失 /
 /// 非 UTF-8 / 无端口 / 端口不符 / 错主机一律 false，绝不放行。
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct StartExtensionPairPayload {
+    extension_name: Option<String>,
+    browser_hint: Option<String>,
+}
+
+fn extension_id_from_origin(origin: &str) -> Option<&str> {
+    origin
+        .strip_prefix("chrome-extension://")
+        .or_else(|| origin.strip_prefix("moz-extension://"))
+}
+
+fn start_extension_pair_handler(
+    rt: &Arc<DaemonRuntime>,
+    headers: &http::HeaderMap,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(origin) = headers
+        .get(http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .filter(|o| is_extension_origin(o))
+    else {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            &ApiError::new(codes::BAD_REQUEST)
+                .with_detail("extension pairing requires valid browser extension origin"),
+            cors,
+        );
+    };
+    let Some(extension_id) = extension_id_from_origin(origin) else {
+        return bad_request("invalid extension origin", cors);
+    };
+    let payload: StartExtensionPairPayload = match body {
+        Some(v) => match serde_json::from_value(v) {
+            Ok(p) => p,
+            Err(err) => return bad_request(&format!("invalid pair start payload: {err}"), cors),
+        },
+        None => StartExtensionPairPayload::default(),
+    };
+
+    let now_ms = crate::events::now_unix_ms();
+    match rt.extension_pairing.start(
+        origin,
+        extension_id,
+        payload.extension_name,
+        payload.browser_hint,
+        now_ms,
+    ) {
+        Ok(started) => {
+            let control_port = rt.control_port.load(Ordering::SeqCst);
+            rt.bus.publish(
+                "extension.pair.requested",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({
+                    "pairId": started.pair_id,
+                    "extensionId": started.extension_id,
+                    "expiresAt": started.expires_at,
+                }),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "pairId": started.pair_id,
+                    "pollSecret": started.poll_secret,
+                    "extensionId": started.extension_id,
+                    "controlPort": control_port,
+                    "loginUri": started.login_uri,
+                    "createdAt": started.created_at,
+                    "expiresAt": started.expires_at,
+                }),
+                cors,
+            )
+        }
+        Err(detail) => error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &ApiError::new("rate_limited").with_detail(detail),
+            cors,
+        ),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PollExtensionPairPayload {
+    pair_id: String,
+    poll_secret: String,
+}
+
+fn poll_extension_pair_handler(
+    rt: &Arc<DaemonRuntime>,
+    headers: &http::HeaderMap,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(origin) = headers
+        .get(http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .filter(|o| is_extension_origin(o))
+    else {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            &ApiError::new(codes::BAD_REQUEST)
+                .with_detail("extension pairing requires valid browser extension origin"),
+            cors,
+        );
+    };
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let payload: PollExtensionPairPayload = match serde_json::from_value(body) {
+        Ok(p) => p,
+        Err(err) => return bad_request(&format!("invalid pair poll payload: {err}"), cors),
+    };
+    let now_ms = crate::events::now_unix_ms();
+    match rt.extension_pairing.poll(
+        payload.pair_id.trim(),
+        payload.poll_secret.trim(),
+        origin,
+        now_ms,
+    ) {
+        crate::extension_pairing::PollPairResult::Pending { expires_at } => json_response(
+            StatusCode::OK,
+            json!({
+                "status": "pending",
+                "expiresAt": expires_at,
+            }),
+            cors,
+        ),
+        crate::extension_pairing::PollPairResult::Approved => json_response(
+            StatusCode::OK,
+            json!({
+                "status": "approved",
+                "token": rt.token,
+                "controlPort": rt.control_port.load(Ordering::SeqCst),
+            }),
+            cors,
+        ),
+        crate::extension_pairing::PollPairResult::Rejected => json_response(
+            StatusCode::OK,
+            json!({ "status": "rejected" }),
+            cors,
+        ),
+        crate::extension_pairing::PollPairResult::Expired => json_response(
+            StatusCode::OK,
+            json!({ "status": "expired" }),
+            cors,
+        ),
+        crate::extension_pairing::PollPairResult::NotFound => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found("pairing session not found"),
+            cors,
+        ),
+    }
+}
+
+fn list_extension_pair_pending_handler(
+    rt: &Arc<DaemonRuntime>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let sessions = rt
+        .extension_pairing
+        .list_pending(crate::events::now_unix_ms());
+    json_response(StatusCode::OK, json!({ "sessions": sessions }), cors)
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DecideExtensionPairPayload {
+    pair_id: String,
+}
+
+fn decide_extension_pair_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    approve: bool,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let payload: DecideExtensionPairPayload = match serde_json::from_value(body) {
+        Ok(p) => p,
+        Err(err) => return bad_request(&format!("invalid pair decision payload: {err}"), cors),
+    };
+    let pair_id = payload.pair_id.trim();
+    if pair_id.is_empty() {
+        return bad_request("pairId cannot be empty", cors);
+    }
+    let now_ms = crate::events::now_unix_ms();
+    let result = if approve {
+        rt.extension_pairing.approve(pair_id, now_ms)
+    } else {
+        rt.extension_pairing.reject(pair_id, now_ms)
+    };
+    match result {
+        Ok(session) => {
+            rt.bus.publish(
+                "extension.pair.resolved",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({
+                    "pairId": session.pair_id,
+                    "extensionId": session.extension_id,
+                    "status": session.status,
+                }),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "session": session,
+                }),
+                cors,
+            )
+        }
+        Err(detail) => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(detail),
+            cors,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod host_header_tests {
     use super::*;

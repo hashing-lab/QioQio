@@ -3,6 +3,7 @@ import {
   buildCapabilityPreamble,
   detectSiteFromUrl,
   formatToolResultBlock,
+  normalizeExtensionLoginUri,
   parseToolCallsFromText,
   TOOL_CALL_END,
   TOOL_CALL_START,
@@ -102,5 +103,14 @@ describe("extension protocol helpers", () => {
     expect(formatted.startsWith(TOOL_RESULT_START)).toBe(true);
     expect(formatted).toContain(TOOL_RESULT_END);
     expect(formatted).not.toContain(`"msg":"${TOOL_CALL_START}`);
+  });
+
+  test("validates qioqio:// extension login URIs", () => {
+    expect(normalizeExtensionLoginUri("qioqio://extension/login?pairId=pair-abc123")).toBe(
+      "qioqio://extension/login?pairId=pair-abc123",
+    );
+    expect(normalizeExtensionLoginUri("https://evil.com/login?pairId=pair-abc123")).toBeNull();
+    expect(normalizeExtensionLoginUri("qioqio://extension/login?pairId=bad/id")).toBeNull();
+    expect(normalizeExtensionLoginUri("qioqio://extension/login")).toBeNull();
   });
 });

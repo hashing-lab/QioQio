@@ -104,18 +104,23 @@ fn read_holder(path: &Path) -> Option<HolderInfo> {
     })
 }
 
-fn notify_existing_instance(sock: &Path) -> bool {
+fn notify_existing_instance(sock: &Path, command: &str) -> bool {
     #[cfg(unix)]
     {
         let Ok(mut stream) = UnixStream::connect(sock) else {
             return false;
         };
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-        stream.write_all(b"show\n").is_ok()
+        let payload = if command.ends_with('\n') {
+            command.to_string()
+        } else {
+            format!("{command}\n")
+        };
+        stream.write_all(payload.as_bytes()).is_ok()
     }
     #[cfg(not(unix))]
     {
-        let _ = sock;
+        let _ = (sock, command);
         false
     }
 }
@@ -126,8 +131,16 @@ impl AppInstanceLock {
     /// # Errors
     /// 锁文件创建/打开或 I/O 失败（不含已被占用情况）。
     pub fn acquire(home: &Path) -> std::io::Result<AcquireOutcome> {
+        Self::acquire_with_command(home, "show")
+    }
+
+    /// 尝试获取前台单实例锁；若已被持有则向已有实例发送指定唤醒命令（如 `"open qioqio://..."`）。
+    ///
+    /// # Errors
+    /// 锁文件创建/打开或 I/O 失败（不含已被占用情况）。
+    pub fn acquire_with_command(home: &Path, command: &str) -> std::io::Result<AcquireOutcome> {
         let lock_path = app_lock_path(home);
-        Self::acquire_at(&lock_path)
+        Self::acquire_at_with_command(&lock_path, command)
     }
 
     /// 在指定锁文件路径执行抢锁（测试与内部共用）。
@@ -135,6 +148,17 @@ impl AppInstanceLock {
     /// # Errors
     /// 锁文件创建/打开或 I/O 失败。
     pub fn acquire_at(lock_path: &Path) -> std::io::Result<AcquireOutcome> {
+        Self::acquire_at_with_command(lock_path, "show")
+    }
+
+    /// 在指定锁文件路径执行抢锁并在已占用时发送自定义唤醒命令。
+    ///
+    /// # Errors
+    /// 锁文件创建/打开或 I/O 失败。
+    pub fn acquire_at_with_command(
+        lock_path: &Path,
+        command: &str,
+    ) -> std::io::Result<AcquireOutcome> {
         if let Some(parent) = lock_path.parent() {
             std::fs::create_dir_all(parent)?;
             #[cfg(unix)]
@@ -177,9 +201,9 @@ impl AppInstanceLock {
             }
             let default_sock = app_socket_path(lock_path);
             let sock_to_notify = holder.sock.as_deref().unwrap_or(&default_sock);
-            let mut activated = notify_existing_instance(sock_to_notify);
+            let mut activated = notify_existing_instance(sock_to_notify, command);
             if !activated && sock_to_notify != default_sock {
-                activated = notify_existing_instance(&default_sock);
+                activated = notify_existing_instance(&default_sock, command);
             }
             return Ok(AcquireOutcome::AlreadyRunning {
                 pid: holder.pid,
@@ -246,11 +270,11 @@ impl AppInstanceLock {
     }
 }
 
-/// 读取唤醒客户端发送的指令文本（如 `"show"`），失败返回 `None`。
+/// 读取唤醒客户端发送的指令文本（如 `"show"` 或 `"open qioqio://..."`），失败返回 `None`。
 #[cfg(unix)]
 pub fn read_activation_command(mut stream: UnixStream) -> Option<String> {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 512];
     let n = stream.read(&mut buf).ok()?;
     let cmd = String::from_utf8_lossy(&buf[..n]).trim().to_string();
     (!cmd.is_empty()).then_some(cmd)

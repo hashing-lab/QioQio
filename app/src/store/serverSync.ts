@@ -549,6 +549,16 @@ export function connectRuntime(): () => void {
         schedule("status", refreshStatus);
         schedule("events", refreshEvents);
         break;
+      case "extension.pair.requested":
+        window.dispatchEvent(
+          new CustomEvent("qioqio:extension-pair-requested", { detail: ev.payload }),
+        );
+        break;
+      case "extension.pair.resolved":
+        window.dispatchEvent(
+          new CustomEvent("qioqio:extension-pair-resolved", { detail: ev.payload }),
+        );
+        break;
       default:
         break; // 未知事件类型：忽略（前端不猜测语义）
     }

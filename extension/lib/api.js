@@ -36,6 +36,11 @@ export async function saveConfig(next) {
   return clean;
 }
 
+export async function clearToken() {
+  const current = await loadConfig();
+  return saveConfig({ controlPort: current.controlPort, token: "" });
+}
+
 function baseUrlFor(cfg) {
   const port = Number(cfg?.controlPort) || DEFAULT_CONFIG.controlPort;
   return `http://127.0.0.1:${port}`;
@@ -47,7 +52,7 @@ async function apiRequest(cfg, path, options = {}) {
   const token = (cfg?.token || "").trim();
 
   if (requireAuth && !token) {
-    const err = new Error("请先填写并保存本地连接口令（可在 QioQio 桌面端「能力中心 → 来源与连接」复制）");
+    const err = new Error("尚未登录本机 QioQio 桌面端，请点击「一键从桌面端登录」");
     err.code = "missing_token";
     throw err;
   }
@@ -90,7 +95,7 @@ async function apiRequest(cfg, path, options = {}) {
   if (!res.ok) {
     const detail = data?.detail || data?.message || data?.error || res.statusText || `HTTP ${res.status}`;
     if (res.status === 401) {
-      const err = new Error("连接口令无效或已过期，请在 QioQio 桌面端重新复制");
+      const err = new Error("登录状态已失效，请重新点击「一键从桌面端登录」");
       err.code = "unauthorized";
       err.status = 401;
       throw err;
@@ -112,6 +117,28 @@ async function apiRequest(cfg, path, options = {}) {
 
 export function checkHealth(cfg) {
   return apiRequest(cfg, "/api/health", { requireAuth: false });
+}
+
+export function startExtensionPair(cfg, meta = {}) {
+  return apiRequest(cfg, "/api/extension/pair/start", {
+    method: "POST",
+    requireAuth: false,
+    body: {
+      extensionName: meta.extensionName || "QioQio 能力协作侧栏",
+      browserHint: meta.browserHint || "",
+    },
+  });
+}
+
+export function pollExtensionPair(cfg, payload) {
+  return apiRequest(cfg, "/api/extension/pair/poll", {
+    method: "POST",
+    requireAuth: false,
+    body: {
+      pairId: payload.pairId,
+      pollSecret: payload.pollSecret,
+    },
+  });
 }
 
 export function getCapabilitiesSnapshot(cfg) {

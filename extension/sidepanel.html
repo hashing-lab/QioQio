@@ -15,7 +15,7 @@
             <div class="brand-title">QioQio</div>
             <div class="status-line">
               <span id="site-pill" class="pill pill-muted">未在支持站点</span>
-              <span id="daemon-pill" class="pill pill-muted">未连接</span>
+              <span id="daemon-pill" class="pill pill-muted">未登录</span>
             </div>
           </div>
         </div>
@@ -25,102 +25,130 @@
         </div>
       </header>
 
-      <section id="settings-drawer" class="drawer hidden" aria-label="本地连接设置">
-        <div class="drawer-title">连接本地 QioQio</div>
+      <section id="settings-drawer" class="drawer hidden" aria-label="本地端口与账号设置">
+        <div class="drawer-title">本机连接设置</div>
         <label class="field">
-          <span>端口</span>
+          <span>本地服务端口</span>
           <input id="cfg-port" type="number" min="1024" max="65535" value="18082" />
         </label>
-        <label class="field">
-          <span>连接口令</span>
-          <input id="cfg-token" type="password" placeholder="粘贴 QioQio 桌面端复制的连接口令" autocomplete="off" />
-        </label>
-        <p class="hint">
-          打开 QioQio 桌面端 → <strong>能力中心 → 来源与连接</strong> → 点击「复制连接口令」。
-        </p>
         <div class="drawer-actions">
-          <button id="btn-save-cfg" class="btn btn-primary">测试连接并保存</button>
+          <button id="btn-save-port" class="btn btn-primary">保存端口</button>
+          <button id="btn-logout" class="btn btn-ghost">退出登录</button>
           <button id="btn-close-cfg" class="btn btn-ghost">收起</button>
         </div>
       </section>
 
       <div id="banner" class="banner hidden" role="status"></div>
 
-      <nav class="tabs" role="tablist">
-        <button class="tab active" data-tab="capabilities" role="tab" aria-selected="true">能力</button>
-        <button class="tab" data-tab="calls" role="tab" aria-selected="false">
-          调用 <span id="calls-badge" class="badge hidden">0</span>
-        </button>
-        <button class="tab" data-tab="history" role="tab" aria-selected="false">记录</button>
-      </nav>
+      <!-- Unauthenticated / One-Click Desktop Login View -->
+      <section id="login-view" class="login-view hidden">
+        <div class="login-card">
+          <img src="icons/icon-128.png" alt="QioQio" class="login-logo" />
+          <h1 class="login-title">一键登录 QioQio</h1>
+          <p class="login-desc">
+            将通过 <code>qioqio://</code> 私有协议唤起本机 QioQio 桌面端完成授权，无需手动复制口令。
+          </p>
 
-      <main class="content">
-        <!-- Tab 1: Capabilities -->
-        <section id="panel-capabilities" class="panel active">
-          <div class="toolbar">
-            <input id="cap-search" class="search-input" type="search" placeholder="搜索 Tool 或 Skill..." />
-            <button id="btn-select-common" class="btn btn-xs">常用</button>
-            <button id="btn-clear-selection" class="btn btn-xs btn-ghost">清空</button>
+          <div id="login-idle-actions" class="login-actions">
+            <button id="btn-oneclick-login" class="btn btn-primary btn-block">一键从桌面端登录</button>
           </div>
 
-          <div class="cap-scroll">
-            <div class="group-header">
-              <span>可用 Tools</span>
-              <span id="tools-count" class="muted">0</span>
+          <div id="login-waiting" class="login-waiting hidden">
+            <div class="waiting-text">请在弹出的 QioQio 桌面端窗口中点击「一键授权登录」…</div>
+            <div class="waiting-sub" id="waiting-countdown"></div>
+            <div class="waiting-actions">
+              <button id="btn-reopen-uri" class="btn btn-xs">重新唤起桌面端</button>
+              <button id="btn-cancel-login" class="btn btn-xs btn-ghost">取消</button>
             </div>
-            <div id="tools-list" class="check-list"></div>
-
-            <div class="group-header">
-              <span>按需 Skills</span>
-              <span id="skills-count" class="muted">0</span>
-            </div>
-            <div id="skills-list" class="check-list"></div>
           </div>
 
-          <footer class="sticky-footer">
-            <div class="footer-meta">
-              <span id="selected-summary">已选 0 项</span>
-              <span id="preamble-chars" class="muted"></span>
-            </div>
-            <div class="footer-actions">
-              <button id="btn-fill-preamble" class="btn btn-primary">填入输入框</button>
-              <button id="btn-copy-preamble" class="btn">复制声明</button>
-            </div>
-          </footer>
-        </section>
-
-        <!-- Tab 2: Detected Tool Calls & Approvals -->
-        <section id="panel-calls" class="panel">
-          <div class="toolbar">
-            <button id="btn-rescan" class="btn btn-xs">扫描当前回复</button>
-            <span class="muted small-note">仅由你确认后执行</span>
-          </div>
-
-          <div id="approvals-section" class="sub-section hidden">
-            <div class="group-header"><span>待你审批</span></div>
-            <div id="approvals-list" class="card-list"></div>
-          </div>
-
-          <div id="calls-list" class="card-list"></div>
-
-          <details class="manual-box">
-            <summary>手动粘贴工具调用块</summary>
-            <textarea id="manual-call-input" rows="4" placeholder="粘贴包含 <<<QIOQIO_TOOL_CALL>>> 的文本..."></textarea>
-            <div class="manual-actions">
-              <button id="btn-parse-manual" class="btn btn-xs">解析</button>
+          <details class="port-details">
+            <summary>高级：自定义端口</summary>
+            <div class="port-row">
+              <input id="login-port" type="number" min="1024" max="65535" value="18082" />
+              <button id="btn-login-port-save" class="btn btn-xs">保存</button>
             </div>
           </details>
-        </section>
+        </div>
+      </section>
 
-        <!-- Tab 3: Execution History -->
-        <section id="panel-history" class="panel">
-          <div class="toolbar">
-            <span class="muted small-note">最近执行记录</span>
-            <button id="btn-refresh-history" class="btn btn-xs">刷新</button>
-          </div>
-          <div id="history-list" class="card-list"></div>
-        </section>
-      </main>
+      <div id="main-app" class="main-app">
+        <nav class="tabs" role="tablist">
+          <button class="tab active" data-tab="capabilities" role="tab" aria-selected="true">能力</button>
+          <button class="tab" data-tab="calls" role="tab" aria-selected="false">
+            调用 <span id="calls-badge" class="badge hidden">0</span>
+          </button>
+          <button class="tab" data-tab="history" role="tab" aria-selected="false">记录</button>
+        </nav>
+
+        <main class="content">
+          <!-- Tab 1: Capabilities -->
+          <section id="panel-capabilities" class="panel active">
+            <div class="toolbar">
+              <input id="cap-search" class="search-input" type="search" placeholder="搜索 Tool 或 Skill..." />
+              <button id="btn-select-common" class="btn btn-xs">常用</button>
+              <button id="btn-clear-selection" class="btn btn-xs btn-ghost">清空</button>
+            </div>
+
+            <div class="cap-scroll">
+              <div class="group-header">
+                <span>可用 Tools</span>
+                <span id="tools-count" class="muted">0</span>
+              </div>
+              <div id="tools-list" class="check-list"></div>
+
+              <div class="group-header">
+                <span>按需 Skills</span>
+                <span id="skills-count" class="muted">0</span>
+              </div>
+              <div id="skills-list" class="check-list"></div>
+            </div>
+
+            <footer class="sticky-footer">
+              <div class="footer-meta">
+                <span id="selected-summary">已选 0 项</span>
+                <span id="preamble-chars" class="muted"></span>
+              </div>
+              <div class="footer-actions">
+                <button id="btn-fill-preamble" class="btn btn-primary">填入输入框</button>
+                <button id="btn-copy-preamble" class="btn">复制声明</button>
+              </div>
+            </footer>
+          </section>
+
+          <!-- Tab 2: Detected Tool Calls & Approvals -->
+          <section id="panel-calls" class="panel">
+            <div class="toolbar">
+              <button id="btn-rescan" class="btn btn-xs">扫描当前回复</button>
+              <span class="muted small-note">仅由你确认后执行</span>
+            </div>
+
+            <div id="approvals-section" class="sub-section hidden">
+              <div class="group-header"><span>待你审批</span></div>
+              <div id="approvals-list" class="card-list"></div>
+            </div>
+
+            <div id="calls-list" class="card-list"></div>
+
+            <details class="manual-box">
+              <summary>手动粘贴工具调用块</summary>
+              <textarea id="manual-call-input" rows="4" placeholder="粘贴包含 <<<QIOQIO_TOOL_CALL>>> 的文本..."></textarea>
+              <div class="manual-actions">
+                <button id="btn-parse-manual" class="btn btn-xs">解析</button>
+              </div>
+            </details>
+          </section>
+
+          <!-- Tab 3: Execution History -->
+          <section id="panel-history" class="panel">
+            <div class="toolbar">
+              <span class="muted small-note">最近执行记录</span>
+              <button id="btn-refresh-history" class="btn btn-xs">刷新</button>
+            </div>
+            <div id="history-list" class="card-list"></div>
+          </section>
+        </main>
+      </div>
     </div>
 
     <script type="module" src="sidepanel.js"></script>

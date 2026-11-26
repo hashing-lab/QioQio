@@ -326,6 +326,8 @@ pub struct DaemonRuntime {
     pub mcp_server: Arc<crate::mcp_server::McpServerState>,
     /// Skill 与 Plugin 上游数据源与自动更新服务。
     pub capability_updates: Arc<crate::capability_updates::CapabilityUpdateService>,
+    /// 浏览器扩展私有协议短期配对会话存储（仅内存 180s TTL）。
+    pub extension_pairing: Arc<crate::extension_pairing::ExtensionPairingStore>,
     /// Stage 08：防抖 System Proxy Watchdog（瞬态 RPC 免疫、外部修改绝不覆盖）。
     pub watchdog: Mutex<qioqio_platform::SystemProxyWatchdog>,
     /// Stage 08：UDP/QUIC 安全透传与被动 Initial JA4 观测器。
@@ -1926,6 +1928,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         paths.skills_dir(),
         options.scan_home_override.clone(),
     );
+    let extension_pairing = Arc::new(crate::extension_pairing::ExtensionPairingStore::new());
     let capability_bridge = crate::capability_bridge::DaemonCapabilityBridge::new(
         Arc::clone(&capabilities),
         Arc::clone(&tool_runtime),
@@ -2078,6 +2081,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         capability_sync,
         mcp_server,
         capability_updates,
+        extension_pairing,
         watchdog: Mutex::new(qioqio_platform::SystemProxyWatchdog::default()),
         quic_observer,
         tls_compat,

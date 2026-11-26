@@ -1301,4 +1301,48 @@ export const api = {
       method: "POST",
       body: input,
     }),
+
+  /* 浏览器扩展 qioqio:// 一键登录配对 */
+
+  listExtensionPairPending: () =>
+    apiRequest<{
+      sessions: {
+        pairId: string;
+        extensionId: string;
+        extensionOrigin: string;
+        extensionName?: string;
+        browserHint?: string;
+        status: string;
+        createdAt: number;
+        expiresAt: number;
+      }[];
+    }>("/api/extension/pair/pending"),
+
+  approveExtensionPair: (pairId: string) =>
+    apiRequest<{
+      ok: true;
+      session: {
+        pairId: string;
+        extensionId: string;
+        extensionOrigin: string;
+        status: string;
+      };
+    }>("/api/extension/pair/approve", {
+      method: "POST",
+      body: { pairId },
+    }),
+
+  rejectExtensionPair: (pairId: string) =>
+    apiRequest<{
+      ok: true;
+      session: {
+        pairId: string;
+        extensionId: string;
+        extensionOrigin: string;
+        status: string;
+      };
+    }>("/api/extension/pair/reject", {
+      method: "POST",
+      body: { pairId },
+    }),
 };

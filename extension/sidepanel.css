@@ -465,3 +465,119 @@ body {
 .hidden {
   display: none !important;
 }
+
+.main-app {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.login-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.login-card {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  padding: 20px 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+
+.login-logo {
+  width: 52px;
+  height: 52px;
+  border-radius: 12px;
+}
+
+.login-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.login-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+
+.login-desc code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--sunken);
+}
+
+.login-actions,
+.login-waiting {
+  width: 100%;
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.btn-block {
+  width: 100%;
+  padding: 8px 12px;
+}
+
+.waiting-text {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg);
+}
+
+.waiting-sub {
+  font-size: 11px;
+  color: var(--fg-3);
+}
+
+.waiting-actions {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+}
+
+.port-details {
+  width: 100%;
+  margin-top: 6px;
+  text-align: left;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.port-details summary {
+  font-size: 11px;
+  color: var(--fg-3);
+  cursor: pointer;
+}
+
+.port-row {
+  margin-top: 6px;
+  display: flex;
+  gap: 6px;
+}
+
+.port-row input {
+  flex: 1;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 7px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12px;
+}

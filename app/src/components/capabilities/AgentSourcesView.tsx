@@ -1,7 +1,8 @@
 import * as React from "react";
-import { Check, Copy, Plus, Puzzle, RefreshCw, Trash2 } from "lucide-react";
+import { Plus, Puzzle, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
 import { ago, clock } from "@/lib/format";
 import { cn } from "@/lib/cn";
+import { api } from "@/lib/api/client";
 import { getBridge } from "@/lib/api/bridge";
 import { DEFAULT_PORTS } from "@/lib/api/schema";
 import type { CapabilityUpdateConfig, UpstreamSourceSpec } from "@/lib/capabilities/types";
@@ -18,29 +19,30 @@ export function AgentSourcesView() {
   const snap = s.capabilities;
   const upd = s.capabilityUpdates;
   const [addSourceOpen, setAddSourceOpen] = React.useState(false);
-  const [tokenCopied, setTokenCopied] = React.useState(false);
+  const [pendingPairId, setPendingPairId] = React.useState<string | null>(null);
   const bridge = getBridge();
   const controlPort = bridge.controlPort ?? DEFAULT_PORTS.control;
 
-  const copyExtensionToken = async () => {
-    const token = bridge.token?.trim();
-    if (!token) {
-      s.toast({
-        tone: "warn",
-        title: "当前预览环境未注入连接口令",
-        detail: "请在 QioQio 桌面应用中使用此操作",
-      });
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(token);
-      setTokenCopied(true);
-      s.toast({ tone: "ok", title: "已复制浏览器扩展连接口令" });
-      window.setTimeout(() => setTokenCopied(false), 1800);
-    } catch {
-      s.toast({ tone: "err", title: "复制到剪贴板失败" });
-    }
-  };
+  React.useEffect(() => {
+    let active = true;
+    const loadPending = async () => {
+      try {
+        const { sessions } = await api.listExtensionPairPending();
+        if (active) setPendingPairId(sessions[0]?.pairId ?? null);
+      } catch {
+        if (active) setPendingPairId(null);
+      }
+    };
+    void loadPending();
+    const onUpdate = () => void loadPending();
+    window.addEventListener("qioqio:extension-pair-requested", onUpdate);
+    window.addEventListener("qioqio:extension-pair-resolved", onUpdate);
+    return () => {
+      active = false;
+      window.removeEventListener("qioqio:extension-pair-requested", onUpdate);
+      window.removeEventListener("qioqio:extension-pair-resolved", onUpdate);
+    };
+  }, []);
 
   const cfg: CapabilityUpdateConfig = upd?.config ?? {
     autoCheckEnabled: true,
@@ -178,19 +180,29 @@ export function AgentSourcesView() {
           </>
         }
         action={
-          <Button
-            size="xs"
-            onClick={() => void copyExtensionToken()}
-            disabled={!bridge.token}
-          >
-            {tokenCopied ? <Check className="size-3 text-ok" /> : <Copy className="size-3" />}
-            {tokenCopied ? "已复制" : "复制连接口令"}
-          </Button>
+          pendingPairId ? (
+            <Button
+              size="xs"
+              variant="primary"
+              onClick={() =>
+                window.dispatchEvent(
+                  new CustomEvent("qioqio:extension-pair-open", {
+                    detail: { pairId: pendingPairId },
+                  }),
+                )
+              }
+            >
+              <ShieldCheck className="size-3" /> 立即授权登录
+            </Button>
+          ) : (
+            <span className="font-mono text-[11px] text-fg-3">qioqio://</span>
+          )
         }
       >
         <div className="flex flex-col gap-2.5 p-4 text-[12px]">
           <p className="text-[12px] text-fg-2">
-            在真实浏览器使用 DeepSeek、ChatGPT 或 Gemini 网页版时，可通过侧边栏扩展直接调用本地 Tools 与 Skills。
+            在浏览器扩展侧栏点击「一键从桌面端登录」，即可通过{" "}
+            <code className="font-mono text-[11px] text-fg">qioqio://</code> 私有协议唤起本应用并完成授权，无需手动复制口令。
           </p>
           <dl className="grid grid-cols-[72px_1fr] gap-x-2 gap-y-1 text-[11.5px]">
             <dt className="text-fg-3">支持站点</dt>

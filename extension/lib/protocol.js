@@ -3,6 +3,23 @@ export const TOOL_CALL_END = "<<<END_QIOQIO_TOOL_CALL>>>";
 export const TOOL_RESULT_START = "<<<QIOQIO_TOOL_RESULT>>>";
 export const TOOL_RESULT_END = "<<<END_QIOQIO_TOOL_RESULT>>>";
 export const PROTOCOL_VERSION = "qioqio.tool.v1";
+export const EXTENSION_LOGIN_URI_PREFIX = "qioqio://extension/login?pairId=";
+
+/**
+ * Validate and normalize a private `qioqio://` login URI returned by daemon pairing.
+ * @param {string | undefined | null} rawUri
+ * @returns {string | null}
+ */
+export function normalizeExtensionLoginUri(rawUri) {
+  if (!rawUri || typeof rawUri !== "string") return null;
+  const trimmed = rawUri.trim();
+  if (!trimmed.startsWith("qioqio://extension/login?")) return null;
+  const query = trimmed.slice("qioqio://extension/login?".length);
+  const params = new URLSearchParams(query);
+  const pairId = (params.get("pairId") || "").trim();
+  if (!/^[A-Za-z0-9_-]{4,80}$/.test(pairId)) return null;
+  return `${EXTENSION_LOGIN_URI_PREFIX}${encodeURIComponent(pairId)}`;
+}
 
 export const SUPPORTED_SITES = [
   {

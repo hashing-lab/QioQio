@@ -7349,3 +7349,156 @@ async fn extension_origin_cors_allows_valid_extensions_and_enforces_token() {
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }
+
+#[tokio::test]
+async fn extension_pairing_flow_end_to_end_and_security_guards() {
+    let running = boot("ext-pair").await;
+    let ext_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+    let other_origin = "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // Non-extension origin or missing origin must be forbidden (403)
+    let forbidden_no_origin = http_request(
+        running.port(),
+        "POST",
+        "/api/extension/pair/start",
+        None,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(forbidden_no_origin.status, 403);
+
+    let forbidden_localhost = http_request_with_headers(
+        running.port(),
+        "POST",
+        "/api/extension/pair/start",
+        None,
+        Some("{}"),
+        &[("Origin", "http://localhost:5173")],
+    )
+    .await;
+    assert_eq!(forbidden_localhost.status, 403);
+
+    // Valid extension starts pairing session without bearer token
+    let start_res = http_request_with_headers(
+        running.port(),
+        "POST",
+        "/api/extension/pair/start",
+        None,
+        Some(r#"{"extensionName":"QioQio Test","browserHint":"Chrome"}"#),
+        &[("Origin", ext_origin)],
+    )
+    .await;
+    assert_eq!(start_res.status, 200, "{}", start_res.body);
+    let started = start_res.json();
+    let pair_id = started["pairId"].as_str().unwrap().to_string();
+    let poll_secret = started["pollSecret"].as_str().unwrap().to_string();
+    let login_uri = started["loginUri"].as_str().unwrap().to_string();
+    assert!(login_uri.starts_with("qioqio://extension/login?pairId="));
+    assert_eq!(started["controlPort"].as_u64(), Some(u64::from(running.port())));
+
+    // Pending/approve endpoints require bearer token
+    let unauth_pending = http_request(
+        running.port(),
+        "GET",
+        "/api/extension/pair/pending",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(unauth_pending.status, 401);
+
+    let unauth_approve = http_request(
+        running.port(),
+        "POST",
+        "/api/extension/pair/approve",
+        None,
+        Some(&json!({ "pairId": pair_id }).to_string()),
+    )
+    .await;
+    assert_eq!(unauth_approve.status, 401);
+
+    // Authenticated pending list returns session metadata without secrets
+    let pending_res = http_request(
+        running.port(),
+        "GET",
+        "/api/extension/pair/pending",
+        Some(running.token()),
+        None,
+    )
+    .await;
+    assert_eq!(pending_res.status, 200, "{}", pending_res.body);
+    assert!(!pending_res.body.contains(&poll_secret));
+    assert!(!pending_res.body.contains(running.token()));
+    let sessions = pending_res.json()["sessions"].as_array().unwrap().clone();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["pairId"], pair_id);
+
+    // Poll before approval -> pending (no token)
+    let poll_pending = http_request_with_headers(
+        running.port(),
+        "POST",
+        "/api/extension/pair/poll",
+        None,
+        Some(&json!({ "pairId": pair_id, "pollSecret": poll_secret }).to_string()),
+        &[("Origin", ext_origin)],
+    )
+    .await;
+    assert_eq!(poll_pending.status, 200);
+    assert_eq!(poll_pending.json()["status"], "pending");
+    assert!(poll_pending.json().get("token").is_none());
+
+    // Wrong origin or wrong secret rejected with 404
+    let wrong_origin_poll = http_request_with_headers(
+        running.port(),
+        "POST",
+        "/api/extension/pair/poll",
+        None,
+        Some(&json!({ "pairId": pair_id, "pollSecret": poll_secret }).to_string()),
+        &[("Origin", other_origin)],
+    )
+    .await;
+    assert_eq!(wrong_origin_poll.status, 404);
+
+    // Approve from desktop (authenticated)
+    let approve_res = http_request(
+        running.port(),
+        "POST",
+        "/api/extension/pair/approve",
+        Some(running.token()),
+        Some(&json!({ "pairId": pair_id }).to_string()),
+    )
+    .await;
+    assert_eq!(approve_res.status, 200, "{}", approve_res.body);
+    assert_eq!(approve_res.json()["ok"], true);
+
+    // Valid poll receives daemon token once
+    let poll_approved = http_request_with_headers(
+        running.port(),
+        "POST",
+        "/api/extension/pair/poll",
+        None,
+        Some(&json!({ "pairId": pair_id, "pollSecret": poll_secret }).to_string()),
+        &[("Origin", ext_origin)],
+    )
+    .await;
+    assert_eq!(poll_approved.status, 200, "{}", poll_approved.body);
+    let approved_json = poll_approved.json();
+    assert_eq!(approved_json["status"], "approved");
+    assert_eq!(approved_json["token"], running.token());
+    assert_eq!(approved_json["controlPort"].as_u64(), Some(u64::from(running.port())));
+
+    // Replay poll must return 404 (single-use consumption)
+    let replay = http_request_with_headers(
+        running.port(),
+        "POST",
+        "/api/extension/pair/poll",
+        None,
+        Some(&json!({ "pairId": pair_id, "pollSecret": poll_secret }).to_string()),
+        &[("Origin", ext_origin)],
+    )
+    .await;
+    assert_eq!(replay.status, 404);
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}
