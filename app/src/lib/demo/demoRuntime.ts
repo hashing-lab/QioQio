@@ -839,9 +839,11 @@ export function startDemo(): () => void {
       });
     },
     createAgentFromUnknown,
-    ignoreUnknown: (uid) => {
+    ignoreUnknown: (uid, ignored) => {
       useQio.setState({
-        unknown: useQio.getState().unknown.map((x) => (x.id === uid ? { ...x, ignored: !x.ignored } : x)),
+        unknown: useQio.getState().unknown.map((x) =>
+          x.id === uid ? { ...x, ignored: ignored ?? !x.ignored } : x,
+        ),
       });
     },
     togglePin: (id) => {

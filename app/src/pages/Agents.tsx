@@ -29,6 +29,7 @@ import { AgentIcon } from "@/components/agents/AgentIcon";
 import { AgentInspector } from "@/components/agents/AgentInspector";
 import { buildAgentMenu } from "@/components/agents/agentMenu";
 import { strategyTag } from "@/components/agents/strategyTag";
+import { countPendingDiscoveries, filterPendingObservedSites } from "@/core/agentDiscovery";
 import type { Agent } from "@/data/types";
 
 const KIND_LABEL: Record<AgentKind, string> = {
@@ -46,6 +47,7 @@ export function Agents() {
   const [statusFilter, setStatusFilter] = React.useState<"all" | "running" | "taken" | "bypassed">("all");
   const [showHidden, setShowHidden] = React.useState(false);
   const [scanning, setScanning] = React.useState(false);
+  const [ignoringAll, setIgnoringAll] = React.useState(false);
   const [observedSites, setObservedSites] = React.useState<ObservedSiteCandidate[]>([]);
   const pendingUnknown = s.unknown.filter((u) => !u.ignored);
   const [unknownOpen, setUnknownOpen] = React.useState(() => s.agentsTab === "unknown");
@@ -97,17 +99,17 @@ export function Agents() {
   }, [s.agents]);
 
   const pendingWebSites = React.useMemo(
-    () =>
-      observedSites.filter(
-        (site) =>
-          !site.alreadyRegistered &&
-          !registeredWebHosts.has(site.canonicalHost.toLowerCase()) &&
-          !registeredWebHosts.has(site.host.toLowerCase()),
-      ),
+    () => filterPendingObservedSites(observedSites, registeredWebHosts),
     [observedSites, registeredWebHosts],
   );
 
-  const discoveredTotal = pendingUnknown.length + pendingWebSites.length;
+  const discoveredTotal = countPendingDiscoveries(pendingWebSites, s.unknown);
+
+  React.useEffect(() => {
+    if (discoveredTotal === 0) {
+      setUnknownOpen(false);
+    }
+  }, [discoveredTotal]);
 
   const agentColumns = React.useMemo<DataTableColumn<Agent>[]>(
     () => [
@@ -326,6 +328,113 @@ export function Agents() {
     );
   };
 
+  const restoreObservedWebSite = async (canonicalHost: string, silent = false) => {
+    setObservedSites((prev) =>
+      prev.map((item) =>
+        item.canonicalHost === canonicalHost ? { ...item, ignored: false } : item,
+      ),
+    );
+    try {
+      await api.ignoreObservedSite(canonicalHost, false);
+      if (!silent) {
+        s.toast({ tone: "ok", title: "已恢复关注" });
+      }
+    } catch (e) {
+      setObservedSites((prev) =>
+        prev.map((item) =>
+          item.canonicalHost === canonicalHost ? { ...item, ignored: true } : item,
+        ),
+      );
+      s.toast({
+        tone: "err",
+        title: "恢复失败",
+        detail: e instanceof Error ? e.message : String(e),
+      });
+    }
+  };
+
+  const ignoreObservedWebSite = async (site: ObservedSiteCandidate) => {
+    setObservedSites((prev) =>
+      prev.map((item) =>
+        item.canonicalHost === site.canonicalHost ? { ...item, ignored: true } : item,
+      ),
+    );
+    try {
+      await api.ignoreObservedSite(site.canonicalHost, true);
+      s.toast({
+        tone: "ok",
+        title: `已忽略 ${site.name}`,
+        action: {
+          label: "撤销",
+          run: () => void restoreObservedWebSite(site.canonicalHost),
+        },
+      });
+    } catch (e) {
+      setObservedSites((prev) =>
+        prev.map((item) =>
+          item.canonicalHost === site.canonicalHost ? { ...item, ignored: false } : item,
+        ),
+      );
+      s.toast({
+        tone: "err",
+        title: "忽略失败",
+        detail: e instanceof Error ? e.message : String(e),
+      });
+    }
+  };
+
+  const ignoreAllDiscovered = async () => {
+    const sitesToIgnore = pendingWebSites;
+    const unknownsToIgnore = pendingUnknown;
+    const total = sitesToIgnore.length + unknownsToIgnore.length;
+    if (total === 0) return;
+
+    const siteHosts = new Set(sitesToIgnore.map((item) => item.canonicalHost));
+    setIgnoringAll(true);
+    setUnknownOpen(false);
+    setObservedSites((prev) =>
+      prev.map((item) => (siteHosts.has(item.canonicalHost) ? { ...item, ignored: true } : item)),
+    );
+    try {
+      await Promise.all([
+        ...(offline
+          ? []
+          : sitesToIgnore.map((item) => api.ignoreObservedSite(item.canonicalHost, true))),
+        ...unknownsToIgnore.map((u) => s.ignoreUnknown(u.id, true, { silent: true })),
+      ]);
+      s.toast({
+        tone: "ok",
+        title: `已忽略 ${total} 项新发现`,
+        action: {
+          label: "撤销",
+          run: () => {
+            void Promise.all([
+              ...(offline
+                ? []
+                : sitesToIgnore.map((item) => restoreObservedWebSite(item.canonicalHost, true))),
+              ...unknownsToIgnore.map((u) => s.ignoreUnknown(u.id, false, { silent: true })),
+            ]).then(() => {
+              s.toast({ tone: "ok", title: "已恢复关注" });
+            });
+          },
+        },
+      });
+    } catch (e) {
+      setObservedSites((prev) =>
+        prev.map((item) =>
+          siteHosts.has(item.canonicalHost) ? { ...item, ignored: false } : item,
+        ),
+      );
+      s.toast({
+        tone: "err",
+        title: "忽略失败",
+        detail: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setIgnoringAll(false);
+    }
+  };
+
   return (
     <div className="thin-scroll h-full overflow-y-auto px-5 py-5">
       <div className="mx-auto flex max-w-[1280px] flex-col gap-4">
@@ -385,85 +494,107 @@ export function Agents() {
           </div>
         </div>
 
-        {(discoveredTotal > 0 || (unknownOpen && s.unknown.length > 0)) && (
+        {discoveredTotal > 0 && (
           <div className="overflow-hidden rounded-xl border border-accent/25 bg-accent-soft/50">
-            <button
-              type="button"
-              onClick={() => setUnknownOpen((v) => !v)}
-              className="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-[12.5px] transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.03]"
-            >
-              <span className="flex items-center gap-2 font-medium text-fg">
+            <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+              <button
+                type="button"
+                onClick={() => setUnknownOpen((v) => !v)}
+                className="flex min-w-0 flex-1 items-center gap-2 text-left text-[12.5px] font-medium text-fg"
+              >
                 <ChevronRight
-                  className={cn("size-3.5 text-fg-3 transition-transform", unknownOpen && "rotate-90")}
+                  className={cn("size-3.5 shrink-0 text-fg-3 transition-transform", unknownOpen && "rotate-90")}
                 />
-                <span>
-                  {discoveredTotal > 0
-                    ? `发现 ${discoveredTotal} 个新应用或站点`
-                    : "已忽略的未注册目标"}
-                </span>
-              </span>
-              <span className="text-[11.5px] text-accent-fg">{unknownOpen ? "收起" : "查看"}</span>
-            </button>
+                <span className="truncate">{`发现 ${discoveredTotal} 个新应用或站点`}</span>
+              </button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={ignoringAll}
+                  onClick={() => void ignoreAllDiscovered()}
+                >
+                  忽略
+                </Button>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => setUnknownOpen((v) => !v)}
+                >
+                  {unknownOpen ? "收起" : "查看"}
+                </Button>
+              </div>
+            </div>
             {unknownOpen && (
               <div className="divide-y divide-line border-t border-line bg-raised">
                 {pendingWebSites.map((site) => (
                   <div
                     key={site.canonicalHost}
-                    className="flex flex-wrap items-center gap-3 px-4 py-2.5"
+                    className="flex items-center justify-between gap-3 px-4 py-2.5"
                   >
-                    <AgentIcon
-                      agent={{
-                        id: site.siteAdapterId ?? site.canonicalHost,
-                        name: site.name,
-                        kind: "web",
-                        siteAdapterId: site.siteAdapterId,
-                        siteUrl: site.siteUrl,
-                        siteDomains: site.siteDomains,
-                        faviconUrl: site.faviconUrl,
-                      }}
-                      size={22}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[12.5px] font-medium text-fg">{site.name}</div>
-                      <div className="truncate text-[11px] text-fg-3">
-                        {site.canonicalHost} · {site.requests} 次请求
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                      <AgentIcon
+                        agent={{
+                          id: site.siteAdapterId ?? site.canonicalHost,
+                          name: site.name,
+                          kind: "web",
+                          siteAdapterId: site.siteAdapterId,
+                          siteUrl: site.siteUrl,
+                          siteDomains: site.siteDomains,
+                          faviconUrl: site.faviconUrl,
+                        }}
+                        size={22}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[12.5px] font-medium text-fg">{site.name}</div>
+                        <div className="truncate text-[11px] text-fg-3">
+                          {site.canonicalHost} · {site.requests} 次请求
+                        </div>
                       </div>
                     </div>
-                    <Button
-                      size="xs"
-                      variant="tinted"
-                      disabled={offline}
-                      onClick={() => addObservedWebSite(site)}
-                    >
-                      <Globe className="size-3" /> 注册站点
-                    </Button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant="tinted"
+                        disabled={offline}
+                        onClick={() => addObservedWebSite(site)}
+                      >
+                        <Globe className="size-3" /> 注册站点
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={offline}
+                        onClick={() => void ignoreObservedWebSite(site)}
+                      >
+                        忽略
+                      </Button>
+                    </div>
                   </div>
                 ))}
-                {s.unknown.map((u) => (
+                {pendingUnknown.map((u) => (
                   <div
                     key={u.id}
-                    className={cn(
-                      "flex flex-wrap items-center gap-3 px-4 py-2.5",
-                      u.ignored && "opacity-55",
-                    )}
+                    className="flex items-center justify-between gap-3 px-4 py-2.5"
                   >
-                    <AgentIcon
-                      agent={{ id: "unknown", name: "?", kind: "unknown" }}
-                      size={22}
-                      className="text-fg-2"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[12.5px] font-medium text-fg">{u.process}</div>
-                      <div className="truncate text-[11px] text-fg-3">
-                        {u.requests} 次请求 · {u.hosts.join(", ")} · {ago(u.lastSeenAt, s.now)}
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                      <AgentIcon
+                        agent={{ id: "unknown", name: "?", kind: "unknown" }}
+                        size={22}
+                        className="text-fg-2"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[12.5px] font-medium text-fg">{u.process}</div>
+                        <div className="truncate text-[11px] text-fg-3">
+                          {u.requests} 次请求 · {u.hosts.join(", ")} · {ago(u.lastSeenAt, s.now)}
+                        </div>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex shrink-0 items-center gap-1.5">
                       <Button
                         size="xs"
                         variant="tinted"
                         onClick={() => s.createAgentFromUnknown(u.id)}
-                        disabled={u.ignored}
                       >
                         <UserPlus className="size-3" /> 添加
                       </Button>
@@ -471,12 +602,15 @@ export function Agents() {
                         size="xs"
                         variant="ghost"
                         onClick={() => s.bypassUnknown(u.id)}
-                        disabled={u.ignored}
                       >
                         绕过
                       </Button>
-                      <Button size="xs" variant="ghost" onClick={() => s.ignoreUnknown(u.id)}>
-                        {u.ignored ? "取消忽略" : "忽略"}
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => void s.ignoreUnknown(u.id, true)}
+                      >
+                        忽略
                       </Button>
                     </div>
                   </div>

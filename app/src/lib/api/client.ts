@@ -284,6 +284,12 @@ export const api = {
   observedSites: (signal?: AbortSignal) =>
     apiRequest<{ sites: ObservedSiteCandidate[] }>("/api/agents/observed-sites", { signal, retry: 1 }),
 
+  ignoreObservedSite: (canonicalHost: string, ignored = true) =>
+    apiRequest<{ ok: true; canonicalHost: string; ignored: boolean }>(
+      "/api/agents/observed-sites/ignore",
+      { method: "POST", body: { canonicalHost, ignored } },
+    ),
+
   inspectAgentPath: (path: string) =>
     apiRequest<PathInspectResult>("/api/agents/inspect-path", { method: "POST", body: { path } }),
 

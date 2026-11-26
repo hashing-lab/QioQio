@@ -326,7 +326,11 @@ type Actions = {
   refreshAgentDiscovery: () => Promise<boolean>;
   createAgentFromUnknown: (uid: string) => void;
   bypassUnknown: (uid: string) => void;
-  ignoreUnknown: (uid: string) => void;
+  ignoreUnknown: (
+    uid: string,
+    ignored?: boolean,
+    opts?: { silent?: boolean },
+  ) => Promise<void> | void;
   saveAgentProfile: (body: { name: string; agentId?: string; strategy: Strategy; description?: string }) => void;
   deleteAgentProfile: (id: string) => void;
   applyAgentProfile: (agentId: string, profileId: string | null) => void;
@@ -951,21 +955,30 @@ export const useQio = create<Store>()(
           })
           .catch((e: unknown) => toastApiError(get, e));
       },
-      ignoreUnknown: (uid) => {
+      ignoreUnknown: async (uid, ignored, opts) => {
         const demo = demoImpl();
-        if (demo) return demo.ignoreUnknown(uid);
+        if (demo) return demo.ignoreUnknown(uid, ignored, opts);
         const current = get().unknown.find((x) => x.id === uid);
-        const nextIgnored = !(current?.ignored ?? false);
-        api
-          .ignoreUnknown(uid, nextIgnored)
-          .then(async () => {
-            await refreshUnknown();
+        const nextIgnored = ignored ?? !(current?.ignored ?? false);
+        try {
+          await api.ignoreUnknown(uid, nextIgnored);
+          await refreshUnknown();
+          if (!opts?.silent) {
             get().toast({
               tone: "ok",
               title: nextIgnored ? "已忽略" : "已恢复关注",
+              action: nextIgnored
+                ? {
+                    label: "撤销",
+                    run: () => void get().ignoreUnknown(uid, false, { silent: true }),
+                  }
+                : undefined,
             });
-          })
-          .catch((e: unknown) => toastApiError(get, e));
+          }
+        } catch (e: unknown) {
+          toastApiError(get, e);
+          throw e;
+        }
       },
       saveAgentProfile: (body) => {
         if (demoImpl()) return;

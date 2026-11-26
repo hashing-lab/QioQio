@@ -534,6 +534,9 @@ async fn route(
         }
         (&Method::GET, ["agents", "templates"]) => list_agent_templates(rt, cors),
         (&Method::GET, ["agents", "observed-sites"]) => list_observed_sites_handler(rt, cors),
+        (&Method::POST, ["agents", "observed-sites", "ignore"]) => {
+            ignore_observed_site_handler(rt, body, cors)
+        }
         (&Method::POST, ["agents", "inspect-path"]) => inspect_agent_path_handler(rt, body, cors),
         (&Method::GET, ["agents", "unknown"]) => unknown_agents_list(rt, cors),
         (&Method::POST, ["agents", "unknown", id, "ignore"]) => {
@@ -4012,6 +4015,46 @@ fn list_observed_sites_handler(
 ) -> Response<BoxBody> {
     let sites = rt.agents.list_observed_sites(&rt.requests);
     json_response(StatusCode::OK, json!({ "sites": sites }), cors)
+}
+
+fn ignore_observed_site_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let raw_host = body
+        .get("canonicalHost")
+        .or_else(|| body.get("host"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ignored = body
+        .get("ignored")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    match rt.agents.set_observed_site_ignored(raw_host, ignored) {
+        Ok(canonical_host) => {
+            rt.bus.publish(
+                "agent.seen",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "canonicalHost": canonical_host, "ignored": ignored }),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({ "ok": true, "canonicalHost": canonical_host, "ignored": ignored }),
+                cors,
+            )
+        }
+        Err(detail) if detail.contains("invalid") => bad_request(&detail, cors),
+        Err(detail) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &ApiError::new(codes::INTERNAL).with_detail(detail),
+            cors,
+        ),
+    }
 }
 
 fn inspect_agent_path_handler(

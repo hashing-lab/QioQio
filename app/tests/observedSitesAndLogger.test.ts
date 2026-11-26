@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { countPendingDiscoveries, filterPendingObservedSites } from "@/core/agentDiscovery";
 import type { ObservedSiteCandidate } from "@/lib/api/schema";
 import { formatErrorDetail, redactDiagnosticText } from "@/lib/diagnostics/appLogger";
 
@@ -51,5 +52,55 @@ describe("ObservedSiteCandidate defensive handling & runtime logger", () => {
     const strFormatted = formatErrorDetail("network failure", { retry: 2 });
     expect(strFormatted).toContain("network failure");
     expect(strFormatted).toContain("retry=2");
+  });
+
+  test("filterPendingObservedSites and countPendingDiscoveries exclude ignored items", () => {
+    const sites: ObservedSiteCandidate[] = [
+      {
+        host: "chatgpt.com",
+        canonicalHost: "chatgpt.com",
+        name: "ChatGPT Web",
+        siteUrl: "https://chatgpt.com",
+        protocolCapability: "site_adapter_enhanced",
+        requests: 4,
+        lastSeenAt: 2000,
+        alreadyRegistered: false,
+      },
+      {
+        host: "claude.ai",
+        canonicalHost: "claude.ai",
+        name: "Claude Web",
+        siteUrl: "https://claude.ai",
+        protocolCapability: "site_adapter_enhanced",
+        requests: 3,
+        lastSeenAt: 1900,
+        alreadyRegistered: false,
+        ignored: true,
+      },
+      {
+        host: "deepseek.com",
+        canonicalHost: "chat.deepseek.com",
+        name: "DeepSeek Web",
+        siteUrl: "https://chat.deepseek.com",
+        protocolCapability: "site_adapter_enhanced",
+        requests: 2,
+        lastSeenAt: 1800,
+        alreadyRegistered: true,
+      },
+    ];
+    const pendingSites = filterPendingObservedSites(sites, new Set<string>());
+    expect(pendingSites.map((s) => s.canonicalHost)).toEqual(["chatgpt.com"]);
+    expect(
+      countPendingDiscoveries(pendingSites, [
+        { ignored: false },
+        { ignored: true },
+      ]),
+    ).toBe(2);
+
+    const allIgnoredSites = filterPendingObservedSites(
+      sites.map((s) => ({ ...s, ignored: true })),
+      new Set<string>(),
+    );
+    expect(countPendingDiscoveries(allIgnoredSites, [{ ignored: true }])).toBe(0);
   });
 });

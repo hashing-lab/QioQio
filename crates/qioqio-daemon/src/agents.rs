@@ -468,6 +468,8 @@ struct PersistedAgentsFile {
     agents: BTreeMap<String, StoredAgentDef>,
     #[serde(default)]
     unknown: BTreeMap<String, StoredUnknownEntry>,
+    #[serde(default)]
+    ignored_observed_sites: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1870,6 +1872,10 @@ impl AgentRegistry {
                         guard.agents_doc.agents.remove(&oldest_unpinned);
                     }
                     guard.agents_doc.agents.insert(id.clone(), def);
+                    guard.agents_doc.ignored_observed_sites.remove(&canonical_host);
+                    for domain in &guard.agents_doc.agents[&id].site_domains.clone().unwrap_or_default() {
+                        guard.agents_doc.ignored_observed_sites.remove(&normalize_host_token(domain));
+                    }
                     (id, guard.agents_doc.clone())
                 }
             };
@@ -2737,6 +2743,10 @@ impl AgentRegistry {
                 let web_key = format!("web:{canonical_host}");
                 let existing =
                     find_existing_web_agent_id(&guard.agents_doc.agents, &web_key, &canonical_host);
+                let is_ignored = guard
+                    .agents_doc
+                    .ignored_observed_sites
+                    .contains(&canonical_host);
                 let mut domains: BTreeSet<String> = acc.domains;
                 domains.insert(canonical_host.clone());
                 if let Some(t) = tpl {
@@ -2767,15 +2777,58 @@ impl AgentRegistry {
                     browsers: acc.browsers.into_iter().collect(),
                     already_registered: existing.is_some(),
                     existing_agent_id: existing,
+                    ignored: Some(is_ignored),
                 }
             })
             .collect();
         out.sort_by(|a, b| {
-            b.last_seen_at
-                .total_cmp(&a.last_seen_at)
+            a.ignored
+                .unwrap_or(false)
+                .cmp(&b.ignored.unwrap_or(false))
+                .then_with(|| b.last_seen_at.total_cmp(&a.last_seen_at))
                 .then_with(|| b.requests.cmp(&a.requests))
         });
         out
+    }
+
+    /// 忽略 / 取消忽略已观察候选站点（持久化至 `<home>/config/agents.json`）。
+    ///
+    /// # Errors
+    /// host 非法或持久化失败。
+    pub fn set_observed_site_ignored(
+        &self,
+        raw_host: &str,
+        ignored: bool,
+    ) -> Result<String, String> {
+        let normalized = normalize_host_token(raw_host);
+        if normalized.is_empty() {
+            return Err("invalid site host".to_string());
+        }
+        let canonical_host = match_web_template_by_host(&normalized)
+            .map(|t| t.canonical_host.to_string())
+            .unwrap_or_else(|| canonicalize_site_host_for_observation(&normalized));
+        let doc = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if ignored {
+                guard
+                    .agents_doc
+                    .ignored_observed_sites
+                    .insert(canonical_host.clone());
+            } else {
+                guard
+                    .agents_doc
+                    .ignored_observed_sites
+                    .remove(&canonical_host);
+            }
+            guard.agents_doc.clone()
+        };
+        if let Some(path) = self.agents_path.as_deref() {
+            write_agents_strict(path, &doc)?;
+        }
+        Ok(canonical_host)
     }
 }
 
@@ -5095,6 +5148,90 @@ mod tests {
         assert_eq!(
             resolve_agent_current_model(&def, &default_route_rules, Some(&tmp)),
             (Some("deepseek-reasoner".into()), Some("route_rule".into()))
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn observed_site_ignore_persists_and_can_be_restored() {
+        let tmp = std::env::temp_dir().join(format!(
+            "qioqio-observed-site-ignore-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let agents_path = tmp.join("agents.json");
+        let profiles_path = tmp.join("agent-profiles.json");
+        let reg = AgentRegistry::load_or_init(agents_path.clone(), profiles_path.clone());
+        let req_store = RequestStore::new();
+        let procs = FakeProcessInfo::default();
+
+        reg.observe_flow(
+            &FlowRecord {
+                host: "chatgpt.com".into(),
+                user_agent_family: Some("chrome".into()),
+                app: "Google Chrome".into(),
+                identity_key: "bundle:com.google.Chrome".into(),
+                identity_source: AttributionSource::SocketAttribution,
+                identity_confidence: AttributionConfidence::BestEffort,
+                client_pid: Some(4100),
+                ..FlowRecord::default()
+            },
+            &FlowObservationContext {
+                executable: Some(
+                    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into(),
+                ),
+                ..FlowObservationContext::default()
+            },
+            &procs,
+            2_000.0,
+            None,
+        );
+
+        assert_eq!(
+            reg.set_observed_site_ignored("chatgpt.com", true).unwrap(),
+            "chatgpt.com"
+        );
+        let after_ignore = reg.list_observed_sites(&req_store);
+        assert_eq!(after_ignore[0].ignored, Some(true));
+
+        // 模拟重启后从磁盘重新加载并收到新请求，仍保持 ignored = Some(true)
+        let reloaded = AgentRegistry::load_or_init(agents_path, profiles_path);
+        reloaded.observe_flow(
+            &FlowRecord {
+                host: "chatgpt.com".into(),
+                user_agent_family: Some("chrome".into()),
+                app: "Google Chrome".into(),
+                identity_key: "bundle:com.google.Chrome".into(),
+                identity_source: AttributionSource::SocketAttribution,
+                identity_confidence: AttributionConfidence::BestEffort,
+                client_pid: Some(4100),
+                ..FlowRecord::default()
+            },
+            &FlowObservationContext {
+                executable: Some(
+                    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into(),
+                ),
+                ..FlowObservationContext::default()
+            },
+            &procs,
+            3_000.0,
+            None,
+        );
+        assert_eq!(
+            reloaded.list_observed_sites(&req_store)[0].ignored,
+            Some(true)
+        );
+
+        assert_eq!(
+            reloaded
+                .set_observed_site_ignored("chatgpt.com", false)
+                .unwrap(),
+            "chatgpt.com"
+        );
+        assert_eq!(
+            reloaded.list_observed_sites(&req_store)[0].ignored,
+            Some(false)
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

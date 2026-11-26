@@ -3869,6 +3869,8 @@ pub struct ObservedSiteCandidate {
     pub already_registered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignored: Option<bool>,
 }
 
 /// `POST /api/agents/inspect-path` 本机 CLI / .app 路径解析与查重结果。
@@ -4967,6 +4969,7 @@ mod tests {
             browsers: Vec::new(),
             already_registered: false,
             existing_agent_id: None,
+            ignored: None,
         };
         let value = serde_json::to_value(&candidate).unwrap();
         assert_eq!(value.get("browsers"), Some(&serde_json::json!([])));

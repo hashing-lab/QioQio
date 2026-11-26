@@ -143,6 +143,7 @@ export type ObservedSiteCandidate = {
   browsers?: string[];
   alreadyRegistered: boolean;
   existingAgentId?: string;
+  ignored?: boolean;
 };
 
 export type PathInspectResult = {
