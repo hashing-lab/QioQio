@@ -4,6 +4,11 @@ import type { UsageReport } from "@/lib/api/schema";
 import { api } from "@/lib/api/client";
 import { requestFromCanonical } from "@/lib/api/adapters";
 import { isPassthroughRequest } from "@/core/requestFilters";
+import {
+  isErrorRequestDismissed,
+  isIncidentDismissed,
+  isProviderAlertDismissed,
+} from "@/core/dismissedNotices";
 import { summarizeCapabilities } from "@/lib/capabilities/selectors";
 import { useQio } from "@/store/useQio";
 import { strategyTag } from "@/components/agents/strategyTag";
@@ -60,19 +65,31 @@ export function Home() {
       ? `${Math.round(((serverTodayReqs - serverTodayErrs) / serverTodayReqs) * 100)}%`
       : "—";
 
-  const failingProviders = s.providers.filter((x) => x.health === "down");
+  const failingProviders = React.useMemo(
+    () =>
+      s.providers.filter(
+        (x) => x.health === "down" && !isProviderAlertDismissed(s.dismissedNotices, x),
+      ),
+    [s.providers, s.dismissedNotices],
+  );
   const pendingApprovals = s.capabilityApprovals.pending.length;
   const capSummary = React.useMemo(
     () => summarizeCapabilities(s.capabilities, s.plugins),
     [s.capabilities, s.plugins],
   );
   const recentErrors = React.useMemo(
-    () => s.requests.filter((r) => r.status === "error").slice(0, 3),
-    [s.requests],
+    () =>
+      s.requests
+        .filter((r) => r.status === "error" && !isErrorRequestDismissed(s.dismissedNotices, r.id))
+        .slice(0, 3),
+    [s.requests, s.dismissedNotices],
   );
   const recentIncidents = React.useMemo(
-    () => s.events.filter((e) => e.level === "error").slice(0, 2),
-    [s.events],
+    () =>
+      s.events
+        .filter((e) => e.level === "error" && !isIncidentDismissed(s.dismissedNotices, e.id))
+        .slice(0, 2),
+    [s.events, s.dismissedNotices],
   );
   const hasActionItems =
     failingProviders.length > 0 ||
@@ -213,16 +230,25 @@ export function Home() {
                     <b>{failingProviders.map((x) => x.name).join("、")}</b> 连接异常
                   </span>
                 </div>
-                <Button
-                  size="xs"
-                  onClick={() => {
-                    s.setFocusProvider(failingProviders[0]?.id ?? null);
-                    s.setProvidersTab("providers");
-                    s.setPage("providers");
-                  }}
-                >
-                  排查供应商 <ArrowRight className="size-3" />
-                </Button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Button
+                    size="xs"
+                    onClick={() => {
+                      s.setFocusProvider(failingProviders[0]?.id ?? null);
+                      s.setProvidersTab("providers");
+                      s.setPage("providers");
+                    }}
+                  >
+                    排查供应商 <ArrowRight className="size-3" />
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => s.dismissProviderAlerts(failingProviders)}
+                  >
+                    忽略
+                  </Button>
+                </div>
               </div>
             )}
             {capSummary.unresolvedConflictsCount > 0 && (
@@ -243,41 +269,65 @@ export function Home() {
               </div>
             )}
             {recentErrors.map((errReq) => (
-              <button
+              <div
                 key={errReq.id}
-                type="button"
-                onClick={() => s.openRequest(errReq.id)}
-                className="flex w-full items-center gap-3 px-4 py-2 text-left text-[12px] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                className="flex items-center gap-2 px-4 py-1.5 text-[12px] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
               >
-                <AlertTriangle className="size-3.5 shrink-0 text-err" />
-                <span className="w-[58px] shrink-0 font-mono text-[11px] text-fg-3 tabular">
-                  {clock(errReq.ts)}
-                </span>
-                <span className="min-w-0 flex-1 truncate text-fg">
-                  {errReq.provider} · {errReq.actualModel ?? errReq.originalModel ?? errReq.endpoint}
-                </span>
-                <span className="max-w-[40%] truncate text-[11.5px] text-fg-2">
-                  {errReq.error ?? `HTTP ${errReq.code ?? "错误"}`}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => s.openRequest(errReq.id)}
+                  className="flex min-w-0 flex-1 items-center gap-3 py-0.5 text-left"
+                >
+                  <AlertTriangle className="size-3.5 shrink-0 text-err" />
+                  <span className="w-[58px] shrink-0 font-mono text-[11px] text-fg-3 tabular">
+                    {clock(errReq.ts)}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-fg">
+                    {errReq.provider} · {errReq.actualModel ?? errReq.originalModel ?? errReq.endpoint}
+                  </span>
+                  <span className="max-w-[40%] truncate text-[11.5px] text-fg-2">
+                    {errReq.error ?? `HTTP ${errReq.code ?? "错误"}`}
+                  </span>
+                </button>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  className="shrink-0"
+                  onClick={() => s.dismissErrorRequests([errReq.id])}
+                >
+                  忽略
+                </Button>
+              </div>
             ))}
             {recentIncidents.map((inc) => (
-              <button
+              <div
                 key={inc.id}
-                type="button"
-                onClick={() => {
-                  s.setNetworkTab("diagnostics");
-                  s.setPage("diagnostics");
-                }}
-                className="flex w-full items-center gap-3 px-4 py-2 text-left text-[12px] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                className="flex items-center gap-2 px-4 py-1.5 text-[12px] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
               >
-                <AlertTriangle className="size-3.5 shrink-0 text-warn" />
-                <span className="w-[58px] shrink-0 font-mono text-[11px] text-fg-3 tabular">
-                  {clock(inc.at)}
-                </span>
-                <span className="font-medium text-fg">{inc.title}</span>
-                {inc.detail && <span className="truncate text-fg-2">{inc.detail}</span>}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    s.setNetworkTab("diagnostics");
+                    s.setPage("diagnostics");
+                  }}
+                  className="flex min-w-0 flex-1 items-center gap-3 py-0.5 text-left"
+                >
+                  <AlertTriangle className="size-3.5 shrink-0 text-warn" />
+                  <span className="w-[58px] shrink-0 font-mono text-[11px] text-fg-3 tabular">
+                    {clock(inc.at)}
+                  </span>
+                  <span className="font-medium text-fg">{inc.title}</span>
+                  {inc.detail && <span className="truncate text-fg-2">{inc.detail}</span>}
+                </button>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  className="shrink-0"
+                  onClick={() => s.dismissIncidents([inc.id])}
+                >
+                  忽略
+                </Button>
+              </div>
             ))}
           </div>
         )}

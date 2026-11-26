@@ -1,5 +1,6 @@
 import { AlertOctagon, AlertTriangle, RotateCcw } from "lucide-react";
 import { useQio } from "@/store/useQio";
+import { isIncidentDismissed, isProviderAlertDismissed } from "@/core/dismissedNotices";
 import { DEMO_MODE } from "@/lib/demo/demoMode";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/controls";
@@ -16,7 +17,9 @@ export function IncidentBanner() {
   let tone: "warn" | "err" = "warn";
   let text: React.ReactNode = null;
   let actions: React.ReactNode = null;
-  const down = s.providers.filter((p) => p.health === "down");
+  const down = s.providers.filter(
+    (p) => p.health === "down" && !isProviderAlertDismissed(s.dismissedNotices, p),
+  );
   // 真实差异：当前系统代理 vs 原始备份的第一处不同（无快照时退回服务名列表）。
   const conflictDetail = (() => {
     for (const c of s.proxy.current) {
@@ -143,11 +146,16 @@ export function IncidentBanner() {
         >
           网络诊断
         </Button>
+        <Button size="xs" variant="ghost" onClick={() => s.dismissProviderAlerts(down)}>
+          忽略
+        </Button>
       </>
     );
   } else {
     // 兜底：显示 /api/diagnostics/events 中最新一条 error 级事件（真实诊断记录）。
-    const latest = s.events.find((e) => e.level === "error");
+    const latest = s.events.find(
+      (e) => e.level === "error" && !isIncidentDismissed(s.dismissedNotices, e.id),
+    );
     if (latest) {
       tone = "err";
       text = (
@@ -157,16 +165,21 @@ export function IncidentBanner() {
         </span>
       );
       actions = (
-        <Button
-          size="xs"
-          variant="ghost"
-          onClick={() => {
-            s.setNetworkTab("diagnostics");
-            s.setPage("diagnostics");
-          }}
-        >
-          网络诊断
-        </Button>
+        <>
+          <Button
+            size="xs"
+            variant="ghost"
+            onClick={() => {
+              s.setNetworkTab("diagnostics");
+              s.setPage("diagnostics");
+            }}
+          >
+            网络诊断
+          </Button>
+          <Button size="xs" variant="ghost" onClick={() => s.dismissIncidents([latest.id])}>
+            忽略
+          </Button>
+        </>
       );
     }
   }

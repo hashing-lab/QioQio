@@ -220,7 +220,20 @@ export function ConflictsView() {
           title="暂无待处理冲突"
         />
       ) : (
-        <SectionCard title={`待处理冲突（${pendingConflicts.length}）`}>
+        <SectionCard
+          title={`待处理冲突（${pendingConflicts.length}）`}
+          action={
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() =>
+                void s.dismissAllCapabilityConflicts(pendingConflicts.map((c) => c.conflictKey))
+              }
+            >
+              全部忽略
+            </Button>
+          }
+        >
           <div className="divide-y divide-line">
             {pendingConflicts.map((conflict) => {
               const res = resolutionForConflict(conflict.conflictKey, snap.governance.resolutions);

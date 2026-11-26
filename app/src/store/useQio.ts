@@ -126,6 +126,7 @@ import type {
   CapabilityPolicies,
   CapabilitySnapshot,
   CapabilityUpdateConfig,
+  CapabilityUpdateItem,
   CapabilityUpdatesSnapshot,
   ConflictResolutionStrategy,
   LoadedSkillResult,
@@ -135,6 +136,18 @@ import type {
   ToolExecutionResult,
   UpstreamSourceSpec,
 } from "@/lib/capabilities/types";
+import {
+  dismissIdsInState,
+  dismissProvidersInState,
+  dismissUpdatesInState,
+  isCapabilityUpdateDismissed,
+  loadDismissedNotices,
+  restoreIdsInState,
+  restoreProvidersInState,
+  restoreUpdatesInState,
+  saveDismissedNotices,
+  type DismissedNoticesState,
+} from "@/core/dismissedNotices";
 import { DEMO_MODE } from "@/lib/demo/demoMode";
 import { emptyCapabilitySnapshot } from "@/lib/capabilities/selectors";
 import {
@@ -254,6 +267,7 @@ export type Data = {
   capabilityUpdates: CapabilityUpdatesSnapshot | null;
   capabilityUpdatesChecking: boolean;
   capabilityUpdatingIds: Record<string, boolean>;
+  dismissedNotices: DismissedNoticesState;
   toolExecutions: { active: ActiveToolSummary[]; recent: ToolExecutionRecord[] };
   capabilityApprovals: ApprovalsSnapshot;
   mcpClientSnippets: McpClientSnippets | null;
@@ -543,9 +557,27 @@ type Actions = {
     canonicalSkillId?: string,
     note?: string,
   ) => Promise<void>;
+  dismissAllCapabilityConflicts: (conflictKeys: string[]) => Promise<void>;
   restoreCapabilityConflict: (conflictKey: string) => Promise<void>;
   dismissNamedConflict: (key: string, dismissed?: boolean) => Promise<void>;
   dismissSimilarCandidate: (candidateId: string, dismissed?: boolean) => Promise<void>;
+  dismissCapabilityUpdates: (
+    items: CapabilityUpdateItem[],
+    opts?: { silent?: boolean },
+  ) => void;
+  restoreCapabilityUpdates: (
+    items: CapabilityUpdateItem[],
+    opts?: { silent?: boolean },
+  ) => void;
+  dismissErrorRequests: (reqIds: string[], opts?: { silent?: boolean }) => void;
+  restoreErrorRequests: (reqIds: string[]) => void;
+  dismissIncidents: (eventIds: string[], opts?: { silent?: boolean }) => void;
+  restoreIncidents: (eventIds: string[]) => void;
+  dismissProviderAlerts: (
+    providers: Pick<Provider, "id" | "lastCheckAt" | "lastError">[],
+    opts?: { silent?: boolean },
+  ) => void;
+  restoreProviderAlerts: (providerIds: string[]) => void;
   updateCapabilityPolicies: (policies: CapabilityPolicies, note?: string) => Promise<void>;
   clearCapabilityActivity: () => Promise<void>;
   refreshCapabilityUpdates: () => Promise<void>;
@@ -645,6 +677,7 @@ function initialData(): Data {
     capabilityUpdates: null,
     capabilityUpdatesChecking: false,
     capabilityUpdatingIds: {},
+    dismissedNotices: loadDismissedNotices(),
     toolExecutions: { active: [], recent: [] },
     capabilityApprovals: { pending: [], recent: [] },
     mcpClientSnippets: null,
@@ -2491,6 +2524,45 @@ export const useQio = create<Store>()(
           toastDetail,
         );
       },
+      dismissAllCapabilityConflicts: async (conflictKeys) => {
+        const uniqueKeys = Array.from(new Set(conflictKeys.filter(Boolean)));
+        if (uniqueKeys.length === 0) return;
+        const keySet = new Set(uniqueKeys);
+        await commitCapabilityGovernance(
+          set,
+          get,
+          (cur) => {
+            const now = Date.now();
+            const existing = cur.governance.resolutions.filter((r) => !keySet.has(r.conflictKey));
+            const appended = uniqueKeys.map((conflictKey) => {
+              const group = cur.conflicts.find((c) => c.conflictKey === conflictKey);
+              const resolvedVariantHashes = group
+                ? Object.fromEntries(group.variants.map((v) => [v.skillId, v.contentHash]))
+                : undefined;
+              return {
+                conflictKey,
+                strategy: "dismissed" as const,
+                resolvedAt: now,
+                resolvedVariantHashes,
+                stale: false,
+              };
+            });
+            return {
+              ...cur.governance,
+              resolutions: [...existing, ...appended],
+            };
+          },
+          {
+            id: `act-conflict-dismiss-all-${Date.now()}`,
+            at: Date.now(),
+            kind: "conflict",
+            title: `批量忽略 ${uniqueKeys.length} 项版本冲突`,
+            source: "qioqio",
+            level: "info",
+          },
+          `已忽略 ${uniqueKeys.length} 项冲突`,
+        );
+      },
       restoreCapabilityConflict: async (conflictKey) => {
         await commitCapabilityGovernance(
           set,
@@ -2592,6 +2664,98 @@ export const useQio = create<Store>()(
           "已清空活动记录",
         );
       },
+      dismissCapabilityUpdates: (items, opts) => {
+        if (items.length === 0) return;
+        const next = dismissUpdatesInState(get().dismissedNotices, items);
+        saveDismissedNotices(next);
+        set({ dismissedNotices: next });
+        if (!opts?.silent) {
+          get().toast({
+            tone: "ok",
+            title: items.length === 1 ? `已忽略 ${items[0].name} 的更新提醒` : `已忽略 ${items.length} 项更新提醒`,
+            action: {
+              label: "撤销",
+              run: () => get().restoreCapabilityUpdates(items, { silent: true }),
+            },
+          });
+        }
+      },
+      restoreCapabilityUpdates: (items, opts) => {
+        if (items.length === 0) return;
+        const next = restoreUpdatesInState(get().dismissedNotices, items);
+        saveDismissedNotices(next);
+        set({ dismissedNotices: next });
+        if (!opts?.silent) {
+          get().toast({ tone: "ok", title: "已恢复更新提醒" });
+        }
+      },
+      dismissErrorRequests: (reqIds, opts) => {
+        if (reqIds.length === 0) return;
+        const next = dismissIdsInState(get().dismissedNotices, "errors", reqIds);
+        saveDismissedNotices(next);
+        set({ dismissedNotices: next });
+        if (!opts?.silent) {
+          get().toast({
+            tone: "ok",
+            title: "已忽略错误提醒",
+            action: {
+              label: "撤销",
+              run: () => get().restoreErrorRequests(reqIds),
+            },
+          });
+        }
+      },
+      restoreErrorRequests: (reqIds) => {
+        if (reqIds.length === 0) return;
+        const next = restoreIdsInState(get().dismissedNotices, "errors", reqIds);
+        saveDismissedNotices(next);
+        set({ dismissedNotices: next });
+      },
+      dismissIncidents: (eventIds, opts) => {
+        if (eventIds.length === 0) return;
+        const next = dismissIdsInState(get().dismissedNotices, "incidents", eventIds);
+        saveDismissedNotices(next);
+        set({ dismissedNotices: next });
+        if (!opts?.silent) {
+          get().toast({
+            tone: "ok",
+            title: "已忽略异常提醒",
+            action: {
+              label: "撤销",
+              run: () => get().restoreIncidents(eventIds),
+            },
+          });
+        }
+      },
+      restoreIncidents: (eventIds) => {
+        if (eventIds.length === 0) return;
+        const next = restoreIdsInState(get().dismissedNotices, "incidents", eventIds);
+        saveDismissedNotices(next);
+        set({ dismissedNotices: next });
+      },
+      dismissProviderAlerts: (providers, opts) => {
+        if (providers.length === 0) return;
+        const next = dismissProvidersInState(get().dismissedNotices, providers);
+        saveDismissedNotices(next);
+        set({ dismissedNotices: next });
+        if (!opts?.silent) {
+          const ids = providers.map((p) => p.id);
+          get().toast({
+            tone: "ok",
+            title: "已忽略供应商连接异常提醒",
+            action: {
+              label: "撤销",
+              run: () => get().restoreProviderAlerts(ids),
+            },
+          });
+        }
+      },
+      restoreProviderAlerts: (providerIds) => {
+        if (providerIds.length === 0) return;
+        const next = restoreProvidersInState(get().dismissedNotices, providerIds);
+        saveDismissedNotices(next);
+        set({ dismissedNotices: next });
+      },
       refreshCapabilityUpdates: async () => {
         if (DEMO_MODE) return;
         await refreshCapabilityUpdates();
@@ -2600,9 +2764,19 @@ export const useQio = create<Store>()(
         if (DEMO_MODE) return;
         set({ capabilityUpdatesChecking: true });
         try {
+          if (target) {
+            const restored = restoreUpdatesInState(get().dismissedNotices, [target]);
+            if (restored !== get().dismissedNotices) {
+              saveDismissedNotices(restored);
+              set({ dismissedNotices: restored });
+            }
+          }
           const upd = await api.checkCapabilityUpdates(target);
           set({ capabilityUpdates: upd });
-          const availCount = upd.items.filter((i) => i.status === "update_available").length;
+          const dismissed = get().dismissedNotices;
+          const availCount = upd.items.filter(
+            (i) => i.status === "update_available" && !isCapabilityUpdateDismissed(dismissed, i),
+          ).length;
           get().toast({
             tone: availCount > 0 ? "info" : "ok",
             title: availCount > 0 ? `发现 ${availCount} 项可用更新` : "已是最新版本",

@@ -1,7 +1,8 @@
 import * as React from "react";
-import { ArrowUpCircle, Download, Link2, Lock, Plus, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
+import { ArrowUpCircle, ChevronRight, Download, Link2, Lock, Plus, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
 import { useQio } from "@/store/useQio";
 import { effectiveSkillState } from "@/lib/capabilities/selectors";
+import { isCapabilityUpdateDismissed } from "@/core/dismissedNotices";
 import type { CapabilityUpdateItem, DiscoveredSkillRecord, LoadedSkillResult } from "@/lib/capabilities/types";
 import { clock } from "@/lib/format";
 import { cn } from "@/lib/cn";
@@ -45,6 +46,13 @@ export function SkillsView() {
   const [bindRepo, setBindRepo] = React.useState("");
   const [bindPath, setBindPath] = React.useState("");
   const [bindRawUrl, setBindRawUrl] = React.useState("");
+  const [updatesOpen, setUpdatesOpen] = React.useState(false);
+
+  const skillById = React.useMemo(() => {
+    const map = new Map<string, DiscoveredSkillRecord>();
+    for (const sk of snap.skills) map.set(sk.id, sk);
+    return map;
+  }, [snap.skills]);
 
   const skillUpdatesById = React.useMemo(() => {
     const map = new Map<string, CapabilityUpdateItem>();
@@ -54,17 +62,39 @@ export function SkillsView() {
     return map;
   }, [s.capabilityUpdates]);
 
-  const availableUpdates = React.useMemo(
+  const allAvailableSkillUpdates = React.useMemo(
     () =>
       (s.capabilityUpdates?.items ?? []).filter(
         (it) => it.targetKind === "skill" && it.status === "update_available",
       ),
     [s.capabilityUpdates],
   );
-  const managedUpdatableCount = React.useMemo(
-    () => availableUpdates.filter((it) => it.managedByQioqio).length,
+
+  const availableUpdates = React.useMemo(
+    () =>
+      allAvailableSkillUpdates.filter(
+        (it) => !isCapabilityUpdateDismissed(s.dismissedNotices, it),
+      ),
+    [allAvailableSkillUpdates, s.dismissedNotices],
+  );
+  const managedUpdatableItems = React.useMemo(
+    () => availableUpdates.filter((it) => it.managedByQioqio),
     [availableUpdates],
   );
+  const managedUpdatableCount = managedUpdatableItems.length;
+  const hasDismissedManaged = React.useMemo(
+    () =>
+      allAvailableSkillUpdates.some(
+        (it) => it.managedByQioqio && isCapabilityUpdateDismissed(s.dismissedNotices, it),
+      ),
+    [allAvailableSkillUpdates, s.dismissedNotices],
+  );
+
+  React.useEffect(() => {
+    if (availableUpdates.length === 0) {
+      setUpdatesOpen(false);
+    }
+  }, [availableUpdates.length]);
 
   React.useEffect(() => {
     setLoadedPreview(null);
@@ -176,19 +206,123 @@ export function SkillsView() {
       </div>
 
       {availableUpdates.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/30 bg-accent/5 px-4 py-2 text-[12px]">
-          <span className="font-medium text-fg">
-            发现 {availableUpdates.length} 个 Skill 有可用更新
-          </span>
-          {managedUpdatableCount > 0 && (
-            <Button
-              size="xs"
-              variant="tinted"
-              disabled={s.capabilityUpdatesChecking}
-              onClick={() => void s.applyAllCapabilityUpdates()}
+        <div className="overflow-hidden rounded-xl border border-accent/25 bg-accent-soft/50">
+          <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+            <button
+              type="button"
+              onClick={() => setUpdatesOpen((v) => !v)}
+              className="flex min-w-0 flex-1 items-center gap-2 text-left text-[12.5px] font-medium text-fg"
             >
-              <ArrowUpCircle className="size-3" /> 一键更新托管项（{managedUpdatableCount}）
-            </Button>
+              <ChevronRight
+                className={cn(
+                  "size-3.5 shrink-0 text-fg-3 transition-transform",
+                  updatesOpen && "rotate-90",
+                )}
+              />
+              <span className="truncate">
+                {`发现 ${availableUpdates.length} 个 Skill 有可用更新`}
+              </span>
+            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {managedUpdatableCount > 0 && (
+                <Button
+                  size="xs"
+                  variant="tinted"
+                  disabled={s.capabilityUpdatesChecking}
+                  onClick={() => {
+                    if (!hasDismissedManaged) {
+                      void s.applyAllCapabilityUpdates();
+                      return;
+                    }
+                    void (async () => {
+                      for (const it of managedUpdatableItems) {
+                        await s.applyCapabilityUpdate("skill", it.targetId);
+                      }
+                    })();
+                  }}
+                >
+                  <ArrowUpCircle className="size-3" /> 一键更新托管项（{managedUpdatableCount}）
+                </Button>
+              )}
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  setUpdatesOpen(false);
+                  s.dismissCapabilityUpdates(availableUpdates);
+                }}
+              >
+                忽略
+              </Button>
+              <Button size="xs" variant="ghost" onClick={() => setUpdatesOpen((v) => !v)}>
+                {updatesOpen ? "收起" : "查看"}
+              </Button>
+            </div>
+          </div>
+          {updatesOpen && (
+            <div className="divide-y divide-line border-t border-line bg-raised">
+              {availableUpdates.map((it) => {
+                const targetSkill = skillById.get(it.targetId);
+                const updating = Boolean(s.capabilityUpdatingIds[`skill:${it.targetId}`]);
+                return (
+                  <div
+                    key={it.targetId}
+                    className="flex items-center justify-between gap-3 px-4 py-2.5 text-[12px]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (targetSkill) setInspectSkill(targetSkill);
+                      }}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-[12.5px] font-medium text-fg">
+                          {it.name}
+                        </span>
+                        {targetSkill && (
+                          <span className="shrink-0 text-[11px] text-fg-3">
+                            {targetSkill.sourceLabel}
+                          </span>
+                        )}
+                        {it.readOnly && (
+                          <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] text-fg-3">
+                            <Lock className="size-2.5" /> 只读
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate text-[11px] text-fg-3">
+                        {`v${it.localVersion || "?"} → ${it.remoteVersion ?? "新版本"}`}
+                        {it.sourceLabel ? ` · ${it.sourceLabel}` : ""}
+                      </div>
+                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant="tinted"
+                        disabled={updating}
+                        title={
+                          it.managedByQioqio
+                            ? "更新至上游最新版本"
+                            : "外部目录只读，将在 QioQio 中安装最新副本"
+                        }
+                        onClick={() => void s.applyCapabilityUpdate("skill", it.targetId)}
+                      >
+                        <ArrowUpCircle className="size-3" />
+                        {updating ? "更新中…" : it.managedByQioqio ? "更新" : "安装新版"}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => s.dismissCapabilityUpdates([it])}
+                      >
+                        忽略
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           )}
         </div>
       )}
@@ -221,6 +355,9 @@ export function SkillsView() {
             {enriched.map(({ skill, eff, upd }) => {
               const localToggle = snap.governance.skillEnabled[skill.id] !== false;
               const updating = Boolean(s.capabilityUpdatingIds[`skill:${skill.id}`]);
+              const hasActiveUpdate =
+                upd?.status === "update_available" &&
+                !isCapabilityUpdateDismissed(s.dismissedNotices, upd);
               const conflictStatus =
                 eff.canonicalStatus === "conflict_unresolved"
                   ? "unresolved"
@@ -247,7 +384,7 @@ export function SkillsView() {
                           <Lock className="size-2.5" /> 只读
                         </span>
                       )}
-                      {upd?.status === "update_available" && <Chip tone="info">有更新</Chip>}
+                      {hasActiveUpdate && <Chip tone="info">有更新</Chip>}
                       {conflictStatus === "unresolved" && <Chip tone="warn">版本冲突</Chip>}
                       {conflictStatus === "suppressed" && (
                         <span className="text-[11px] text-fg-3">已被选定版本替代</span>
@@ -265,21 +402,30 @@ export function SkillsView() {
                     )}
                   </div>
                   <div className="flex shrink-0 items-center gap-2" onClick={(e) => e.stopPropagation()}>
-                    {upd?.status === "update_available" && (
-                      <Button
-                        size="xs"
-                        variant="tinted"
-                        disabled={updating}
-                        title={
-                          upd.managedByQioqio
-                            ? "更新至上游最新版本"
-                            : "外部目录只读，将在 QioQio 中安装最新副本"
-                        }
-                        onClick={() => void s.applyCapabilityUpdate("skill", skill.id)}
-                      >
-                        <ArrowUpCircle className="size-3" />
-                        {updating ? "更新中…" : upd.managedByQioqio ? "更新" : "安装新版"}
-                      </Button>
+                    {hasActiveUpdate && upd && (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="tinted"
+                          disabled={updating}
+                          title={
+                            upd.managedByQioqio
+                              ? "更新至上游最新版本"
+                              : "外部目录只读，将在 QioQio 中安装最新副本"
+                          }
+                          onClick={() => void s.applyCapabilityUpdate("skill", skill.id)}
+                        >
+                          <ArrowUpCircle className="size-3" />
+                          {updating ? "更新中…" : upd.managedByQioqio ? "更新" : "安装新版"}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => s.dismissCapabilityUpdates([upd])}
+                        >
+                          忽略
+                        </Button>
+                      </>
                     )}
                     {conflictStatus === "unresolved" && (
                       <Button size="xs" onClick={() => s.setCapabilitiesTab("conflicts")}>
@@ -371,9 +517,24 @@ export function SkillsView() {
                         {inspectUpd ? provenanceLabel(inspectUpd.provenance) : "未关联"}
                       </span>
                       {inspectUpd?.status === "update_available" && (
-                        <Chip tone="info">
-                          可更新{inspectUpd.remoteVersion ? ` (${inspectUpd.remoteVersion})` : ""}
-                        </Chip>
+                        <>
+                          {isCapabilityUpdateDismissed(s.dismissedNotices, inspectUpd) ? (
+                            <>
+                              <Chip tone="neutral">已忽略此版本</Chip>
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                onClick={() => s.restoreCapabilityUpdates([inspectUpd])}
+                              >
+                                恢复提醒
+                              </Button>
+                            </>
+                          ) : (
+                            <Chip tone="info">
+                              可更新{inspectUpd.remoteVersion ? ` (${inspectUpd.remoteVersion})` : ""}
+                            </Chip>
+                          )}
+                        </>
                       )}
                       {inspectUpd?.status === "up_to_date" && (
                         <Chip tone="ok">已是最新</Chip>

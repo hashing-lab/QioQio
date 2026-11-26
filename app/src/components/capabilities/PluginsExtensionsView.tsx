@@ -3,6 +3,7 @@ import {
   ArrowUpCircle,
   ArrowUpRight,
   Blocks,
+  ChevronRight,
   History,
   Plus,
   RefreshCw,
@@ -13,6 +14,7 @@ import {
 } from "lucide-react";
 import type { PluginManifest, PluginRecord, PluginValidationResult } from "@/lib/api/schema";
 import type { CapabilityUpdateItem } from "@/lib/capabilities/types";
+import { isCapabilityUpdateDismissed } from "@/core/dismissedNotices";
 import { useQio } from "@/store/useQio";
 import { clock } from "@/lib/format";
 import { cn } from "@/lib/cn";
@@ -30,6 +32,13 @@ export function PluginsExtensionsView() {
   const [configDraft, setConfigDraft] = React.useState("{}");
   const [detailPlugin, setDetailPlugin] = React.useState<PluginRecord | null>(null);
   const [techOpen, setTechOpen] = React.useState(false);
+  const [updatesOpen, setUpdatesOpen] = React.useState(false);
+
+  const pluginById = React.useMemo(() => {
+    const map = new Map<string, PluginRecord>();
+    for (const p of s.plugins) map.set(p.manifest.pluginId, p);
+    return map;
+  }, [s.plugins]);
 
   const pluginUpdatesById = React.useMemo(() => {
     const map = new Map<string, CapabilityUpdateItem>();
@@ -38,6 +47,23 @@ export function PluginsExtensionsView() {
     }
     return map;
   }, [s.capabilityUpdates]);
+
+  const availablePluginUpdates = React.useMemo(
+    () =>
+      (s.capabilityUpdates?.items ?? []).filter(
+        (it) =>
+          it.targetKind === "plugin" &&
+          it.status === "update_available" &&
+          !isCapabilityUpdateDismissed(s.dismissedNotices, it),
+      ),
+    [s.capabilityUpdates, s.dismissedNotices],
+  );
+
+  React.useEffect(() => {
+    if (availablePluginUpdates.length === 0) {
+      setUpdatesOpen(false);
+    }
+  }, [availablePluginUpdates.length]);
 
   const filteredPlugins = React.useMemo(() => {
     const q = pluginQuery.trim().toLowerCase();
@@ -116,6 +142,91 @@ export function PluginsExtensionsView() {
         </div>
       </div>
 
+      {availablePluginUpdates.length > 0 && (
+        <div className="overflow-hidden rounded-xl border border-accent/25 bg-accent-soft/50">
+          <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+            <button
+              type="button"
+              onClick={() => setUpdatesOpen((v) => !v)}
+              className="flex min-w-0 flex-1 items-center gap-2 text-left text-[12.5px] font-medium text-fg"
+            >
+              <ChevronRight
+                className={cn(
+                  "size-3.5 shrink-0 text-fg-3 transition-transform",
+                  updatesOpen && "rotate-90",
+                )}
+              />
+              <span className="truncate">
+                {`发现 ${availablePluginUpdates.length} 个插件有可用更新`}
+              </span>
+            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  setUpdatesOpen(false);
+                  s.dismissCapabilityUpdates(availablePluginUpdates);
+                }}
+              >
+                忽略
+              </Button>
+              <Button size="xs" variant="ghost" onClick={() => setUpdatesOpen((v) => !v)}>
+                {updatesOpen ? "收起" : "查看"}
+              </Button>
+            </div>
+          </div>
+          {updatesOpen && (
+            <div className="divide-y divide-line border-t border-line bg-raised">
+              {availablePluginUpdates.map((it) => {
+                const targetPlugin = pluginById.get(it.targetId);
+                const updating = Boolean(s.capabilityUpdatingIds[`plugin:${it.targetId}`]);
+                return (
+                  <div
+                    key={it.targetId}
+                    className="flex items-center justify-between gap-3 px-4 py-2.5 text-[12px]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (targetPlugin) {
+                          setTechOpen(false);
+                          setDetailPlugin(targetPlugin);
+                        }
+                      }}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="truncate text-[12.5px] font-medium text-fg">{it.name}</div>
+                      <div className="truncate text-[11px] text-fg-3">
+                        {`v${it.localVersion || "?"} → ${it.remoteVersion ? `v${it.remoteVersion}` : "新版本"}`}
+                        {it.sourceLabel ? ` · ${it.sourceLabel}` : ""}
+                      </div>
+                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant="tinted"
+                        disabled={updating}
+                        onClick={() => void s.applyCapabilityUpdate("plugin", it.targetId)}
+                      >
+                        <ArrowUpCircle className="size-3" /> {updating ? "更新中…" : "更新"}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => s.dismissCapabilityUpdates([it])}
+                      >
+                        忽略
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       <SectionCard>
         {filteredPlugins.length === 0 ? (
           <div className="p-4">
@@ -141,6 +252,9 @@ export function PluginsExtensionsView() {
             {filteredPlugins.map((p) => {
               const enabled = p.state === "enabled";
               const upd = pluginUpdatesById.get(p.manifest.pluginId);
+              const hasActiveUpdate =
+                upd?.status === "update_available" &&
+                !isCapabilityUpdateDismissed(s.dismissedNotices, upd);
               const updating = Boolean(s.capabilityUpdatingIds[`plugin:${p.manifest.pluginId}`]);
               return (
                 <div
@@ -162,7 +276,7 @@ export function PluginsExtensionsView() {
                         label={enabled ? "已启用" : p.lastError ? "异常" : "已停用"}
                         compact
                       />
-                      {upd?.status === "update_available" && (
+                      {hasActiveUpdate && upd && (
                         <Chip tone="info">
                           有更新{upd.remoteVersion ? ` v${upd.remoteVersion}` : ""}
                         </Chip>
@@ -179,15 +293,24 @@ export function PluginsExtensionsView() {
                     className="flex shrink-0 items-center gap-2"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    {upd?.status === "update_available" && (
-                      <Button
-                        size="xs"
-                        variant="tinted"
-                        disabled={updating}
-                        onClick={() => void s.applyCapabilityUpdate("plugin", p.manifest.pluginId)}
-                      >
-                        <ArrowUpCircle className="size-3" /> {updating ? "更新中…" : "更新"}
-                      </Button>
+                    {hasActiveUpdate && upd && (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="tinted"
+                          disabled={updating}
+                          onClick={() => void s.applyCapabilityUpdate("plugin", p.manifest.pluginId)}
+                        >
+                          <ArrowUpCircle className="size-3" /> {updating ? "更新中…" : "更新"}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => s.dismissCapabilityUpdates([upd])}
+                        >
+                          忽略
+                        </Button>
+                      </>
                     )}
                     <Button size="xs" onClick={() => openConfig(p)}>
                       <SlidersHorizontal className="size-3" /> 配置
