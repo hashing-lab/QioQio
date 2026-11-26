@@ -1423,6 +1423,23 @@ fn build_classifier_http_payload(
             });
             (url, headers, serde_json::to_vec(&body).unwrap_or_default())
         }
+        ProviderProtocol::Gemini => {
+            let url = if base.contains(":generateContent") {
+                base.to_string()
+            } else if base.ends_with("/v1beta") || base.ends_with("/v1") {
+                format!("{base}/models/{model}:generateContent")
+            } else {
+                format!("{base}/v1beta/models/{model}:generateContent")
+            };
+            if !secret.is_empty() {
+                headers.push(("x-goog-api-key".to_string(), secret.to_string()));
+            }
+            let body = serde_json::json!({
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0, "maxOutputTokens": 120},
+            });
+            (url, headers, serde_json::to_vec(&body).unwrap_or_default())
+        }
         _ => {
             let url = if base.ends_with("/chat/completions") {
                 base.to_string()
@@ -1460,6 +1477,17 @@ fn extract_classifier_message_text(bytes: &[u8]) -> Option<String> {
         .get("content")
         .and_then(|c| c.get(0))
         .and_then(|c| c.get("text"))
+        .and_then(|s| s.as_str())
+    {
+        return Some(txt.to_string());
+    }
+    if let Some(txt) = val
+        .get("candidates")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.get(0))
+        .and_then(|p| p.get("text"))
         .and_then(|s| s.as_str())
     {
         return Some(txt.to_string());
@@ -1661,6 +1689,14 @@ impl DaemonLiveRouteResolver {
                         };
                     }
                 },
+                ProviderProtocol::Gemini => match self.keys.raw_key_for(provider_id) {
+                    Ok(raw) => (None, raw.map(|k| ("x-goog-api-key".to_string(), k)), None),
+                    Err(err) => {
+                        return RouteOutcome::DegradeKeep {
+                            detail: format!("provider key unavailable: {err}; degraded to keep"),
+                        };
+                    }
+                },
                 _ => match self.keys.bearer_for(provider_id) {
                     Ok(bearer) => (bearer, None, None),
                     Err(err) => {
@@ -1731,6 +1767,7 @@ impl LiveRouteResolver for DaemonLiveRouteResolver {
                     qioqio_gateway::llm::AdapterKind::AnthropicMessages => "anthropic".to_string(),
                     qioqio_gateway::llm::AdapterKind::OpenAiChat
                     | qioqio_gateway::llm::AdapterKind::OpenAiResponses => "openai".to_string(),
+                    qioqio_gateway::llm::AdapterKind::Gemini => "gemini".to_string(),
                 });
 
                 let exp = self

@@ -1237,16 +1237,135 @@ fn llm_route_rules_require_explicit_model_policy_validates() {
 }
 
 #[tokio::test]
-async fn llm_unsupported_adapter_identified_but_never_rewritten() {
-    // gemini endpoint：识别（endpoint match + 事件/记录带 adapter）但绝不
-    // 改写（evaluator unsupported_adapter → passthrough，原样转发 origin）。
+async fn llm_unsupported_adapter_error_refuses_fallback() {
+    let err = adapter_kind_or_error("unknown_vendor").unwrap_err();
+    assert!(err.to_string().contains("no gateway adapter"));
+    let _ = RuleAction::Keep;
+}
+
+#[tokio::test]
+async fn llm_gemini_route_rewrites_path_model_strips_query_key_and_parses_usage() {
+    use http_body_util::BodyExt as _;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+
+    type CapturedGeminiReq = (String, Option<String>, serde_json::Value);
+    let captured_req: Arc<std::sync::Mutex<Option<CapturedGeminiReq>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let cap_clone = Arc::clone(&captured_req);
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let provider_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                let cap = Arc::clone(&cap_clone);
+                async move {
+                    let pq = req
+                        .uri()
+                        .path_and_query()
+                        .map(|p| p.as_str().to_string())
+                        .unwrap_or_default();
+                    let api_key = req
+                        .headers()
+                        .get("x-goog-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let bytes = req
+                        .into_body()
+                        .collect()
+                        .await
+                        .map(|c| c.to_bytes())
+                        .unwrap_or_default();
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                    *cap.lock().unwrap() = Some((pq, api_key, body));
+                    let resp_json = serde_json::json!({
+                        "candidates": [{"content": {"parts": [{"text": "gemini ok"}]}}],
+                        "usageMetadata": {
+                            "promptTokenCount": 14,
+                            "candidatesTokenCount": 8,
+                            "cachedContentTokenCount": 2
+                        }
+                    });
+                    let body = http_body_util::Full::new(bytes::Bytes::from(
+                        serde_json::to_vec(&resp_json).unwrap(),
+                    ));
+                    Ok::<_, std::convert::Infallible>(
+                        hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(body)
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        }
+    });
+
     let sink = Arc::new(CaptureSink::default());
     let recorder = Arc::new(FlowRecorder::new());
-    let mut config = test_config();
-    let _ = &mut config;
-    // 自建生态：注册表加 gemini endpoint。
+    let endpoints = serde_json::json!({
+        "version": 1,
+        "endpoints": [{
+            "id": "ep-gemini",
+            "provider": "gemini-origin",
+            "hosts": ["localhost"],
+            "ports": [provider_port],
+            "protocols": ["https"],
+            "adapter": "gemini",
+            "routes": [
+                {"path": "/v1beta/models/*:generateContent", "methods": ["POST"], "protocols": ["https"]}
+            ],
+            "enabled": true
+        }]
+    });
+    let registry = EndpointRegistry::from_document_str(&endpoints.to_string()).unwrap();
+
+    let mut rules = OrderedRuleStore::new();
+    rules
+        .add_rule(
+            qioqio_policy::RoutingRule::from_value(&serde_json::json!({
+                "id": "rule-gemini",
+                "name": "Route Gemini",
+                "origin": "custom",
+                "order": 10,
+                "match": { "endpoint": "ep-gemini" },
+                "action": { "kind": "route", "model": "gemini-2.5-pro", "provider": "google-mock" }
+            }))
+            .unwrap(),
+            0.0,
+        )
+        .unwrap();
+
+    let mut providers = ProviderRegistry::empty();
+    providers
+        .upsert(ProviderMeta {
+            id: "google-mock".to_string(),
+            name: "Google Mock".to_string(),
+            base_url: format!("http://127.0.0.1:{provider_port}"),
+            protocol: ProviderProtocol::Gemini,
+            hosts: vec![],
+            enabled: true,
+            local: false,
+            health: ProviderHealth::Ok,
+            ..ProviderMeta::default()
+        })
+        .unwrap();
+
+    let fake_keys = FakeKeychain::new();
+    store_provider_key(&fake_keys, "google-mock", "AIza-mock-routed-key").unwrap();
+    let gw = Arc::new(LlmGateway::new(KeyResolver::new(Arc::new(fake_keys))));
+
+    let plane = Arc::new(
+        PolicyPlane::new(BypassConfig::empty(), rules, registry).with_providers(providers),
+    );
     let (ca_cert_pem, ca_key_pem) = {
-        // 与 support 内部实现一致：生成一套测试 CA 材料。
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["QioQio Test CA".to_string()]).unwrap();
         params
@@ -1257,30 +1376,8 @@ async fn llm_unsupported_adapter_identified_but_never_rewritten() {
     };
     let ca_cert_der =
         rustls_pki_types::CertificateDer::from(support::pem_block(&ca_cert_pem, "CERTIFICATE"));
-
-    // 用 support 的 mock provider origin 当目标（可记录请求）。
-    let provider = support::spawn_mock_provider().await;
-    let target_port = provider.port;
-
-    let endpoints = serde_json::json!({
-        "version": 1,
-        "endpoints": [{
-            "id": "ep-gemini",
-            "provider": "gemini-test",
-            "hosts": ["localhost"],
-            "ports": [target_port],
-            "protocols": ["https"],
-            "adapter": "gemini",
-            "routes": [
-                {"path": "/v1beta/models/*:generateContent", "methods": ["POST"], "protocols": ["https"]}
-            ],
-            "enabled": true
-        }]
-    });
-    let registry = EndpointRegistry::from_document_str(&endpoints.to_string()).unwrap();
-    let plane = PolicyPlane::new(BypassConfig::empty(), OrderedRuleStore::new(), registry);
-    let plane = Arc::new(plane);
     let ca = Arc::new(LeafCertAuthority::from_pem(&ca_cert_pem, &ca_key_pem).unwrap());
+
     let mitm_deps = Arc::new(MitmDeps {
         policy: Arc::clone(&plane),
         sink: Arc::clone(&sink) as Arc<dyn qioqio_gateway::EventSink>,
@@ -1292,7 +1389,7 @@ async fn llm_unsupported_adapter_identified_but_never_rewritten() {
         upstream_tls: Arc::new(
             qioqio_gateway::tls::UpstreamTls::new(std::slice::from_ref(&ca_cert_der)).unwrap(),
         ),
-        llm: Some(gateway_with_key()),
+        llm: Some(gw),
         flow: Some(Arc::clone(&recorder) as Arc<dyn qioqio_gateway::FlowSink>),
         babeltele: None,
         egress: None,
@@ -1301,54 +1398,38 @@ async fn llm_unsupported_adapter_identified_but_never_rewritten() {
         hooks: None,
         capability_bridge: None,
     });
-    let mitm = MitmServer::bind(Arc::new(config.clone()), mitm_deps)
+    let mitm = MitmServer::bind(Arc::new(test_config()), mitm_deps)
         .await
         .unwrap();
-    config.mitm_port = mitm.port();
-    qioqio_gateway::FrontendServer::bind(
-        Arc::new(config),
-        Arc::new(qioqio_gateway::FrontendDeps {
-            policy: Arc::clone(&plane),
-            sink: Arc::clone(&sink) as Arc<dyn qioqio_gateway::EventSink>,
-            resolver: Arc::new(qioqio_gateway::FixedIdentityResolver::new(
-                test_identity_with_session("sess-gemini"),
-            )),
-            flow: Some(Arc::clone(&recorder) as Arc<dyn qioqio_gateway::FlowSink>),
-            fingerprints: None,
-        }),
-    )
-    .await
-    .expect("frontend bind for gemini eco");
 
-    // 直连 MITM 明文入口（forward-host 语义）；gemini 路径。
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", mitm.port()))
         .await
         .unwrap();
+    let payload = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
     let request = format!(
-        "POST /v1beta/models/gemini-2.0-flash:generateContent HTTP/1.1\r\nHost: localhost:{target_port}\r\nX-Agent-Router-Token: {token}\r\nX-Agent-Router-Forward-Host: localhost:{target_port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        "POST /v1beta/models/gemini-2.0-flash:generateContent?key=orig-secret&trace=ok HTTP/1.1\r\nHost: localhost:{provider_port}\r\nX-Agent-Router-Token: {token}\r\nX-Agent-Router-Forward-Host: localhost:{provider_port}\r\nX-Goog-Api-Key: origin-hdr-secret\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
         token = support::INTERNAL_TOKEN,
+        len = payload.len(),
     );
     stream.write_all(request.as_bytes()).await.unwrap();
+    stream.write_all(payload).await.unwrap();
+
     let mut raw = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw)).await;
     let (status, _, _) = parse_http_response(&raw);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+
+    let (seen_pq, seen_key, seen_body) = captured_req.lock().unwrap().clone().unwrap();
     assert_eq!(
-        status,
-        200,
-        "passthrough must forward: {}",
-        String::from_utf8_lossy(&raw)
+        seen_pq,
+        "/v1beta/models/gemini-2.5-pro:generateContent?trace=ok"
+    );
+    assert_eq!(seen_key.as_deref(), Some("AIza-mock-routed-key"));
+    assert!(
+        seen_body.get("model").is_none(),
+        "Gemini JSON body must never be polluted with a top-level model field"
     );
 
-    // mock provider 收到原样 body（{}）——绝不伪装成 openai/chat 改写。
-    let requests = provider.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(
-        requests[0].path,
-        "/v1beta/models/gemini-2.0-flash:generateContent"
-    );
-    assert_eq!(requests[0].body, serde_json::json!({}));
-
-    // FlowRecord：adapter=gemini、decision=passthrough（unsupported_adapter）。
     let flow = wait_for_flow(
         recorder.as_ref(),
         |r| r.adapter == "gemini",
@@ -1356,12 +1437,12 @@ async fn llm_unsupported_adapter_identified_but_never_rewritten() {
     )
     .await
     .expect("gemini flow record");
-    assert_eq!(flow.decision, "passthrough");
-    assert!(!flow.request_modified);
-    // 显式错误断言（adapter 层直接拒绝，绝不伪装 OpenAI-compatible）。
-    let err = adapter_kind_or_error("gemini").unwrap_err();
-    assert!(err.to_string().contains("no gateway adapter"));
-    let _ = RuleAction::Keep;
+    assert_eq!(flow.decision, "route");
+    assert!(flow.request_modified);
+    assert_eq!(flow.original_model, "gemini-2.0-flash");
+    assert_eq!(flow.actual_model, "gemini-2.5-pro");
+    let usage = flow.usage.expect("gemini usage parsed");
+    assert_eq!((usage.tokens_in, usage.tokens_out, usage.cached), (14, 8, 2));
 }
 
 // =====================================================================

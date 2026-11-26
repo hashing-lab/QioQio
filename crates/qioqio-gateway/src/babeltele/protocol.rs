@@ -244,7 +244,7 @@ pub fn optimize_request(
 ) -> RequestOptimizationResult {
     let options = BabelTeleOptions::default();
     let started = Instant::now();
-    if mode == BabelTeleMode::Off {
+    if mode == BabelTeleMode::Off || adapter == AdapterKind::Gemini {
         return off_result(mode);
     }
     let Some(mut working_root) = parse_object_root(raw_bytes) else {
@@ -286,6 +286,7 @@ pub fn optimize_request(
                 )
             }
         }
+        AdapterKind::Gemini => (UserLanguage::ZhCn, None, None, false),
     };
 
     finalize_request_optimization(
@@ -321,7 +322,7 @@ pub async fn optimize_request_with_options(
     compressor: Option<&dyn CompressorTransport>,
 ) -> RequestOptimizationResult {
     let started = Instant::now();
-    if mode == BabelTeleMode::Off {
+    if mode == BabelTeleMode::Off || adapter == AdapterKind::Gemini {
         return off_result(mode);
     }
     let Some(mut working_root) = parse_object_root(raw_bytes) else {
@@ -388,6 +389,7 @@ pub async fn optimize_request_with_options(
                     .await
                 }
             }
+            AdapterKind::Gemini => (UserLanguage::ZhCn, None, None, false),
         }
     } else {
         let cache_ctx = CacheKeyContext::current(&reader_compat);
@@ -417,6 +419,7 @@ pub async fn optimize_request_with_options(
                     )
                 }
             }
+            AdapterKind::Gemini => (UserLanguage::ZhCn, None, None, false),
         }
     };
 
@@ -813,6 +816,7 @@ fn is_structured_output_requested(adapter: AdapterKind, root: &Value) -> bool {
             .and_then(|v| v.get("type"))
             .and_then(|v| v.as_str())
             .is_some_and(|t| t == "json_object" || t == "json_schema"),
+        AdapterKind::Gemini => false,
     }
 }
 
@@ -820,7 +824,7 @@ fn has_protected_top_level_prompt(adapter: AdapterKind, root: &Value) -> bool {
     match adapter {
         AdapterKind::AnthropicMessages => root.get("system").is_some_and(|v| !v.is_null()),
         AdapterKind::OpenAiResponses => root.get("instructions").is_some_and(|v| !v.is_null()),
-        AdapterKind::OpenAiChat => false,
+        AdapterKind::OpenAiChat | AdapterKind::Gemini => false,
     }
 }
 
@@ -1501,6 +1505,7 @@ fn inject_protocol_note(
             );
             true
         }
+        AdapterKind::Gemini => false,
     }
 }
 
@@ -1639,6 +1644,12 @@ pub async fn process_mode_b_sse_response(
             )
             .await
         }
+        AdapterKind::Gemini => skip_response(
+            raw_bytes,
+            metrics,
+            main_usage,
+            "unsupported_decoder_adapter",
+        ),
     }
 }
 
@@ -1778,6 +1789,7 @@ fn extract_json_assistant_text(adapter: AdapterKind, root: &Value) -> Result<Str
                 .join("\n");
             Ok(text)
         }
+        AdapterKind::Gemini => Err("unsupported_decoder_adapter"),
     }
 }
 
@@ -1844,6 +1856,7 @@ fn write_json_assistant_text(adapter: AdapterKind, root: &mut Value, decoded: &s
             }
             updated
         }
+        AdapterKind::Gemini => false,
     }
 }
 

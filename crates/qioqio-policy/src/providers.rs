@@ -17,13 +17,13 @@ use crate::error::PolicyError;
 use qioqio_contract::RuleAction;
 
 /// 适配器 → 兼容的 Provider 协议集合（route 规则只应指向协议匹配的 provider）。
-/// archive `ADAPTER_PROTOCOL_COMPAT` 同值；gemini 无 gateway 适配器。
 pub fn adapter_protocol_compatible(adapter: &str, protocol: ProviderProtocol) -> bool {
     let accepted: &[ProviderProtocol] = match adapter {
         "openai_chat" => &[ProviderProtocol::OpenaiChat, ProviderProtocol::OpenaiCompat],
         "openai_compat" => &[ProviderProtocol::OpenaiCompat, ProviderProtocol::OpenaiChat],
         "openai_responses" => &[ProviderProtocol::OpenaiResponses],
         "anthropic_messages" => &[ProviderProtocol::Anthropic],
+        "gemini" => &[ProviderProtocol::Gemini],
         _ => &[],
     };
     accepted.contains(&protocol)
@@ -619,6 +619,10 @@ mod tests {
         assert!(adapter_protocol_compatible(
             "anthropic_messages",
             ProviderProtocol::Anthropic
+        ));
+        assert!(adapter_protocol_compatible(
+            "gemini",
+            ProviderProtocol::Gemini
         ));
         assert!(!adapter_protocol_compatible(
             "gemini",

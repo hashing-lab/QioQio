@@ -131,16 +131,17 @@ pub static ADAPTER_CAPABILITIES: &[AdapterCapability] = &[
             "/v1beta/models/*:generateContent",
             "/v1beta/models/*:streamGenerateContent",
             "/v1/models/*:generateContent",
+            "/v1/models/*:streamGenerateContent",
         ],
-        streaming: true, // 识别的上游，但 gateway 不应答
+        streaming: true,
         websocket: false,
         subprotocols: &[],
-        request_schema: "gemini.generateContent.v1 (recognized for identification only)",
-        response_schema: "gemini.generateContent.v1 (not emulated)",
-        usage_schema: "gemini.usageMetadata.v1 (not emulated)",
-        cancellation: "client disconnect (raw tunnel)",
-        gateway_support: false,
-        note: "Gemini traffic is identified and logged but never rewritten: no compatible adapter is implemented, so it is a safe passthrough",
+        request_schema: "gemini.generateContent.v1 (contents/systemInstruction; model in URL path)",
+        response_schema: "gemini.generateContent.v1 (candidates/content/parts, SSE/JSON)",
+        usage_schema: "gemini.usageMetadata.v1: promptTokenCount/candidatesTokenCount/thoughtsTokenCount/cachedContentTokenCount",
+        cancellation: "client disconnect stops the SSE stream",
+        gateway_support: true,
+        note: "Gemini REST & SSE traffic with path-based model rewriting, x-goog-api-key credential isolation, and usageMetadata accounting",
     },
     AdapterCapability {
         adapter: "custom_web",
@@ -744,10 +745,10 @@ mod tests {
     }
 
     #[test]
-    fn gemini_recognized_but_not_supported() {
+    fn gemini_adapter_is_supported() {
         let cap = adapter_capability("gemini").unwrap();
-        assert!(!cap.gateway_support);
-        assert!(cap.note.to_lowercase().contains("passthrough"));
+        assert!(cap.gateway_support);
+        assert!(cap.note.to_ascii_lowercase().contains("gemini"));
         let registry = EndpointRegistry::builtin();
         let m = registry
             .match_request(
@@ -759,8 +760,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(m.adapter, "gemini");
-        assert!(!m.supported_by_gateway());
-        assert!(!m.capability().unwrap().gateway_support);
+        assert!(m.supported_by_gateway());
+        assert!(m.capability().unwrap().gateway_support);
     }
 
     #[test]

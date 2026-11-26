@@ -1,13 +1,14 @@
 //! LLM 协议适配器：Anthropic Messages / OpenAI Chat Completions /
-//! OpenAI Responses（OpenAI-compatible 走 openai_chat codec）。
+//! OpenAI Responses / Google Gemini（OpenAI-compatible 走 openai_chat codec）。
 //!
 //! 职责边界（保持内容与时序中立）：
-//! - 请求侧：提取/改写 `model` 字段（route 策略；其余字段原样保留）；
+//! - 请求侧：提取/改写 `model` 字段（Gemini 模型位于 URL `/models/<model>:...` 路径中；
+//!   其余字段原样保留）；
 //! - 响应侧：从 JSON 或 SSE 事件流中解析 usage **计数**（绝不缓存/改写
 //!   正文；解析失败只影响 usage 记录，不影响转发）。
 //!
-//! 只识别不支持的适配器（gemini 等）必须显式报错——绝不伪装成
-//! OpenAI-compatible（`adapter_kind_for` 返回 None + [`LlmError`]）。
+//! 未知适配器仍显式报错——绝不伪装成 OpenAI-compatible（`adapter_kind_for` 返回
+//! None + [`LlmError`]）。
 
 use qioqio_contract::{Usage, UsageQuality};
 
@@ -22,26 +23,28 @@ pub enum AdapterKind {
     OpenAiChat,
     /// `openai_responses`（`/v1/responses`、Codex `/backend-api/codex/responses`）。
     OpenAiResponses,
+    /// `gemini`（`/v1beta/models/*:generateContent` 等）。
+    Gemini,
 }
 
 /// LLM 网关层错误。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LlmError {
-    /// 只识别、未实现的适配器（gemini / 未知）：显式报错，绝不降级成
-    /// OpenAI-compatible 处理。
+    /// 未实现的适配器：显式报错，绝不降级成 OpenAI-compatible 处理。
     #[error(
         "adapter '{0}' is recognized but has no gateway adapter implementation; refusing to treat it as OpenAI-compatible"
     )]
     UnsupportedAdapter(String),
 }
 
-/// endpoint adapter 名 → codec；未注册（含 gemini）→ None。
+/// endpoint adapter 名 → codec；未注册 → None。
 #[must_use]
 pub fn adapter_kind_for(adapter: &str) -> Option<AdapterKind> {
     match adapter {
         "anthropic_messages" => Some(AdapterKind::AnthropicMessages),
         "openai_chat" | "openai_compat" => Some(AdapterKind::OpenAiChat),
         "openai_responses" => Some(AdapterKind::OpenAiResponses),
+        "gemini" => Some(AdapterKind::Gemini),
         _ => None,
     }
 }
@@ -54,6 +57,37 @@ pub fn adapter_kind_or_error(adapter: &str) -> Result<AdapterKind, LlmError> {
     adapter_kind_for(adapter).ok_or_else(|| LlmError::UnsupportedAdapter(adapter.to_string()))
 }
 
+/// 从 Gemini URL 路径（如 `/v1beta/models/gemini-2.0-flash:generateContent`）提取模型名。
+#[must_use]
+pub fn extract_gemini_path_model(path: &str) -> Option<String> {
+    let (_, after_models) = path.split_once("/models/")?;
+    let segment = after_models
+        .split([':', '/', '?'])
+        .next()
+        .map(str::trim)?;
+    (!segment.is_empty()).then(|| segment.to_string())
+}
+
+/// 改写 Gemini URL 路径中的模型名，保留前缀与操作后缀（如 `:generateContent` / `:streamGenerateContent`）。
+#[must_use]
+pub fn rewrite_gemini_path_model(path: &str, new_model: &str) -> Option<String> {
+    let trimmed_model = new_model.trim();
+    if trimmed_model.is_empty() {
+        return None;
+    }
+    let idx = path.find("/models/")?;
+    let prefix_end = idx + "/models/".len();
+    let rest = &path[prefix_end..];
+    let end_rel = rest
+        .find([':', '/', '?'])
+        .unwrap_or(rest.len());
+    if rest[..end_rel].trim().is_empty() {
+        return None;
+    }
+    let suffix = &rest[end_rel..];
+    Some(format!("{}{}{}", &path[..prefix_end], trimmed_model, suffix))
+}
+
 impl AdapterKind {
     #[must_use]
     pub fn name(&self) -> &'static str {
@@ -61,10 +95,11 @@ impl AdapterKind {
             Self::AnthropicMessages => "anthropic_messages",
             Self::OpenAiChat => "openai_chat",
             Self::OpenAiResponses => "openai_responses",
+            Self::Gemini => "gemini",
         }
     }
 
-    /// 请求体中的 `model` 字段（三协议同名；缺失/非字符串 → None）。
+    /// 请求体中的 `model` 字段（Gemini 模型在 URL 路径中，请求体通常无该字段）。
     #[must_use]
     pub fn extract_request_model(&self, body: &serde_json::Value) -> Option<String> {
         body.get("model")
@@ -72,9 +107,12 @@ impl AdapterKind {
             .map(str::to_string)
     }
 
-    /// route 改写：仅替换 `model` 字段，其余字段与键序原样保留。
-    /// 非 object body → false（调用方 fail-safe keep）。
+    /// route 改写：仅替换请求体 `model` 字段（Gemini 模型在 URL 路径中，绝不注入非法体字段）。
+    /// 非 object body 或 Gemini → false。
     pub fn rewrite_model(&self, body: &mut serde_json::Value, model: &str) -> bool {
+        if matches!(self, Self::Gemini) {
+            return false;
+        }
         if let Some(object) = body.as_object_mut() {
             object.insert(
                 "model".to_string(),
@@ -86,7 +124,7 @@ impl AdapterKind {
         }
     }
 
-    /// 请求是否要求流式响应（三协议 `stream: true`）。
+    /// 请求是否要求流式响应（OpenAI/Anthropic 为 `stream: true`；Gemini 通常走 `:streamGenerateContent`）。
     #[must_use]
     pub fn is_stream_request(&self, body: &serde_json::Value) -> bool {
         body.get("stream")
@@ -110,6 +148,10 @@ impl AdapterKind {
             Self::OpenAiResponses => {
                 let usage = body.get("usage")?;
                 acc.absorb_openai_usage(usage);
+            }
+            Self::Gemini => {
+                let usage = body.get("usageMetadata")?;
+                acc.absorb_gemini_usage(usage);
             }
         }
         acc.finish(UsageQuality::Upstream)
@@ -152,6 +194,11 @@ impl AdapterKind {
                         .and_then(|response| response.get("usage"))
                 {
                     acc.absorb_openai_usage(usage);
+                }
+            }
+            Self::Gemini => {
+                if let Some(usage) = json.get("usageMetadata").filter(|u| !u.is_null()) {
+                    acc.absorb_gemini_usage(usage);
                 }
             }
         }
@@ -215,6 +262,26 @@ impl UsageAccumulator {
         }
     }
 
+    /// Gemini `usageMetadata` 形状：
+    /// `{promptTokenCount, candidatesTokenCount, thoughtsTokenCount, cachedContentTokenCount, totalTokenCount}`。
+    pub fn absorb_gemini_usage(&mut self, usage: &serde_json::Value) {
+        if let Some(prompt) = get_u64(usage, &["promptTokenCount"]) {
+            self.tokens_in = Some(prompt);
+        }
+        if let Some(candidates) = get_u64(usage, &["candidatesTokenCount"]) {
+            let thoughts = get_u64(usage, &["thoughtsTokenCount"]).unwrap_or(0);
+            self.tokens_out = Some(candidates.saturating_add(thoughts));
+        } else if let (Some(total), Some(prompt)) = (
+            get_u64(usage, &["totalTokenCount"]),
+            get_u64(usage, &["promptTokenCount"]),
+        ) {
+            self.tokens_out = Some(total.saturating_sub(prompt));
+        }
+        if let Some(cached) = get_u64(usage, &["cachedContentTokenCount"]) {
+            self.cached = Some(cached);
+        }
+    }
+
     /// 产出口径：`quality=upstream`（数字来自真实上游解析；没有解析到任何
     /// 计数 → None，绝不编造）。
     #[must_use]
@@ -262,12 +329,13 @@ mod tests {
             adapter_kind_for("openai_responses"),
             Some(AdapterKind::OpenAiResponses)
         );
-        // gemini：只识别不支持——None + 显式错误（绝不伪装 OpenAI-compatible）。
-        assert_eq!(adapter_kind_for("gemini"), None);
-        let err = adapter_kind_or_error("gemini").unwrap_err();
-        assert!(matches!(err, LlmError::UnsupportedAdapter(ref name) if name == "gemini"));
+        assert_eq!(adapter_kind_for("gemini"), Some(AdapterKind::Gemini));
+        // 未实现适配器：None + 显式错误（绝不伪装 OpenAI-compatible）。
+        assert_eq!(adapter_kind_for("unknown_vendor"), None);
+        let err = adapter_kind_or_error("unknown_vendor").unwrap_err();
+        assert!(matches!(err, LlmError::UnsupportedAdapter(ref name) if name == "unknown_vendor"));
         let message = err.to_string();
-        assert!(message.contains("gemini"), "{message}");
+        assert!(message.contains("unknown_vendor"), "{message}");
         assert!(
             message.contains("no gateway adapter"),
             "error must state the adapter is unimplemented: {message}"
@@ -278,6 +346,59 @@ mod tests {
                 .contains("openai-compatible fallback")
         );
         assert!(adapter_kind_for("not_a_real_adapter").is_none());
+    }
+
+    #[test]
+    fn gemini_path_model_extract_and_rewrite_and_usage() {
+        assert_eq!(
+            extract_gemini_path_model("/v1beta/models/gemini-2.0-flash:generateContent").as_deref(),
+            Some("gemini-2.0-flash")
+        );
+        assert_eq!(
+            extract_gemini_path_model("/v1/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
+                .as_deref(),
+            Some("gemini-2.5-pro")
+        );
+        assert_eq!(
+            rewrite_gemini_path_model(
+                "/v1beta/models/gemini-2.0-flash:streamGenerateContent",
+                "gemini-2.5-pro"
+            )
+            .as_deref(),
+            Some("/v1beta/models/gemini-2.5-pro:streamGenerateContent")
+        );
+        let mut body = serde_json::json!({"contents":[{"parts":[{"text":"hi"}]}]});
+        assert!(!AdapterKind::Gemini.rewrite_model(&mut body, "gemini-2.5-pro"));
+        assert!(body.get("model").is_none());
+
+        let resp = serde_json::json!({
+            "candidates": [{"content": {"parts": [{"text": "hello"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 18,
+                "candidatesTokenCount": 9,
+                "thoughtsTokenCount": 4,
+                "cachedContentTokenCount": 3,
+                "totalTokenCount": 31
+            }
+        });
+        let usage = AdapterKind::Gemini
+            .parse_usage_json(&resp)
+            .expect("gemini usage");
+        assert_eq!((usage.tokens_in, usage.tokens_out, usage.cached), (18, 13, 3));
+
+        let mut acc = UsageAccumulator::new();
+        let sse = SseEvent {
+            event: None,
+            data: serde_json::json!({
+                "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 6}
+            })
+            .to_string(),
+            id: None,
+        };
+        AdapterKind::Gemini.absorb_sse_event(&sse, &mut acc);
+        let streamed = acc.finish(UsageQuality::Upstream).expect("streamed usage");
+        assert_eq!((streamed.tokens_in, streamed.tokens_out), (10, 6));
     }
 
     #[test]

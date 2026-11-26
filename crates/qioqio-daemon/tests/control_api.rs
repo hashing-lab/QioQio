@@ -7265,3 +7265,87 @@ async fn local_provider_scan_and_import_masks_secrets_and_stores_keys_in_keychai
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");
 }
+
+#[tokio::test]
+async fn extension_origin_cors_allows_valid_extensions_and_enforces_token() {
+    let running = boot("ext-cors").await;
+    let ext_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+    let moz_origin = "moz-extension://12345678-1234-4abc-8def-1234567890ab";
+
+    // Preflight OPTIONS and anonymous GET /api/health work for valid chrome-extension origin
+    let preflight = http_request_with_headers(
+        running.port(),
+        "OPTIONS",
+        "/api/capabilities/snapshot",
+        None,
+        None,
+        &[("Origin", ext_origin)],
+    )
+    .await;
+    assert_eq!(preflight.status, 204, "{}", preflight.body);
+    assert_eq!(
+        preflight.header("Access-Control-Allow-Origin"),
+        Some(ext_origin)
+    );
+
+    let health = http_request_with_headers(
+        running.port(),
+        "GET",
+        "/api/health",
+        None,
+        None,
+        &[("Origin", moz_origin)],
+    )
+    .await;
+    assert_eq!(health.status, 200, "{}", health.body);
+    assert_eq!(health.header("Access-Control-Allow-Origin"), Some(moz_origin));
+
+    // Protected endpoint still enforces bearer token
+    let unauth = http_request_with_headers(
+        running.port(),
+        "GET",
+        "/api/capabilities/snapshot",
+        None,
+        None,
+        &[("Origin", ext_origin)],
+    )
+    .await;
+    assert_eq!(unauth.status, 401, "{}", unauth.body);
+    assert_eq!(unauth.header("Access-Control-Allow-Origin"), Some(ext_origin));
+
+    // Valid token + valid extension origin succeeds with CORS header
+    let auth = http_request_with_headers(
+        running.port(),
+        "GET",
+        "/api/capabilities/snapshot",
+        Some(running.token()),
+        None,
+        &[("Origin", ext_origin)],
+    )
+    .await;
+    assert_eq!(auth.status, 200, "{}", auth.body);
+    assert_eq!(auth.header("Access-Control-Allow-Origin"), Some(ext_origin));
+
+    // Malformed extension origins are strictly rejected (403)
+    for bad in [
+        "chrome-extension://evil.com",
+        "chrome-extension://abc",
+        "chrome-extension://abcdefghijklmnopabcdefghijklmnop/foo",
+        "chrome-extension://ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP",
+        "moz-extension://not-a-uuid",
+    ] {
+        let res = http_request_with_headers(
+            running.port(),
+            "GET",
+            "/api/health",
+            None,
+            None,
+            &[("Origin", bad)],
+        )
+        .await;
+        assert_eq!(res.status, 403, "origin {bad} must be rejected: {}", res.body);
+    }
+
+    let code = stop(running).await;
+    assert_eq!(code, 0, "graceful exit");
+}

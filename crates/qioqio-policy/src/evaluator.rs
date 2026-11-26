@@ -1140,6 +1140,55 @@ mod tests {
     fn unsupported_adapter_is_safe_passthrough() {
         let bypass = BypassConfig::empty();
         let rules = OrderedRuleStore::new();
+        let m = crate::endpoints::EndpointMatch {
+            endpoint_id: "custom-unsupported".into(),
+            provider: "vendor".into(),
+            adapter: "unsupported_vendor_test".into(),
+            protocol: "custom".into(),
+            host: "unsupported.example".into(),
+            port: 443,
+            route_path: "/v1/chat".into(),
+            websocket: false,
+        };
+        let a = app();
+        let decision = eval(&bypass, &rules).evaluate(&request_input(
+            &a,
+            "unsupported.example",
+            Some(&m),
+            "/v1/chat",
+        ));
+        assert_eq!(decision.decision, "passthrough");
+        assert_eq!(decision.reason, "unsupported_adapter");
+    }
+
+    #[test]
+    fn gemini_endpoint_evaluates_route_rule() {
+        let bypass = BypassConfig::empty();
+        let mut rules = OrderedRuleStore::new();
+        rules
+            .add_rule(
+                RoutingRule {
+                    id: "r-gemini".into(),
+                    name: "route gemini".into(),
+                    origin: RuleOrigin::Custom,
+                    match_: RuleMatch {
+                        endpoint: Some("gemini-generate".into()),
+                        ..RuleMatch::default()
+                    },
+                    action: qioqio_contract::RuleAction::Route {
+                        model: "gemini-2.5-pro".into(),
+                        provider: "google".into(),
+                        fallback_provider: None,
+                    },
+                    enabled: true,
+                    order: 0,
+                    hits24h: 0,
+                    last_hit_at: None,
+                    updated_at: None,
+                },
+                1.0,
+            )
+            .unwrap();
         let registry = EndpointRegistry::builtin();
         let m = registry.match_request(
             "generativelanguage.googleapis.com",
@@ -1155,8 +1204,8 @@ mod tests {
             m.as_ref(),
             "/v1beta/models/gemini-2.0-flash:generateContent",
         ));
-        assert_eq!(decision.decision, "passthrough");
-        assert_eq!(decision.reason, "unsupported_adapter");
+        assert_eq!(decision.decision, "route");
+        assert_eq!(decision.actual_model.as_deref(), Some("gemini-2.5-pro"));
     }
 
     #[test]

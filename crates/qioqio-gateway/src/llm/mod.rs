@@ -279,6 +279,14 @@ impl LlmGateway {
                     };
                 }
             },
+            ProviderProtocol::Gemini => match self.keys.raw_key_for(provider) {
+                Ok(raw) => (None, raw.map(|k| ("x-goog-api-key".to_string(), k)), None),
+                Err(err) => {
+                    return RouteOutcome::DegradeKeep {
+                        detail: format!("provider key unavailable: {err}; degraded to keep"),
+                    };
+                }
+            },
             _ => match self.keys.bearer_for(provider) {
                 Ok(bearer) => (bearer, None, None),
                 Err(err) => {
@@ -495,17 +503,55 @@ mod tests {
     }
 
     #[test]
-    fn plan_gemini_adapter_is_explicitly_unsupported() {
+    fn plan_unknown_adapter_is_explicitly_unsupported() {
         let plane = plane_with_provider("http://127.0.0.1:9", "mock");
-        let decision = route_decision("mock", "m", "gemini");
+        let decision = route_decision("mock", "m", "unknown_vendor");
         let outcome = gateway().plan(&plane, &decision, &identity(), "");
         let RouteOutcome::Unsupported { detail } = outcome else {
-            panic!("gemini must be explicitly unsupported, got {outcome:?}");
+            panic!("unknown adapter must be explicitly unsupported, got {outcome:?}");
         };
-        assert!(detail.contains("gemini"), "{detail}");
+        assert!(detail.contains("unknown_vendor"), "{detail}");
         assert!(
             detail.contains("no gateway adapter"),
             "must not pretend to be OpenAI-compatible: {detail}"
+        );
+    }
+
+    #[test]
+    fn plan_gemini_route_resolves_x_goog_api_key() {
+        let mut registry = ProviderRegistry::empty();
+        registry
+            .upsert(ProviderMeta {
+                id: "google-gemini".to_string(),
+                name: "Gemini".to_string(),
+                base_url: "https://generativelanguage.googleapis.com".to_string(),
+                protocol: ProviderProtocol::Gemini,
+                hosts: vec![],
+                enabled: true,
+                local: false,
+                health: ProviderHealth::Ok,
+                ..ProviderMeta::default()
+            })
+            .unwrap();
+        let plane = PolicyPlane::new(
+            BypassConfig::empty(),
+            OrderedRuleStore::new(),
+            EndpointRegistry::builtin(),
+        )
+        .with_providers(registry);
+        let fake = FakeKeychain::new();
+        store_provider_key(&fake, "google-gemini", "AIza-test-key").unwrap();
+        let gw = LlmGateway::new(KeyResolver::new(std::sync::Arc::new(fake)));
+
+        let decision = route_decision("google-gemini", "gemini-2.5-pro", "gemini");
+        let RouteOutcome::Route(plan) = gw.plan(&plane, &decision, &identity(), "") else {
+            panic!("expected Gemini RoutePlan");
+        };
+        assert_eq!(plan.model, "gemini-2.5-pro");
+        assert!(plan.authorization.is_none());
+        assert_eq!(
+            plan.api_key_header,
+            Some(("x-goog-api-key".to_string(), "AIza-test-key".to_string()))
         );
     }
 

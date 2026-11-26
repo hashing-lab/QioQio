@@ -265,6 +265,28 @@ async fn handle_request(rt: Arc<DaemonRuntime>, req: Request<Incoming>) -> Respo
     .await
 }
 
+fn is_valid_chrome_extension_origin(origin: &str) -> bool {
+    let Some(id) = origin.strip_prefix("chrome-extension://") else {
+        return false;
+    };
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'a'..=b'p'))
+}
+
+fn is_valid_moz_extension_origin(origin: &str) -> bool {
+    let Some(uuid) = origin.strip_prefix("moz-extension://") else {
+        return false;
+    };
+    let bytes = uuid.as_bytes();
+    bytes.len() == 36
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            })
+}
+
 fn origin_allowed(origin: &str) -> bool {
     origin == "tauri://localhost"
         || origin == "http://tauri.localhost"
@@ -272,6 +294,8 @@ fn origin_allowed(origin: &str) -> bool {
         || origin.starts_with("http://127.0.0.1:")
         || origin.starts_with("http://localhost:")
         || origin.starts_with("http://[::1]:")
+        || is_valid_chrome_extension_origin(origin)
+        || is_valid_moz_extension_origin(origin)
 }
 
 fn cors_of(allowed: bool, origin: Option<&str>) -> Option<Vec<(&'static str, String)>> {

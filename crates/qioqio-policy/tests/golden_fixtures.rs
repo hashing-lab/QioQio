@@ -150,7 +150,7 @@ fn anthropic_and_gemini_routes() {
         )
         .unwrap();
     assert_eq!(gem.adapter, "gemini");
-    assert!(!gem.supported_by_gateway());
+    assert!(gem.supported_by_gateway());
     // 同 host 的 streamGenerateContent 与 /v1/models/*: 变体同样命中。
     assert!(
         registry

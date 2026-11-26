@@ -2207,6 +2207,18 @@ const PRESETS: { id: string; name: string; baseUrl: string; protocol: Provider["
     protocol: "anthropic",
   },
   {
+    id: "deepseek",
+    name: "DeepSeek",
+    baseUrl: "https://api.deepseek.com/v1",
+    protocol: "openai-compat",
+  },
+  {
+    id: "gemini",
+    name: "Google Gemini",
+    baseUrl: "https://generativelanguage.googleapis.com",
+    protocol: "gemini",
+  },
+  {
     id: "groq",
     name: "Groq (OpenAI Compat)",
     baseUrl: "https://api.groq.com/openai/v1",

@@ -358,6 +358,22 @@ pub fn build_direct_llm_payload(
             }
             (obj, send_disable)
         }
+        AdapterKind::Gemini => {
+            let obj = serde_json::json!({
+                "systemInstruction": {
+                    "parts": [{ "text": req.system_instruction }]
+                },
+                "contents": [{
+                    "role": "user",
+                    "parts": [{ "text": req.user_text }]
+                }],
+                "generationConfig": {
+                    "temperature": 0,
+                    "maxOutputTokens": max_tok
+                }
+            });
+            (obj, false)
+        }
     }
 }
 
@@ -419,6 +435,14 @@ pub fn response_has_reasoning_trace(adapter: AdapterKind, json: &serde_json::Val
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             has_item || rtok > 0
+        }
+        AdapterKind::Gemini => {
+            let rtok = json
+                .get("usageMetadata")
+                .and_then(|u| u.get("thoughtsTokenCount"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            rtok > 0
         }
     }
 }
@@ -654,6 +678,21 @@ fn extract_decoded_text(
                     })
                     .unwrap_or_default()
             }),
+        AdapterKind::Gemini => json
+            .get("candidates")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|c0| c0.get("content"))
+            .and_then(|c| c.get("parts"))
+            .and_then(|p| p.as_array())
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default(),
     };
     if text.trim().is_empty() {
         return Err(DecoderError::Protocol(
@@ -675,13 +714,15 @@ pub fn decoder_failure_response(adapter: AdapterKind, detail: &str) -> http::Res
                 "message": format!("qioqio experimental BabelTele decoder failed: {detail}")
             }
         }),
-        AdapterKind::OpenAiChat | AdapterKind::OpenAiResponses => serde_json::json!({
-            "error": {
-                "message": format!("qioqio experimental BabelTele decoder failed: {detail}"),
-                "type": "gateway_decoder_error",
-                "code": "babeltele_decoder_failed"
-            }
-        }),
+        AdapterKind::OpenAiChat | AdapterKind::OpenAiResponses | AdapterKind::Gemini => {
+            serde_json::json!({
+                "error": {
+                    "message": format!("qioqio experimental BabelTele decoder failed: {detail}"),
+                    "type": "gateway_decoder_error",
+                    "code": "babeltele_decoder_failed"
+                }
+            })
+        }
     };
     let bytes = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
     http::Response::builder()

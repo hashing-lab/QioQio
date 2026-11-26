@@ -1283,23 +1283,25 @@ async fn forward_http_request(
         let mut use_tls = use_tls_origin;
         let mut provider = String::new();
         let mut model_source = String::new();
+        let mut fast_req_modified = decision.request_modified;
         let active_plan = match &plan {
             Some(RouteOutcome::Route(plan)) => {
-                apply_route_plan(
+                if apply_route_plan(
                     plan,
+                    adapter,
                     &mut target,
                     &mut use_tls,
                     &mut provider,
                     &mut model_source,
                     &mut headers,
                     &mut path_and_query,
-                );
+                ) {
+                    fast_req_modified = true;
+                }
                 Some(plan.as_ref())
             }
             _ => None,
         };
-
-        let mut fast_req_modified = decision.request_modified;
         let mut fast_mw_trace = Vec::new();
         let traffic_normal =
             deps.policy.traffic_mode() == qioqio_contract::GlobalTrafficMode::NormalRouting;
@@ -1527,7 +1529,10 @@ async fn forward_http_request(
         }
     };
 
-    let original_model = inspected.original_model().unwrap_or("").to_string();
+    let mut original_model = inspected.original_model().unwrap_or("").to_string();
+    if original_model.is_empty() && adapter == Some(crate::llm::AdapterKind::Gemini) {
+        original_model = crate::llm::protocol::extract_gemini_path_model(&path).unwrap_or_default();
+    }
     let (request_body_preview, request_body_truncated) = inspected.preview();
     let orig_len = inspected.len();
     let mut request = RequestCapture {
@@ -1640,16 +1645,20 @@ async fn forward_http_request(
     let mut rewrite_model: Option<String> = None;
     let active_plan = match &plan {
         Some(RouteOutcome::Route(plan)) => {
-            apply_route_plan(
+            if apply_route_plan(
                 plan,
+                adapter,
                 &mut target,
                 &mut use_tls,
                 &mut provider,
                 &mut model_source,
                 &mut headers,
                 &mut path_and_query,
-            );
-            rewrite_model = Some(plan.model.clone());
+            ) {
+                request_modified = true;
+            }
+            rewrite_model = (adapter != Some(crate::llm::AdapterKind::Gemini))
+                .then(|| plan.model.clone());
             Some(plan.as_ref())
         }
         _ => None,
@@ -2132,27 +2141,29 @@ fn classify_client_tls_failure(detail: &str) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_route_plan(
     plan: &RoutePlan,
+    adapter: Option<crate::llm::AdapterKind>,
     target: &mut Authority,
     use_tls: &mut bool,
     provider: &mut String,
     model_source: &mut String,
     headers: &mut HeaderMap,
     path_and_query: &mut Option<http::uri::PathAndQuery>,
-) {
+) -> bool {
     *target = plan.authority.clone();
     *use_tls = plan.use_tls;
     *provider = plan.provider.clone();
     *model_source = plan.model_source.clone();
-    // Host 换 provider；原 Authorization 与 x-api-key 一律剥离（绝不能把 origin
-    // 凭据带给其他 host）；按协议注入 provider 凭据（未存密钥 → 无凭据提交，
-    // 宁可上游 401 也不泄 origin 凭据）。
+    // Host 换 provider；原 Authorization / x-api-key / x-goog-api-key 与 ?key= 一律剥离
+    // （绝不能把 origin 凭据带给其他 host）；按协议注入 provider 凭据。
     if let Ok(host_value) = HeaderValue::from_str(&target.authority_value()) {
         headers.insert(http::header::HOST, host_value);
     }
     headers.remove(http::header::AUTHORIZATION);
     headers.remove("x-api-key");
+    headers.remove("x-goog-api-key");
     if let Some(auth) = &plan.authorization
         && let Ok(value) = HeaderValue::from_str(auth)
     {
@@ -2175,7 +2186,56 @@ fn apply_route_plan(
             value,
         );
     }
-    *path_and_query = join_path_and_query(&plan.base_path, path_and_query.as_ref());
+
+    let mut path_modified = false;
+    let stripped_pq = strip_credential_query_params(path_and_query.as_ref());
+    if let Some(ref pq) = stripped_pq
+        && adapter == Some(crate::llm::AdapterKind::Gemini)
+        && !plan.model.trim().is_empty()
+        && let Some(rewritten_path) =
+            crate::llm::protocol::rewrite_gemini_path_model(pq.path(), &plan.model)
+    {
+        if rewritten_path != pq.path() {
+            path_modified = true;
+        }
+        let next_str = match pq.query() {
+            Some(q) if !q.is_empty() => format!("{rewritten_path}?{q}"),
+            _ => rewritten_path,
+        };
+        if let Ok(next_pq) = http::uri::PathAndQuery::try_from(next_str.as_str()) {
+            *path_and_query = join_path_and_query(&plan.base_path, Some(&next_pq));
+            return path_modified;
+        }
+    }
+    *path_and_query = join_path_and_query(&plan.base_path, stripped_pq.as_ref());
+    path_modified
+}
+
+fn strip_credential_query_params(
+    path_and_query: Option<&http::uri::PathAndQuery>,
+) -> Option<http::uri::PathAndQuery> {
+    let pq = path_and_query?;
+    let Some(query) = pq.query() else {
+        return Some(pq.clone());
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let name = pair.split('=').next().unwrap_or("");
+            !name.eq_ignore_ascii_case("key") && !name.eq_ignore_ascii_case("api_key")
+        })
+        .collect();
+    if kept.len() == query.split('&').count() {
+        return Some(pq.clone());
+    }
+    let next = if kept.is_empty() {
+        pq.path().to_string()
+    } else {
+        format!("{}?{}", pq.path(), kept.join("&"))
+    };
+    http::uri::PathAndQuery::try_from(next.as_str())
+        .ok()
+        .or_else(|| Some(pq.clone()))
 }
 
 fn finalize_dev_upstream(

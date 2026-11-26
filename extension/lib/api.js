@@ -1,0 +1,163 @@
+export const DEFAULT_CONFIG = {
+  controlPort: 18082,
+  token: "",
+};
+
+const STORAGE_KEY = "qioqio_extension_config_v1";
+
+/**
+ * Load saved daemon connection settings from `chrome.storage.local`.
+ */
+export async function loadConfig() {
+  if (!globalThis.chrome?.storage?.local) {
+    return { ...DEFAULT_CONFIG };
+  }
+  const stored = await chrome.storage.local.get(STORAGE_KEY);
+  const raw = stored?.[STORAGE_KEY] || {};
+  const port = Number(raw.controlPort);
+  return {
+    controlPort: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : DEFAULT_CONFIG.controlPort,
+    token: typeof raw.token === "string" ? raw.token.trim() : "",
+  };
+}
+
+/**
+ * Persist daemon connection settings to `chrome.storage.local`.
+ */
+export async function saveConfig(next) {
+  const port = Number(next?.controlPort);
+  const clean = {
+    controlPort: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : DEFAULT_CONFIG.controlPort,
+    token: typeof next?.token === "string" ? next.token.trim() : "",
+  };
+  if (globalThis.chrome?.storage?.local) {
+    await chrome.storage.local.set({ [STORAGE_KEY]: clean });
+  }
+  return clean;
+}
+
+function baseUrlFor(cfg) {
+  const port = Number(cfg?.controlPort) || DEFAULT_CONFIG.controlPort;
+  return `http://127.0.0.1:${port}`;
+}
+
+async function apiRequest(cfg, path, options = {}) {
+  const method = options.method || "GET";
+  const requireAuth = options.requireAuth !== false;
+  const token = (cfg?.token || "").trim();
+
+  if (requireAuth && !token) {
+    const err = new Error("请先填写并保存本地连接口令（可在 QioQio 桌面端「能力中心 → 来源与连接」复制）");
+    err.code = "missing_token";
+    throw err;
+  }
+
+  const headers = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  let res;
+  try {
+    res = await fetch(`${baseUrlFor(cfg)}${path}`, {
+      method,
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch (networkErr) {
+    const err = new Error(
+      `无法连接本地 QioQio 服务 (127.0.0.1:${cfg?.controlPort || DEFAULT_CONFIG.controlPort})：${
+        networkErr?.message || "连接失败"
+      }`,
+    );
+    err.code = "network_error";
+    throw err;
+  }
+
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { raw: text };
+    }
+  }
+
+  if (!res.ok) {
+    const detail = data?.detail || data?.message || data?.error || res.statusText || `HTTP ${res.status}`;
+    if (res.status === 401) {
+      const err = new Error("连接口令无效或已过期，请在 QioQio 桌面端重新复制");
+      err.code = "unauthorized";
+      err.status = 401;
+      throw err;
+    }
+    if (res.status === 403) {
+      const err = new Error(`本地接口拒绝访问 (${detail})，请确认已升级最新版 QioQio 守护进程`);
+      err.code = "forbidden";
+      err.status = 403;
+      throw err;
+    }
+    const err = new Error(`请求失败 (${res.status}): ${detail}`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+
+  return data;
+}
+
+export function checkHealth(cfg) {
+  return apiRequest(cfg, "/api/health", { requireAuth: false });
+}
+
+export function getCapabilitiesSnapshot(cfg) {
+  return apiRequest(cfg, "/api/capabilities/snapshot");
+}
+
+export function executeTool(cfg, payload) {
+  return apiRequest(cfg, "/api/capabilities/tools/execute", {
+    method: "POST",
+    body: {
+      toolId: payload.toolId,
+      args: payload.args ?? {},
+      sessionId: payload.sessionId,
+      siteDomain: payload.siteDomain,
+      timeoutMs: payload.timeoutMs,
+      waitForApproval: payload.waitForApproval ?? true,
+    },
+  });
+}
+
+export function loadSkill(cfg, payload) {
+  return apiRequest(cfg, "/api/capabilities/skills/load", {
+    method: "POST",
+    body: {
+      skillId: payload.skillId,
+      sessionId: payload.sessionId,
+      siteDomain: payload.siteDomain,
+      waitForApproval: payload.waitForApproval ?? true,
+    },
+  });
+}
+
+export function listApprovals(cfg) {
+  return apiRequest(cfg, "/api/capabilities/approvals");
+}
+
+export function decideApproval(cfg, approvalId, decision, reason) {
+  return apiRequest(cfg, `/api/capabilities/approvals/${encodeURIComponent(approvalId)}/decide`, {
+    method: "POST",
+    body: {
+      decision,
+      ...(reason ? { reason } : {}),
+    },
+  });
+}
+
+export function listExecutions(cfg, limit = 25) {
+  return apiRequest(cfg, `/api/capabilities/tools/executions?limit=${encodeURIComponent(String(limit))}`);
+}
