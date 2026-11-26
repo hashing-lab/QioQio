@@ -39,6 +39,9 @@ export function resolveAgentNativeModel(
   agent: Agent,
   requests?: RequestLog[],
 ): ResolvedNativeModel | null {
+  if (agent.kind === "web") {
+    return null;
+  }
   const latestReq = latestObservedModelFromRequests(agent.id, requests);
   if (latestReq && latestReq.ts > (agent.lastUsedAt ?? 0)) {
     return { model: latestReq.model, source: "observed" };
@@ -112,6 +115,13 @@ export function strategyTag(
   settings: Settings,
   requests?: RequestLog[],
 ): { text: string; tone: Tone | "plain"; title: string } {
+  if (agent.kind === "web") {
+    return {
+      text: "原站模型",
+      tone: "off",
+      title: "网页版站点使用原站模型，不支持切换模型",
+    };
+  }
   const noProxySuffix =
     agent.kind !== "unknown" && agentAccess(agent, settings) === "none"
       ? "（当前未经过系统代理）"

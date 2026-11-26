@@ -37,9 +37,7 @@ const SCHEMA_VERSION: u32 = 1;
 const MAX_AGENTS: usize = 512;
 const MAX_UNKNOWN_ENTRIES: usize = 512;
 const MAX_INSTANCES_PER_AGENT: usize = 64;
-const MAX_OBSERVED_SITES: usize = 256;
-
-/// 第一批 Builtin AI 网站模板（严格区分「支持注册」与「已具备协议增强能力」）。
+/// Builtin AI 网站模板列表（严格区分「支持注册」与「已具备协议增强能力」）。
 #[derive(Debug, Clone, Copy)]
 pub struct WebTemplateSpec {
     pub id: &'static str,
@@ -60,7 +58,7 @@ pub const BUILTIN_WEB_TEMPLATES: &[WebTemplateSpec] = &[
         name: "DeepSeek Web",
         canonical_host: "chat.deepseek.com",
         site_url: "https://chat.deepseek.com",
-        site_domains: &["chat.deepseek.com", "api.deepseek.com"],
+        site_domains: &["chat.deepseek.com", "deepseek.com", "api.deepseek.com"],
         favicon_url: "https://chat.deepseek.com/favicon.ico",
         site_adapter_id: "deepseek_web",
         protocol_capability: WebProtocolCapability::SiteAdapterEnhanced,
@@ -114,6 +112,66 @@ pub const BUILTIN_WEB_TEMPLATES: &[WebTemplateSpec] = &[
         protocol_capability: WebProtocolCapability::RegistrationOnly,
         description: "Google Gemini 网页版模板；支持稳定站点归因，默认不自动开启 MITM 或内容改写。",
         access_note: "仅支持站点注册与流量归因（RegistrationOnly）；默认不开启 MITM 与内容改写。",
+    },
+    WebTemplateSpec {
+        id: "kimi-web",
+        name: "Kimi Web",
+        canonical_host: "kimi.moonshot.cn",
+        site_url: "https://kimi.moonshot.cn",
+        site_domains: &["kimi.moonshot.cn", "www.kimi.com", "kimi.com"],
+        favicon_url: "https://kimi.moonshot.cn/favicon.ico",
+        site_adapter_id: "kimi_web",
+        protocol_capability: WebProtocolCapability::RegistrationOnly,
+        description: "月之暗面 Kimi 网页版；可通过浏览器扩展协作使用本地能力。",
+        access_note: "仅支持站点注册与浏览器扩展协作；使用原站模型，不支持切换模型。",
+    },
+    WebTemplateSpec {
+        id: "qwen-web",
+        name: "通义千问 Web",
+        canonical_host: "chat.qwen.ai",
+        site_url: "https://chat.qwen.ai",
+        site_domains: &["chat.qwen.ai", "tongyi.aliyun.com"],
+        favicon_url: "https://chat.qwen.ai/favicon.ico",
+        site_adapter_id: "qwen_web",
+        protocol_capability: WebProtocolCapability::RegistrationOnly,
+        description: "通义千问网页版；可通过浏览器扩展协作使用本地能力。",
+        access_note: "仅支持站点注册与浏览器扩展协作；使用原站模型，不支持切换模型。",
+    },
+    WebTemplateSpec {
+        id: "yuanbao-web",
+        name: "腾讯元宝 Web",
+        canonical_host: "yuanbao.tencent.com",
+        site_url: "https://yuanbao.tencent.com",
+        site_domains: &["yuanbao.tencent.com"],
+        favicon_url: "https://yuanbao.tencent.com/favicon.ico",
+        site_adapter_id: "yuanbao_web",
+        protocol_capability: WebProtocolCapability::RegistrationOnly,
+        description: "腾讯元宝网页版；可通过浏览器扩展协作使用本地能力。",
+        access_note: "仅支持站点注册与浏览器扩展协作；使用原站模型，不支持切换模型。",
+    },
+    WebTemplateSpec {
+        id: "perplexity-web",
+        name: "Perplexity Web",
+        canonical_host: "www.perplexity.ai",
+        site_url: "https://www.perplexity.ai",
+        site_domains: &["www.perplexity.ai", "perplexity.ai"],
+        favicon_url: "https://www.perplexity.ai/favicon.ico",
+        site_adapter_id: "perplexity_web",
+        protocol_capability: WebProtocolCapability::RegistrationOnly,
+        description: "Perplexity 网页版；可通过浏览器扩展协作使用本地能力。",
+        access_note: "仅支持站点注册与浏览器扩展协作；使用原站模型，不支持切换模型。",
+    },
+    WebTemplateSpec {
+        id: "grok-web",
+        name: "Grok Web",
+        canonical_host: "grok.com",
+        site_url: "https://grok.com",
+        site_domains: &["grok.com"],
+        favicon_url: "https://grok.com/favicon.ico",
+        site_adapter_id: "grok_web",
+        protocol_capability: WebProtocolCapability::RegistrationOnly,
+        description: "xAI Grok 网页版；可通过浏览器扩展协作使用本地能力。",
+        access_note: "仅支持站点注册与浏览器扩展协作；使用原站模型，不支持切换模型。",
     },
 ];
 
@@ -527,22 +585,12 @@ pub struct ManualAgentInput {
     pub template_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-struct ObservedSiteAccumulator {
-    canonical_host: String,
-    requests: u64,
-    last_seen_at: f64,
-    browsers: BTreeSet<String>,
-    domains: BTreeSet<String>,
-}
-
 /// Registry 状态容器。
 #[derive(Debug, Default)]
 struct RegistryState {
     agents_doc: PersistedAgentsFile,
     profiles_doc: PersistedProfilesFile,
     instances: BTreeMap<(u32, Option<u64>), TrackedInstance>,
-    observed_sites: BTreeMap<String, ObservedSiteAccumulator>,
 }
 
 /// 线程安全且原子持久化到 `<home>/config/agents.json` 与 `agent-profiles.json` 的 Agent 注册表。
@@ -576,7 +624,6 @@ impl AgentRegistry {
                     ..PersistedProfilesFile::default()
                 },
                 instances: BTreeMap::new(),
-                observed_sites: BTreeMap::new(),
             }),
         }
     }
@@ -605,7 +652,6 @@ impl AgentRegistry {
                 agents_doc,
                 profiles_doc,
                 instances: BTreeMap::new(),
-                observed_sites: BTreeMap::new(),
             }),
         }
     }
@@ -1277,7 +1323,6 @@ impl AgentRegistry {
                 None
             };
 
-            // 记录可作为 AI 网站候选的轻量站点观测（不记录 path/query/token；用于 Web Agent 发现）。
             let is_cli_like = !script_path.is_empty()
                 || record.identity_source == AttributionSource::CliWrapper
                 || is_launch_source(record.identity_source);
@@ -1286,41 +1331,6 @@ impl AgentRegistry {
             } else {
                 infer_browser_label(record, &executable, parsed.bundle_id.as_deref())
             };
-            if let Some(candidate_host) = pick_site_candidate_host(record, browser_label.is_some())
-            {
-                let canonical = canonicalize_site_host_for_observation(&candidate_host);
-                if guard.observed_sites.len() >= MAX_OBSERVED_SITES
-                    && !guard.observed_sites.contains_key(&canonical)
-                    && let Some(oldest) = guard
-                        .observed_sites
-                        .iter()
-                        .min_by(|(_, a), (_, b)| a.last_seen_at.total_cmp(&b.last_seen_at))
-                        .map(|(k, _)| k.clone())
-                {
-                    guard.observed_sites.remove(&oldest);
-                }
-                let acc = guard
-                    .observed_sites
-                    .entry(canonical.clone())
-                    .or_insert_with(|| ObservedSiteAccumulator {
-                        canonical_host: canonical.clone(),
-                        requests: 0,
-                        last_seen_at: now_ms,
-                        browsers: BTreeSet::new(),
-                        domains: BTreeSet::new(),
-                    });
-                acc.requests += 1;
-                acc.last_seen_at = now_ms;
-                if let Some(ref br) = browser_label {
-                    acc.browsers.insert(br.clone());
-                }
-                if !record.host.is_empty() {
-                    acc.domains.insert(normalize_host_token(&record.host));
-                }
-                if let Some(ref oh) = record.origin_host {
-                    acc.domains.insert(normalize_host_token(oh));
-                }
-            }
 
             // 1.5) Web Agent 网站级归因（同浏览器不同站点分开，不同浏览器同站点合并；绝不把 Chrome/Safari 当 Agent）。
             let by_web = if by_launch.is_none()
@@ -2002,6 +2012,11 @@ impl AgentRegistry {
             let Some(def) = guard.agents_doc.agents.get_mut(id) else {
                 return Ok(None);
             };
+            if def.kind == AgentKind::Web
+                && matches!(patch.strategy, Some(Strategy::Route { .. }))
+            {
+                return Err("web agents do not support model routing overrides".into());
+            }
             if let Some(ref name) = patch.name {
                 let clean = name.trim();
                 if clean.is_empty() {
@@ -2626,169 +2641,10 @@ impl AgentRegistry {
         }
     }
 
-    /// 从已观察到的 HTTP/HTTPS 流量与未知浏览器会话中聚合候选 AI 网站。
+    /// 已停用基于网络流量的 Web 站点自动发现：仅保留兼容空列表返回，Web 站点由用户通过内置模板或 URL 手工添加。
     #[must_use]
-    pub fn list_observed_sites(&self, requests: &RequestStore) -> Vec<ObservedSiteCandidate> {
-        let mut agg: BTreeMap<String, ObservedSiteAccumulator> = {
-            let guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.observed_sites.clone()
-        };
-
-        // 补齐 Unknown 进程中携带 host 的条目（如纯 CONNECT 隧道或跨重启持久化的 Unknown）。
-        {
-            let guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for unk in guard.agents_doc.unknown.values() {
-                if unk.ignored {
-                    continue;
-                }
-                let browser = unk
-                    .group_key
-                    .starts_with("web-unk:")
-                    .then(|| {
-                        unk.process
-                            .split(" · ")
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .to_string()
-                    })
-                    .filter(|s| !s.is_empty());
-                for host in &unk.hosts {
-                    let h = normalize_host_token(host);
-                    if h.is_empty() {
-                        continue;
-                    }
-                    let tpl = match_web_template_by_host(&h);
-                    if tpl.is_none() && browser.is_none() {
-                        continue;
-                    }
-                    let canonical = tpl
-                        .map(|t| t.canonical_host.to_string())
-                        .unwrap_or_else(|| canonicalize_site_host_for_observation(&h));
-                    let entry =
-                        agg.entry(canonical.clone())
-                            .or_insert_with(|| ObservedSiteAccumulator {
-                                canonical_host: canonical.clone(),
-                                requests: 0,
-                                last_seen_at: unk.last_seen_at as f64,
-                                browsers: BTreeSet::new(),
-                                domains: BTreeSet::new(),
-                            });
-                    entry.requests = entry.requests.max(unk.requests);
-                    entry.last_seen_at = entry.last_seen_at.max(unk.last_seen_at as f64);
-                    entry.domains.insert(h);
-                    if let Some(ref b) = browser {
-                        entry.browsers.insert(b.clone());
-                    }
-                }
-            }
-        }
-
-        // 补齐 RequestStore 中的已知 AI 网站 host 或未归因浏览器 host。
-        for (_, log) in requests.collect_all_metadata() {
-            let h = normalize_host_token(&log.host);
-            if h.is_empty() {
-                continue;
-            }
-            let tpl = match_web_template_by_host(&h);
-            let looks_web_candidate = tpl.is_some()
-                || log.endpoint_id.is_some()
-                || h.starts_with("chat.")
-                || h.contains("deepseek")
-                || h.contains("chatgpt")
-                || h.contains("claude.ai")
-                || h.contains("gemini")
-                || h.contains("doubao")
-                || h.contains("kimi")
-                || h.contains("perplexity");
-            if !looks_web_candidate {
-                continue;
-            }
-            let canonical = tpl
-                .map(|t| t.canonical_host.to_string())
-                .unwrap_or_else(|| canonicalize_site_host_for_observation(&h));
-            let entry = agg
-                .entry(canonical.clone())
-                .or_insert_with(|| ObservedSiteAccumulator {
-                    canonical_host: canonical.clone(),
-                    requests: 0,
-                    last_seen_at: log.ts as f64,
-                    browsers: BTreeSet::new(),
-                    domains: BTreeSet::new(),
-                });
-            if entry.requests == 0 {
-                entry.requests = 1;
-            }
-            entry.last_seen_at = entry.last_seen_at.max(log.ts as f64);
-            entry.domains.insert(h);
-        }
-
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut out: Vec<ObservedSiteCandidate> = agg
-            .into_values()
-            .map(|acc| {
-                let tpl = match_web_template_by_host(&acc.canonical_host);
-                let canonical_host = tpl
-                    .map(|t| t.canonical_host.to_string())
-                    .unwrap_or(acc.canonical_host.clone());
-                let web_key = format!("web:{canonical_host}");
-                let existing =
-                    find_existing_web_agent_id(&guard.agents_doc.agents, &web_key, &canonical_host);
-                let is_ignored = guard
-                    .agents_doc
-                    .ignored_observed_sites
-                    .contains(&canonical_host);
-                let mut domains: BTreeSet<String> = acc.domains;
-                domains.insert(canonical_host.clone());
-                if let Some(t) = tpl {
-                    for d in t.site_domains {
-                        domains.insert(normalize_host_token(d));
-                    }
-                }
-                ObservedSiteCandidate {
-                    host: canonical_host.clone(),
-                    canonical_host: canonical_host.clone(),
-                    name: tpl
-                        .map(|t| t.name.to_string())
-                        .unwrap_or_else(|| canonical_host.clone()),
-                    site_url: tpl
-                        .map(|t| t.site_url.to_string())
-                        .unwrap_or_else(|| format!("https://{canonical_host}")),
-                    site_domains: domains.into_iter().collect(),
-                    favicon_url: Some(
-                        tpl.map(|t| t.favicon_url.to_string())
-                            .unwrap_or_else(|| format!("https://{canonical_host}/favicon.ico")),
-                    ),
-                    site_adapter_id: tpl.map(|t| t.site_adapter_id.to_string()),
-                    protocol_capability: tpl
-                        .map(|t| t.protocol_capability)
-                        .unwrap_or(WebProtocolCapability::ObservedTrafficOnly),
-                    requests: acc.requests.max(1),
-                    last_seen_at: acc.last_seen_at,
-                    browsers: acc.browsers.into_iter().collect(),
-                    already_registered: existing.is_some(),
-                    existing_agent_id: existing,
-                    ignored: Some(is_ignored),
-                }
-            })
-            .collect();
-        out.sort_by(|a, b| {
-            a.ignored
-                .unwrap_or(false)
-                .cmp(&b.ignored.unwrap_or(false))
-                .then_with(|| b.last_seen_at.total_cmp(&a.last_seen_at))
-                .then_with(|| b.requests.cmp(&a.requests))
-        });
-        out
+    pub fn list_observed_sites(&self, _requests: &RequestStore) -> Vec<ObservedSiteCandidate> {
+        Vec::new()
     }
 
     /// 忽略 / 取消忽略已观察候选站点（持久化至 `<home>/config/agents.json`）。
@@ -3455,6 +3311,9 @@ fn resolve_agent_current_model(
     rules: &OrderedRuleStore,
     home: Option<&Path>,
 ) -> (Option<String>, Option<String>) {
+    if def.kind == AgentKind::Web {
+        return (None, None);
+    }
     let rule_id = agent_rule_id(&def.stable_key);
     if let Some(rule) = rules.rule(&rule_id).filter(|r| r.enabled) {
         if let RuleAction::Route { model, .. } = &rule.action
@@ -3535,7 +3394,11 @@ fn materialize_agent(
             pids.push(inst.pid);
         }
     }
-    let running = !pids.is_empty();
+    let (running, pids) = if def.kind == AgentKind::Web {
+        (false, Vec::new())
+    } else {
+        (!pids.is_empty(), pids)
+    };
 
     let rule_id = agent_rule_id(&def.stable_key);
     let strategy_override = rules
@@ -4749,10 +4612,15 @@ mod tests {
         let procs = FakeProcessInfo::default();
         assert!(reg.get_agent("app-legacy1", &rules, &procs).is_some());
 
-        // 2. 第一批 5 个 Web 模板具备诚实协议支持级别区分
+        // 2. 内置 Web 模板覆盖常用 AI 网站并保持诚实协议支持级别
         let tpls = reg.list_templates();
         let web_tpls: Vec<_> = tpls.iter().filter(|t| t.kind == AgentKind::Web).collect();
-        assert_eq!(web_tpls.len(), 5);
+        assert_eq!(web_tpls.len(), 10);
+        assert!(web_tpls.iter().any(|t| t.id == "kimi-web"));
+        assert!(web_tpls.iter().any(|t| t.id == "qwen-web"));
+        assert!(web_tpls.iter().any(|t| t.id == "yuanbao-web"));
+        assert!(web_tpls.iter().any(|t| t.id == "perplexity-web"));
+        assert!(web_tpls.iter().any(|t| t.id == "grok-web"));
         assert_eq!(
             web_tpls
                 .iter()
@@ -4913,7 +4781,7 @@ mod tests {
             Some(ds.id.clone())
         );
 
-        // 5. 未注册网站流量留在 Unknown 并进入 observed_sites，绝不把浏览器变成 Agent
+        // 5. 未注册网站流量不自动进入 observed_sites，也不把浏览器变成 Agent
         let chrome_unreg = FlowRecord {
             host: "chatgpt.com".into(),
             user_agent_family: Some("chrome".into()),
@@ -4941,11 +4809,44 @@ mod tests {
         );
         let req_store = RequestStore::new();
         let observed = reg.list_observed_sites(&req_store);
-        assert!(observed.iter().any(|s| {
-            s.canonical_host == "chatgpt.com"
-                && !s.already_registered
-                && s.browsers.contains(&"Chrome".to_string())
-        }));
+        assert!(observed.is_empty());
+
+        // 5b. Web Agent 不检测当前模型（即使存在全局 Route 规则也不返回模型），且拒绝 route 改写
+        let mut route_rules = OrderedRuleStore::default();
+        route_rules
+            .set_default_action(RuleAction::Route {
+                model: "claude-sonnet-4-5".into(),
+                provider: "anthropic".into(),
+                fallback_provider: None,
+            })
+            .unwrap();
+        let listed_ds = reg.get_agent(&ds.id, &route_rules, &procs).unwrap();
+        assert_eq!(listed_ds.current_model, None);
+        assert_eq!(listed_ds.current_model_source, None);
+        assert!(!listed_ds.running);
+        let plane = PolicyPlane::new(
+            BypassConfig::empty(),
+            OrderedRuleStore::new(),
+            EndpointRegistry::builtin(),
+        );
+        let patch_route_err = reg
+            .patch_agent(
+                &ds.id,
+                AgentPatchInput {
+                    strategy: Some(Strategy::Route {
+                        model: "gpt-4o".into(),
+                        provider: "openai".into(),
+                        fallback_provider: None,
+                    }),
+                    ..AgentPatchInput::default()
+                },
+                &plane,
+                &tmp.join("rules.json"),
+                &procs,
+                2_400.0,
+            )
+            .unwrap_err();
+        assert!(patch_route_err.contains("web agents do not support model routing overrides"));
 
         // 6. 路径校验（存在的真实文件 vs 不存在路径）
         let missing = reg.inspect_agent_path("/nonexistent/path/to/my-agent");
@@ -5154,7 +5055,7 @@ mod tests {
     }
 
     #[test]
-    fn observed_site_ignore_persists_and_can_be_restored() {
+    fn observed_site_ignore_persists_and_does_not_auto_discover_web_sites() {
         let tmp = std::env::temp_dir().join(format!(
             "qioqio-observed-site-ignore-{}",
             uuid::Uuid::new_v4().simple()
@@ -5168,7 +5069,7 @@ mod tests {
 
         reg.observe_flow(
             &FlowRecord {
-                host: "chatgpt.com".into(),
+                host: "gemini.gstatic.com".into(),
                 user_agent_family: Some("chrome".into()),
                 app: "Google Chrome".into(),
                 identity_key: "bundle:com.google.Chrome".into(),
@@ -5187,41 +5088,23 @@ mod tests {
             2_000.0,
             None,
         );
+        assert!(reg.list_observed_sites(&req_store).is_empty());
 
         assert_eq!(
             reg.set_observed_site_ignored("chatgpt.com", true).unwrap(),
             "chatgpt.com"
         );
-        let after_ignore = reg.list_observed_sites(&req_store);
-        assert_eq!(after_ignore[0].ignored, Some(true));
-
-        // 模拟重启后从磁盘重新加载并收到新请求，仍保持 ignored = Some(true)
         let reloaded = AgentRegistry::load_or_init(agents_path, profiles_path);
-        reloaded.observe_flow(
-            &FlowRecord {
-                host: "chatgpt.com".into(),
-                user_agent_family: Some("chrome".into()),
-                app: "Google Chrome".into(),
-                identity_key: "bundle:com.google.Chrome".into(),
-                identity_source: AttributionSource::SocketAttribution,
-                identity_confidence: AttributionConfidence::BestEffort,
-                client_pid: Some(4100),
-                ..FlowRecord::default()
-            },
-            &FlowObservationContext {
-                executable: Some(
-                    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into(),
-                ),
-                ..FlowObservationContext::default()
-            },
-            &procs,
-            3_000.0,
-            None,
-        );
-        assert_eq!(
-            reloaded.list_observed_sites(&req_store)[0].ignored,
-            Some(true)
-        );
+        assert!(reloaded.list_observed_sites(&req_store).is_empty());
+        {
+            let guard = reloaded.state.lock().unwrap();
+            assert!(
+                guard
+                    .agents_doc
+                    .ignored_observed_sites
+                    .contains("chatgpt.com")
+            );
+        }
 
         assert_eq!(
             reloaded
@@ -5229,10 +5112,15 @@ mod tests {
                 .unwrap(),
             "chatgpt.com"
         );
-        assert_eq!(
-            reloaded.list_observed_sites(&req_store)[0].ignored,
-            Some(false)
-        );
+        {
+            let guard = reloaded.state.lock().unwrap();
+            assert!(
+                !guard
+                    .agents_doc
+                    .ignored_observed_sites
+                    .contains("chatgpt.com")
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

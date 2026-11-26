@@ -655,7 +655,7 @@ function RuleEditor({
   const def = defaultRule(s.rules).action;
   const appOptions = [
     { value: "", label: "任意应用" },
-    ...s.agents.map((a) => ({ value: a.id, label: a.name })),
+    ...s.agents.filter((a) => a.kind !== "web").map((a) => ({ value: a.id, label: a.name })),
     { value: UNKNOWN_ID, label: "未知来源" },
   ];
 
@@ -1679,7 +1679,7 @@ function RoutingTestTab() {
 
   const appOptions = [
     { value: "", label: "任意应用" },
-    ...s.agents.map((a) => ({ value: a.id, label: a.name })),
+    ...s.agents.filter((a) => a.kind !== "web").map((a) => ({ value: a.id, label: a.name })),
     { value: UNKNOWN_ID, label: "未知来源" },
   ];
 
@@ -1869,7 +1869,7 @@ function RoutingTestTab() {
                 onChange={setAgentId}
                 options={[
                   { value: "", label: "任意 Agent" },
-                  ...s.agents.map((a) => ({ value: a.id, label: a.name })),
+                  ...s.agents.filter((a) => a.kind !== "web").map((a) => ({ value: a.id, label: a.name })),
                 ]}
               />
               <Input

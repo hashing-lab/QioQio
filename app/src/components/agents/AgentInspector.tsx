@@ -31,7 +31,7 @@ import { StrategyPicker } from "./StrategyPicker";
 import { buildAgentMenu } from "./agentMenu";
 import { DropdownMenu } from "@/components/ui/menu";
 import { Button } from "@/components/ui/button";
-import { Select, Spinner, Switch } from "@/components/ui/controls";
+import { Select, Spinner } from "@/components/ui/controls";
 import { DisclosureSection } from "@/components/ui/Primitives";
 import { StatusIndicator } from "@/components/ui/StatusIndicator";
 
@@ -41,13 +41,6 @@ const KIND_LABEL: Record<Agent["kind"], string> = {
   web: "Web 站点",
   custom: "自定义",
   unknown: "未知来源",
-};
-
-const WEB_CAP_LABEL: Record<NonNullable<Agent["protocolCapability"]>, string> = {
-  site_adapter_enhanced: "协议增强",
-  site_adapter_read_only: "只读解析",
-  observed_traffic_only: "流量观察",
-  registration_only: "仅站点注册",
 };
 
 export function AgentInspector({ onClose }: { onClose?: () => void }) {
@@ -60,6 +53,15 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
   }, [agent?.id]);
   if (!agent) return null;
   const isUnknown = agent.id === UNKNOWN_ID;
+  const isWeb = agent.kind === "web";
+  let webSiteHost = "";
+  if (isWeb && agent.siteUrl) {
+    try {
+      webSiteHost = new URL(agent.siteUrl).host;
+    } catch {
+      webSiteHost = agent.siteUrl;
+    }
+  }
   const t = trafficOf(agent.id, s.requests, s.now);
   const matchedRule = findAgentRule(agent, s.rules);
   const strategy = agentStrategy(agent, s.rules);
@@ -114,17 +116,23 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <h2 className="truncate text-[14px] font-semibold">{agent.name}</h2>
-            <StatusIndicator tone={statusTone} label={statusLabel} compact />
+            {!isWeb && <StatusIndicator tone={statusTone} label={statusLabel} compact />}
           </div>
           <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-fg-3">
             <span className="whitespace-nowrap">{KIND_LABEL[agent.kind]}</span>
-            {!isUnknown && (
+            {isWeb && webSiteHost && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="truncate font-mono">{webSiteHost}</span>
+              </>
+            )}
+            {!isUnknown && !isWeb && (
               <>
                 <span aria-hidden="true">·</span>
                 <span className="whitespace-nowrap">{ACCESS_LABEL[access]}</span>
               </>
             )}
-            {t.lastAt && (
+            {!isWeb && t.lastAt && (
               <>
                 <span aria-hidden="true">·</span>
                 <span className="whitespace-nowrap">最近 {ago(t.lastAt, s.now)}</span>
@@ -157,7 +165,7 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
 
       <div ref={bodyScrollRef} className="thin-scroll min-h-0 flex-1 space-y-3 overflow-y-auto px-3.5 py-3">
 
-        {access === "none" && !isUnknown && (
+        {access === "none" && !isUnknown && !isWeb && (
           <Notice tone="warn">
             当前接入模式未覆盖此应用，策略将在启用系统代理后生效。{" "}
             <button
@@ -173,73 +181,70 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
           </Notice>
         )}
 
-        {agent.kind === "web" && (
-          <div className="flex items-center justify-between gap-3 rounded-lg border border-line px-3 py-2.5">
-            <div className="min-w-0">
-              <div className="text-[12.5px] font-medium text-fg">允许内容解析</div>
-              <div className="text-[11px] text-fg-3">关闭时不解密站点内容</div>
+        {isWeb ? (
+          <section className="space-y-1 rounded-lg border border-line/80 bg-subtle/40 px-3 py-2.5">
+            <div className="flex items-center justify-between gap-2 text-[12.5px]">
+              <span className="font-medium text-fg">模型</span>
+              <span className="text-fg-2">原站模型</span>
             </div>
-            <Switch
-              size="sm"
-              checked={Boolean(agent.mitmAuthorized)}
-              onChange={(v) => s.updateAgent(agent.id, { mitmAuthorized: v })}
-              label={`允许 ${agent.name} 内容解析`}
+            <p className="text-[11px] leading-snug text-fg-3">
+              网页版站点使用原站模型，通过浏览器扩展协作使用本地能力，不支持切换模型。
+            </p>
+          </section>
+        ) : (
+          <section>
+            <div className="mb-2 flex items-center justify-between px-0.5">
+              <h3 className="text-[13px] font-semibold">路由策略</h3>
+              {rule && (
+                <button
+                  className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-accent-fg hover:underline"
+                  onClick={() => s.showRule(rule.id)}
+                >
+                  {strategy.kind === "inherit" ? "查看默认规则" : `规则 #${ruleIndex + 1}`}
+                  <ArrowUpRight className="size-3" />
+                </button>
+              )}
+            </div>
+            <StrategyPicker
+              value={strategy}
+              onChange={(st) => s.setAgentStrategy(agent.id, st)}
+              defaultAction={def}
+              models={s.models}
+              providers={s.providers}
+              bypass={bypass}
+              agent={agent}
+              requests={s.requests}
+              recentModel={
+                agent.nativeModels.find((m) => s.models.some((x) => x.id === m)) ?? s.recentModels[0]
+              }
+              onBypassAlternative={() => {
+                useQio.setState({ page: "diagnostics", networkTab: "rules", inspectorOpen: false });
+              }}
             />
-          </div>
-        )}
 
-        <section>
-          <div className="mb-2 flex items-center justify-between px-0.5">
-            <h3 className="text-[13px] font-semibold">路由策略</h3>
-            {rule && (
-              <button
-                className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-accent-fg hover:underline"
-                onClick={() => s.showRule(rule.id)}
-              >
-                {strategy.kind === "inherit" ? "查看默认规则" : `规则 #${ruleIndex + 1}`}
-                <ArrowUpRight className="size-3" />
-              </button>
+            {overriding.length > 0 && (
+              <Notice tone="warn" className="mt-2.5">
+                {overriding.map((r) => (
+                  <span key={r.id} className="block">
+                    优先级更高的规则「{r.name}」（
+                    {describeMatch(r.match, s.agents)
+                      .map((m) => `${m.k}=${m.v}`)
+                      .join("、")}
+                    ）会优先命中。{" "}
+                    <button
+                      className="font-medium text-accent-fg hover:underline"
+                      onClick={() => s.showRule(r.id)}
+                    >
+                      查看
+                    </button>
+                  </span>
+                ))}
+              </Notice>
             )}
-          </div>
-          <StrategyPicker
-            value={strategy}
-            onChange={(st) => s.setAgentStrategy(agent.id, st)}
-            defaultAction={def}
-            models={s.models}
-            providers={s.providers}
-            bypass={bypass}
-            agent={agent}
-            requests={s.requests}
-            recentModel={
-              agent.nativeModels.find((m) => s.models.some((x) => x.id === m)) ?? s.recentModels[0]
-            }
-            onBypassAlternative={() => {
-              useQio.setState({ page: "diagnostics", networkTab: "rules", inspectorOpen: false });
-            }}
-          />
 
-          {overriding.length > 0 && (
-            <Notice tone="warn" className="mt-2.5">
-              {overriding.map((r) => (
-                <span key={r.id} className="block">
-                  优先级更高的规则「{r.name}」（
-                  {describeMatch(r.match, s.agents)
-                    .map((m) => `${m.k}=${m.v}`)
-                    .join("、")}
-                  ）会优先命中。{" "}
-                  <button
-                    className="font-medium text-accent-fg hover:underline"
-                    onClick={() => s.showRule(r.id)}
-                  >
-                    查看
-                  </button>
-                </span>
-              ))}
-            </Notice>
-          )}
-
-          {commit && <CommitNotice commit={commit} running={!isUnknown && agent.running && access !== "none"} onOpenReq={(id) => s.openRequest(id)} />}
-        </section>
+            {commit && <CommitNotice commit={commit} running={!isUnknown && agent.running && access !== "none"} onOpenReq={(id) => s.openRequest(id)} />}
+          </section>
+        )}
 
         {!isUnknown && (
           <section className="flex items-center justify-between gap-3 border-t border-line pt-3.5">
@@ -325,43 +330,45 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
                     <dd className="truncate font-mono text-[11px] text-fg-2">{agent.bundleId}</dd>
                   </>
                 )}
-                <dt className="text-fg-3">识别方式</dt>
-                <dd className="text-fg-2">
-                  {agent.attributionMethod}（
-                  {agent.attribution === "high"
-                    ? "高可信"
-                    : agent.attribution === "medium"
-                      ? "启发式"
-                      : "未知"}
-                  ）
-                </dd>
-                {agent.pids.length > 0 && (
+                {!isWeb && (
+                  <>
+                    <dt className="text-fg-3">识别方式</dt>
+                    <dd className="text-fg-2">
+                      {agent.attributionMethod}（
+                      {agent.attribution === "high"
+                        ? "高可信"
+                        : agent.attribution === "medium"
+                          ? "启发式"
+                          : "未知"}
+                      ）
+                    </dd>
+                  </>
+                )}
+                {!isWeb && agent.pids.length > 0 && (
                   <>
                     <dt className="text-fg-3">PID</dt>
                     <dd className="font-mono text-[11px] text-fg-2">{agent.pids.join(", ")}</dd>
                   </>
                 )}
-                {agent.kind === "web" && agent.protocolCapability && (
+                {isWeb && agent.siteDomains && agent.siteDomains.length > 0 && (
                   <>
-                    <dt className="text-fg-3">站点能力</dt>
-                    <dd className="text-fg-2">{WEB_CAP_LABEL[agent.protocolCapability]}</dd>
-                  </>
-                )}
-                {agent.kind === "web" && agent.siteDomains && agent.siteDomains.length > 0 && (
-                  <>
-                    <dt className="text-fg-3">域名</dt>
+                    <dt className="text-fg-3">关联域名</dt>
                     <dd className="font-mono text-[11px] text-fg-2">{agent.siteDomains.join("、")}</dd>
                   </>
                 )}
-                <dt className="text-fg-3">最近流量</dt>
-                <dd className="text-fg-2">
-                  {t.lastAt
-                    ? `1 小时 ${t.lastHour} 次 · 最后 ${clock(t.lastAt)}`
-                    : "暂无记录"}
-                </dd>
+                {!isWeb && (
+                  <>
+                    <dt className="text-fg-3">最近流量</dt>
+                    <dd className="text-fg-2">
+                      {t.lastAt
+                        ? `1 小时 ${t.lastHour} 次 · 最后 ${clock(t.lastAt)}`
+                        : "暂无记录"}
+                    </dd>
+                  </>
+                )}
               </dl>
 
-              {agent.instances && agent.instances.length > 0 && (
+              {!isWeb && agent.instances && agent.instances.length > 0 && (
                 <div>
                   <div className="mb-1 text-[11.5px] font-medium text-fg-2">进程实例</div>
                   <div className="space-y-1 text-[11px] text-fg-3">
@@ -377,54 +384,56 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
                 </div>
               )}
 
-              <div>
-                <div className="mb-1.5 flex items-center justify-between">
-                  <span className="text-[11.5px] font-medium text-fg-2">配置 Profile</span>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    disabled={s.connection !== "open"}
-                    onClick={() =>
-                      s.saveAgentProfile({
-                        name: `${agent.name} · ${strategy.kind}`,
-                        agentId: agent.id,
-                        strategy,
-                      })
-                    }
-                  >
-                    保存当前
-                  </Button>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Select
-                    value={agent.activeProfileId ?? ""}
-                    onChange={(v) => s.applyAgentProfile(agent.id, v || null)}
-                    options={[
-                      { value: "", label: "未使用 Profile" },
-                      ...s.agentProfiles.map((p) => ({
-                        value: p.id,
-                        label: p.name,
-                      })),
-                    ]}
-                    className="flex-1"
-                  />
-                  {agent.activeProfileId && (
+              {!isWeb && (
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="text-[11.5px] font-medium text-fg-2">配置 Profile</span>
                     <Button
                       size="xs"
                       variant="ghost"
-                      className="text-err"
-                      aria-label="删除 Profile"
-                      onClick={() => {
-                        if (window.confirm("确认删除该 Profile？")) {
-                          s.deleteAgentProfile(agent.activeProfileId!);
-                        }
-                      }}
+                      disabled={s.connection !== "open"}
+                      onClick={() =>
+                        s.saveAgentProfile({
+                          name: `${agent.name} · ${strategy.kind}`,
+                          agentId: agent.id,
+                          strategy,
+                        })
+                      }
                     >
-                      <Trash2 className="size-3.5" />
+                      保存当前
                     </Button>
-                  )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Select
+                      value={agent.activeProfileId ?? ""}
+                      onChange={(v) => s.applyAgentProfile(agent.id, v || null)}
+                      options={[
+                        { value: "", label: "未使用 Profile" },
+                        ...s.agentProfiles.map((p) => ({
+                          value: p.id,
+                          label: p.name,
+                        })),
+                      ]}
+                      className="flex-1"
+                    />
+                    {agent.activeProfileId && (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="text-err"
+                        aria-label="删除 Profile"
+                        onClick={() => {
+                          if (window.confirm("确认删除该 Profile？")) {
+                            s.deleteAgentProfile(agent.activeProfileId!);
+                          }
+                        }}
+                      >
+                        <Trash2 className="size-3.5" />
+                      </Button>
+                    )}
+                  </div>
                 </div>
-              </div>
+              )}
 
               {capSource && (
                 <div className="flex items-center justify-between gap-2">
@@ -446,41 +455,43 @@ export function AgentInspector({ onClose }: { onClose?: () => void }) {
                 </div>
               )}
 
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <div className="text-[11.5px] font-medium text-fg-2">上下文压缩（实验性）</div>
-                  <div className="text-[11px] text-fg-3">BabelTele</div>
+              {!isWeb && (
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[11.5px] font-medium text-fg-2">上下文压缩（实验性）</div>
+                    <div className="text-[11px] text-fg-3">BabelTele</div>
+                  </div>
+                  {(() => {
+                    const map = s.settings.babelTeleAgents ?? {};
+                    const agentKey =
+                      map[agent.id] !== undefined
+                        ? agent.id
+                        : agent.stableKey && map[agent.stableKey] !== undefined
+                          ? agent.stableKey
+                          : agent.id;
+                    const mode = map[agentKey] ?? "off";
+                    return (
+                      <Select
+                        value={mode}
+                        onChange={(v) => s.setAgentBabelTele(agentKey, v as BabelTeleMode)}
+                        options={[
+                          { value: "off", label: "关闭" },
+                          { value: "observe", label: "仅观察" },
+                          { value: "direct", label: "直接压缩" },
+                          { value: "decoder", label: "Decoder 解码" },
+                        ]}
+                        className="w-[130px]"
+                      />
+                    );
+                  })()}
                 </div>
-                {(() => {
-                  const map = s.settings.babelTeleAgents ?? {};
-                  const agentKey =
-                    map[agent.id] !== undefined
-                      ? agent.id
-                      : agent.stableKey && map[agent.stableKey] !== undefined
-                        ? agent.stableKey
-                        : agent.id;
-                  const mode = map[agentKey] ?? "off";
-                  return (
-                    <Select
-                      value={mode}
-                      onChange={(v) => s.setAgentBabelTele(agentKey, v as BabelTeleMode)}
-                      options={[
-                        { value: "off", label: "关闭" },
-                        { value: "observe", label: "仅观察" },
-                        { value: "direct", label: "直接压缩" },
-                        { value: "decoder", label: "Decoder 解码" },
-                      ]}
-                      className="w-[130px]"
-                    />
-                  );
-                })()}
-              </div>
+              )}
             </div>
           </DisclosureSection>
         )}
 
         <div className="flex flex-wrap gap-x-4 gap-y-1.5 border-t border-line pt-3 text-[12px]">
-          <LinkBtn onClick={() => s.showTraffic(agent.id)}>查看请求</LinkBtn>
+          {!isWeb && <LinkBtn onClick={() => s.showTraffic(agent.id)}>查看请求</LinkBtn>}
           {!isUnknown && <LinkBtn onClick={() => s.setEditAgent(agent.id)}>编辑 Agent</LinkBtn>}
         </div>
       </div>

@@ -8,7 +8,6 @@ import { api } from "@/lib/api/client";
 import { hasTauriRuntime, pickAgentPathFromHost } from "@/lib/api/bridge";
 import type {
   AgentTemplateRecord,
-  ObservedSiteCandidate,
   PathInspectResult,
   WebProtocolCapability,
 } from "@/lib/api/schema";
@@ -55,7 +54,7 @@ const FALLBACK_TEMPLATES: AgentTemplateRecord[] = [
     kind: "web",
     description: "DeepSeek 网页版",
     siteUrl: "https://chat.deepseek.com",
-    siteDomains: ["chat.deepseek.com", "api.deepseek.com"],
+    siteDomains: ["chat.deepseek.com", "deepseek.com", "api.deepseek.com"],
     siteAdapterId: "deepseek_web",
     protocolCapability: "site_adapter_enhanced",
     alreadyRegistered: false,
@@ -104,6 +103,61 @@ const FALLBACK_TEMPLATES: AgentTemplateRecord[] = [
     protocolCapability: "registration_only",
     alreadyRegistered: false,
   },
+  {
+    id: "kimi-web",
+    name: "Kimi Web",
+    kind: "web",
+    description: "Kimi 网页版",
+    siteUrl: "https://kimi.moonshot.cn",
+    siteDomains: ["kimi.moonshot.cn", "www.kimi.com", "kimi.com"],
+    siteAdapterId: "kimi_web",
+    protocolCapability: "registration_only",
+    alreadyRegistered: false,
+  },
+  {
+    id: "qwen-web",
+    name: "通义千问 Web",
+    kind: "web",
+    description: "通义千问网页版",
+    siteUrl: "https://chat.qwen.ai",
+    siteDomains: ["chat.qwen.ai", "tongyi.aliyun.com"],
+    siteAdapterId: "qwen_web",
+    protocolCapability: "registration_only",
+    alreadyRegistered: false,
+  },
+  {
+    id: "yuanbao-web",
+    name: "腾讯元宝 Web",
+    kind: "web",
+    description: "腾讯元宝网页版",
+    siteUrl: "https://yuanbao.tencent.com",
+    siteDomains: ["yuanbao.tencent.com"],
+    siteAdapterId: "yuanbao_web",
+    protocolCapability: "registration_only",
+    alreadyRegistered: false,
+  },
+  {
+    id: "perplexity-web",
+    name: "Perplexity Web",
+    kind: "web",
+    description: "Perplexity 网页版",
+    siteUrl: "https://www.perplexity.ai",
+    siteDomains: ["www.perplexity.ai", "perplexity.ai"],
+    siteAdapterId: "perplexity_web",
+    protocolCapability: "registration_only",
+    alreadyRegistered: false,
+  },
+  {
+    id: "grok-web",
+    name: "Grok Web",
+    kind: "web",
+    description: "Grok 网页版",
+    siteUrl: "https://grok.com",
+    siteDomains: ["grok.com"],
+    siteAdapterId: "grok_web",
+    protocolCapability: "registration_only",
+    alreadyRegistered: false,
+  },
 ];
 
 function webCapBadge(cap?: WebProtocolCapability): string {
@@ -127,7 +181,6 @@ export function AddAgentDialog() {
   >(undefined);
   const [templateId, setTemplateId] = React.useState<string | undefined>(undefined);
   const [templates, setTemplates] = React.useState<AgentTemplateRecord[]>(FALLBACK_TEMPLATES);
-  const [observedSites, setObservedSites] = React.useState<ObservedSiteCandidate[]>([]);
   const [inspect, setInspect] = React.useState<PathInspectResult | null>(null);
   const [picking, setPicking] = React.useState(false);
   const [touched, setTouched] = React.useState(false);
@@ -154,20 +207,6 @@ export function AddAgentDialog() {
         .then((res) => {
           if (alive && Array.isArray(res.templates) && res.templates.length > 0) {
             setTemplates(res.templates);
-          }
-        })
-        .catch(() => undefined);
-      void api
-        .observedSites()
-        .then((res) => {
-          if (alive && Array.isArray(res.sites)) {
-            setObservedSites(
-              res.sites.map((site) => ({
-                ...site,
-                siteDomains: Array.isArray(site.siteDomains) ? site.siteDomains : [],
-                browsers: Array.isArray(site.browsers) ? site.browsers : [],
-              })),
-            );
           }
         })
         .catch(() => undefined);
@@ -308,7 +347,7 @@ export function AddAgentDialog() {
 
         {kind === "web" ? (
           <>
-            <span className="self-start pt-1 text-right text-fg-2">常用站点</span>
+            <span className="self-start pt-1 text-right text-fg-2">常用 AI 站点</span>
             <div className="flex flex-wrap gap-1.5">
               {activeTemplates.map((tpl) => (
                 <Button
@@ -331,34 +370,6 @@ export function AddAgentDialog() {
                 </Button>
               ))}
             </div>
-
-            {observedSites.length > 0 && (
-              <>
-                <span className="self-start pt-1 text-right text-fg-2">最近访问</span>
-                <div className="flex flex-wrap gap-1.5">
-                  {observedSites.slice(0, 6).map((site) => (
-                    <Button
-                      key={site.canonicalHost}
-                      size="xs"
-                      type="button"
-                      onClick={() => {
-                        setTemplateId(undefined);
-                        setName(site.name);
-                        setSiteUrl(site.siteUrl);
-                        setSiteDomains(site.siteDomains ?? []);
-                        setFaviconUrl(site.faviconUrl);
-                        setSiteAdapterId(site.siteAdapterId);
-                        setProtocolCapability(site.protocolCapability);
-                        setTouched(true);
-                      }}
-                    >
-                      <span>{site.name}</span>
-                      {site.alreadyRegistered && <span className="ml-1 text-[10px] opacity-70">已添加</span>}
-                    </Button>
-                  ))}
-                </div>
-              </>
-            )}
 
             <label className="text-right text-fg-2" htmlFor="ag-site-url">
               网站 URL

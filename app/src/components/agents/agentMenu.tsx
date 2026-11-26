@@ -25,12 +25,36 @@ import { followGlobalLabel } from "./strategyTag";
 
 /** One menu definition for both right-click and the ··· button. */
 export function buildAgentMenu(agent: Agent, s: Store): MenuEntry[] {
+  const isUnknown = agent.id === UNKNOWN_ID;
+  if (agent.kind === "web") {
+    return [
+      {
+        type: "item",
+        label: agent.pinned ? "取消置顶" : "置顶",
+        icon: agent.pinned ? <PinOff /> : <Pin />,
+        onSelect: () => s.togglePin(agent.id),
+        hint: "P",
+      },
+      { type: "separator" },
+      {
+        type: "item",
+        label: "编辑…",
+        icon: <Pencil />,
+        onSelect: () => s.setEditAgent(agent.id),
+      },
+      {
+        type: "item",
+        label: agent.hiddenFromDock ? "显示在列表" : "在列表隐藏",
+        icon: <EyeOff />,
+        onSelect: () => s.setHidden(agent.id, !agent.hiddenFromDock),
+      },
+    ];
+  }
   const matchedRule = findAgentRule(agent, s.rules);
   const current = agentStrategy(agent, s.rules);
   const def = defaultRule(s.rules).action;
   const set = (st: Strategy) => s.setAgentStrategy(agent.id, st);
   const bp = bypassAvailability(agent, s.settings);
-  const isUnknown = agent.id === UNKNOWN_ID;
   const routeHint =
     current.kind === "route" ? actionLabel(current, s.models, s.providers) : undefined;
   const providerName = (id: string) => s.providers.find((p) => p.id === id)?.name ?? id;

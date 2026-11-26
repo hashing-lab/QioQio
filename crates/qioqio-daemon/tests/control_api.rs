@@ -5909,7 +5909,7 @@ async fn global_traffic_mode_switches_without_mutating_agent_or_default_rules() 
 async fn web_agent_templates_observed_sites_inspect_path_and_routing_work_end_to_end() {
     let running = boot("web-agent-e2e").await;
 
-    // 1. 列出内置模板（必须包含 5 个第一批 Web 模板且明确区分能力级别）
+    // 1. 列出内置模板（包含 10 个内置 Web AI 网站模板）
     let tpls = http_request(
         running.port(),
         "GET",
@@ -5921,12 +5921,17 @@ async fn web_agent_templates_observed_sites_inspect_path_and_routing_work_end_to
     assert_eq!(tpls.status, 200, "{}", tpls.body);
     let tpl_arr = tpls.json()["templates"].as_array().unwrap().clone();
     let web_tpls: Vec<_> = tpl_arr.iter().filter(|t| t["kind"] == "web").collect();
-    assert_eq!(web_tpls.len(), 5);
+    assert_eq!(web_tpls.len(), 10);
     assert!(web_tpls.iter().any(|t| t["id"] == "deepseek-web"));
     assert!(web_tpls.iter().any(|t| t["id"] == "doubao-web"));
     assert!(web_tpls.iter().any(|t| t["id"] == "chatgpt-web"));
     assert!(web_tpls.iter().any(|t| t["id"] == "claude-web"));
     assert!(web_tpls.iter().any(|t| t["id"] == "gemini-web"));
+    assert!(web_tpls.iter().any(|t| t["id"] == "kimi-web"));
+    assert!(web_tpls.iter().any(|t| t["id"] == "qwen-web"));
+    assert!(web_tpls.iter().any(|t| t["id"] == "yuanbao-web"));
+    assert!(web_tpls.iter().any(|t| t["id"] == "perplexity-web"));
+    assert!(web_tpls.iter().any(|t| t["id"] == "grok-web"));
 
     // 2. 通过模板创建 DeepSeek Web Agent：默认 mitmAuthorized=false，capabilityPolicy=inherit，不自动启用 MITM
     let create_ds = http_request(
@@ -5974,6 +5979,17 @@ async fn web_agent_templates_observed_sites_inspect_path_and_routing_work_end_to
     );
     assert_eq!(patch_ds.json()["application"]["strategyOverride"], "keep");
 
+    // Web Agent 统一禁止指定改写模型
+    let patch_route_ds = http_request(
+        running.port(),
+        "PATCH",
+        &format!("/api/applications/{ds_id}"),
+        Some(running.token()),
+        Some(r#"{"strategy":{"kind":"route","model":"gpt-4o","provider":"openai"}}"#),
+    )
+    .await;
+    assert_eq!(patch_route_ds.status, 400, "{}", patch_route_ds.body);
+
     // 4. 校验 /api/agents/inspect-path 与 /api/agents/observed-sites 可正常响应
     let inspect_missing = http_request(
         running.port(),
@@ -6007,7 +6023,7 @@ async fn web_agent_templates_observed_sites_inspect_path_and_routing_work_end_to
     )
     .await;
     assert_eq!(observed.status, 200, "{}", observed.body);
-    assert!(observed.json()["sites"].is_array());
+    assert!(observed.json()["sites"].as_array().unwrap().is_empty());
 
     let code = stop(running).await;
     assert_eq!(code, 0, "graceful exit");

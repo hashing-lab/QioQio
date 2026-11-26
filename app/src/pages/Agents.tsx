@@ -2,7 +2,6 @@ import * as React from "react";
 import {
   Bot,
   ChevronRight,
-  Globe,
   MoreHorizontal,
   Play,
   Plus,
@@ -11,8 +10,6 @@ import {
   UserPlus,
 } from "lucide-react";
 import type { AgentKind } from "@/data/types";
-import type { ObservedSiteCandidate } from "@/lib/api/schema";
-import { api } from "@/lib/api/client";
 import { useQio } from "@/store/useQio";
 import { trafficOf } from "@/store/selectors";
 import { agentIngressText, agentStrategy } from "@/lib/routing";
@@ -29,7 +26,6 @@ import { AgentIcon } from "@/components/agents/AgentIcon";
 import { AgentInspector } from "@/components/agents/AgentInspector";
 import { buildAgentMenu } from "@/components/agents/agentMenu";
 import { strategyTag } from "@/components/agents/strategyTag";
-import { countPendingDiscoveries, filterPendingObservedSites } from "@/core/agentDiscovery";
 import type { Agent } from "@/data/types";
 
 const KIND_LABEL: Record<AgentKind, string> = {
@@ -48,33 +44,11 @@ export function Agents() {
   const [showHidden, setShowHidden] = React.useState(false);
   const [scanning, setScanning] = React.useState(false);
   const [ignoringAll, setIgnoringAll] = React.useState(false);
-  const [observedSites, setObservedSites] = React.useState<ObservedSiteCandidate[]>([]);
   const pendingUnknown = s.unknown.filter((u) => !u.ignored);
   const [unknownOpen, setUnknownOpen] = React.useState(() => s.agentsTab === "unknown");
   const [launchOpen, setLaunchOpen] = React.useState(() => s.launchSessions.length > 0);
   const offline = s.connection !== "open";
   const hiddenCount = s.agents.filter((a) => a.hiddenFromDock).length;
-
-  const loadObservedSites = React.useCallback(async () => {
-    if (offline) return;
-    try {
-      const res = await api.observedSites();
-      const sites = Array.isArray(res.sites)
-        ? res.sites.map((site) => ({
-            ...site,
-            siteDomains: Array.isArray(site.siteDomains) ? site.siteDomains : [],
-            browsers: Array.isArray(site.browsers) ? site.browsers : [],
-          }))
-        : [];
-      setObservedSites(sites);
-    } catch {
-      /* ignore when endpoint unavailable */
-    }
-  }, [offline]);
-
-  React.useEffect(() => {
-    void loadObservedSites();
-  }, [loadObservedSites]);
 
   React.useEffect(() => {
     if (s.agentsTab === "unknown") {
@@ -82,28 +56,7 @@ export function Agents() {
     }
   }, [s.agentsTab]);
 
-  const registeredWebHosts = React.useMemo(() => {
-    const hosts = new Set<string>();
-    for (const a of s.agents) {
-      if (a.kind !== "web") continue;
-      for (const d of a.siteDomains ?? []) hosts.add(d.toLowerCase());
-      if (a.siteUrl) {
-        try {
-          hosts.add(new URL(a.siteUrl).hostname.toLowerCase());
-        } catch {
-          /* ignore */
-        }
-      }
-    }
-    return hosts;
-  }, [s.agents]);
-
-  const pendingWebSites = React.useMemo(
-    () => filterPendingObservedSites(observedSites, registeredWebHosts),
-    [observedSites, registeredWebHosts],
-  );
-
-  const discoveredTotal = countPendingDiscoveries(pendingWebSites, s.unknown);
+  const discoveredTotal = pendingUnknown.length;
 
   React.useEffect(() => {
     if (discoveredTotal === 0) {
@@ -159,29 +112,32 @@ export function Agents() {
         defaultVisible: false,
         defaultWeight: 20,
         minPx: 72,
-        renderCell: (a) => (
-          <StatusIndicator
-            tone={
-              a.running
-                ? "emerald"
-                : a.installState === "missing"
-                  ? "red"
-                  : a.installState === "config_only"
-                    ? "amber"
-                    : "zinc"
-            }
-            label={
-              a.running
-                ? "运行中"
-                : a.installState === "missing"
-                  ? "路径失效"
-                  : a.installState === "config_only"
-                    ? "仅配置"
-                    : "空闲"
-            }
-            compact
-          />
-        ),
+        renderCell: (a) =>
+          a.kind === "web" ? (
+            <span className="text-[12px] text-fg-3">—</span>
+          ) : (
+            <StatusIndicator
+              tone={
+                a.running
+                  ? "emerald"
+                  : a.installState === "missing"
+                    ? "red"
+                    : a.installState === "config_only"
+                      ? "amber"
+                      : "zinc"
+              }
+              label={
+                a.running
+                  ? "运行中"
+                  : a.installState === "missing"
+                    ? "路径失效"
+                    : a.installState === "config_only"
+                      ? "仅配置"
+                      : "空闲"
+              }
+              compact
+            />
+          ),
       },
       {
         id: "kind",
@@ -213,6 +169,9 @@ export function Agents() {
         defaultWeight: 20,
         minPx: 72,
         renderCell: (a) => {
+          if (a.kind === "web") {
+            return <span className="text-[11.5px] text-fg-3">—</span>;
+          }
           const t = trafficOf(a.id, s.requests, s.now);
           return (
             <span className="text-[11.5px] text-fg-3 tabular">
@@ -229,6 +188,9 @@ export function Agents() {
         fixedPx: 64,
         align: "right",
         renderCell: (a) => {
+          if (a.kind === "web") {
+            return <span className="text-[12px] text-fg-3">—</span>;
+          }
           const takenOver = agentStrategy(a, s.rules).kind !== "bypass";
           return (
             <div className="inline-flex justify-end" onClick={(e) => e.stopPropagation()}>
@@ -284,9 +246,9 @@ export function Agents() {
       if (kindFilter !== "all" && a.kind !== kindFilter) return false;
       const strat = agentStrategy(a, s.rules);
       const takenOver = strat.kind !== "bypass";
-      if (statusFilter === "running" && !a.running) return false;
-      if (statusFilter === "taken" && !takenOver) return false;
-      if (statusFilter === "bypassed" && takenOver) return false;
+      if (statusFilter === "running" && (a.kind === "web" || !a.running)) return false;
+      if (statusFilter === "taken" && (a.kind === "web" || !takenOver)) return false;
+      if (statusFilter === "bypassed" && (a.kind === "web" || takenOver)) return false;
       if (!q) return true;
       return `${a.name} ${a.path} ${a.endpoint} ${a.siteUrl ?? ""} ${(a.siteDomains ?? []).join(" ")} ${a.nativeModels.join(" ")}`
         .toLowerCase()
@@ -303,128 +265,36 @@ export function Agents() {
   const scan = async () => {
     setScanning(true);
     try {
-      await Promise.all([s.refreshAgentDiscovery(), loadObservedSites()]);
+      await s.refreshAgentDiscovery();
     } finally {
       setScanning(false);
     }
   };
 
-  const addObservedWebSite = (site: ObservedSiteCandidate) => {
-    s.addAgent({
-      name: site.name,
-      kind: "web",
-      path: site.siteUrl,
-      siteUrl: site.siteUrl,
-      siteDomains: site.siteDomains ?? [],
-      faviconUrl: site.faviconUrl,
-      siteAdapterId: site.siteAdapterId,
-      protocolCapability: site.protocolCapability,
-      mitmAuthorized: false,
-    });
-    setObservedSites((prev) =>
-      prev.map((item) =>
-        item.canonicalHost === site.canonicalHost ? { ...item, alreadyRegistered: true } : item,
-      ),
-    );
-  };
-
-  const restoreObservedWebSite = async (canonicalHost: string, silent = false) => {
-    setObservedSites((prev) =>
-      prev.map((item) =>
-        item.canonicalHost === canonicalHost ? { ...item, ignored: false } : item,
-      ),
-    );
-    try {
-      await api.ignoreObservedSite(canonicalHost, false);
-      if (!silent) {
-        s.toast({ tone: "ok", title: "已恢复关注" });
-      }
-    } catch (e) {
-      setObservedSites((prev) =>
-        prev.map((item) =>
-          item.canonicalHost === canonicalHost ? { ...item, ignored: true } : item,
-        ),
-      );
-      s.toast({
-        tone: "err",
-        title: "恢复失败",
-        detail: e instanceof Error ? e.message : String(e),
-      });
-    }
-  };
-
-  const ignoreObservedWebSite = async (site: ObservedSiteCandidate) => {
-    setObservedSites((prev) =>
-      prev.map((item) =>
-        item.canonicalHost === site.canonicalHost ? { ...item, ignored: true } : item,
-      ),
-    );
-    try {
-      await api.ignoreObservedSite(site.canonicalHost, true);
-      s.toast({
-        tone: "ok",
-        title: `已忽略 ${site.name}`,
-        action: {
-          label: "撤销",
-          run: () => void restoreObservedWebSite(site.canonicalHost),
-        },
-      });
-    } catch (e) {
-      setObservedSites((prev) =>
-        prev.map((item) =>
-          item.canonicalHost === site.canonicalHost ? { ...item, ignored: false } : item,
-        ),
-      );
-      s.toast({
-        tone: "err",
-        title: "忽略失败",
-        detail: e instanceof Error ? e.message : String(e),
-      });
-    }
-  };
-
   const ignoreAllDiscovered = async () => {
-    const sitesToIgnore = pendingWebSites;
     const unknownsToIgnore = pendingUnknown;
-    const total = sitesToIgnore.length + unknownsToIgnore.length;
+    const total = unknownsToIgnore.length;
     if (total === 0) return;
 
-    const siteHosts = new Set(sitesToIgnore.map((item) => item.canonicalHost));
     setIgnoringAll(true);
     setUnknownOpen(false);
-    setObservedSites((prev) =>
-      prev.map((item) => (siteHosts.has(item.canonicalHost) ? { ...item, ignored: true } : item)),
-    );
     try {
-      await Promise.all([
-        ...(offline
-          ? []
-          : sitesToIgnore.map((item) => api.ignoreObservedSite(item.canonicalHost, true))),
-        ...unknownsToIgnore.map((u) => s.ignoreUnknown(u.id, true, { silent: true })),
-      ]);
+      await Promise.all(unknownsToIgnore.map((u) => s.ignoreUnknown(u.id, true, { silent: true })));
       s.toast({
         tone: "ok",
         title: `已忽略 ${total} 项新发现`,
         action: {
           label: "撤销",
           run: () => {
-            void Promise.all([
-              ...(offline
-                ? []
-                : sitesToIgnore.map((item) => restoreObservedWebSite(item.canonicalHost, true))),
-              ...unknownsToIgnore.map((u) => s.ignoreUnknown(u.id, false, { silent: true })),
-            ]).then(() => {
+            void Promise.all(
+              unknownsToIgnore.map((u) => s.ignoreUnknown(u.id, false, { silent: true })),
+            ).then(() => {
               s.toast({ tone: "ok", title: "已恢复关注" });
             });
           },
         },
       });
     } catch (e) {
-      setObservedSites((prev) =>
-        prev.map((item) =>
-          siteHosts.has(item.canonicalHost) ? { ...item, ignored: false } : item,
-        ),
-      );
       s.toast({
         tone: "err",
         title: "忽略失败",
@@ -505,7 +375,7 @@ export function Agents() {
                 <ChevronRight
                   className={cn("size-3.5 shrink-0 text-fg-3 transition-transform", unknownOpen && "rotate-90")}
                 />
-                <span className="truncate">{`发现 ${discoveredTotal} 个新应用或站点`}</span>
+                <span className="truncate">{`发现 ${discoveredTotal} 个新应用`}</span>
               </button>
               <div className="flex shrink-0 items-center gap-1.5">
                 <Button
@@ -527,51 +397,6 @@ export function Agents() {
             </div>
             {unknownOpen && (
               <div className="divide-y divide-line border-t border-line bg-raised">
-                {pendingWebSites.map((site) => (
-                  <div
-                    key={site.canonicalHost}
-                    className="flex items-center justify-between gap-3 px-4 py-2.5"
-                  >
-                    <div className="flex min-w-0 flex-1 items-center gap-3">
-                      <AgentIcon
-                        agent={{
-                          id: site.siteAdapterId ?? site.canonicalHost,
-                          name: site.name,
-                          kind: "web",
-                          siteAdapterId: site.siteAdapterId,
-                          siteUrl: site.siteUrl,
-                          siteDomains: site.siteDomains,
-                          faviconUrl: site.faviconUrl,
-                        }}
-                        size={22}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-[12.5px] font-medium text-fg">{site.name}</div>
-                        <div className="truncate text-[11px] text-fg-3">
-                          {site.canonicalHost} · {site.requests} 次请求
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <Button
-                        size="xs"
-                        variant="tinted"
-                        disabled={offline}
-                        onClick={() => addObservedWebSite(site)}
-                      >
-                        <Globe className="size-3" /> 注册站点
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        disabled={offline}
-                        onClick={() => void ignoreObservedWebSite(site)}
-                      >
-                        忽略
-                      </Button>
-                    </div>
-                  </div>
-                ))}
                 {pendingUnknown.map((u) => (
                   <div
                     key={u.id}

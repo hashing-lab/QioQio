@@ -390,7 +390,7 @@ export function Home() {
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <span className="truncate text-[12.5px] font-medium text-fg">{a.name}</span>
-                        {a.running && (
+                        {a.kind !== "web" && a.running && (
                           <span
                             className="size-1.5 shrink-0 rounded-full bg-emerald-500"
                             title="运行中"

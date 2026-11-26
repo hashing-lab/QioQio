@@ -206,6 +206,11 @@ function resolveAgentArt(agent: Pick<Agent, "id" | "name" | "kind" | "siteAdapte
   if (/\bpi\b/.test(lower) || lower.includes("pi cli")) return ART["pi"];
   if (lower.includes("aider")) return ART["aider"];
   if (lower.includes("crush")) return ART["crush"];
+  if (lower.includes("kimi")) return webTile("K", ["#18181b", "#3f3f46"]);
+  if (lower.includes("qwen") || lower.includes("通义") || lower.includes("千问")) return webTile("Q", ["#6366f1", "#4338ca"]);
+  if (lower.includes("yuanbao") || lower.includes("元宝")) return webTile("元", ["#0ea5e9", "#0369a1"]);
+  if (lower.includes("perplexity")) return webTile("P", ["#14b8a6", "#0f766e"]);
+  if (lower.includes("grok")) return webTile("G", ["#27272a", "#09090b"]);
   if (agent.kind === "web") return webTile(agent.name.slice(0, 1).toUpperCase() || "W", ["#3b82f6", "#1d4ed8"]);
   return undefined;
 }

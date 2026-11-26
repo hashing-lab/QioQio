@@ -256,4 +256,50 @@ describe("strategyTag and followGlobalLabel", () => {
       desc: "全局规则透传，不解密不改写",
     });
   });
+
+  test("web agents always use 原站模型 and never detect/override models", () => {
+    const webAgent = makeAgent({
+      id: "web-deepseek",
+      name: "DeepSeek Web",
+      kind: "web",
+      siteUrl: "https://chat.deepseek.com",
+      currentModel: "deepseek-chat",
+      currentModelSource: "observed",
+      nativeModels: ["deepseek-chat"],
+    });
+    const requests: RequestLog[] = [
+      makeRequest({
+        app: "web-deepseek",
+        originalModel: "deepseek-reasoner",
+        actualModel: "deepseek-reasoner",
+      }),
+    ];
+    expect(resolveAgentNativeModel(webAgent, requests)).toBeNull();
+
+    const routeRules: Rule[] = [
+      {
+        id: "r-default",
+        name: "全局默认",
+        enabled: true,
+        origin: "default",
+        match: {},
+        action: { kind: "route", model: "claude-sonnet-4-5", provider: "anthropic" },
+        hits24h: 0,
+      },
+      {
+        id: "r-agent-web-deepseek",
+        name: "Agent · DeepSeek Web",
+        enabled: true,
+        origin: "agent",
+        match: { app: "web-deepseek" },
+        action: { kind: "route", model: "glm-5.3", provider: "zai" },
+        hits24h: 0,
+      },
+    ];
+    expect(strategyTag(webAgent, routeRules, models, baseSettings, requests)).toEqual({
+      text: "原站模型",
+      tone: "off",
+      title: "网页版站点使用原站模型，不支持切换模型",
+    });
+  });
 });

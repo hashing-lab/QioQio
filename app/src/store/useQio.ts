@@ -842,6 +842,10 @@ export const useQio = create<Store>()(
         if (demo) return demo.setAgentStrategy(id, strategy, opts);
         const s = get();
         const agentObj = s.agents.find((a) => a.id === id);
+        if (agentObj?.kind === "web" && strategy.kind === "route") {
+          get().toast({ tone: "warn", title: "网页版站点不支持切换模型" });
+          return;
+        }
         const prev = agentStrategy(agentObj ?? id, s.rules);
         const name = id === UNKNOWN_ID ? "未知来源" : (agentObj?.name ?? id);
         const inFlight = s.requests.filter((r) => r.app === id && r.status === "streaming").length;
