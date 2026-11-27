@@ -8,7 +8,9 @@
 
 ### 1.1 流分离与退出码约定（`crates/cli/src/main.rs`）
 
-- **`stderr` 专用于诊断日志**：`init_tracing()` 强制将 `tracing_subscriber` 绑定到 `std::io::stderr`（过滤器优先级：`QIOQIO_LOG` > `RUST_LOG` > `"warn"`），确保 `stdout` 在 `--json` 与 `bb-mcp` 模式下绝对纯净。
+- **`stderr` 专用于诊断日志与可选进度摘要**：
+  - `init_tracing()` 强制将 `tracing_subscriber` 绑定到 `std::io::stderr`（过滤器优先级：`QIOQIO_LOG` > `RUST_LOG` > `"warn"`），确保 `stdout` 在 `--json` 与 `bb-mcp` 模式下绝对纯净；
+  - `run` 与 `eval` 支持 `--progress` / `--no-progress`（缺省仅在 `stderr` 为交互终端 TTY 时自动开启，非 TTY 默认关闭）：开启时通过 `ProgressReporter` 严格向 `stderr` 输出单行进度（如 `[qioqio] stage=...`、`[qioqio] step=3/64 tool=... ok (118ms) | tokens: ...`、`[qioqio] verify=... | termination=...`、`[qioqio] eval ...`），绝不污染 `stdout`，且绝不输出原始工具参数、环境变量或文件内容。
 - **退出码**：
   - `0`（`ExitCode::SUCCESS`）：命令执行成功；其中 `run` 必须同时满足 `outcome.verified == true` 且 `RunTermination::Completed`。
   - `1`（`ExitCode::FAILURE`）：任何错误退出，或 `run` 返回 `!outcome.verified` / 非 `Completed` 终止状态（同时向 `stderr` 打印 `run did not verify cleanly: ...`）。
@@ -21,7 +23,7 @@
 | `recommend` | `--json` 输出完整结构；否则输出一行 `scenario=... topology=... sandbox=... safety=...` | `diagnostics` (`verifiability`, `breadth_parallelism`, `write_coupling`, `side_effect_risk`), `scenario_profile`, `topology`, `sandbox_kind`, `safety_level`, `recommended_plugins`, `source`, `rationale` |
 | `replay` | `--json` 输出完整事件；否则输出 `Replayed <count> event(s).` | `log`, `head`, `count`, `events` (`EventEnvelope[]`) |
 | `tree` | `--json` 输出 JSON；否则输出 `head=<event_id\|<none>>` | `log`, `head`, `total_events` |
-| `agents` | **始终输出 Pretty JSON** | `profile_name`, `scenario`, `sandbox`, `executors` (`role`, `id`, `kind`, `executor_kind`, `model`, `acp_command`, `acp_args`, `acp_permission_policy`, `cli_command`), `plugins` (`PluginMetadata[]`，已过滤内部 `cli_runtime_policy`), `tools` (`[{"name", "read_only", "deferred", "tags"}]`) |
+| `agents` | **始终输出 Pretty JSON** | `profile_name`, `scenario`, `sandbox`, `executors` (`role`, `id`, `kind`, `executor_kind`, `model`, `acp_command`, `acp_args`, `acp_permission_policy`, `mcp_injection_mode`, `cli_command`), `plugins` (`PluginMetadata[]`，已过滤内部 `cli_runtime_policy`), `tools` (`[{"name", "read_only", "deferred", "tags"}]`) |
 | `bb` | **始终输出 Pretty JSON**（支持 `read`/`write`/`claim`/`release`/`list`） | `read`: `{"found", "entry", ("key")}`<br>`write`: `{"key", "layer", "kind", "author", "version"}`<br>`claim`: `{"claimed", "key", "owner", "lease_secs"}`<br>`release`: `{"released", "key", "owner"}`<br>`list`: `{"entries": [...]}` |
 | `bb-mcp` | 不适用（运行 MCP stdio 服务） | 经由 `stdin` / `stdout` 传输 NDJSON-RPC 2.0 帧 |
 | `eval` | `--json` 或 `--format json` 输出 JSON；`--out *.md` 默认输出 Markdown | `EvalSuiteReport`: `schema_version`, `suite_name`, `scaffolds_disabled`, `pass_at_1`, `pass_k`, `total_tokens`, `latency_ms`, `tasks`, 可选 `comparison`（仅传入 `--compare-deletion` 进行两轮对比时填充；单独 `--disable-scaffolds` 只跑单轮禁用脚手架评测，不输出 `comparison`） |

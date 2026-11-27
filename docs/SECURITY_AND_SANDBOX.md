@@ -8,9 +8,10 @@
 
 ### 1.1 代码级 Scope 防火墙
 
-- **网络 Scope 白名单（`safety.allowed_cidrs` / `safety.allowed_domains`）**：
+- **网络 Scope 白名单（`safety.allowed_cidrs` / `safety.allowed_domains`）与 `bash_pty` 命令/域名区分边界**：
   - 当 `safety.fail_closed = true` 时，配置校验禁止 `network_mode = "unrestricted"`；若启用 `sandbox.network_allowed = true` 或 `safety.network_mode = "scoped_whitelist"`，必须配置至少一条合法 CIDR（`ipnet::IpNet`）或域名模式。
   - `M10` 在 `wrap_tool_call` 中对命令行及工具参数提取目标 IP/域名/URL，未命中白名单即返回 `CoreError::SafetyViolation`（Fail-Closed）。
+  - **本地研发命令与扩展名豁免边界**：`is_vetted_local_bin` 放行本地研发常用命令（`cargo`/`rustc`/`rustfmt`/`clippy`/`git`/`pytest`/只读文件与文本工具）；`python3` 仅放行严格词法检查的 `python3 -c "<safe_inline>"` 与受控测试运行器 `python3 -m unittest ...` / `python3 -m pytest ...`（继续 Fail-Closed 拦截 `-m http.server`、任意脚本执行 `python3 script.py`、参数展开以及测试参数中携带显式 URL/IP）；`is_non_domain_file_extension` 豁免常见源码/配置/产物后缀（如 `.rs`、`.py`、`.toml`、`.js`/`.ts`、`.go`/`.mod`、`.json`/`.yaml`、`.graphql`、`.tf`、`.log` 等），使其在普通命令中不被误判为外网域名，但对显式 URL（`curl https://example.com`）、`curl evil.rs`、`domain:port`、敏感文件、高危命令与 `docker.sock` 仍保持 100% 硬拦截。
 - **路径白名单与写边界（`safety.allowed_paths` / `sandbox.writable_paths`）**：
   - `RuntimePolicyPlugin` 与 `M06` 对 `write`、`hashline_edit`、`apply_patch` 做路径规范化与符号链接逐段解析，阻止 `..` 或软链接逃逸出工作区或 `writable_paths`。
   - 当 `writable_paths` 为空，或设置了子路径（未覆盖整个工作区根 `.`）时，**直接禁止 `bash_pty`**（因为 Shell 命令可绕过单文件路径检查写入任意位置）。

@@ -119,6 +119,26 @@ pub struct RunArgs {
     /// Emit structured JSON to stdout
     #[arg(long)]
     pub json: bool,
+
+    /// Force-enable concise single-line progress output on stderr
+    #[arg(long, conflicts_with = "no_progress")]
+    pub progress: bool,
+
+    /// Disable stderr progress output (even when stderr is an interactive TTY)
+    #[arg(long = "no-progress", conflicts_with = "progress")]
+    pub no_progress: bool,
+}
+
+impl RunArgs {
+    pub fn effective_progress(&self) -> bool {
+        if self.progress {
+            true
+        } else if self.no_progress {
+            false
+        } else {
+            std::io::IsTerminal::is_terminal(&std::io::stderr())
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -367,9 +387,27 @@ pub struct EvalArgs {
     /// Emit JSON report to stdout
     #[arg(long)]
     pub json: bool,
+
+    /// Force-enable concise single-line progress output on stderr
+    #[arg(long, conflicts_with = "no_progress")]
+    pub progress: bool,
+
+    /// Disable stderr progress output (even when stderr is an interactive TTY)
+    #[arg(long = "no-progress", conflicts_with = "progress")]
+    pub no_progress: bool,
 }
 
 impl EvalArgs {
+    pub fn effective_progress(&self) -> bool {
+        if self.progress {
+            true
+        } else if self.no_progress {
+            false
+        } else {
+            std::io::IsTerminal::is_terminal(&std::io::stderr())
+        }
+    }
+
     pub fn effective_output_format(&self) -> EvalOutputFormat {
         if let Some(fmt) = self.format {
             return fmt;

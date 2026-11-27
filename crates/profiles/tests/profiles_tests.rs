@@ -9,8 +9,8 @@ use qioqio_core::{
     LlmResponse, SandboxKind, TokenUsage,
 };
 use qioqio_profiles::{
-    AcpPermissionPolicyConfig, AcpTemplate, BlackboardBackend, CliOverrides, NetworkPolicy,
-    ProfileConfig, ProfileError, ProfileLoader, ProfileSource, RecommendInput,
+    AcpMcpInjectionMode, AcpPermissionPolicyConfig, AcpTemplate, BlackboardBackend, CliOverrides,
+    NetworkPolicy, ProfileConfig, ProfileError, ProfileLoader, ProfileSource, RecommendInput,
     RecommendationSource, RoleBinding, SafetyLevel, TaskRecommender, TopologyKind,
 };
 
@@ -1283,5 +1283,55 @@ auto_project_layers = ["core", "bogus"]
         matches!(err, ProfileError::Validation { ref field, .. } if field.contains("auto_project_layers")),
         "expected Validation error on auto_project_layers, got {err:?}"
     );
+}
+
+#[test]
+fn acp_mcp_injection_mode_defaults_inheritance_and_override() {
+    let base = ProfileConfig::default();
+    assert_eq!(
+        base.acp_templates["pi_agent"].mcp_injection_mode,
+        Some(AcpMcpInjectionMode::Both)
+    );
+    assert_eq!(base.acp_templates["claude_code"].mcp_injection_mode, None);
+
+    let loaded_core = ProfileLoader::load(None, None, None, None).unwrap();
+    assert_eq!(
+        loaded_core.acp_templates["pi_agent"].mcp_injection_mode,
+        Some(AcpMcpInjectionMode::Both)
+    );
+
+    let overlay = ProfileSource::inline(
+        "mcp_mode_inherit_and_override",
+        r#"
+[roles.pi_worker]
+executor = "acp"
+acp_template = "pi_agent"
+
+[roles.pi_json_only]
+executor = "acp"
+acp_template = "pi_agent"
+mcp_injection_mode = "pi_mcp_json"
+"#,
+    );
+    let cfg = ProfileLoader::load(Some(&overlay), None, None, None).unwrap();
+    let inherited = cfg.roles["pi_worker"].resolve_acp(&cfg.acp_templates).unwrap();
+    assert_eq!(inherited.effective_mcp_injection_mode(), AcpMcpInjectionMode::Both);
+
+    let overridden = cfg.roles["pi_json_only"].resolve_acp(&cfg.acp_templates).unwrap();
+    assert_eq!(
+        overridden.effective_mcp_injection_mode(),
+        AcpMcpInjectionMode::PiMcpJson
+    );
+
+    let bad_mode = ProfileSource::inline(
+        "bad_mcp_injection_mode",
+        r#"
+[roles.worker]
+executor = "acp"
+acp_command = "pi-acp"
+mcp_injection_mode = "invalid_mode"
+"#,
+    );
+    assert!(ProfileLoader::load(Some(&bad_mode), None, None, None).is_err());
 }
 

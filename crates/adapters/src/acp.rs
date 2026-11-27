@@ -3,6 +3,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -264,6 +265,15 @@ impl fmt::Debug for AcpPermissionPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpMcpInjectionMode {
+    #[default]
+    AcpNative,
+    PiMcpJson,
+    Both,
+}
+
 #[derive(Debug, Clone)]
 pub struct AcpAgentAdapterConfig {
     pub id: String,
@@ -275,6 +285,7 @@ pub struct AcpAgentAdapterConfig {
     pub declared_tools: Vec<String>,
     pub mcp_servers: Vec<AcpMcpServerSpec>,
     pub auto_inject_blackboard_mcp: bool,
+    pub mcp_injection_mode: AcpMcpInjectionMode,
     pub blackboard_mcp_command: Option<PathBuf>,
     pub blackboard_mcp_args: Vec<String>,
     pub permission_policy: AcpPermissionPolicy,
@@ -297,6 +308,7 @@ impl AcpAgentAdapterConfig {
             declared_tools: Vec::new(),
             mcp_servers: Vec::new(),
             auto_inject_blackboard_mcp: true,
+            mcp_injection_mode: AcpMcpInjectionMode::AcpNative,
             blackboard_mcp_command: None,
             blackboard_mcp_args: Vec::new(),
             permission_policy: AcpPermissionPolicy::ApproveSafeOnly,
@@ -305,7 +317,7 @@ impl AcpAgentAdapterConfig {
     }
 
     pub fn pi_acp(id: impl Into<String>) -> Self {
-        Self::new(id, "pi-acp", "pi-acp")
+        Self::new(id, "pi-acp", "pi-acp").with_mcp_injection_mode(AcpMcpInjectionMode::Both)
     }
 
     pub fn claude_code(id: impl Into<String>) -> Self {
@@ -377,6 +389,11 @@ impl AcpAgentAdapterConfig {
 
     pub fn with_auto_inject_blackboard_mcp(mut self, enabled: bool) -> Self {
         self.auto_inject_blackboard_mcp = enabled;
+        self
+    }
+
+    pub fn with_mcp_injection_mode(mut self, mode: AcpMcpInjectionMode) -> Self {
+        self.mcp_injection_mode = mode;
         self
     }
 
@@ -498,13 +515,8 @@ impl AcpAgentAdapter {
         merged
     }
 
-    fn build_mcp_servers(&self, ctx: &ExecutionContext) -> Vec<McpServer> {
-        let mut servers: Vec<McpServer> = self
-            .config
-            .mcp_servers
-            .iter()
-            .map(spec_to_acp_mcp)
-            .collect();
+    fn build_mcp_server_specs(&self, ctx: &ExecutionContext) -> Vec<AcpMcpServerSpec> {
+        let mut specs = self.config.mcp_servers.clone();
 
         let already_has_bb = self
             .config
@@ -533,10 +545,140 @@ impl AcpAgentAdapter {
                 .with_env("QIOQIO_BLACKBOARD_PATH", bb_str)
                 .with_env("QIOQIO_SESSION_ID", ctx.session_id.as_str())
                 .with_env("QIOQIO_AGENT_ID", ctx.agent_id.as_str());
-            servers.push(spec_to_acp_mcp(&spec));
+            specs.push(spec);
         }
 
-        servers
+        specs
+    }
+}
+
+static PI_ISOLATED_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct PiIsolatedAgentDir {
+    path: PathBuf,
+}
+
+impl PiIsolatedAgentDir {
+    fn create(
+        specs: &[AcpMcpServerSpec],
+        merged_env: &BTreeMap<String, String>,
+    ) -> CoreResult<Self> {
+        let seq = PI_ISOLATED_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "qioqio_pi_agent_{}_{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let guard = Self { path: dir };
+        guard.populate(specs, merged_env)?;
+        Ok(guard)
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn resolve_host_pi_agent_dir(merged_env: &BTreeMap<String, String>) -> Option<PathBuf> {
+        if let Some(dir) = merged_env
+            .get("PI_CODING_AGENT_DIR")
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(PathBuf::from(dir));
+        }
+        if let Some(dir) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(dir));
+        }
+        let home = merged_env
+            .get("HOME")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })?;
+        Some(home.join(".pi").join("agent"))
+    }
+
+    fn populate(
+        &self,
+        specs: &[AcpMcpServerSpec],
+        merged_env: &BTreeMap<String, String>,
+    ) -> CoreResult<()> {
+        // Safely mirror non-MCP host files (auth/settings/models/bin) without mutating
+        // the host directory or reading/logging any credential contents.
+        if let Some(host_dir) = Self::resolve_host_pi_agent_dir(merged_env)
+            && host_dir.is_dir()
+            && std::fs::canonicalize(&host_dir).ok() != std::fs::canonicalize(&self.path).ok()
+            && let Ok(entries) = std::fs::read_dir(&host_dir)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_lossy = name.to_string_lossy();
+                if matches!(name_lossy.as_ref(), "mcp.json" | "sessions" | "tmp" | ".DS_Store") {
+                    continue;
+                }
+                let src = entry.path();
+                let dst = self.path.join(&name);
+                #[cfg(unix)]
+                {
+                    let _ = std::os::unix::fs::symlink(&src, &dst);
+                }
+                #[cfg(not(unix))]
+                {
+                    if src.is_file() {
+                        let _ = std::fs::copy(&src, &dst);
+                    }
+                }
+            }
+        }
+
+        let mut servers_obj = serde_json::Map::new();
+        for spec in specs {
+            let mut entry = serde_json::Map::new();
+            entry.insert("type".to_owned(), Value::String("stdio".to_owned()));
+            entry.insert(
+                "command".to_owned(),
+                Value::String(spec.command.display().to_string()),
+            );
+            entry.insert(
+                "args".to_owned(),
+                Value::Array(spec.args.iter().cloned().map(Value::String).collect()),
+            );
+            if !spec.env.is_empty() {
+                let env_map: serde_json::Map<String, Value> = spec
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                entry.insert("env".to_owned(), Value::Object(env_map));
+            }
+            servers_obj.insert(spec.name.clone(), Value::Object(entry));
+        }
+        let mcp_doc = json!({ "mcpServers": Value::Object(servers_obj) });
+        let serialized = serde_json::to_string_pretty(&mcp_doc)
+            .map_err(|err| CoreError::InvalidState(format!("failed to serialize mcp.json: {err}")))?;
+        let mcp_path = self.path.join("mcp.json");
+        std::fs::write(&mcp_path, serialized)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&mcp_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for PiIsolatedAgentDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -2510,8 +2652,28 @@ impl AgentExecutor for AcpAgentAdapter {
         ctx.session.set_budget_limits(task.budget).await?;
 
         let abs_cwd = Self::resolve_abs_cwd(&ctx.work_dir)?;
-        let merged_env = self.build_env(ctx);
-        let mcp_servers = self.build_mcp_servers(ctx);
+        let mut merged_env = self.build_env(ctx);
+        let mcp_specs = self.build_mcp_server_specs(ctx);
+        let mcp_servers: Vec<McpServer> = match self.config.mcp_injection_mode {
+            AcpMcpInjectionMode::AcpNative | AcpMcpInjectionMode::Both => {
+                mcp_specs.iter().map(spec_to_acp_mcp).collect()
+            }
+            AcpMcpInjectionMode::PiMcpJson => Vec::new(),
+        };
+        let _pi_dir_guard = if matches!(
+            self.config.mcp_injection_mode,
+            AcpMcpInjectionMode::PiMcpJson | AcpMcpInjectionMode::Both
+        ) && !mcp_specs.is_empty()
+        {
+            let pi_dir = PiIsolatedAgentDir::create(&mcp_specs, &merged_env)?;
+            merged_env.insert(
+                "PI_CODING_AGENT_DIR".to_owned(),
+                pi_dir.path().display().to_string(),
+            );
+            Some(pi_dir)
+        } else {
+            None
+        };
         let executor_kind = self.kind();
         let executor_id = self.config.id.clone();
 

@@ -84,6 +84,7 @@ adapter_name = "pi-acp"
 acp_command = "pi-acp"
 acp_args = []
 supports_mcp_injection = true
+mcp_injection_mode = "both"
 
 [acp_templates.claude_code]
 adapter_name = "claude-agent-acp"

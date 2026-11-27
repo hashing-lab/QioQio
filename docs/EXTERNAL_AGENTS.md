@@ -90,7 +90,7 @@ DEEPSEEK_API_KEY = "${DEEPSEEK_API_KEY:-}"
 ### 2.1 原生 + 外部 ACP 混合编排
 
 在 `[scenario].topology` 中设为 `"orchestrator_worker"`、`"blackboard_swarm"` 或 `"group_debate"` 时，CLI 的 `run_hybrid_orchestration` 会按以下流程协作：
-1. 若存在 `planner` 角色：先执行 `planner`，将计划结果写入共享黑板 `planner/plan`（`Working` 层、`Fact`）。
+1. 若存在 `planner` 角色：先执行 `planner`，将计划结果写入共享黑板 `planner/plan`（`Working` 层、`Fact`）。在 `orchestrator_worker` 拓扑下，当未显式配置 `roles.planner.role_prompt` / `visible_tools` 时，Harness 默认以只读规划模式约束 `planner`（屏蔽 `write`/`hashline_edit`/`apply_patch`/`bash_pty`/`code_mode`/`bb_delete` 并注入只读规划指令），避免越界直接修改文件或与 `worker` 重复劳动。
 2. 为 `worker` 认领黑板原子意图锁 `task/worker`（租约取 `m04_state_blackboard.default_lease_secs`），执行外部或原生 `worker`，完成后释放锁并运行 `M07` `stop_verify_commands`。
 3. 若配置了外部 `reviewer` 或 Mock 脚本包含 `reviewer`：触发审查阶段（支持 `m08_clean_critic.anonymize_author` 匿名化提交）。
 
@@ -156,6 +156,15 @@ cli_args = ["--non-interactive", "--prompt", "{prompt}"]
    - `QIOQIO_SESSION_ID`：当前会话 ID；
    - `QIOQIO_AGENT_ID`：当前角色/Agent ID（如 `worker`）；
    - `QIOQIO_HARNESS_BIN`：`qioqio-harness` 可执行文件绝对路径（供不支持 MCP 的工具降级调用 `$QIOQIO_HARNESS_BIN bb`）。
+3. **`pi-acp` 隔离 `PI_CODING_AGENT_DIR/mcp.json` 自动注入机制（`mcp_injection_mode`）**：
+   - 针对 `pi-acp`（如 v0.0.35）不会将 ACP `NewSessionRequest.mcpServers` 透传给底层 `pi` 的限制，`[acp_templates.<name>]` 与 `[roles.<name>]` 支持配置 `mcp_injection_mode`：
+     - `acp_native`（缺省默认值）：仅通过 ACP `NewSessionRequest.mcpServers` 传递；
+     - `pi_mcp_json`：置空 ACP `mcpServers`，通过隔离目录 `mcp.json` + `PI_CODING_AGENT_DIR` 注入；
+     - `both`（内置 `[acp_templates.pi_agent]` 预设默认为 `"both"`）：同时注入 ACP `mcpServers` 与隔离 `mcp.json`。
+   - 启用 `pi_mcp_json` 或 `both` 且存在待注入 MCP Server（且 `supports_mcp_injection = true`）时，`AcpAgentAdapter` 会创建一个受 RAII `Drop` 护卫保护的临时目录（权限 `0700`）：
+     1. 若宿主存在 Pi 配置目录（优先读取环境 `PI_CODING_AGENT_DIR`，否则 `$HOME/.pi/agent`），仅以只读软链接镜像 `auth.json`、`settings.json` 等非 MCP 配置（显式跳过宿主 `mcp.json`、`sessions`、`tmp`，绝不修改宿主原目录或打印凭证）；
+     2. 在隔离目录写入 `mcp.json`（权限 `0600`），注册 `"qioqio-blackboard"` stdio MCP Server（包含当前二进制路径、`bb-mcp --blackboard ...` 参数与 `QIOQIO_BLACKBOARD_PATH` / `QIOQIO_SESSION_ID` / `QIOQIO_AGENT_ID`）；
+     3. 向 `pi-acp` 子进程注入 `PI_CODING_AGENT_DIR=<隔离目录>`，并在执行完成、失败或被取消时自动彻底删除临时目录。
 
 ---
 

@@ -8,9 +8,10 @@ use async_trait::async_trait;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ipnet::IpNet;
 use qioqio_adapters::{
-    AcpAgentAdapter, AcpAgentAdapterConfig, AcpPermissionDecision, AcpPermissionPolicy,
-    AcpPermissionRequest, BlackboardMcpServer, GenericCliAdapter, GenericCliConfig,
-    NativeExecutor, NativeExecutorConfig, is_safe_permission_request,
+    AcpAgentAdapter, AcpAgentAdapterConfig, AcpMcpInjectionMode as AdapterMcpInjectionMode,
+    AcpPermissionDecision, AcpPermissionPolicy, AcpPermissionRequest, BlackboardMcpServer,
+    GenericCliAdapter, GenericCliConfig, NativeExecutor, NativeExecutorConfig,
+    is_safe_permission_request,
 };
 use qioqio_core::{
     AgentCapabilities, AgentExecutor, AgentId, AgentRunOutcome, AgentTask, BlackboardEntry,
@@ -57,9 +58,9 @@ use qioqio_plugins::m12_temporary_scaffolds::{
     TemporaryScaffoldsConfig, TemporaryScaffoldsPlugin,
 };
 use qioqio_profiles::{
-    AcpPermissionPolicyConfig, BlackboardBackend, CORE_DEFAULTS_TOML, CliOverrides,
-    M07DeterministicVerifierConfig, NetworkPolicy, ProfileConfig, RecommendInput, RoleBinding,
-    TaskRecommender, TopologyKind, deep_merge_toml, strip_unset_sentinels,
+    AcpMcpInjectionMode, AcpPermissionPolicyConfig, BlackboardBackend, CORE_DEFAULTS_TOML,
+    CliOverrides, M07DeterministicVerifierConfig, NetworkPolicy, ProfileConfig, RecommendInput,
+    RoleBinding, TaskRecommender, TopologyKind, deep_merge_toml, strip_unset_sentinels,
 };
 use qioqio_sandbox::{DockerConfig, DockerProvider, GitWorktreeProvider, LocalProcessProvider};
 use qioqio_tools::{
@@ -75,6 +76,7 @@ use crate::commands::{
     RecommendMode, ReplayArgs, RunArgs, TreeArgs,
 };
 use crate::mock_script::ScriptedMockLlm;
+use crate::progress::ProgressReporter;
 use crate::policy::{
     ActivePluginContexts, AuditedRgBridgeTool, AutoCommitWorktreeQueue,
     ConditionalCleanCriticPlugin, DeferredToolWrapper, EventEnrichingSession,
@@ -2905,6 +2907,18 @@ impl ScopingAcpExecutor {
             }
         };
 
+        let mcp_injection_mode = match self.resolved_binding.effective_mcp_injection_mode() {
+            AcpMcpInjectionMode::AcpNative => AdapterMcpInjectionMode::AcpNative,
+            AcpMcpInjectionMode::PiMcpJson => AdapterMcpInjectionMode::PiMcpJson,
+            AcpMcpInjectionMode::Both => AdapterMcpInjectionMode::Both,
+        };
+        let supports_mcp_injection = self
+            .resolved_binding
+            .acp_template
+            .as_deref()
+            .and_then(|name| self.profile.acp_templates.get(name))
+            .is_none_or(|tpl| tpl.supports_mcp_injection);
+
         let mut cfg = AcpAgentAdapterConfig::new(
             format!("acp-{}", self.role_name),
             &self.adapter_name,
@@ -2912,7 +2926,9 @@ impl ScopingAcpExecutor {
         )
         .with_args(self.resolved_binding.effective_acp_args().iter().cloned())
         .with_supported_roles(vec![self.role_name.clone()])
-        .with_permission_policy(perm_policy);
+        .with_permission_policy(perm_policy)
+        .with_auto_inject_blackboard_mcp(supports_mcp_injection)
+        .with_mcp_injection_mode(mcp_injection_mode);
 
         for (k, v) in &self.resolved_binding.env {
             cfg = cfg.with_env(k.clone(), expand_env_template(v));
@@ -3113,14 +3129,9 @@ pub(crate) fn make_agent_task(
     // External adapters (Acp / GenericCli) bypass before_model, so prepend role_prompt
     // to their task prompt here.
     let prompt = if role_binding.is_some_and(|r| r.executor != ExecutorKindTag::Native)
-        && let Some(rp) = role_binding.and_then(|r| r.role_prompt.as_deref())
+        && let Some(rp) = crate::policy::effective_role_prompt(profile, role)
     {
-        let trimmed = rp.trim();
-        if trimmed.is_empty() {
-            prompt
-        } else {
-            format!("[Role Instructions ({role})]\n{trimmed}\n\n{prompt}")
-        }
+        format!("[Role Instructions ({role})]\n{rp}\n\n{prompt}")
     } else {
         prompt
     };
@@ -3153,6 +3164,7 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
         bail!("--workdir '{}' does not exist", args.workdir.display());
     }
 
+    let progress_enabled = args.effective_progress();
     let profiles_dir = resolve_profiles_dir(args.profiles_dir.as_deref());
     let overrides = build_cli_overrides(&args)?;
     let profile = load_effective_profile(
@@ -3197,12 +3209,19 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
     } else {
         Vec::new()
     };
-    let enriching_session = Arc::new(EventEnrichingSession::new(
-        Arc::clone(&base_session),
-        &profile,
-        &default_role,
-        workspace_secrets.clone(),
+    let progress = Arc::new(ProgressReporter::new_stderr(
+        progress_enabled,
+        profile.safety.budget.max_steps,
     ));
+    let enriching_session = Arc::new(
+        EventEnrichingSession::new(
+            Arc::clone(&base_session),
+            &profile,
+            &default_role,
+            workspace_secrets.clone(),
+        )
+        .with_progress(Arc::clone(&progress)),
+    );
     let session: Arc<dyn SessionState> = Arc::clone(&enriching_session) as Arc<dyn SessionState>;
 
     for steer in &args.steering {
@@ -3396,6 +3415,11 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
         TopologyKind::Single => {
             let exec = ensure_role_executor(&effective_default_role)?;
             enriching_session.set_current_role(&effective_default_role);
+            progress.emit_stage(
+                &effective_default_role,
+                &exec.kind(),
+                effective_model_for_role(&profile, &effective_default_role).as_deref(),
+            );
             let role_id = AgentId::from_string(effective_default_role.clone());
             base_ctx.agent_id = role_id.clone();
             let task = make_agent_task(&profile, &effective_default_role, args.prompt.clone(), None, false);
@@ -3422,6 +3446,7 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
                     &role_executors,
                     &ensure_role_executor,
                     &enriching_session,
+                    &progress,
                     &base_ctx,
                     merge_queue.as_ref(),
                     mock_script.as_ref(),
@@ -3436,6 +3461,11 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
 
                 let planner = ensure_role_executor("planner")?;
                 enriching_session.set_current_role("planner");
+                progress.emit_stage(
+                    "planner",
+                    &planner.kind(),
+                    effective_model_for_role(&profile, "planner").as_deref(),
+                );
                 let mut p_ctx = base_ctx.clone();
                 p_ctx.agent_id = AgentId::from_string("planner");
                 let mut p_task =
@@ -3447,11 +3477,17 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
                 total_usage.accumulate(&p_out.usage);
                 total_steps = total_steps.saturating_add(p_out.steps);
                 if !p_out.verified {
+                    progress.emit_finish(p_out.verified, &p_out.termination);
                     return Ok(p_out);
                 }
 
                 let worker = ensure_role_executor("worker")?;
                 enriching_session.set_current_role("worker");
+                progress.emit_stage(
+                    "worker",
+                    &worker.kind(),
+                    effective_model_for_role(&profile, "worker").as_deref(),
+                );
                 let mut w_ctx = base_ctx.clone();
                 w_ctx.agent_id = AgentId::from_string("worker");
                 let w_prompt = if p_out.final_output.is_empty() {
@@ -3468,6 +3504,11 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
             } else {
                 let exec = ensure_role_executor(&effective_default_role)?;
                 enriching_session.set_current_role(&effective_default_role);
+                progress.emit_stage(
+                    &effective_default_role,
+                    &exec.kind(),
+                    effective_model_for_role(&profile, &effective_default_role).as_deref(),
+                );
                 base_ctx.agent_id = AgentId::from_string(effective_default_role.clone());
                 let task =
                     make_agent_task(&profile, &effective_default_role, args.prompt.clone(), None, false);
@@ -3486,6 +3527,7 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
                     &role_executors,
                     &ensure_role_executor,
                     &enriching_session,
+                    &progress,
                     &base_ctx,
                     merge_queue.as_ref(),
                     mock_script.as_ref(),
@@ -3498,6 +3540,7 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
                     &role_executors,
                     &ensure_role_executor,
                     &enriching_session,
+                    &progress,
                     &base_ctx,
                     mock_script.as_ref(),
                 )
@@ -3505,6 +3548,11 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
             } else {
                 let exec = ensure_role_executor(&effective_default_role)?;
                 enriching_session.set_current_role(&effective_default_role);
+                progress.emit_stage(
+                    &effective_default_role,
+                    &exec.kind(),
+                    effective_model_for_role(&profile, &effective_default_role).as_deref(),
+                );
                 base_ctx.agent_id = AgentId::from_string(effective_default_role.clone());
                 let task =
                     make_agent_task(&profile, &effective_default_role, args.prompt.clone(), None, false);
@@ -3513,7 +3561,17 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
         }
     };
 
+    progress.emit_finish(outcome.verified, &outcome.termination);
     Ok(outcome)
+}
+
+fn effective_model_for_role(profile: &ProfileConfig, role: &str) -> Option<String> {
+    profile
+        .roles
+        .get(role)
+        .and_then(|b| b.model.clone())
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| Some(profile.model.default_model.clone()))
 }
 
 fn is_external_executor(exec: &dyn AgentExecutor) -> bool {
@@ -3935,6 +3993,7 @@ async fn run_hybrid_orchestration(
     role_executors: &BTreeMap<String, Arc<dyn AgentExecutor>>,
     ensure_role_executor: &(dyn Fn(&str) -> Result<Arc<dyn AgentExecutor>> + Send + Sync),
     enriching_session: &Arc<EventEnrichingSession>,
+    progress: &ProgressReporter,
     base_ctx: &ExecutionContext,
     merge_queue: Option<&Arc<dyn WorktreeMergeQueue>>,
     mock_script: Option<&Arc<ScriptedMockLlm>>,
@@ -3973,6 +4032,11 @@ async fn run_hybrid_orchestration(
 
     if run_planner && let Ok(planner) = ensure_role_executor("planner") {
         enriching_session.set_current_role("planner");
+        progress.emit_stage(
+            "planner",
+            &planner.kind(),
+            effective_model_for_role(profile, "planner").as_deref(),
+        );
         let mut p_ctx = base_ctx.clone();
         p_ctx.agent_id = AgentId::from_string("planner");
         let mut p_task = make_agent_task(profile, "planner", prompt.to_owned(), Some("plan"), true);
@@ -4030,6 +4094,11 @@ async fn run_hybrid_orchestration(
     let worker = ensure_role_executor("worker")?;
     let worker_is_external = is_external_executor(worker.as_ref());
     enriching_session.set_current_role("worker");
+    progress.emit_stage(
+        "worker",
+        &worker.kind(),
+        effective_model_for_role(profile, "worker").as_deref(),
+    );
     let worker_id = AgentId::from_string("worker");
     let mut w_ctx = base_ctx.clone();
     w_ctx.agent_id = worker_id.clone();
@@ -4172,6 +4241,11 @@ async fn run_hybrid_orchestration(
             }
         };
         enriching_session.set_current_role("reviewer");
+        progress.emit_stage(
+            "reviewer",
+            &reviewer.kind(),
+            effective_model_for_role(profile, "reviewer").as_deref(),
+        );
         let anonymize = profile.plugins.config.m08_clean_critic.anonymize_author;
         let rev_prompt = build_external_review_prompt(
             prompt,
@@ -4269,6 +4343,11 @@ async fn run_hybrid_orchestration(
             .map(|s| s.has_unconsumed_role("reviewer"))
             .unwrap_or(false);
         if run_reviewer && let Ok(reviewer_llm) = build_llm_for_role(profile, "reviewer", mock_script) {
+            progress.emit_stage(
+                "reviewer",
+                &ExecutorKind::Native,
+                effective_model_for_role(profile, "reviewer").as_deref(),
+            );
             let critic_cfg = CleanCriticConfig {
                 verify_on_stop: false,
                 ..build_m08_config(profile)
@@ -4393,12 +4472,14 @@ fn external_reviewer_passed(outcome: &AgentRunOutcome) -> bool {
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_coordinated_group_debate(
     profile: &ProfileConfig,
     prompt: &str,
     _role_executors: &BTreeMap<String, Arc<dyn AgentExecutor>>,
     ensure_role_executor: &(dyn Fn(&str) -> Result<Arc<dyn AgentExecutor>> + Send + Sync),
     enriching_session: &Arc<EventEnrichingSession>,
+    progress: &ProgressReporter,
     base_ctx: &ExecutionContext,
     mock_script: Option<&Arc<ScriptedMockLlm>>,
 ) -> Result<AgentRunOutcome> {
@@ -4407,6 +4488,11 @@ async fn run_coordinated_group_debate(
 
     let planner = ensure_role_executor("planner")?;
     enriching_session.set_current_role("planner");
+    progress.emit_stage(
+        "planner",
+        &planner.kind(),
+        effective_model_for_role(profile, "planner").as_deref(),
+    );
     let mut p_ctx = base_ctx.clone();
     p_ctx.agent_id = AgentId::from_string("debater-planner");
     let p_task = make_agent_task(profile, "planner", prompt.to_owned(), Some("plan"), true);
@@ -4416,6 +4502,11 @@ async fn run_coordinated_group_debate(
 
     let worker = ensure_role_executor("worker")?;
     enriching_session.set_current_role("worker");
+    progress.emit_stage(
+        "worker",
+        &worker.kind(),
+        effective_model_for_role(profile, "worker").as_deref(),
+    );
     let mut w_ctx = base_ctx.clone();
     w_ctx.agent_id = AgentId::from_string("debater-worker");
     let w_task = make_agent_task(profile, "worker", prompt.to_owned(), Some("execute"), true);
@@ -4693,6 +4784,7 @@ pub async fn exec_agents(args: AgentsArgs) -> Result<Value> {
                 "acp_command": resolved.acp_command,
                 "acp_args": resolved.acp_args,
                 "acp_permission_policy": (kind_str == "acp").then(|| resolved.effective_acp_permission_policy()),
+                "mcp_injection_mode": (kind_str == "acp").then(|| resolved.effective_mcp_injection_mode()),
                 "cli_command": binding.cli_command,
             }));
         }
@@ -4922,6 +5014,7 @@ async fn ensure_eval_git_repo(work_dir: &Path) -> Result<()> {
 
 struct CliTrialExecutor {
     profiles_dir: Option<PathBuf>,
+    progress: Arc<ProgressReporter>,
 }
 
 #[async_trait]
@@ -4929,6 +5022,9 @@ impl EvalTrialExecutor for CliTrialExecutor {
     async fn run_trial(&self, req: EvalTrialRequest) -> qioqio_evals::EvalResult<EvalTrialOutcome> {
         let started = Instant::now();
         let latency_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let task_id = req.task_id.clone();
+        let repeat_index = req.repeat_index;
+        let disable_scaffolds = req.disable_scaffolds;
 
         let profiles_dir = resolve_profiles_dir(self.profiles_dir.as_deref());
         let overlays: Vec<PathBuf> = req.profile_overlay.iter().cloned().collect();
@@ -4945,13 +5041,16 @@ impl EvalTrialExecutor for CliTrialExecutor {
         ) && resolved_profile.sandbox.kind == SandboxKind::GitWorktree
             && let Err(err) = ensure_eval_git_repo(&req.work_dir).await
         {
-            return Ok(EvalTrialOutcome {
+            let out = EvalTrialOutcome {
                 verified: false,
                 total_tokens: 0,
                 latency_ms: latency_ms(),
                 termination_kind: "error".to_owned(),
                 error: Some(err.to_string()),
-            });
+            };
+            self.progress
+                .emit_eval_trial(&task_id, repeat_index, disable_scaffolds, &out);
+            return Ok(out);
         }
 
         let run_args = RunArgs {
@@ -4976,37 +5075,48 @@ impl EvalTrialExecutor for CliTrialExecutor {
             set_overrides: Vec::new(),
             unset_overrides: Vec::new(),
             json: true,
+            progress: false,
+            no_progress: true,
         };
 
-        match exec_run(run_args).await {
+        let trial_outcome = match exec_run(run_args).await {
             Ok(outcome) => {
                 let termination_kind = serde_json::to_value(&outcome.termination)
                     .ok()
                     .and_then(|v| v.get("kind").and_then(Value::as_str).map(str::to_owned))
                     .unwrap_or_else(|| "unknown".to_owned());
-                Ok(EvalTrialOutcome {
+                EvalTrialOutcome {
                     verified: outcome.verified,
                     total_tokens: outcome.usage.total_tokens(),
                     latency_ms: latency_ms(),
                     termination_kind,
                     error: None,
-                })
+                }
             }
-            Err(err) => Ok(EvalTrialOutcome {
+            Err(err) => EvalTrialOutcome {
                 verified: false,
                 total_tokens: 0,
                 latency_ms: latency_ms(),
                 termination_kind: "error".to_owned(),
                 error: Some(err.to_string()),
-            }),
-        }
+            },
+        };
+        self.progress.emit_eval_trial(
+            &task_id,
+            repeat_index,
+            disable_scaffolds,
+            &trial_outcome,
+        );
+        Ok(trial_outcome)
     }
 }
 
 pub async fn exec_eval(args: EvalArgs) -> Result<(Value, String)> {
+    let progress = Arc::new(ProgressReporter::new_stderr(args.effective_progress(), 0));
     let suite = EvalSuiteManifest::from_file(&args.suite)?;
     let runner = EvalRunner::new(Arc::new(CliTrialExecutor {
         profiles_dir: args.profiles_dir.clone(),
+        progress: Arc::clone(&progress),
     }));
     let report = runner
         .run_suite(
@@ -5017,6 +5127,13 @@ pub async fn exec_eval(args: EvalArgs) -> Result<(Value, String)> {
             },
         )
         .await?;
+
+    progress.emit_eval_summary(
+        &report.suite_name,
+        report.pass_at_1,
+        report.pass_k,
+        report.total_tokens,
+    );
 
     if let Some(out_path) = &args.out {
         match args.effective_output_format() {

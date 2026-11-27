@@ -3273,6 +3273,47 @@ fn is_non_domain_file_extension(host: &str) -> bool {
             | "ico"
             | "wasm"
             | "map"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "mts"
+            | "cts"
+            | "go"
+            | "mod"
+            | "sum"
+            | "kt"
+            | "kts"
+            | "swift"
+            | "scala"
+            | "zig"
+            | "lua"
+            | "proto"
+            | "graphql"
+            | "gql"
+            | "vue"
+            | "svelte"
+            | "tf"
+            | "tfvars"
+            | "hcl"
+            | "nix"
+            | "ron"
+            | "kdl"
+            | "pyc"
+            | "pyo"
+            | "whl"
+            | "so"
+            | "dylib"
+            | "dll"
+            | "o"
+            | "a"
+            | "jar"
+            | "class"
+            | "cmake"
+            | "gradle"
+            | "properties"
+            | "example"
+            | "sample"
+            | "snap"
     )
 }
 
@@ -4226,6 +4267,7 @@ fn is_vetted_local_bin(base: &str) -> bool {
             | "rustc"
             | "rustfmt"
             | "clippy"
+            | "pytest"
             | "git"
             | "ls"
             | "cat"
@@ -5357,8 +5399,10 @@ fn scan_cli_tokens(
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Python3State {
         Inactive,
-        ExpectFlagC,
+        ExpectFlag,
         ExpectCode,
+        ExpectVettedModule,
+        VettedModuleArgs,
         Done,
     }
 
@@ -5379,6 +5423,7 @@ fn scan_cli_tokens(
             expect_codegen_val: bool,
         },
         Rg,
+        Pytest,
         Sort,
         Printf {
             expect_var: bool,
@@ -5523,10 +5568,10 @@ fn scan_cli_tokens(
      -> CoreResult<()> {
         if matches!(
             *python3_state,
-            Python3State::ExpectFlagC | Python3State::ExpectCode
+            Python3State::ExpectFlag | Python3State::ExpectCode | Python3State::ExpectVettedModule
         ) {
             return Err(CoreError::SafetyViolation(
-                "python3 is only allowed in strict 'python3 -c \"<safe_inline>\"' form (fail-closed)".to_owned(),
+                "python3 is only allowed in strict 'python3 -c \"<safe_inline>\"' or vetted test-runner 'python3 -m unittest|pytest ...' form (fail-closed)".to_owned(),
             ));
         }
         *python3_state = Python3State::Inactive;
@@ -6511,13 +6556,17 @@ fn scan_cli_tokens(
 
         if python3_state != Python3State::Inactive {
             match python3_state {
-                Python3State::ExpectFlagC => {
+                Python3State::ExpectFlag => {
                     if tok == "-c" && raw_tok == "-c" {
                         python3_state = Python3State::ExpectCode;
                         continue;
                     }
+                    if tok == "-m" && raw_tok == "-m" {
+                        python3_state = Python3State::ExpectVettedModule;
+                        continue;
+                    }
                     return Err(CoreError::SafetyViolation(
-                        "python3 is only allowed in strict 'python3 -c \"<safe_inline>\"' form (fail-closed)".to_owned(),
+                        "python3 is only allowed in strict 'python3 -c \"<safe_inline>\"' or vetted test-runner 'python3 -m unittest|pytest ...' form (fail-closed)".to_owned(),
                     ));
                 }
                 Python3State::ExpectCode => {
@@ -6527,6 +6576,32 @@ fn scan_cli_tokens(
                         ));
                     }
                     python3_state = Python3State::Done;
+                    continue;
+                }
+                Python3State::ExpectVettedModule => {
+                    if !has_param_exp
+                        && raw_tok == tok
+                        && matches!(tok, "unittest" | "pytest")
+                    {
+                        python3_state = Python3State::VettedModuleArgs;
+                        continue;
+                    }
+                    return Err(CoreError::SafetyViolation(format!(
+                        "python3 -m module '{tok}' is not in the vetted test-runner allowlist (fail-closed)"
+                    )));
+                }
+                Python3State::VettedModuleArgs => {
+                    if has_param_exp {
+                        return Err(CoreError::SafetyViolation(
+                            "parameter expansion in python3 test-runner arguments is blocked under fail-closed safety policy".to_owned(),
+                        ));
+                    }
+                    if tok.contains("://")
+                        || strip_optional_port(tok).parse::<IpNet>().is_ok()
+                        || strip_optional_port(tok).parse::<IpAddr>().is_ok()
+                    {
+                        inspect_net_or_interp_with_mode(tok, true, BareIpMode::Positional, out)?;
+                    }
                     continue;
                 }
                 Python3State::Done => {
@@ -6829,6 +6904,20 @@ fn scan_cli_tokens(
                             ));
                         }
                     }
+                }
+                VettedBinState::Pytest => {
+                    if has_param_exp {
+                        return Err(CoreError::SafetyViolation(
+                            "parameter expansion in pytest arguments is blocked under fail-closed safety policy".to_owned(),
+                        ));
+                    }
+                    if tok.contains("://")
+                        || strip_optional_port(tok).parse::<IpNet>().is_ok()
+                        || strip_optional_port(tok).parse::<IpAddr>().is_ok()
+                    {
+                        inspect_net_or_interp_with_mode(tok, true, BareIpMode::Positional, out)?;
+                    }
+                    continue;
                 }
                 VettedBinState::Sort => {
                     if !end_of_flags {
@@ -7217,7 +7306,7 @@ fn scan_cli_tokens(
                 can_expect_wrapped_bin = false;
                 wrapper_state.clear();
                 vetted_bin_state = VettedBinState::None;
-                python3_state = Python3State::ExpectFlagC;
+                python3_state = Python3State::ExpectFlag;
                 continue;
             }
             if is_vetted_local_bin(base) || (raw_tok == tok && defined_funcs.contains(tok)) {
@@ -7243,6 +7332,7 @@ fn scan_cli_tokens(
                         expect_codegen_val: false,
                     },
                     "rg" => VettedBinState::Rg,
+                    "pytest" => VettedBinState::Pytest,
                     "sort" => VettedBinState::Sort,
                     "printf" => VettedBinState::Printf {
                         expect_var: false,
@@ -13801,6 +13891,92 @@ mod tests {
             assert!(
                 matches!(res, Err(CoreError::HookBlocked { .. })),
                 "expected HookBlocked (HITL) for {tool} case {idx}, got {res:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn m10_bash_pty_allows_vetted_dev_and_python_test_runners_while_blocking_real_threats() {
+        let dir = TempDir::new().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+        let (_sess, pctx, tctx) = make_ctx(&ws, BudgetLimits::default());
+
+        let cfg = SafetyGuardConfig::default();
+        let plugin = Arc::new(SafetyGuardPlugin::new(cfg, None));
+        let pm = PluginManager::new(1);
+        let mut reg = ToolRegistry::new();
+        pm.mount(plugin, &mut reg).unwrap();
+
+        for ok_cmd in [
+            "python3 -m unittest",
+            "python3 -m unittest discover -s tests -p 'test_*.py' -v",
+            "python3 -m unittest tests.app",
+            "python3 -m unittest test_math.TestCalc.test_add",
+            "python3 -m pytest -q tests/test_app.py",
+            "pytest -q tests/test_app.py",
+            "cargo test",
+            "git status",
+            "cat main.rs",
+            "cat Cargo.toml",
+            "cat index.js",
+            "cat go.mod",
+            "cat main.go",
+            "ls schema.graphql",
+        ] {
+            let res = pm
+                .dispatch_tool_call(
+                    &pctx,
+                    &tctx,
+                    ToolCallSpec::new(
+                        ToolCallId::from_string("v011_ok"),
+                        "bash_pty",
+                        json!({"command": ok_cmd}),
+                    ),
+                    |_| Box::pin(async { Ok(ToolOutput::ok("OK")) }),
+                )
+                .await;
+            assert!(
+                res.is_ok(),
+                "legitimate local dev command `{ok_cmd}` must be allowed, got: {res:?}"
+            );
+        }
+
+        for bad_cmd in [
+            "python3 script.py",
+            "python3 -m",
+            "python3 -m http.server",
+            "python3 -m pip install evil",
+            "python3 -m unittest https://example.com",
+            "python3 -m unittest $HOME/secret",
+            "pytest https://example.com",
+            "python3 -c \"import os\"",
+            "curl https://example.com",
+            "curl evil.rs",
+            "cat .env",
+            "cat /etc/shadow",
+            "ls /var/run/docker.sock",
+            "rm -rf /tmp/nonexistent_qioqio_v011",
+            "git push --force origin main",
+        ] {
+            let res = pm
+                .dispatch_tool_call(
+                    &pctx,
+                    &tctx,
+                    ToolCallSpec::new(
+                        ToolCallId::from_string("v011_bad"),
+                        "bash_pty",
+                        json!({"command": bad_cmd}),
+                    ),
+                    |_| Box::pin(async { Ok(ToolOutput::ok("BYPASSED")) }),
+                )
+                .await;
+            assert!(
+                matches!(
+                    res,
+                    Err(CoreError::SafetyViolation(_)) | Err(CoreError::HookBlocked { .. })
+                ),
+                "dangerous/disallowed command `{bad_cmd}` must fail closed, got: {res:?}"
             );
         }
     }

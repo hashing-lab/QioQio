@@ -111,10 +111,11 @@
 | `adapter_name` | `Option<String>` | `None` | 记录在 `ExecutorKind::Acp { adapter }` 中的适配器名 |
 | `env` | `Map<String, String>` | `{}` | 注入外部进程环境变量（与模板 `env` 合并，支持 `${VAR:-}`） |
 | `visible_tools` | `Option<Vec<String>>` | `None` | 限制该角色仅可见/可调用的工具白名单 |
-| `role_prompt` | `Option<String>` | `None` | 角色级提示词：Native 模式由 `RuntimePolicyPlugin::before_model` 插入为 `ChatMessage::system("[Role Instructions (<role>)]\n...")`（保持 `static_system_prefix` KV-Cache 静态前缀稳定）；外部 `acp`/`generic_cli` 模式由 `make_agent_task` 注入 `task.prompt` 前部 |
+| `role_prompt` | `Option<String>` | `None` | 角色级提示词：Native 模式由 `RuntimePolicyPlugin::before_model` 插入为 `ChatMessage::system("[Role Instructions (<role>)]\n...")`（保持 `static_system_prefix` KV-Cache 静态前缀稳定）；外部 `acp`/`generic_cli` 模式由 `make_agent_task` 注入 `task.prompt` 前部。在 `orchestrator_worker` 下若 `roles.planner.role_prompt` 未设置，自动回退为内置只读规划提示；若 `roles.planner.visible_tools` 未设置，默认隐藏 `write`、`hashline_edit`、`apply_patch`、`bash_pty`、`code_mode`、`bb_delete` |
 | `acp_permission_policy` | `Option<Enum>` | `None`（运行期缺省 `approve_safe_only`） | 外部 ACP 权限审批策略：`approve_safe_only` \| `approve_blackboard_and_workspace` \| `delegate_hitl` \| `deny_all`；未配置时通过 `resolve_acp` 继承 `acp_templates.<name>.acp_permission_policy` |
+| `mcp_injection_mode` | `Option<Enum>` | `None`（运行期缺省 `acp_native`；`pi_agent` 模板为 `both`） | 外部 ACP 黑板 MCP 注入方式：`acp_native` \| `pi_mcp_json` \| `both`；未配置时通过 `resolve_acp` 继承 `acp_templates.<name>.mcp_injection_mode` |
 
-`[acp_templates.<name>]` 字段：`adapter_name`、`acp_command`、`acp_args`、`env`、`supports_mcp_injection`（默认 `true`）、`acp_permission_policy`（可选）。`CORE_DEFAULTS_TOML` 内置 5 套预设：`pi_agent`、`claude_code`、`codex`、`gemini_cli`、`opencode`。
+`[acp_templates.<name>]` 字段：`adapter_name`、`acp_command`、`acp_args`、`env`、`supports_mcp_injection`（默认 `true`）、`acp_permission_policy`（可选）、`mcp_injection_mode`（可选，其中 `pi_agent` 预设为 `"both"`）。`CORE_DEFAULTS_TOML` 内置 5 套预设：`pi_agent`、`claude_code`、`codex`、`gemini_cli`、`opencode`。
 
 ### 2.5 `[sandbox]`
 
@@ -233,6 +234,7 @@
 | `QIOQIO_SESSION_ID` | `acp.rs` / `generic_cli.rs` | 自动注入外部 ACP / `GenericCli` / `bb-mcp` 子进程的当前会话 ID | 拉起外部 Agent 与 `bb-mcp` 时 |
 | `QIOQIO_AGENT_ID` | `commands.rs` / `acp.rs` / `generic_cli.rs` | `bb-mcp --agent-id` 的环境默认值（缺省 `"bb-mcp"`）；自动注入外部子进程 | `bb-mcp` 启动及外部进程拉起时 |
 | `QIOQIO_DEFAULT_LEASE_SECS` | `commands.rs`（`BbMcpArgs`） | `bb-mcp --default-lease-secs` 的环境默认值（缺省 `120` 秒） | `bb-mcp` 启动时 |
+| `PI_CODING_AGENT_DIR` | `acp.rs` | 宿主 Pi Agent 配置目录；当 `mcp_injection_mode` 为 `pi_mcp_json` \| `both` 时只读镜像非 MCP 文件，并将子进程的 `PI_CODING_AGENT_DIR` 覆盖指向临时隔离目录 | 外部 `pi-acp` 启动时 |
 | `QIOQIO_HARNESS_BIN` | `crates/cli/src/wiring.rs` | 由 Harness 设为 `std::env::current_exe()` 并注入 `ExecutionContext.env` 与外部子进程，方便外部 Agent 降级调用 `$QIOQIO_HARNESS_BIN bb` | 构建 `ACP` / `GenericCli` 执行器与 `base_ctx.env` 时 |
 | `QIOQIO_SANDBOX_ID` | `m06_sandbox_isolation.rs` | 沙箱创建后写入 `AgentStartContext.env` 的沙箱句柄 ID | `before_agent` 阶段 |
 | `QIOQIO_SANDBOX_KIND` | `m06_sandbox_isolation.rs` | 沙箱创建后写入 `AgentStartContext.env` 的沙箱类型（`local`/`gitworktree`/`docker`） | `before_agent` 阶段 |
@@ -292,3 +294,12 @@ max_wall_secs = 300
 "$unset" = ["m12_temporary_scaffolds"]
 ```
 也可使用顶层 `"$unset"` 路径写法，例如 `"$unset" = ["plugins.enabled[m12_temporary_scaffolds]"]`。
+
+---
+
+## 五、CLI 运行期 `stderr` 进度控制（`--progress` / `--no-progress`）
+
+`run` 与 `eval` 子命令均支持可选标志：
+- 默认行为：仅当 `stderr` 为交互式终端（`std::io::IsTerminal`）时自动输出单行进度摘要；管道、重定向或非 TTY 场景（包括 `--json` 脚本调用）默认关闭；
+- `--progress`：强制向 `stderr` 输出阶段、步进与 Token 进度摘要（不影响 `--json` `stdout` 纯净度）；
+- `--no-progress`：强制关闭全部进度输出（与 `--progress` 互斥）。

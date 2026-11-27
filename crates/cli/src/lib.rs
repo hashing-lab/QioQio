@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod mock_script;
 pub mod policy;
+pub mod progress;
 pub mod wiring;
 
 #[cfg(test)]
@@ -85,6 +86,8 @@ mod tests {
             set_overrides: Vec::new(),
             unset_overrides: Vec::new(),
             json: true,
+            progress: false,
+            no_progress: false,
         }
     }
 
@@ -480,6 +483,8 @@ stop_verify_commands = []
             out: None,
             format: Some(EvalOutputFormat::Json),
             json: true,
+            progress: false,
+            no_progress: false,
         })
         .await
         .expect("eval on software-dev git_worktree");
@@ -498,6 +503,8 @@ stop_verify_commands = []
             out: Some(PathBuf::from("eval_ablation.md")),
             format: None,
             json: false,
+            progress: false,
+            no_progress: false,
         };
         assert_eq!(base.effective_output_format(), EvalOutputFormat::Markdown);
 
@@ -515,6 +522,8 @@ stop_verify_commands = []
             out: Some(PathBuf::from("eval_ablation.md")),
             format: Some(EvalOutputFormat::Json),
             json: false,
+            progress: false,
+            no_progress: false,
         };
         assert_eq!(explicit_json.effective_output_format(), EvalOutputFormat::Json);
 
@@ -526,6 +535,8 @@ stop_verify_commands = []
             out: Some(PathBuf::from("report.json")),
             format: None,
             json: false,
+            progress: false,
+            no_progress: false,
         };
         assert_eq!(default_json.effective_output_format(), EvalOutputFormat::Json);
     }

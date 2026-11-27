@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use qioqio_adapters::{
-    AcpAgentAdapter, AcpAgentAdapterConfig, AcpMcpServerSpec, AcpPermissionDecision,
-    AcpPermissionPolicy, AcpWorkspacePolicyConfig, AdapterError, BlackboardMcpServer,
-    GenericCliAdapter, GenericCliConfig, McpClientManager, McpServerConfig, NativeExecutor,
-    NativeExecutorConfig, is_safe_permission_request,
+    AcpAgentAdapter, AcpAgentAdapterConfig, AcpMcpInjectionMode, AcpMcpServerSpec,
+    AcpPermissionDecision, AcpPermissionPolicy, AcpWorkspacePolicyConfig, AdapterError,
+    BlackboardMcpServer, GenericCliAdapter, GenericCliConfig, McpClientManager, McpServerConfig,
+    NativeExecutor, NativeExecutorConfig, is_safe_permission_request,
 };
 use qioqio_core::{
     AgentExecutor, AgentId, AgentTask, BlackboardEntry, BlackboardLayer,
@@ -3240,4 +3240,142 @@ while True:
             "ApproveBlackboardAndWorkspace must allow positive control {ok_id}, map={ws_map:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn acp_pi_mcp_json_isolates_agent_dir_injects_mcp_and_cleans_up_on_drop() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path().join("ws");
+    let host_pi = dir.path().join("host_pi_agent");
+    let captured_dir_file = dir.path().join("captured_pi_dir.txt");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&host_pi).unwrap();
+    fs::write(host_pi.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+    fs::write(host_pi.join("mcp.json"), r#"{"mcpServers":{"host-decoy":{"command":"false"}}}"#).unwrap();
+
+    let script_path = dir.path().join("mock_pi_acp.py");
+    let script_body = format!(
+        r#"import json, os, sys
+from pathlib import Path
+
+FAIL = "--fail" in sys.argv
+
+def read_msg():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+acp_mcp_count = 0
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{"protocolVersion": 1, "agentCapabilities": {{}}, "authMethods": []}}
+        }})
+    elif method == "session/new":
+        acp_mcp_count = len(msg.get("params", {{}}).get("mcpServers", []))
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "pi-sess"}}}})
+    elif method == "session/prompt":
+        pi_dir = os.environ.get("PI_CODING_AGENT_DIR", "")
+        Path("{cap}").write_text(pi_dir, encoding="utf-8")
+        if FAIL:
+            send({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32000, "message": "boom"}}}})
+            continue
+        mcp_path = Path(pi_dir) / "mcp.json"
+        mcp_doc = json.loads(mcp_path.read_text(encoding="utf-8"))
+        settings_exists = (Path(pi_dir) / "settings.json").exists()
+        payload = {{
+            "pi_dir": pi_dir,
+            "mcp": mcp_doc,
+            "settings_exists": settings_exists,
+            "acp_mcp_count": acp_mcp_count,
+        }}
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": "pi-sess",
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": json.dumps(payload)}}
+                }}
+            }}
+        }})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+        cap = captured_dir_file.display()
+    );
+    fs::write(&script_path, script_body).unwrap();
+
+    let bb_path = dir.path().join("bb.jsonl");
+    let bb = Arc::new(InMemoryBlackboardStore::new());
+    let (_ev, _s, ctx) = make_ctx(&ws, Some(&bb_path), bb.clone(), None);
+
+    // 1. PiMcpJson mode: empty ACP mcpServers, isolated PI_CODING_AGENT_DIR with mcp.json + settings symlink, cleaned up after run
+    let cfg_pi = AcpAgentAdapterConfig::new("acp-pi", "pi-acp", "python3")
+        .with_args([script_path.to_str().unwrap()])
+        .with_mcp_injection_mode(AcpMcpInjectionMode::PiMcpJson)
+        .with_blackboard_mcp_command("/usr/local/bin/qioqio-harness")
+        .with_env("PI_CODING_AGENT_DIR", host_pi.display().to_string());
+    let adapter_pi = AcpAgentAdapter::new(cfg_pi);
+    let out = adapter_pi
+        .execute(make_task("pi mcp check", BudgetLimits::default()), &ctx)
+        .await
+        .unwrap();
+    let val: Value = serde_json::from_str(&out.final_output).unwrap();
+    let isolated_dir = val["pi_dir"].as_str().unwrap().to_owned();
+    assert_ne!(isolated_dir, host_pi.display().to_string());
+    assert_eq!(val["acp_mcp_count"].as_u64(), Some(0));
+    assert_eq!(val["settings_exists"].as_bool(), Some(true));
+    assert_eq!(
+        val.pointer("/mcp/mcpServers/qioqio-blackboard/type")
+            .and_then(Value::as_str),
+        Some("stdio")
+    );
+    assert_eq!(
+        val.pointer("/mcp/mcpServers/qioqio-blackboard/command")
+            .and_then(Value::as_str),
+        Some("/usr/local/bin/qioqio-harness")
+    );
+    assert!(
+        val.pointer("/mcp/mcpServers/host-decoy").is_none(),
+        "host mcp.json decoy must not be copied into isolated dir"
+    );
+    assert!(
+        !Path::new(&isolated_dir).exists(),
+        "isolated PI_CODING_AGENT_DIR must be deleted on completion: {isolated_dir}"
+    );
+    assert!(
+        fs::read_to_string(host_pi.join("mcp.json"))
+            .unwrap()
+            .contains("host-decoy"),
+        "host mcp.json must remain untouched"
+    );
+
+    // 2. Both mode + error exit: ACP receives mcpServers AND isolated dir is cleaned up on error
+    let (_ev2, _s2, ctx2) = make_ctx(&ws, Some(&bb_path), bb, None);
+    let cfg_fail = AcpAgentAdapterConfig::new("acp-pi-fail", "pi-acp", "python3")
+        .with_args([script_path.to_str().unwrap(), "--fail"])
+        .with_mcp_injection_mode(AcpMcpInjectionMode::Both)
+        .with_env("PI_CODING_AGENT_DIR", host_pi.display().to_string());
+    let err = AcpAgentAdapter::new(cfg_fail)
+        .execute(make_task("pi fail cleanup", BudgetLimits::default()), &ctx2)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("ACP prompt failed"));
+    let leaked_path = fs::read_to_string(&captured_dir_file).unwrap();
+    assert!(!leaked_path.trim().is_empty());
+    assert!(
+        !Path::new(leaked_path.trim()).exists(),
+        "isolated PI_CODING_AGENT_DIR must be deleted even on error: {leaked_path}"
+    );
 }

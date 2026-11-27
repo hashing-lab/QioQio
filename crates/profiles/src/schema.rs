@@ -110,6 +110,15 @@ pub enum AcpPermissionPolicyConfig {
     DenyAll,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpMcpInjectionMode {
+    #[default]
+    AcpNative,
+    PiMcpJson,
+    Both,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileConfig {
@@ -540,6 +549,7 @@ pub struct RoleBinding {
     pub visible_tools: Option<Vec<String>>,
     pub role_prompt: Option<String>,
     pub acp_permission_policy: Option<AcpPermissionPolicyConfig>,
+    pub mcp_injection_mode: Option<AcpMcpInjectionMode>,
 }
 
 impl Default for RoleBinding {
@@ -560,6 +570,7 @@ impl Default for RoleBinding {
             visible_tools: None,
             role_prompt: None,
             acp_permission_policy: None,
+            mcp_injection_mode: None,
         }
     }
 }
@@ -573,6 +584,11 @@ impl RoleBinding {
     /// Returns the effective ACP permission policy (`ApproveSafeOnly` when unset).
     pub fn effective_acp_permission_policy(&self) -> AcpPermissionPolicyConfig {
         self.acp_permission_policy.unwrap_or_default()
+    }
+
+    /// Returns the effective MCP injection mode (`AcpNative` when unset).
+    pub fn effective_mcp_injection_mode(&self) -> AcpMcpInjectionMode {
+        self.mcp_injection_mode.unwrap_or_default()
     }
 
     /// Resolves `acp_template` into concrete ACP command/args/adapter/env fields.
@@ -611,6 +627,9 @@ impl RoleBinding {
         }
         if resolved.acp_permission_policy.is_none() {
             resolved.acp_permission_policy = tpl.acp_permission_policy;
+        }
+        if resolved.mcp_injection_mode.is_none() {
+            resolved.mcp_injection_mode = tpl.mcp_injection_mode;
         }
 
         let mut merged_env = tpl.env.clone();
@@ -680,6 +699,7 @@ pub struct AcpTemplate {
     #[serde(default = "default_true")]
     pub supports_mcp_injection: bool,
     pub acp_permission_policy: Option<AcpPermissionPolicyConfig>,
+    pub mcp_injection_mode: Option<AcpMcpInjectionMode>,
 }
 
 impl Default for AcpTemplate {
@@ -691,6 +711,7 @@ impl Default for AcpTemplate {
             env: BTreeMap::new(),
             supports_mcp_injection: true,
             acp_permission_policy: None,
+            mcp_injection_mode: None,
         }
     }
 }
@@ -704,6 +725,7 @@ impl AcpTemplate {
             env: BTreeMap::new(),
             supports_mcp_injection: true,
             acp_permission_policy: None,
+            mcp_injection_mode: Some(AcpMcpInjectionMode::Both),
         }
     }
 
@@ -723,6 +745,7 @@ impl AcpTemplate {
             env,
             supports_mcp_injection: true,
             acp_permission_policy: None,
+            mcp_injection_mode: None,
         }
     }
 
@@ -736,6 +759,7 @@ impl AcpTemplate {
             env,
             supports_mcp_injection: true,
             acp_permission_policy: None,
+            mcp_injection_mode: None,
         }
     }
 
@@ -749,6 +773,7 @@ impl AcpTemplate {
             env,
             supports_mcp_injection: true,
             acp_permission_policy: None,
+            mcp_injection_mode: None,
         }
     }
 
@@ -760,6 +785,7 @@ impl AcpTemplate {
             env: BTreeMap::new(),
             supports_mcp_injection: true,
             acp_permission_policy: None,
+            mcp_injection_mode: None,
         }
     }
 

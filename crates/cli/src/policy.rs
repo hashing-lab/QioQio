@@ -23,13 +23,14 @@ use qioqio_plugins::m08_clean_critic::{CitationVerifier, CleanCriticPlugin};
 use qioqio_plugins::m10_safety_guard::{
     ApprovalRequest, ApprovalResponse, AskUserRequest, AskUserResponse, HitlApprover,
 };
-use qioqio_profiles::{ProfileConfig, ReasoningSandwichConfig};
+use qioqio_profiles::{ProfileConfig, ReasoningSandwichConfig, TopologyKind};
 use qioqio_tools::CodeModeConfig;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::mock_script::ScriptedMockLlm;
+use crate::progress::ProgressReporter;
 
 /// Wraps any `Tool` to mark its `ToolSpec::deferred` flag as `true` while preserving execution behavior.
 pub struct DeferredToolWrapper {
@@ -218,6 +219,7 @@ pub struct EventEnrichingSession {
     default_effort: Option<ReasoningEffort>,
     current_role: RwLock<String>,
     redactor: SecretRedactor,
+    progress: Option<Arc<ProgressReporter>>,
 }
 
 impl EventEnrichingSession {
@@ -241,7 +243,13 @@ impl EventEnrichingSession {
             default_effort: profile.model.reasoning_effort,
             current_role: RwLock::new(initial_role.to_owned()),
             redactor,
+            progress: None,
         }
+    }
+
+    pub fn with_progress(mut self, reporter: Arc<ProgressReporter>) -> Self {
+        self.progress = Some(reporter);
+        self
     }
 
     pub fn set_current_role(&self, role: &str) {
@@ -379,6 +387,9 @@ impl SessionState for EventEnrichingSession {
                 _ => {}
             }
         }
+        if let Some(reporter) = &self.progress {
+            reporter.on_event(&event);
+        }
         self.inner.append_event(event).await
     }
 
@@ -429,6 +440,46 @@ impl SessionState for EventEnrichingSession {
     async fn pin_constraint(&self, rule: String) -> CoreResult<()> {
         self.inner.pin_constraint(rule).await
     }
+}
+
+pub const DEFAULT_ORCHESTRATOR_PLANNER_PROMPT: &str = "You are the Planner in orchestrator_worker mode. Perform read-only reconnaissance only; do NOT edit files or duplicate Worker implementation work. Produce a concise, actionable, step-by-step plan (files, symbols, verification steps) that will be written to blackboard key 'planner/plan' for the downstream Worker.";
+
+pub const ORCHESTRATOR_PLANNER_EXCLUDED_TOOLS: &[&str] = &[
+    "write",
+    "hashline_edit",
+    "apply_patch",
+    "bash_pty",
+    "code_mode",
+    "bb_delete",
+];
+
+/// Returns `true` when `role == "planner"` in `orchestrator_worker` topology without an explicit
+/// `roles.planner.visible_tools` override, so write/execution tools are restricted to read-only reconnaissance.
+pub fn is_default_readonly_orchestrator_planner(profile: &ProfileConfig, role: &str) -> bool {
+    profile.scenario.topology == TopologyKind::OrchestratorWorker
+        && role == "planner"
+        && profile
+            .roles
+            .get("planner")
+            .is_none_or(|b| b.visible_tools.is_none())
+}
+
+/// Returns the effective role instruction prompt for `role`, falling back to the default
+/// read-only `planner` prompt in `orchestrator_worker` topology when unset.
+pub fn effective_role_prompt<'a>(profile: &'a ProfileConfig, role: &str) -> Option<&'a str> {
+    if let Some(trimmed) = profile
+        .roles
+        .get(role)
+        .and_then(|b| b.role_prompt.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(trimmed);
+    }
+    if profile.scenario.topology == TopologyKind::OrchestratorWorker && role == "planner" {
+        return Some(DEFAULT_ORCHESTRATOR_PLANNER_PROMPT);
+    }
+    None
 }
 
 pub type ActivePluginContexts = Arc<RwLock<BTreeMap<(SessionId, String), PluginContext>>>;
@@ -953,28 +1004,44 @@ impl HarnessPlugin for RuntimePolicyPlugin {
         model_ctx: &mut ModelHookContext<'_>,
     ) -> CoreResult<HookDecision> {
         self.record_context(ctx);
-        if let Some(binding) = self.profile.roles.get(model_ctx.role) {
-            if let Some(role_prompt) = binding.role_prompt.as_deref() {
-                let trimmed = role_prompt.trim();
-                if !trimmed.is_empty() {
-                    model_ctx.messages.insert(
-                        0,
-                        ChatMessage::system(format!(
-                            "[Role Instructions ({})]\n{}",
-                            model_ctx.role, trimmed
-                        )),
-                    );
+        if let Some(role_prompt) = effective_role_prompt(&self.profile, model_ctx.role) {
+            model_ctx.messages.insert(
+                0,
+                ChatMessage::system(format!(
+                    "[Role Instructions ({})]\n{}",
+                    model_ctx.role, role_prompt
+                )),
+            );
+        }
+        if let Some(binding) = self.profile.roles.get(model_ctx.role)
+            && let Some(role_visible) = &binding.visible_tools
+        {
+            let role_set: BTreeSet<String> = role_visible.iter().cloned().collect();
+            match model_ctx.visible_tool_mask {
+                Some(existing) => {
+                    existing.retain(|name| role_set.contains(name));
+                }
+                None => {
+                    *model_ctx.visible_tool_mask = Some(role_set);
                 }
             }
-            if let Some(role_visible) = &binding.visible_tools {
-                let role_set: BTreeSet<String> = role_visible.iter().cloned().collect();
-                match model_ctx.visible_tool_mask {
-                    Some(existing) => {
-                        existing.retain(|name| role_set.contains(name));
-                    }
-                    None => {
-                        *model_ctx.visible_tool_mask = Some(role_set);
-                    }
+        } else if is_default_readonly_orchestrator_planner(&self.profile, model_ctx.role) {
+            match model_ctx.visible_tool_mask {
+                Some(existing) => {
+                    existing.retain(|name| {
+                        !ORCHESTRATOR_PLANNER_EXCLUDED_TOOLS.contains(&name.as_str())
+                    });
+                }
+                None => {
+                    let allowed: BTreeSet<String> = model_ctx
+                        .tools
+                        .iter()
+                        .map(|t| t.name.clone())
+                        .filter(|name| {
+                            !ORCHESTRATOR_PLANNER_EXCLUDED_TOOLS.contains(&name.as_str())
+                        })
+                        .collect();
+                    *model_ctx.visible_tool_mask = Some(allowed);
                 }
             }
         }
@@ -1069,12 +1136,23 @@ impl HarnessPlugin for RuntimePolicyPlugin {
             .get("role")
             .and_then(Value::as_str)
             .unwrap_or(&self.profile.scenario.default_role);
-        if let Some(binding) = self.profile.roles.get(role_name)
-            && let Some(role_visible) = &binding.visible_tools
-            && !role_visible.iter().any(|n| n == &call.name)
+        let explicit_visible = self
+            .profile
+            .roles
+            .get(role_name)
+            .and_then(|binding| binding.visible_tools.as_ref());
+        if let Some(role_visible) = explicit_visible {
+            if !role_visible.iter().any(|n| n == &call.name) {
+                return Ok(ToolOutput::err(format!(
+                    "tool '{}' is blocked by role '{role_name}' visible_tools policy",
+                    call.name
+                )));
+            }
+        } else if is_default_readonly_orchestrator_planner(&self.profile, role_name)
+            && ORCHESTRATOR_PLANNER_EXCLUDED_TOOLS.contains(&call.name.as_str())
         {
             return Ok(ToolOutput::err(format!(
-                "tool '{}' is blocked by role '{role_name}' visible_tools policy",
+                "tool '{}' is blocked for read-only planner in orchestrator_worker topology",
                 call.name
             )));
         }
