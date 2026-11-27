@@ -1,0 +1,77 @@
+schema_version = 1
+profile_name = "general-collab-proposal"
+description = "Multi-agent collaborative proposal scenario with anonymized cross-model critic, minority dissent preservation, and <=2-round GroupDebate"
+
+[scenario]
+id = "general-collab-proposal"
+topology = "group_debate"
+default_role = "planner"
+verification_required = false
+
+[sandbox]
+kind = "local"
+network_allowed = false
+forbid_docker_sock = true
+read_only_rootfs = false
+writable_paths = ["."]
+denied_paths = [".env", ".env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "/var/run/docker.sock"]
+
+[safety]
+fail_closed = true
+network_mode = "offline"
+allowed_paths = ["."]
+denied_paths = [".env", ".env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "~/.ssh/**", "/var/run/docker.sock"]
+hitl_required_actions = ["destructive_write"]
+pinned_constraints = [
+  "Anonymize proposer identities during critique to prevent sycophancy.",
+  "Preserve substantive minority dissent in final synthesis.",
+]
+
+[safety.budget]
+max_steps = 48
+max_tokens = 450000
+max_wall_secs = 600
+
+[plugins]
+max_stop_retries = 2
+enabled = [
+  "m02_progressive_skills",
+  "m04_state_blackboard",
+  "m05_context_hygiene",
+  "m08_clean_critic",
+  "m09_model_router",
+  "m10_safety_guard",
+  "m11_multi_agent_orchestrator",
+  "m12_temporary_scaffolds",
+]
+
+[plugins.config.m04_state_blackboard]
+backend = "jsonl_git"
+top_k = 32
+default_lease_secs = 120
+auto_project_layers = ["core", "working"]
+
+[plugins.config.m08_clean_critic]
+anonymize_author = true
+preserve_minority_dissent = true
+verify_citations = true
+min_pass_score = 0.7
+
+[plugins.config.m08_clean_critic.rubric_weights]
+feasibility = 0.35
+security = 0.25
+maintainability = 0.25
+cost_efficiency = 0.15
+
+[plugins.config.m10_safety_guard]
+fail_closed = true
+require_hitl_for_high_risk = false
+enable_ask_user = true
+redact_secrets_in_output = true
+
+[plugins.config.m11_multi_agent_orchestrator]
+default_topology = "group_debate"
+adaptive_escalation = true
+max_debate_rounds = 2
+max_concurrent_workers = 4
+allow_mixed_acp_native = true

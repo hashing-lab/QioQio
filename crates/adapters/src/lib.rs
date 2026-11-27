@@ -1,0 +1,26 @@
+//! Unified external agent (ACP 5.6.1) and MCP (rmcp 3.12.0) adapters.
+//!
+//! All third-party SDK types (`agent-client-protocol`, `rmcp`) are strictly
+//! isolated inside private submodules so zero external types leak across the
+//! `qioqio-adapters` public API boundary.
+
+mod acp;
+mod blackboard_mcp;
+mod error;
+mod generic_cli;
+mod mcp_client;
+mod native;
+
+pub use qioqio_core::{AgentExecutor, BlackboardStore};
+
+pub use acp::{
+    AcpAgentAdapter, AcpAgentAdapterConfig, AcpAsyncPermissionCallback, AcpMcpServerSpec,
+    AcpPermissionCallback, AcpPermissionDecision, AcpPermissionOption, AcpPermissionOptionKind,
+    AcpPermissionPolicy, AcpPermissionRequest, AcpWorkspacePolicyConfig,
+    is_safe_permission_request,
+};
+pub use blackboard_mcp::BlackboardMcpServer;
+pub use error::{AdapterError, AdapterResult};
+pub use generic_cli::{GenericCliAdapter, GenericCliConfig};
+pub use mcp_client::{McpClientManager, McpServerConfig, McpToolAdapter};
+pub use native::{NativeExecutor, NativeExecutorConfig};

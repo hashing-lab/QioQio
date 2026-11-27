@@ -1,0 +1,58 @@
+schema_version = 1
+profile_name = "openai-codex"
+description = "OpenAI / Codex model profile with Reasoning Sandwich and codex-acp template"
+
+[model]
+provider = "openai"
+default_model = "gpt-5-codex"
+classifier_model = "gpt-4o-mini"
+fallback_models = ["o3", "gpt-4.1"]
+reasoning_effort = "medium"
+temperature = 0.1
+max_tokens = 8192
+timeout_ms = 120000
+cache_mode = "ephemeral"
+
+[model.reasoning_sandwich]
+enabled = true
+planning = "high"
+execution = "low"
+verification = "high"
+
+[model.failover]
+cooldown_secs = 60
+max_retries = 3
+
+[acp_templates.codex]
+adapter_name = "codex-acp"
+acp_command = "npx"
+acp_args = ["-y", "@zed-industries/codex-acp"]
+supports_mcp_injection = true
+
+[acp_templates.codex.env]
+OPENAI_API_KEY = "${OPENAI_API_KEY:-}"
+
+[roles.planner]
+executor = "native"
+model = "o3"
+reasoning_effort = "high"
+
+[roles.worker]
+executor = "native"
+model = "gpt-5-codex"
+reasoning_effort = "medium"
+
+[roles.reviewer]
+executor = "native"
+model = "o3"
+reasoning_effort = "high"
+
+[roles.external_codex]
+executor = "acp"
+acp_template = "codex"
+model = "gpt-5-codex"
+acp_command = "npx"
+acp_args = ["-y", "@zed-industries/codex-acp"]
+
+[roles.external_codex.env]
+OPENAI_API_KEY = "${OPENAI_API_KEY:-}"

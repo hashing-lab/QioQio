@@ -1,0 +1,97 @@
+//! Atomic tools, read-parallel/write-barrier scheduler, deferred ToolSearch, and CodeMode.
+
+pub mod bash_pty;
+pub mod codemode;
+pub mod deferred;
+pub mod error;
+pub mod fs_tools;
+pub mod scheduler;
+pub mod search;
+
+use std::sync::{Arc, RwLock};
+
+pub use bash_pty::BashPtyTool;
+pub use codemode::{CodeModeConfig, CodeModeTool};
+pub use deferred::{DeferredToolMask, ToolSearchTool};
+pub use error::{ToolError, ToolsResult};
+pub use fs_tools::{
+    ApplyPatchTool, HashlineEditTool, LINE_HASH_LEN, ReadTool, WriteTool, compute_line_hash,
+    resolve_workspace_path,
+};
+pub use qioqio_core::{Tool, ToolRegistry};
+pub use scheduler::ToolScheduler;
+pub use search::{AstGrepWrapperTool, AuditedRgTool};
+
+pub fn register_atomic_tools(registry: &mut ToolRegistry) -> qioqio_core::CoreResult<()> {
+    registry.register_builtin(Arc::new(ReadTool::new()))?;
+    registry.register_builtin(Arc::new(WriteTool::new()))?;
+    registry.register_builtin(Arc::new(HashlineEditTool::new()))?;
+    registry.register_builtin(Arc::new(ApplyPatchTool::new()))?;
+    registry.register_builtin(Arc::new(BashPtyTool::new()))?;
+    registry.register_builtin(Arc::new(AuditedRgTool::new()))?;
+    registry.register_builtin(Arc::new(AstGrepWrapperTool::new()))?;
+    Ok(())
+}
+
+pub fn register_meta_tools(
+    registry: &mut ToolRegistry,
+    shared_registry: Arc<RwLock<ToolRegistry>>,
+    mask: Arc<DeferredToolMask>,
+) -> qioqio_core::CoreResult<()> {
+    registry.register_builtin(Arc::new(ToolSearchTool::new(shared_registry.clone(), mask)))?;
+    registry.register_builtin(Arc::new(CodeModeTool::new(shared_registry)))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qioqio_core::canonical_json_string;
+    use serde_json::Value;
+
+    #[test]
+    fn register_atomic_and_meta_tools_schemas_are_canonical_and_accurate() {
+        let mut reg = ToolRegistry::new();
+        register_atomic_tools(&mut reg).unwrap();
+        assert_eq!(reg.len(), 7);
+
+        let shared = Arc::new(RwLock::new(ToolRegistry::new()));
+        let mask = Arc::new(DeferredToolMask::new());
+        register_meta_tools(&mut reg, shared, mask).unwrap();
+        assert_eq!(reg.len(), 9);
+
+        let expected_read_only = [
+            ("read", true, true),
+            ("write", false, false),
+            ("hashline_edit", false, false),
+            ("apply_patch", false, false),
+            ("bash_pty", false, false),
+            ("audited_rg", true, true),
+            ("ast_grep_wrapper", true, true),
+            ("tool_search", true, true),
+            ("code_mode", false, false),
+        ];
+
+        for (name, ro, safe) in expected_read_only {
+            let entry = reg.get_registered(name).expect(name);
+            assert_eq!(entry.spec.read_only, ro, "read_only mismatch for {name}");
+            assert_eq!(
+                entry.tool.is_concurrency_safe(),
+                safe,
+                "is_concurrency_safe mismatch for {name}"
+            );
+            let schema_val = Value::Object(
+                entry
+                    .spec
+                    .parameters_schema
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            );
+            assert_eq!(
+                entry.spec.canonical_schema_json(),
+                canonical_json_string(&schema_val)
+            );
+        }
+    }
+}

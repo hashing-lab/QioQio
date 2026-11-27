@@ -1,0 +1,81 @@
+schema_version = 1
+profile_name = "software-dev"
+description = "Software development scenario with GitWorktree isolation, deterministic build/test Stop verification, and adaptive escalation"
+
+[scenario]
+id = "software-dev"
+topology = "single"
+default_role = "worker"
+verification_required = true
+
+[sandbox]
+kind = "git_worktree"
+network_allowed = false
+forbid_docker_sock = true
+read_only_rootfs = false
+worktree_auto_merge = true
+writable_paths = ["."]
+denied_paths = [".env", ".env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "/var/run/docker.sock"]
+
+[safety]
+fail_closed = true
+network_mode = "offline"
+allowed_paths = ["."]
+denied_paths = [".env", ".env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "~/.ssh/**", "/var/run/docker.sock"]
+hitl_required_actions = ["destructive_write"]
+pinned_constraints = [
+  "NEVER read .env or private key files.",
+  "Always run deterministic build/test verification before completing.",
+]
+
+[safety.budget]
+max_steps = 64
+max_tokens = 500000
+max_wall_secs = 600
+
+[plugins]
+max_stop_retries = 3
+enabled = [
+  "m01_exact_search",
+  "m02_progressive_skills",
+  "m03_deferred_tools",
+  "m04_state_blackboard",
+  "m05_context_hygiene",
+  "m06_sandbox_isolation",
+  "m07_deterministic_verifier",
+  "m09_model_router",
+  "m10_safety_guard",
+  "m11_multi_agent_orchestrator",
+  "m12_temporary_scaffolds",
+]
+
+[plugins.config.m04_state_blackboard]
+backend = "jsonl_git"
+top_k = 24
+default_lease_secs = 120
+auto_project_layers = ["core", "working"]
+
+[plugins.config.m06_sandbox_isolation]
+auto_provision = true
+worktree_base_branch = "HEAD"
+serial_merge_queue = true
+detect_write_conflicts = true
+
+[plugins.config.m07_deterministic_verifier]
+post_tool_commands = []
+stop_verify_commands = ["cargo check --workspace", "cargo test --workspace"]
+max_stop_retries = 3
+fail_on_missing_verifier = false
+
+[plugins.config.m10_safety_guard]
+fail_closed = true
+require_hitl_for_high_risk = true
+enable_ask_user = true
+redact_secrets_in_output = true
+
+[plugins.config.m11_multi_agent_orchestrator]
+default_topology = "single"
+adaptive_escalation = true
+max_debate_rounds = 2
+max_concurrent_workers = 4
+allow_mixed_acp_native = true

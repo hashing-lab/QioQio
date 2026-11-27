@@ -1,0 +1,71 @@
+schema_version = 1
+profile_name = "claude"
+description = "Anthropic Claude model profile with ephemeral KV-cache, Reasoning Sandwich, and Claude Code / Pi-Agent ACP templates"
+
+[model]
+provider = "anthropic"
+default_model = "claude-sonnet-4-5"
+classifier_model = "claude-3-5-haiku-latest"
+fallback_models = ["claude-3-7-sonnet-latest", "claude-3-5-haiku-latest"]
+reasoning_effort = "medium"
+temperature = 0.2
+max_tokens = 8192
+timeout_ms = 120000
+cache_mode = "ephemeral"
+
+[model.reasoning_sandwich]
+enabled = true
+planning = "high"
+execution = "medium"
+verification = "high"
+
+[model.failover]
+cooldown_secs = 60
+max_retries = 3
+
+[acp_templates.claude_code]
+adapter_name = "claude-agent-acp"
+acp_command = "npx"
+acp_args = ["-y", "@agentclientprotocol/claude-agent-acp"]
+supports_mcp_injection = true
+
+[acp_templates.claude_code.env]
+ANTHROPIC_API_KEY = "${ANTHROPIC_API_KEY:-}"
+
+[acp_templates.pi_agent]
+adapter_name = "pi-acp"
+acp_command = "pi-acp"
+acp_args = []
+supports_mcp_injection = true
+
+[roles.planner]
+executor = "native"
+model = "claude-sonnet-4-5"
+reasoning_effort = "high"
+
+[roles.worker]
+executor = "native"
+model = "claude-sonnet-4-5"
+reasoning_effort = "medium"
+
+[roles.reviewer]
+executor = "native"
+model = "claude-sonnet-4-5"
+reasoning_effort = "high"
+
+[roles.external_claude]
+executor = "acp"
+acp_template = "claude_code"
+model = "claude-sonnet-4-5"
+acp_command = "npx"
+acp_args = ["-y", "@agentclientprotocol/claude-agent-acp"]
+
+[roles.external_claude.env]
+ANTHROPIC_API_KEY = "${ANTHROPIC_API_KEY:-}"
+
+[roles.external_pi]
+executor = "acp"
+acp_template = "pi_agent"
+model = "claude-sonnet-4-5"
+acp_command = "pi-acp"
+acp_args = []

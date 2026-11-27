@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["qioqio-harness contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+unused_imports = "warn"
+dead_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+inefficient_to_string = "warn"
+trivially_copy_pass_by_ref = "warn"
+cloned_instead_of_copied = "warn"
+redundant_closure_for_method_calls = "warn"
+
+[workspace.dependencies]
+# Internal workspace crates
+qioqio-core = { path = "crates/core" }
+qioqio-llm = { path = "crates/llm" }
+qioqio-sandbox = { path = "crates/sandbox" }
+qioqio-tools = { path = "crates/tools" }
+qioqio-adapters = { path = "crates/adapters" }
+qioqio-plugins = { path = "crates/plugins" }
+qioqio-profiles = { path = "crates/profiles" }
+qioqio-evals = { path = "crates/evals" }
+
+# Core / Async / Serialization / Diagnostics
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt", "codec", "io-util"] }
+tracing = "0.1"
+uuid = { version = "1.29", features = ["v4", "serde"] }
+futures = "0.3"
+
+# LLM / ACP / MCP Adapters
+genai = "0.7.5"
+agent-client-protocol = { version = "5.6.1", features = ["process", "stdio"] }
+rmcp = { version = "3.12.0", features = ["server", "client", "transport-io", "transport-child-process", "macros", "schemars"] }
+schemars = "1.2"
+
+# Tools / Sandbox / Storage / Security / Config / CLI
+portable-pty = "0.9"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+yaml_serde = "0.10"
+toml = "1.2"
+clap = { version = "4.6", features = ["derive", "env"] }
+anyhow = "1.0"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+regex = "1.13"
+globset = "0.4"
+ipnet = "2.12"
+ignore = "0.4"
+tempfile = "3.27"

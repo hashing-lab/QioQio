@@ -1,0 +1,121 @@
+# 扩展指南：编写 `SKILL.md` 与内置 `HarnessPlugin`（EXTENDING）
+
+---
+
+## Part A · 编写 `SKILL.md` 技能包（面向使用者）
+
+`M02`（`m02_progressive_skills`）实现了**无向量库三阶段渐进披露**与 `AGENTS.md` 地图投影，源码位于 `crates/plugins/src/m02_progressive_skills.rs`。
+
+### 1. 扫描路径与限制
+
+- **技能目录扫描顺序**：先扫描 `work_dir`（如当前 worktree），再扫描 `workspace_root`（去重），默认相对路径为 `skills` 与 `.agents/skills`（可通过 `[plugins.config.m02_progressive_skills].skills_dirs` 修改）。
+- **跳过目录**：递归扫描时跳过 `.git`、`target`、`node_modules`；默认最多索引 `64` 个 `SKILL.md`（`max_index_skills`）。
+- **`AGENTS.md` 地图**：按 `agents_md_paths`（默认 `["AGENTS.md", "docs/AGENTS.md"]`）找到第一个存在的文件，截断在 `max_agents_md_lines`（CLI 默认 `100` 行）与 `max_inline_skill_bytes`（默认 `16384` 字节）以内，在 `before_model` 注入系统消息。
+
+### 2. `SKILL.md` YAML Frontmatter 规范
+
+文件必须以 `---` 开头和闭合的 YAML Frontmatter，字段对应 `SkillFrontmatter`：
+
+| 字段 | 必填 | 类型 | 说明 |
+|---|---|---|---|
+| `name` | 是 | `String` | 唯一技能名，**不能为空**，作为 Stage 2/3 调用 `skill_load` 的主键 |
+| `description` | 是 | `String` | 简短能力描述，Stage 1 索引会直接展示给模型 |
+| `tags` | 否 | `Vec<String>` | 检索标签，Stage 1 索引会以 `[tags: ...]` 形式展示 |
+| `triggers` | 否 | `Vec<String>` | 触发提示词列表 |
+| `appendices` | 否 | `Map<String, PathBuf>` | 显式声明附录键名到技能目录内相对路径的映射 |
+
+> **自动附录发现**：即使未在 `appendices` 显式列出，技能目录下的 `references/*` 与 `appendices/*` 普通文件也会被自动索引为 `references/<文件名>` / `appendices/<文件名>` 键。
+
+### 3. 三阶段渐进披露与附带确定性脚本
+
+1. **Stage 1（索引投影）**：`before_agent` 扫描索引；`before_model` 仅向模型注入 `- <name>: <description> [tags: ...]` 轻量索引（**不加载正文**，节省上下文）。
+2. **Stage 2（按需正文）**：模型调用工具 `skill_load(name="<name>", section="body")` 获取 `SKILL.md` 正文与可用附录键列表。
+3. **Stage 3（按需附录与脚本）**：模型调用 `skill_load(name="<name>", section="appendix", appendix_name="<key>")` 读取参考手册；`SkillLoadTool` 会做 `canonicalize` + 路径逃逸校验，严禁 `..` 或符号链接越出技能目录。
+   - 若技能包含确定性脚本（如 `scripts/verify.sh`），建议放在该技能目录的 `scripts/` 子目录下，在 Stage 2 正文中明确写出调用命令与参数，由模型通过 `bash_pty` 执行（确保脚本受工作区沙箱和 M10 安全检查约束）。
+
+### 4. 完整 `SKILL.md` 示例
+
+目录结构：
+```text
+.agents/skills/rust-workspace-check/
+├── SKILL.md
+├── references/
+│   └── lint-rules.md
+└── scripts/
+    └── check-all.sh
+```
+
+`.agents/skills/rust-workspace-check/SKILL.md`：
+```markdown
+---
+name: rust-workspace-check
+description: Run deterministic Rust workspace check, clippy, and unit test verification before completion.
+tags: [rust, verification, clippy]
+triggers: [cargo check, clippy, verify build]
+appendices:
+  checklist: references/lint-rules.md
+---
+
+# Rust Workspace Verification Workflow
+
+1. 先按需读取附录 `checklist` 确认零警告要求：
+   `skill_load(name="rust-workspace-check", section="appendix", appendix_name="checklist")`
+2. 通过 `bash_pty` 运行确定性检查脚本：
+   `bash .agents/skills/rust-workspace-check/scripts/check-all.sh`
+3. 若出现编译或 Clippy 错误，修复后重跑，禁止跳过失败项直接结束。
+```
+
+---
+
+## Part B · 开发内置 `HarnessPlugin`（面向开发者）
+
+### 1. 架构红线
+
+- **严禁 `cdylib`**：所有内置插件在 `crates/plugins`（`qioqio-plugins`）中以静态编译的异步 Trait 实现。
+- **严禁 SDK 泄漏入 `crates/core`**：`qioqio-core` 仅依赖 8 个基础库（`async-trait`、`chrono`、`serde`、`serde_json`、`thiserror`、`tokio`、`tracing`、`uuid`）。严禁把 `genai`、`agent-client-protocol`、`rmcp`、`rusqlite`、`toml` 等第三方类型暴露到 `crates/core` 公开签名中。
+
+### 2. 6 阶段洋葱式生命周期钩子（`crates/core/src/plugin.rs`）
+
+`HarnessPlugin` 提供 8 个异步钩子方法，由 `PluginManager` 调度：
+
+| 阶段 | 执行顺序 | 阻断 / 控制语义 | 典型职责 |
+|---|---|---|---|
+| `before_agent` | 按挂载顺序串行（短路） | 返回 `Block` / `Retry` 立即终止初始化（Fail-Closed） | 沙箱创建、技能扫描、环境变量与凭据清洗 |
+| `before_model` | 按挂载顺序串行（短路） | 返回 `Block` / `Retry` 中断本轮模型调用 | 上下文投影（黑板 Top-k、技能索引）、`visible_tool_mask` 更新 |
+| `wrap_model_call` | 洋葱中间件（FIFO 进入，LIFO 退出） | 可改写 `LlmRequest`（如模型路由、Reasoning 参数）或拦截重试 | 异构路由、Reasoning Sandwich、容灾重试 |
+| `after_model` | 按挂载顺序串行（短路） | 返回 `Retry` 注入反馈并重跑模型；`Block` 直接终止 | 响应脱敏、Reflector 防犹豫检测 |
+| `wrap_tool_call` | 洋葱中间件（FIFO 进入，LIFO 退出） | 可在 `next.call(call)` 前拒绝对话，或在返回后瘦身/脱敏 `ToolOutput` | Scope 防火墙、敏感路径禁读、HITL 审批、L1 大输出落盘 |
+| `pre_compact` | 按挂载顺序串行（短路） | `PluginManager` 强制在返回后**原文恢复全部初始 `pinned_constraints`** | 策略钉死式压缩摘要生成 |
+| `on_stop` | 按挂载顺序串行（汇总） | `Block` 立即阻断；任一返回 `Retry` 会合并反馈，超过 `max_stop_retries` 则转为 `StopVerdict::RetryLimitExceeded` | 确定性命令验证、Clean Critic 审查、PreCompletionChecklist |
+| `after_agent` | 按挂载顺序串行（全部执行） | 即使某插件报错，仍会继续执行后续插件的清理钩子，最后返回首个错误 | Worktree 自动合并、沙箱销毁、状态清理 |
+
+`HookDecision` 变体：`HookDecision::Continue`、`HookDecision::Block { reason }`、`HookDecision::Retry { feedback }`。
+
+### 3. 声明 `Durability` 与可逆卸载规范
+
+每个插件必须在 `PluginMetadata.durability` 明确分级：
+```rust
+Durability::Substrate // 持久底座（如沙箱、安全围栏、精确搜索）
+Durability::Capability // 场景能力（如黑板/上下文卫生/Clean Critic/多 Agent 编排）
+Durability::Scaffold {
+    introduced_at: "2026-11-26".to_owned(),
+    expires_at: "2027-02-24".to_owned(),
+    rationale: "...".to_owned(),
+}
+```
+
+**可逆注册（`PluginManager`）要求**：
+1. 插件提供的工具必须通过 `HarnessPlugin::tools(&self)` 返回，由 `PluginManager::mount` 自动调用 `registry.register_for_plugin(meta.id, tool)` 绑定归属（若任一工具名冲突，`mount` 会回滚该插件已注册的工具）。
+2. 调用 `PluginManager::unmount(plugin_id, &mut registry)` 或 `unload_scaffolds(&mut registry)` 时，系统会自动注销该插件名下全部工具并移除钩子。
+3. **Scaffold 插件额外纪律**（参考 `M12`）：不要注册持久工具，也不要调用 `session.pin_constraint(...)`，确保 `--disable-scaffolds` 时零状态残留。
+
+### 4. 新增内置插件注册清单
+
+若新增插件 `m13_example`：
+1. 在 `crates/plugins/src/m13_example.rs` 实现 `HarnessPlugin`，并在 `crates/plugins/src/lib.rs` 导出。
+2. 在 `crates/profiles/src/schema.rs`：
+   - 将 `"m13_example"` 加入 `KNOWN_PLUGIN_IDS`（若为 `Scaffold`，同步加入 `SCAFFOLD_PLUGIN_IDS`）；
+   - 在 `PluginConfigs` 增加 `pub m13_example: M13ExampleConfig`（带 `#[serde(deny_unknown_fields)]`）。
+3. 在 `crates/profiles/src/loader.rs` 的 `CORE_DEFAULTS_TOML` 中添加 `[plugins.config.m13_example]` 默认块（及视需要加入 `plugins.enabled`）。
+4. 在 `crates/cli/src/wiring.rs` 的 `assemble_plugins_and_tools` `match plugin_id.as_str()` 分支中完成配置映射与 `pm.mount(...)`。
+5. 为插件编写单元测试及 `PluginManager::unmount` 可逆卸载测试。

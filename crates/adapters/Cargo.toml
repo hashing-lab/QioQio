@@ -1,0 +1,27 @@
+[package]
+name = "qioqio-adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+qioqio-core = { workspace = true }
+agent-client-protocol = { workspace = true }
+globset = { workspace = true }
+regex = { workspace = true }
+rmcp = { workspace = true }
+schemars = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

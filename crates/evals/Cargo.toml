@@ -1,0 +1,25 @@
+[package]
+name = "qioqio-evals"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+qioqio-core = { workspace = true }
+qioqio-llm = { workspace = true }
+qioqio-sandbox = { workspace = true }
+qioqio-tools = { workspace = true }
+qioqio-adapters = { workspace = true }
+qioqio-plugins = { workspace = true }
+qioqio-profiles = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

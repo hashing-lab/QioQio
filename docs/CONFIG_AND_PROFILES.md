@@ -1,0 +1,294 @@
+# 配置 Schema 与环境变量手册（CONFIG_AND_PROFILES）
+
+本文档严格对应 `crates/profiles/src/{schema,loader}.rs`、`crates/cli/src/{commands,wiring}.rs` 与 `profiles/**/*.toml` 的真实实现。
+
+---
+
+## 一、4 层配置合并与 `$unset` / `$append` 规则
+
+`qioqio-harness` 通过 `ProfileLoader` 按以下顺序对 `toml::Table` 执行深度合并，最后统一校验反序列化为 `ProfileConfig`：
+
+1. **Layer 1 · Core Defaults**：内嵌常量 `CORE_DEFAULTS_TOML`（`crates/profiles/src/loader.rs`）。
+2. **Layer 2 · Model Profile**：`--model-profile <name|path>`（解析 `profiles/models/{claude,openai-codex,deepseek-gemini}.toml`）。
+3. **Layer 3 · Scenario Profile**：`--profile <name|path>`（默认为 `"software-dev"`，解析 `profiles/scenarios/{software-dev,code-audit,pentest-ctf,general-collab-proposal}.toml`）。
+4. **Layer 4 · CLI Overlay 与标志覆盖**：
+   - 先按参数顺序合并全部 `--profile-overlay <file.toml>`；
+   - 再应用结构化 CLI 参数（`--model`、`--provider`、`--sandbox`、`--topology`、`--max-steps`、`--max-tokens`、`--max-wall-secs`、`--disable-scaffolds`）；
+   - 最后按顺序执行 `--set key=value` 与 `--unset path`。
+
+### 深度合并与删除语法
+
+| 语法 | 示例 | 语义说明 |
+|---|---|---|
+| 嵌套表递归合并 | `[safety.budget]\nmax_steps = 100` | 只覆盖指定键，保留同表内其余继承键（如 `max_tokens`、`max_wall_secs`）。 |
+| 整表/标量 `$unset` 指令 | `"$unset" = ["roles.reviewer"]` | 在**合并同层其余键之前**先执行删除；支持字符串或字符串数组，支持点号路径。键名以 `$` 开头在 TOML 中必须加引号。 |
+| 行内哨兵 `"$unset"` | `[model]\ntemperature = "$unset"` | 删除继承的 `model.temperature`（使其恢复反序列化默认值 `None`）；删除不存在的键是幂等空操作。 |
+| 数组方括号元素删除 | `"$unset" = ["plugins.enabled[m12_temporary_scaffolds]"]` | 从继承数组中剔除匹配的标量元素（支持字符串、整数、布尔值）。 |
+| Table-over-Array 补丁 | `[plugins.enabled]\n"$unset" = ["m12_temporary_scaffolds"]\n"$append" = ["m08_clean_critic"]` | 对继承数组执行减法与去重追加；该补丁表内**仅允许**包含 `"$unset"` 与 `"$append"` 两个键。 |
+| CLI 快捷表达式 | `--set model.temperature='$unset'` 或 `--set '$unset=roles.reviewer'` | 与 `--unset <path>` 等价，按出现顺序生效。 |
+
+### `${VAR:-default}` 环境变量展开边界
+
+- **仅在组装外部执行器环境变量时生效**：`crates/cli/src/wiring.rs::expand_env_template` 仅对 `roles.<name>.env`（合并了 `acp_templates.<name>.env` 之后）的**完整字符串值**生效：
+  - `"${VAR:-default}"`：若宿主环境存在 `VAR` 则取其值，否则取 `default`；
+  - `"${VAR}"`：若宿主环境存在 `VAR` 则取其值，否则为空字符串 `""`。
+- **不支持**在其他 TOML 字段（如 `prompt`、`docker_image`、`static_system_prefix`）或字符串拼接中展开 `${...}`。
+
+### `#[serde(deny_unknown_fields)]` 常见报错排查
+
+`ProfileConfig` 及其全部嵌套结构体均启用 `#[serde(deny_unknown_fields)]`，拼写错误或放错层级会直接报错 `unknown field ...`：
+- 顶层**没有** `[budget]`、`[llm]`、`[blackboard]` 块：
+  - 预算位于 `[safety.budget]`；
+  - 模型参数位于 `[model]`；
+  - 黑板配置位于 `[plugins.config.m04_state_blackboard]`。
+- 若自定义 TOML 覆盖数组字段时误混入多余键（除 `$unset` / `$append` 外），也会触发校验错误。
+
+---
+
+## 二、完整 TOML 配置 Schema
+
+### 2.1 顶层字段（`ProfileConfig`）
+
+| 字段 | 类型 | 默认值（`CORE_DEFAULTS_TOML`） | 说明 / 校验约束 |
+|---|---|---|---|
+| `schema_version` | `u32` | `1` | 必须 `>= 1` |
+| `profile_name` | `String` | `"default"` | Profile 名称 |
+| `description` | `String` | `"Core default profile for qioqio-harness"` | 可选描述（结构体 `#[serde(default)]`） |
+| `model` | Table | 见 `[model]` | 模型与容灾默认配置 |
+| `scenario` | Table | 见 `[scenario]` | 场景元数据与拓扑 |
+| `roles` | `Map<String, RoleBinding>` | `planner` / `worker` / `reviewer` | 按角色绑定执行器与模型 |
+| `acp_templates` | `Map<String, AcpTemplate>` | 内置 5 套模板 | 可被 `roles.<name>.acp_template` 引用 |
+| `plugins` | Table | 见 `[plugins]` | 插件启用列表、脚手架开关与 12 插件配置 |
+| `safety` | Table | 见 `[safety]` | Fail-Closed 安全围栏与预算 |
+| `sandbox` | Table | 见 `[sandbox]` | 3 层沙箱隔离配置 |
+
+### 2.2 `[model]`、`[model.reasoning_sandwich]` 与 `[model.failover]`
+
+| 路径 | 类型 / 枚举 | 默认值 | 说明 / 校验约束 |
+|---|---|---|---|
+| `model.provider` | `String` | `"anthropic"` | `anthropic` / `openai` / `deepseek` / `gemini` / `google` / `openrouter` / `groq` 等 |
+| `model.default_model` | `String` | `"claude-sonnet-4-5"` | 不能为空 |
+| `model.classifier_model` | `Option<String>` | `"claude-3-5-haiku-latest"` | `recommend --mode llm` 使用的低成本分类模型 |
+| `model.fallback_models` | `Vec<String>` | `[]` | 容灾池备选模型顺序列表 |
+| `model.static_system_prefix` | `Option<String>` | `None` | 自定义静态系统提示词前缀（禁止动态时间戳） |
+| `model.reasoning_effort` | `Option<Enum>` | `"medium"` | `zero` \| `minimal` \| `low` \| `medium` \| `high` \| `max` |
+| `model.temperature` | `Option<f32>` | `0.2` | 有限浮点数且 `0.0..=2.0` |
+| `model.max_tokens` | `Option<u32>` | `8192` | 单次响应最大输出 Token |
+| `model.timeout_ms` | `Option<u64>` | `120000` | 单次 LLM 请求超时（毫秒） |
+| `model.cache_mode` | `Enum` | `"ephemeral"` | `off` \| `ephemeral` \| `ephemeral5m` \| `ephemeral1h` |
+| `model.reasoning_sandwich.enabled` | `bool` | `true` | 是否按规划/执行/验证阶段映射推理预算 |
+| `model.reasoning_sandwich.planning` | `Enum` | `"high"` | `ReasoningEffort` |
+| `model.reasoning_sandwich.execution` | `Enum` | `"medium"` | `ReasoningEffort` |
+| `model.reasoning_sandwich.verification` | `Enum` | `"high"` | `ReasoningEffort` |
+| `model.failover.cooldown_secs` | `u64` | `60` | 供应商容灾冷却窗口秒数 |
+| `model.failover.max_retries` | `usize` | `3` | 容灾最大重试次数 |
+
+### 2.3 `[scenario]`
+
+| 字段 | 类型 / 枚举 | 默认值 | 说明 |
+|---|---|---|---|
+| `scenario.id` | `String` | `"software-dev"` | 场景标识 |
+| `scenario.topology` | `Enum` | `"single"` | `single` \| `orchestrator_worker` \| `blackboard_swarm` \| `group_debate` |
+| `scenario.default_role` | `String` | `"worker"` | 单 Agent 或入口默认角色 |
+| `scenario.verification_required` | `bool` | `true` | 场景是否要求验证门控 |
+
+### 2.4 `[roles.<name>]` 与 `[acp_templates.<name>]`
+
+`[roles.<name>]` 全部字段均支持省略（`#[serde(default, deny_unknown_fields)]`）：
+
+| 字段 | 类型 / 枚举 | 默认值 | 说明 |
+|---|---|---|---|
+| `executor` | `Enum` | `"native"` | `native` \| `acp` \| `generic_cli` |
+| `model` | `Option<String>` | `None` | 覆盖 `model.default_model` |
+| `reasoning_effort` | `Option<Enum>` | `None` | 覆盖默认推理预算（Sandwich 关闭或非内置角色时兜底） |
+| `temperature` | `Option<f32>` | `None` | 必须 `0.0..=2.0` |
+| `max_tokens` | `Option<u32>` | `None` | 角色单次输出上限 |
+| `acp_template` | `Option<String>` | `None` | 引用 `[acp_templates.<name>]`（如 `claude_code`、`pi_agent`、`codex`、`gemini_cli`、`opencode`） |
+| `acp_command` | `Option<String>` | `None` | `executor = "acp"` 必填（直接或通过 `acp_template` 提供） |
+| `acp_args` | `Option<Vec<String>>` | `None` | 传入 ACP 进程的参数数组 |
+| `cli_command` | `Option<String>` | `None` | `executor = "generic_cli"` 必填（缺省时回退 `acp_command`） |
+| `cli_args` | `Vec<String>` | `[]` | 支持 `{prompt}` 占位符替换；默认同时从 stdin 注入 prompt |
+| `adapter_name` | `Option<String>` | `None` | 记录在 `ExecutorKind::Acp { adapter }` 中的适配器名 |
+| `env` | `Map<String, String>` | `{}` | 注入外部进程环境变量（与模板 `env` 合并，支持 `${VAR:-}`） |
+| `visible_tools` | `Option<Vec<String>>` | `None` | 限制该角色仅可见/可调用的工具白名单 |
+| `role_prompt` | `Option<String>` | `None` | 角色级提示词：Native 模式由 `RuntimePolicyPlugin::before_model` 插入为 `ChatMessage::system("[Role Instructions (<role>)]\n...")`（保持 `static_system_prefix` KV-Cache 静态前缀稳定）；外部 `acp`/`generic_cli` 模式由 `make_agent_task` 注入 `task.prompt` 前部 |
+| `acp_permission_policy` | `Option<Enum>` | `None`（运行期缺省 `approve_safe_only`） | 外部 ACP 权限审批策略：`approve_safe_only` \| `approve_blackboard_and_workspace` \| `delegate_hitl` \| `deny_all`；未配置时通过 `resolve_acp` 继承 `acp_templates.<name>.acp_permission_policy` |
+
+`[acp_templates.<name>]` 字段：`adapter_name`、`acp_command`、`acp_args`、`env`、`supports_mcp_injection`（默认 `true`）、`acp_permission_policy`（可选）。`CORE_DEFAULTS_TOML` 内置 5 套预设：`pi_agent`、`claude_code`、`codex`、`gemini_cli`、`opencode`。
+
+### 2.5 `[sandbox]`
+
+| 字段 | 类型 / 枚举 | 默认值 | 说明 / 校验约束 |
+|---|---|---|---|
+| `kind` | `Enum` | `"local"` | `local` \| `git_worktree`（别名 `worktree`）\| `docker` |
+| `writable_paths` | `Vec<String>` | `["."]` | 允许写入路径；**严禁包含 `docker.sock`** |
+| `denied_paths` | `Vec<String>` | `[".env", ".env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "~/.ssh/**", "/etc/shadow", "/var/run/docker.sock"]` | 禁止读写路径模式 |
+| `network_allowed` | `bool` | `false` | `safety.network_mode = "offline"` 时**不得**为 `true` |
+| `docker_image` | `Option<String>` | `None` | `kind = "docker"` 时**必须非空** |
+| `forbid_docker_sock` | `bool` | `true` | 校验硬约束：**必须保持 `true`** |
+| `read_only_rootfs` | `bool` | `false` | 容器/沙箱根文件系统只读标志 |
+| `cpu_limit` | `Option<f32>` | `None` | 若设置必须 `> 0.0` |
+| `memory_limit_mb` | `Option<u64>` | `None` | 若设置必须 `> 0` |
+| `env` | `Map<String, String>` | `{}` | 显式注入沙箱环境变量 |
+| `env_allowlist` | `Vec<String>` | `["PATH", "HOME", "TERM", "LANG"]` | 宿主机允许透传给子进程的环境变量名 |
+| `worktree_auto_merge` | `bool` | `true` | 验证成功后是否自动经串行合并队列 Rebase/合并回目标分支 |
+
+### 2.6 `[safety]` 与 `[safety.budget]`
+
+| 字段 | 类型 / 枚举 | 默认值 | 说明 / 校验约束 |
+|---|---|---|---|
+| `safety.fail_closed` | `bool` | `true` | 开启时禁止 `network_mode = "unrestricted"` |
+| `safety.network_mode` | `Enum` | `"offline"` | `offline` \| `scoped_whitelist` \| `unrestricted`；当 `fail_closed = true` 且启用网络或 `scoped_whitelist` 时，`allowed_cidrs` 与 `allowed_domains` 不得同时为空 |
+| `safety.allowed_cidrs` | `Vec<String>` | `[]` | 必须为合法 `IP/Prefix` CIDR（如 `127.0.0.1/32`） |
+| `safety.allowed_domains` | `Vec<String>` | `[]` | 允许访问的域名或通配模式（如 `*.ctf.local`） |
+| `safety.allowed_paths` | `Vec<String>` | `["."]` | 允许访问路径白名单（严禁 `docker.sock`） |
+| `safety.denied_paths` | `Vec<String>` | 同 `sandbox.denied_paths` 8 项 | 敏感路径禁读列表 |
+| `safety.denied_commands` | `Vec<String>` | `[]` | 额外高危命令字面量黑名单（`wiring.rs` 自动转义注入 `denied_command_patterns`，作为 `M10` Step 2b 硬阻断直接返回 `CoreError::SafetyViolation`，不受 `require_hitl_for_high_risk = false` 豁免；同步在 `AcpPolicyGuard` 硬拦截中生效） |
+| `safety.env_allowlist` | `Vec<String>` | `["PATH", "HOME", "TERM", "LANG"]` | `M10` 环境变量白名单 |
+| `safety.hitl_required_actions` | `Vec<String>` | `[]` | 策略声明需人工确认的动作类别：已映射 `"file_write"`（`write`/`hashline_edit`/`apply_patch`）、`"shell_exec"`（`bash_pty`）、`"destructive_write"`（`apply_patch` 删除与命令候选中的 `rm`/`rmdir`/`shred`/`truncate`/`git clean`/`git reset --hard`/`mkfs`/`dd if=`）、`"network_scan"`、`"exploit_exec"`、`"credential_use"` 及字面工具名（受 `m10_safety_guard.require_hitl_for_high_risk` 控制） |
+| `safety.pinned_constraints` | `Vec<String>` | `[]` | 压缩时强制原文钉死的负面安全约束 |
+| `safety.budget.max_steps` | `usize` | `64` | 必须 `> 0` |
+| `safety.budget.max_tokens` | `u64` | `500000` | 必须 `> 0` |
+| `safety.budget.max_wall_secs` | `u64` | `600` | 必须 `> 0` |
+
+### 2.7 `[plugins]` 与 12 个插件配置（`[plugins.config.<id>]`）
+
+`[plugins]` 顶层键：`enabled`（默认包含 `m01_exact_search`–`m12_temporary_scaffolds` 共 12 个 ID）、`disable_scaffolds`（`false`）、`max_stop_retries`（`3`，启用 `m07_deterministic_verifier` 时需 `>= 1`，运行期取 `plugins.max_stop_retries.min(m07.max_stop_retries)`）。
+
+| 插件表 `[plugins.config.*]` | 字段 | 类型 / 枚举 | 默认值 | 说明 |
+|---|---|---|---|---|
+| `m01_exact_search` | `rg_binary` | `String` | `"rg"` | ripgrep 可执行文件名/路径 |
+| | `default_mode` | `String` | `"files_with_matches"` | 默认搜索模式 |
+| | `max_results` | `usize` | `200` | 单次最多返回结果数 |
+| | `ast_grep_binary` | `String` | `"sg"` | ast-grep 可执行文件名/路径 |
+| | `enable_ast_grep` | `bool` | `true` | 是否启用 `ast_grep_wrapper` |
+| `m02_progressive_skills` | `skills_dirs` | `Vec<String>` | `["skills", ".agents/skills"]` | `SKILL.md` 扫描根目录 |
+| | `agents_md_paths` | `Vec<String>` | `["AGENTS.md", "docs/AGENTS.md"]` | 仓库地图候选路径 |
+| | `max_inline_skill_bytes` | `usize` | `16384` | 地图/内联字节上限 |
+| `m03_deferred_tools` | `defer_by_default` | `bool` | `true` | 非核心工具默认延迟（如 `ast_grep_wrapper`） |
+| | `enable_codemode` | `bool` | `true` | 启用 `code_mode` 批量执行 |
+| | `codemode_timeout_ms` | `u64` | `15000` | CodeMode 超时（毫秒） |
+| `m04_state_blackboard` | `backend` | `Enum` | `"jsonl_git"` | `jsonl_git` \| `sqlite_wal` \| `in_memory` |
+| | `top_k` | `usize` | `32` | `before_model` 有界投影条数 |
+| | `default_lease_secs` | `u64` | `120` | 默认意图锁租约秒数 |
+| | `auto_project_layers` | `Vec<String>` | `["core", "working"]` | 严格过滤 `M04::before_model` 黑板投影层级（仅允许 `"core"` \| `"working"` \| `"archive"`，不区分大小写；设为空数组 `[]` 时跳过自动投影） |
+| `m05_context_hygiene` | `spill_threshold_bytes` | `usize` | `16384` | L1 超过此字节的工具输出落盘留路径 |
+| | `spill_dir` | `String` | `".qioqio/spills"` | 溢写目录 |
+| | `compaction_message_threshold` | `Option<usize>` | `40` | 触发 L2 自动压缩的消息数阈值 |
+| | `compaction_keep_recent` | `usize` | `6` | 压缩时保留最近消息条数 |
+| | `compaction_target_tokens` | `usize` | `4000` | 压缩目标 Token |
+| | `pin_safety_rules` | `bool` | `true` | 压缩时是否强制保留策略负面规则 |
+| `m06_sandbox_isolation` | `auto_provision` | `bool` | `true` | `before_agent` 自动创建沙箱 |
+| | `worktree_base_branch` | `String` | `"HEAD"` | Worktree 基线分支 |
+| | `serial_merge_queue` | `bool` | `true` | 串行 Rebase/合并队列 |
+| | `detect_write_conflicts` | `bool` | `true` | 合并前文件冲突检测 |
+| `m07_deterministic_verifier` | `post_tool_commands` | `Vec<String>` | `[]` | 写工具后执行的轻量命令 |
+| | `stop_verify_commands` | `Vec<String>` | `[]` | Stop 门控强校验命令列表 |
+| | `max_stop_retries` | `usize` | `3` | 启用 M07 时必须 `>= 1`（运行期与 `plugins.max_stop_retries` 取较小值） |
+| | `fail_on_missing_verifier` | `bool` | `false` | 验证器缺失时是否失败 |
+| | `poc_replay_command` | `Option<String>` | `None` | 非空时作为 `poc_replay`（`sh -c`，`PYTHONDONTWRITEBYTECODE=1`）纳入 Native 与外部（`run_m07_for_external`）的 `M07` `on_stop` 验证清单，受 `max_stop_retries` 保护 |
+| `m08_clean_critic` | `anonymize_author` | `bool` | `true` | 剥离作者/模型标识防从众谄媚 |
+| | `preserve_minority_dissent` | `bool` | `true` | 显式保留少数派异议 |
+| | `verify_citations` | `bool` | `true` | Stop 时核验路径/行号/符号引文 |
+| | `rubric_weights` | `Map<String, f32>` | `{}` | 评分维度权重（均需 `>= 0.0`） |
+| | `min_pass_score` | `f32` | `0.7` | 必须 `0.0..=1.0`（映射到 Rubric 10 分制 `min_pass_score * 10.0`） |
+| `m09_model_router` | `enable_stage_routing` | `bool` | `true` | 按规划/执行/验证阶段路由模型 |
+| | `enable_reasoning_sandwich` | `bool` | `true` | 启用 Reasoning Sandwich |
+| | `failover_cooldown_secs` | `u64` | `60` | 容灾基础冷却时间 |
+| `m10_safety_guard` | `fail_closed` | `bool` | `true` | 安全策略 Fail-Closed 总开关 |
+| | `require_hitl_for_high_risk` | `bool` | `true` | 高危 HITL 审批开关（设为 `false` 时跳过 `HitlApprover` 交互确认以支持无人值守 CI/CD，但仍保留 `denied_commands`、敏感文件、路径白名单、网络 Scope、`docker.sock`、env-dump 与预算等硬围栏） |
+| | `enable_ask_user` | `bool` | `true` | 控制 `SafetyGuardPlugin::tools()` 是否注册并暴露 `ask_user` 工具 |
+| | `redact_secrets_in_output` | `bool` | `true` | 提取 `.env` 密钥并对工具/模型/持久化事件脱敏 |
+| `m11_multi_agent_orchestrator` | `default_topology` | `Enum` | `"single"` | `single` \| `orchestrator_worker` \| `blackboard_swarm` \| `group_debate` |
+| | `adaptive_escalation` | `bool` | `true` | 自适应升级拓扑开关 |
+| | `max_debate_rounds` | `usize` | `2` | 校验硬约束：**必须 `<= 2`** |
+| | `max_concurrent_workers` | `usize` | `4` | 最大并发 Worker 数 |
+| | `allow_mixed_acp_native` | `bool` | `true` | 是否允许 Native 与 ACP 混合调度 |
+| `m12_temporary_scaffolds` | `loop_detection_enabled` | `bool` | `true` | 重复工具调用检测 |
+| | `loop_window` | `usize` | `6` | 滑窗大小（运行期下限钳制为 `>= 2`） |
+| | `reflector_enabled` | `bool` | `true` | 纯文本犹豫与连续出错反思提示 |
+| | `pre_completion_checklist_enabled` | `bool` | `true` | Stop 前自检清单 |
+| | `introduced_at` | `String` | `"2026-11-26"` | 脚手架引入日期 |
+| | `expires_at` | `String` | `"2027-02-24"` | 90 天过期日期（过期后触发 `tracing::warn!`） |
+| | `rationale` | `String` | `"90-day scaffold for loop detection, reflection, and pre-completion checklist"` | 脚手架存在理由 |
+
+> **内置场景包与模型包默认差异**（`profiles/models/*.toml` & `profiles/scenarios/*.toml`）：
+> - `claude.toml`：`provider = "anthropic"`，`default_model = "claude-sonnet-4-5"`，预设 `claude_code` / `pi_agent` ACP 模板。
+> - `openai-codex.toml`：`provider = "openai"`，`default_model = "gpt-5-codex"`，预设 `codex` ACP 模板。
+> - `deepseek-gemini.toml`：`provider = "deepseek"`，`default_model = "deepseek-reasoner"`，预设 `gemini_cli` / `opencode` ACP 模板。
+> - `software-dev.toml`：`sandbox.kind = "git_worktree"`，`m07` `stop_verify_commands = ["cargo check --workspace", "cargo test --workspace"]`（未启用 `m08_clean_critic`）。
+> - `code-audit.toml`：`topology = "blackboard_swarm"`，`default_role = "reviewer"`，`sandbox.read_only_rootfs = true`，`sandbox.writable_paths = []`，`m04.backend = "sqlite_wal"`，启用 `m08_clean_critic`（`min_pass_score = 0.75`）。
+> - `pentest-ctf.toml`：`topology = "blackboard_swarm"`，`default_role = "planner"`，`sandbox.kind = "docker"`（`docker_image = "qioqio-pentest-sandbox:latest"`，`read_only_rootfs = true`），`safety.network_mode = "offline"`，`allowed_cidrs = ["127.0.0.1/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]`，`allowed_domains = ["localhost", "*.ctf.local"]`。
+> - `general-collab-proposal.toml`：`topology = "group_debate"`，`default_role = "planner"`，`verification_required = false`，启用 `m08_clean_critic` 并配置四维 `rubric_weights`。
+
+---
+
+## 三、环境变量完整清单
+
+| 环境变量 | 读取/注入位置 | 作用与默认值 | 生效时机 |
+|---|---|---|---|
+| `QIOQIO_LOG` | `crates/cli/src/main.rs` | 控制 `stderr` tracing 日志级别；未设时回退 `RUST_LOG`，默认 `"warn"` | CLI 启动 `init_tracing()` |
+| `QIOQIO_OFFLINE` | `crates/cli/src/wiring.rs` | 设为 `1`/`true`/`yes`（不区分大小写）时强制阻断联网 LLM 调用，必须提供 `--mock-script` | `run` / `recommend --mode llm` 构建 LLM Provider 时 |
+| `QIOQIO_BLACKBOARD_PATH` | `commands.rs` / `wiring.rs` / `acp.rs` / `generic_cli.rs` | 覆盖 `run` 的默认黑板文件路径；作为 `bb-mcp --blackboard` 默认来源；同时自动注入被拉起的 ACP / `GenericCli` / `bb-mcp` 子进程 | `run` 初始化、`bb-mcp` 启动、外部进程拉起时 |
+| `QIOQIO_SESSION_ID` | `acp.rs` / `generic_cli.rs` | 自动注入外部 ACP / `GenericCli` / `bb-mcp` 子进程的当前会话 ID | 拉起外部 Agent 与 `bb-mcp` 时 |
+| `QIOQIO_AGENT_ID` | `commands.rs` / `acp.rs` / `generic_cli.rs` | `bb-mcp --agent-id` 的环境默认值（缺省 `"bb-mcp"`）；自动注入外部子进程 | `bb-mcp` 启动及外部进程拉起时 |
+| `QIOQIO_DEFAULT_LEASE_SECS` | `commands.rs`（`BbMcpArgs`） | `bb-mcp --default-lease-secs` 的环境默认值（缺省 `120` 秒） | `bb-mcp` 启动时 |
+| `QIOQIO_HARNESS_BIN` | `crates/cli/src/wiring.rs` | 由 Harness 设为 `std::env::current_exe()` 并注入 `ExecutionContext.env` 与外部子进程，方便外部 Agent 降级调用 `$QIOQIO_HARNESS_BIN bb` | 构建 `ACP` / `GenericCli` 执行器与 `base_ctx.env` 时 |
+| `QIOQIO_SANDBOX_ID` | `m06_sandbox_isolation.rs` | 沙箱创建后写入 `AgentStartContext.env` 的沙箱句柄 ID | `before_agent` 阶段 |
+| `QIOQIO_SANDBOX_KIND` | `m06_sandbox_isolation.rs` | 沙箱创建后写入 `AgentStartContext.env` 的沙箱类型（`local`/`gitworktree`/`docker`） | `before_agent` 阶段 |
+| `QIOQIO_MOCK_ACP_MODE` | `tests/fixtures/mock_acp_agent.py` | 仅用于离线测试夹具切换 Mock ACP 行为模式 | 运行 `tests/fixtures/` 测试时 |
+| `ANTHROPIC_API_KEY` | `wiring.rs` / `claude.toml` / `genai` | `provider = "anthropic"` 鉴权密钥；也在 `claude_code` 模板透传 | 联网调用与外部 ACP 子进程启动 |
+| `OPENAI_API_KEY` | `wiring.rs` / `openai-codex.toml` / `genai` | `provider = "openai" \| "codex"` 鉴权密钥 | 联网调用与外部 ACP 子进程启动 |
+| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | `wiring.rs` / `deepseek-gemini.toml` / `genai` | `provider = "gemini" \| "google"` 鉴权密钥 | 联网调用与外部 ACP 子进程启动 |
+| `DEEPSEEK_API_KEY` | `wiring.rs` / `genai` | `provider = "deepseek"` 鉴权密钥 | 联网调用 |
+| `OPENROUTER_API_KEY` / `GROQ_API_KEY` | `wiring.rs` / `genai` | 对应 Provider 鉴权密钥 | 联网调用 |
+| `RUST_LOG` | `crates/cli/src/main.rs` | 当 `QIOQIO_LOG` 未设置时的日志级别兜底 | CLI 启动 `init_tracing()` |
+
+---
+
+## 四、高频 `--profile-overlay` 实战配方
+
+### 配方 1：仅替换单个角色的模型、推理强度与工具白名单
+
+```toml
+# role-swap-overlay.toml
+[roles.planner]
+executor = "native"
+model = "claude-sonnet-4-5"
+reasoning_effort = "high"
+
+[roles.worker]
+executor = "native"
+model = "deepseek-chat"
+reasoning_effort = "low"
+visible_tools = ["read", "hashline_edit", "audited_rg"]
+```
+
+### 配方 2：调整白名单网络 Scope 与预算熔断（如 `pentest-ctf` 场景）
+
+```toml
+# scope-budget-overlay.toml
+[sandbox]
+kind = "local"
+network_allowed = true
+
+[safety]
+fail_closed = true
+network_mode = "scoped_whitelist"
+allowed_cidrs = ["127.0.0.1/32", "10.20.0.0/16"]
+allowed_domains = ["localhost", "lab.internal"]
+
+[safety.budget]
+max_steps = 40
+max_tokens = 250000
+max_wall_secs = 300
+```
+
+### 配方 3：从启用列表精确关闭单个插件（不覆盖整组插件列表）
+
+```toml
+# disable-m12-overlay.toml
+[plugins.enabled]
+"$unset" = ["m12_temporary_scaffolds"]
+```
+也可使用顶层 `"$unset"` 路径写法，例如 `"$unset" = ["plugins.enabled[m12_temporary_scaffolds]"]`。

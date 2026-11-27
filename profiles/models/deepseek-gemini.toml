@@ -1,0 +1,71 @@
+schema_version = 1
+profile_name = "deepseek-gemini"
+description = "Heterogeneous DeepSeek + Gemini profile with gemini-cli and opencode ACP templates"
+
+[model]
+provider = "deepseek"
+default_model = "deepseek-reasoner"
+classifier_model = "gemini-2.5-flash"
+fallback_models = ["gemini-2.5-pro", "deepseek-chat"]
+reasoning_effort = "medium"
+temperature = 0.2
+max_tokens = 8192
+timeout_ms = 120000
+cache_mode = "ephemeral"
+
+[model.reasoning_sandwich]
+enabled = true
+planning = "high"
+execution = "low"
+verification = "high"
+
+[model.failover]
+cooldown_secs = 45
+max_retries = 4
+
+[acp_templates.gemini_cli]
+adapter_name = "gemini-cli"
+acp_command = "gemini-cli"
+acp_args = ["--acp"]
+supports_mcp_injection = true
+
+[acp_templates.gemini_cli.env]
+GEMINI_API_KEY = "${GEMINI_API_KEY:-}"
+
+[acp_templates.opencode]
+adapter_name = "opencode"
+acp_command = "opencode"
+acp_args = ["acp"]
+supports_mcp_injection = true
+
+[roles.planner]
+executor = "native"
+model = "deepseek-reasoner"
+reasoning_effort = "high"
+
+[roles.worker]
+executor = "native"
+model = "deepseek-chat"
+reasoning_effort = "low"
+
+[roles.reviewer]
+executor = "native"
+model = "gemini-2.5-pro"
+reasoning_effort = "high"
+
+[roles.external_gemini]
+executor = "acp"
+acp_template = "gemini_cli"
+model = "gemini-2.5-pro"
+acp_command = "gemini-cli"
+acp_args = ["--acp"]
+
+[roles.external_gemini.env]
+GEMINI_API_KEY = "${GEMINI_API_KEY:-}"
+
+[roles.external_opencode]
+executor = "acp"
+acp_template = "opencode"
+model = "deepseek-chat"
+acp_command = "opencode"
+acp_args = ["acp"]

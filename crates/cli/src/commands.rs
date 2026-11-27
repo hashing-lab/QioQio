@@ -1,0 +1,389 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "qioqio-harness",
+    version,
+    about = "Unified, RAG-free, hot-pluggable Agent Harness"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Execute a task using a 4-layer profile and native/ACP/CLI executors
+    Run(Box<RunArgs>),
+    /// Recommend a 4-D task diagnostic profile, topology, and sandbox
+    Recommend(RecommendArgs),
+    /// Replay events (or lineage up to a head event) from an event log JSONL
+    Replay(ReplayArgs),
+    /// Inspect or roll back the tree head pointer on an event log JSONL
+    Tree(TreeArgs),
+    /// List active executors, sandbox config, and plugins for a profile
+    Agents(AgentsArgs),
+    /// Interact with the shared blackboard (read, write, claim, release, list)
+    Bb(BbArgs),
+    /// Serve the shared blackboard over MCP stdio (NDJSON-RPC 2.0)
+    #[command(name = "bb-mcp")]
+    BbMcp(BbMcpArgs),
+    /// Run an offline evaluation suite and optional Deletion Test ablation
+    Eval(EvalArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Scenario profile name or TOML path (e.g. software-dev, code-audit, pentest-ctf, general-collab-proposal)
+    #[arg(long, default_value = "software-dev")]
+    pub profile: String,
+
+    /// Optional model profile name or TOML path (e.g. claude, openai-codex, deepseek-gemini)
+    #[arg(long)]
+    pub model_profile: Option<String>,
+
+    /// Optional Layer-4 TOML overlay file(s)
+    #[arg(long = "profile-overlay")]
+    pub profile_overlays: Vec<PathBuf>,
+
+    /// Explicit profiles directory override
+    #[arg(long)]
+    pub profiles_dir: Option<PathBuf>,
+
+    /// Task prompt
+    #[arg(long)]
+    pub prompt: String,
+
+    /// Steering instructions injected between tool execution waves
+    #[arg(long)]
+    pub steering: Vec<String>,
+
+    /// Follow-up prompts queued in the outer execution loop
+    #[arg(long = "follow-up")]
+    pub follow_ups: Vec<String>,
+
+    /// Workspace directory
+    #[arg(long, default_value = ".")]
+    pub workdir: PathBuf,
+
+    /// Optional offline MockLlmProvider script JSON path
+    #[arg(long)]
+    pub mock_script: Option<PathBuf>,
+
+    /// Disable all Durability::Scaffold plugins (e.g. m12_temporary_scaffolds)
+    #[arg(long)]
+    pub disable_scaffolds: bool,
+
+    /// Explicit session artifact directory (defaults to <workdir>/.qioqio/sessions/<id>)
+    #[arg(long)]
+    pub session_dir: Option<PathBuf>,
+
+    /// Override default model ID
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Override default model provider
+    #[arg(long)]
+    pub provider: Option<String>,
+
+    /// Override sandbox kind (local | git_worktree | docker)
+    #[arg(long)]
+    pub sandbox: Option<String>,
+
+    /// Override orchestration topology (single | orchestrator_worker | blackboard_swarm | group_debate)
+    #[arg(long)]
+    pub topology: Option<String>,
+
+    /// Override max steps budget
+    #[arg(long)]
+    pub max_steps: Option<usize>,
+
+    /// Override max tokens budget
+    #[arg(long)]
+    pub max_tokens: Option<u64>,
+
+    /// Override max wall clock seconds budget
+    #[arg(long)]
+    pub max_wall_secs: Option<u64>,
+
+    /// Dotted TOML key=value override(s)
+    #[arg(long = "set")]
+    pub set_overrides: Vec<String>,
+
+    /// Dotted key(s) to unset via $unset
+    #[arg(long = "unset")]
+    pub unset_overrides: Vec<String>,
+
+    /// Emit structured JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum RecommendMode {
+    Deterministic,
+    Llm,
+}
+
+#[derive(Debug, Args)]
+pub struct RecommendArgs {
+    /// Task description to diagnose
+    #[arg(long)]
+    pub task: String,
+
+    /// Recommendation mode
+    #[arg(long, value_enum, default_value_t = RecommendMode::Deterministic)]
+    pub mode: RecommendMode,
+
+    /// Optional mock script for offline LLM classification mode
+    #[arg(long)]
+    pub mock_script: Option<PathBuf>,
+
+    /// Optional model profile for classifier model selection
+    #[arg(long)]
+    pub model_profile: Option<String>,
+
+    /// Explicit profiles directory override
+    #[arg(long)]
+    pub profiles_dir: Option<PathBuf>,
+
+    /// Emit structured JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ReplayArgs {
+    /// Path to events.jsonl
+    #[arg(long)]
+    pub log: PathBuf,
+
+    /// Optional target head event ID for lineage reconstruction
+    #[arg(long)]
+    pub head: Option<String>,
+
+    /// Emit structured JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TreeArgs {
+    /// Path to events.jsonl
+    #[arg(long)]
+    pub log: PathBuf,
+
+    /// Roll back head pointer (.head sidecar) to the given event ID without mutating history
+    #[arg(long)]
+    pub rollback: Option<String>,
+
+    /// Emit structured JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentsArgs {
+    /// Scenario profile name or TOML path
+    #[arg(long, default_value = "software-dev")]
+    pub profile: String,
+
+    /// Optional model profile name or TOML path
+    #[arg(long)]
+    pub model_profile: Option<String>,
+
+    /// Optional Layer-4 TOML overlay file(s)
+    #[arg(long = "profile-overlay")]
+    pub profile_overlays: Vec<PathBuf>,
+
+    /// Explicit profiles directory override
+    #[arg(long)]
+    pub profiles_dir: Option<PathBuf>,
+
+    /// Exclude Durability::Scaffold plugins
+    #[arg(long)]
+    pub disable_scaffolds: bool,
+
+    /// Emit structured JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BbArgs {
+    #[command(subcommand)]
+    pub op: BbSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BbSubcommand {
+    /// Read a blackboard entry by key
+    Read(BbReadArgs),
+    /// Write or update a blackboard entry
+    Write(BbWriteArgs),
+    /// Claim an atomic intent lock on a key
+    Claim(BbClaimArgs),
+    /// Release an atomic intent lock on a key
+    Release(BbReleaseArgs),
+    /// List blackboard entries with optional filters
+    List(BbListArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BbReadArgs {
+    #[arg(long)]
+    pub store: PathBuf,
+    #[arg(long, default_value = "jsonl")]
+    pub backend: String,
+    #[arg(long)]
+    pub key: String,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BbWriteArgs {
+    #[arg(long)]
+    pub store: PathBuf,
+    #[arg(long, default_value = "jsonl")]
+    pub backend: String,
+    #[arg(long)]
+    pub key: String,
+    #[arg(long, default_value = "working")]
+    pub layer: String,
+    #[arg(long, default_value = "fact")]
+    pub kind: String,
+    #[arg(long)]
+    pub value: String,
+    #[arg(long, default_value = "cli")]
+    pub author: String,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BbClaimArgs {
+    #[arg(long)]
+    pub store: PathBuf,
+    #[arg(long, default_value = "jsonl")]
+    pub backend: String,
+    #[arg(long)]
+    pub key: String,
+    #[arg(long)]
+    pub owner: String,
+    #[arg(long, default_value_t = 120)]
+    pub lease_secs: u64,
+    #[arg(long)]
+    pub note: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BbReleaseArgs {
+    #[arg(long)]
+    pub store: PathBuf,
+    #[arg(long, default_value = "jsonl")]
+    pub backend: String,
+    #[arg(long)]
+    pub key: String,
+    #[arg(long)]
+    pub owner: String,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BbListArgs {
+    #[arg(long)]
+    pub store: PathBuf,
+    #[arg(long, default_value = "jsonl")]
+    pub backend: String,
+    #[arg(long)]
+    pub layer: Option<String>,
+    #[arg(long)]
+    pub kind: Option<String>,
+    #[arg(long)]
+    pub prefix: Option<String>,
+    #[arg(long, default_value_t = 32)]
+    pub top_k: usize,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BbMcpArgs {
+    /// Path to the shared blackboard store file
+    #[arg(long, env = "QIOQIO_BLACKBOARD_PATH")]
+    pub blackboard: PathBuf,
+
+    /// Optional backend override (jsonl | jsonl_git | sqlite | sqlite_wal)
+    #[arg(long)]
+    pub backend: Option<String>,
+
+    /// Default agent ID recorded on blackboard mutations
+    #[arg(long, env = "QIOQIO_AGENT_ID", default_value = "bb-mcp")]
+    pub agent_id: String,
+
+    /// Default lock lease duration in seconds when bb_claim_intent omits lease_secs
+    #[arg(long, env = "QIOQIO_DEFAULT_LEASE_SECS", default_value_t = 120)]
+    pub default_lease_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum EvalOutputFormat {
+    Json,
+    Markdown,
+}
+
+#[derive(Debug, Args)]
+pub struct EvalArgs {
+    /// Path to EvalSuite JSON manifest
+    #[arg(long)]
+    pub suite: PathBuf,
+
+    /// Disable Durability::Scaffold plugins for a single-pass evaluation run
+    #[arg(long)]
+    pub disable_scaffolds: bool,
+
+    /// Run a two-pass Deletion Test comparing baseline vs no-scaffold runs
+    #[arg(long)]
+    pub compare_deletion: bool,
+
+    /// Optional output report path
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+
+    /// Report format when --out or stdout is rendered (defaults to markdown for .md/--out, else json)
+    #[arg(long, value_enum)]
+    pub format: Option<EvalOutputFormat>,
+
+    /// Explicit profiles directory override
+    #[arg(long)]
+    pub profiles_dir: Option<PathBuf>,
+
+    /// Emit JSON report to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl EvalArgs {
+    pub fn effective_output_format(&self) -> EvalOutputFormat {
+        if let Some(fmt) = self.format {
+            return fmt;
+        }
+        if let Some(out) = &self.out
+            && out
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+                })
+        {
+            return EvalOutputFormat::Markdown;
+        }
+        EvalOutputFormat::Json
+    }
+}

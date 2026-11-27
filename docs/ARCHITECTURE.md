@@ -1,0 +1,119 @@
+# qioqio-harness Architecture
+
+`qioqio-harness` is a unified, RAG-free, hot-pluggable, self-evolving **Agent Harness** built in Rust (Edition 2024, Tokio async runtime). It serves both as an autonomous native execution kernel across software engineering, code/security auditing, pentest/CTF, and multi-agent collaborative proposal tasks, and as a unified orchestrator for heterogeneous external agents (`pi-agent`, `claude-code`, `codex`, `gemini-cli`, `opencode`) over standardized process seams.
+
+---
+
+## 1. Architectural Hard Constraints (R1)
+
+1. **Zero Heavy RAG / Vector DBs**: No Qdrant, pgvector, Neo4j, embedding services, or resident vector indices. Retrieval relies on real-time exact search (`ripgrep` / `ast-grep` wrappers), 3-stage `SKILL.md` progressive disclosure, filesystem state, and lightweight local persistence (`JSONL+Git` and `SQLite WAL`).
+2. **Zero `cdylib` Hot-Plug**: Built-in plugins (`M01`–`M12`) are statically compiled `HarnessPlugin` async trait objects dynamically mounted/unmounted by `PluginManager`. External tools and third-party agents attach strictly across process-level seams (`Subprocess`, `ACP`, `MCP stdio`).
+3. **Event Sourcing & Context Decoupling**: All inputs, steering injections, model requests/responses, tool calls/results, hook decisions, external agent outputs, blackboard mutations, compaction checkpoints, and verification results append as immutable `EventEnvelope` records into a tree-structured JSONL log (`id`, `parent_id`), enabling `/tree` rollback and branching without mutating history.
+4. **KV-Cache Priority Discipline**: `static_system_prefix` is strictly static (never embedding dynamic timestamps), tool parameter schemas are recursively canonicalized in `BTreeMap` key order, and capability changes use `visible_tool_mask` filtering rather than mid-session prefix rewrites.
+5. **Bitter Lesson Durability**: Every plugin declares `Durability::{Substrate, Capability, Scaffold { introduced_at, expires_at, rationale }}`. `Scaffold` plugins (`M12`) have explicit 90-day expiration metadata and are cleanly removable via `--disable-scaffolds` for Deletion Tests.
+6. **100% Offline Deterministic Verification**: All tests and ablation suites execute offline with zero live network calls or live CTF targets via `MockLlmProvider` (`--mock-script`) and `tests/fixtures/mock_acp_agent.py`.
+
+---
+
+## 2. 9-Crate Zero-Leakage Dependency DAG
+
+Third-party SDK types (`genai`, `agent-client-protocol`, `rmcp`, `rusqlite`, `portable-pty`, `toml`, `clap`) never leak into `crates/core`:
+
+```
+                      ┌─────────────────────────┐
+                      │   qioqio-cli (binary)   │
+                      │   `qioqio-harness`      │
+                      └────────────┬────────────┘
+                                   │
+                      ┌────────────▼────────────┐
+                      │      qioqio-evals       │
+                      └────────────┬────────────┘
+         ┌─────────┬──────────┬────┴─────┬──────────┬──────────┐
+         ▼         ▼          ▼          ▼          ▼          ▼
+   qioqio-llm  qioqio-    qioqio-    qioqio-    qioqio-    qioqio-
+   (genai)     sandbox    tools      adapters   plugins    profiles
+         │         │       (pty)    (acp/rmcp)  (sqlite)    (toml)
+         └─────────┴──────────┴────┬─────┴──────────┴──────────┘
+                                   ▼
+                      ┌─────────────────────────┐
+                      │   qioqio-core (frozen)  │
+                      │  pure domain traits &   │
+                      │   dual-loop microkernel │
+                      └─────────────────────────┘
+```
+
+- **`qioqio-core`**: `async-trait`, `chrono`, `serde`, `serde_json`, `thiserror`, `tokio`, `tracing`, `uuid` only.
+- **`qioqio-llm`**: Thin wrapper around `genai 0.7.5`, `PrefixStabilityGuard`, `ReasoningSandwichProvider`, `FailoverProviderPool`, `MockLlmProvider`.
+- **`qioqio-sandbox`**: `LocalProcessProvider`, `GitWorktreeProvider` (+ serial `WorktreeMergeQueue`), `DockerProvider`, `SnapshotCapable`.
+- **`qioqio-tools`**: 7 atomic tools (`read`, `write`, `hashline_edit`, `apply_patch`, `bash_pty`, `audited_rg`, `ast_grep_wrapper`), read-parallel/write-barrier `ToolScheduler`, `ToolSearchTool`, `CodeModeTool`.
+- **`qioqio-adapters`**: `NativeExecutor`, `AcpAgentAdapter` (`agent-client-protocol 5.6.1`), `BlackboardMcpServer` & `McpToolAdapter` (`rmcp 3.12.0`), `GenericCliAdapter`.
+- **`qioqio-plugins`**: Hot-pluggable `M01`–`M12` + `JsonlGitStore` / `SqliteWalStore`.
+- **`qioqio-profiles`**: 4-layer TOML merge (`Core -> Model -> Scenario -> CLI` + `$unset`) & 4-D `TaskRecommender`.
+- **`qioqio-evals`**: Offline ablation & Deletion Test runner (`Pass@1`, `pass^k`, tokens, latency, comparison delta).
+- **`qioqio-cli`**: Single-binary CLI (`run`, `recommend`, `replay`, `tree`, `agents`, `bb`, `bb-mcp`, `eval`) and cross-crate runtime bridges.
+
+---
+
+## 3. Dual-Loop Engine & 6-Stage Onion Plugin Lifecycle
+
+`HarnessEngine` executes an outer Follow-up loop around an inner autonomous turn loop:
+1. **`before_agent`**: Fail-closed initialization, sandbox provisioning (`M06`), credential capture/stripping (`M10`), skill catalog scan (`M02`).
+2. **Inner Loop**:
+   - Budget guard (`max_steps`, `max_tokens`, `max_wall_secs`) & cancellation check.
+   - Drain pending `SteeringMessage`s before model call and between tool execution waves.
+   - Automatic L2 compaction when message count exceeds `compaction_message_threshold` (`pre_compact` preserves `pinned_constraints` verbatim).
+   - **`before_model`**: Context projection (M02 skill index, M04 Top-k blackboard, M03 deferred `visible_tool_mask`, M09 stage inference).
+   - **`wrap_model_call`**: Onion middleware for Reasoning Sandwich effort mapping, failover cooldown pool (`M09`), and parameter defaults.
+   - **`after_model`**: Model response inspection/gating (`M12` Reflector).
+   - **`wrap_tool_call`**: Read-parallel / write-barrier wave scheduling (`ToolScheduler`), M10 fail-closed scope/secret/HITL guard, M05 L1 spill-to-disk offloading, M07 lightweight post-tool verification.
+3. **Outer Loop & `on_stop`**:
+   - Pops queued `FollowUpTask`s before stopping.
+   - **`on_stop`**: Bounded by `max_stop_retries` (`StopVerdict::{Allow, Retry, RetryLimitExceeded, Block}`), running deterministic command checks (`M07`), clean-context review & citation verification (`M08`), and pre-completion checklist (`M12`).
+4. **`after_agent`**: Worktree auto-commit + serial rebase/merge on verified success (`M06`), guaranteed sandbox teardown, and session cleanup.
+
+---
+
+## 4. Event Sourcing & KV-Cache Discipline
+
+- **Tree Event Log (`JsonlTreeEventLog`)**: Each `EventEnvelope` stores `id`, `parent_id`, `timestamp`, `agent_id`, `executor_kind`, and typed `EventPayload`. A sidecar `<log>.head` file atomically tracks the active branch tip (`{"head": "<event_id>"}`).
+- **Crash Recovery & Validation**: Trailing truncated JSON lines are recovered safely on open; corrupt middle lines and dangling `parent_id` references fail closed.
+- **Prefix Stability**: `hash_static_prefix` computes a 128-bit FNV-1a digest over `static_system_prefix` and all unmasked canonicalized `ToolSpec` definitions. `PrefixStabilityGuard` verifies across turns that prefixes never mutate, while `visible_tool_mask` restricts exposed tools per turn or role.
+
+---
+
+## 5. 3-Layer Sandbox & Unified ACP/MCP Seams
+
+| Layer | Provider | Isolation Mechanism | Safety Guarantees |
+|---|---|---|---|
+| 1 | `LocalProcessProvider` | Path confinement + sanitized env allowlist | Blocks `..` / symlink escape & denied paths |
+| 2 | `GitWorktreeProvider` | Dedicated git worktree + branch per session | Serial mutex `WorktreeMergeQueue` + conflict detection |
+| 3 | `DockerProvider` | Containerized execution (`--cap-drop=ALL`, `--read-only`) | Strictly forbids host `docker.sock` exposure |
+
+External agents attach via `AcpAgentAdapter` (`ACP v1` stdio NDJSON-RPC) with automatic `mcpServers` injection pointing to `qioqio-harness bb-mcp --blackboard <path>` plus `QIOQIO_BLACKBOARD_PATH`, `QIOQIO_SESSION_ID`, `QIOQIO_AGENT_ID`, and `QIOQIO_HARNESS_BIN`. `GenericCliAdapter` provides subprocess fallback for non-ACP tools.
+
+---
+
+## 6. Plugin Inventory & Bitter Lesson Durability
+
+| ID | Plugin | Durability | Responsibility |
+|---|---|---|---|
+| `m01_exact_search` | `ExactSearchPlugin` | `Substrate` | Audited `rg` (exit 1 vs 2, `files_with_matches`) & `ast-grep` |
+| `m02_progressive_skills` | `ProgressiveSkillsPlugin` | `Substrate` | `SKILL.md` 3-stage disclosure & `AGENTS.md` map |
+| `m03_deferred_tools` | `DeferredToolsPlugin` | `Substrate` | `tool_search` mask reveal & `code_mode_batch` |
+| `m04_state_blackboard` | `StateBlackboardPlugin` | `Substrate` | Core/Working/Archive projection, `JsonlGit` / `SqliteWal`, intent locks |
+| `m05_context_hygiene` | `ContextHygienePlugin` | `Capability` | L1 output spill, L2 policy-pinned compaction, L3 `/tree` reset |
+| `m06_sandbox_isolation` | `SandboxIsolationPlugin` | `Substrate` | Fail-closed sandbox lifecycle & serial merge queue |
+| `m07_deterministic_verifier` | `DeterministicVerifierPlugin` | `Substrate` | PostToolUse & bounded `on_stop` command verification |
+| `m08_clean_critic` | `CleanCriticPlugin` | `Capability` | Clean-context rubric grader, author anonymizer, `CitationVerifier` |
+| `m09_model_router` | `ModelRouterPlugin` | `Substrate` | Stage routing, Reasoning Sandwich, exponential cooldown pool |
+| `m10_safety_guard` | `SafetyGuardPlugin` | `Substrate` | Fail-closed CIDR/domain/path scope, redaction, budget breaker, HITL |
+| `m11_multi_agent_orchestrator` | `MultiAgentOrchestratorPlugin` | `Capability` | Single / OrchestratorWorker / BlackboardSwarm / `<=2` GroupDebate |
+| `m12_temporary_scaffolds` | `TemporaryScaffoldsPlugin` | `Scaffold` | LoopDetection, Reflector, PreCompletionChecklist (90d expiry) |
+
+---
+
+## 7. 4-Layer Profiles, 4-D Recommender & Deletion Test
+
+- **4-Layer Merge**: `Core Defaults -> Model (profiles/models/*.toml) -> Scenario (profiles/scenarios/*.toml) -> CLI Overlay / --set / --unset`. Supports `"$unset"` at every table depth and strict `#[serde(deny_unknown_fields)]` validation.
+- **4-D Recommender (`recommend`)**: Scores `verifiability`, `breadth_parallelism`, `write_coupling`, and `side_effect_risk` via deterministic rules or low-cost classifier LLM mode.
+- **Ablation (`eval`)**: Runs isolated per-repeat trials in fresh temp workspaces, computes `Pass@1`, `pass^k`, `total_tokens`, and `latency_ms`, and under `--disable-scaffolds` / `--compare-deletion` compares baseline vs scaffold-free runs.

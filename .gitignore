@@ -1,0 +1,24 @@
+# Build outputs
+/target/
+
+# Runtime harness state & worktrees
+.qioqio/
+.qioqio-worktrees/
+
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+
+# Archives & logs
+*.tar.gz
+*.log
+wget-log*
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Local agent scratch & OS junk
+.agents/
+.DS_Store
