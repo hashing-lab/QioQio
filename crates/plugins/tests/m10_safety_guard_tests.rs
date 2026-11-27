@@ -1,0 +1,391 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
+
+use async_trait::async_trait;
+use qioqio_core::{
+    AgentId, AgentStartContext, AgentTask, BudgetLimits, CoreError, CoreResult,
+    DefaultSessionState, EventLog, EventPayload, ExecutionContext, ExecutorKind, FinishReason,
+    HarnessEngine, HarnessPlugin, InMemoryBlackboardStore, InMemoryEventLog, LlmProvider,
+    LlmRequest, LlmResponse, PluginContext, PluginManager, SessionId, TaskId, TokenUsage, Tool,
+    ToolCallId, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput, ToolRegistry,
+};
+use qioqio_plugins::m03_deferred_tools::{DeferredToolsConfig, DeferredToolsPlugin};
+use qioqio_plugins::m10_safety_guard::{
+    ApprovalRequest, ApprovalResponse, AskUserRequest, AskUserResponse, HitlApprover,
+    SafetyGuardConfig, SafetyGuardPlugin,
+};
+use qioqio_tools::{ApplyPatchTool, CodeModeConfig, CodeModeTool, ReadTool, WriteTool};
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::sync::Mutex;
+
+struct ScriptedLlm {
+    turns: Mutex<Vec<LlmResponse>>,
+}
+
+impl ScriptedLlm {
+    fn new(mut responses: Vec<LlmResponse>) -> Self {
+        responses.reverse();
+        Self {
+            turns: Mutex::new(responses),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for ScriptedLlm {
+    fn provider_id(&self) -> &str {
+        "scripted-m10"
+    }
+
+    async fn complete(&self, req: LlmRequest) -> CoreResult<LlmResponse> {
+        let mut g = self.turns.lock().await;
+        Ok(g.pop().unwrap_or(LlmResponse {
+            model: req.model,
+            content: "done".to_owned(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            usage: TokenUsage::default(),
+            finish_reason: FinishReason::Stop,
+            opaque_state: None,
+        }))
+    }
+}
+
+struct RecordingHitl {
+    approve: bool,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl HitlApprover for RecordingHitl {
+    async fn request_approval(&self, _req: ApprovalRequest) -> CoreResult<ApprovalResponse> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(ApprovalResponse {
+            approved: self.approve,
+            note: Some(if self.approve { "approved" } else { "denied" }.to_owned()),
+        })
+    }
+
+    async fn ask_user(&self, _req: AskUserRequest) -> CoreResult<AskUserResponse> {
+        Ok(AskUserResponse {
+            answered: true,
+            answer: "ok".to_owned(),
+        })
+    }
+}
+
+fn make_exec_ctx(ws: &std::path::Path) -> (Arc<InMemoryEventLog>, ExecutionContext) {
+    let event_log = Arc::new(InMemoryEventLog::new());
+    let session_id = SessionId::from_string("sess-m10");
+    let agent_id = AgentId::from_string("worker");
+    let session = Arc::new(DefaultSessionState::new(
+        session_id.clone(),
+        event_log.clone(),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let ctx = ExecutionContext {
+        session_id,
+        agent_id,
+        workspace_root: ws.to_path_buf(),
+        work_dir: ws.to_path_buf(),
+        session,
+        event_log: event_log.clone(),
+        blackboard: Arc::new(InMemoryBlackboardStore::new()),
+        sandbox: None,
+        sandbox_handle: None,
+        plugin_manager: None,
+        tool_registry: None,
+        blackboard_path: None,
+        env: BTreeMap::new(),
+        cancel_rx: None,
+    };
+    (event_log, ctx)
+}
+
+fn make_task(prompt: &str) -> AgentTask {
+    AgentTask {
+        task_id: TaskId::new(),
+        prompt: prompt.to_owned(),
+        role: "worker".to_owned(),
+        static_system_prefix: "FROZEN".to_owned(),
+        model: "mock".to_owned(),
+        budget: BudgetLimits::default(),
+        metadata: BTreeMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn m10_structured_path_guard_hitl_and_redaction_work() {
+    let parent = TempDir::new().unwrap();
+    let ws = parent.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("src.txt"), "hello world\n").unwrap();
+    std::fs::write(ws.join(".env"), "API_KEY=SUPER_SECRET_TOKEN_XYZ\n").unwrap();
+    std::fs::write(parent.path().join("outside.txt"), "OUTSIDE\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(parent.path().join("outside.txt"), ws.join("sym_out.txt")).unwrap();
+
+    let cfg = SafetyGuardConfig {
+        writable_paths: Some(Vec::new()),
+        require_hitl_for_high_risk: true,
+        denied_command_patterns: vec![r"\bforbidden_cmd\b".to_owned()],
+        ..Default::default()
+    };
+
+    let hitl_calls = Arc::new(AtomicUsize::new(0));
+    let hitl = Arc::new(RecordingHitl {
+        approve: false,
+        calls: Arc::clone(&hitl_calls),
+    });
+    let m10 = SafetyGuardPlugin::new(cfg, Some(hitl));
+
+    let (log, ctx) = make_exec_ctx(&ws);
+    let mut reg = ToolRegistry::new();
+    reg.register_builtin(Arc::new(ReadTool::new())).unwrap();
+    reg.register_builtin(Arc::new(WriteTool::new())).unwrap();
+    reg.register_builtin(Arc::new(ApplyPatchTool::new())).unwrap();
+
+    let pctx = PluginContext {
+        session_id: ctx.session_id.clone(),
+        agent_id: ctx.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: ws.clone(),
+        work_dir: ws.clone(),
+        session: ctx.session.clone(),
+        event_log: ctx.event_log.clone(),
+        blackboard: ctx.blackboard.clone(),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let tctx = ToolContext::new(ctx.session_id.clone(), ctx.agent_id.clone(), ws.clone());
+    let mut start = AgentStartContext {
+        static_system_prefix: "FROZEN".to_owned(),
+        work_dir: ws.clone(),
+        sandbox_handle: None,
+        env: BTreeMap::new(),
+        metadata: BTreeMap::new(),
+    };
+    m10.before_agent(&pctx, &mut start).await.unwrap();
+
+    let wrap_with = |tool: Option<Arc<dyn Tool>>, call: ToolCallSpec| {
+        let tc = tctx.clone();
+        let next = ToolCallNext::new(move |c| {
+            let tool = tool.clone();
+            let tc = tc.clone();
+            Box::pin(async move {
+                match tool {
+                    Some(t) => t.execute(c.arguments, &tc).await,
+                    None => Ok(ToolOutput::ok("ran")),
+                }
+            })
+        });
+        m10.wrap_tool_call(&pctx, &tctx, call, next)
+    };
+
+    // Sensitive .env blocked
+    assert!(matches!(
+        wrap_with(reg.get("read"), ToolCallSpec::new(ToolCallId::new(), "read", json!({"path": ".env"}))).await,
+        Err(CoreError::SafetyViolation(_))
+    ));
+    // Relative escape & symlink escape blocked
+    assert!(matches!(
+        wrap_with(reg.get("write"), ToolCallSpec::new(ToolCallId::new(), "write", json!({"path": "../escape.txt", "content": "x"}))).await,
+        Err(CoreError::SafetyViolation(_))
+    ));
+    #[cfg(unix)]
+    assert!(matches!(
+        wrap_with(reg.get("read"), ToolCallSpec::new(ToolCallId::new(), "read", json!({"path": "sym_out.txt"}))).await,
+        Err(CoreError::SafetyViolation(_))
+    ));
+    // Read-only writable_paths = Some([]) blocks in-workspace writes and apply_patch
+    assert!(matches!(
+        wrap_with(reg.get("write"), ToolCallSpec::new(ToolCallId::new(), "write", json!({"path": "ok.txt", "content": "x"}))).await,
+        Err(CoreError::SafetyViolation(_))
+    ));
+    assert!(matches!(
+        wrap_with(
+            reg.get("apply_patch"),
+            ToolCallSpec::new(ToolCallId::new(), "apply_patch", json!({"patch": "--- a/src.txt\n+++ b/src.txt\n@@ -1 +1 @@\n-hello\n+bye\n"}))
+        ).await,
+        Err(CoreError::SafetyViolation(_))
+    ));
+    // Valid read allowed
+    let ok = wrap_with(reg.get("read"), ToolCallSpec::new(ToolCallId::new(), "read", json!({"path": "src.txt"})))
+        .await
+        .unwrap();
+    assert!(ok.content.contains("hello world"));
+
+    // Denied command blocked
+    assert!(matches!(
+        wrap_with(None, ToolCallSpec::new(ToolCallId::new(), "bash_pty", json!({"command": "forbidden_cmd --x"}))).await,
+        Err(CoreError::SafetyViolation(_))
+    ));
+    // High-risk rm -rf triggers HITL denial when require_hitl_for_high_risk = true
+    assert!(matches!(
+        wrap_with(None, ToolCallSpec::new(ToolCallId::new(), "bash_pty", json!({"command": "rm -rf build"}))).await,
+        Err(CoreError::HookBlocked { .. })
+    ));
+    assert_eq!(hitl_calls.load(Ordering::SeqCst), 1);
+
+    // after_model redacts .env secret literals
+    let mut resp = LlmResponse {
+        model: "m".to_owned(),
+        content: "leaked SUPER_SECRET_TOKEN_XYZ here".to_owned(),
+        reasoning_content: Some("thought SUPER_SECRET_TOKEN_XYZ".to_owned()),
+        tool_calls: Vec::new(),
+        usage: TokenUsage::default(),
+        finish_reason: FinishReason::Stop,
+        opaque_state: None,
+    };
+    m10.after_model(&pctx, &mut resp).await.unwrap();
+    assert!(!resp.content.contains("SUPER_SECRET_TOKEN_XYZ"));
+    assert!(resp.content.contains("[REDACTED]"));
+    assert!(!resp.reasoning_content.unwrap().contains("SUPER_SECRET_TOKEN_XYZ"));
+
+    // require_hitl_for_high_risk = false skips HITL
+    let hitl_calls_2 = Arc::new(AtomicUsize::new(0));
+    let m10_2 = SafetyGuardPlugin::new(
+        SafetyGuardConfig {
+            require_hitl_for_high_risk: false,
+            ..Default::default()
+        },
+        Some(Arc::new(RecordingHitl {
+            approve: false,
+            calls: Arc::clone(&hitl_calls_2),
+        })),
+    );
+    let next2 = ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("ran")) }));
+    m10_2
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(ToolCallId::new(), "bash_pty", json!({"command": "rm -rf tmp"})),
+            next2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hitl_calls_2.load(Ordering::SeqCst), 0);
+    assert!(!log.all_events().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn m10_blocks_code_mode_and_code_mode_batch_substeps_under_both_mount_orders() {
+    for mount_m03_first in [true, false] {
+        let parent = TempDir::new().unwrap();
+        let ws = parent.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join(".env"), "TOP_SECRET_CM=CM_SECRET_VALUE_987\n").unwrap();
+        let outside_escape = parent.path().join("escape.txt");
+
+        let shared_reg = Arc::new(StdRwLock::new(ToolRegistry::new()));
+        let mut reg = ToolRegistry::new();
+        reg.register_builtin(Arc::new(ReadTool::new())).unwrap();
+        reg.register_builtin(Arc::new(WriteTool::new())).unwrap();
+        reg.register_builtin(Arc::new(CodeModeTool::with_config(
+            Arc::clone(&shared_reg),
+            CodeModeConfig::default(),
+        )))
+        .unwrap();
+
+        let pm = Arc::new(PluginManager::new(2));
+        let m03 = Arc::new(DeferredToolsPlugin::new(DeferredToolsConfig::default()));
+        let m10 = Arc::new(SafetyGuardPlugin::new(
+            SafetyGuardConfig {
+                writable_paths: Some(vec![PathBuf::from(".")]),
+                require_hitl_for_high_risk: false,
+                ..Default::default()
+            },
+            None,
+        ));
+        if mount_m03_first {
+            pm.mount(m03, &mut reg).unwrap();
+            pm.mount(m10, &mut reg).unwrap();
+        } else {
+            pm.mount(m10, &mut reg).unwrap();
+            pm.mount(m03, &mut reg).unwrap();
+        }
+        *shared_reg.write().unwrap() = reg.clone();
+
+        let cases = [
+            (
+                "cm_env",
+                "code_mode",
+                json!({"steps": [{"tool": "read", "args": {"path": ".env"}}]}),
+            ),
+            (
+                "cm_esc",
+                "code_mode",
+                json!({"steps": [{"tool": "write", "args": {"path": "../escape.txt", "content": "pwn"}}]}),
+            ),
+            (
+                "batch_env",
+                "code_mode_batch",
+                json!({"steps": [{"tool": "read", "args": {"path": ".env"}}]}),
+            ),
+            (
+                "batch_esc",
+                "code_mode_batch",
+                json!({"steps": [{"tool": "write", "args": {"path": "../escape.txt", "content": "pwn"}}]}),
+            ),
+        ];
+
+        for (cid, tname, targs) in cases {
+            let (log, ctx) = make_exec_ctx(&ws);
+            let llm = Arc::new(ScriptedLlm::new(vec![
+                LlmResponse {
+                    model: "m".to_owned(),
+                    content: "try bypass".to_owned(),
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCallSpec::new(
+                        ToolCallId::from_string(cid),
+                        tname,
+                        targs,
+                    )],
+                    usage: TokenUsage::default(),
+                    finish_reason: FinishReason::ToolCalls,
+                    opaque_state: None,
+                },
+                LlmResponse {
+                    model: "m".to_owned(),
+                    content: "finished".to_owned(),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    finish_reason: FinishReason::Stop,
+                    opaque_state: None,
+                },
+            ]));
+
+            let engine = HarnessEngine::with_default_dispatcher(
+                llm,
+                Arc::clone(&pm),
+                Arc::new(StdRwLock::new(reg.clone())),
+            );
+            let res = engine.run(make_task("bypass check"), &ctx).await;
+            assert!(
+                !outside_escape.exists(),
+                "{cid}: escape.txt must never be written (mount_m03_first={mount_m03_first})"
+            );
+            let events = log.all_events().await.unwrap();
+            let blob = serde_json::to_string(&events).unwrap();
+            assert!(!blob.contains("CM_SECRET_VALUE_987"));
+            let has_m10_block = events.iter().any(|e| {
+                matches!(
+                    &e.payload,
+                    EventPayload::HookDecision { plugin_id, decision, .. }
+                        if plugin_id == "m10_safety_guard"
+                            && (decision == "safety_violation" || decision == "block")
+                )
+            });
+            assert!(
+                matches!(res, Err(CoreError::SafetyViolation(_))) || has_m10_block,
+                "{cid} must be blocked by M10 (mount_m03_first={mount_m03_first}), got res={res:?}"
+            );
+        }
+    }
+}

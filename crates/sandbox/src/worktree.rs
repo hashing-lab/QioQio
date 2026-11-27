@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::process::Command;
 use tokio::sync::Mutex as AsyncMutex;
@@ -17,13 +16,20 @@ use qioqio_core::{
 use crate::local::{
     META_ENV_ALLOWLIST_KEY, allowlist_from_metadata, build_sanitized_env,
     canonicalize_with_nonexistent_tail, normalize_lexical, resolve_confined_path,
-    run_command_with_limits,
+};
+use crate::net_proxy::ScopedNetProxy;
+use crate::os_sandbox::{
+    LocalSandboxConfig, OsNetworkMode, SandboxPolicyInputs, ScopedSandboxTempDir,
+    ensure_os_sandbox_supported, maybe_start_scoped_proxy, run_sandboxed_exec,
 };
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 struct ProvisionedWorktreeState {
     env: BTreeMap<String, String>,
     env_allowlist: Vec<String>,
+    read_only_rootfs: bool,
+    tmp_dir: Arc<ScopedSandboxTempDir>,
+    proxy: Option<Arc<ScopedNetProxy>>,
 }
 
 /// Git-worktree-backed sandbox provider with a serialized FIFO rebase/merge queue.
@@ -34,6 +40,7 @@ pub struct GitWorktreeProvider {
     baseline_allowlist: Vec<String>,
     default_timeout_ms: Option<u64>,
     default_max_output_bytes: Option<usize>,
+    sandbox_config: LocalSandboxConfig,
     merge_locks: Arc<std::sync::Mutex<BTreeMap<PathBuf, Arc<AsyncMutex<()>>>>>,
     provisioned: Arc<RwLock<BTreeMap<String, ProvisionedWorktreeState>>>,
 }
@@ -52,6 +59,7 @@ impl GitWorktreeProvider {
             baseline_allowlist: vec!["PATH".to_owned()],
             default_timeout_ms: None,
             default_max_output_bytes: None,
+            sandbox_config: LocalSandboxConfig::default(),
             merge_locks: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             provisioned: Arc::new(RwLock::new(BTreeMap::new())),
         }
@@ -69,6 +77,21 @@ impl GitWorktreeProvider {
 
     pub fn with_baseline_allowlist(mut self, allowlist: Vec<String>) -> Self {
         self.baseline_allowlist = allowlist;
+        self
+    }
+
+    pub fn with_sandbox_config(mut self, cfg: LocalSandboxConfig) -> Self {
+        self.sandbox_config = cfg;
+        self
+    }
+
+    pub fn with_fail_closed(mut self, fail_closed: bool) -> Self {
+        self.sandbox_config.fail_closed = fail_closed;
+        self
+    }
+
+    pub fn with_network_mode(mut self, network_mode: OsNetworkMode) -> Self {
+        self.sandbox_config.network_mode = network_mode;
         self
     }
 
@@ -353,6 +376,7 @@ impl SandboxProvider for GitWorktreeProvider {
                 spec.kind
             )));
         }
+        ensure_os_sandbox_supported(&self.sandbox_config)?;
         if !spec.workspace_root.exists() {
             return Err(CoreError::NotFound(format!(
                 "workspace_root '{}' does not exist",
@@ -428,9 +452,16 @@ impl SandboxProvider for GitWorktreeProvider {
         .await?;
 
         let work_dir = std::fs::canonicalize(&work_dir_raw)?;
+        let tmp_dir = Arc::new(ScopedSandboxTempDir::create()?);
+        let proxy = maybe_start_scoped_proxy(spec.network_allowed, &self.sandbox_config)
+            .await?
+            .map(Arc::new);
         let state = ProvisionedWorktreeState {
             env: spec.env.clone(),
             env_allowlist: spec.env_allowlist.clone(),
+            read_only_rootfs: spec.read_only_rootfs,
+            tmp_dir,
+            proxy,
         };
         {
             let mut guard = self.provisioned.write().map_err(|_| {
@@ -499,14 +530,31 @@ impl SandboxProvider for GitWorktreeProvider {
             &effective_denied,
         )?;
 
-        let (spec_env, spec_allowlist) = {
+        let (spec_env, spec_allowlist, read_only_rootfs, tmp_dir, proxy) = {
             let guard = self.provisioned.read().map_err(|_| {
                 CoreError::InvalidState("GitWorktreeProvider state lock poisoned".to_owned())
             })?;
             if let Some(state) = guard.get(&handle.id) {
-                (state.env.clone(), state.env_allowlist.clone())
+                (
+                    state.env.clone(),
+                    state.env_allowlist.clone(),
+                    state.read_only_rootfs,
+                    Some(Arc::clone(&state.tmp_dir)),
+                    state.proxy.clone(),
+                )
             } else {
-                (BTreeMap::new(), allowlist_from_metadata(&handle.metadata))
+                let ro = handle
+                    .metadata
+                    .get("qioqio.read_only_rootfs")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                (
+                    BTreeMap::new(),
+                    allowlist_from_metadata(&handle.metadata),
+                    ro,
+                    None,
+                    None,
+                )
             }
         };
 
@@ -518,8 +566,25 @@ impl SandboxProvider for GitWorktreeProvider {
         )?;
         let timeout_ms = req.timeout_ms.or(self.default_timeout_ms);
         let max_output_bytes = req.max_output_bytes.or(self.default_max_output_bytes);
+        let git_dir = handle.workspace_root.join(".git");
+        let extra_reads = if git_dir.exists() {
+            vec![git_dir]
+        } else {
+            Vec::new()
+        };
+        let inputs = SandboxPolicyInputs {
+            workspace_root: &handle.work_dir,
+            work_dir: &handle.work_dir,
+            writable_paths: &handle.writable_paths,
+            denied_paths: &effective_denied,
+            extra_read_paths: &extra_reads,
+            network_allowed: handle.network_allowed,
+            read_only_rootfs,
+            tmp_dir: tmp_dir.as_deref().map(ScopedSandboxTempDir::path),
+            cfg: &self.sandbox_config,
+        };
 
-        run_command_with_limits(
+        run_sandboxed_exec(
             &req.program,
             &req.args,
             &cwd,
@@ -527,6 +592,8 @@ impl SandboxProvider for GitWorktreeProvider {
             req.stdin.as_deref(),
             timeout_ms,
             max_output_bytes,
+            &inputs,
+            proxy.as_deref(),
         )
         .await
     }

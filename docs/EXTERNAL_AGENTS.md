@@ -134,9 +134,16 @@ cli_args = ["--non-interactive", "--prompt", "{prompt}"]
 | 策略枚举 | 权限行为 |
 |---|---|
 | `approve_safe_only`（默认） | 放行只读文件/搜索操作与 `bb_read`/`bb_list`；拒绝文件写入、命令执行及 `bb_write`/`bb_claim`/`bb_release` |
-| `approve_blackboard_and_workspace` | 放行 `writable_paths` 范围内的工作区读写（工作区根被覆盖时允许工作区命令）及合法 `bb_*` 黑板工具；仍强制执行 `M10` 敏感路径、`denied_commands`、`docker.sock`、env-dump 与网络 Scope 硬拦截 |
-| `delegate_hitl` | 自动放行安全读与 `bb_read`/`bb_list`，先执行 `M10` 硬拦截与写边界校验，再将写文件/命令/`bb_*` 写入/未知请求桥接至 `StdinHitlApprover`（无交互 `stdin` EOF 时 Fail-Closed 拒绝） |
+| `approve_safe_and_blackboard` | 专用于 `code-audit` 等只读协作审计：放行只读文件/搜索与全部合法 `bb_*` 黑板工具（`bb_read`/`bb_list`/`bb_write`/`bb_claim_intent`/`bb_release_intent`）；拒绝工作区文件写入与命令执行，且允许在 `writable_paths = []` 的非 Docker 审计场景合法运行 |
+| `approve_blackboard_and_workspace` | 放行 `writable_paths` 范围内的工作区读写（工作区根被覆盖时允许工作区命令）及合法 `bb_*` 黑板工具；仍强制执行工作区边界、敏感路径、`denied_commands` 与 `docker.sock` 硬拦截 |
+| `delegate_hitl` | 自动放行安全读与 `bb_read`/`bb_list`，先执行硬拦截与写边界校验，再将写文件/命令/`bb_*` 写入/未知请求桥接至 `StdinHitlApprover`（无交互 `stdin` EOF 时 Fail-Closed 拒绝） |
 | `deny_all` | 拒绝全部外部 ACP 权限请求 |
+
+### 2.4 ACP `--progress` 实时步骤与 Token 统计
+
+`AcpAgentAdapter`（`crates/adapters/src/acp.rs`）与 `ProgressReporter`（`crates/cli/src/progress.rs`）在收到外部 ACP 事件流时：
+- **子步递增与真实工具名/耗时**：在 `SessionUpdate::ToolCall` 登记调用名称与起始时间 `Instant`，在终态 `ToolCallUpdate` 时计算真实 `duration_ms` 并填入 `EventPayload::ToolResult`，避免出现 `step=0/... tool=acp_tool (0ms)`；
+- **结构化 Token 汇总**：解析 `UsageUpdate`（含 `_meta` 中的 `input_tokens`/`output_tokens`/`cached_tokens`）与回合结束的 `PromptResponse.usage`（`unstable_end_turn_token_usage`），实时更新 `--progress` 行与最终 `AgentRunOutcome.usage`。
 
 若为角色配置了非空 `roles.<name>.role_prompt`，外部执行器在 `make_agent_task` 中会将其作为 `[Role Instructions (<role>)]\n...` 前置到 `task.prompt`（而 Native 模式由 `RuntimePolicyPlugin::before_model` 注入消息列表，不改变 `static_system_prefix` 缓存前缀）。
 
@@ -174,8 +181,8 @@ cli_args = ["--non-interactive", "--prompt", "{prompt}"]
 |---|---|---|
 | `failed to spawn ACP agent` / `No such file or directory` | `acp_command`（如 `pi-acp`、`npx`、`gemini-cli`、`opencode`）不在当前 `PATH` | `which <cmd>` 检查路径；必要时在 Overlay 中填写绝对路径 `acp_command = "/usr/local/bin/pi-acp"` |
 | 外部 Agent 提示未认证 / 缺少 API Key | 宿主机环境变量未导出，或仅登录态存放在 `HOME` 目录但被沙箱隔离 | 确认已在当前 Shell `export` 对应 `*_API_KEY` 并配置 `[roles.<r>.env]` 透传；如依赖本地登录缓存，确认 `HOME` 在 `env_allowlist` 中且未被 `denied_paths` 阻断 |
-| 外部 Agent 请求写文件/执行命令时被权限拒绝 | `acp_permission_policy` 缺省为 `approve_safe_only`（只放行只读操作与 `bb_read`/`bb_list`，拒绝写文件、命令执行及 `bb_write`/`bb_claim`/`bb_release`）；`deny_all` 拒绝全部请求；`delegate_hitl` 在无交互 `stdin` EOF 时 Fail-Closed 拒绝 | 在 `[roles.<name>]` 或 `[acp_templates.<name>]` 中按需设置 `acp_permission_policy = "approve_blackboard_and_workspace"`（或 `"delegate_hitl"` 配合交互确认），并确保写路径位于 `sandbox.writable_paths` 且未触及 `M10` 硬禁令 |
-| `fail-closed: cannot confine external executor ... inside Docker sandbox` | `validate_external_sandbox_policy` 始终禁止外部 `acp` / `generic_cli` 进程套入 `sandbox.kind = "docker"`；`local` / `git_worktree` 下一般要求 `writable_paths` 覆盖工作区根目录，**仅只读外部 ACP 审计模式例外**（`executor = "acp"`、`writable_paths = []` 且显式配置 `acp_permission_policy` 为 `"approve_safe_only"` 或 `"deny_all"`） | 写工作区外部角色需配套 `[sandbox]\nkind = "local"` 或 `"git_worktree"` 并保留 `writable_paths = ["."]`；只读外部 ACP 审计角色可将 `writable_paths = []` 与 `acp_permission_policy = "approve_safe_only"`（或 `"deny_all"`）配对使用；`generic_cli` 不适用只读豁免 |
+| 外部 Agent 请求写文件/执行命令时被权限拒绝 | `acp_permission_policy` 缺省为 `approve_safe_only`（只放行只读操作与 `bb_read`/`bb_list`）；`approve_safe_and_blackboard` 允许只读操作+全部 `bb_*`；`deny_all` 拒绝全部请求；`delegate_hitl` 在无交互 `stdin` EOF 时 Fail-Closed 拒绝 | 在 `[roles.<name>]` 或 `[acp_templates.<name>]` 中按需设置 `acp_permission_policy`（只读审计可设为 `"approve_safe_and_blackboard"`，读写开发设为 `"approve_blackboard_and_workspace"` 或 `"delegate_hitl"`），并确保写路径位于 `sandbox.writable_paths` |
+| `fail-closed: cannot confine external executor ... inside Docker sandbox` | `validate_external_sandbox_policy` 始终禁止外部 `acp` / `generic_cli` 进程套入 `sandbox.kind = "docker"`；`local` / `git_worktree` 下一般要求 `writable_paths` 覆盖工作区根目录，**仅只读外部 ACP 审计模式例外**（`executor = "acp"`、`writable_paths = []` 且显式配置 `acp_permission_policy` 为 `"approve_safe_only"`、`"approve_safe_and_blackboard"` 或 `"deny_all"`） | 写工作区外部角色需配套 `[sandbox]\nkind = "local"` 或 `"git_worktree"` 并保留 `writable_paths = ["."]`；只读外部 ACP 审计角色可将 `writable_paths = []` 与上述只读策略配对使用；`generic_cli` 不适用只读豁免 |
 | 验证 `bb-mcp` 本身是否能正常响应 MCP 协议 | 需排查 `bb-mcp` stdio 帧格式或黑板文件权限 | 按下节命令直接单测 `bb-mcp` stdio 握手（支持 `--default-lease-secs <N>` 或 `QIOQIO_DEFAULT_LEASE_SECS`） |
 
 ### 独立检查 `bb-mcp` stdio 通信

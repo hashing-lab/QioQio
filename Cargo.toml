@@ -48,12 +48,12 @@ futures = "0.3"
 
 # LLM / ACP / MCP Adapters
 genai = "0.7.5"
-agent-client-protocol = { version = "5.6.1", features = ["process", "stdio"] }
+agent-client-protocol = { version = "5.6.1", features = ["process", "stdio", "unstable_end_turn_token_usage"] }
 rmcp = { version = "3.12.0", features = ["server", "client", "transport-io", "transport-child-process", "macros", "schemars"] }
 schemars = "1.2"
 
 # Tools / Sandbox / Storage / Security / Config / CLI
-portable-pty = "0.9"
+rightkit-sandbox = "0.6"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 yaml_serde = "0.10"
 toml = "1.2"

@@ -1,96 +1,74 @@
 # 安全护栏、HITL 与沙箱运维手册（SECURITY_AND_SANDBOX）
 
-本文档严格对应 `crates/plugins/src/m10_safety_guard.rs`、`crates/plugins/src/m06_sandbox_isolation.rs`、`crates/sandbox/src/{local,worktree,docker}.rs` 与 `crates/cli/src/{policy,wiring}.rs`。
+本文档严格对应 `crates/sandbox/src/{os_sandbox,net_proxy,local,worktree,docker}.rs`、`crates/plugins/src/m10_safety_guard/{mod,path_guard,hitl,redaction}.rs`、`crates/plugins/src/m06_sandbox_isolation.rs`、`crates/tools/src/codemode.rs` 与 `crates/cli/src/{policy,wiring}.rs`。
 
 ---
 
-## 一、`M10` 与 `RuntimePolicyPlugin` Fail-Closed 防护机制
+## 一、路线 B1：跨三端 OS 原生沙箱与宿主网络代理
 
-### 1.1 代码级 Scope 防火墙
+`qioqio-harness` 将本地文件系统与网络出站隔离统一下沉至操作系统内核层与宿主本地白名单代理，彻底替代过去在 M10 中静态猜测 Shell 字符串的反模式：
 
-- **网络 Scope 白名单（`safety.allowed_cidrs` / `safety.allowed_domains`）与 `bash_pty` 命令/域名区分边界**：
-  - 当 `safety.fail_closed = true` 时，配置校验禁止 `network_mode = "unrestricted"`；若启用 `sandbox.network_allowed = true` 或 `safety.network_mode = "scoped_whitelist"`，必须配置至少一条合法 CIDR（`ipnet::IpNet`）或域名模式。
-  - `M10` 在 `wrap_tool_call` 中对命令行及工具参数提取目标 IP/域名/URL，未命中白名单即返回 `CoreError::SafetyViolation`（Fail-Closed）。
-  - **本地研发命令与扩展名豁免边界**：`is_vetted_local_bin` 放行本地研发常用命令（`cargo`/`rustc`/`rustfmt`/`clippy`/`git`/`pytest`/只读文件与文本工具）；`python3` 仅放行严格词法检查的 `python3 -c "<safe_inline>"` 与受控测试运行器 `python3 -m unittest ...` / `python3 -m pytest ...`（继续 Fail-Closed 拦截 `-m http.server`、任意脚本执行 `python3 script.py`、参数展开以及测试参数中携带显式 URL/IP）；`is_non_domain_file_extension` 豁免常见源码/配置/产物后缀（如 `.rs`、`.py`、`.toml`、`.js`/`.ts`、`.go`/`.mod`、`.json`/`.yaml`、`.graphql`、`.tf`、`.log` 等），使其在普通命令中不被误判为外网域名，但对显式 URL（`curl https://example.com`）、`curl evil.rs`、`domain:port`、敏感文件、高危命令与 `docker.sock` 仍保持 100% 硬拦截。
-- **路径白名单与写边界（`safety.allowed_paths` / `sandbox.writable_paths`）**：
-  - `RuntimePolicyPlugin` 与 `M06` 对 `write`、`hashline_edit`、`apply_patch` 做路径规范化与符号链接逐段解析，阻止 `..` 或软链接逃逸出工作区或 `writable_paths`。
-  - 当 `writable_paths` 为空，或设置了子路径（未覆盖整个工作区根 `.`）时，**直接禁止 `bash_pty`**（因为 Shell 命令可绕过单文件路径检查写入任意位置）。
-  - 外部执行器（`acp` / `generic_cli`）额外受 `validate_external_sandbox_policy` 约束：`sandbox.kind = "docker"` 始终 Fail-Closed 拦截；`local` / `git_worktree` 要求 `writable_paths` 覆盖工作区根目录，**唯一例外**是只读外部 ACP 审计模式（`executor = "acp"`、`sandbox.writable_paths = []` 且显式配置 `acp_permission_policy` 为 `"approve_safe_only"` 或 `"deny_all"`，此时 `build_external_sandbox_spec` 强制开启 `read_only_rootfs = true`）。其余 `generic_cli`、部分子路径或未显式声明只读策略的外部执行仍 Fail-Closed 拦截并记录 `HookDecision::Block`。此外，`AcpPolicyGuard` 在 `approve_blackboard_and_workspace` 与 `delegate_hitl` 下对外部 ACP 权限请求执行同等 `M10` 硬拦截。
+### 1.1 跨平台 OS 原生沙箱（`rightkit-sandbox 0.6.6`，MIT OR Apache-2.0）
 
-### 1.2 敏感文件禁读与密钥脱敏
+`LocalProcessProvider`、`GitWorktreeProvider`、`bash_pty`（`crates/tools/src/bash_pty.rs`）、`M07` 验证命令（`crates/plugins/src/m07_deterministic_verifier.rs`）与 `GenericCliAdapter` 均统一经 `crates/sandbox/src/os_sandbox.rs` 进入 OS 原生受限沙箱：
 
-- **内置敏感文件模式**：`M10` 默认加载 `default_sensitive_file_globs()`（含 `**/.env`、`**/.env.*`、`**/*.pem`、`**/*.key`、`**/*.p12`、`**/*.pfx`、`**/id_rsa*`、`**/id_ed25519*`、`**/id_ecdsa*`、`**/.ssh/**`、`**/.aws/credentials`、`**/.netrc`、`**/.npmrc`、`**/.pypirc`、`**/credentials.json`、`**/secrets.*`、`/etc/shadow`、`/etc/sudoers`），并与 `safety.denied_paths`、`sandbox.denied_paths` 合并拦截。
-- **`.env` 密钥提取与全链路脱敏**：
-  - 启动 `run` 时，`collect_workspace_env_secrets` 读取工作区根目录下 `.env` / `.env.*`（跳过 `.env.example`、`.env.template`）中长度 `>= 8` 的变量值（排除 `true`/`false`/`localhost`/`127.0.0.1`/`development`/`production`）。
-  - 配合内置正则（匹配 `sk-...`、`sk-ant-...`、`ghp_...`、`AKIA...`、`AIza...`、`BEGIN ... PRIVATE KEY`、`Authorization: Bearer ...` 等），在以下 3 处自动脱敏：
-    1. `M10` 工具输出与子进程环境清洗（`SafetyGuardPlugin::redact_string` 替换为 `[REDACTED_SECRET]`）；
-    2. `RuntimePolicyPlugin::after_model` 中的 `LlmResponse.content`、`reasoning_content` 与 `tool_calls` 参数（`SecretRedactor` 替换为 `[REDACTED]`）；
-    3. `EventEnrichingSession::append_event` 写入 `events.jsonl` 前的所有模型/工具/钩子/压缩事件（`SecretRedactor` 替换为 `[REDACTED]`）。
+- **macOS（Seatbelt）**：
+  - 仅授予工作区根目录（按 `writable_paths` 区分读写或只读）、安全探测到的工具链/解释器目录（`pin_read_roots`）及每次运行独占临时目录（`ScopedSandboxTempDir`，`0700`）；**默认不授予整个 `$HOME` 读权限**，从内核层物理阻断读取 `~/.ssh`、`~/.aws` 等宿主机目录。
+  - 仅在 `rightkit_sandbox::deny_read_enforced() == true`（macOS）时下发 `SandboxPolicy::deny_read` / `deny_read_glob`，阻断工作区内 `.env`、`*.key` 等敏感模式。
+- **Linux（Landlock + `SeccompMode::NetworkOnly` + 可选 `bwrap` 覆盖）**：
+  - 使用 Landlock 对读写目录施加窄根限制，并采用 `SeccompMode::NetworkOnly`（仅允许 `AF_UNIX`，拦截公网 Socket 与 `io_uring_*` 绕过，同时兼容 `bash`/解释器工作）。
+  - 若宿主机存在可用 `bwrap`（`bubblewrap`）且工作区内存在匹配 `denied_paths` 的单文件（如 `.env`），自动以 `--ro-bind /dev/null <file>` 进行只读空遮蔽；宿主机未安装 `bwrap` 或无匹配文件时平滑退回纯 Landlock 策略，绝不阻塞常规运行。
+- **Windows（AppContainer + Kill-on-Close Job Object）**：
+  - 不盲调 `deny_read`（规避 `SandboxError::Unsupported`），在 `NetworkPolicy::Allow` 时配置 `LoopbackPolicy::Exempt` 以便连接宿主本地代理。
+  - `run_local_sandboxed_pty` 在捕获 `SandboxError::Unsupported`（如 Windows 暂不支持受限 PTY）时自动无缝降级为同策略下的 `Sandbox::spawn_piped` / `Sandbox::spawn`。
+- **Fail-Closed 铁律**：当 `safety.fail_closed = true` 且宿主机不具备所需 OS 沙箱能力（例如老旧内核无 Landlock）或策略非法时，`ensure_os_sandbox_supported` 直接返回 `CoreError::SafetyViolation` 拒绝裸跑，严禁静默降级为无保护裸进程。
 
-### 1.3 预算硬熔断
+### 1.2 本地白名单网络代理（`crates/sandbox/src/net_proxy.rs`）
 
-`HarnessEngine` 在每轮迭代与工具执行前检查 `[safety.budget]`：
-- `max_steps`（默认 `64`）
-- `max_tokens`（默认 `500000`）
-- `max_wall_secs`（默认 `600`）
-任一超限即终止运行并返回 `RunTermination::BudgetExceeded { reason }`。
+- **离线模式（`safety.network_mode = "offline"` 或 `sandbox.network_allowed = false`）**：在 `rightkit-sandbox` 策略中直接下发 `NetworkPolicy::Deny`，从内核层面物理断网。
+- **白名单模式（`safety.network_mode = "scoped_whitelist"` 且 `sandbox.network_allowed = true`）**：
+  - 本仓采用纯 Rust Tokio 实现的 `ScopedNetProxy`（因评估 `nono-proxy 0.82.0` 时发现其仅含 `system-keyring` feature 且无条件拉入 `aws-lc-rs`/`aws-lc-sys` 与 ~360 个云 SDK 依赖并缺少 IP/CIDR 过滤）。
+  - 监听 `127.0.0.1:0` 随机端口并生成会话级随机 Token（无正确 `Proxy-Authorization` 直接返回 `407 Proxy Authentication Required`），通过 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 注入受限子进程；`NO_PROXY` 清空，强制流量经由代理。
+  - 代理在建连前执行 **DNS 解析一次**：严格核验 `safety.allowed_domains` 与解析后全部 IP 的 `safety.allowed_cidrs`，并硬编码阻断云元数据端点（`169.254.0.0/16`、`fe80::/10`、`::ffff:169.254.0.0/112`、`fd00:ec2::254`、`metadata.google.internal` 等）以防 DNS 重绑定。
 
 ---
 
-## 二、3 层沙箱隔离后端与配置矩阵
+## 二、`M10` 薄语义治理插件（`<= 600` 行）与全链路防护边界
+
+原 ~14,000 行手写 Bash 词法猜测代码已彻底删除，重写为模块化薄插件 `crates/plugins/src/m10_safety_guard/`（生产代码总计 `<= 600` 行）：
+
+| 子模块 | 职责边界 |
+|---|---|
+| `mod.rs` | `SafetyGuardPlugin` 挂载、`enable_ask_user` 工具门控、步骤/Token 预算熔断、`.env` 密钥注入 `before_agent`、工具输出与 `after_model` 响应全链路脱敏 |
+| `path_guard.rs` | **仅针对宿主 Rust 进程内结构化文件工具**（`read`、`write`、`hashline_edit`、`apply_patch`、`audited_rg`、`ast_grep_wrapper`）校验 JSON 路径参数（`canonicalize_with_nonexistent_tail` 防 `..`/软链逃逸 + `writable_paths` 写范围控制 + `denied_paths` 敏感 glob 阻断 `.env`/`*.key`） |
+| `hitl.rs` | 防误删工作区语义护栏：10 条内置高危破坏正则（如 `rm -rf`、`git reset --hard`、`git push --force`、`mkfs`、`dd if=`）、`apply_patch` 删除检查及 `safety.hitl_required_actions`，受 `require_hitl_for_high_risk` 控制；`safety.denied_commands` 与 `docker.sock` 保持无条件硬拦截 |
+| `redaction.rs` | 提取工作区 `.env`/`.env.*`（排除 `.env.example`/`.env.template`）敏感值，并对工具输出、`LlmResponse`（`after_model`）及 `events.jsonl` 统一替换为 `[REDACTED]` |
+
+### `code_mode` / `code_mode_batch` 洋葱链强制贯通
+
+- `HarnessEngine` 将 `PluginManager::wrapped_tool_runner` 绑定到 `ToolContext.tool_runner`；
+- `CodeModeTool`（`crates/tools/src/codemode.rs`）与 `DeferredToolsPlugin` 的 `code_mode_batch`（`crates/plugins/src/m03_deferred_tools.rs`）中**每一个子步骤**都必须通过 `ctx.tool_runner` 完整走过 `wrap_tool_call` 洋葱链（含 `M10` `path_guard` / `hitl` / `[REDACTED]` 脱敏与 `RuntimePolicyPlugin` `visible_tool_mask`），严禁裸调底层 `tool.execute(...)`；缺少 `tool_runner` 时 `code_mode_batch` 按 Fail-Closed 返回 `SafetyViolation`，同时禁止 `code_mode` 与 `code_mode_batch` 互相嵌套递归。
+
+### 外部 ACP 只读审计权限档位
+
+- `validate_external_sandbox_policy` 在 `sandbox.kind = "docker"` 时始终拒绝外部执行器；在 `sandbox.kind = "local"` 或 `"git_worktree"` 且 `writable_paths = []` 时，放行配置了 `acp_permission_policy` 为 `"approve_safe_only"`、`"approve_safe_and_blackboard"` 或 `"deny_all"` 的只读外部 ACP 审计角色（其中 `approve_safe_and_blackboard` 允许只读文件/搜索与全部合法 `bb_*` 黑板协调工具，同时拒绝工作区写文件与命令执行）。
+
+---
+
+## 三、3 层沙箱隔离后端与配置矩阵
 
 | 层级 | `sandbox.kind` | 核心机制（`crates/sandbox`） | 安全特性与适用场景 |
 |---|---|---|---|
-| Layer 1 | `"local"` | `LocalProcessProvider` | `env_clear()` 后仅透传 `env_allowlist`（默认 `PATH/HOME/TERM/LANG`）；`cwd` 符号链接越界与 `denied_paths` 拦截。适合只读审计或单机轻量任务。 |
-| Layer 2 | `"git_worktree"`（别名 `"worktree"`） | `GitWorktreeProvider` + `WorktreeMergeQueue` | 为每次执行创建独立 branch 与 worktree（置于 `.qioqio-worktrees/`）；结束后经 `AutoCommitWorktreeQueue` 提交并串行检测冲突与 Rebase 合并。适合 `software-dev` 并发写代码。 |
-| Layer 3 | `"docker"` | `DockerProvider` | 自动注入 `--cap-drop=ALL`、`--security-opt=no-new-privileges`、`--pids-limit=256`、`--network=none\|bridge\|<custom>`、`--cpus`、`--memory`、`--read-only`（当 `read_only_rootfs = true`）；多轮 URL 解码 + 符号链接/父目录校验**严禁挂载 `docker.sock`**。适合高风险 `pentest-ctf`。 |
+| Layer 1 | `"local"` | `LocalProcessProvider` -> `os_sandbox` + `ScopedNetProxy` | OS 原生目录/网络内核隔离 + `ScopedSandboxTempDir` + 本地白名单代理；支持只读审计与常规单机任务 |
+| Layer 2 | `"git_worktree"`（别名 `"worktree"`） | `GitWorktreeProvider` + `WorktreeMergeQueue` -> `os_sandbox` | 独立 branch/worktree（仅授予 worktree 读写与 `.git` 必要读权限）+ `AutoCommitWorktreeQueue` 串行合并 |
+| Layer 3 | `"docker"` | `DockerProvider` | `--cap-drop=ALL`、`--security-opt=no-new-privileges`、`--pids-limit=256`、`--read-only`；**严禁挂载 `docker.sock`** |
 
-> `SnapshotCapable` Trait（`crates/core/src/sandbox.rs` 与 `crates/sandbox/src/snapshot.rs`）已预留分支级快照接口（`fork_snapshot` / `restore_snapshot` / `discard_snapshot`），当前基于 Git Worktree 实现，后续可扩展 OverlayFS / Firecracker。
-
----
-
-## 三、交互终端 vs 无头 CI/CD 的 HITL 策略指南
-
-### 3.1 `StdinHitlApprover` 默认行为（`crates/cli/src/policy.rs`）
-
-CLI 通过 `StdinHitlApprover` 向 `SafetyGuardPlugin` 注入人工审批实现：
-- **工具审批（`request_approval`）**：读取 `stdin` 一行，仅当输入（忽略大小写）为 `y`、`yes` 或 `approve` 时放行；输入其他内容、读取失败或 **EOF（无交互管道/CI 环境）一律按 Fail-Closed 拒绝**。
-- **用户提问（`ask_user`）**：若 `stdin` 无输入或 EOF，且工具参数未提供 `default_option`，同样按 Fail-Closed 返回未回答。
-
-### 3.2 触发与配置差异说明
-
-- `SafetyGuardPlugin` 在 `wrap_tool_call` 中对以下两类规则进行分层处置：
-  1. **硬拦截（不受 `require_hitl_for_high_risk` 豁免）**：`[safety].denied_commands` 经 `wiring.rs` 转义写入 `denied_command_patterns`（Step 2b 直接返回 `CoreError::SafetyViolation`），以及敏感文件禁读、路径白名单、`allowed_cidrs`/`allowed_domains` 网络 Scope、`docker.sock`、env-dump 与预算熔断；上述规则在 `AcpPolicyGuard` 中同样生效。
-  2. **HITL 人工确认（受 `m10_safety_guard.require_hitl_for_high_risk` 控制）**：触发来源包括内置 `high_risk_command_patterns`（如 `rm -rf`、`git push --force`、`mkfs`、`dd if=`）与 `safety.hitl_required_actions` 类别映射（`"file_write"` -> `write`/`hashline_edit`/`apply_patch`；`"shell_exec"` -> `bash_pty`；`"destructive_write"` -> `apply_patch` 文件删除与命令候选中的 `rm`/`rmdir`/`shred`/`truncate`/`git clean`/`git reset --hard`/`mkfs`/`dd if=`，不误伤普通文件写入与文档内容；`"network_scan"`/`"exploit_exec"`/`"credential_use"` -> 命令正则；其余字面名 -> 工具名）。
-- **无头 CI/CD 与细粒度开关**：
-  1. **无人值守 CI/CD**：显式设置 `[plugins.config.m10_safety_guard] require_hitl_for_high_risk = false` 可跳过 `HitlApprover` 交互审批不阻塞流水线，同时全部第 1 类硬安全围栏继续保持有效；
-  2. **`ask_user` 工具开关**：`[plugins.config.m10_safety_guard] enable_ask_user`（默认 `true`）控制 `SafetyGuardPlugin::tools()` 是否注册暴露 `ask_user`；
-  3. **只读审计任务**：使用 `code-audit` 或设置 `sandbox.writable_paths = []`（外部 ACP 配合 `acp_permission_policy = "approve_safe_only"` 或 `"deny_all"`），从源头隔离写与命令执行；
-  4. **外部 ACP `delegate_hitl`**：当外部角色设置 `acp_permission_policy = "delegate_hitl"` 时，未知/写/命令/`bb_*` 变更请求在通过硬拦截与边界检查后交由 `StdinHitlApprover` 确认，无交互 `stdin` EOF 时 Fail-Closed 拒绝。
+> `SnapshotCapable`（`crates/core/src/sandbox.rs`、`crates/sandbox/src/snapshot.rs`）保留分支级快照能力。
 
 ---
 
-## 四、`qioqio-pentest-sandbox:latest` 容器镜像构建参考清单
+## 四、交互终端 vs 无头 CI/CD 与 Docker 参考清单
 
-`profiles/scenarios/pentest-ctf.toml` 默认指定 `docker_image = "qioqio-pentest-sandbox:latest"` 且 `read_only_rootfs = true`。自行构建该镜像时，请核对以下 `DockerProvider` 运行兼容性要求：
-
-1. **入口与保活命令**：`DockerProvider` 启动容器时会追加 `sleep infinity`，因此镜像**不得**使用不接受参数的不可覆盖 `ENTRYPOINT`，确保 `sleep infinity` 能正常常驻。
-2. **非 root 用户运行**：在 Dockerfile 中创建专用低权限用户（如 `USER qioqio`）并预设 `/workspace` 权限；运行时会配合 `--cap-drop=ALL` 与 `--security-opt=no-new-privileges`。
-3. **只读根文件系统（`--read-only`）兼容性**：
-   - 工具缓存/临时目录应指向容器外挂可写目录或确认 `TMPDIR` 处理（如 `PYTHONDONTWRITEBYTECODE=1`）；
-   - 需要写入的靶场脚本或报告目录应位于 `/workspace`（对应宿主机 `writable_paths` 挂载为 `:rw`）。
-4. **最小必要工具集**：按需预装 `python3`、`pytest`、`curl`、`iputils-ping`、`nmap` 等受控工具，**严禁**在镜像内安装 Docker CLI 或尝试挂载 `/var/run/docker.sock`。
-
-参考最小 `Dockerfile` 骨架：
-```dockerfile
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl iputils-ping python3 python3-pytest \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd -m -u 10001 qioqio \
-    && mkdir -p /workspace && chown qioqio:qioqio /workspace
-ENV PYTHONDONTWRITEBYTECODE=1
-WORKDIR /workspace
-USER qioqio
-```
-构建命令：`docker build -t qioqio-pentest-sandbox:latest -f Dockerfile.pentest .`
+- **无头 CI/CD**：设置 `[plugins.config.m10_safety_guard] require_hitl_for_high_risk = false` 跳过 `StdinHitlApprover` 交互确认，同时保留 OS 沙箱边界、`ScopedNetProxy`、结构化 `path_guard`、`denied_commands`、`docker.sock` 禁令与 `[REDACTED]` 脱敏。`enable_ask_user` 控制是否向工具集暴露 `ask_user`。
+- **ACP `delegate_hitl`**：先校验 `M10` 结构化路径/敏感文件/禁令与黑板完整性，再由 `StdinHitlApprover` 交互确认（`stdin` EOF 时 Fail-Closed 拒绝）。
+- **`qioqio-pentest-sandbox:latest`**：如需使用 `sandbox.kind = "docker"`，镜像须支持附加 `sleep infinity`、使用非 root 用户（如 `qioqio`）并适配 `--read-only` 与 `--cap-drop=ALL`，严禁安装 Docker CLI 或挂载 `/var/run/docker.sock`。

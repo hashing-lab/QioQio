@@ -97,7 +97,13 @@ impl ProgressReporter {
                 duration_ms,
                 ..
             } => {
-                let (step, snapshot) = if let Ok(guard) = self.state.lock() {
+                let (step, snapshot) = if let Ok(mut guard) = self.state.lock() {
+                    if matches!(
+                        event.executor_kind,
+                        ExecutorKind::Acp { .. } | ExecutorKind::GenericCli { .. }
+                    ) {
+                        guard.step = guard.step.saturating_add(1);
+                    }
                     (guard.step, guard.usage)
                 } else {
                     return;
@@ -111,6 +117,34 @@ impl ProgressReporter {
                     duration_ms,
                     format_usage(&snapshot)
                 ));
+            }
+            EventPayload::ExternalAgentOutput {
+                stream, content, ..
+            } if stream == "usage" => {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(content)
+                    && let Ok(mut guard) = self.state.lock()
+                {
+                    let inp = val.get("input_tokens").and_then(serde_json::Value::as_u64);
+                    let out = val.get("output_tokens").and_then(serde_json::Value::as_u64);
+                    let cached = val.get("cached_tokens").and_then(serde_json::Value::as_u64);
+                    let reason = val.get("reasoning_tokens").and_then(serde_json::Value::as_u64);
+                    if inp.is_some() || out.is_some() || cached.is_some() || reason.is_some() {
+                        if let Some(v) = inp {
+                            guard.usage.input_tokens = guard.usage.input_tokens.max(v);
+                        }
+                        if let Some(v) = out {
+                            guard.usage.output_tokens = guard.usage.output_tokens.max(v);
+                        }
+                        if let Some(v) = cached {
+                            guard.usage.cached_tokens = guard.usage.cached_tokens.max(v);
+                        }
+                        if let Some(v) = reason {
+                            guard.usage.reasoning_tokens = guard.usage.reasoning_tokens.max(v);
+                        }
+                    } else if let Some(used) = val.get("used").and_then(serde_json::Value::as_u64) {
+                        guard.usage.input_tokens = guard.usage.input_tokens.max(used);
+                    }
+                }
             }
             EventPayload::VerificationResult {
                 verifier, passed, ..
@@ -129,6 +163,27 @@ impl ProgressReporter {
         let status = if verified { "passed" } else { "failed" };
         let term = termination_label(termination);
         self.emit(format!("[qioqio] verify={status} | termination={term}"));
+    }
+
+    pub fn emit_finish_with_usage(
+        &self,
+        verified: bool,
+        termination: &RunTermination,
+        usage: &TokenUsage,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let status = if verified { "passed" } else { "failed" };
+        let term = termination_label(termination);
+        if usage.total_tokens() > 0 {
+            self.emit(format!(
+                "[qioqio] verify={status} | termination={term} | tokens: {}",
+                format_usage(usage)
+            ));
+        } else {
+            self.emit(format!("[qioqio] verify={status} | termination={term}"));
+        }
     }
 
     pub fn emit_eval_trial(

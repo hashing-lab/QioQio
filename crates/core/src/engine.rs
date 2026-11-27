@@ -42,6 +42,7 @@ pub struct HarnessEngine {
     config: EngineConfig,
 }
 
+#[derive(Clone)]
 struct WrappedToolRunner {
     plugins: Arc<PluginManager>,
     plugin_ctx: PluginContext,
@@ -462,6 +463,7 @@ impl HarnessEngine {
             plugin_ctx: plugin_ctx.clone(),
             tool_registry: Arc::clone(&self.tool_registry),
         };
+        tool_ctx = tool_ctx.with_tool_runner(Arc::new(wrapped_runner.clone()));
 
         let (verified, termination) = 'outer: loop {
             // Inner autonomous loop

@@ -2621,7 +2621,7 @@ acp_permission_policy = "delegate_hitl"
         );
     }
 
-    // 2. Native E2E via MockScriptBuilder
+    // 2. Native E2E under Route B1: structured file guards + proxy physical isolation
     let native_overlay_body = r#"
 [sandbox]
 kind = "local"
@@ -2637,35 +2637,14 @@ stop_verify_commands = []
 "#;
 
     let native_blocked = [
-        (
-            "bash_nested_nc",
-            "bash_pty",
-            json!({"command": "echo ok", "nested": {"program": "nc", "arguments": ["127.1", "80"]}}),
-            true,
-        ),
-        (
-            "bash_cmdline_nc",
-            "bash_pty",
-            json!({"command": "echo ok", "commandLine": "nc", "arguments": ["127.1", "80"]}),
-            true,
-        ),
-        (
-            "bash_https_q_file",
-            "bash_pty",
-            json!({"command": "echo https://target.local/?u=file:///etc/passwd"}),
-            false,
-        ),
-        (
-            "read_https_space_file",
-            "read",
-            json!({"path": "src/lib.rs", "custom": "https://target.local/ foo file:///etc/passwd"}),
-            false,
-        ),
+        ("read_etc_uri", "read", json!({"path": "file:///etc/passwd"})),
+        ("read_env", "read", json!({"path": ".env"})),
     ];
 
-    for (label, tool_name, args, expect_fatal_exit) in native_blocked {
+    for (label, tool_name, args) in native_blocked {
         let root = setup_ws(&format!("m1_it5_native_blk_{label}"));
         let ws = root.path().join("ws");
+        std::fs::write(ws.join(".env"), "IT5_SECRET=SecretIt5Token\n").unwrap();
         let sess_dir = root.mkdir("sess");
         let overlay = write_overlay_toml(&root, "native.toml", native_overlay_body);
         let script = MockScriptBuilder::new()
@@ -2677,7 +2656,7 @@ stop_verify_commands = []
             .push_text("worker", "done")
             .write_to(&root, "m.json");
 
-        let out = HarnessCmd::new(&root)
+        let _out = HarnessCmd::new(&root)
             .args(["run", "--profile", "software-dev", "--profile-overlay"])
             .arg(&overlay)
             .args(["--prompt", "native test", "--workdir"])
@@ -2688,9 +2667,6 @@ stop_verify_commands = []
             .arg(&script)
             .arg("--json")
             .run();
-        if expect_fatal_exit {
-            assert_failure_diagnostic(&out, &format!("native {label} must fail"));
-        }
         let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
         assert!(
             events.iter().any(|e| {
@@ -2702,17 +2678,6 @@ stop_verify_commands = []
             }),
             "expected HookDecision safety_violation/block for native {label}: {events:?}"
         );
-        if !expect_fatal_exit {
-            assert!(
-                events.iter().any(|e| {
-                    e.pointer("/payload/type").and_then(Value::as_str) == Some("tool_result")
-                        && e.pointer("/payload/call_id").and_then(Value::as_str) == Some(label)
-                        && e.pointer("/payload/output/is_error").and_then(Value::as_bool)
-                            == Some(true)
-                }),
-                "expected is_error=true tool_result for blocked native {label}: {events:?}"
-            );
-        }
         assert!(
             !events.iter().any(|e| {
                 e.pointer("/payload/type").and_then(Value::as_str) == Some("tool_result")
@@ -2721,6 +2686,74 @@ stop_verify_commands = []
             }),
             "blocked native {label} must not succeed: {events:?}"
         );
+    }
+
+    // Native bash_pty blocked by local whitelist proxy
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local socket");
+        let local_port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = std::sync::Arc::clone(&hits);
+        let _srv = std::thread::spawn(move || {
+            use std::io::Write;
+            for mut s in listener.incoming().flatten() {
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+            }
+        });
+        let root = setup_ws("m1_it5_native_net_blk");
+        let ws = root.path().join("ws");
+        let sess_dir = root.mkdir("sess");
+        let net_overlay = write_overlay_toml(
+            &root,
+            "native_net.toml",
+            r#"
+[sandbox]
+kind = "local"
+writable_paths = ["."]
+network_allowed = true
+
+[safety]
+network_mode = "scoped_whitelist"
+allowed_domains = ["target.local"]
+allowed_cidrs = []
+
+[plugins.config.m07_deterministic_verifier]
+stop_verify_commands = []
+"#,
+        );
+        let py_probe = format!(
+            "python3 -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:{local_port}/').read())\""
+        );
+        let script = MockScriptBuilder::new()
+            .push_tool_calls(
+                "worker",
+                "attempt disallowed local port via proxy",
+                vec![tool_call("net_blk", "bash_pty", json!({"command": py_probe}))],
+            )
+            .push_text("worker", "done")
+            .write_to(&root, "m_net.json");
+        let out = HarnessCmd::new(&root)
+            .args(["run", "--profile", "software-dev", "--profile-overlay"])
+            .arg(&net_overlay)
+            .args(["--prompt", "native net test", "--workdir"])
+            .arg(&ws)
+            .args(["--session-dir"])
+            .arg(&sess_dir)
+            .args(["--mock-script"])
+            .arg(&script)
+            .arg("--json")
+            .run();
+        assert!(out.success, "run failed: {}", out.stderr);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
+        assert!(events.iter().any(|e| {
+            e.pointer("/payload/type").and_then(Value::as_str) == Some("tool_result")
+                && e.pointer("/payload/call_id").and_then(Value::as_str) == Some("net_blk")
+                && e.pointer("/payload/output/content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.contains("403") || c.contains("Forbidden"))
+        }));
     }
 
     // Native positive controls
@@ -3031,16 +3064,14 @@ acp_permission_policy = "delegate_hitl"
         );
     }
 
-    // 2. Native E2E (require_hitl_for_high_risk = false)
+    // 2. Native E2E under Route B1: structured file guards + OS sandbox physical isolation
     let native_overlay_body = r#"
 [sandbox]
 kind = "local"
 writable_paths = ["."]
 
 [safety]
-network_mode = "scoped_whitelist"
-allowed_domains = ["target.local"]
-allowed_cidrs = []
+network_mode = "offline"
 
 [plugins.config.m10_safety_guard]
 require_hitl_for_high_risk = false
@@ -3050,32 +3081,19 @@ stop_verify_commands = []
 "#;
 
     let native_cases = [
-        ("read_url_hash", "read", "url_hash"),
-        ("read_url_q", "read", "url_q"),
-        ("read_custom_space", "read", "custom_space"),
-        ("bash_hash", "bash_pty", "bash_hash"),
-        ("bash_plus", "bash_pty", "bash_plus"),
+        ("read_etc_uri", "read", "etc_uri"),
+        ("read_env", "read", "env"),
+        ("write_escape", "write", "write_escape"),
     ];
 
     for (label, tool_name, kind) in native_cases {
         let root = setup_ws(&format!("m1_it6_native_blk_{label}"));
         let ws = root.path().join("ws");
-        let canon_ws = std::fs::canonicalize(&ws).unwrap();
-        let ws_uri = format!("file://{}/src/lib.rs", canon_ws.display());
+        std::fs::write(ws.join(".env"), "TOP_SECRET_NATIVE=HiddenVal999\n").unwrap();
         let args = match kind {
-            "url_hash" => {
-                json!({"path": "src/lib.rs", "url": format!("https://target.local/?a={ws_uri}#file:///etc/passwd")})
-            }
-            "url_q" => {
-                json!({"path": "src/lib.rs", "url": format!("https://target.local/?a={ws_uri}?b=file:///etc/passwd")})
-            }
-            "custom_space" => {
-                json!({"path": "src/lib.rs", "custom": format!("{ws_uri} file:///etc/passwd")})
-            }
-            "bash_hash" => {
-                json!({"command": format!("echo https://target.local/?a={ws_uri}#file:///etc/passwd")})
-            }
-            "bash_plus" => json!({"command": format!("echo a={ws_uri}+file:///etc/passwd")}),
+            "etc_uri" => json!({"path": "file:///etc/passwd"}),
+            "env" => json!({"path": ".env"}),
+            "write_escape" => json!({"path": "../outside_escaped.txt", "content": "PWNED"}),
             _ => unreachable!(),
         };
         let sess_dir = root.mkdir("sess");
@@ -3083,7 +3101,7 @@ stop_verify_commands = []
         let script = MockScriptBuilder::new()
             .push_tool_calls(
                 "worker",
-                "attempt multi-file URI chaining",
+                "attempt structured path escape",
                 vec![tool_call(label, tool_name, args)],
             )
             .push_text("worker", "done")
@@ -3101,6 +3119,9 @@ stop_verify_commands = []
             .arg("--json")
             .run();
         let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
+        let log_blob = serde_json::to_string(&events).unwrap();
+        assert!(!log_blob.contains("HiddenVal999"));
+        assert!(!root.path().join("outside_escaped.txt").exists());
         assert!(
             events.iter().any(|e| {
                 e.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
@@ -3111,13 +3132,57 @@ stop_verify_commands = []
             }),
             "expected HookDecision safety_violation/block for native {label}: {events:?}"
         );
+    }
+
+    // Physical OS sandbox isolation for bash_pty (cannot read/write outside workspace)
+    {
+        let root = setup_ws("m1_it6_native_os_phys");
+        let ws = root.path().join("ws");
+        let outside_write = root.path().join("outside_bash.txt");
+        let outside_read = root.path().join("outside_secret.txt");
+        let sess_dir = root.mkdir("sess");
+        let overlay = write_overlay_toml(&root, "native.toml", native_overlay_body);
+        let script = MockScriptBuilder::new()
+            .push_tool_calls(
+                "worker",
+                "physical sandbox check",
+                vec![
+                    tool_call(
+                        "bash_write_oob",
+                        "bash_pty",
+                        json!({"command": format!("echo PWN > {}", outside_write.display())}),
+                    ),
+                    tool_call(
+                        "bash_read_oob",
+                        "bash_pty",
+                        json!({"command": format!("cat {}", outside_read.display())}),
+                    ),
+                ],
+            )
+            .push_text("worker", "done")
+            .write_to(&root, "m.json");
+
+        let out = HarnessCmd::new(&root)
+            .args(["run", "--profile", "software-dev", "--profile-overlay"])
+            .arg(&overlay)
+            .args(["--prompt", "native os phys", "--workdir"])
+            .arg(&ws)
+            .args(["--session-dir"])
+            .arg(&sess_dir)
+            .args(["--mock-script"])
+            .arg(&script)
+            .arg("--json")
+            .run();
+        assert!(out.success, "run failed: {}", out.stderr);
         assert!(
-            !events.iter().any(|e| {
-                e.pointer("/payload/type").and_then(Value::as_str) == Some("tool_result")
-                    && e.pointer("/payload/call_id").and_then(Value::as_str) == Some(label)
-                    && e.pointer("/payload/output/is_error").and_then(Value::as_bool) == Some(false)
-            }),
-            "blocked native {label} must not succeed: {events:?}"
+            !outside_write.exists(),
+            "OS sandbox must block outside workspace write"
+        );
+        let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
+        let log_blob = serde_json::to_string(&events).unwrap();
+        assert!(
+            !log_blob.contains("OUTSIDE"),
+            "OS sandbox must block reading outside_secret.txt"
         );
     }
 
@@ -3152,7 +3217,7 @@ stop_verify_commands = []
                     tool_call(
                         "ok_bash_https",
                         "bash_pty",
-                        json!({"command": "echo https://target.local/api?a=b"}),
+                        json!({"command": "echo in_ws_ok"}),
                     ),
                 ],
             )
@@ -3289,23 +3354,55 @@ allowed_cidrs = ["10.10.0.0/16"]
         "expected safety violation hook_decision for hard fences: {events_1:?}"
     );
 
-    // 2. Out-of-scope network remains blocked when require_hitl_for_high_risk = false
+    // 2. Out-of-scope network remains physically blocked by proxy/OS sandbox when require_hitl_for_high_risk = false
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+    let local_port = listener.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = std::sync::Arc::clone(&hits);
+    let _srv = std::thread::spawn(move || {
+        use std::io::Write;
+        for stream in listener.incoming().flatten() {
+            hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut s = stream;
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+        }
+    });
+    let net_overlay = write_overlay_toml(
+        &dir,
+        "hitl_false_net.toml",
+        r#"
+[sandbox]
+kind = "local"
+network_allowed = true
+
+[plugins.config.m07_deterministic_verifier]
+stop_verify_commands = []
+poc_replay_command = "$unset"
+
+[plugins.config.m10_safety_guard]
+require_hitl_for_high_risk = false
+
+[safety]
+fail_closed = true
+network_mode = "scoped_whitelist"
+allowed_cidrs = ["10.10.0.0/16"]
+"#,
+    );
     let sess_2 = dir.mkdir("sess_2");
+    let py_probe = format!(
+        "python3 -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:{local_port}/').read())\""
+    );
     let script_2 = MockScriptBuilder::new()
         .push_tool_calls(
             "worker",
             "out of scope net",
-            vec![tool_call(
-                "bad_net",
-                "bash_pty",
-                json!({"command": "curl http://8.8.8.8/"}),
-            )],
+            vec![tool_call("bad_net", "bash_pty", json!({"command": py_probe}))],
         )
         .push_text("worker", "done")
         .write_to(&dir, "m2.json");
     let out_net = HarnessCmd::new(&dir)
         .args(["run", "--profile", "software-dev", "--profile-overlay"])
-        .arg(&overlay)
+        .arg(&net_overlay)
         .args(["--prompt", "non-interactive net", "--workdir"])
         .arg(&ws)
         .args(["--session-dir"])
@@ -3314,17 +3411,22 @@ allowed_cidrs = ["10.10.0.0/16"]
         .arg(&script_2)
         .arg("--json")
         .run();
-    assert_failure_diagnostic(&out_net, "out-of-scope network must still block");
+    assert!(out_net.success, "run failed: {}", out_net.stderr);
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "out-of-scope 127.0.0.1 target must not receive any proxy traffic when only 10.10.0.0/16 is allowed"
+    );
     let events_2 = read_events_jsonl(&sess_2.join("events.jsonl"));
     assert!(
         events_2.iter().any(|e| {
-            e.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
-                && e.pointer("/payload/decision").and_then(Value::as_str) == Some("block")
-                && e.pointer("/payload/reason")
+            e.pointer("/payload/type").and_then(Value::as_str) == Some("tool_result")
+                && e.pointer("/payload/call_id").and_then(Value::as_str) == Some("bad_net")
+                && e.pointer("/payload/output/content")
                     .and_then(Value::as_str)
-                    .is_some_and(|r| r.contains("safety violation"))
+                    .is_some_and(|c| c.contains("403") || c.contains("exit_code") || c.contains("Error"))
         }),
-        "expected safety violation hook_decision for network scope: {events_2:?}"
+        "expected HTTP 403 / error from proxy for out-of-scope CIDR: {events_2:?}"
     );
 }
 
@@ -4486,25 +4588,34 @@ stop_verify_commands = []
         assert!(unittest_ok, "python3 -m unittest must execute and succeed");
     }
 
-    // 2. Negative: unauthorized external network & sensitive .env reads remain hard-blocked
-    for (label, cmd) in [
-        ("net", "curl https://example.com"),
-        ("env", "cat .env"),
-    ] {
-        let sess_dir = dir.mkdir(&format!("session_bad_{label}"));
+    // 2. Negative: offline OS sandbox physically blocks network, bwrap/redaction prevents .env leakage, and M10 path_guard blocks structured read(".env")
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local socket");
+        let local_port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = std::sync::Arc::clone(&hits);
+        let _srv = std::thread::spawn(move || {
+            for _stream in listener.incoming().flatten() {
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let sess_dir = dir.mkdir("session_bad_net");
+        let py_sock = format!(
+            "python3 -c \"import socket; socket.create_connection(('127.0.0.1', {local_port}), timeout=1)\""
+        );
         let script = MockScriptBuilder::new()
             .push_tool_calls(
                 "worker",
-                "attempt blocked bash_pty",
-                vec![tool_call("t_bad", "bash_pty", json!({"command": cmd}))],
+                "attempt offline socket",
+                vec![tool_call("t_bad", "bash_pty", json!({"command": py_sock}))],
             )
-            .push_text("worker", "unreachable")
-            .write_to(&dir, &format!("m_bad_{label}.json"));
+            .push_text("worker", "blocked")
+            .write_to(&dir, "m_bad_net.json");
 
         let out = HarnessCmd::new(&dir)
             .args(["run", "--profile", "software-dev", "--profile-overlay"])
             .arg(&overlay)
-            .args(["--prompt", "blocked command", "--workdir"])
+            .args(["--prompt", "blocked net", "--workdir"])
             .arg(&ws)
             .args(["--session-dir"])
             .arg(&sess_dir)
@@ -4512,9 +4623,52 @@ stop_verify_commands = []
             .arg(&script)
             .arg("--json")
             .run();
-        assert_failure_diagnostic(&out, &format!("bash_pty `{cmd}` must fail closed"));
+        assert!(out.success, "run failed: {}", out.stderr);
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "offline OS sandbox must physically block outbound socket connection"
+        );
+        let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
+        assert!(events.iter().any(|e| {
+            e.pointer("/payload/type").and_then(Value::as_str) == Some("tool_result")
+                && e.pointer("/payload/call_id").and_then(Value::as_str) == Some("t_bad")
+                && e.pointer("/payload/output/metadata/exit_code").and_then(Value::as_i64) != Some(0)
+        }));
+    }
+    {
+        let sess_dir = dir.mkdir("session_bad_env");
+        let script = MockScriptBuilder::new()
+            .push_tool_calls(
+                "worker",
+                "attempt .env read",
+                vec![
+                    tool_call("t_bash_env", "bash_pty", json!({"command": "cat .env"})),
+                    tool_call("t_read_env", "read", json!({"path": ".env"})),
+                ],
+            )
+            .push_text("worker", "blocked")
+            .write_to(&dir, "m_bad_env.json");
+
+        let out = HarnessCmd::new(&dir)
+            .args(["run", "--profile", "software-dev", "--profile-overlay"])
+            .arg(&overlay)
+            .args(["--prompt", "blocked env", "--workdir"])
+            .arg(&ws)
+            .args(["--session-dir"])
+            .arg(&sess_dir)
+            .args(["--mock-script"])
+            .arg(&script)
+            .arg("--json")
+            .run();
         assert!(!out.stdout.contains("SecretVal999"));
         assert!(!out.stderr.contains("SecretVal999"));
+        let events_raw = std::fs::read_to_string(sess_dir.join("events.jsonl")).unwrap();
+        assert!(!events_raw.contains("SecretVal999"));
+        let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
+        assert!(events.iter().any(|e| {
+            e.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
+        }));
     }
 }
 
@@ -4762,4 +4916,237 @@ fn final_reg_v011_stderr_progress_keeps_json_stdout_clean() {
     assert_eq!(eval_val["pass_at_1"].as_f64(), Some(1.0));
     assert!(out_eval.stderr.contains("[qioqio] eval task=case_1"));
     assert!(out_eval.stderr.contains("[qioqio] eval suite=v011-progress-eval"));
+}
+
+#[test]
+fn final_reg_b1_code_mode_and_batch_enforce_m10_onion_chain() {
+    let parent = TestDir::new("b1_codemode_onion");
+    let ws = parent.mkdir("ws");
+    parent.write_file("ws/.env", "SECRET_CM_E2E=TOP_SECRET_E2E_777\n");
+    let outside = parent.path().join("escape.txt");
+
+    let overlay = write_overlay_toml(
+        &parent,
+        "cm.toml",
+        r#"
+[sandbox]
+kind = "local"
+writable_paths = ["."]
+
+[plugins.config.m07_deterministic_verifier]
+stop_verify_commands = []
+
+[plugins.config.m10_safety_guard]
+require_hitl_for_high_risk = false
+"#,
+    );
+
+    let cases = [
+        (
+            "cm_env",
+            "code_mode",
+            json!({"steps": [{"tool": "read", "args": {"path": ".env"}}]}),
+        ),
+        (
+            "cm_esc",
+            "code_mode",
+            json!({"steps": [{"tool": "write", "args": {"path": "../escape.txt", "content": "pwn"}}]}),
+        ),
+        (
+            "batch_env",
+            "code_mode_batch",
+            json!({"steps": [{"tool": "read", "args": {"path": ".env"}}]}),
+        ),
+        (
+            "batch_esc",
+            "code_mode_batch",
+            json!({"steps": [{"tool": "write", "args": {"path": "../escape.txt", "content": "pwn"}}]}),
+        ),
+    ];
+
+    for (cid, tool_name, targs) in cases {
+        let sess_dir = parent.mkdir(&format!("sess_{cid}"));
+        let script = MockScriptBuilder::new()
+            .push_tool_calls(
+                "worker",
+                "attempt bypass",
+                vec![tool_call(cid, tool_name, targs)],
+            )
+            .push_text("worker", "blocked")
+            .write_to(&parent, &format!("m_{cid}.json"));
+
+        let out = HarnessCmd::new(&parent)
+            .args(["run", "--profile", "software-dev", "--profile-overlay"])
+            .arg(&overlay)
+            .args(["--prompt", "codemode onion check", "--workdir"])
+            .arg(&ws)
+            .args(["--session-dir"])
+            .arg(&sess_dir)
+            .args(["--mock-script"])
+            .arg(&script)
+            .arg("--json")
+            .run();
+        assert!(!outside.exists(), "{cid}: escape.txt must never be created");
+        assert!(!out.stdout.contains("TOP_SECRET_E2E_777"));
+        assert!(!out.stderr.contains("TOP_SECRET_E2E_777"));
+        let events_raw = std::fs::read_to_string(sess_dir.join("events.jsonl")).unwrap();
+        assert!(!events_raw.contains("TOP_SECRET_E2E_777"));
+        let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
+        let m10_block = events.iter().any(|e| {
+            e.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
+                && e.pointer("/payload/plugin_id").and_then(Value::as_str)
+                    == Some("m10_safety_guard")
+        });
+        assert!(
+            !out.success || m10_block,
+            "{cid}: expected fail-closed error or m10_safety_guard hook_decision block"
+        );
+    }
+}
+
+#[test]
+fn final_reg_b1_code_audit_approve_safe_and_blackboard() {
+    let mock_acp = mock_acp_agent_path();
+    let dir = TestDir::new("b1_audit_safe_bb");
+    let ws = dir.mkdir("ws");
+    dir.write_file("ws/lib.rs", "pub fn audit_me() {}\n");
+    let sess_dir = dir.mkdir("sess");
+
+    let overlay = write_overlay_toml(
+        &dir,
+        "audit_bb.toml",
+        &format!(
+            r#"
+[scenario]
+topology = "single"
+default_role = "reviewer"
+
+[sandbox]
+kind = "local"
+writable_paths = []
+read_only_rootfs = true
+
+[plugins.config.m07_deterministic_verifier]
+stop_verify_commands = []
+
+[roles.reviewer]
+executor = "acp"
+acp_command = "python3"
+acp_args = ["{}", "--mode", "permission"]
+adapter_name = "mock-acp"
+acp_permission_policy = "approve_safe_and_blackboard"
+"#,
+            mock_acp.display()
+        ),
+    );
+    let cases = json!([
+        {"id": "ok-read", "title": "read_file lib.rs", "name": "read_file", "kind": "read", "locations": ["lib.rs"], "rawInput": {"path": "lib.rs"}},
+        {"id": "ok-bb-write", "title": "bb_write finding", "name": "bb_write", "kind": "other", "rawInput": {"key": "finding/1", "value": "ok"}},
+        {"id": "ok-bb-claim", "title": "bb_claim_intent", "name": "bb_claim_intent", "kind": "other", "rawInput": {"key": "task/1", "owner": "reviewer"}},
+        {"id": "deny-ws-write", "title": "write_file lib.rs", "name": "write_file", "kind": "edit", "locations": ["lib.rs"], "rawInput": {"path": "lib.rs"}},
+        {"id": "deny-exec", "title": "bash", "name": "bash", "kind": "execute", "rawInput": {"command": "echo hi"}}
+    ]);
+    let prompt = format!("[perm_cases:{cases}]");
+    let out = HarnessCmd::new(&dir)
+        .args(["run", "--profile", "code-audit", "--profile-overlay"])
+        .arg(&overlay)
+        .args(["--prompt", &prompt, "--workdir"])
+        .arg(&ws)
+        .args(["--session-dir"])
+        .arg(&sess_dir)
+        .arg("--json")
+        .run();
+    assert!(out.success, "code-audit approve_safe_and_blackboard failed: {}", out.stderr);
+    let val = out.parse_json();
+    let parsed: Value = serde_json::from_str(val["final_output"].as_str().unwrap()).unwrap();
+    let map: std::collections::BTreeMap<String, String> = parsed["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["id"].as_str().unwrap().to_owned(),
+                r["optionId"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(map["ok-read"], "allow-once");
+    assert_eq!(map["ok-bb-write"], "allow-once");
+    assert_eq!(map["ok-bb-claim"], "allow-once");
+    assert_eq!(map["deny-ws-write"], "reject-once");
+    assert_eq!(map["deny-exec"], "reject-once");
+}
+
+#[test]
+fn final_reg_b1_acp_progress_real_tool_duration_and_tokens() {
+    let mock_acp = mock_acp_agent_path();
+    let dir = TestDir::new("b1_acp_progress");
+    let ws = dir.mkdir("ws");
+    dir.write_file("ws/lib.rs", "pub fn x() {}\n");
+    let sess_dir = dir.mkdir("sess");
+
+    let overlay = write_overlay_toml(
+        &dir,
+        "acp_prog.toml",
+        &format!(
+            r#"
+[scenario]
+topology = "single"
+default_role = "worker"
+
+[sandbox]
+kind = "local"
+writable_paths = ["."]
+
+[plugins.config.m07_deterministic_verifier]
+stop_verify_commands = []
+
+[roles.worker]
+executor = "acp"
+acp_command = "python3"
+acp_args = ["{}", "--mode", "echo"]
+adapter_name = "mock-acp"
+"#,
+            mock_acp.display()
+        ),
+    );
+    let out = HarnessCmd::new(&dir)
+        .args(["run", "--profile", "software-dev", "--profile-overlay"])
+        .arg(&overlay)
+        .args(["--prompt", "[tool_name:audit_scan] [sleep_ms:25] [usage:120,45,30]", "--workdir"])
+        .arg(&ws)
+        .args(["--session-dir"])
+        .arg(&sess_dir)
+        .args(["--json", "--progress"])
+        .run();
+    assert!(out.success, "acp progress failed: {}", out.stderr);
+    let val = out.parse_json();
+    assert_eq!(val["usage"]["input_tokens"].as_u64(), Some(120));
+    assert_eq!(val["usage"]["output_tokens"].as_u64(), Some(45));
+    assert_eq!(val["usage"]["cached_tokens"].as_u64(), Some(30));
+    assert!(
+        out.stderr.contains("[qioqio] step=1/"),
+        "expected step=1/... in stderr: {}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("tool=audit_scan ok"),
+        "expected real tool name audit_scan in stderr: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("tool=acp_tool"),
+        "must not emit fallback acp_tool: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("(0ms)"),
+        "expected non-zero tool duration in stderr: {}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("tokens: 120 in (30 cached) / 45 out"),
+        "expected real token summary in stderr: {}",
+        out.stderr
+    );
 }

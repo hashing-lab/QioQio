@@ -11,9 +11,10 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, EnvVariable, InitializeRequest, McpServer, McpServerStdio,
-    NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCallStatus, ToolKind,
+    NewSessionRequest, PermissionOptionKind, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionNotification, SessionUpdate, StopReason, TextContent,
+    ToolCallStatus, ToolKind,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, LineDirection};
 use async_trait::async_trait;
@@ -243,6 +244,7 @@ pub enum AcpPermissionPolicy {
     ApproveAll,
     #[default]
     ApproveSafeOnly,
+    ApproveSafeAndBlackboard,
     ApproveBlackboardAndWorkspace(AcpWorkspacePolicyConfig),
     DenyAll,
     Custom(AcpPermissionCallback),
@@ -254,6 +256,7 @@ impl fmt::Debug for AcpPermissionPolicy {
         match self {
             Self::ApproveAll => f.write_str("ApproveAll"),
             Self::ApproveSafeOnly => f.write_str("ApproveSafeOnly"),
+            Self::ApproveSafeAndBlackboard => f.write_str("ApproveSafeAndBlackboard"),
             Self::ApproveBlackboardAndWorkspace(cfg) => f
                 .debug_tuple("ApproveBlackboardAndWorkspace")
                 .field(&cfg.workspace_root)
@@ -444,7 +447,10 @@ impl Drop for AcpCancelGuard {
 enum StreamItem {
     Event(EventPayload),
     TextChunk(String),
-    Usage { used: u64 },
+    Usage {
+        usage: TokenUsage,
+        cumulative: bool,
+    },
 }
 
 #[derive(Default)]
@@ -454,6 +460,81 @@ struct RunResultSlot {
     token_budget_reason: Option<String>,
     cancelled: bool,
     error: Option<String>,
+    prompt_usage: Option<TokenUsage>,
+}
+
+fn parse_acp_meta_usage(meta: Option<&serde_json::Map<String, Value>>) -> Option<TokenUsage> {
+    let map = meta?;
+    let get_u64 = |keys: &[&str]| -> u64 {
+        keys.iter()
+            .find_map(|k| map.get(*k).and_then(Value::as_u64))
+            .unwrap_or(0)
+    };
+    let input_tokens = get_u64(&["input_tokens", "inputTokens"]);
+    let output_tokens = get_u64(&["output_tokens", "outputTokens"]);
+    let cached_tokens = get_u64(&[
+        "cached_tokens",
+        "cachedTokens",
+        "cached_read_tokens",
+        "cachedReadTokens",
+    ]);
+    let cache_creation_tokens = get_u64(&["cache_creation_tokens", "cachedWriteTokens"]);
+    let reasoning_tokens = get_u64(&[
+        "reasoning_tokens",
+        "reasoningTokens",
+        "thought_tokens",
+        "thoughtTokens",
+    ]);
+    if input_tokens == 0
+        && output_tokens == 0
+        && cached_tokens == 0
+        && cache_creation_tokens == 0
+        && reasoning_tokens == 0
+    {
+        return None;
+    }
+    Some(TokenUsage {
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        cache_creation_tokens,
+        reasoning_tokens,
+    })
+}
+
+fn parse_prompt_response_usage(resp: &PromptResponse) -> Option<TokenUsage> {
+    if let Some(u) = resp.usage.as_ref() {
+        return Some(TokenUsage {
+            input_tokens: u.input_tokens,
+            output_tokens: u.output_tokens,
+            cached_tokens: u.cached_read_tokens.unwrap_or(0),
+            cache_creation_tokens: u.cached_write_tokens.unwrap_or(0),
+            reasoning_tokens: u.thought_tokens.unwrap_or(0),
+        });
+    }
+    parse_acp_meta_usage(resp.meta.as_ref())
+}
+
+fn usage_delta(target: &TokenUsage, current: &TokenUsage) -> TokenUsage {
+    TokenUsage {
+        input_tokens: target.input_tokens.saturating_sub(current.input_tokens),
+        output_tokens: target.output_tokens.saturating_sub(current.output_tokens),
+        cached_tokens: target.cached_tokens.saturating_sub(current.cached_tokens),
+        cache_creation_tokens: target
+            .cache_creation_tokens
+            .saturating_sub(current.cache_creation_tokens),
+        reasoning_tokens: target
+            .reasoning_tokens
+            .saturating_sub(current.reasoning_tokens),
+    }
+}
+
+fn merge_usage_max(dst: &mut TokenUsage, src: &TokenUsage) {
+    dst.input_tokens = dst.input_tokens.max(src.input_tokens);
+    dst.output_tokens = dst.output_tokens.max(src.output_tokens);
+    dst.cached_tokens = dst.cached_tokens.max(src.cached_tokens);
+    dst.cache_creation_tokens = dst.cache_creation_tokens.max(src.cache_creation_tokens);
+    dst.reasoning_tokens = dst.reasoning_tokens.max(src.reasoning_tokens);
 }
 
 pub struct AcpAgentAdapter {
@@ -2612,6 +2693,27 @@ fn evaluate_sync_policy(
                 }
             }
         }
+        AcpPermissionPolicy::ApproveSafeAndBlackboard => {
+            if bb_tool_identity(view).is_some() {
+                match validate_blackboard_request(view, &[]) {
+                    Ok(()) => AcpPermissionDecision::Approve {
+                        prefer_always: false,
+                    },
+                    Err(reason) => AcpPermissionDecision::Deny { reason },
+                }
+            } else if is_safe_permission_request(view) {
+                AcpPermissionDecision::Approve {
+                    prefer_always: false,
+                }
+            } else {
+                AcpPermissionDecision::Deny {
+                    reason: format!(
+                        "fail-closed policy ApproveSafeAndBlackboard denied '{}'",
+                        view.title
+                    ),
+                }
+            }
+        }
         AcpPermissionPolicy::ApproveBlackboardAndWorkspace(cfg) => {
             evaluate_workspace_policy(cfg, view)
         }
@@ -2725,12 +2827,17 @@ impl AgentExecutor for AcpAgentAdapter {
         let drain_kind = executor_kind.clone();
         let max_tokens = task.budget.max_tokens;
 
-        let drainer_handle: JoinHandle<(String, u64)> = tokio::spawn(async move {
+        let drainer_handle: JoinHandle<(String, TokenUsage, usize)> = tokio::spawn(async move {
             let mut accumulated = String::new();
-            let mut last_used_tokens: u64 = 0;
+            let mut total_usage = TokenUsage::default();
+            let mut last_cumulative = TokenUsage::default();
+            let mut tool_steps: usize = 0;
 
             let mut handle_item = async |item: StreamItem| match item {
                 StreamItem::Event(payload) => {
+                    if matches!(payload, EventPayload::ToolResult { .. }) {
+                        tool_steps = tool_steps.saturating_add(1);
+                    }
                     if let Err(err) = drain_session
                         .append_event(EventEnvelope::new(
                             None,
@@ -2746,16 +2853,19 @@ impl AgentExecutor for AcpAgentAdapter {
                 StreamItem::TextChunk(text) => {
                     accumulated.push_str(&text);
                 }
-                StreamItem::Usage { used } => {
-                    if used > last_used_tokens {
-                        let delta = used - last_used_tokens;
-                        last_used_tokens = used;
-                        let usage_delta = TokenUsage {
-                            input_tokens: delta,
-                            ..TokenUsage::default()
-                        };
-                        let _ = drain_session.record_usage(&usage_delta).await;
+                StreamItem::Usage { usage, cumulative } => {
+                    let delta = if cumulative {
+                        let d = usage_delta(&usage, &last_cumulative);
+                        merge_usage_max(&mut last_cumulative, &usage);
+                        d
+                    } else {
+                        usage
+                    };
+                    if delta != TokenUsage::default() {
+                        total_usage.accumulate(&delta);
+                        let _ = drain_session.record_usage(&delta).await;
                     }
+                    let used = total_usage.total_tokens();
                     if max_tokens > 0 && used >= max_tokens {
                         let _ = budget_tx.send(Some(format!(
                             "max_tokens ({max_tokens}) exceeded: {used} tokens used"
@@ -2783,7 +2893,7 @@ impl AgentExecutor for AcpAgentAdapter {
                     }
                 }
             }
-            (accumulated, last_used_tokens)
+            (accumulated, total_usage, tool_steps)
         });
 
         let stderr_tx = stream_tx.clone();
@@ -2806,6 +2916,9 @@ impl AgentExecutor for AcpAgentAdapter {
 
         let notif_tx = stream_tx.clone();
         let notif_exec_id = executor_id.clone();
+        let active_tools: Arc<std::sync::Mutex<HashMap<String, (String, std::time::Instant)>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let notif_active_tools = Arc::clone(&active_tools);
 
         let perm_policy = self.config.permission_policy.clone();
         let perm_tx = stream_tx.clone();
@@ -2876,7 +2989,19 @@ impl AgentExecutor for AcpAgentAdapter {
                             }
                         }
                         SessionUpdate::ToolCall(tc) => {
-                            let tool_name = tc.name.clone().unwrap_or_else(|| tc.title.clone());
+                            let call_id_str = tc.tool_call_id.to_string();
+                            let tool_name = tc
+                                .name
+                                .clone()
+                                .filter(|n| !n.trim().is_empty())
+                                .or_else(|| (!tc.title.trim().is_empty()).then(|| tc.title.clone()))
+                                .unwrap_or_else(|| "acp_tool".to_owned());
+                            if let Ok(mut active) = notif_active_tools.lock() {
+                                active.insert(
+                                    call_id_str.clone(),
+                                    (tool_name.clone(), std::time::Instant::now()),
+                                );
+                            }
                             let args = tc.raw_input.clone().unwrap_or_else(|| {
                                 json!({
                                     "title": tc.title,
@@ -2884,7 +3009,7 @@ impl AgentExecutor for AcpAgentAdapter {
                                 })
                             });
                             let _ = notif_tx.send(StreamItem::Event(EventPayload::ToolCall {
-                                call_id: ToolCallId::from_string(tc.tool_call_id.to_string()),
+                                call_id: ToolCallId::from_string(call_id_str),
                                 tool_name,
                                 arguments: args,
                             }));
@@ -2896,11 +3021,26 @@ impl AgentExecutor for AcpAgentAdapter {
                                 Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
                             );
                             if is_terminal || tcu.fields.raw_output.is_some() {
+                                let call_id_str = tcu.tool_call_id.to_string();
+                                let tracked = notif_active_tools
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut active| active.remove(&call_id_str));
+                                let (tracked_name, duration_ms) = match tracked {
+                                    Some((name, started)) => {
+                                        (Some(name), started.elapsed().as_millis() as u64)
+                                    }
+                                    None => (None, 0),
+                                };
                                 let tool_name = tcu
                                     .fields
                                     .name
                                     .clone()
-                                    .or_else(|| tcu.fields.title.clone())
+                                    .filter(|n| !n.trim().is_empty())
+                                    .or(tracked_name)
+                                    .or_else(|| {
+                                        tcu.fields.title.clone().filter(|t| !t.trim().is_empty())
+                                    })
                                     .unwrap_or_else(|| "acp_tool".to_owned());
                                 let content = tcu
                                     .fields
@@ -2913,10 +3053,10 @@ impl AgentExecutor for AcpAgentAdapter {
                                     ToolOutput::ok(content)
                                 };
                                 let _ = notif_tx.send(StreamItem::Event(EventPayload::ToolResult {
-                                    call_id: ToolCallId::from_string(tcu.tool_call_id.to_string()),
+                                    call_id: ToolCallId::from_string(call_id_str),
                                     tool_name,
                                     output,
-                                    duration_ms: 0,
+                                    duration_ms,
                                 }));
                             } else {
                                 let summary = serde_json::to_string(&tcu)
@@ -2956,7 +3096,21 @@ impl AgentExecutor for AcpAgentAdapter {
                             ));
                         }
                         SessionUpdate::UsageUpdate(usage) => {
-                            let _ = notif_tx.send(StreamItem::Usage { used: usage.used });
+                            let parsed = parse_acp_meta_usage(usage.meta.as_ref())
+                                .map(|mut u| {
+                                    if u.total_tokens() == 0 && usage.used > 0 {
+                                        u.input_tokens = usage.used;
+                                    }
+                                    u
+                                })
+                                .unwrap_or(TokenUsage {
+                                    input_tokens: usage.used,
+                                    ..TokenUsage::default()
+                                });
+                            let _ = notif_tx.send(StreamItem::Usage {
+                                usage: parsed,
+                                cumulative: true,
+                            });
                             let _ = notif_tx.send(StreamItem::Event(
                                 EventPayload::ExternalAgentOutput {
                                     executor_id: notif_exec_id.clone(),
@@ -2964,6 +3118,10 @@ impl AgentExecutor for AcpAgentAdapter {
                                     content: json!({
                                         "used": usage.used,
                                         "size": usage.size,
+                                        "input_tokens": parsed.input_tokens,
+                                        "output_tokens": parsed.output_tokens,
+                                        "cached_tokens": parsed.cached_tokens,
+                                        "reasoning_tokens": parsed.reasoning_tokens,
                                     })
                                     .to_string(),
                                     is_final: false,
@@ -3152,8 +3310,10 @@ impl AgentExecutor for AcpAgentAdapter {
                     res = &mut prompt_fut => {
                         match res {
                             Ok(prompt_resp) => {
+                                let prompt_usage = parse_prompt_response_usage(&prompt_resp);
                                 if let Ok(mut guard) = inner_slot.lock() {
                                     guard.stop_reason = Some(prompt_resp.stop_reason);
+                                    guard.prompt_usage = prompt_usage;
                                 }
                             }
                             Err(err) => {
@@ -3208,7 +3368,7 @@ impl AgentExecutor for AcpAgentAdapter {
 
         let _ = drain_stop_tx.send(true);
         drop(stream_tx);
-        let (final_output, used_tokens) = drainer_handle
+        let (final_output, mut used_tokens, tool_steps) = drainer_handle
             .await
             .map_err(|err| CoreError::InvalidState(format!("ACP event drainer failed: {err}")))?;
 
@@ -3220,8 +3380,37 @@ impl AgentExecutor for AcpAgentAdapter {
                 token_budget_reason: g.token_budget_reason.clone(),
                 cancelled: g.cancelled,
                 error: g.error.clone(),
+                prompt_usage: g.prompt_usage,
             })
             .map_err(|_| CoreError::InvalidState("ACP result slot lock poisoned".to_owned()))?;
+
+        if let Some(pu) = slot.prompt_usage {
+            let delta = usage_delta(&pu, &used_tokens);
+            if delta != TokenUsage::default() {
+                used_tokens.accumulate(&delta);
+                let _ = ctx.session.record_usage(&delta).await;
+                let _ = ctx
+                    .session
+                    .append_event(EventEnvelope::new(
+                        None,
+                        ctx.agent_id.clone(),
+                        executor_kind.clone(),
+                        EventPayload::ExternalAgentOutput {
+                            executor_id: executor_id.clone(),
+                            stream: "usage".to_owned(),
+                            content: json!({
+                                "input_tokens": used_tokens.input_tokens,
+                                "output_tokens": used_tokens.output_tokens,
+                                "cached_tokens": used_tokens.cached_tokens,
+                                "reasoning_tokens": used_tokens.reasoning_tokens,
+                            })
+                            .to_string(),
+                            is_final: true,
+                        },
+                    ))
+                    .await;
+            }
+        }
 
         if slot.cancelled
             || matches!(outer_outcome, OuterConnectOutcome::Cancelled)
@@ -3247,7 +3436,7 @@ impl AgentExecutor for AcpAgentAdapter {
                 ))
                 .await?;
             ctx.session.set_status(SessionStatus::Failed).await?;
-            let steps = ctx.session.increment_step().await?;
+            let steps = ctx.session.increment_step().await?.max(tool_steps);
             let head_event_id = ctx.session.head_event().await?;
             return Ok(AgentRunOutcome {
                 task_id: task.task_id,
@@ -3255,23 +3444,21 @@ impl AgentExecutor for AcpAgentAdapter {
                 executor_kind,
                 final_output,
                 steps,
-                usage: TokenUsage {
-                    input_tokens: used_tokens,
-                    ..TokenUsage::default()
-                },
+                usage: used_tokens,
                 head_event_id,
                 verified: false,
                 termination: RunTermination::BudgetExceeded { reason },
             });
         }
 
+        let used_total = used_tokens.total_tokens();
         let token_budget_reason = slot
             .token_budget_reason
             .or_else(|| budget_rx.borrow().clone())
             .or_else(|| {
-                if max_tokens > 0 && used_tokens >= max_tokens {
+                if max_tokens > 0 && used_total >= max_tokens {
                     Some(format!(
-                        "max_tokens ({max_tokens}) exceeded: {used_tokens} tokens used"
+                        "max_tokens ({max_tokens}) exceeded: {used_total} tokens used"
                     ))
                 } else {
                     None
@@ -3293,7 +3480,7 @@ impl AgentExecutor for AcpAgentAdapter {
                 ))
                 .await?;
             ctx.session.set_status(SessionStatus::Failed).await?;
-            let steps = ctx.session.increment_step().await?;
+            let steps = ctx.session.increment_step().await?.max(tool_steps);
             let head_event_id = ctx.session.head_event().await?;
             return Ok(AgentRunOutcome {
                 task_id: task.task_id,
@@ -3301,10 +3488,7 @@ impl AgentExecutor for AcpAgentAdapter {
                 executor_kind,
                 final_output,
                 steps,
-                usage: TokenUsage {
-                    input_tokens: used_tokens,
-                    ..TokenUsage::default()
-                },
+                usage: used_tokens,
                 head_event_id,
                 verified: false,
                 termination: RunTermination::BudgetExceeded { reason },
@@ -3377,7 +3561,7 @@ impl AgentExecutor for AcpAgentAdapter {
                 SessionStatus::Failed
             })
             .await?;
-        let steps = ctx.session.increment_step().await?;
+        let steps = ctx.session.increment_step().await?.max(tool_steps);
         let head_event_id = ctx.session.head_event().await?;
 
         Ok(AgentRunOutcome {
@@ -3386,10 +3570,7 @@ impl AgentExecutor for AcpAgentAdapter {
             executor_kind,
             final_output,
             steps,
-            usage: TokenUsage {
-                input_tokens: used_tokens,
-                ..TokenUsage::default()
-            },
+            usage: used_tokens,
             head_event_id,
             verified,
             termination,

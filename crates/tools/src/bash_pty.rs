@@ -1,16 +1,15 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
-use std::path::PathBuf;
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use qioqio_core::{CoreResult, ExecRequest, Tool, ToolContext, ToolOutput, ToolSpec};
+use qioqio_sandbox::{LocalSandboxConfig, run_local_sandboxed_pty};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::error::{ToolError, ToolsResult};
+use crate::error::ToolError;
 use crate::fs_tools::{build_object_schema, resolve_workspace_path};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -47,121 +46,6 @@ struct PtyRunResult {
     cancelled: bool,
     truncated: bool,
     duration_ms: u64,
-}
-
-fn run_local_pty(
-    command: String,
-    cwd: PathBuf,
-    env: BTreeMap<String, String>,
-    timeout_ms: u64,
-    max_output_bytes: usize,
-    cancel: Option<tokio::sync::watch::Receiver<bool>>,
-) -> ToolsResult<PtyRunResult> {
-    let pty_system = native_pty_system();
-    let pair = pty_system
-        .openpty(PtySize {
-            rows: 24,
-            cols: 120,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|e| ToolError::Sandbox(format!("failed to open PTY: {e}")))?;
-
-    let mut cmd = CommandBuilder::new("bash");
-    cmd.arg("-c");
-    cmd.arg(&command);
-    cmd.cwd(&cwd);
-    for (k, v) in &env {
-        cmd.env(k, v);
-    }
-
-    let mut child = pair
-        .slave
-        .spawn_command(cmd)
-        .map_err(|e| ToolError::Sandbox(format!("failed to spawn bash in PTY: {e}")))?;
-    // Immediately drop slave so master reader observes EOF once child exits.
-    drop(pair.slave);
-
-    // Do NOT call pair.master.take_writer() unless sending stdin, because
-    // UnixMasterWriter::drop injects `\n^D` into the PTY master.
-    let mut reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|e| ToolError::Sandbox(format!("failed to clone PTY reader: {e}")))?;
-
-    let reader_handle = std::thread::spawn(move || {
-        let mut captured = Vec::new();
-        let mut truncated = false;
-        let mut buf = [0u8; 4096];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if captured.len() < max_output_bytes {
-                        let remaining = max_output_bytes - captured.len();
-                        let take = n.min(remaining);
-                        captured.extend_from_slice(&buf[..take]);
-                        if take < n {
-                            truncated = true;
-                        }
-                    } else {
-                        truncated = true;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        (captured, truncated)
-    });
-
-    let start = Instant::now();
-    let timeout = Duration::from_millis(timeout_ms);
-    let mut timed_out = false;
-    let mut cancelled = false;
-
-    let status = loop {
-        if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
-            cancelled = true;
-            let _ = child.kill();
-            break child
-                .wait()
-                .map_err(|e| ToolError::Io(std::io::Error::other(e.to_string())))?;
-        }
-
-        if let Some(exit_status) = child
-            .try_wait()
-            .map_err(|e| ToolError::Io(std::io::Error::other(e.to_string())))?
-        {
-            break exit_status;
-        }
-
-        if start.elapsed() >= timeout {
-            timed_out = true;
-            let _ = child.kill();
-            break child
-                .wait()
-                .map_err(|e| ToolError::Io(std::io::Error::other(e.to_string())))?;
-        }
-
-        std::thread::sleep(Duration::from_millis(15));
-    };
-
-    drop(pair.master);
-
-    let (captured, truncated) = reader_handle.join().unwrap_or_else(|_| (Vec::new(), false));
-    let output = String::from_utf8_lossy(&captured).into_owned();
-    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let exit_code = i32::try_from(status.exit_code()).unwrap_or(1);
-
-    Ok(PtyRunResult {
-        exit_code,
-        output,
-        timed_out,
-        cancelled,
-        truncated,
-        duration_ms,
-    })
 }
 
 #[async_trait]
@@ -337,18 +221,26 @@ impl Tool for BashPtyTool {
         }
 
         let cancel = ctx.cancel.clone();
-        let pty_res = tokio::task::spawn_blocking(move || {
-            run_local_pty(
-                parsed.command,
-                resolved_cwd,
-                merged_env,
-                timeout_ms,
-                max_output_bytes,
-                cancel,
-            )
-        })
-        .await
-        .map_err(|e| ToolError::Sandbox(format!("PTY blocking task failed: {e}")))??;
+        let os_res = run_local_sandboxed_pty(
+            parsed.command,
+            ctx.workspace_root.clone(),
+            ctx.work_dir.clone(),
+            resolved_cwd,
+            merged_env,
+            timeout_ms,
+            max_output_bytes,
+            cancel,
+            LocalSandboxConfig::default(),
+        )
+        .await?;
+        let pty_res = PtyRunResult {
+            exit_code: os_res.exit_code,
+            output: os_res.output,
+            timed_out: os_res.timed_out,
+            cancelled: os_res.cancelled,
+            truncated: os_res.truncated,
+            duration_ms: os_res.duration_ms,
+        };
 
         if pty_res.cancelled {
             return Err(ToolError::Cancelled.into());

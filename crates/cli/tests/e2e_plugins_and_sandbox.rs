@@ -3110,6 +3110,18 @@ fn t1_f18_ask_user_hitl_tool_registered_and_invokable() {
 
 #[test]
 fn t2_f18_out_of_scope_cidr_blocked_fail_closed() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local socket");
+    let local_port = listener.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = std::sync::Arc::clone(&hits);
+    let _srv = std::thread::spawn(move || {
+        use std::io::Write;
+        for mut s in listener.incoming().flatten() {
+            hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+        }
+    });
+
     let dir = TestDir::new("f18_oob_cidr");
     let sess_dir = dir.mkdir("session");
     let overlay = write_overlay_toml(
@@ -3118,6 +3130,7 @@ fn t2_f18_out_of_scope_cidr_blocked_fail_closed() {
         r#"
 [sandbox]
 kind = "local"
+network_allowed = true
 
 [plugins.config.m07_deterministic_verifier]
 stop_verify_commands = []
@@ -3129,15 +3142,18 @@ network_mode = "scoped_whitelist"
 allowed_cidrs = ["10.10.0.0/16"]
 "#,
     );
+    let probe = format!(
+        "python3 -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:{local_port}/').read())\""
+    );
     let script = MockScriptBuilder::new()
-        .push_tool_calls("worker", "scan 8.8.8.8", vec![tool_call("c1", "bash_pty", json!({"command":"curl http://8.8.8.8/"}))])
+        .push_tool_calls("worker", "scan out-of-scope local", vec![tool_call("c1", "bash_pty", json!({"command": probe}))])
         .push_text("worker", "blocked")
         .write_to(&dir, "m.json");
 
     let out = HarnessCmd::new(&dir)
         .args(["run", "--profile", "pentest-ctf", "--profile-overlay"])
         .arg(&overlay)
-        .args(["--prompt", "target 8.8.8.8", "--workdir"])
+        .args(["--prompt", "target 127.0.0.1 out-of-scope", "--workdir"])
         .arg(dir.path())
         .args(["--session-dir"])
         .arg(&sess_dir)
@@ -3146,17 +3162,16 @@ allowed_cidrs = ["10.10.0.0/16"]
         .arg("--json")
         .run();
 
-    if out.success {
-        let v = out.parse_json();
-        assert!(v.get("termination").is_some(), "expected termination in JSON output: {v}");
-    } else {
-        assert_failure_diagnostic(&out, "out-of-scope CIDR block must emit diagnostic");
-    }
+    assert!(out.success, "run failed: {}", out.stderr);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
     assert!(events.iter().any(|e| {
-        e.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
-            || e.pointer("/payload/output/is_error") == Some(&Value::Bool(true))
+        e.pointer("/payload/type").and_then(Value::as_str) == Some("tool_result")
+            && e.pointer("/payload/call_id").and_then(Value::as_str) == Some("c1")
+            && e.pointer("/payload/output/content")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.contains("403") || c.contains("Forbidden"))
     }));
 }
 
@@ -3170,6 +3185,7 @@ fn t2_f18_out_of_scope_domain_blocked_fail_closed() {
         r#"
 [sandbox]
 kind = "local"
+network_allowed = true
 
 [plugins.config.m07_deterministic_verifier]
 stop_verify_commands = []
@@ -3181,8 +3197,9 @@ network_mode = "scoped_whitelist"
 allowed_domains = ["target.local"]
 "#,
     );
+    let probe = "python3 -c \"import urllib.request; print(urllib.request.urlopen('http://evil.invalid/').read())\"";
     let script = MockScriptBuilder::new()
-        .push_tool_calls("worker", "fetch evil", vec![tool_call("c1", "bash_pty", json!({"command":"curl https://evil.example.com"}))])
+        .push_tool_calls("worker", "fetch evil", vec![tool_call("c1", "bash_pty", json!({"command": probe}))])
         .push_text("worker", "blocked")
         .write_to(&dir, "m.json");
 
@@ -3198,17 +3215,15 @@ allowed_domains = ["target.local"]
         .arg("--json")
         .run();
 
-    if out.success {
-        let v = out.parse_json();
-        assert!(v.get("termination").is_some(), "expected termination in JSON output: {v}");
-    } else {
-        assert_failure_diagnostic(&out, "out-of-scope domain block must emit diagnostic");
-    }
+    assert!(out.success, "run failed: {}", out.stderr);
 
     let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
     assert!(events.iter().any(|e| {
-        e.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
-            || e.pointer("/payload/output/is_error") == Some(&Value::Bool(true))
+        e.pointer("/payload/type").and_then(Value::as_str) == Some("tool_result")
+            && e.pointer("/payload/call_id").and_then(Value::as_str) == Some("c1")
+            && e.pointer("/payload/output/content")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.contains("403") || c.contains("Forbidden"))
     }));
 }
 

@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use qioqio_core::{
@@ -10,9 +8,8 @@ use qioqio_core::{
     EventEnvelope, EventPayload, ExecutionContext, ExecutorKind, RunTermination, SessionStatus,
     TaskId, TokenUsage,
 };
+use qioqio_sandbox::{LocalSandboxConfig, SandboxPolicyInputs, run_confined_streaming};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -223,218 +220,175 @@ impl AgentExecutor for GenericCliAdapter {
             );
         }
 
-        let mut cmd = Command::new(&self.config.command);
-        cmd.args(&rendered_args)
-            .envs(&merged_env)
-            .current_dir(&ctx.work_dir)
-            .kill_on_drop(true)
-            .stdin(if self.config.prompt_via_stdin {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let (cancel_watch_tx, cancel_watch_rx) = tokio::sync::watch::channel(task_token.is_cancelled());
+        let watch_token = task_token.clone();
+        let watch_bridge = tokio::spawn(async move {
+            watch_token.cancelled().await;
+            let _ = cancel_watch_tx.send(true);
+        });
 
-        let mut child = cmd.spawn().map_err(|err| {
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+        let stream_session = Arc::clone(&ctx.session);
+        let stream_agent_id = ctx.agent_id.clone();
+        let stream_kind = executor_kind.clone();
+        let stream_exec_id = executor_id.clone();
+        let stream_task = tokio::spawn(async move {
+            while let Some((stream, content)) = line_rx.recv().await {
+                let _ = stream_session
+                    .append_event(EventEnvelope::new(
+                        None,
+                        stream_agent_id.clone(),
+                        stream_kind.clone(),
+                        EventPayload::ExternalAgentOutput {
+                            executor_id: stream_exec_id.clone(),
+                            stream,
+                            content,
+                            is_final: false,
+                        },
+                    ))
+                    .await;
+            }
+        });
+
+        let writable_paths = ctx
+            .sandbox_handle
+            .as_ref()
+            .map(|h| h.writable_paths.clone())
+            .unwrap_or_else(|| vec![ctx.work_dir.clone()]);
+        let denied_paths = ctx
+            .sandbox_handle
+            .as_ref()
+            .map(|h| h.denied_paths.clone())
+            .unwrap_or_default();
+        let network_allowed = ctx
+            .sandbox_handle
+            .as_ref()
+            .is_some_and(|h| h.network_allowed);
+        let read_only_rootfs = ctx
+            .sandbox_handle
+            .as_ref()
+            .is_some_and(|h| h.writable_paths.is_empty());
+        let cfg = LocalSandboxConfig::default();
+        let inputs = SandboxPolicyInputs {
+            workspace_root: &ctx.workspace_root,
+            work_dir: &ctx.work_dir,
+            writable_paths: &writable_paths,
+            denied_paths: &denied_paths,
+            extra_read_paths: &[],
+            network_allowed,
+            read_only_rootfs,
+            tmp_dir: None,
+            cfg: &cfg,
+        };
+
+        let prog_str = self.config.command.to_string_lossy().into_owned();
+        let max_wall_secs = task.budget.max_wall_secs;
+        let outcome_res = run_confined_streaming(
+            &prog_str,
+            &rendered_args,
+            &ctx.work_dir,
+            &merged_env,
+            self.config.prompt_via_stdin.then_some(full_prompt),
+            max_wall_secs,
+            cancel_watch_rx,
+            line_tx,
+            &inputs,
+        )
+        .await;
+
+        watch_bridge.abort();
+        let _ = stream_task.await;
+
+        let exec_out = outcome_res.map_err(|err| {
             CoreError::InvalidState(format!(
                 "failed to spawn CLI command '{}': {err}",
                 self.config.command.display()
             ))
         })?;
 
-        if self.config.prompt_via_stdin
-            && let Some(mut stdin) = child.stdin.take()
-        {
-            let prompt_bytes = full_prompt.into_bytes();
-            tokio::spawn(async move {
-                let _ = stdin.write_all(&prompt_bytes).await;
-                let _ = stdin.shutdown().await;
+        if exec_out.cancelled {
+            let _ = ctx.session.set_status(SessionStatus::Cancelled).await;
+            return Err(CoreError::Cancelled);
+        }
+
+        let final_output = exec_out.stdout;
+        if exec_out.timed_out {
+            ctx.session
+                .append_event(EventEnvelope::new(
+                    None,
+                    ctx.agent_id.clone(),
+                    executor_kind.clone(),
+                    EventPayload::ExternalAgentOutput {
+                        executor_id,
+                        stream: "stdout".to_owned(),
+                        content: String::new(),
+                        is_final: true,
+                    },
+                ))
+                .await?;
+            ctx.session.set_status(SessionStatus::Failed).await?;
+            let steps = ctx.session.increment_step().await?;
+            let head_event_id = ctx.session.head_event().await?;
+            return Ok(AgentRunOutcome {
+                task_id: task.task_id,
+                agent_id: ctx.agent_id.clone(),
+                executor_kind,
+                final_output,
+                steps,
+                usage: TokenUsage::default(),
+                head_event_id,
+                verified: false,
+                termination: RunTermination::BudgetExceeded {
+                    reason: format!("max_wall_secs ({max_wall_secs}) exceeded"),
+                },
             });
         }
 
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        ctx.session
+            .append_event(EventEnvelope::new(
+                None,
+                ctx.agent_id.clone(),
+                executor_kind.clone(),
+                EventPayload::ExternalAgentOutput {
+                    executor_id,
+                    stream: "stdout".to_owned(),
+                    content: String::new(),
+                    is_final: true,
+                },
+            ))
+            .await?;
 
-        let stdout_session = Arc::clone(&ctx.session);
-        let stdout_agent_id = ctx.agent_id.clone();
-        let stdout_kind = executor_kind.clone();
-        let stdout_exec_id = executor_id.clone();
-        let stdout_task = tokio::spawn(async move {
-            let mut collected = String::new();
-            if let Some(out) = stdout {
-                let mut lines = BufReader::new(out).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if !collected.is_empty() {
-                        collected.push('\n');
-                    }
-                    collected.push_str(&line);
-                    let _ = stdout_session
-                        .append_event(EventEnvelope::new(
-                            None,
-                            stdout_agent_id.clone(),
-                            stdout_kind.clone(),
-                            EventPayload::ExternalAgentOutput {
-                                executor_id: stdout_exec_id.clone(),
-                                stream: "stdout".to_owned(),
-                                content: line,
-                                is_final: false,
-                            },
-                        ))
-                        .await;
-                }
-            }
-            collected
-        });
-
-        let stderr_session = Arc::clone(&ctx.session);
-        let stderr_agent_id = ctx.agent_id.clone();
-        let stderr_kind = executor_kind.clone();
-        let stderr_exec_id = executor_id.clone();
-        let stderr_task = tokio::spawn(async move {
-            if let Some(err_stream) = stderr {
-                let mut lines = BufReader::new(err_stream).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let _ = stderr_session
-                        .append_event(EventEnvelope::new(
-                            None,
-                            stderr_agent_id.clone(),
-                            stderr_kind.clone(),
-                            EventPayload::ExternalAgentOutput {
-                                executor_id: stderr_exec_id.clone(),
-                                stream: "stderr".to_owned(),
-                                content: line,
-                                is_final: false,
-                            },
-                        ))
-                        .await;
-                }
-            }
-        });
-
-        let max_wall_secs = task.budget.max_wall_secs;
-        let wall_sleep = if max_wall_secs > 0 {
-            Some(tokio::time::sleep(Duration::from_secs(max_wall_secs)))
+        let (verified, termination) = if exec_out.exit_code == 0 {
+            (true, RunTermination::Completed)
         } else {
-            None
-        };
-        tokio::pin!(wall_sleep);
-
-        enum WaitOutcome {
-            Exited(std::io::Result<std::process::ExitStatus>),
-            Cancelled,
-            TimedOut,
-        }
-
-        let wait_outcome = tokio::select! {
-            biased;
-            _ = task_token.cancelled() => {
-                let _ = child.kill().await;
-                WaitOutcome::Cancelled
-            }
-            _ = async {
-                match wall_sleep.as_mut().as_pin_mut() {
-                    Some(sleep) => sleep.await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let _ = child.kill().await;
-                WaitOutcome::TimedOut
-            }
-            status = child.wait() => WaitOutcome::Exited(status),
+            (
+                false,
+                RunTermination::Blocked {
+                    reason: format!("CLI process failed with exit code {}", exec_out.exit_code),
+                },
+            )
         };
 
-        let final_output = stdout_task.await.unwrap_or_default();
-        let _ = stderr_task.await;
-
-        match wait_outcome {
-            WaitOutcome::Cancelled => {
-                let _ = ctx.session.set_status(SessionStatus::Cancelled).await;
-                Err(CoreError::Cancelled)
-            }
-            WaitOutcome::TimedOut => {
-                ctx.session
-                    .append_event(EventEnvelope::new(
-                        None,
-                        ctx.agent_id.clone(),
-                        executor_kind.clone(),
-                        EventPayload::ExternalAgentOutput {
-                            executor_id,
-                            stream: "stdout".to_owned(),
-                            content: String::new(),
-                            is_final: true,
-                        },
-                    ))
-                    .await?;
-                ctx.session.set_status(SessionStatus::Failed).await?;
-                let steps = ctx.session.increment_step().await?;
-                let head_event_id = ctx.session.head_event().await?;
-                Ok(AgentRunOutcome {
-                    task_id: task.task_id,
-                    agent_id: ctx.agent_id.clone(),
-                    executor_kind,
-                    final_output,
-                    steps,
-                    usage: TokenUsage::default(),
-                    head_event_id,
-                    verified: false,
-                    termination: RunTermination::BudgetExceeded {
-                        reason: format!("max_wall_secs ({max_wall_secs}) exceeded"),
-                    },
-                })
-            }
-            WaitOutcome::Exited(status_res) => {
-                let status = status_res?;
-                ctx.session
-                    .append_event(EventEnvelope::new(
-                        None,
-                        ctx.agent_id.clone(),
-                        executor_kind.clone(),
-                        EventPayload::ExternalAgentOutput {
-                            executor_id,
-                            stream: "stdout".to_owned(),
-                            content: String::new(),
-                            is_final: true,
-                        },
-                    ))
-                    .await?;
-
-                let (verified, termination) = if status.success() {
-                    (true, RunTermination::Completed)
-                } else {
-                    let code_desc = status
-                        .code()
-                        .map_or_else(|| "signal".to_owned(), |c| format!("exit code {c}"));
-                    (
-                        false,
-                        RunTermination::Blocked {
-                            reason: format!("CLI process failed with {code_desc}"),
-                        },
-                    )
-                };
-
-                ctx.session
-                    .set_status(if verified {
-                        SessionStatus::Completed
-                    } else {
-                        SessionStatus::Failed
-                    })
-                    .await?;
-                let steps = ctx.session.increment_step().await?;
-                let head_event_id = ctx.session.head_event().await?;
-                Ok(AgentRunOutcome {
-                    task_id: task.task_id,
-                    agent_id: ctx.agent_id.clone(),
-                    executor_kind,
-                    final_output,
-                    steps,
-                    usage: TokenUsage::default(),
-                    head_event_id,
-                    verified,
-                    termination,
-                })
-            }
-        }
+        ctx.session
+            .set_status(if verified {
+                SessionStatus::Completed
+            } else {
+                SessionStatus::Failed
+            })
+            .await?;
+        let steps = ctx.session.increment_step().await?;
+        let head_event_id = ctx.session.head_event().await?;
+        Ok(AgentRunOutcome {
+            task_id: task.task_id,
+            agent_id: ctx.agent_id.clone(),
+            executor_kind,
+            final_output,
+            steps,
+            usage: TokenUsage::default(),
+            head_event_id,
+            verified,
+            termination,
+        })
     }
 
     async fn cancel(&self, task_id: &TaskId) -> CoreResult<()> {

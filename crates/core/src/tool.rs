@@ -85,6 +85,7 @@ pub struct ToolContext {
     pub sandbox: Option<Arc<dyn SandboxProvider>>,
     pub sandbox_handle: Option<SandboxHandle>,
     pub cancel: Option<watch::Receiver<bool>>,
+    pub tool_runner: Option<Arc<dyn ToolRunner>>,
 }
 
 impl fmt::Debug for ToolContext {
@@ -99,6 +100,7 @@ impl fmt::Debug for ToolContext {
             .field("has_sandbox", &self.sandbox.is_some())
             .field("sandbox_handle", &self.sandbox_handle)
             .field("has_cancel", &self.cancel.is_some())
+            .field("has_tool_runner", &self.tool_runner.is_some())
             .finish()
     }
 }
@@ -115,7 +117,13 @@ impl ToolContext {
             sandbox: None,
             sandbox_handle: None,
             cancel: None,
+            tool_runner: None,
         }
+    }
+
+    pub fn with_tool_runner(mut self, runner: Arc<dyn ToolRunner>) -> Self {
+        self.tool_runner = Some(runner);
+        self
     }
 
     pub fn with_work_dir(mut self, work_dir: PathBuf) -> Self {

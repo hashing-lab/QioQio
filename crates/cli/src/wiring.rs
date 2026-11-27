@@ -48,8 +48,7 @@ use qioqio_plugins::m08_clean_critic::{
 use qioqio_plugins::m09_model_router::{ModelRouterConfig, ModelRouterPlugin, StageRouteConfig, WorkflowStage};
 use qioqio_plugins::m10_safety_guard::{
     ApprovalRequest, HitlApprover, SafetyGuardConfig, SafetyGuardPlugin,
-    canonicalize_with_nonexistent_tail, cidr_allowed, collect_paths_from_args,
-    default_sensitive_file_globs, domain_allowed, extract_network_targets, is_env_dump_command,
+    canonicalize_with_nonexistent_tail, default_sensitive_file_globs,
 };
 use qioqio_plugins::m11_multi_agent_orchestrator::{
     MultiAgentOrchestratorConfig, MultiAgentOrchestratorPlugin,
@@ -62,7 +61,13 @@ use qioqio_profiles::{
     CliOverrides, M07DeterministicVerifierConfig, NetworkPolicy, ProfileConfig, RecommendInput,
     RoleBinding, TaskRecommender, TopologyKind, deep_merge_toml, strip_unset_sentinels,
 };
-use qioqio_sandbox::{DockerConfig, DockerProvider, GitWorktreeProvider, LocalProcessProvider};
+use qioqio_sandbox::net_proxy::{
+    cidr_allowed as sandbox_cidr_allowed, domain_allowed as sandbox_domain_allowed,
+};
+use qioqio_sandbox::{
+    DockerConfig, DockerProvider, GitWorktreeProvider, LocalProcessProvider, LocalSandboxConfig,
+    OsNetworkMode,
+};
 use qioqio_tools::{
     ApplyPatchTool, AstGrepWrapperTool, BashPtyTool, CodeModeConfig, DeferredToolMask,
     HashlineEditTool, ReadTool, ToolScheduler, ToolSearchTool, WriteTool,
@@ -477,11 +482,40 @@ fn build_llm_for_role(
 
 type SandboxComponents = (Option<Arc<dyn SandboxProvider>>, Option<Arc<dyn WorktreeMergeQueue>>);
 
+fn build_local_sandbox_config(profile: &ProfileConfig) -> LocalSandboxConfig {
+    let allowed_cidrs = profile
+        .safety
+        .allowed_cidrs
+        .iter()
+        .filter_map(|c| c.parse::<IpNet>().ok())
+        .collect();
+    let network_mode = match profile.safety.network_mode {
+        NetworkPolicy::Offline => OsNetworkMode::Offline,
+        NetworkPolicy::ScopedWhitelist => OsNetworkMode::ScopedWhitelist {
+            allowed_domains: profile.safety.allowed_domains.clone(),
+            allowed_cidrs,
+        },
+        NetworkPolicy::Unrestricted => OsNetworkMode::Unrestricted,
+    };
+    LocalSandboxConfig {
+        fail_closed: profile.safety.fail_closed,
+        network_mode,
+        force_unsupported_for_test: false,
+    }
+}
+
 fn build_sandbox_provider(profile: &ProfileConfig) -> SandboxComponents {
     match profile.sandbox.kind {
-        SandboxKind::Local => (Some(Arc::new(LocalProcessProvider::new())), None),
+        SandboxKind::Local => (
+            Some(Arc::new(
+                LocalProcessProvider::new().with_sandbox_config(build_local_sandbox_config(profile)),
+            )),
+            None,
+        ),
         SandboxKind::GitWorktree => {
-            let wt = Arc::new(GitWorktreeProvider::new());
+            let wt = Arc::new(
+                GitWorktreeProvider::new().with_sandbox_config(build_local_sandbox_config(profile)),
+            );
             let wt_mq: Arc<dyn WorktreeMergeQueue> = Arc::clone(&wt) as Arc<dyn WorktreeMergeQueue>;
             let mq: Arc<dyn WorktreeMergeQueue> = Arc::new(AutoCommitWorktreeQueue::new(wt_mq));
             (Some(wt), Some(mq))
@@ -890,12 +924,6 @@ fn assemble_plugins_and_tools(
             }
             "m10_safety_guard" => {
                 let m10 = &profile.plugins.config.m10_safety_guard;
-                let allowed_cidrs: Vec<IpNet> = profile
-                    .safety
-                    .allowed_cidrs
-                    .iter()
-                    .filter_map(|c| c.parse::<IpNet>().ok())
-                    .collect();
                 let allowed_paths: Vec<PathBuf> = profile
                     .safety
                     .allowed_paths
@@ -908,6 +936,14 @@ fn assemble_plugins_and_tools(
                         }
                     })
                     .collect();
+                let writable_paths: Option<Vec<PathBuf>> = Some(
+                    profile
+                        .sandbox
+                        .writable_paths
+                        .iter()
+                        .map(PathBuf::from)
+                        .collect(),
+                );
                 let mut sensitive_globs = default_sensitive_file_globs();
                 for d in &profile.safety.denied_paths {
                     if !sensitive_globs.contains(d) {
@@ -971,15 +1007,11 @@ fn assemble_plugins_and_tools(
                 }
                 let allowed_env_keys: BTreeSet<String> =
                     profile.safety.env_allowlist.iter().cloned().collect();
-                let enforce_network_scope = profile.safety.fail_closed
-                    || profile.safety.network_mode != NetworkPolicy::Unrestricted;
 
                 let cfg = SafetyGuardConfig {
-                    allowed_cidrs,
-                    allowed_domains: profile.safety.allowed_domains.clone(),
                     allowed_paths,
+                    writable_paths,
                     allow_work_dir: true,
-                    enforce_network_scope,
                     sensitive_file_globs: sensitive_globs,
                     allowed_env_keys,
                     extra_secret_literals: if m10.redact_secrets_in_output {
@@ -1159,6 +1191,159 @@ fn regex_escape_pattern(raw: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+#[derive(Default)]
+struct AcpNetworkTargets {
+    cidrs: Vec<IpNet>,
+    domains: Vec<String>,
+}
+
+fn acp_is_env_dump(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("/proc/self/environ") || lower.contains("export -p") {
+        return true;
+    }
+    lower
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '`'))
+        .any(|tok| {
+            matches!(
+                tok.trim_matches(['"', '\'']),
+                "env" | "printenv" | "/usr/bin/env" | "/bin/env" | "/usr/bin/printenv" | "/bin/printenv"
+            )
+        })
+}
+
+fn acp_collect_structured_paths(val: &Value) -> Vec<String> {
+    fn walk(v: &Value, key_hint: &str, depth: usize, out: &mut Vec<String>) {
+        if depth > 32 {
+            out.push("..".to_owned());
+            return;
+        }
+        match v {
+            Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    return;
+                }
+                let is_path_key = matches!(
+                    key_hint,
+                    "path" | "filepath" | "cwd" | "dir" | "directory" | "target" | "targetpath"
+                        | "targetfile" | "oldpath" | "newpath" | "location" | "locations"
+                        | "uri" | "fileuri"
+                );
+                if is_path_key
+                    || t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+                    || t.starts_with('/')
+                    || t.starts_with("../")
+                    || t.starts_with("~/")
+                {
+                    out.push(t.to_owned());
+                } else if matches!(
+                    key_hint,
+                    "command"
+                        | "cmd"
+                        | "code"
+                        | "script"
+                        | "exec"
+                        | "commandline"
+                        | "shellcommand"
+                        | "runcommand"
+                        | "args"
+                        | "arguments"
+                        | "argv"
+                ) {
+                    for tok in t.split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | ')' | '(' | '$')) {
+                        let c = tok.trim_matches('`');
+                        if c.is_empty() {
+                            continue;
+                        }
+                        if c.starts_with('/')
+                            || c.starts_with("~/")
+                            || c.contains("../")
+                            || c == ".env"
+                            || c.starts_with(".env.")
+                            || c.ends_with(".pem")
+                            || c.ends_with(".key")
+                            || c.starts_with("id_rsa")
+                            || c.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+                        {
+                            out.push(c.to_owned());
+                        }
+                    }
+                }
+            }
+            Value::Array(arr) => arr.iter().for_each(|i| walk(i, key_hint, depth + 1, out)),
+            Value::Object(map) => {
+                for (k, child) in map {
+                    let norm: String = k.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
+                    walk(child, &norm, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(val, "", 0, &mut out);
+    out
+}
+
+fn parse_ipv4_shorthand(raw: &str) -> Option<std::net::IpAddr> {
+    if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+        return Some(ip);
+    }
+    let parts: Vec<&str> = raw.split('.').collect();
+    if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let a = parts[0].parse::<u8>().ok()?;
+    let ip = match parts.len() {
+        2 => {
+            let tail = parts[1].parse::<u32>().ok()?;
+            if tail > 0x00ff_ffff { return None; }
+            std::net::Ipv4Addr::new(a, ((tail >> 16) & 0xff) as u8, ((tail >> 8) & 0xff) as u8, (tail & 0xff) as u8)
+        }
+        3 => {
+            let b = parts[1].parse::<u8>().ok()?;
+            let tail = parts[2].parse::<u16>().ok()?;
+            std::net::Ipv4Addr::new(a, b, (tail >> 8) as u8, (tail & 0xff) as u8)
+        }
+        _ => return None,
+    };
+    Some(std::net::IpAddr::V4(ip))
+}
+
+fn acp_extract_network_targets(val: &Value) -> std::result::Result<AcpNetworkTargets, String> {
+    let mut strings = Vec::new();
+    AcpPolicyGuard::collect_json_strings(val, &mut strings);
+    let mut out = AcpNetworkTargets::default();
+    for raw in strings {
+        for tok in raw.split_whitespace() {
+            let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+            if let Some((_, rest)) = clean.split_once("://") {
+                if clean.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+                    continue;
+                }
+                let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+                let host_only = host_port.rsplit_once('@').map_or(host_port, |(_, h)| h);
+                let host = if let Some(b) = host_only.strip_prefix('[') {
+                    b.split(']').next().unwrap_or("")
+                } else {
+                    host_only.split(':').next().unwrap_or("")
+                };
+                if let Some(ip) = parse_ipv4_shorthand(host) {
+                    out.cidrs.push(IpNet::from(ip));
+                } else if !host.is_empty() {
+                    out.domains.push(host.to_ascii_lowercase());
+                }
+            } else if let Ok(net) = clean.parse::<IpNet>() {
+                out.cidrs.push(net);
+            } else if let Some(ip) = parse_ipv4_shorthand(clean) {
+                out.cidrs.push(IpNet::from(ip));
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Clone)]
@@ -1954,11 +2139,8 @@ impl AcpPolicyGuard {
                 view.title
             ));
         }
-        if is_env_dump_command(&json!({ "command": view.title }))
-            || view
-                .tool_name
-                .as_deref()
-                .is_some_and(|name| is_env_dump_command(&json!({ "command": name })))
+        if acp_is_env_dump(&view.title)
+            || view.tool_name.as_deref().is_some_and(acp_is_env_dump)
         {
             return Err(format!(
                 "fail-closed M10 blocked env-dump tokens in blackboard request '{}'",
@@ -2191,7 +2373,7 @@ impl AcpPolicyGuard {
     fn collect_acp_supplemental_paths(
         &self,
         val: &Value,
-        tool_name: &str,
+        _tool_name: &str,
         depth: usize,
         key_ctx: &str,
         out: &mut Vec<String>,
@@ -2297,7 +2479,7 @@ impl AcpPolicyGuard {
                     other => other,
                 };
                 for item in arr {
-                    self.collect_acp_supplemental_paths(item, tool_name, depth + 1, elem_ctx, out);
+                    self.collect_acp_supplemental_paths(item, _tool_name, depth + 1, elem_ctx, out);
                 }
             }
             Value::Object(map) => {
@@ -2305,12 +2487,7 @@ impl AcpPolicyGuard {
                 Self::collect_command_strings(val, depth, &mut cmd_strings);
                 for cmd_str in cmd_strings {
                     Self::push_filtered_paths(
-                        collect_paths_from_args(
-                            tool_name,
-                            &json!({ "command": cmd_str }),
-                            &self.effective_root,
-                            &self.sensitive_globset,
-                        ),
+                        acp_collect_structured_paths(&json!({ "command": cmd_str })),
                         out,
                     );
                 }
@@ -2329,7 +2506,7 @@ impl AcpPolicyGuard {
                     } else {
                         "other"
                     };
-                    self.collect_acp_supplemental_paths(v, tool_name, depth + 1, child_ctx, out);
+                    self.collect_acp_supplemental_paths(v, _tool_name, depth + 1, child_ctx, out);
                 }
             }
             _ => {}
@@ -2355,41 +2532,20 @@ impl AcpPolicyGuard {
         if let Some(raw) = &view.raw_input {
             match raw {
                 Value::Object(_) => {
-                    Self::push_filtered_paths(
-                        collect_paths_from_args(
-                            tool_name,
-                            raw,
-                            &self.effective_root,
-                            &self.sensitive_globset,
-                        ),
-                        &mut out,
-                    );
+                    Self::push_filtered_paths(acp_collect_structured_paths(raw), &mut out);
                     self.collect_acp_supplemental_paths(raw, tool_name, 0, "root", &mut out);
                     Self::collect_recursive_patch_paths(raw, tool_is_patch, 0, &mut out);
                 }
                 Value::String(s) => {
                     Self::push_filtered_paths(
-                        collect_paths_from_args(
-                            tool_name,
-                            &json!({ "command": s }),
-                            &self.effective_root,
-                            &self.sensitive_globset,
-                        ),
+                        acp_collect_structured_paths(&json!({ "command": s })),
                         &mut out,
                     );
                     out.extend(Self::extract_embedded_file_uris(s));
                 }
                 Value::Array(_) => {
                     let wrapped = json!({ "args": raw });
-                    Self::push_filtered_paths(
-                        collect_paths_from_args(
-                            tool_name,
-                            &wrapped,
-                            &self.effective_root,
-                            &self.sensitive_globset,
-                        ),
-                        &mut out,
-                    );
+                    Self::push_filtered_paths(acp_collect_structured_paths(&wrapped), &mut out);
                     self.collect_acp_supplemental_paths(&wrapped, tool_name, 0, "root", &mut out);
                     Self::collect_recursive_patch_paths(&wrapped, tool_is_patch, 0, &mut out);
                 }
@@ -2398,12 +2554,7 @@ impl AcpPolicyGuard {
         }
 
         Self::push_filtered_paths(
-            collect_paths_from_args(
-                tool_name,
-                &json!({ "command": view.title }),
-                &self.effective_root,
-                &self.sensitive_globset,
-            ),
+            acp_collect_structured_paths(&json!({ "command": view.title })),
             &mut out,
         );
         out.extend(Self::extract_embedded_file_uris(&view.title));
@@ -2473,11 +2624,8 @@ impl AcpPolicyGuard {
             return Ok(Vec::new());
         }
 
-        if is_env_dump_command(&json!({ "command": view.title }))
-            || view
-                .tool_name
-                .as_deref()
-                .is_some_and(|name| is_env_dump_command(&json!({ "command": name })))
+        if acp_is_env_dump(&view.title)
+            || view.tool_name.as_deref().is_some_and(acp_is_env_dump)
         {
             return Err(format!(
                 "fail-closed M10 blocked env-dump command in '{}'",
@@ -2488,7 +2636,7 @@ impl AcpPolicyGuard {
             let mut cmd_strings = Vec::new();
             Self::collect_command_strings(raw, 0, &mut cmd_strings);
             for s in cmd_strings {
-                if is_env_dump_command(&json!({ "command": s })) {
+                if acp_is_env_dump(&s) {
                     return Err(format!(
                         "fail-closed M10 blocked env-dump command in '{}'",
                         view.title
@@ -2537,17 +2685,22 @@ impl AcpPolicyGuard {
                 vals_to_scan.push(json!({ "text": view.title }));
             }
             for val in &vals_to_scan {
-                let targets = extract_network_targets(val)
+                let targets = acp_extract_network_targets(val)
                     .map_err(|err| format!("fail-closed M10 network guard: {err}"))?;
                 for cidr in targets.cidrs {
-                    if !cidr_allowed(cidr, &self.allowed_cidrs) {
+                    let allowed = self
+                        .allowed_cidrs
+                        .iter()
+                        .any(|net| net.contains(&cidr.addr()))
+                        || sandbox_cidr_allowed(cidr.addr(), &self.allowed_cidrs);
+                    if !allowed {
                         return Err(format!(
                             "fail-closed M10 blocked disallowed network CIDR '{cidr}'"
                         ));
                     }
                 }
                 for dom in targets.domains {
-                    if !domain_allowed(&dom, &self.allowed_domains) {
+                    if !sandbox_domain_allowed(&dom, &self.allowed_domains) {
                         return Err(format!(
                             "fail-closed M10 blocked disallowed network domain '{dom}'"
                         ));
@@ -2624,6 +2777,18 @@ impl AcpPolicyGuard {
                 ),
             }
         }
+    }
+
+    fn evaluate_safe_and_blackboard(&self, view: &AcpPermissionRequest) -> AcpPermissionDecision {
+        if Self::bb_tool_identity(view).is_some() {
+            return match self.validate_bb_request(view) {
+                Ok(()) => AcpPermissionDecision::Approve {
+                    prefer_always: false,
+                },
+                Err(reason) => AcpPermissionDecision::Deny { reason },
+            };
+        }
+        self.evaluate_safe_only(view)
     }
 
     fn evaluate_blackboard_and_workspace(
@@ -2883,6 +3048,12 @@ impl ScopingAcpExecutor {
             AcpPermissionPolicyConfig::ApproveSafeOnly => {
                 let g = Arc::clone(&guard);
                 AcpPermissionPolicy::Custom(Arc::new(move |view| g.evaluate_safe_only(view)))
+            }
+            AcpPermissionPolicyConfig::ApproveSafeAndBlackboard => {
+                let g = Arc::clone(&guard);
+                AcpPermissionPolicy::Custom(Arc::new(move |view| {
+                    g.evaluate_safe_and_blackboard(view)
+                }))
             }
             AcpPermissionPolicyConfig::ApproveBlackboardAndWorkspace => {
                 let g = Arc::clone(&guard);
@@ -3561,7 +3732,7 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
         }
     };
 
-    progress.emit_finish(outcome.verified, &outcome.termination);
+    progress.emit_finish_with_usage(outcome.verified, &outcome.termination, &outcome.usage);
     Ok(outcome)
 }
 
@@ -3663,7 +3834,11 @@ async fn validate_external_sandbox_policy(
         && profile.sandbox.writable_paths.is_empty()
         && matches!(
             resolved_acp_policy,
-            Some(AcpPermissionPolicyConfig::ApproveSafeOnly | AcpPermissionPolicyConfig::DenyAll)
+            Some(
+                AcpPermissionPolicyConfig::ApproveSafeOnly
+                    | AcpPermissionPolicyConfig::ApproveSafeAndBlackboard
+                    | AcpPermissionPolicyConfig::DenyAll
+            )
         );
     match profile.sandbox.kind {
         SandboxKind::Docker => {
@@ -6391,6 +6566,55 @@ mod tests {
             AcpPermissionDecision::Approve { .. }
         ));
         assert_eq!(hitl_yes_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn acp_policy_guard_evaluate_safe_and_blackboard_works() {
+        let tmp = TestTempDir::new("acp_safe_bb");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("lib.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(ws.join(".env"), "KEY=secret\n").unwrap();
+        let canon_ws = std::fs::canonicalize(&ws).unwrap();
+
+        let mut profile = ProfileConfig::default();
+        profile.sandbox.kind = SandboxKind::Local;
+        profile.sandbox.writable_paths = Vec::new();
+        let guard = AcpPolicyGuard::from_profile(&profile, &canon_ws).unwrap();
+
+        let mk = |title: &str, name: &str, kind: Option<&str>, locs: Vec<PathBuf>, raw: Option<Value>| {
+            AcpPermissionRequest {
+                session_id: "s".to_owned(),
+                tool_call_id: "c".to_owned(),
+                title: title.to_owned(),
+                tool_name: Some(name.to_owned()),
+                tool_kind: kind.map(str::to_owned),
+                locations: locs,
+                raw_input: raw,
+                options: Vec::new(),
+            }
+        };
+
+        assert!(matches!(
+            guard.evaluate_safe_and_blackboard(&mk("read_file lib.rs", "read_file", Some("read"), vec![PathBuf::from("lib.rs")], None)),
+            AcpPermissionDecision::Approve { .. }
+        ));
+        assert!(matches!(
+            guard.evaluate_safe_and_blackboard(&mk("bb_write", "bb_write", None, vec![], Some(json!({"key": "f/1", "value": "ok"})))),
+            AcpPermissionDecision::Approve { .. }
+        ));
+        assert!(matches!(
+            guard.evaluate_safe_and_blackboard(&mk("bb_claim_intent", "bb_claim_intent", None, vec![], Some(json!({"key": "t/1", "owner": "r"})))),
+            AcpPermissionDecision::Approve { .. }
+        ));
+        assert!(matches!(
+            guard.evaluate_safe_and_blackboard(&mk("write_file lib.rs", "write_file", Some("edit"), vec![PathBuf::from("lib.rs")], None)),
+            AcpPermissionDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            guard.evaluate_safe_and_blackboard(&mk("bash", "bash", Some("execute"), vec![], Some(json!({"command": "echo hi"})))),
+            AcpPermissionDecision::Deny { .. }
+        ));
     }
 
     #[test]

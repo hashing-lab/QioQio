@@ -3379,3 +3379,81 @@ while True:
         "isolated PI_CODING_AGENT_DIR must be deleted even on error: {leaked_path}"
     );
 }
+
+#[tokio::test]
+async fn acp_approve_safe_and_blackboard_and_progress_metrics_work() {
+    let tmp = TempDir::new().unwrap();
+    let bb = Arc::new(InMemoryBlackboardStore::new());
+    let (ev_log, _session, ctx) = make_ctx(tmp.path(), None, bb.clone(), None);
+    let mock_acp = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("tests")
+        .join("fixtures")
+        .join("mock_acp_agent.py");
+
+    // 1. Policy assertions via real ACP permission flow
+    let cases = json!([
+        {"id": "ok-read", "title": "read_file lib.rs", "name": "read_file", "kind": "read", "locations": [tmp.path().join("lib.rs")]},
+        {"id": "ok-bb-write", "title": "bb_write finding", "name": "bb_write", "kind": "other", "rawInput": {"key": "f/1", "value": "ok"}},
+        {"id": "deny-ws-write", "title": "write_file out.txt", "name": "write_file", "kind": "edit", "locations": [tmp.path().join("out.txt")]},
+        {"id": "deny-exec", "title": "bash", "name": "bash", "kind": "execute", "rawInput": {"command": "echo hi"}}
+    ]);
+    let perm_cfg = AcpAgentAdapterConfig::new("acp-perm", "mock-acp", "python3")
+        .with_args([mock_acp.to_str().unwrap(), "--mode", "permission"])
+        .with_auto_inject_blackboard_mcp(false)
+        .with_permission_policy(AcpPermissionPolicy::ApproveSafeAndBlackboard);
+    let perm_out = AcpAgentAdapter::new(perm_cfg)
+        .execute(make_task(format!("[perm_cases:{cases}]"), BudgetLimits::default()), &ctx)
+        .await
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&perm_out.final_output).unwrap();
+    let map: BTreeMap<String, String> = parsed["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["id"].as_str().unwrap().to_owned(), r["optionId"].as_str().unwrap().to_owned()))
+        .collect();
+    assert_eq!(map["ok-read"], "allow-once");
+    assert_eq!(map["ok-bb-write"], "allow-once");
+    assert_eq!(map["deny-ws-write"], "reject-once");
+    assert_eq!(map["deny-exec"], "reject-once");
+
+    // 2. Real tool name, non-zero duration_ms, and structured usage from mock_acp_agent.py
+    let (_ev_log2, _s2, ctx2) = make_ctx(tmp.path(), None, bb, None);
+    let cfg = AcpAgentAdapterConfig::new("acp-metrics", "mock-acp", "python3")
+        .with_args([mock_acp.to_str().unwrap(), "--mode", "echo"])
+        .with_auto_inject_blackboard_mcp(false)
+        .with_permission_policy(AcpPermissionPolicy::ApproveSafeAndBlackboard);
+    let outcome = AcpAgentAdapter::new(cfg)
+        .execute(
+            make_task("[tool_name:audit_scan] [sleep_ms:25] [usage:120,45,30]", BudgetLimits::default()),
+            &ctx2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.usage.input_tokens, 120);
+    assert_eq!(outcome.usage.output_tokens, 45);
+    assert_eq!(outcome.usage.cached_tokens, 30);
+
+    let events = ev_log.all_events().await.unwrap();
+    let res = events.iter().find_map(|e| match &e.payload {
+        qioqio_core::EventPayload::ToolResult { tool_name, duration_ms, .. } => {
+            Some((tool_name.clone(), *duration_ms))
+        }
+        _ => None,
+    });
+    // Check ev_log2 events if ToolResult was emitted on ctx2
+    let events2 = ctx2.event_log.all_events().await.unwrap();
+    let res = res.or_else(|| {
+        events2.iter().find_map(|e| match &e.payload {
+            qioqio_core::EventPayload::ToolResult { tool_name, duration_ms, .. } => {
+                Some((tool_name.clone(), *duration_ms))
+            }
+            _ => None,
+        })
+    }).expect("expected ToolResult event from ACP");
+    assert_eq!(res.0, "audit_scan");
+    assert!(res.1 >= 20, "expected duration_ms >= 20ms, got {}", res.1);
+}
+

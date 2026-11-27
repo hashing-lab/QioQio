@@ -1335,3 +1335,27 @@ mcp_injection_mode = "invalid_mode"
     assert!(ProfileLoader::load(Some(&bad_mode), None, None, None).is_err());
 }
 
+#[test]
+fn parses_approve_safe_and_blackboard_acp_permission_policy() {
+    let ov = ProfileSource::inline(
+        "acp_ro_bb",
+        r#"
+[sandbox]
+kind = "local"
+writable_paths = []
+
+[roles.reviewer]
+executor = "acp"
+acp_command = "mock-acp"
+acp_permission_policy = "approve_safe_and_blackboard"
+"#,
+    );
+    let cfg = ProfileLoader::load(Some(&ov), None, None, None).unwrap();
+    let resolved = cfg.roles["reviewer"].resolve_acp(&cfg.acp_templates).unwrap();
+    assert_eq!(
+        resolved.effective_acp_permission_policy(),
+        AcpPermissionPolicyConfig::ApproveSafeAndBlackboard
+    );
+}
+
+

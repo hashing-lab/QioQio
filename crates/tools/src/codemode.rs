@@ -5,7 +5,8 @@ use std::time::Instant;
 use async_trait::async_trait;
 use futures::future::join_all;
 use qioqio_core::{
-    CoreError, CoreResult, RegisteredTool, Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec,
+    CoreError, CoreResult, RegisteredTool, Tool, ToolCallId, ToolCallSpec, ToolContext, ToolOutput,
+    ToolRegistry, ToolSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -415,7 +416,14 @@ async fn run_prepared_step(
     ctx: &ToolContext,
 ) -> CoreResult<StepResultRecord> {
     let start = Instant::now();
-    match tool.execute(args, ctx).await {
+    let res = if let Some(runner) = &ctx.tool_runner {
+        runner
+            .run_tool(ToolCallSpec::new(ToolCallId::new(), tool_name.clone(), args), ctx)
+            .await
+    } else {
+        tool.execute(args, ctx).await
+    };
+    match res {
         Ok(output) => Ok(StepResultRecord {
             id,
             tool: tool_name,
@@ -497,7 +505,7 @@ impl CodeModeTool {
                 .read()
                 .map_err(|_| CoreError::InvalidState("tool registry lock poisoned".to_owned()))?;
             for (idx, step) in raw_steps.into_iter().enumerate() {
-                if step.tool == "code_mode" {
+                if step.tool == "code_mode" || step.tool == "code_mode_batch" {
                     return Err(ToolError::RecursionLimit {
                         tool: "code_mode".to_owned(),
                         depth: 1,

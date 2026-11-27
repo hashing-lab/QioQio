@@ -44,9 +44,9 @@ pub use m09_model_router::{
 };
 pub use m10_safety_guard::{
     ApprovalRequest, ApprovalResponse, AskUserRequest, AskUserResponse, AskUserTool,
-    FailClosedHitlApprover, HitlApprover, NetworkTargets, SafetyGuardConfig, SafetyGuardPlugin,
-    canonicalize_with_nonexistent_tail, cidr_allowed, collect_paths_from_args,
-    default_sensitive_file_globs, domain_allowed, extract_network_targets, is_env_dump_command,
+    FailClosedHitlApprover, HitlApprover, SafetyGuardConfig, SafetyGuardPlugin,
+    canonicalize_with_nonexistent_tail, collect_workspace_env_secrets, default_high_risk_command_patterns,
+    default_sensitive_file_globs,
 };
 pub use m11_multi_agent_orchestrator::{
     CapabilityFilterSnapshot, MultiAgentOrchestratorConfig, MultiAgentOrchestratorPlugin,

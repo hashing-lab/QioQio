@@ -5,10 +5,10 @@ Rust Edition 2024 workspace (`qioqio-*`, binary `qioqio-harness`, env `QIOQIO_*`
 ## Workspace Crates (`crates/`)
 - `crates/core/` (`qioqio-core`): Frozen microkernel. `EventEnvelope`/`JsonlTreeEventLog`, `LlmProvider`, `ToolRegistry`, `BlackboardStore`, `SandboxProvider`, `HarnessPlugin`, `PluginManager`, `HarnessEngine`. Zero third-party SDK types.
 - `crates/llm/` (`qioqio-llm`): `GenaiLlmProvider` (`genai 0.7.5`), `PrefixStabilityGuard`, `ReasoningSandwichProvider`, `FailoverProviderPool`, `MockLlmProvider`.
-- `crates/sandbox/` (`qioqio-sandbox`): `LocalProcessProvider`, `GitWorktreeProvider` (+ serial `WorktreeMergeQueue`), `DockerProvider` (forbids `docker.sock`), `SnapshotCapable`.
+- `crates/sandbox/` (`qioqio-sandbox`): `LocalProcessProvider`, `GitWorktreeProvider` (+ serial `WorktreeMergeQueue`), `DockerProvider` (forbids `docker.sock`), `os_sandbox` (`rightkit-sandbox`), `net_proxy` (`ScopedNetProxy`), `SnapshotCapable`.
 - `crates/tools/` (`qioqio-tools`): `read`, `write`, `hashline_edit`, `apply_patch`, `bash_pty`, `audited_rg`, `ast_grep_wrapper`, `ToolScheduler`, `ToolSearchTool`, `CodeModeTool`.
 - `crates/adapters/` (`qioqio-adapters`): `NativeExecutor`, `AcpAgentAdapter` (ACP v1), `BlackboardMcpServer` & `McpToolAdapter` (`rmcp`), `GenericCliAdapter`.
-- `crates/plugins/` (`qioqio-plugins`): `m01_exact_search`..`m12_temporary_scaffolds`, `JsonlGitStore`, `SqliteWalStore`.
+- `crates/plugins/` (`qioqio-plugins`): `m01_exact_search`..`m12_temporary_scaffolds` (incl. slim `m10_safety_guard/`), `JsonlGitStore`, `SqliteWalStore`.
 - `crates/profiles/` (`qioqio-profiles`): 4-layer TOML loader (`$unset`), 4-D `TaskRecommender`.
 - `crates/evals/` (`qioqio-evals`): Offline ablation & Deletion Test runner (`Pass@1`, `pass^k`, comparison delta).
 - `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): CLI subcommands, `src/{commands,policy,wiring}.rs`, 266 opaque-box E2E tests across 6 suites (`tests/`, incl. `e2e_final_regressions.rs` & `e2e_tier5_hardening.rs`).

@@ -164,18 +164,28 @@ impl HarnessPlugin for DeferredToolsPlugin {
     async fn wrap_tool_call<'a>(
         &self,
         _ctx: &PluginContext,
-        _tool_ctx: &ToolContext,
+        tool_ctx: &ToolContext,
         call: ToolCallSpec,
         next: ToolCallNext<'a>,
     ) -> CoreResult<ToolOutput> {
         if call.name != "code_mode_batch" {
             return next.call(call).await;
         }
-        execute_code_mode_batch(&call.arguments, &self.config, |sub_call| {
-            let next_clone = next.clone();
-            Box::pin(async move { next_clone.call(sub_call).await })
-        })
-        .await
+        if let Some(runner) = tool_ctx.tool_runner.clone() {
+            let ctx_owned = tool_ctx.clone();
+            execute_code_mode_batch(&call.arguments, &self.config, move |sub_call| {
+                let runner = Arc::clone(&runner);
+                let ctx_c = ctx_owned.clone();
+                Box::pin(async move { runner.run_tool(sub_call, &ctx_c).await })
+            })
+            .await
+        } else {
+            execute_code_mode_batch(&call.arguments, &self.config, |sub_call| {
+                let next_clone = next.clone();
+                Box::pin(async move { next_clone.call(sub_call).await })
+            })
+            .await
+        }
     }
 
     async fn after_agent(
@@ -438,9 +448,9 @@ where
                 CoreError::tool("code_mode_batch", format!("step '{step_id}' missing 'tool'"))
             })?;
 
-        if tool_name == "code_mode_batch" {
+        if tool_name == "code_mode_batch" || tool_name == "code_mode" {
             return Ok(ToolOutput::err(
-                "nested 'code_mode_batch' self-recursion is forbidden",
+                "nested 'code_mode_batch' / 'code_mode' self-recursion is forbidden",
             ));
         }
 
@@ -525,27 +535,17 @@ impl Tool for CodeModeBatchTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
-        let Some(reg) = &self.fallback_registry else {
-            return Ok(ToolOutput::err(
-                "code_mode_batch requires HarnessEngine wrap_tool_call or fallback ToolRegistry",
+        let Some(runner) = ctx.tool_runner.clone() else {
+            let _ = &self.fallback_registry;
+            return Err(CoreError::SafetyViolation(
+                "code_mode_batch requires a policy-guarded ToolRunner (PluginManager chain)"
+                    .to_owned(),
             ));
         };
-        let reg = Arc::clone(reg);
-        execute_code_mode_batch(&args, &self.config, |sub_call| {
-            let reg_inner = Arc::clone(&reg);
+        execute_code_mode_batch(&args, &self.config, move |sub_call| {
+            let runner = Arc::clone(&runner);
             let ctx_clone = ctx.clone();
-            Box::pin(async move {
-                let tool_opt = {
-                    let guard = reg_inner.read().map_err(|_| {
-                        CoreError::InvalidState("tool registry lock poisoned".to_owned())
-                    })?;
-                    guard.get(&sub_call.name)
-                };
-                match tool_opt {
-                    Some(tool) => tool.execute(sub_call.arguments, &ctx_clone).await,
-                    None => Ok(ToolOutput::err(format!("unknown tool: {}", sub_call.name))),
-                }
-            })
+            Box::pin(async move { runner.run_tool(sub_call, &ctx_clone).await })
         })
         .await
     }

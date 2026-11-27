@@ -439,6 +439,18 @@ class MockAcpAgent:
             return m.group(1)
         return self.default_mode
 
+    @staticmethod
+    def _maybe_sleep(directives: dict[str, str]) -> None:
+        raw = directives.get("sleep_ms")
+        if raw is None:
+            return
+        try:
+            ms = min(max(int(raw.strip()), 0), 5000)
+        except ValueError:
+            return
+        if ms > 0:
+            time.sleep(ms / 1000.0)
+
     def _run_bb_mcp_mode(
         self, session_id: str, session: dict[str, Any], directives: dict[str, str]
     ) -> dict[str, Any]:
@@ -785,6 +797,7 @@ class MockAcpAgent:
             os.makedirs(parent, exist_ok=True)
         with open(target, "w", encoding="utf-8") as f:
             f.write(content)
+        self._maybe_sleep(directives)
         self.emit_tool_call_update(
             session_id, "file-mut-1", "completed", {"path": target, "bytes": len(content)}
         )
@@ -1008,6 +1021,20 @@ class MockAcpAgent:
                 return
             if mode == "echo":
                 self.emit_thought(session_id, "Processing prompt in echo mode.")
+                if "tool_name" in directives or "sleep_ms" in directives:
+                    tname = directives.get("tool_name", "mock_read")
+                    self.emit_tool_call(
+                        session_id,
+                        "echo-tool-1",
+                        tname,
+                        tname,
+                        {"prompt": prompt_text},
+                        kind="read",
+                    )
+                    self._maybe_sleep(directives)
+                    self.emit_tool_call_update(
+                        session_id, "echo-tool-1", "completed", {"ok": True}
+                    )
                 self.emit_message(session_id, f"echo: {prompt_text}")
                 result = {"stopReason": "end_turn"}
             elif mode == "bb_mcp":
@@ -1027,6 +1054,32 @@ class MockAcpAgent:
             else:
                 self.send_error(req_id, -32602, f"Unsupported mock mode: {mode}")
                 return
+
+            if "usage" in directives and isinstance(result, dict):
+                parts = [int(x.strip()) for x in directives["usage"].split(",") if x.strip()]
+                in_tok = parts[0] if len(parts) > 0 else 0
+                out_tok = parts[1] if len(parts) > 1 else 0
+                cached_tok = parts[2] if len(parts) > 2 else 0
+                total_tok = in_tok + out_tok + cached_tok
+                self.send_session_update(
+                    session_id,
+                    {
+                        "sessionUpdate": "usage_update",
+                        "used": total_tok,
+                        "size": 100000,
+                        "_meta": {
+                            "input_tokens": in_tok,
+                            "output_tokens": out_tok,
+                            "cached_tokens": cached_tok,
+                        },
+                    },
+                )
+                result["usage"] = {
+                    "totalTokens": total_tok,
+                    "inputTokens": in_tok,
+                    "outputTokens": out_tok,
+                    "cachedReadTokens": cached_tok,
+                }
 
             self.send_result(req_id, result)
         except Exception as exc:

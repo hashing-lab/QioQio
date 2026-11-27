@@ -17,7 +17,7 @@
 
 ## 2. 9-Crate Zero-Leakage Dependency DAG
 
-Third-party SDK types (`genai`, `agent-client-protocol`, `rmcp`, `rusqlite`, `portable-pty`, `toml`, `clap`) never leak into `crates/core`:
+Third-party SDK types (`genai`, `agent-client-protocol`, `rmcp`, `rusqlite`, `rightkit-sandbox`, `toml`, `clap`) never leak into `crates/core`:
 
 ```
                       ┌─────────────────────────┐
@@ -32,7 +32,7 @@ Third-party SDK types (`genai`, `agent-client-protocol`, `rmcp`, `rusqlite`, `po
          ▼         ▼          ▼          ▼          ▼          ▼
    qioqio-llm  qioqio-    qioqio-    qioqio-    qioqio-    qioqio-
    (genai)     sandbox    tools      adapters   plugins    profiles
-         │         │       (pty)    (acp/rmcp)  (sqlite)    (toml)
+              (rightkit)            (acp/rmcp)  (sqlite)    (toml)
          └─────────┴──────────┴────┬─────┴──────────┴──────────┘
                                    ▼
                       ┌─────────────────────────┐
@@ -44,8 +44,8 @@ Third-party SDK types (`genai`, `agent-client-protocol`, `rmcp`, `rusqlite`, `po
 
 - **`qioqio-core`**: `async-trait`, `chrono`, `serde`, `serde_json`, `thiserror`, `tokio`, `tracing`, `uuid` only.
 - **`qioqio-llm`**: Thin wrapper around `genai 0.7.5`, `PrefixStabilityGuard`, `ReasoningSandwichProvider`, `FailoverProviderPool`, `MockLlmProvider`.
-- **`qioqio-sandbox`**: `LocalProcessProvider`, `GitWorktreeProvider` (+ serial `WorktreeMergeQueue`), `DockerProvider`, `SnapshotCapable`.
-- **`qioqio-tools`**: 7 atomic tools (`read`, `write`, `hashline_edit`, `apply_patch`, `bash_pty`, `audited_rg`, `ast_grep_wrapper`), read-parallel/write-barrier `ToolScheduler`, `ToolSearchTool`, `CodeModeTool`.
+- **`qioqio-sandbox`**: `LocalProcessProvider`, `GitWorktreeProvider` (+ serial `WorktreeMergeQueue`), `DockerProvider`, `SnapshotCapable`, plus cross-platform OS confinement (`rightkit-sandbox` Seatbelt / Linux Landlock+seccomp+optional `bwrap` / Windows AppContainer) and `ScopedNetProxy` loopback whitelist proxy.
+- **`qioqio-tools`**: 7 atomic tools (`read`, `write`, `hashline_edit`, `apply_patch`, `bash_pty` routed through `qioqio-sandbox` OS confinement, `audited_rg`, `ast_grep_wrapper`), read-parallel/write-barrier `ToolScheduler`, `ToolSearchTool`, `CodeModeTool` (all substeps pass through `PluginManager::wrap_tool_call`).
 - **`qioqio-adapters`**: `NativeExecutor`, `AcpAgentAdapter` (`agent-client-protocol 5.6.1`), `BlackboardMcpServer` & `McpToolAdapter` (`rmcp 3.12.0`), `GenericCliAdapter`.
 - **`qioqio-plugins`**: Hot-pluggable `M01`–`M12` + `JsonlGitStore` / `SqliteWalStore`.
 - **`qioqio-profiles`**: 4-layer TOML merge (`Core -> Model -> Scenario -> CLI` + `$unset`) & 4-D `TaskRecommender`.
@@ -85,8 +85,8 @@ Third-party SDK types (`genai`, `agent-client-protocol`, `rmcp`, `rusqlite`, `po
 
 | Layer | Provider | Isolation Mechanism | Safety Guarantees |
 |---|---|---|---|
-| 1 | `LocalProcessProvider` | Path confinement + sanitized env allowlist | Blocks `..` / symlink escape & denied paths |
-| 2 | `GitWorktreeProvider` | Dedicated git worktree + branch per session | Serial mutex `WorktreeMergeQueue` + conflict detection |
+| 1 | `LocalProcessProvider` | `rightkit-sandbox` OS confinement + `ScopedNetProxy` | Seatbelt / Landlock+seccomp+optional `bwrap` / AppContainer + DNS-once proxy & fail-closed |
+| 2 | `GitWorktreeProvider` | Dedicated git worktree + `rightkit-sandbox` confinement | Serial mutex `WorktreeMergeQueue` + conflict detection |
 | 3 | `DockerProvider` | Containerized execution (`--cap-drop=ALL`, `--read-only`) | Strictly forbids host `docker.sock` exposure |
 
 External agents attach via `AcpAgentAdapter` (`ACP v1` stdio NDJSON-RPC) with automatic `mcpServers` injection pointing to `qioqio-harness bb-mcp --blackboard <path>` plus `QIOQIO_BLACKBOARD_PATH`, `QIOQIO_SESSION_ID`, `QIOQIO_AGENT_ID`, and `QIOQIO_HARNESS_BIN`. `GenericCliAdapter` provides subprocess fallback for non-ACP tools.
@@ -106,7 +106,7 @@ External agents attach via `AcpAgentAdapter` (`ACP v1` stdio NDJSON-RPC) with au
 | `m07_deterministic_verifier` | `DeterministicVerifierPlugin` | `Substrate` | PostToolUse & bounded `on_stop` command verification |
 | `m08_clean_critic` | `CleanCriticPlugin` | `Capability` | Clean-context rubric grader, author anonymizer, `CitationVerifier` |
 | `m09_model_router` | `ModelRouterPlugin` | `Substrate` | Stage routing, Reasoning Sandwich, exponential cooldown pool |
-| `m10_safety_guard` | `SafetyGuardPlugin` | `Substrate` | Fail-closed CIDR/domain/path scope, redaction, budget breaker, HITL |
+| `m10_safety_guard` | `SafetyGuardPlugin` | `Substrate` | Thin `<=600`-line guard: structured tool `path_guard`, anti-footgun HITL, budget breaker, `[REDACTED]` redaction |
 | `m11_multi_agent_orchestrator` | `MultiAgentOrchestratorPlugin` | `Capability` | Single / OrchestratorWorker / BlackboardSwarm / `<=2` GroupDebate |
 | `m12_temporary_scaffolds` | `TemporaryScaffoldsPlugin` | `Scaffold` | LoopDetection, Reflector, PreCompletionChecklist (90d expiry) |
 

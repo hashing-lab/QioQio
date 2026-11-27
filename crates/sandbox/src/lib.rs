@@ -1,9 +1,12 @@
 //! 3-layer workspace sandbox providers (`LocalProcessProvider`, `GitWorktreeProvider`,
-//! `DockerProvider`) and forkable snapshot interfaces (`SnapshotCapable`).
+//! `DockerProvider`), cross-platform OS native sandbox (`os_sandbox`), local scoped
+//! network proxy (`net_proxy`), and forkable snapshot interfaces (`SnapshotCapable`).
 
 pub mod docker;
 pub mod error;
 pub mod local;
+pub mod net_proxy;
+pub mod os_sandbox;
 pub mod snapshot;
 pub mod worktree;
 
@@ -15,6 +18,15 @@ pub use docker::{
 };
 pub use error::{SandboxError, SandboxResult};
 pub use local::LocalProcessProvider;
+pub use net_proxy::{
+    ScopedNetProxy, ScopedNetworkPolicy, cidr_allowed, domain_allowed, is_cloud_metadata_host,
+    is_cloud_metadata_ip,
+};
+pub use os_sandbox::{
+    LocalSandboxConfig, OsNetworkMode, SandboxPolicyInputs, SandboxedPtyOutput,
+    StreamingExecOutcome, ensure_os_sandbox_supported, run_confined_streaming,
+    run_local_sandboxed_pty, run_sandboxed_exec,
+};
 pub use snapshot::{
     FirecrackerSnapshotConfig, FirecrackerSnapshotStub, NoopSnapshotProvider,
     OverlayFsSnapshotConfig, OverlayFsSnapshotStub, WorktreeSnapshotProvider,

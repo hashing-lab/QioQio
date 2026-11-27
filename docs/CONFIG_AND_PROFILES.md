@@ -112,7 +112,7 @@
 | `env` | `Map<String, String>` | `{}` | 注入外部进程环境变量（与模板 `env` 合并，支持 `${VAR:-}`） |
 | `visible_tools` | `Option<Vec<String>>` | `None` | 限制该角色仅可见/可调用的工具白名单 |
 | `role_prompt` | `Option<String>` | `None` | 角色级提示词：Native 模式由 `RuntimePolicyPlugin::before_model` 插入为 `ChatMessage::system("[Role Instructions (<role>)]\n...")`（保持 `static_system_prefix` KV-Cache 静态前缀稳定）；外部 `acp`/`generic_cli` 模式由 `make_agent_task` 注入 `task.prompt` 前部。在 `orchestrator_worker` 下若 `roles.planner.role_prompt` 未设置，自动回退为内置只读规划提示；若 `roles.planner.visible_tools` 未设置，默认隐藏 `write`、`hashline_edit`、`apply_patch`、`bash_pty`、`code_mode`、`bb_delete` |
-| `acp_permission_policy` | `Option<Enum>` | `None`（运行期缺省 `approve_safe_only`） | 外部 ACP 权限审批策略：`approve_safe_only` \| `approve_blackboard_and_workspace` \| `delegate_hitl` \| `deny_all`；未配置时通过 `resolve_acp` 继承 `acp_templates.<name>.acp_permission_policy` |
+| `acp_permission_policy` | `Option<Enum>` | `None`（运行期缺省 `approve_safe_only`） | 外部 ACP 权限审批策略：`approve_safe_only` \| `approve_safe_and_blackboard` \| `approve_blackboard_and_workspace` \| `delegate_hitl` \| `deny_all`；未配置时通过 `resolve_acp` 继承 `acp_templates.<name>.acp_permission_policy` |
 | `mcp_injection_mode` | `Option<Enum>` | `None`（运行期缺省 `acp_native`；`pi_agent` 模板为 `both`） | 外部 ACP 黑板 MCP 注入方式：`acp_native` \| `pi_mcp_json` \| `both`；未配置时通过 `resolve_acp` 继承 `acp_templates.<name>.mcp_injection_mode` |
 
 `[acp_templates.<name>]` 字段：`adapter_name`、`acp_command`、`acp_args`、`env`、`supports_mcp_injection`（默认 `true`）、`acp_permission_policy`（可选）、`mcp_injection_mode`（可选，其中 `pi_agent` 预设为 `"both"`）。`CORE_DEFAULTS_TOML` 内置 5 套预设：`pi_agent`、`claude_code`、`codex`、`gemini_cli`、`opencode`。
@@ -138,13 +138,13 @@
 
 | 字段 | 类型 / 枚举 | 默认值 | 说明 / 校验约束 |
 |---|---|---|---|
-| `safety.fail_closed` | `bool` | `true` | 开启时禁止 `network_mode = "unrestricted"` |
-| `safety.network_mode` | `Enum` | `"offline"` | `offline` \| `scoped_whitelist` \| `unrestricted`；当 `fail_closed = true` 且启用网络或 `scoped_whitelist` 时，`allowed_cidrs` 与 `allowed_domains` 不得同时为空 |
-| `safety.allowed_cidrs` | `Vec<String>` | `[]` | 必须为合法 `IP/Prefix` CIDR（如 `127.0.0.1/32`） |
-| `safety.allowed_domains` | `Vec<String>` | `[]` | 允许访问的域名或通配模式（如 `*.ctf.local`） |
-| `safety.allowed_paths` | `Vec<String>` | `["."]` | 允许访问路径白名单（严禁 `docker.sock`） |
-| `safety.denied_paths` | `Vec<String>` | 同 `sandbox.denied_paths` 8 项 | 敏感路径禁读列表 |
-| `safety.denied_commands` | `Vec<String>` | `[]` | 额外高危命令字面量黑名单（`wiring.rs` 自动转义注入 `denied_command_patterns`，作为 `M10` Step 2b 硬阻断直接返回 `CoreError::SafetyViolation`，不受 `require_hitl_for_high_risk = false` 豁免；同步在 `AcpPolicyGuard` 硬拦截中生效） |
+| `safety.fail_closed` | `bool` | `true` | 开启时禁止 `network_mode = "unrestricted"`；当宿主机不支持 OS 原生沙箱能力时返回 `SafetyViolation` 拒绝裸跑 |
+| `safety.network_mode` | `Enum` | `"offline"` | `offline` \| `scoped_whitelist` \| `unrestricted`；`offline` 在 OS 策略层面物理断网，`scoped_whitelist` 由宿主 `ScopedNetProxy`（`127.0.0.1:0` + Token + DNS-once）强制执行域名/CIDR 与云元数据拦截 |
+| `safety.allowed_cidrs` | `Vec<String>` | `[]` | 必须为合法 `IP/Prefix` CIDR（如 `127.0.0.1/32`），由 `ScopedNetProxy` 在建连阶段实时核验 |
+| `safety.allowed_domains` | `Vec<String>` | `[]` | 允许访问的域名或通配模式（如 `*.ctf.local`），由 `ScopedNetProxy` 校验 |
+| `safety.allowed_paths` | `Vec<String>` | `["."]` | 允许结构化文件工具与 `rightkit-sandbox` 访问路径白名单（严禁 `docker.sock`） |
+| `safety.denied_paths` | `Vec<String>` | 同 `sandbox.denied_paths` 8 项 | 结构化文件工具敏感路径禁读列表；在 macOS Seatbelt / Linux 可选 `bwrap` 下同步做内核/挂载遮蔽 |
+| `safety.denied_commands` | `Vec<String>` | `[]` | 高危命令字面量黑名单（由 `HitlApprover` 之外的硬拦截无条件返回 `CoreError::SafetyViolation`） |
 | `safety.env_allowlist` | `Vec<String>` | `["PATH", "HOME", "TERM", "LANG"]` | `M10` 环境变量白名单 |
 | `safety.hitl_required_actions` | `Vec<String>` | `[]` | 策略声明需人工确认的动作类别：已映射 `"file_write"`（`write`/`hashline_edit`/`apply_patch`）、`"shell_exec"`（`bash_pty`）、`"destructive_write"`（`apply_patch` 删除与命令候选中的 `rm`/`rmdir`/`shred`/`truncate`/`git clean`/`git reset --hard`/`mkfs`/`dd if=`）、`"network_scan"`、`"exploit_exec"`、`"credential_use"` 及字面工具名（受 `m10_safety_guard.require_hitl_for_high_risk` 控制） |
 | `safety.pinned_constraints` | `Vec<String>` | `[]` | 压缩时强制原文钉死的负面安全约束 |

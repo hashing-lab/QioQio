@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use qioqio_core::{
@@ -10,9 +10,9 @@ use qioqio_core::{
     SandboxProvider, SessionId, StopContext, Tool, ToolCallNext, ToolCallSpec, ToolContext,
     ToolOutput, ToolSpec,
 };
+use qioqio_sandbox::{LocalSandboxConfig, SandboxPolicyInputs, run_sandboxed_exec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::process::Command;
 
 pub const PLUGIN_ID: &str = "m07_deterministic_verifier";
 
@@ -228,52 +228,65 @@ pub async fn run_verifier_command(
         };
     }
 
-    let mut proc_cmd = Command::new(&cmd.program);
-    proc_cmd
-        .args(&cmd.args)
-        .current_dir(&effective_cwd)
-        .envs(&cmd.env)
-        .kill_on_drop(true);
-
-    match tokio::time::timeout(Duration::from_millis(cmd.timeout_ms), proc_cmd.output()).await {
-        Err(_) => CommandCheckOutcome {
-            name: cmd.name.clone(),
-            passed: false,
-            exit_code: None,
-            timed_out: true,
-            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            diagnostic: format!("command '{}' timed out after {}ms", cmd.name, cmd.timeout_ms),
-        },
-        Ok(Err(err)) => CommandCheckOutcome {
+    let writable_paths = [default_work_dir.to_path_buf()];
+    let cfg = LocalSandboxConfig::default();
+    let inputs = SandboxPolicyInputs {
+        workspace_root: default_work_dir,
+        work_dir: default_work_dir,
+        writable_paths: &writable_paths,
+        denied_paths: &[],
+        extra_read_paths: &[],
+        network_allowed: false,
+        read_only_rootfs: false,
+        tmp_dir: None,
+        cfg: &cfg,
+    };
+    let max_bytes = cmd.max_diagnostic_chars.saturating_mul(4).max(4_096);
+    match run_sandboxed_exec(
+        &cmd.program,
+        &cmd.args,
+        &effective_cwd,
+        &cmd.env,
+        None,
+        Some(cmd.timeout_ms),
+        Some(max_bytes),
+        &inputs,
+        None,
+    )
+    .await
+    {
+        Err(err) => CommandCheckOutcome {
             name: cmd.name.clone(),
             passed: false,
             exit_code: None,
             timed_out: false,
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             diagnostic: truncate_diagnostic(
-                &format!("failed to spawn '{}': {err}", cmd.program),
+                &format!("failed to execute '{}' in sandbox: {err}", cmd.program),
                 cmd.max_diagnostic_chars,
             ),
         },
-        Ok(Ok(output)) => {
-            let exit_code = output.status.code();
-            let passed = output.status.success();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let combined = if stderr.trim().is_empty() {
-                stdout.into_owned()
-            } else if stdout.trim().is_empty() {
-                stderr.into_owned()
+        Ok(out) => {
+            let passed = !out.timed_out && out.exit_code == 0;
+            let combined = if out.stderr.trim().is_empty() {
+                out.stdout
+            } else if out.stdout.trim().is_empty() {
+                out.stderr
             } else {
-                format!("{}\n{}", stdout.trim_end(), stderr.trim_start())
+                format!("{}\n{}", out.stdout.trim_end(), out.stderr.trim_start())
+            };
+            let diagnostic = if out.timed_out && combined.trim().is_empty() {
+                format!("command '{}' timed out after {}ms", cmd.name, cmd.timeout_ms)
+            } else {
+                truncate_diagnostic(&combined, cmd.max_diagnostic_chars)
             };
             CommandCheckOutcome {
                 name: cmd.name.clone(),
                 passed,
-                exit_code,
-                timed_out: false,
-                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                diagnostic: truncate_diagnostic(&combined, cmd.max_diagnostic_chars),
+                exit_code: (!out.timed_out).then_some(out.exit_code),
+                timed_out: out.timed_out,
+                duration_ms: out.duration_ms,
+                diagnostic,
             }
         }
     }

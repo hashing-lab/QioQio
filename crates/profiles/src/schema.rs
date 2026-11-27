@@ -105,6 +105,7 @@ pub enum NetworkPolicy {
 pub enum AcpPermissionPolicyConfig {
     #[default]
     ApproveSafeOnly,
+    ApproveSafeAndBlackboard,
     ApproveBlackboardAndWorkspace,
     DelegateHitl,
     DenyAll,

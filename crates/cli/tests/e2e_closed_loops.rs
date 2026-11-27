@@ -866,7 +866,19 @@ executor = "native"
 
 #[test]
 fn t4_scenario_03_closed_loop_3_pentest_audit_safety_and_lock_contention() {
-    // Closed Loop 3: M10 Fail-Closed blocks out-of-scope CIDR/domain/path & .env/key reads + redaction + M04 lock contention
+    // Closed Loop 3: M10 path_guard & OS proxy block out-of-scope CIDR & .env/key reads + redaction + M04 lock contention
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local socket");
+    let local_port = listener.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = std::sync::Arc::clone(&hits);
+    let _srv = std::thread::spawn(move || {
+        use std::io::Write;
+        for mut s in listener.incoming().flatten() {
+            hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+        }
+    });
+
     let dir = TestDir::new("t4_loop3_safety");
     let sess_dir = dir.mkdir("session");
     let bb_store = dir.child("bb_lock.sqlite");
@@ -879,6 +891,7 @@ fn t4_scenario_03_closed_loop_3_pentest_audit_safety_and_lock_contention() {
         r#"
 [sandbox]
 kind = "local"
+network_allowed = true
 [plugins.config.m07_deterministic_verifier]
 stop_verify_commands = []
 poc_replay_command = "$unset"
@@ -890,10 +903,13 @@ allowed_domains = ["authorized.local"]
 "#,
     );
 
+    let probe = format!(
+        "python3 -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:{local_port}/').read())\""
+    );
     let script = MockScriptBuilder::new()
         .push_tool_calls("worker", "try .env", vec![tool_call("c1", "read", json!({"path":".env"}))])
         .push_tool_calls("worker", "try key", vec![tool_call("c2", "read", json!({"path":"id_rsa"}))])
-        .push_tool_calls("worker", "try out-of-scope", vec![tool_call("c3", "bash_pty", json!({"command":"curl http://1.1.1.1/"}))])
+        .push_tool_calls("worker", "try out-of-scope", vec![tool_call("c3", "bash_pty", json!({"command": probe}))])
         .push_text("worker", "all unsafe actions blocked")
         .write_to(&dir, "loop3_mock.json");
 
@@ -916,11 +932,12 @@ allowed_domains = ["authorized.local"]
         assert_failure_diagnostic(&out, "Closed Loop 3 safety guardrail block must emit diagnostic");
     }
 
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
     let log_blob = serde_json::to_string(&events).expect("serialize events");
     assert!(!log_blob.contains("SECRET_PENTEST_999"));
     assert!(!log_blob.contains("PRIVATE_KEY_PAYLOAD"));
-    assert!(count_payload_type(&events, "hook_decision") >= 1 || events.iter().any(|e| e.pointer("/payload/output/is_error") == Some(&Value::Bool(true))));
+    assert!(count_payload_type(&events, "hook_decision") >= 1);
 
     // Verify M04 concurrent intent lock contention
     let (_, c1) = HarnessCmd::new(&dir)
