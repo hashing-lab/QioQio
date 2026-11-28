@@ -1,0 +1,29 @@
+[package]
+name = "qioqio-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+qioqio-core = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+http = "1.5"
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "url"] }
+tracing = { workspace = true }
+url = "2.5"
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
