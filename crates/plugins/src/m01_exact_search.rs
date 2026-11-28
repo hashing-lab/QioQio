@@ -14,10 +14,16 @@ use tokio::process::Command;
 
 pub const PLUGIN_ID: &str = "m01_exact_search";
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExactSearchConfig {
     pub rg_binary: PathBuf,
     pub ast_grep_binary: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub enable_ast_grep: bool,
     pub default_max_results: usize,
     pub timeout_ms: u64,
     pub allow_outside_workdir: bool,
@@ -28,6 +34,7 @@ impl Default for ExactSearchConfig {
         Self {
             rg_binary: PathBuf::from("rg"),
             ast_grep_binary: None,
+            enable_ast_grep: true,
             default_max_results: 100,
             timeout_ms: 15_000,
             allow_outside_workdir: false,
@@ -72,14 +79,15 @@ impl HarnessPlugin for ExactSearchPlugin {
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        vec![
-            Arc::new(AuditedRgTool {
+        let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(AuditedRgTool {
+            config: self.config.clone(),
+        })];
+        if self.config.enable_ast_grep {
+            tools.push(Arc::new(AstGrepTool {
                 config: self.config.clone(),
-            }),
-            Arc::new(AstGrepTool {
-                config: self.config.clone(),
-            }),
-        ]
+            }));
+        }
+        tools
     }
 }
 

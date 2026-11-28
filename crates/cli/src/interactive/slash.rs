@@ -4,8 +4,13 @@ use anyhow::{Result, bail};
 use qioqio_core::{BlackboardQuery, BlackboardStore, EventLog};
 use serde_json::json;
 
+use crate::i18n::{Locale, TextKey, tr};
 use crate::interactive::controller::InteractiveSessionController;
+use crate::interactive::distill::PendingDistillSkill;
 use crate::interactive::history::{SessionMetrics, TranscriptEntry, format_event_tree};
+use crate::interactive::rewind::{RewindMode, RewindTurnNode, parse_rewind_args};
+use crate::interactive::session_ops::SessionSummary;
+use crate::interactive::settings::PendingSettingsDiff;
 use crate::wiring::{compute_replay_stats, format_replay_stats_text};
 
 /// Metadata describing a slash command for TUI hints and `rustyline` completion.
@@ -14,76 +19,87 @@ pub struct SlashCommandSpec {
     pub name: &'static str,
     pub usage: &'static str,
     pub description: &'static str,
+    pub desc_key: TextKey,
 }
 
 /// Canonical list of interactive slash commands shared across TUI and plain REPL.
+/// All slash command literals remain 100% English across all locales.
 pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
-    SlashCommandSpec {
-        name: "/help",
-        usage: "/help",
-        description: "Show available interactive commands",
-    },
-    SlashCommandSpec {
-        name: "/stats",
-        usage: "/stats",
-        description: "Show active branch event, tool, token, and KV-cache statistics",
-    },
-    SlashCommandSpec {
-        name: "/tree",
-        usage: "/tree",
-        description: "Display the session event tree with active lineage and [HEAD]",
-    },
-    SlashCommandSpec {
-        name: "/tree rollback",
-        usage: "/tree rollback <event_id>",
-        description: "Losslessly roll back .head and context to an event ID or unique prefix",
-    },
-    SlashCommandSpec {
-        name: "/bb",
-        usage: "/bb",
-        description: "List blackboard entries and active intent locks",
-    },
-    SlashCommandSpec {
-        name: "/bb read",
-        usage: "/bb read <key>",
-        description: "Read a blackboard entry and any intent lease on <key>",
-    },
-    SlashCommandSpec {
-        name: "/compact",
-        usage: "/compact",
-        description: "Run L2 context compaction while preserving pinned constraints",
-    },
-    SlashCommandSpec {
-        name: "/clear",
-        usage: "/clear",
-        description: "Clear the UI transcript view without modifying events.jsonl",
-    },
-    SlashCommandSpec {
-        name: "/mouse",
-        usage: "/mouse",
-        description: "Toggle terminal mouse capture in TUI mode",
-    },
-    SlashCommandSpec {
-        name: "/exit",
-        usage: "/exit",
-        description: "Cleanly tear down sandbox and exit chat",
-    },
-    SlashCommandSpec {
-        name: "/quit",
-        usage: "/quit",
-        description: "Alias for /exit",
-    },
+    SlashCommandSpec { name: "/help", usage: "/help", description: "Show available interactive commands", desc_key: TextKey::CmdHelp },
+    SlashCommandSpec { name: "/setup", usage: "/setup", description: "Run the 5-step onboarding & credential setup wizard", desc_key: TextKey::CmdSetup },
+    SlashCommandSpec { name: "/lang", usage: "/lang [zh|en]", description: "Switch UI language (zh | en) and persist to config.toml", desc_key: TextKey::CmdLang },
+    SlashCommandSpec { name: "/login", usage: "/login <provider> <api_key>", description: "Configure provider API key or custom OpenAI-compatible endpoint", desc_key: TextKey::CmdLogin },
+    SlashCommandSpec { name: "/logout", usage: "/logout <provider>", description: "Remove a stored provider credential from credentials.toml", desc_key: TextKey::CmdLogout },
+    SlashCommandSpec { name: "/provider", usage: "/provider", description: "Show configured/scanned providers, sources, and readiness", desc_key: TextKey::CmdProvider },
+    SlashCommandSpec { name: "/stats", usage: "/stats", description: "Show active branch event, tool, token, and KV-cache statistics", desc_key: TextKey::CmdStats },
+    SlashCommandSpec { name: "/status", usage: "/status", description: "Show 5-layer effective config, locale, and credential sources", desc_key: TextKey::CmdStatus },
+    SlashCommandSpec { name: "/doctor", usage: "/doctor", description: "Run sandbox, network proxy, tools, and ACP adapter diagnostics", desc_key: TextKey::CmdDoctor },
+    SlashCommandSpec { name: "/settings", usage: "/settings", description: "Open interactive settings & hot-plug console", desc_key: TextKey::CmdSettings },
+    SlashCommandSpec { name: "/config", usage: "/config", description: "Alias for /settings", desc_key: TextKey::CmdConfig },
+    SlashCommandSpec { name: "/plugins", usage: "/plugins", description: "Inspect and toggle M01-M12 harness plugins", desc_key: TextKey::CmdPlugins },
+    SlashCommandSpec { name: "/model", usage: "/model [name]", description: "Select model ID or adjust reasoning effort", desc_key: TextKey::CmdModel },
+    SlashCommandSpec { name: "/effort", usage: "/effort <low|medium|high|max>", description: "Set reasoning effort (low | medium | high | max)", desc_key: TextKey::CmdEffort },
+    SlashCommandSpec { name: "/rewind", usage: "/rewind", description: "Rewind conversation memory and/or workspace snapshot", desc_key: TextKey::CmdRewind },
+    SlashCommandSpec { name: "/distill", usage: "/distill [skill-name]", description: "Distill verified troubleshooting into a reusable SKILL.md", desc_key: TextKey::CmdDistill },
+    SlashCommandSpec { name: "/new", usage: "/new", description: "Start a fresh interactive session", desc_key: TextKey::CmdNew },
+    SlashCommandSpec { name: "/resume", usage: "/resume", description: "Resume an existing session from history", desc_key: TextKey::CmdResume },
+    SlashCommandSpec { name: "/copy", usage: "/copy", description: "Copy the latest code block or reply via OSC 52", desc_key: TextKey::CmdCopy },
+    SlashCommandSpec { name: "/tree", usage: "/tree", description: "Display the session event tree with active lineage and [HEAD]", desc_key: TextKey::CmdTree },
+    SlashCommandSpec { name: "/tree rollback", usage: "/tree rollback <event_id>", description: "Losslessly roll back .head and context to an event ID or unique prefix", desc_key: TextKey::CmdTreeRollback },
+    SlashCommandSpec { name: "/bb", usage: "/bb", description: "List blackboard entries and active intent locks", desc_key: TextKey::CmdBb },
+    SlashCommandSpec { name: "/bb read", usage: "/bb read <key>", description: "Read a blackboard entry and any intent lease on <key>", desc_key: TextKey::CmdBbRead },
+    SlashCommandSpec { name: "/bb write", usage: "/bb write <key> <value>", description: "Write a fact entry to the M04 blackboard", desc_key: TextKey::CmdBbWrite },
+    SlashCommandSpec { name: "/hud", usage: "/hud [on|off|toggle]", description: "Toggle or inspect Swarm HUD (Alt+H, auto-collapses <85 cols)", desc_key: TextKey::CmdHud },
+    SlashCommandSpec { name: "/compact", usage: "/compact", description: "Run L2 context compaction while preserving pinned constraints", desc_key: TextKey::CmdCompact },
+    SlashCommandSpec { name: "/clear", usage: "/clear", description: "Clear the UI transcript view without modifying events.jsonl", desc_key: TextKey::CmdClear },
+    SlashCommandSpec { name: "/mouse", usage: "/mouse", description: "Toggle terminal mouse capture in TUI mode", desc_key: TextKey::CmdMouse },
+    SlashCommandSpec { name: "/exit", usage: "/exit", description: "Cleanly tear down sandbox and exit chat", desc_key: TextKey::CmdExit },
+    SlashCommandSpec { name: "/quit", usage: "/quit", description: "Alias for /exit", desc_key: TextKey::CmdQuit },
 ];
 
 /// Parsed interactive slash command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlashCommand {
     Help,
+    Setup,
+    Lang(Option<String>),
+    Login(Vec<String>),
+    Logout(Option<String>),
+    Provider,
+    ProviderSwitch(String),
+    Model(Vec<String>),
+    Effort(Option<String>),
+    Settings(String),
+    Plugins(Vec<String>),
+    ApplySettingsDiff(PendingSettingsDiff),
+    Status,
+    Doctor,
+    Hud(Option<String>),
+    Rewind {
+        target: Option<String>,
+        mode: Option<RewindMode>,
+    },
+    New,
+    Resume(Option<String>),
+    Copy,
+    Distill(Option<String>),
+    ConfirmDistill(PendingDistillSkill),
+    ApplySetup {
+        locale: Locale,
+        secrets: Vec<String>,
+        chosen_provider: Option<String>,
+        chosen_model: Option<String>,
+        chosen_scenario: Option<String>,
+    },
     Stats,
     Tree,
     TreeRollback(String),
     BbList,
     BbRead(String),
+    BbWrite {
+        key: String,
+        value: String,
+    },
     Compact,
     Clear,
     MouseToggle,
@@ -94,8 +110,20 @@ pub enum SlashCommand {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SlashOutcome {
     Output(String),
+    ConfirmNlDiff(PendingSettingsDiff),
+    ConfirmDistill(PendingDistillSkill),
     ClearView,
     ToggleMouse,
+    OpenSetup,
+    OpenRewind {
+        nodes: Vec<RewindTurnNode>,
+        preselected_target: Option<String>,
+    },
+    OpenSessionPicker(Vec<SessionSummary>),
+    Osc52Copy {
+        seq: String,
+        notice: String,
+    },
     Exit,
     HistorySynced {
         notice: String,
@@ -104,11 +132,16 @@ pub enum SlashOutcome {
     },
 }
 
-/// Parses an interactive input line.
-///
-/// Returns `Ok(None)` if the input does not start with `/`, `Ok(Some(cmd))` on a valid slash
-/// command, and `Err(msg)` on an unknown or malformed slash command.
+/// Parses an interactive input line using default English error messages.
 pub fn parse_slash_command(input: &str) -> std::result::Result<Option<SlashCommand>, String> {
+    parse_slash_command_localized(input, Locale::EnUs)
+}
+
+/// Parses an interactive input line, rejecting non-English localized `/` commands cleanly.
+pub fn parse_slash_command_localized(
+    input: &str,
+    locale: Locale,
+) -> std::result::Result<Option<SlashCommand>, String> {
     let trimmed = input.trim();
     if !trimmed.starts_with('/') {
         return Ok(None);
@@ -123,6 +156,93 @@ pub fn parse_slash_command(input: &str) -> std::result::Result<Option<SlashComma
             }
             Ok(Some(SlashCommand::Help))
         }
+        "/setup" => {
+            if parts.len() > 1 {
+                return Err("usage: /setup".to_owned());
+            }
+            Ok(Some(SlashCommand::Setup))
+        }
+        "/lang" => match parts.as_slice() {
+            [_] => Ok(Some(SlashCommand::Lang(None))),
+            [_, arg] => Ok(Some(SlashCommand::Lang(Some((*arg).to_owned())))),
+            _ => Err(tr(locale, TextKey::LangUsage).to_owned()),
+        },
+        "/login" => Ok(Some(SlashCommand::Login(
+            parts[1..].iter().map(|s| (*s).to_owned()).collect(),
+        ))),
+        "/logout" => match parts.as_slice() {
+            [_] => Ok(Some(SlashCommand::Logout(None))),
+            [_, prov] => Ok(Some(SlashCommand::Logout(Some((*prov).to_owned())))),
+            _ => Err(tr(locale, TextKey::LogoutUsage).to_owned()),
+        },
+        "/provider" => {
+            if parts.len() <= 1 {
+                Ok(Some(SlashCommand::Provider))
+            } else {
+                Ok(Some(SlashCommand::ProviderSwitch(parts[1..].join(" "))))
+            }
+        }
+        "/status" => {
+            if parts.len() > 1 {
+                return Err("usage: /status".to_owned());
+            }
+            Ok(Some(SlashCommand::Status))
+        }
+        "/doctor" => {
+            if parts.len() > 1 {
+                return Err("usage: /doctor".to_owned());
+            }
+            Ok(Some(SlashCommand::Doctor))
+        }
+        "/settings" | "/config" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .unwrap_or_default();
+            Ok(Some(SlashCommand::Settings(tail)))
+        }
+        "/plugins" => Ok(Some(SlashCommand::Plugins(
+            parts[1..].iter().map(|s| (*s).to_owned()).collect(),
+        ))),
+        "/model" => Ok(Some(SlashCommand::Model(
+            parts[1..].iter().map(|s| (*s).to_owned()).collect(),
+        ))),
+        "/effort" => match parts.as_slice() {
+            [_] => Ok(Some(SlashCommand::Effort(None))),
+            [_, arg] => Ok(Some(SlashCommand::Effort(Some((*arg).to_owned())))),
+            _ => Err("usage: /effort [low|medium|high|max]".to_owned()),
+        },
+        "/rewind" => {
+            let (target, mode) = parse_rewind_args(&parts[1..], locale)?;
+            Ok(Some(SlashCommand::Rewind { target, mode }))
+        }
+        "/distill" => match parts.as_slice() {
+            [_] => Ok(Some(SlashCommand::Distill(None))),
+            [_, name] => Ok(Some(SlashCommand::Distill(Some((*name).to_owned())))),
+            _ => Err("usage: /distill [skill-name]".to_owned()),
+        },
+        "/new" => {
+            if parts.len() > 1 {
+                return Err("usage: /new".to_owned());
+            }
+            Ok(Some(SlashCommand::New))
+        }
+        "/resume" => match parts.as_slice() {
+            [_] => Ok(Some(SlashCommand::Resume(None))),
+            [_, target] => Ok(Some(SlashCommand::Resume(Some((*target).to_owned())))),
+            _ => Err("usage: /resume [<session_id_or_path>]".to_owned()),
+        },
+        "/copy" => {
+            if parts.len() > 1 {
+                return Err("usage: /copy".to_owned());
+            }
+            Ok(Some(SlashCommand::Copy))
+        }
+        "/hud" => match parts.as_slice() {
+            [_] => Ok(Some(SlashCommand::Hud(None))),
+            [_, arg] => Ok(Some(SlashCommand::Hud(Some((*arg).to_owned())))),
+            _ => Err("usage: /hud [on|off|toggle|status]".to_owned()),
+        },
         "/stats" => {
             if parts.len() > 1 {
                 return Err("usage: /stats".to_owned());
@@ -148,7 +268,16 @@ pub fn parse_slash_command(input: &str) -> std::result::Result<Option<SlashComma
             [_, sub, key] if sub.eq_ignore_ascii_case("read") => {
                 Ok(Some(SlashCommand::BbRead((*key).to_owned())))
             }
-            _ => Err("usage: /bb | /bb read <key>".to_owned()),
+            [_, sub, key, rest @ ..] if sub.eq_ignore_ascii_case("write") && !rest.is_empty() => {
+                Ok(Some(SlashCommand::BbWrite {
+                    key: (*key).to_owned(),
+                    value: rest.join(" "),
+                }))
+            }
+            [_, sub, ..] if sub.eq_ignore_ascii_case("write") => {
+                Err("usage: /bb write <key> <value>".to_owned())
+            }
+            _ => Err("usage: /bb | /bb read <key> | /bb write <key> <value>".to_owned()),
         },
         "/compact" => {
             if parts.len() > 1 {
@@ -174,15 +303,25 @@ pub fn parse_slash_command(input: &str) -> std::result::Result<Option<SlashComma
             }
             Ok(Some(SlashCommand::Quit))
         }
-        _ => Err(format!("unknown slash command '{cmd}'; try /help")),
+        _ => Err(format!(
+            "{} '{cmd}'; {}",
+            tr(locale, TextKey::UnknownSlashPrefix),
+            tr(locale, TextKey::TryHelpSuffix)
+        )),
     }
 }
 
-/// Formats the interactive `/help` command reference.
+/// Formats the interactive `/help` command reference in English.
 pub fn format_help_text() -> String {
-    let mut out = String::from("Available slash commands:\n");
+    format_help_text_for(Locale::EnUs)
+}
+
+/// Formats the interactive `/help` command reference in `locale`, preserving 100% English `/` literals.
+pub fn format_help_text_for(locale: Locale) -> String {
+    let mut out = format!("{}\n", tr(locale, TextKey::HelpHeader));
     for spec in SLASH_COMMANDS {
-        let _ = writeln!(out, "  {:<28} {}", spec.usage, spec.description);
+        let desc = tr(locale, spec.desc_key);
+        let _ = writeln!(out, "  {:<28} {}", spec.usage, desc);
     }
     out.trim_end().to_owned()
 }
@@ -317,14 +456,15 @@ pub async fn format_bb_read_text(store: &dyn BlackboardStore, key: &str) -> Resu
 }
 
 /// Executes non-mutating slash commands directly against `event_log` and `blackboard`,
-/// returning `None` for mutating commands (`TreeRollback`, `Compact`).
+/// returning `None` for controller-handled commands.
 pub(crate) async fn execute_readonly_slash(
     cmd: &SlashCommand,
+    locale: Locale,
     event_log: &dyn EventLog,
     blackboard: &dyn BlackboardStore,
 ) -> Option<Result<SlashOutcome>> {
     match cmd {
-        SlashCommand::Help => Some(Ok(SlashOutcome::Output(format_help_text()))),
+        SlashCommand::Help => Some(Ok(SlashOutcome::Output(format_help_text_for(locale)))),
         SlashCommand::Stats => Some(format_stats_text(event_log).await.map(SlashOutcome::Output)),
         SlashCommand::Tree => Some(
             async {
@@ -338,10 +478,33 @@ pub(crate) async fn execute_readonly_slash(
         SlashCommand::BbRead(key) => {
             Some(format_bb_read_text(blackboard, key).await.map(SlashOutcome::Output))
         }
+        SlashCommand::Setup => Some(Ok(SlashOutcome::OpenSetup)),
         SlashCommand::Clear => Some(Ok(SlashOutcome::ClearView)),
         SlashCommand::MouseToggle => Some(Ok(SlashOutcome::ToggleMouse)),
         SlashCommand::Quit => Some(Ok(SlashOutcome::Exit)),
-        SlashCommand::TreeRollback(_) | SlashCommand::Compact => None,
+        SlashCommand::TreeRollback(_)
+        | SlashCommand::Compact
+        | SlashCommand::Lang(_)
+        | SlashCommand::Login(_)
+        | SlashCommand::Logout(_)
+        | SlashCommand::Provider
+        | SlashCommand::ProviderSwitch(_)
+        | SlashCommand::Model(_)
+        | SlashCommand::Effort(_)
+        | SlashCommand::Settings(_)
+        | SlashCommand::Plugins(_)
+        | SlashCommand::ApplySettingsDiff(_)
+        | SlashCommand::Status
+        | SlashCommand::Doctor
+        | SlashCommand::Hud(_)
+        | SlashCommand::Rewind { .. }
+        | SlashCommand::New
+        | SlashCommand::Resume(_)
+        | SlashCommand::Copy
+        | SlashCommand::Distill(_)
+        | SlashCommand::ConfirmDistill(_)
+        | SlashCommand::BbWrite { .. }
+        | SlashCommand::ApplySetup { .. } => None,
     }
 }
 
@@ -352,6 +515,7 @@ pub async fn execute_slash_command(
 ) -> Result<SlashOutcome> {
     if let Some(res) = execute_readonly_slash(
         &cmd,
+        controller.locale(),
         controller.event_log().as_ref(),
         controller.blackboard().as_ref(),
     )

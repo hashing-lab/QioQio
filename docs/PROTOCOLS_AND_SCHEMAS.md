@@ -1,10 +1,10 @@
 # 协议与 Schema 契约（PROTOCOLS_AND_SCHEMAS）
 
-本文档严格对应 `crates/cli/src/{main,commands,wiring}.rs`、`crates/cli/src/interactive/{mod,hitl,slash,history,controller,tui,tui_state,tui_render,plain}.rs`、`crates/adapters/src/blackboard_mcp.rs` 与 `crates/core/src/event.rs`。
+本文档严格对应 `crates/cli/src/{main,commands}.rs`、`crates/cli/src/{wiring/,policy/,auth/,i18n/}`、`crates/cli/src/interactive/{mod,hitl,slash,history,controller,controller_runtime,controller_ux,interception,distill,tui,tui_state,tui_render,plain}.rs`、`crates/adapters/src/blackboard_mcp.rs` 与 `crates/core/src/event.rs`。
 
 ---
 
-## 一、CLI 输出流、退出码与 9 个子命令契约
+## 一、CLI 输出流、退出码与 10 个子命令契约
 
 ### 1.1 流分离与退出码约定（`crates/cli/src/main.rs`、`crates/cli/src/interactive/mod.rs`）
 
@@ -16,10 +16,11 @@
   - `0`（`ExitCode::SUCCESS`）：命令执行成功；其中 `run` 必须同时满足 `outcome.verified == true` 且 `RunTermination::Completed`；`chat` 在 `/exit`、`/quit`、`Ctrl+D`、空闲时 `1.5s` 内连按两次 `Ctrl+C` 或 `--ui plain` 遇到 `stdin` `EOF` 时执行沙箱清理后以 `0` 正常退出。
   - `1`（`ExitCode::FAILURE`）：任何初始化或运行期错误退出（如非 TTY 下强制 `--ui tui`），或 `run` 返回 `!outcome.verified` / 非 `Completed` 终止状态（同时向 `stderr` 打印 `run did not verify cleanly: ...`）。
 
-### 1.2 9 个子命令输入与输出结构
+### 1.2 10 个子命令输入与输出结构
 
 | 子命令 | `--json` 行为 | 核心 JSON 输出字段 / 协议输出 |
 |---|---|---|
+| `setup` | 不适用（5 步交互式初始化向导） | 支持 `--non-interactive` 跳过 TTY 提示；配置语言（`zh-CN`/`en-US`）、本机凭据扫描与 `$QIOQIO_HOME/{config.toml,credentials.toml}`（`0600`） |
 | `run` | 传入 `--json` 时输出 `AgentRunOutcome` JSON；否则仅打印 `final_output` 文本 | `task_id`, `agent_id`, `executor_kind`, `final_output`, `steps`, `usage` (`input_tokens`, `output_tokens`, `cached_tokens`, `cache_creation_tokens`, `reasoning_tokens`), `head_event_id`, `verified`, `termination` (`{"kind":"completed"\|"max_stop_retries_exceeded"\|"budget_exceeded"\|"cancelled"\|"blocked", ...}`) |
 | `chat` | 不适用（无 `--json`；交互式双前端会话） | `--ui auto\|tui\|plain`（仅当 `stdin` 与 `stdout` 同为 `IsTerminal` 时解析为 `tui`，否则为 `plain`）；共享事件流持久化到 `<session_dir>/events.jsonl` 与 `<log>.head`，TUI 日志重定向至 `<session_dir>/session.log` |
 | `recommend` | `--json` 输出完整结构；否则输出一行 `scenario=... topology=... sandbox=... safety=...` | `diagnostics` (`verifiability`, `breadth_parallelism`, `write_coupling`, `side_effect_risk`), `scenario_profile`, `topology`, `sandbox_kind`, `safety_level`, `recommended_plugins`, `source`, `rationale` |
@@ -39,18 +40,16 @@
   - 第 2 轮起以 `FollowUpTask` 延续同一会话，复用同一个持久化 `SandboxHandle`、`BlackboardStore` 与 `JsonlTreeEventLog`；Native 模式下由 `InteractiveHistoryPlugin::before_model` 将 `active_history` 拼接在 `Role::System` 消息之后，保持 `static_system_prefix` 与 `static_prefix_hash` 严格不变（外部 `acp`/`generic_cli` 执行器则通过 `format_external_history_prompt` 注入序列化对话历史）。
   - 轮次运行期间提交的非 `/` 用户文本通过 `session.push_steering(SteeringMessage::new(raw, "user"))` 注入下一执行波次，并在日志中落盘 `EventPayload::SteeringInject { content, source: "user" }`（JSON `"type": "steering_inject"`，见 `3.2`）。单按 `Ctrl+C` 仅触发当前轮次 `CancellationToken`（`watch::Sender<bool>`）而不退出进程。
 - **共享 Slash 命令集（`SLASH_COMMANDS`，`crates/cli/src/interactive/slash.rs`）**：
-  - 共 11 条规范命令（含 `/?` 与 `/bb list` 别名）：
-    - `/help`（别名 `/?`）：输出交互命令说明；
-    - `/stats`：复用 `compute_replay_stats` 统计当前 `<log>.head` 活跃谱系的事件、工具耗时、Token 与缓存命中率；
-    - `/tree`：按树形输出 `events.jsonl` 全量事件（以 `*` 标注活跃谱系、以 `[HEAD]` 标注当前 head）；
-    - `/tree rollback <event_id>`：支持完整 `event_id` 或 `>= 6` 字符唯一前缀匹配，通过 `TreeRollbackHelper::rollback_and_rebuild_messages` 原子更新 `<log>.head`（见 `3.3`）、执行 `sanitize_unpaired_tool_calls` 并同步 `active_history` 与 UI 指标；
-    - `/bb`（别名 `/bb list`）：列出黑板条目（最多 `top_k = 64`，值预览截断 80 字符）与活跃意图锁；
-    - `/bb read <key>`：读取指定黑板键的完整 JSON 值及关联意图锁租约；
-    - `/compact`：触发 `HarnessEngine::compact_messages` 执行 L2 上下文压缩，保留 `safety.pinned_constraints` 与 `[PINNED]` 约束；
-    - `/clear`：仅清空 UI 视图记录，**不修改 `events.jsonl` 或 `<log>.head`**；
-    - `/mouse`：仅在 `--ui tui` 模式下切换 `crossterm` 鼠标捕获（`--ui plain` 返回提示）；
-    - `/exit` / `/quit`：取消活跃轮次（如有）、排空事件并执行沙箱/会话清理后以退出码 `0` 退出。
-  - 变更类命令（`/tree rollback`、`/compact`）在轮次运行中会被控制器拒绝，需先按 `Ctrl+C` 取消当前轮次。
+  - 共 **30 条规范命令**（所有 `/` 命令字面量在全部语言下保持 100% 英文，说明文案支持 `en-US` / `zh-CN`）：
+    - **引导与语言/凭据诊断**：`/setup`、`/lang [zh|en]`、`/login <provider> <api_key>`（含 `/login custom` 与 `/login rescan`）、`/logout <provider>`、`/provider`、`/status`、`/doctor`；
+    - **动态配置与模型热切换**：`/settings`（别名 `/config`，支持交互控制台、`/settings scope <session|user|project>`、`/settings set` 与自然语言 Diff 预览确认）、`/plugins`（M01–M12 热插拔）、`/model [name]`、`/effort <low|medium|high|max>`；
+    - **时间机器、自进化、多 Agent 与黑板**：`/rewind [<turn|id>] [--mode 1|2]`（Mode 1 仅回退记忆 / Mode 2 记忆+工作区快照）、`/distill [skill-name]`（预览并宿主写入 4 段式 `SKILL.md` + `M02::refresh_index`）、`/new`、`/resume [<id_or_path>]`、`/copy`（OSC 52 复制最后代码块或回复）、`/hud [on|off|toggle|status]`、`/stats`、`/tree`、`/tree rollback <event_id>`、`/bb`（别名 `/bb list`）、`/bb read <key>`、`/bb write <key> <value>`；
+    - **会话视图控制**：`/compact`、`/clear`（仅清空界面不改 `events.jsonl`）、`/mouse`（TUI 切换鼠标捕获）、`/help`（`/?`）、`/exit` / `/quit`。
+  - 变更类命令（`/tree rollback`、`/compact`、`/settings set`、`/rewind`、`/new`、`/resume`、`/distill`）在轮次运行中会被控制器拒绝，需先等待完成或按 `Ctrl+C` 取消当前轮次。
+- **TUI/Plain 统一协议扩展（`PaletteWidget`、终端控制序列与实时拦截）**：
+  - **统一交互控件**：`Ctrl+K` 打开底部锚定 `PaletteWidget`（覆盖命令、设置、插件、模型、厂商、推理深度、`@` 文件选择、`/resume` 会话与 `/rewind` 时间线）；粘贴多行/超长文本折叠为 Paste Pill；`!<cmd>` / `!!<cmd>` 在受限沙箱内执行命令；
+  - **OSC 52 与空闲提醒**：`/copy` / `Ctrl+Y` 输出 `\x1b]52;c;<base64>\x07`；长轮次完成或等待 HITL 时发出 `\x07\x1b]9;<msg>\x07`；
+  - **可操作拦截横幅与 `/distill` 确认**：`ScopedNetProxy` 拦截触发 `InterceptionRequested` 实时 `[1]` 单次放行 / `[2]` 会话与配置白名单 / `[3]` 保持拦截（落盘 `HookDecision` 审计）；`M10` 拦截以非绕过横幅提示；`/distill` 先展示 4 段式 `SKILL.md` 预览并等待 `Enter`/`y` 确认或 `Esc`/`n` 取消。
 - **异步 `ChannelHitlApprover` 协议（`crates/cli/src/interactive/hitl.rs`）**：
   - 通过 `tokio::sync::{mpsc, oneshot}` 传递 `HitlUiRequest::Approve { request: ApprovalRequest, reply }` 与 `HitlUiRequest::AskUser { request: AskUserRequest, reply }` 至当前活跃前端（TUI 弹出 `[Y]/[N]/[Esc]` 或 `ask_user` 模态浮层；Plain REPL 暂停进度输出后读取单行确认）。
   - **严格 Fail-Closed**：当 UI 通道关闭（`SendError`）、前端丢弃 `oneshot` 应答（`RecvError`）、遇到 `EOF` 或 `Ctrl+C` 取消时，强制返回 `approved: false` / `answered: false`（显式忽略 `AskUserRequest::default_option`），**交互模式下绝不使用阻塞式 `StdinHitlApprover`**。

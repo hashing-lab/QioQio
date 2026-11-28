@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -81,6 +82,7 @@ impl PrefixValidator {
 pub struct PrefixStabilityGuard {
     inner: Arc<dyn LlmProvider>,
     validator: PrefixValidator,
+    epoch: AtomicU64,
 }
 
 impl PrefixStabilityGuard {
@@ -88,6 +90,7 @@ impl PrefixStabilityGuard {
         Self {
             inner,
             validator: PrefixValidator::new(),
+            epoch: AtomicU64::new(0),
         }
     }
 
@@ -101,6 +104,15 @@ impl PrefixStabilityGuard {
 
     pub fn baseline_hash(&self) -> Option<String> {
         self.validator.baseline_hash()
+    }
+
+    pub fn reset(&self) {
+        self.validator.reset();
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
     }
 
     pub fn inner(&self) -> &Arc<dyn LlmProvider> {

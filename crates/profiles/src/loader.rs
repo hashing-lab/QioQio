@@ -41,7 +41,7 @@ use qioqio_core::SandboxKind;
 use tracing::{debug, trace};
 
 use crate::error::{ProfileError, ProfileResult};
-use crate::schema::{ProfileConfig, TopologyKind};
+use crate::schema::{ProfileConfig, TopologyKind, UserAuxConfig};
 
 pub const UNSET_SENTINEL: &str = "$unset";
 pub const APPEND_DIRECTIVE: &str = "$append";
@@ -647,9 +647,222 @@ fn insert_dotted_value(
     Ok(())
 }
 
+/// Result of loading a 5-layer profile together with extracted auxiliary user configuration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedProfile {
+    pub profile: ProfileConfig,
+    pub user_aux: UserAuxConfig,
+}
+
+/// Sources for 5-layer profile loading:
+/// `CoreDefaults -> User -> Model -> Scenario -> Project Overlays -> CLI Overlays -> CliOverrides`.
+#[derive(Clone, Debug, Default)]
+pub struct FiveLayerSources<'a> {
+    pub user: Option<&'a ProfileSource>,
+    pub model: Option<&'a ProfileSource>,
+    pub scenario: Option<&'a ProfileSource>,
+    pub project_overlays: &'a [ProfileSource],
+    pub cli_overlays: &'a [ProfileSource],
+    pub cli_overrides: Option<&'a CliOverrides>,
+}
+
+/// Resolution helper for `$QIOQIO_HOME` (default `~/.qioqio/`).
+pub struct QioqioHome;
+
+impl QioqioHome {
+    pub fn resolve(override_dir: Option<&Path>) -> PathBuf {
+        Self::resolve_with(
+            override_dir,
+            std::env::var_os("QIOQIO_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+            std::env::var_os("USERPROFILE").as_deref(),
+        )
+    }
+
+    pub fn resolve_with(
+        override_dir: Option<&Path>,
+        qioqio_home_env: Option<&std::ffi::OsStr>,
+        home_env: Option<&std::ffi::OsStr>,
+        userprofile_env: Option<&std::ffi::OsStr>,
+    ) -> PathBuf {
+        if let Some(dir) = override_dir
+            && !dir.as_os_str().is_empty()
+            && dir.to_str().is_none_or(|s| !s.trim().is_empty())
+        {
+            return dir.to_path_buf();
+        }
+        if let Some(path) = non_empty_env_path(qioqio_home_env) {
+            return path;
+        }
+        if let Some(home) = non_empty_env_path(home_env) {
+            return home.join(".qioqio");
+        }
+        if let Some(up) = non_empty_env_path(userprofile_env) {
+            return up.join(".qioqio");
+        }
+        PathBuf::from(".qioqio")
+    }
+
+    pub fn config_path(home_dir: &Path) -> PathBuf {
+        home_dir.join("config.toml")
+    }
+
+    pub fn credentials_path(home_dir: &Path) -> PathBuf {
+        home_dir.join("credentials.toml")
+    }
+}
+
+fn non_empty_env_path(val: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let os = val?;
+    if os.is_empty() {
+        return None;
+    }
+    if let Some(s) = os.to_str()
+        && s.trim().is_empty()
+    {
+        return None;
+    }
+    Some(PathBuf::from(os))
+}
+
+/// Extracts auxiliary `[ui]`, `[ux]`, and `[auth]` TOML tables from a merged root table
+/// before `ProfileConfig` deserialization.
+///
+/// Only removes `"ui"`, `"ux"`, or `"auth"` when the entry is a TOML table so non-table
+/// malformed keys or unknown top-level keys still fail `ProfileConfig`'s `deny_unknown_fields`.
+pub fn extract_user_aux_config(table: &mut toml::Table) -> UserAuxConfig {
+    let ui = take_if_table(table, "ui");
+    let ux = take_if_table(table, "ux");
+    let auth = take_if_table(table, "auth");
+
+    let language = lookup_str(ui.as_ref(), "language")
+        .or_else(|| lookup_str(ux.as_ref(), "language"));
+    let default_ui = lookup_str(ui.as_ref(), "default_ui")
+        .or_else(|| lookup_str(ux.as_ref(), "default_ui"));
+    let bell_on_idle = lookup_bool(ux.as_ref(), "bell_on_idle")
+        .or_else(|| lookup_bool(ui.as_ref(), "bell_on_idle"));
+    let hud_enabled = lookup_bool(ux.as_ref(), "hud_enabled")
+        .or_else(|| lookup_bool(ui.as_ref(), "hud_enabled"));
+    let recent_models = lookup_string_vec(ux.as_ref(), "recent_models")
+        .or_else(|| lookup_string_vec(ui.as_ref(), "recent_models"))
+        .unwrap_or_default();
+
+    UserAuxConfig {
+        language,
+        default_ui,
+        bell_on_idle,
+        hud_enabled,
+        recent_models,
+        ui,
+        ux,
+        auth,
+    }
+}
+
+fn take_if_table(table: &mut toml::Table, key: &str) -> Option<toml::Table> {
+    if table.get(key).is_some_and(toml::Value::is_table)
+        && let Some(toml::Value::Table(sub)) = table.remove(key)
+    {
+        return Some(sub);
+    }
+    None
+}
+
+fn lookup_str(table: Option<&toml::Table>, key: &str) -> Option<String> {
+    table?
+        .get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn lookup_bool(table: Option<&toml::Table>, key: &str) -> Option<bool> {
+    table?.get(key)?.as_bool()
+}
+
+fn lookup_string_vec(table: Option<&toml::Table>, key: &str) -> Option<Vec<String>> {
+    let arr = table?.get(key)?.as_array()?;
+    Some(
+        arr.iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
 pub struct ProfileLoader;
 
 impl ProfileLoader {
+    /// Loads and validates a 5-layer profile (`Core Defaults -> User -> Model -> Scenario -> Project -> CLI`).
+    pub fn load_five_layer(sources: &FiveLayerSources<'_>) -> ProfileResult<LoadedProfile> {
+        let (merged, user_aux) = Self::load_five_layer_merged_table(sources)?;
+        let profile: ProfileConfig = toml::Value::Table(merged)
+            .try_into()
+            .map_err(|err| ProfileError::Deserialize(err.to_string()))?;
+        profile.validate()?;
+        Ok(LoadedProfile { profile, user_aux })
+    }
+
+    /// Merges all 5 layers into a sanitized `toml::Table` and extracts `UserAuxConfig`.
+    pub fn load_five_layer_merged_table(
+        sources: &FiveLayerSources<'_>,
+    ) -> ProfileResult<(toml::Table, UserAuxConfig)> {
+        let mut base = toml::from_str::<toml::Table>(CORE_DEFAULTS_TOML)
+            .map_err(|err| ProfileError::toml_parse("core_defaults", err))?;
+
+        if let Some(user_src) = sources.user {
+            debug!(layer = "user", source = %user_src.label(), "merging user profile layer");
+            let overlay = user_src.parse_table()?;
+            deep_merge_toml(&mut base, &overlay)?;
+        }
+
+        if let Some(model_src) = sources.model {
+            debug!(layer = "model", source = %model_src.label(), "merging model profile layer");
+            let overlay = model_src.parse_table()?;
+            deep_merge_toml(&mut base, &overlay)?;
+        }
+
+        if let Some(scenario_src) = sources.scenario {
+            debug!(layer = "scenario", source = %scenario_src.label(), "merging scenario profile layer");
+            let overlay = scenario_src.parse_table()?;
+            deep_merge_toml(&mut base, &overlay)?;
+        }
+
+        for project_src in sources.project_overlays {
+            debug!(layer = "project", source = %project_src.label(), "merging project profile layer");
+            let overlay = project_src.parse_table()?;
+            deep_merge_toml(&mut base, &overlay)?;
+        }
+
+        for cli_src in sources.cli_overlays {
+            debug!(layer = "cli_file", source = %cli_src.label(), "merging CLI file profile layer");
+            let overlay = cli_src.parse_table()?;
+            deep_merge_toml(&mut base, &overlay)?;
+        }
+
+        if let Some(overrides) = sources.cli_overrides
+            && !overrides.is_empty()
+        {
+            debug!(layer = "cli_overrides", "merging structured CLI overrides");
+            overrides.apply_to_table(&mut base)?;
+        }
+
+        let mut root_value = toml::Value::Table(base);
+        strip_unset_sentinels(&mut root_value);
+
+        let mut table = match root_value {
+            toml::Value::Table(table) => table,
+            _ => {
+                return Err(ProfileError::Deserialize(
+                    "merged root profile must be a TOML table".to_owned(),
+                ));
+            }
+        };
+        let user_aux = extract_user_aux_config(&mut table);
+        Ok((table, user_aux))
+    }
+
     /// Loads and validates a 4-layer profile (`Core Defaults -> Model -> Scenario -> CLI`).
     pub fn load(
         model: Option<&ProfileSource>,
@@ -755,6 +968,61 @@ impl ProfileLoader {
         let scenarios = collect_toml_files(&dir.join("scenarios"))?;
         Ok((models, scenarios))
     }
+}
+
+/// Loads a 5-layer profile (`CoreDefaults -> User ($QIOQIO_HOME/config.toml) -> Model -> Scenario -> CLI`),
+/// returning both the validated `ProfileConfig` and extracted `UserAuxConfig`.
+pub fn load_effective_profile_with_user(
+    profiles_dir: &Path,
+    qioqio_home: Option<&Path>,
+    model_profile: Option<&str>,
+    scenario_profile: Option<&str>,
+    cli_overlays: &[PathBuf],
+    cli_overrides: Option<&CliOverrides>,
+) -> ProfileResult<(ProfileConfig, UserAuxConfig)> {
+    let model_src = model_profile
+        .map(|name| resolve_named_profile(profiles_dir, "models", name))
+        .transpose()?
+        .map(ProfileSource::file);
+    let scenario_src = scenario_profile
+        .map(|name| resolve_named_profile(profiles_dir, "scenarios", name))
+        .transpose()?
+        .map(ProfileSource::file);
+
+    let no_config = std::env::var("QIOQIO_NO_CONFIG")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let user_src = if let Some(home) = qioqio_home {
+        let cfg_path = QioqioHome::config_path(home);
+        cfg_path.is_file().then(|| ProfileSource::file(cfg_path))
+    } else if !no_config {
+        let resolved = QioqioHome::resolve(None);
+        let cfg_path = QioqioHome::config_path(&resolved);
+        cfg_path.is_file().then(|| ProfileSource::file(cfg_path))
+    } else {
+        None
+    };
+
+    let cli_sources: Vec<ProfileSource> = cli_overlays
+        .iter()
+        .map(|p| {
+            if p.is_file() {
+                Ok(ProfileSource::file(p))
+            } else {
+                Err(ProfileError::NotFound(p.display().to_string()))
+            }
+        })
+        .collect::<ProfileResult<Vec<_>>>()?;
+
+    let loaded = ProfileLoader::load_five_layer(&FiveLayerSources {
+        user: user_src.as_ref(),
+        model: model_src.as_ref(),
+        scenario: scenario_src.as_ref(),
+        project_overlays: &[],
+        cli_overlays: &cli_sources,
+        cli_overrides,
+    })?;
+    Ok((loaded.profile, loaded.user_aux))
 }
 
 fn resolve_named_profile(profiles_dir: &Path, subdir: &str, name: &str) -> ProfileResult<PathBuf> {

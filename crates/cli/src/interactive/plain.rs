@@ -1,313 +1,38 @@
 use std::io::{self, IsTerminal, Write};
-use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use qioqio_plugins::m10_safety_guard::{
-    ApprovalRequest, ApprovalResponse, AskUserRequest, AskUserResponse,
-};
-use rustyline::completion::{Completer, Pair};
-use rustyline::config::{Behavior, CompletionType, Config};
 use rustyline::error::ReadlineError;
-use rustyline::highlight::Highlighter;
-use rustyline::hint::Hinter;
-use rustyline::history::DefaultHistory;
-use rustyline::validate::Validator;
-use rustyline::{Context, Editor, Helper};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::i18n::{Locale, TextKey, tr};
+use crate::interactive::bang_exec::parse_bang_command;
+use crate::interactive::clipboard_notify::format_osc9_and_bell;
 use crate::interactive::controller::{
-    ControllerEvent, InteractiveSessionController, RunUiState, TranscriptEntry, TranscriptKind,
+    ControllerEvent, InteractiveSessionController, RunUiState, TranscriptKind,
 };
+use crate::interactive::distill::format_distill_preview_plain;
 use crate::interactive::hitl::HitlUiRequest;
-use crate::interactive::slash::{
-    SLASH_COMMANDS, SlashCommand, SlashOutcome, execute_slash_command, parse_slash_command,
+use crate::interactive::interception::{
+    InterceptionBanner, InterceptionChoice, InterceptionKind, format_interception_banner_plain,
 };
-use crate::interactive::strip_ansi_csi;
+use crate::interactive::onboarding;
+use crate::interactive::plain_io::{
+    RustylineReader, handle_plain_hitl, print_transcript_entry, truncate_single_line,
+};
+pub use crate::interactive::plain_io::{
+    HitlReadOutcome, PlainInputDriver, PlainLineReader, SlashHelper, complete_slash_candidates,
+    format_ask_user_prompt, format_hitl_approval_prompt, parse_approval_response,
+    parse_ask_user_response,
+};
+use crate::interactive::rewind::{RewindMode, format_rewind_timeline_plain};
+use crate::interactive::session_ops::format_session_picker_plain;
+use crate::interactive::settings::format_nl_diff_text;
+use crate::interactive::slash::{
+    SlashCommand, SlashOutcome, execute_slash_command, parse_slash_command_localized,
+};
 
-/// `rustyline` helper providing `/` slash-command completion for `--ui plain`.
-#[derive(Default)]
-pub struct SlashHelper;
-
-impl Completer for SlashHelper {
-    type Candidate = Pair;
-
-    fn complete(
-        &self,
-        line: &str,
-        pos: usize,
-        _ctx: &Context<'_>,
-    ) -> rustyline::Result<(usize, Vec<Pair>)> {
-        Ok(complete_slash_candidates(line, pos))
-    }
-}
-
-impl Hinter for SlashHelper {
-    type Hint = String;
-}
-
-impl Highlighter for SlashHelper {}
-
-impl Validator for SlashHelper {}
-
-impl Helper for SlashHelper {}
-
-/// Pure UTF-8-safe `/` slash-command completion helper (shared with tests).
-pub fn complete_slash_candidates(line: &str, pos: usize) -> (usize, Vec<Pair>) {
-    let mut safe_pos = pos.min(line.len());
-    while safe_pos > 0 && !line.is_char_boundary(safe_pos) {
-        safe_pos -= 1;
-    }
-    let slice = &line[..safe_pos];
-    let start = slice.len() - slice.trim_start().len();
-    let typed = &slice[start..];
-    if !typed.starts_with('/') {
-        return (safe_pos, Vec::new());
-    }
-    let typed_lower = typed.to_ascii_lowercase();
-    let pairs = SLASH_COMMANDS
-        .iter()
-        .filter(|spec| {
-            spec.name.starts_with(&typed_lower) || spec.usage.starts_with(&typed_lower)
-        })
-        .map(|spec| Pair {
-            display: format!("{}  ({})", spec.usage, spec.description),
-            replacement: spec.name.to_owned(),
-        })
-        .collect();
-    (start, pairs)
-}
-
-/// Abstract line reader enabling deterministic unit/integration testing of `--ui plain`.
-pub trait PlainLineReader: Send + 'static {
-    fn read_line(&mut self, prompt: &str) -> rustyline::Result<String>;
-    fn add_history(&mut self, line: &str);
-    fn clear_screen(&mut self);
-}
-
-struct RustylineReader {
-    editor: Editor<SlashHelper, DefaultHistory>,
-    stdin_is_tty: bool,
-}
-
-impl RustylineReader {
-    fn new() -> Result<Self> {
-        let config = Config::builder()
-            .behavior(Behavior::Stdio)
-            .auto_add_history(false)
-            .completion_type(CompletionType::List)
-            .build();
-        let mut editor = Editor::with_config(config)?;
-        editor.set_helper(Some(SlashHelper));
-        Ok(Self {
-            editor,
-            stdin_is_tty: io::stdin().is_terminal(),
-        })
-    }
-}
-
-impl PlainLineReader for RustylineReader {
-    fn read_line(&mut self, prompt: &str) -> rustyline::Result<String> {
-        // rustyline's `readline_direct` for piped non-TTY stdin does not write `prompt`.
-        if !self.stdin_is_tty && !prompt.is_empty() {
-            print!("{prompt}");
-            let _ = io::stdout().flush();
-        }
-        self.editor.readline(prompt)
-    }
-
-    fn add_history(&mut self, line: &str) {
-        let _ = self.editor.add_history_entry(line);
-    }
-
-    fn clear_screen(&mut self) {
-        let _ = self.editor.clear_screen();
-    }
-}
-
-enum ReaderCommand {
-    ReadLine {
-        prompt: String,
-        reply: oneshot::Sender<rustyline::Result<String>>,
-    },
-    AddHistory(String),
-    ClearScreen,
-}
-
-/// Dedicated OS-thread channel driver so blocked `read(0)` on pipes never stalls tokio shutdown.
-pub struct PlainInputDriver {
-    tx: std_mpsc::Sender<ReaderCommand>,
-}
-
-impl PlainInputDriver {
-    pub fn from_reader(mut reader: Box<dyn PlainLineReader>) -> Self {
-        let (tx, rx) = std_mpsc::channel::<ReaderCommand>();
-        std::thread::spawn(move || {
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    ReaderCommand::ReadLine { prompt, reply } => {
-                        let res = reader.read_line(&prompt);
-                        let _ = reply.send(res);
-                    }
-                    ReaderCommand::AddHistory(line) => reader.add_history(&line),
-                    ReaderCommand::ClearScreen => reader.clear_screen(),
-                }
-            }
-        });
-        Self { tx }
-    }
-
-    pub fn request_line(
-        &self,
-        prompt: impl Into<String>,
-    ) -> oneshot::Receiver<rustyline::Result<String>> {
-        let (reply, rx) = oneshot::channel();
-        let _ = self.tx.send(ReaderCommand::ReadLine {
-            prompt: prompt.into(),
-            reply,
-        });
-        rx
-    }
-
-    pub fn add_history(&self, line: impl Into<String>) {
-        let _ = self.tx.send(ReaderCommand::AddHistory(line.into()));
-    }
-
-    pub fn clear_screen(&self) {
-        let _ = self.tx.send(ReaderCommand::ClearScreen);
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HitlReadOutcome {
-    Continue,
-    Eof,
-    Interrupted,
-}
-
-pub fn format_hitl_approval_prompt(req: &ApprovalRequest) -> String {
-    let args = serde_json::to_string(&req.arguments).unwrap_or_else(|_| "{}".to_owned());
-    format!(
-        "\n[HITL Approval Required]\n  agent:  {}\n  tool:   {}\n  reason: {}\n  args:   {}\n",
-        req.agent_id, req.tool_name, req.reason, args
-    )
-}
-
-pub fn format_ask_user_prompt(req: &AskUserRequest) -> String {
-    let mut out = format!(
-        "\n[Agent Question]\n  agent:    {}\n  question: {}\n",
-        req.agent_id, req.question
-    );
-    if !req.options.is_empty() {
-        out.push_str(&format!("  options:  {}\n", req.options.join(", ")));
-    }
-    if let Some(def) = &req.default_option {
-        out.push_str(&format!("  default:  {def}\n"));
-    }
-    out
-}
-
-pub fn parse_approval_response(
-    line_res: std::result::Result<String, ReadlineError>,
-    tool_name: &str,
-) -> (ApprovalResponse, HitlReadOutcome) {
-    match line_res {
-        Ok(line) => {
-            let norm = line.trim().to_ascii_lowercase();
-            let approved = matches!(norm.as_str(), "y" | "yes" | "approve");
-            let note = if approved {
-                None
-            } else {
-                Some(format!("rejected by operator for '{tool_name}'"))
-            };
-            (ApprovalResponse { approved, note }, HitlReadOutcome::Continue)
-        }
-        Err(ReadlineError::Eof) => (
-            ApprovalResponse {
-                approved: false,
-                note: Some(format!(
-                    "fail-closed: EOF waiting for approval of '{tool_name}'"
-                )),
-            },
-            HitlReadOutcome::Eof,
-        ),
-        Err(ReadlineError::Interrupted) => (
-            ApprovalResponse {
-                approved: false,
-                note: Some(format!(
-                    "fail-closed: interrupted waiting for approval of '{tool_name}'"
-                )),
-            },
-            HitlReadOutcome::Interrupted,
-        ),
-        Err(err) => (
-            ApprovalResponse {
-                approved: false,
-                note: Some(format!("fail-closed: input error ({err})")),
-            },
-            HitlReadOutcome::Continue,
-        ),
-    }
-}
-
-pub fn parse_ask_user_response(
-    line_res: std::result::Result<String, ReadlineError>,
-    req: &AskUserRequest,
-) -> (AskUserResponse, HitlReadOutcome) {
-    match line_res {
-        Ok(line) => {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                (
-                    AskUserResponse {
-                        answered: true,
-                        answer: line.trim_end_matches(['\r', '\n']).to_owned(),
-                    },
-                    HitlReadOutcome::Continue,
-                )
-            } else if let Some(def) = &req.default_option {
-                (
-                    AskUserResponse {
-                        answered: true,
-                        answer: def.clone(),
-                    },
-                    HitlReadOutcome::Continue,
-                )
-            } else {
-                (
-                    AskUserResponse {
-                        answered: false,
-                        answer: "fail-closed: empty answer without default_option".to_owned(),
-                    },
-                    HitlReadOutcome::Continue,
-                )
-            }
-        }
-        Err(ReadlineError::Eof) => (
-            AskUserResponse {
-                answered: false,
-                answer: "fail-closed: EOF waiting for ask_user response".to_owned(),
-            },
-            HitlReadOutcome::Eof,
-        ),
-        Err(ReadlineError::Interrupted) => (
-            AskUserResponse {
-                answered: false,
-                answer: "fail-closed: interrupted waiting for ask_user response".to_owned(),
-            },
-            HitlReadOutcome::Interrupted,
-        ),
-        Err(err) => (
-            AskUserResponse {
-                answered: false,
-                answer: format!("fail-closed: input error ({err})"),
-            },
-            HitlReadOutcome::Continue,
-        ),
-    }
-}
-
-struct InterruptWatcher {
+pub(crate) struct InterruptWatcher {
     #[cfg(unix)]
     sigint: tokio::signal::unix::Signal,
 }
@@ -326,7 +51,7 @@ impl InterruptWatcher {
         }
     }
 
-    async fn recv(&mut self) {
+    pub(crate) async fn recv(&mut self) {
         #[cfg(unix)]
         {
             let _ = self.sigint.recv().await;
@@ -338,6 +63,14 @@ impl InterruptWatcher {
     }
 }
 
+struct PlainLoopState {
+    bootstrapped: bool,
+    running: bool,
+    active_locale: Locale,
+    bell_on_idle: bool,
+    pending_interception: Option<InterceptionBanner>,
+}
+
 /// Runs the production `--ui plain` REPL over `rustyline` (`Behavior::Stdio`).
 pub async fn run_plain(
     controller: InteractiveSessionController,
@@ -345,47 +78,108 @@ pub async fn run_plain(
     hitl_rx: mpsc::Receiver<HitlUiRequest>,
     initial_prompt: Option<String>,
 ) -> Result<()> {
-    let reader = RustylineReader::new()?;
+    run_plain_with_setup(controller, event_rx, hitl_rx, initial_prompt, false).await
+}
+
+/// Runs `--ui plain` with optional first-run auto-setup when running in an interactive TTY.
+pub async fn run_plain_with_setup(
+    controller: InteractiveSessionController,
+    event_rx: mpsc::UnboundedReceiver<ControllerEvent>,
+    hitl_rx: mpsc::Receiver<HitlUiRequest>,
+    initial_prompt: Option<String>,
+    auto_setup: bool,
+) -> Result<()> {
+    let reader = RustylineReader::new(Some(controller.workdir().to_path_buf()))?;
     let driver = PlainInputDriver::from_reader(Box::new(reader));
     let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
-    run_plain_with_driver(controller, event_rx, hitl_rx, driver, initial_prompt, is_tty).await
+    run_plain_with_driver_and_setup(
+        controller,
+        event_rx,
+        hitl_rx,
+        driver,
+        initial_prompt,
+        is_tty,
+        auto_setup,
+    )
+    .await
 }
 
 /// Testable async REPL loop driven by any `PlainInputDriver`.
 pub async fn run_plain_with_driver(
+    controller: InteractiveSessionController,
+    event_rx: mpsc::UnboundedReceiver<ControllerEvent>,
+    hitl_rx: mpsc::Receiver<HitlUiRequest>,
+    driver: PlainInputDriver,
+    initial_prompt: Option<String>,
+    is_tty: bool,
+) -> Result<()> {
+    run_plain_with_driver_and_setup(
+        controller,
+        event_rx,
+        hitl_rx,
+        driver,
+        initial_prompt,
+        is_tty,
+        false,
+    )
+    .await
+}
+
+/// Testable async REPL loop driven by any `PlainInputDriver` with optional first-run auto-setup.
+pub async fn run_plain_with_driver_and_setup(
     controller: InteractiveSessionController,
     mut event_rx: mpsc::UnboundedReceiver<ControllerEvent>,
     mut hitl_rx: mpsc::Receiver<HitlUiRequest>,
     driver: PlainInputDriver,
     initial_prompt: Option<String>,
     is_tty: bool,
+    auto_setup: bool,
 ) -> Result<()> {
     let mut sigint = InterruptWatcher::new()?;
-    let mut bootstrapped = false;
-    let mut running = false;
+    let mut loop_state = PlainLoopState {
+        bootstrapped: false,
+        running: false,
+        active_locale: controller.locale(),
+        bell_on_idle: true,
+        pending_interception: None,
+    };
     let mut initial_quit = false;
 
     if let Some(prompt) = initial_prompt
         && !prompt.trim().is_empty()
     {
-        match parse_slash_command(&prompt) {
-            Ok(None) => running = true,
-            Ok(Some(SlashCommand::Quit)) => initial_quit = true,
-            Ok(Some(_)) | Err(_) => {}
+        if let Some(Ok(_)) = parse_bang_command(&prompt) {
+            loop_state.running = true;
+        } else {
+            match parse_slash_command_localized(&prompt, loop_state.active_locale) {
+                Ok(None) => loop_state.running = true,
+                Ok(Some(SlashCommand::Quit)) => initial_quit = true,
+                Ok(Some(_)) | Err(_) => {}
+            }
         }
     }
 
     while let Ok(ev) = event_rx.try_recv() {
-        if handle_plain_event(ev, &controller, &mut bootstrapped, &mut running) {
+        if handle_plain_event(ev, &controller, &mut loop_state) {
             return Ok(());
         }
     }
-    bootstrapped = true;
+    loop_state.bootstrapped = true;
 
     if initial_quit {
         let _ = controller.shutdown().await;
-        drain_remaining_events(&mut event_rx, &controller, &mut bootstrapped, &mut running);
+        drain_remaining_events(&mut event_rx, &controller, &mut loop_state);
         return Ok(());
+    }
+
+    if auto_setup {
+        if let Err(err) =
+            onboarding::run_setup_in_plain(&driver, &controller, &mut loop_state.active_locale).await
+        {
+            println!("[error] {err}");
+            let _ = io::stdout().flush();
+        }
+        drain_remaining_events(&mut event_rx, &controller, &mut loop_state);
     }
 
     let idle_prompt = if is_tty { "qioqio> " } else { "" };
@@ -394,12 +188,20 @@ pub async fn run_plain_with_driver(
     let mut pending_read: Option<oneshot::Receiver<rustyline::Result<String>>> = None;
 
     loop {
-        if running {
+        if loop_state.running {
             tokio::select! {
                 maybe_ev = event_rx.recv() => {
                     match maybe_ev {
                         Some(ev) => {
-                            if handle_plain_event(ev, &controller, &mut bootstrapped, &mut running) {
+                            if handle_plain_event(ev, &controller, &mut loop_state) {
+                                return Ok(());
+                            }
+                            if loop_state.pending_interception.as_ref().is_some_and(|b| b.kind == InterceptionKind::ScopedNetProxy)
+                                && !stdin_eof
+                                && resolve_plain_net_interception(
+                                    &driver, &controller, &mut event_rx, &mut loop_state, &mut sigint, &mut stdin_eof,
+                                ).await
+                            {
                                 return Ok(());
                             }
                         }
@@ -411,9 +213,19 @@ pub async fn run_plain_with_driver(
                         continue;
                     };
                     while let Ok(ev) = event_rx.try_recv() {
-                        if handle_plain_event(ev, &controller, &mut bootstrapped, &mut running) {
+                        if handle_plain_event(ev, &controller, &mut loop_state) {
                             return Ok(());
                         }
+                    }
+                    if loop_state.bell_on_idle {
+                        print!(
+                            "{}",
+                            format_osc9_and_bell(
+                                "qioqio-harness",
+                                tr(loop_state.active_locale, TextKey::NotifyHitlNeeded),
+                            )
+                        );
+                        let _ = io::stdout().flush();
                     }
                     handle_plain_hitl(
                         req,
@@ -433,16 +245,25 @@ pub async fn run_plain_with_driver(
 
         if stdin_eof {
             let _ = controller.shutdown().await;
-            drain_remaining_events(&mut event_rx, &controller, &mut bootstrapped, &mut running);
+            drain_remaining_events(&mut event_rx, &controller, &mut loop_state);
             return Ok(());
         }
 
         while let Ok(ev) = event_rx.try_recv() {
-            if handle_plain_event(ev, &controller, &mut bootstrapped, &mut running) {
+            if handle_plain_event(ev, &controller, &mut loop_state) {
                 return Ok(());
             }
         }
-        if running {
+        if pending_read.is_none()
+            && loop_state.pending_interception.as_ref().is_some_and(|b| b.kind == InterceptionKind::ScopedNetProxy)
+            && !stdin_eof
+            && resolve_plain_net_interception(
+                &driver, &controller, &mut event_rx, &mut loop_state, &mut sigint, &mut stdin_eof,
+            ).await
+        {
+            return Ok(());
+        }
+        if loop_state.running {
             continue;
         }
 
@@ -454,7 +275,7 @@ pub async fn run_plain_with_driver(
             maybe_ev = event_rx.recv() => {
                 match maybe_ev {
                     Some(ev) => {
-                        if handle_plain_event(ev, &controller, &mut bootstrapped, &mut running) {
+                        if handle_plain_event(ev, &controller, &mut loop_state) {
                             return Ok(());
                         }
                     }
@@ -462,9 +283,9 @@ pub async fn run_plain_with_driver(
                 }
             }
             _ = sigint.recv() => {
-                if check_double_ctrl_c(&mut last_idle_interrupt) {
+                if check_double_ctrl_c(&mut last_idle_interrupt, loop_state.active_locale) {
                     let _ = controller.shutdown().await;
-                    drain_remaining_events(&mut event_rx, &controller, &mut bootstrapped, &mut running);
+                    drain_remaining_events(&mut event_rx, &controller, &mut loop_state);
                     return Ok(());
                 }
             }
@@ -485,35 +306,67 @@ pub async fn run_plain_with_driver(
                         if line.trim().is_empty() {
                             continue;
                         }
-                        match parse_slash_command(&line) {
+                        if let Some(banner) = loop_state.pending_interception.take()
+                            && let Some(choice) = InterceptionChoice::parse(&line)
+                        {
+                            if banner.kind == InterceptionKind::M10Policy && choice == InterceptionChoice::AllowOnce {
+                                println!("Run /settings to inspect safety configuration.");
+                            } else {
+                                match controller.resolve_interception(banner, choice).await {
+                                    Ok(msg) => println!("{msg}"),
+                                    Err(err) => println!("[error] {err}"),
+                                }
+                            }
+                            let _ = io::stdout().flush();
+                            continue;
+                        }
+                        if parse_bang_command(&line).is_some() {
+                            driver.add_history(line.clone());
+                            controller.submit_input(line).await?;
+                            loop_state.running = true;
+                            continue;
+                        }
+                        match parse_slash_command_localized(&line, loop_state.active_locale) {
                             Err(msg) => {
                                 println!("[error] {msg}");
                                 let _ = io::stdout().flush();
                             }
                             Ok(Some(SlashCommand::Quit)) => {
                                 let _ = controller.shutdown().await;
-                                drain_remaining_events(&mut event_rx, &controller, &mut bootstrapped, &mut running);
+                                drain_remaining_events(&mut event_rx, &controller, &mut loop_state);
                                 return Ok(());
                             }
+                            Ok(Some(SlashCommand::Setup)) => {
+                                if let Err(err) = onboarding::run_setup_in_plain(&driver, &controller, &mut loop_state.active_locale).await {
+                                    println!("[error] {err}");
+                                    let _ = io::stdout().flush();
+                                }
+                            }
+                            Ok(Some(SlashCommand::Login(args)))
+                                if args.is_empty()
+                                    || (args.len() == 1 && args[0].eq_ignore_ascii_case("custom")) =>
+                            {
+                                handle_interactive_login_plain(&args, &driver, &controller, loop_state.active_locale).await;
+                            }
                             Ok(Some(cmd)) => {
-                                handle_plain_slash(cmd, &controller, &driver).await;
+                                handle_plain_slash(cmd, &controller, &driver, loop_state.active_locale).await;
                             }
                             Ok(None) => {
                                 driver.add_history(line.clone());
                                 controller.submit_input(line).await?;
-                                running = true;
+                                loop_state.running = true;
                             }
                         }
                     }
                     Err(ReadlineError::Eof) => {
                         let _ = controller.shutdown().await;
-                        drain_remaining_events(&mut event_rx, &controller, &mut bootstrapped, &mut running);
+                        drain_remaining_events(&mut event_rx, &controller, &mut loop_state);
                         return Ok(());
                     }
                     Err(ReadlineError::Interrupted) => {
-                        if check_double_ctrl_c(&mut last_idle_interrupt) {
+                        if check_double_ctrl_c(&mut last_idle_interrupt, loop_state.active_locale) {
                             let _ = controller.shutdown().await;
-                            drain_remaining_events(&mut event_rx, &controller, &mut bootstrapped, &mut running);
+                            drain_remaining_events(&mut event_rx, &controller, &mut loop_state);
                             return Ok(());
                         }
                     }
@@ -528,7 +381,7 @@ pub async fn run_plain_with_driver(
     }
 }
 
-fn check_double_ctrl_c(last_idle_interrupt: &mut Option<Instant>) -> bool {
+fn check_double_ctrl_c(last_idle_interrupt: &mut Option<Instant>, locale: Locale) -> bool {
     let now = Instant::now();
     if let Some(prev) = *last_idle_interrupt
         && now.duration_since(prev) <= Duration::from_millis(1500)
@@ -536,27 +389,220 @@ fn check_double_ctrl_c(last_idle_interrupt: &mut Option<Instant>) -> bool {
         return true;
     }
     *last_idle_interrupt = Some(now);
-    println!("Press Ctrl+C again within 1.5s or type /quit to exit.");
+    println!("{}", tr(locale, TextKey::PressCtrlCAgain));
     let _ = io::stdout().flush();
     false
+}
+
+async fn handle_interactive_login_plain(
+    args: &[String],
+    driver: &PlainInputDriver,
+    controller: &InteractiveSessionController,
+    locale: Locale,
+) {
+    let provider = if args.is_empty() {
+        let _ = io::stdout().flush();
+        match driver.request_line(tr(locale, TextKey::LoginPromptProvider)).await {
+            Ok(Ok(line)) => line.trim().to_ascii_lowercase(),
+            _ => return,
+        }
+    } else {
+        args[0].trim().to_ascii_lowercase()
+    };
+
+    if provider.is_empty() {
+        return;
+    }
+    if provider == "rescan" || provider == "ollama" {
+        handle_plain_slash(SlashCommand::Login(vec![provider]), controller, driver, locale).await;
+        return;
+    }
+
+    if provider == "custom" {
+        let base_url = match driver.request_line(tr(locale, TextKey::LoginPromptBaseUrl)).await {
+            Ok(Ok(line)) => line.trim().to_owned(),
+            _ => return,
+        };
+        let api_key = match driver.request_line(tr(locale, TextKey::LoginPromptApiKey)).await {
+            Ok(Ok(line)) => line.trim().to_owned(),
+            _ => return,
+        };
+        handle_plain_slash(
+            SlashCommand::Login(vec!["custom".to_owned(), base_url, api_key]),
+            controller,
+            driver,
+            locale,
+        )
+        .await;
+    } else {
+        let api_key = match driver.request_line(tr(locale, TextKey::LoginPromptApiKey)).await {
+            Ok(Ok(line)) => line.trim().to_owned(),
+            _ => return,
+        };
+        handle_plain_slash(
+            SlashCommand::Login(vec![provider, api_key]),
+            controller,
+            driver,
+            locale,
+        )
+        .await;
+    }
+}
+
+fn is_cancel_reply(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "" | "cancel" | "q" | "quit" | "exit" | "取消"
+    )
 }
 
 async fn handle_plain_slash(
     cmd: SlashCommand,
     controller: &InteractiveSessionController,
     driver: &PlainInputDriver,
+    locale: Locale,
 ) {
+    let is_resume_or_rewind = matches!(cmd, SlashCommand::Resume(_) | SlashCommand::Rewind { .. });
     match execute_slash_command(cmd, controller).await {
         Ok(SlashOutcome::Output(text)) => println!("{text}"),
+        Ok(SlashOutcome::Osc52Copy { seq, notice }) => {
+            print!("{seq}");
+            let _ = io::stdout().flush();
+            println!("{notice}");
+        }
+        Ok(SlashOutcome::ConfirmNlDiff(diff)) => {
+            println!("{}", format_nl_diff_text(&diff, locale));
+            let _ = io::stdout().flush();
+            let confirmed = match driver.request_line(tr(locale, TextKey::NlDiffConfirmPrompt)).await {
+                Ok(Ok(ans)) => matches!(
+                    ans.trim().to_ascii_lowercase().as_str(),
+                    "y" | "yes" | "confirm" | "是" | "确认"
+                ),
+                _ => false,
+            };
+            if confirmed {
+                match execute_slash_command(SlashCommand::ApplySettingsDiff(diff), controller).await {
+                    Ok(SlashOutcome::Output(out)) => println!("{out}"),
+                    Err(err) => println!("[error] {err}"),
+                    _ => {}
+                }
+            } else {
+                println!("{}", tr(locale, TextKey::NlDiffCancelled));
+            }
+        }
+        Ok(SlashOutcome::ConfirmDistill(pending)) => {
+            println!("{}", format_distill_preview_plain(&pending, locale));
+            let _ = io::stdout().flush();
+            let confirmed = match driver.request_line(tr(locale, TextKey::DistillConfirmPrompt)).await {
+                Ok(Ok(ans)) => matches!(
+                    ans.trim().to_ascii_lowercase().as_str(),
+                    "y" | "yes" | "confirm" | "是" | "确认"
+                ),
+                _ => false,
+            };
+            if confirmed {
+                match execute_slash_command(SlashCommand::ConfirmDistill(pending), controller).await {
+                    Ok(SlashOutcome::Output(out)) => println!("{out}"),
+                    Err(err) => println!("[error] {err}"),
+                    _ => {}
+                }
+            } else {
+                println!("{}", tr(locale, TextKey::DistillCancelled));
+            }
+        }
+        Ok(SlashOutcome::OpenRewind {
+            nodes,
+            preselected_target,
+        }) => {
+            println!("{}", format_rewind_timeline_plain(&nodes, locale));
+            let _ = io::stdout().flush();
+            let chosen_target = match preselected_target {
+                Some(t) => t,
+                None => match driver.request_line(tr(locale, TextKey::RewindSelectTurnPrompt)).await {
+                    Ok(Ok(ans)) if !is_cancel_reply(&ans) => ans.trim().to_owned(),
+                    _ => {
+                        println!("{}", tr(locale, TextKey::RewindCancelled));
+                        let _ = io::stdout().flush();
+                        return;
+                    }
+                },
+            };
+            let chosen_mode = match driver.request_line(tr(locale, TextKey::RewindSelectModePrompt)).await {
+                Ok(Ok(ans)) if !is_cancel_reply(&ans) => match RewindMode::parse(&ans) {
+                    Some(m) => m,
+                    None => {
+                        println!("[error] {}", tr(locale, TextKey::RewindInvalidModeErr));
+                        let _ = io::stdout().flush();
+                        return;
+                    }
+                },
+                _ => {
+                    println!("{}", tr(locale, TextKey::RewindCancelled));
+                    let _ = io::stdout().flush();
+                    return;
+                }
+            };
+            Box::pin(handle_plain_slash(
+                SlashCommand::Rewind {
+                    target: Some(chosen_target),
+                    mode: Some(chosen_mode),
+                },
+                controller,
+                driver,
+                locale,
+            ))
+            .await;
+            return;
+        }
+        Ok(SlashOutcome::OpenSessionPicker(sessions)) => {
+            println!("{}", format_session_picker_plain(&sessions, locale));
+            let _ = io::stdout().flush();
+            let chosen = match driver.request_line(tr(locale, TextKey::ResumeSelectPrompt)).await {
+                Ok(Ok(ans)) if !is_cancel_reply(&ans) => ans.trim().to_owned(),
+                _ => {
+                    println!("{}", tr(locale, TextKey::ResumeCancelled));
+                    let _ = io::stdout().flush();
+                    return;
+                }
+            };
+            let target = if let Ok(idx) = chosen.parse::<usize>()
+                && idx >= 1
+                && idx <= sessions.len()
+            {
+                sessions[idx - 1].dir.display().to_string()
+            } else {
+                chosen
+            };
+            Box::pin(handle_plain_slash(
+                SlashCommand::Resume(Some(target)),
+                controller,
+                driver,
+                locale,
+            ))
+            .await;
+            return;
+        }
         Ok(SlashOutcome::ClearView) => {
             driver.clear_screen();
-            println!("View cleared (events.jsonl preserved).");
+            println!("{}", tr(locale, TextKey::ViewCleared));
         }
         Ok(SlashOutcome::ToggleMouse) => {
-            println!("Mouse capture toggle applies only in --ui tui mode.");
+            println!("{}", tr(locale, TextKey::MouseTuiOnly));
         }
+        Ok(SlashOutcome::OpenSetup) => {}
         Ok(SlashOutcome::HistorySynced { notice, entries, .. }) => {
             println!("{notice} ({} transcript entry/entries).", entries.len());
+            if is_resume_or_rewind && !entries.is_empty() {
+                for entry in entries.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+                    let label = match entry.kind {
+                        TranscriptKind::User => "user",
+                        TranscriptKind::Assistant { .. } => "assistant",
+                        TranscriptKind::Steering { .. } => "steering",
+                        _ => continue,
+                    };
+                    println!("  [{label}] {}", truncate_single_line(&entry.content, 160));
+                }
+            }
         }
         Ok(SlashOutcome::Exit) => {}
         Err(err) => println!("[error] {err}"),
@@ -564,73 +610,13 @@ async fn handle_plain_slash(
     let _ = io::stdout().flush();
 }
 
-async fn handle_plain_hitl(
-    req: HitlUiRequest,
-    driver: &PlainInputDriver,
-    controller: &InteractiveSessionController,
-    sigint: &mut InterruptWatcher,
-    stdin_eof: &mut bool,
-) {
-    match req {
-        HitlUiRequest::Approve { request, reply } => {
-            print!("{}", format_hitl_approval_prompt(&request));
-            let _ = io::stdout().flush();
-            let rx = driver.request_line("Approve tool execution? [y/N]: ");
-            tokio::select! {
-                _ = sigint.recv() => {
-                    drop(reply);
-                    tracing::info!(session_id = %controller.session_id(), "cancelled turn during HITL approval");
-                    let _ = controller.cancel_turn().await;
-                }
-                res = rx => {
-                    let line_res = res.unwrap_or(Err(ReadlineError::Eof));
-                    let (resp, outcome) = parse_approval_response(line_res, &request.tool_name);
-                    let _ = reply.send(resp);
-                    match outcome {
-                        HitlReadOutcome::Eof => *stdin_eof = true,
-                        HitlReadOutcome::Interrupted => {
-                            let _ = controller.cancel_turn().await;
-                        }
-                        HitlReadOutcome::Continue => {}
-                    }
-                }
-            }
-        }
-        HitlUiRequest::AskUser { request, reply } => {
-            print!("{}", format_ask_user_prompt(&request));
-            let _ = io::stdout().flush();
-            let rx = driver.request_line("Answer: ");
-            tokio::select! {
-                _ = sigint.recv() => {
-                    drop(reply);
-                    tracing::info!(session_id = %controller.session_id(), "cancelled turn during ask_user");
-                    let _ = controller.cancel_turn().await;
-                }
-                res = rx => {
-                    let line_res = res.unwrap_or(Err(ReadlineError::Eof));
-                    let (resp, outcome) = parse_ask_user_response(line_res, &request);
-                    let _ = reply.send(resp);
-                    match outcome {
-                        HitlReadOutcome::Eof => *stdin_eof = true,
-                        HitlReadOutcome::Interrupted => {
-                            let _ = controller.cancel_turn().await;
-                        }
-                        HitlReadOutcome::Continue => {}
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn drain_remaining_events(
     event_rx: &mut mpsc::UnboundedReceiver<ControllerEvent>,
     controller: &InteractiveSessionController,
-    bootstrapped: &mut bool,
-    running: &mut bool,
+    loop_state: &mut PlainLoopState,
 ) {
     while let Ok(ev) = event_rx.try_recv() {
-        if handle_plain_event(ev, controller, bootstrapped, running) {
+        if handle_plain_event(ev, controller, loop_state) {
             break;
         }
     }
@@ -639,20 +625,40 @@ fn drain_remaining_events(
 fn handle_plain_event(
     ev: ControllerEvent,
     controller: &InteractiveSessionController,
-    bootstrapped: &mut bool,
-    running: &mut bool,
+    loop_state: &mut PlainLoopState,
 ) -> bool {
     match ev {
         ControllerEvent::StatusChanged(state) => {
-            *running = state != RunUiState::Idle;
+            loop_state.running = state != RunUiState::Idle;
         }
         ControllerEvent::TranscriptAdded(entry) => {
             print_transcript_entry(&entry);
         }
-        ControllerEvent::EventObserved(_) | ControllerEvent::MetricsUpdated(_) => {}
+        ControllerEvent::EventObserved(_)
+        | ControllerEvent::MetricsUpdated(_)
+        | ControllerEvent::HudUpdated(_)
+        | ControllerEvent::RewindTimelineUpdated(_)
+        | ControllerEvent::NlDiffConfirmRequested(_)
+        | ControllerEvent::DistillConfirmRequested(_) => {}
+        ControllerEvent::InterceptionRequested(banner) => {
+            println!(
+                "{}",
+                format_interception_banner_plain(&banner, loop_state.active_locale)
+            );
+            loop_state.pending_interception = Some(banner);
+        }
+        ControllerEvent::SettingsSynced { user_aux, .. } => {
+            loop_state.bell_on_idle = user_aux.bell_on_idle.unwrap_or(true);
+        }
+        ControllerEvent::LocaleChanged(loc) => {
+            loop_state.active_locale = loc;
+        }
+        ControllerEvent::NotifyIdle(seq) | ControllerEvent::Osc52Sequence(seq) => {
+            print!("{seq}");
+        }
         ControllerEvent::HistoryReplaced(entries) => {
-            if !*bootstrapped {
-                *bootstrapped = true;
+            if !loop_state.bootstrapped {
+                loop_state.bootstrapped = true;
                 let metrics = controller.metrics_snapshot();
                 let head = metrics.head_event_id.as_deref().unwrap_or("<none>");
                 println!(
@@ -682,69 +688,60 @@ fn handle_plain_event(
     false
 }
 
-fn print_transcript_entry(entry: &TranscriptEntry) {
-    match &entry.kind {
-        TranscriptKind::User => {}
-        TranscriptKind::Assistant { .. } => {
-            if !entry.content.trim().is_empty() {
-                println!("{}", entry.content);
+async fn resolve_plain_net_interception(
+    driver: &PlainInputDriver,
+    controller: &InteractiveSessionController,
+    event_rx: &mut mpsc::UnboundedReceiver<ControllerEvent>,
+    loop_state: &mut PlainLoopState,
+    sigint: &mut InterruptWatcher,
+    stdin_eof: &mut bool,
+) -> bool {
+    let Some(banner) = loop_state.pending_interception.take() else {
+        return false;
+    };
+    let mut rx = driver.request_line(tr(loop_state.active_locale, TextKey::InterceptionPromptChoice));
+    loop {
+        tokio::select! {
+            _ = sigint.recv() => {
+                let _ = controller.cancel_turn().await;
+                return false;
+            }
+            maybe_ev = event_rx.recv() => {
+                match maybe_ev {
+                    Some(ev) => {
+                        if handle_plain_event(ev, controller, loop_state) {
+                            return true;
+                        }
+                    }
+                    None => return true,
+                }
+            }
+            res = &mut rx => {
+                let choice = match res {
+                    Ok(Ok(ans)) => {
+                        if ans.trim().is_empty() {
+                            InterceptionChoice::KeepBlocked
+                        } else {
+                            InterceptionChoice::parse(&ans).unwrap_or(InterceptionChoice::KeepBlocked)
+                        }
+                    }
+                    Ok(Err(ReadlineError::Eof)) | Err(_) => {
+                        *stdin_eof = true;
+                        InterceptionChoice::KeepBlocked
+                    }
+                    Ok(Err(ReadlineError::Interrupted)) => {
+                        let _ = controller.cancel_turn().await;
+                        InterceptionChoice::KeepBlocked
+                    }
+                    Ok(Err(_)) => InterceptionChoice::KeepBlocked,
+                };
+                match controller.resolve_interception(banner, choice).await {
+                    Ok(msg) => println!("{msg}"),
+                    Err(err) => println!("[error] {err}"),
+                }
+                let _ = io::stdout().flush();
+                return false;
             }
         }
-        TranscriptKind::Steering { .. } => {
-            println!("  [steering] {}", truncate_single_line(&entry.content, 160));
-        }
-        TranscriptKind::ToolCall { tool_name, .. } => {
-            println!("  [tool:start] {tool_name}");
-        }
-        TranscriptKind::ToolResult {
-            tool_name,
-            is_error,
-            duration_ms,
-            ..
-        } => {
-            if *is_error {
-                println!(
-                    "  [tool:err] {tool_name} ({duration_ms}ms): {}",
-                    truncate_single_line(&entry.content, 160)
-                );
-            } else {
-                println!("  [tool:ok] {tool_name} ({duration_ms}ms)");
-            }
-        }
-        TranscriptKind::Verification { verifier, passed } => {
-            let status = if *passed { "passed" } else { "failed" };
-            println!("  [verify] {verifier} {status}");
-        }
-        TranscriptKind::HookDecision {
-            plugin_id,
-            decision,
-            ..
-        } => {
-            println!(
-                "  [hook] {plugin_id}: {decision} {}",
-                truncate_single_line(&entry.content, 160)
-            );
-        }
-        TranscriptKind::Blackboard { op, key } => {
-            println!("  [bb] {op} {key}");
-        }
-        TranscriptKind::Compaction { .. } => {
-            println!("  [compact] {}", truncate_single_line(&entry.content, 160));
-        }
-        TranscriptKind::ExternalOutput { executor_id, .. } => {
-            println!("[{executor_id}] {}", entry.content.trim_end());
-        }
-        TranscriptKind::System => println!("{}", entry.content),
-        TranscriptKind::Error => println!("[error] {}", entry.content),
     }
-}
-
-fn truncate_single_line(raw: &str, max_chars: usize) -> String {
-    let cleaned = strip_ansi_csi(raw);
-    let compact: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = compact.chars().take(max_chars).collect();
-    if compact.chars().count() > max_chars {
-        out.push_str("...");
-    }
-    out
 }

@@ -1,6 +1,6 @@
 # 安全护栏、HITL 与沙箱运维手册（SECURITY_AND_SANDBOX）
 
-本文档严格对应 `crates/sandbox/src/{os_sandbox,net_proxy,local,worktree,docker}.rs`、`crates/plugins/src/m10_safety_guard/{mod,path_guard,hitl,redaction}.rs`、`crates/plugins/src/m06_sandbox_isolation.rs`、`crates/tools/src/codemode.rs` 与 `crates/cli/src/{policy,wiring}.rs`。
+本文档严格对应 `crates/sandbox/src/{os_sandbox,net_proxy,local,worktree,docker}.rs`、`crates/plugins/src/m10_safety_guard/{mod,path_guard,hitl,redaction}.rs`、`crates/plugins/src/m06_sandbox_isolation.rs`、`crates/tools/src/codemode.rs` 与 `crates/cli/src/{policy/,wiring/,auth/,interactive/{hitl,interception,distill,bang_exec}.rs}`。
 
 ---
 
@@ -29,7 +29,8 @@
 - **白名单模式（`safety.network_mode = "scoped_whitelist"` 且 `sandbox.network_allowed = true`）**：
   - 本仓采用纯 Rust Tokio 实现的 `ScopedNetProxy`（因评估 `nono-proxy 0.82.0` 时发现其仅含 `system-keyring` feature 且无条件拉入 `aws-lc-rs`/`aws-lc-sys` 与 ~360 个云 SDK 依赖并缺少 IP/CIDR 过滤）。
   - 监听 `127.0.0.1:0` 随机端口并生成会话级随机 Token（无正确 `Proxy-Authorization` 直接返回 `407 Proxy Authentication Required`），通过 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 注入受限子进程；`NO_PROXY` 清空，强制流量经由代理。
-  - 代理在建连前执行 **DNS 解析一次**：严格核验 `safety.allowed_domains` 与解析后全部 IP 的 `safety.allowed_cidrs`，并硬编码阻断云元数据端点（`169.254.0.0/16`、`fe80::/10`、`::ffff:169.254.0.0/112`、`fd00:ec2::254`、`metadata.google.internal` 等）以防 DNS 重绑定。
+  - 代理在建连前执行 **DNS 解析一次**：严格核验 `safety.allowed_domains`（含 `Arc<RwLock<ScopedNetworkPolicy>>` 支撑的运行期动态 `add_allowed_domain` / `add_allowed_domain_once`）与解析后全部 IP 的 `safety.allowed_cidrs`，并硬编码阻断云元数据端点（`169.254.0.0/16`、`fe80::/10`、`::ffff:169.254.0.0/112`、`fd00:ec2::254`、`metadata.google.internal` 等）以防 DNS 重绑定。
+  - **可操作拦截横幅（`crates/cli/src/interactive/interception.rs`）**：通过 `ScopedNetProxy::subscribe_blocked()` 订阅 `BlockedNetEvent`，在 `chat` TUI 底部横幅 / Plain `[1]/[2]/[3]` 提示用户实时处置：`[1]` 单次放行、`[2]` 加入会话及项目/用户配置白名单（`.qioqio/profile.toml` `$append` 或 `$QIOQIO_HOME/config.toml`）、`[3]` 保持拦截；严格解析 IPv6 目标（含 `[ipv6]:port` 与 `ipv6:port`）并 Fail-Closed 拒绝通配符 `*` 与云元数据端点，全部拦截与处置均落盘 `EventPayload::HookDecision` 审计事件，**绝不放宽 `os_sandbox.rs` 对 `$HOME` 的内核封锁**。`M10` `HookDecision::Block` 横幅仅作通知与 `/settings` 跳转提示，同样严禁绕过任何硬边界。
 
 ---
 
@@ -72,6 +73,15 @@
 - **无头 CI/CD**：设置 `[plugins.config.m10_safety_guard] require_hitl_for_high_risk = false` 跳过 `StdinHitlApprover` 交互确认，同时保留 OS 沙箱边界、`ScopedNetProxy`、结构化 `path_guard`、`denied_commands`、`docker.sock` 禁令与 `[REDACTED]` 脱敏。`enable_ask_user` 控制是否向工具集暴露 `ask_user`。
 - **ACP `delegate_hitl`**：先校验 `M10` 结构化路径/敏感文件/禁令与黑板完整性，再由 `StdinHitlApprover` 交互确认（`stdin` EOF 时 Fail-Closed 拒绝）。
 - **`qioqio-pentest-sandbox:latest`**：如需使用 `sandbox.kind = "docker"`，镜像须支持附加 `sleep infinity`、使用非 root 用户（如 `qioqio`）并适配 `--read-only` 与 `--cap-drop=ALL`，严禁安装 Docker CLI 或挂载 `/var/run/docker.sock`。
+
+---
+
+## 五、宿主侧独占凭据隔离、`/distill` 与 `!` / `!!` 沙箱边界
+
+- **跨 Agent 凭据扫描与 `0600` 存储（`crates/cli/src/auth/scanner*.rs`、`store.rs`）**：仅在**宿主进程**只读扫描已安装的外部 Agent 配置（`~/.pi`、`~/.claude`、`~/.codex`、`~/.gemini`、`~/.config/opencode`、`~/.aider.conf.yml` 等）并支持通过 `external_ref` 原位引用或导入至 `$QIOQIO_HOME/credentials.toml`（目录 `0700`、文件 `0600`）。受限沙箱子进程通过 `os_sandbox.rs` 物理隔离 `$HOME`，完全无法读取上述凭据文件。
+- **全链路脱敏同步**：加载/写入或 `/login` 新增的密钥（含 `.env` 与 `external_ref` 解析出的真实值）实时注册到 `SecretRedactor` 与 `SafetyGuardPlugin::redactor()`，对工具输出、模型响应、`events.jsonl` 与 `/distill` 蒸馏内容统一脱敏为 `[REDACTED]`。
+- **`/distill` 宿主独占写入**：`/distill` 仅在宿主控制器中写 `<workdir>/.agents/skills/<skill-name>/SKILL.md`（带单级目录名校验与软链逃逸检查），沙箱子进程无法越权修改宿主 `~/.qioqio` 或任意路径。
+- **`!` / `!!` Shell 转义隔离（`crates/cli/src/interactive/bang_exec.rs`）**：所有 `!<cmd>` 与 `!!<cmd>` 均复用 `PersistentSandboxPlugin` / `SandboxProvider` 在受限沙箱内执行（保留 `$HOME` 阻断与 `ScopedNetProxy`），输出经 `SecretRedactor` 脱敏后再展示或排队注入下一轮上下文。
 
 ---
 

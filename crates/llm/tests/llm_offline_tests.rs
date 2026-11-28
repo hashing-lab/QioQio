@@ -240,6 +240,45 @@ async fn prefix_stability_guard_enforces_kv_cache_discipline() {
 }
 
 #[tokio::test]
+async fn prefix_stability_guard_reset_advances_epoch_and_re_establishes_baseline() {
+    let mock = Arc::new(MockLlmProvider::new("mock-prefix-reset"));
+    for _ in 0..3 {
+        mock.push_text("ok");
+    }
+    let guard = PrefixStabilityGuard::new(mock.clone());
+    assert_eq!(guard.epoch(), 0);
+
+    let t_a = tool_with_unordered_schema("alpha", false);
+    let t_b = tool_with_unordered_schema("beta", false);
+
+    let mut req1 = base_request("m");
+    req1.tools = vec![t_a.clone()];
+    guard.complete(req1.clone()).await.unwrap();
+    let hash1 = guard.baseline_hash().unwrap();
+
+    // Mutating prefix/tools fails before reset.
+    let mut req2 = base_request("m");
+    req2.static_system_prefix = "New prompt prefix after settings change".to_owned();
+    req2.tools = vec![t_a, t_b];
+    let err = guard.complete(req2.clone()).await.unwrap_err();
+    assert!(matches!(err, CoreError::Model(m) if m.contains("static_system_prefix mutated")));
+
+    // Reset clears baseline and increments epoch.
+    guard.reset();
+    assert_eq!(guard.epoch(), 1);
+    assert!(guard.baseline_hash().is_none());
+
+    // Mutated request now succeeds as the new baseline.
+    guard.complete(req2.clone()).await.unwrap();
+    let hash2 = guard.baseline_hash().unwrap();
+    assert_ne!(hash1, hash2);
+
+    // Subsequent matching request succeeds.
+    guard.complete(req2).await.unwrap();
+    assert_eq!(mock.request_count(), 3);
+}
+
+#[tokio::test]
 async fn reasoning_sandwich_maps_phases_and_roles() {
     let cfg = ReasoningSandwichConfig::default().with_execute_effort(ReasoningEffort::Low);
     assert_eq!(

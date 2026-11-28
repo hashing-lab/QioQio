@@ -14,12 +14,18 @@ use tokio::sync::RwLock;
 
 pub const PLUGIN_ID: &str = "m03_deferred_tools";
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeferredToolsConfig {
     pub default_search_limit: usize,
     pub max_search_limit: usize,
     pub max_batch_steps: usize,
     pub default_step_output_chars: usize,
+    #[serde(default = "default_true")]
+    pub enable_codemode: bool,
 }
 
 impl Default for DeferredToolsConfig {
@@ -29,6 +35,7 @@ impl Default for DeferredToolsConfig {
             max_search_limit: 32,
             max_batch_steps: 16,
             default_step_output_chars: 2_000,
+            enable_codemode: true,
         }
     }
 }
@@ -89,16 +96,17 @@ impl HarnessPlugin for DeferredToolsPlugin {
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        vec![
-            Arc::new(ToolSearchTool {
-                config: self.config.clone(),
-                state: Arc::clone(&self.state),
-            }),
-            Arc::new(CodeModeBatchTool {
+        let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(ToolSearchTool {
+            config: self.config.clone(),
+            state: Arc::clone(&self.state),
+        })];
+        if self.config.enable_codemode {
+            tools.push(Arc::new(CodeModeBatchTool {
                 config: self.config.clone(),
                 fallback_registry: self.fallback_registry.clone(),
-            }),
-        ]
+            }));
+        }
+        tools
     }
 
     async fn before_agent(

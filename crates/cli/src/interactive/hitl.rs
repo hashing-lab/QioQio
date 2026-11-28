@@ -5,6 +5,167 @@ use qioqio_plugins::m10_safety_guard::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+use crate::interactive::tui_text::{
+    next_char_boundary, prev_char_boundary, text_backspace, text_insert_char,
+};
+
+/// Active modal overlay waiting for a synchronous operator decision via `ChannelHitlApprover`.
+#[derive(Debug)]
+pub enum PendingHitlModal {
+    Approve {
+        request: ApprovalRequest,
+        reply: Option<oneshot::Sender<ApprovalResponse>>,
+    },
+    AskUser {
+        request: AskUserRequest,
+        reply: Option<oneshot::Sender<AskUserResponse>>,
+        answer: String,
+        cursor_byte: usize,
+        selected_option: Option<usize>,
+    },
+}
+
+impl PendingHitlModal {
+    pub fn approve(
+        request: ApprovalRequest,
+        reply: oneshot::Sender<ApprovalResponse>,
+    ) -> Self {
+        Self::Approve {
+            request,
+            reply: Some(reply),
+        }
+    }
+
+    pub fn ask_user(
+        request: AskUserRequest,
+        reply: oneshot::Sender<AskUserResponse>,
+    ) -> Self {
+        let selected_option = if request.options.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        Self::AskUser {
+            request,
+            reply: Some(reply),
+            answer: String::new(),
+            cursor_byte: 0,
+            selected_option,
+        }
+    }
+
+    pub fn send_approval(&mut self, approved: bool, note: Option<String>) {
+        if let Self::Approve { reply, .. } = self
+            && let Some(tx) = reply.take()
+        {
+            let _ = tx.send(ApprovalResponse { approved, note });
+        }
+    }
+
+    pub fn cancel_fail_closed(&mut self) {
+        match self {
+            Self::Approve { reply, .. } => {
+                if let Some(tx) = reply.take() {
+                    let _ = tx.send(ApprovalResponse {
+                        approved: false,
+                        note: Some("cancelled by user".to_owned()),
+                    });
+                }
+            }
+            Self::AskUser { reply, .. } => {
+                if let Some(tx) = reply.take() {
+                    let _ = tx.send(AskUserResponse {
+                        answered: false,
+                        answer: "cancelled by user".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn submit_ask_user(&mut self) -> Result<(), String> {
+        let Self::AskUser {
+            request,
+            reply,
+            answer,
+            selected_option,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let trimmed = answer.trim();
+        let chosen = if !trimmed.is_empty() {
+            answer.trim_end_matches(['\r', '\n']).to_owned()
+        } else if let Some(def) = &request.default_option {
+            def.clone()
+        } else if let Some(idx) = *selected_option
+            && let Some(opt) = request.options.get(idx)
+        {
+            opt.clone()
+        } else {
+            return Err("Enter an answer or press Esc to cancel.".to_owned());
+        };
+        if let Some(tx) = reply.take() {
+            let _ = tx.send(AskUserResponse {
+                answered: true,
+                answer: chosen,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        if let Self::AskUser { answer, cursor_byte, .. } = self && ch != '\n' && ch != '\r' {
+            text_insert_char(answer, cursor_byte, ch);
+        }
+    }
+
+    pub fn insert_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            if ch != '\n' && ch != '\r' {
+                self.insert_char(ch);
+            }
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if let Self::AskUser { answer, cursor_byte, .. } = self {
+            text_backspace(answer, cursor_byte);
+        }
+    }
+
+    pub fn move_left(&mut self) {
+        if let Self::AskUser { answer, cursor_byte, .. } = self {
+            *cursor_byte = prev_char_boundary(answer, *cursor_byte);
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        if let Self::AskUser { answer, cursor_byte, .. } = self {
+            *cursor_byte = next_char_boundary(answer, *cursor_byte);
+        }
+    }
+
+    pub fn select_prev_option(&mut self) {
+        if let Self::AskUser { request, selected_option, .. } = self && !request.options.is_empty() {
+            *selected_option = Some(match *selected_option {
+                Some(idx) if idx > 0 => idx - 1,
+                _ => request.options.len() - 1,
+            });
+        }
+    }
+
+    pub fn select_next_option(&mut self) {
+        if let Self::AskUser { request, selected_option, .. } = self && !request.options.is_empty() {
+            *selected_option = Some(match *selected_option {
+                Some(idx) => (idx + 1) % request.options.len(),
+                None => 0,
+            });
+        }
+    }
+}
+
 /// Interactive HITL UI request forwarded from `ChannelHitlApprover` to the active frontend.
 #[derive(Debug)]
 pub enum HitlUiRequest {

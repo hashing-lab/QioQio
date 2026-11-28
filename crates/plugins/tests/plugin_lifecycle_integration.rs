@@ -265,3 +265,28 @@ async fn mount_all_12_plugins_hot_detach_and_disable_scaffolds() {
         .iter()
         .all(|m| m.id != "m12_temporary_scaffolds"));
 }
+
+#[test]
+fn m01_and_m03_flags_gate_ast_grep_and_codemode_tools() {
+    let m01_disabled = ExactSearchPlugin::new(ExactSearchConfig {
+        enable_ast_grep: false,
+        ..Default::default()
+    });
+    let m01_names: Vec<String> = m01_disabled
+        .tools()
+        .into_iter()
+        .map(|t| t.spec().name)
+        .collect();
+    assert_eq!(m01_names, vec!["audited_rg"]);
+
+    let m03_disabled = DeferredToolsPlugin::new(DeferredToolsConfig {
+        enable_codemode: false,
+        ..Default::default()
+    });
+    let m03_names: Vec<String> = m03_disabled
+        .tools()
+        .into_iter()
+        .map(|t| t.spec().name)
+        .collect();
+    assert_eq!(m03_names, vec!["tool_search"]);
+}

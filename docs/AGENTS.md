@@ -9,19 +9,20 @@ Rust Edition 2024 workspace (`qioqio-*`, binary `qioqio-harness`, env `QIOQIO_*`
 - `crates/tools/` (`qioqio-tools`): `read`, `write`, `hashline_edit`, `apply_patch`, `bash_pty`, `audited_rg`, `ast_grep_wrapper`, `ToolScheduler`, `ToolSearchTool`, `CodeModeTool`.
 - `crates/adapters/` (`qioqio-adapters`): `NativeExecutor`, `AcpAgentAdapter` (ACP v1), `BlackboardMcpServer` & `McpToolAdapter` (`rmcp`), `GenericCliAdapter`.
 - `crates/plugins/` (`qioqio-plugins`): `m01_exact_search`..`m12_temporary_scaffolds` (incl. slim `m10_safety_guard/`), `JsonlGitStore`, `SqliteWalStore`.
-- `crates/profiles/` (`qioqio-profiles`): 4-layer TOML loader (`$unset`), 4-D `TaskRecommender`.
+- `crates/profiles/` (`qioqio-profiles`): 5-layer TOML loader (`$unset`/`$append`, `$QIOQIO_HOME`, `UserAuxConfig`), 4-D `TaskRecommender`.
 - `crates/evals/` (`qioqio-evals`): Offline ablation & Deletion Test runner (`Pass@1`, `pass^k`, comparison delta).
-- `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): CLI subcommands, `src/{commands,policy,wiring}.rs`, `src/interactive/` (`InteractiveSessionController`, `ChannelHitlApprover`, `ratatui` TUI, `rustyline` plain REPL, `SharedLogSink`), 371 opaque-box E2E tests across 7 suites (`tests/`, incl. `e2e_chat.rs`, `e2e_final_regressions.rs` & `e2e_tier5_hardening.rs`).
+- `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): 10 CLI subcommands, `src/{commands.rs,auth/,i18n/,policy/,wiring/}`, `src/interactive/` (`InteractiveSessionController`, `ChannelHitlApprover`, `ratatui` TUI, `rustyline` plain REPL, `SharedLogSink`, `interception`, `distill`), opaque-box `e2e_*` suites (`tests/`).
 
 ## Profiles, Evals & Fixtures
 - `profiles/models/`: `claude.toml`, `openai-codex.toml`, `deepseek-gemini.toml`.
 - `profiles/scenarios/`: `software-dev.toml`, `code-audit.toml`, `pentest-ctf.toml`, `general-collab-proposal.toml`.
 - `evals/`: `core_regression_suite.json` (7-task offline regression & Deletion Test suite), `overlays/`, `mocks/`.
 - `tests/fixtures/`: `mock_acp_agent.py` (offline ACP v1 + MCP client), `test_mock_acp_agent.py` (12 unit tests).
-- `docs/`: `ARCHITECTURE.md` (system design), `AGENTS.md` (this <=100-line map, symlinked at `/AGENTS.md`), `CONFIG_AND_PROFILES.md` (4-layer TOML & env vars), `EVALS_AND_DELETION_TEST.md` (eval & M12 ablation SOP), `EVAL_BASELINE_REPORT.md` (core suite Deletion Test report), `EXTENDING.md` (`SKILL.md` & plugins), `SECURITY_AND_SANDBOX.md` (M10/HITL/sandbox), `EXTERNAL_AGENTS.md` (ACP/CLI), `PROTOCOLS_AND_SCHEMAS.md` (CLI/MCP/events).
+- `docs/`: `ARCHITECTURE.md` (system design), `AGENTS.md` (this <=100-line map, symlinked at `/AGENTS.md`), `CONFIG_AND_PROFILES.md` (5-layer TOML & env vars), `EVALS_AND_DELETION_TEST.md` (eval & M12 ablation SOP), `EVAL_BASELINE_REPORT.md` (core suite Deletion Test report), `EXTENDING.md` (`SKILL.md` / `/distill` & plugins), `SECURITY_AND_SANDBOX.md` (M10/HITL/sandbox), `EXTERNAL_AGENTS.md` (ACP/CLI), `PROTOCOLS_AND_SCHEMAS.md` (CLI/MCP/events).
 - Root: `README.md` (5-min quickstart), `DELIVERY_SUMMARY.md` (initial milestone archive).
 
 ## CLI Subcommands (`qioqio-harness`)
+- `setup` (5-step interactive onboarding, locale, cross-agent credential scan & `$QIOQIO_HOME/credentials.toml`)
 - `run --profile <p> [--model-profile <m>] [--profile-overlay <f>] --prompt <t> [--workdir <d>] [--mock-script <j>] [--disable-scaffolds] [--session-dir <d>] [--json]`
 - `chat [--profile <p>] [--model-profile <m>] [--profile-overlay <f>] [--profiles-dir <d>] [--workdir <d>] [--session-dir <d>] [--resume <p>] [--ui auto|tui|plain] [--prompt <t>] [--mock-script <j>] [--disable-scaffolds]`
 - `recommend --task <t> [--mode deterministic|llm] [--mock-script <j>] [--json]`

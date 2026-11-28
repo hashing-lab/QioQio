@@ -95,6 +95,13 @@ impl GitWorktreeProvider {
         self
     }
 
+    pub fn proxy_for_handle(&self, handle_id: &str) -> Option<Arc<ScopedNetProxy>> {
+        self.provisioned
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(handle_id).and_then(|st| st.proxy.clone()))
+    }
+
     fn repo_merge_lock(&self, repo_root: &Path) -> CoreResult<Arc<AsyncMutex<()>>> {
         let key = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
         let mut guard = self.merge_locks.lock().map_err(|_| {

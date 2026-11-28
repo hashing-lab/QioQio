@@ -1,0 +1,381 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use qioqio_core::{
+    BlackboardStore, BudgetLimits, EventEnvelope, EventLog, EventPayload, ExecutorKind,
+    HarnessPlugin, ModelHookContext, PluginContext, PluginManager, SessionId, SessionState,
+    ToolCallId, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput, ToolRegistry,
+};
+use qioqio_profiles::{ProfileConfig, TopologyKind};
+use qioqio_tools::CodeModeConfig;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use super::*;
+
+static POLICY_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct PolicyTempDir(PathBuf);
+
+impl PolicyTempDir {
+    fn new(prefix: &str) -> Self {
+        let seq = POLICY_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "qioqio_policy_test_{prefix}_{}_{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PolicyTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn parse_policy_uri_or_path_handles_local_file_uris_and_rejects_remote_or_malformed() {
+    assert_eq!(parse_policy_uri_or_path("file:///etc/passwd").unwrap(), "/etc/passwd");
+    assert_eq!(
+        parse_policy_uri_or_path("file://localhost/etc/passwd").unwrap(),
+        "/etc/passwd"
+    );
+    assert_eq!(
+        parse_policy_uri_or_path("FILE:///etc/passwd?foo=1#bar").unwrap(),
+        "/etc/passwd"
+    );
+    assert_eq!(parse_policy_uri_or_path("file:/etc/passwd").unwrap(), "/etc/passwd");
+    assert_eq!(
+        parse_policy_uri_or_path("file:///%2e%2e/etc/passwd").unwrap(),
+        "/../etc/passwd"
+    );
+    assert_eq!(parse_policy_uri_or_path("reports/ok.txt").unwrap(), "reports/ok.txt");
+
+    assert!(parse_policy_uri_or_path("file://evil.com/etc/passwd").is_err());
+    assert!(parse_policy_uri_or_path("file://localhost").is_err());
+    assert!(parse_policy_uri_or_path("file:///%00/etc/passwd").is_err());
+    assert!(parse_policy_uri_or_path("file:rel/path.txt").is_err());
+    assert!(parse_policy_uri_or_path("").is_err());
+}
+
+#[test]
+fn policy_path_within_writable_rejects_file_uri_escapes_and_symlinks() {
+    let tmp = PolicyTempDir::new("writable");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("reports")).unwrap();
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+    std::fs::write(ws.join("reports/ok.txt"), "ok\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc", ws.join("dir_link_to_etc")).unwrap();
+        std::os::unix::fs::symlink(
+            "nonexistent_dir/../../outside_secret.txt",
+            ws.join("sub/sym_tricky_dangling"),
+        )
+        .unwrap();
+    }
+
+    let canon_ws = std::fs::canonicalize(&ws).unwrap();
+    let writable = vec![canon_ws.clone()];
+
+    let ok_uri = format!("file://localhost{}/reports/ok.txt", canon_ws.display());
+    assert!(policy_path_within_writable(&ok_uri, &canon_ws, &canon_ws, &writable));
+
+    assert!(!policy_path_within_writable(
+        "file:///tmp/pwned.txt",
+        &canon_ws,
+        &canon_ws,
+        &writable
+    ));
+    assert!(!policy_path_within_writable(
+        &format!("file://evil.com{}/reports/ok.txt", canon_ws.display()),
+        &canon_ws,
+        &canon_ws,
+        &writable
+    ));
+    #[cfg(unix)]
+    {
+        assert!(!policy_path_within_writable(
+            "dir_link_to_etc/cron.d/pwn",
+            &canon_ws,
+            &canon_ws,
+            &writable
+        ));
+        assert!(!policy_path_within_writable(
+            "sub/sym_tricky_dangling",
+            &canon_ws,
+            &canon_ws,
+            &writable
+        ));
+    }
+}
+
+#[test]
+fn extract_patch_target_paths_includes_move_to_headers() {
+    let patch = "*** Begin Patch\n*** Update File: reports/ok.txt\n*** Move to: ../outside.txt\n*** End Patch\n";
+    let targets = extract_patch_target_paths(patch, 1);
+    assert_eq!(
+        targets,
+        vec!["reports/ok.txt".to_owned(), "../outside.txt".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn active_masks_does_not_leak_across_agents_in_same_session() {
+    use qioqio_core::{AgentId, DefaultSessionState, InMemoryBlackboardStore, InMemoryEventLog};
+    use qioqio_profiles::{ExecutorKindTag, RoleBinding};
+
+    let tmp = PolicyTempDir::new("mask_iso");
+    let mut profile = ProfileConfig::default();
+    profile.scenario.topology = TopologyKind::OrchestratorWorker;
+    profile.roles.insert(
+        "worker".to_owned(),
+        RoleBinding {
+            executor: ExecutorKindTag::Native,
+            visible_tools: Some(vec!["read".to_owned(), "write".to_owned()]),
+            ..RoleBinding::default()
+        },
+    );
+    let plugin = RuntimePolicyPlugin::new(profile);
+    let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        SessionId::from_string("sess-iso"),
+        Arc::clone(&log),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+
+    let mut worker_meta = BTreeMap::new();
+    worker_meta.insert("role".to_owned(), json!("worker"));
+    let worker_pctx = PluginContext {
+        session_id: session.session_id().clone(),
+        agent_id: AgentId::from_string("worker"),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: tmp.path().to_path_buf(),
+        work_dir: tmp.path().to_path_buf(),
+        session: Arc::clone(&session),
+        event_log: Arc::clone(&log),
+        blackboard: Arc::clone(&bb),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: worker_meta,
+    };
+    let mut messages = Vec::new();
+    let mut mask = Some(["read".to_owned(), "write".to_owned()].into_iter().collect());
+    let pinned = Vec::new();
+    let mut mctx = ModelHookContext {
+        step: 0,
+        static_system_prefix: "FROZEN",
+        messages: &mut messages,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        pinned_constraints: &pinned,
+        role: "worker",
+    };
+    plugin.before_model(&worker_pctx, &mut mctx).await.unwrap();
+
+    // Another agent in the same session without its own mask entry must NOT inherit worker's active_mask
+    let mut other_meta = BTreeMap::new();
+    other_meta.insert("role".to_owned(), json!("reviewer"));
+    let other_pctx = PluginContext {
+        agent_id: AgentId::from_string("other_agent"),
+        metadata: other_meta,
+        ..worker_pctx.clone()
+    };
+    let other_tctx = ToolContext::new(
+        session.session_id().clone(),
+        AgentId::from_string("other_agent"),
+        tmp.path().to_path_buf(),
+    );
+    let out = plugin
+        .wrap_tool_call(
+            &other_pctx,
+            &other_tctx,
+            ToolCallSpec::new(ToolCallId::from_string("c1"), "audited_rg", json!({})),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("allowed")) })),
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error);
+    assert_eq!(out.content, "allowed");
+
+    // And a planner in the same session enforces its own role policy independently
+    let mut planner_meta = BTreeMap::new();
+    planner_meta.insert("role".to_owned(), json!("planner"));
+    let planner_pctx = PluginContext {
+        agent_id: AgentId::from_string("planner"),
+        metadata: planner_meta,
+        ..worker_pctx
+    };
+    let planner_tctx = ToolContext::new(
+        session.session_id().clone(),
+        AgentId::from_string("planner"),
+        tmp.path().to_path_buf(),
+    );
+    let planner_out = plugin
+        .wrap_tool_call(
+            &planner_pctx,
+            &planner_tctx,
+            ToolCallSpec::new(ToolCallId::from_string("c2"), "write", json!({"path": "a.txt", "content": "x"})),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("nope")) })),
+        )
+        .await
+        .unwrap();
+    assert!(planner_out.is_error);
+    assert!(planner_out.content.contains("blocked for read-only planner"));
+}
+
+#[test]
+fn resolve_plugin_context_does_not_leak_across_agents_in_same_session() {
+    use qioqio_core::{AgentId, DefaultSessionState, InMemoryBlackboardStore, InMemoryEventLog};
+
+    let tmp = PolicyTempDir::new("ctx_iso");
+    let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        SessionId::from_string("sess-ctx"),
+        Arc::clone(&log),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+    let active_contexts: ActivePluginContexts = Arc::new(RwLock::new(BTreeMap::new()));
+
+    let mut worker_meta = BTreeMap::new();
+    worker_meta.insert("role".to_owned(), json!("worker"));
+    let worker_ctx = PluginContext {
+        session_id: session.session_id().clone(),
+        agent_id: AgentId::from_string("worker"),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: tmp.path().to_path_buf(),
+        work_dir: tmp.path().to_path_buf(),
+        session: Arc::clone(&session),
+        event_log: Arc::clone(&log),
+        blackboard: Arc::clone(&bb),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: worker_meta,
+    };
+    active_contexts
+        .write()
+        .unwrap()
+        .insert((session.session_id().clone(), "worker".to_owned()), worker_ctx);
+
+    let pm = Arc::new(PluginManager::new(1));
+    let reg = Arc::new(RwLock::new(ToolRegistry::new()));
+    let cm = PolicyGuardedCodeModeTool::new(
+        Arc::downgrade(&pm),
+        reg,
+        Arc::clone(&session),
+        bb,
+        active_contexts,
+        "planner".to_owned(),
+        CodeModeConfig::default(),
+    );
+
+    let other_tool_ctx = ToolContext::new(
+        session.session_id().clone(),
+        AgentId::from_string("other_agent"),
+        tmp.path().to_path_buf(),
+    );
+    let resolved = cm.resolve_plugin_context(&other_tool_ctx);
+    assert_eq!(resolved.agent_id, AgentId::from_string("other_agent"));
+    assert_eq!(
+        resolved.metadata.get("role").and_then(Value::as_str),
+        Some("planner")
+    );
+}
+
+#[tokio::test]
+async fn event_enriching_session_observer_receives_redacted_persisted_envelope_and_ignores_dropped_rx() {
+    use qioqio_core::{AgentId, DefaultSessionState, InMemoryEventLog};
+
+    let mut profile = ProfileConfig::default();
+    profile.plugins.config.m10_safety_guard.redact_secrets_in_output = true;
+
+    let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+    let inner: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        SessionId::from_string("sess-obs"),
+        Arc::clone(&log),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = EventEnrichingSession::new(
+        inner,
+        &profile,
+        "worker",
+        vec!["SuperSecretLiteral42".to_owned()],
+    )
+    .with_event_observer(tx);
+
+    let id1 = session
+        .append_event(EventEnvelope::new(
+            None,
+            AgentId::from_string("worker"),
+            ExecutorKind::Native,
+            EventPayload::UserInput {
+                content: "first prompt".to_owned(),
+                metadata: BTreeMap::new(),
+            },
+        ))
+        .await
+        .expect("append first event");
+
+    let id2 = session
+        .append_event(EventEnvelope::new(
+            None,
+            AgentId::from_string("worker"),
+            ExecutorKind::Native,
+            EventPayload::ModelResponse {
+                model: "mock".to_owned(),
+                content: "leaked SuperSecretLiteral42".to_owned(),
+                tool_calls: Vec::new(),
+                usage: qioqio_core::TokenUsage::default(),
+                finish_reason: qioqio_core::FinishReason::Stop,
+            },
+        ))
+        .await
+        .expect("append second event");
+
+    let ev1 = rx.recv().await.expect("observer receives event 1");
+    assert_eq!(ev1.id, id1);
+    assert_eq!(ev1.parent_id, None);
+
+    let ev2 = rx.recv().await.expect("observer receives event 2");
+    assert_eq!(ev2.id, id2);
+    assert_eq!(ev2.parent_id, Some(id1));
+    match ev2.payload {
+        EventPayload::ModelResponse { content, .. } => {
+            assert!(!content.contains("SuperSecretLiteral42"));
+            assert!(content.contains("[REDACTED]"));
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // Drop receiver and verify append_event continues cleanly without error.
+    drop(rx);
+    let id3 = session
+        .append_event(EventEnvelope::new(
+            None,
+            AgentId::from_string("worker"),
+            ExecutorKind::Native,
+            EventPayload::UserInput {
+                content: "after drop".to_owned(),
+                metadata: BTreeMap::new(),
+            },
+        ))
+        .await
+        .expect("append after receiver dropped must succeed");
+    let persisted3 = log.get(&id3).await.expect("get event 3").expect("exists");
+    assert_eq!(persisted3.parent_id, Some(id2));
+}

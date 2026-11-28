@@ -470,3 +470,70 @@ async fn m10_invalid_regex_fails_closed_on_try_new_and_runtime_hooks() {
         );
     }
 }
+
+#[tokio::test]
+async fn m10_runtime_redactor_add_literals_redacts_tool_and_model_outputs() {
+    let ws = TempDir::new().unwrap();
+    let plugin = SafetyGuardPlugin::new(
+        SafetyGuardConfig {
+            capture_process_env: false,
+            ..Default::default()
+        },
+        None,
+    );
+    let runtime_secret = "sk-runtime-dynamic-secret-9876543210";
+    plugin
+        .redactor()
+        .add_literals(vec![runtime_secret.to_owned()])
+        .await;
+
+    let (_log, ctx) = make_exec_ctx(ws.path());
+    let pctx = PluginContext {
+        session_id: ctx.session_id.clone(),
+        agent_id: ctx.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: ws.path().to_path_buf(),
+        work_dir: ws.path().to_path_buf(),
+        session: ctx.session.clone(),
+        event_log: ctx.event_log.clone(),
+        blackboard: ctx.blackboard.clone(),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let tctx = ToolContext::new(ctx.session_id.clone(), ctx.agent_id.clone(), ws.path().to_path_buf());
+
+    let out = plugin
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(ToolCallId::new(), "read", json!({"path": "a.txt"})),
+            ToolCallNext::new(move |_| {
+                Box::pin(async move {
+                    Ok(ToolOutput::ok(format!("leaked token={runtime_secret}")))
+                })
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!out.content.contains(runtime_secret));
+    assert!(out.content.contains("[REDACTED]"));
+
+    let mut resp = LlmResponse {
+        model: "m".to_owned(),
+        content: format!("model echoed {runtime_secret}"),
+        reasoning_content: Some(format!("thinking {runtime_secret}")),
+        tool_calls: Vec::new(),
+        usage: TokenUsage::default(),
+        finish_reason: FinishReason::Stop,
+        opaque_state: None,
+    };
+    plugin.after_model(&pctx, &mut resp).await.unwrap();
+    assert!(!resp.content.contains(runtime_secret));
+    assert!(resp.content.contains("[REDACTED]"));
+    assert!(
+        resp.reasoning_content
+            .as_deref()
+            .is_some_and(|r| !r.contains(runtime_secret) && r.contains("[REDACTED]"))
+    );
+}

@@ -1,11 +1,38 @@
+pub mod bang_exec;
+pub mod clipboard_notify;
 pub mod controller;
+pub mod controller_runtime;
+pub mod controller_settings;
+pub mod controller_ux;
+pub mod distill;
+pub mod doctor;
+pub mod file_picker;
 pub mod history;
 pub mod hitl;
+pub mod hud;
+pub mod interception;
+pub mod log_sink;
+pub mod onboarding;
+pub mod palette;
+pub mod palette_items;
+pub mod palette_render;
+pub mod paste_pill;
 pub mod plain;
+pub mod plain_io;
+pub mod rewind;
+pub mod session_ops;
+pub mod settings;
+pub mod settings_catalog;
+pub mod settings_nl;
+pub mod settings_persist;
 pub mod slash;
 pub mod tui;
+pub mod tui_modal;
+pub mod tui_palette;
 pub mod tui_render;
 pub mod tui_state;
+pub mod tui_text;
+pub mod turn_exec;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -13,18 +40,27 @@ mod tests_controller;
 #[cfg(test)]
 mod tests_history;
 #[cfg(test)]
+mod tests_m2;
+#[cfg(test)]
+mod tests_m3;
+#[cfg(test)]
+mod tests_m4;
+#[cfg(test)]
+mod tests_m4_micro;
+#[cfg(test)]
+mod tests_m5;
+#[cfg(test)]
+mod tests_m5_distill;
+#[cfg(test)]
 mod tests_plain;
 #[cfg(test)]
 mod tests_tui;
 
-use std::collections::VecDeque;
-use std::fs::OpenOptions;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 
 use qioqio_profiles::CliOverrides;
-use tracing_subscriber::fmt::MakeWriter;
 
 use crate::commands::{ChatArgs, ChatUiMode};
 pub use controller::{
@@ -32,6 +68,7 @@ pub use controller::{
     RunUiState, SessionMetrics, TranscriptEntry, TranscriptKind,
 };
 pub use hitl::{ChannelHitlApprover, HitlUiRequest};
+pub use log_sink::{LogSinkGuard, LogSinkTarget, SharedLogSink, SharedLogWriter, strip_ansi_csi};
 pub use slash::{SlashCommand, SlashOutcome, execute_slash_command, parse_slash_command};
 
 /// Resolved concrete UI mode after inspecting terminal capabilities.
@@ -69,285 +106,37 @@ pub fn resolve_ui_mode_with(
     }
 }
 
-/// Destination for `tracing_subscriber` output controlled by `SharedLogSink`.
-#[derive(Clone, Debug)]
-pub enum LogSinkTarget {
-    Stderr,
-    FileAndRing {
-        file: Arc<Mutex<std::fs::File>>,
-        ring: Arc<Mutex<VecDeque<String>>>,
-        max_lines: usize,
-    },
-}
-
-/// Switchable `MakeWriter` sink allowing TUI mode to redirect tracing away from stderr.
-#[derive(Clone, Debug)]
-pub struct SharedLogSink {
-    target: Arc<RwLock<LogSinkTarget>>,
-}
-
-impl Default for SharedLogSink {
-    fn default() -> Self {
-        Self::stderr()
-    }
-}
-
-impl SharedLogSink {
-    pub fn stderr() -> Self {
-        Self {
-            target: Arc::new(RwLock::new(LogSinkTarget::Stderr)),
-        }
-    }
-
-    /// Redirects tracing output to `log_path` and a bounded in-memory ring buffer until the
-    /// returned `LogSinkGuard` is dropped.
-    pub fn redirect_to_file(
-        &self,
-        log_path: &Path,
-        max_lines: usize,
-    ) -> io::Result<LogSinkGuard> {
-        if let Some(parent) = log_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)?;
-        let cap = max_lines.max(1);
-        let ring = Arc::new(Mutex::new(VecDeque::with_capacity(cap)));
-        let mut guard = self
-            .target
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = LogSinkTarget::FileAndRing {
-            file: Arc::new(Mutex::new(file)),
-            ring: Arc::clone(&ring),
-            max_lines: cap,
-        };
-        Ok(LogSinkGuard {
-            sink: self.clone(),
-            ring,
-        })
-    }
-
-    pub fn current_is_stderr(&self) -> bool {
-        let guard = self
-            .target
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        matches!(*guard, LogSinkTarget::Stderr)
-    }
-}
-
-/// RAII guard restoring `SharedLogSink` back to `Stderr` on drop.
-pub struct LogSinkGuard {
-    sink: SharedLogSink,
-    ring: Arc<Mutex<VecDeque<String>>>,
-}
-
-impl LogSinkGuard {
-    pub fn ring(&self) -> &Arc<Mutex<VecDeque<String>>> {
-        &self.ring
-    }
-}
-
-impl Drop for LogSinkGuard {
-    fn drop(&mut self) {
-        let mut guard = self
-            .sink
-            .target
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = LogSinkTarget::Stderr;
-    }
-}
-
-/// Owned `'static` writer returned by `SharedLogSink::make_writer`.
-pub enum SharedLogWriter {
-    Stderr(io::Stderr),
-    FileAndRing {
-        file: Arc<Mutex<std::fs::File>>,
-        ring: Arc<Mutex<VecDeque<String>>>,
-        max_lines: usize,
-        pending: Vec<u8>,
-    },
-}
-
-impl SharedLogWriter {
-    fn flush_pending(
-        file: &Arc<Mutex<std::fs::File>>,
-        ring: &Arc<Mutex<VecDeque<String>>>,
-        max_lines: usize,
-        pending: &mut Vec<u8>,
-        flush_all: bool,
-    ) -> io::Result<()> {
-        let chunk = if flush_all {
-            if pending.is_empty() {
-                return Ok(());
-            }
-            std::mem::take(pending)
-        } else {
-            let Some(last_nl) = pending.iter().rposition(|&b| b == b'\n') else {
-                return Ok(());
-            };
-            pending.drain(..=last_nl).collect::<Vec<u8>>()
-        };
-
-        let raw = String::from_utf8_lossy(&chunk);
-        let cleaned = strip_ansi_csi(&raw);
-        if cleaned.is_empty() {
-            return Ok(());
-        }
-
-        {
-            let mut file_guard = file
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            file_guard.write_all(cleaned.as_bytes())?;
-            file_guard.flush()?;
-        }
-
-        if max_lines > 0 {
-            let mut ring_guard = ring
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for line in cleaned.lines() {
-                while ring_guard.len() >= max_lines {
-                    ring_guard.pop_front();
-                }
-                ring_guard.push_back(line.to_owned());
-            }
-        }
-
-        Ok(())
-    }
-}
-
-impl io::Write for SharedLogWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Stderr(stderr) => stderr.write(buf),
-            Self::FileAndRing {
-                file,
-                ring,
-                max_lines,
-                pending,
-            } => {
-                pending.extend_from_slice(buf);
-                Self::flush_pending(file, ring, *max_lines, pending, false)?;
-                Ok(buf.len())
-            }
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Stderr(stderr) => stderr.flush(),
-            Self::FileAndRing {
-                file,
-                ring,
-                max_lines,
-                pending,
-            } => {
-                Self::flush_pending(file, ring, *max_lines, pending, true)?;
-                let mut file_guard = file
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                file_guard.flush()
-            }
-        }
-    }
-}
-
-impl Drop for SharedLogWriter {
-    fn drop(&mut self) {
-        if let Self::FileAndRing {
-            file,
-            ring,
-            max_lines,
-            pending,
-        } = self
-            && !pending.is_empty()
-        {
-            let _ = Self::flush_pending(file, ring, *max_lines, pending, true);
-        }
-    }
-}
-
-impl<'a> MakeWriter<'a> for SharedLogSink {
-    type Writer = SharedLogWriter;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        let guard = self
-            .target
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &*guard {
-            LogSinkTarget::Stderr => SharedLogWriter::Stderr(io::stderr()),
-            LogSinkTarget::FileAndRing {
-                file,
-                ring,
-                max_lines,
-            } => SharedLogWriter::FileAndRing {
-                file: Arc::clone(file),
-                ring: Arc::clone(ring),
-                max_lines: *max_lines,
-                pending: Vec::new(),
-            },
-        }
-    }
-}
-
-/// Strips ANSI CSI (`ESC [ ... <final>`) and OSC (`ESC ] ... BEL/ST`) escape sequences
-/// so `session.log` and the in-memory ring buffer stay plain UTF-8 text.
-pub fn strip_ansi_csi(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1B && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'[' => {
-                    i += 2;
-                    while i < bytes.len() {
-                        let b = bytes[i];
-                        i += 1;
-                        if (0x40..=0x7E).contains(&b) {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                b']' => {
-                    i += 2;
-                    while i < bytes.len() {
-                        if bytes[i] == 0x07 {
-                            i += 1;
-                            break;
-                        }
-                        if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        let ch = input[i..].chars().next().expect("valid UTF-8 char boundary");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 fn is_inside_git_repo(dir: &Path) -> bool {
     let start = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     start.ancestors().any(|anc| anc.join(".git").exists())
+}
+
+fn is_no_config_env() -> bool {
+    std::env::var("QIOQIO_NO_CONFIG")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Gate determining whether missing `$QIOQIO_HOME/config.toml` should auto-trigger `/setup`.
+#[allow(clippy::too_many_arguments)]
+pub fn should_auto_trigger_setup_with(
+    has_config_file: bool,
+    has_mock_script: bool,
+    has_prompt: bool,
+    has_resume: bool,
+    is_offline: bool,
+    no_config: bool,
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+) -> bool {
+    !has_config_file
+        && !has_mock_script
+        && !has_prompt
+        && !has_resume
+        && !is_offline
+        && !no_config
+        && stdin_is_tty
+        && stdout_is_tty
 }
 
 /// Interactive `qioqio-harness chat` entrypoint dispatching to `ratatui` TUI or `rustyline` REPL.
@@ -359,19 +148,7 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
         );
     }
 
-    let resolved_ui = resolve_ui_mode(args.ui);
-    if resolved_ui == ResolvedUiMode::Tui
-        && (!io::stdin().is_terminal() || !io::stdout().is_terminal())
-    {
-        anyhow::bail!(
-            "--ui tui requires interactive stdin and stdout TTYs; use --ui plain or --ui auto"
-        );
-    }
-
     let profiles_dir = crate::wiring::resolve_profiles_dir(args.profiles_dir.as_deref());
-    let mut effective_overlays = crate::wiring::discover_auto_config_overlays(&args.workdir);
-    effective_overlays.extend(args.profile_overlays.iter().cloned());
-    let has_overlays = !effective_overlays.is_empty();
     let sandbox_override = args
         .sandbox
         .as_deref()
@@ -384,13 +161,43 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
         disable_scaffolds: args.disable_scaffolds.then_some(true),
         ..CliOverrides::default()
     };
-    let mut profile = crate::wiring::load_effective_profile(
+    let (loaded, has_overlays) = crate::wiring::load_effective_profile_5layer(
         &profiles_dir,
+        &args.workdir,
         args.model_profile.as_deref(),
         Some(&args.profile),
-        &effective_overlays,
+        &args.profile_overlays,
         Some(&overrides),
     )?;
+    let user_aux = loaded.user_aux;
+    let mut profile = loaded.profile;
+
+    let effective_ui_arg = match (args.ui, user_aux.default_ui.as_deref()) {
+        (ChatUiMode::Auto, Some(s)) if s.trim().eq_ignore_ascii_case("plain") => ChatUiMode::Plain,
+        _ => args.ui,
+    };
+    let resolved_ui = resolve_ui_mode(effective_ui_arg);
+    if resolved_ui == ResolvedUiMode::Tui
+        && (!io::stdin().is_terminal() || !io::stdout().is_terminal())
+    {
+        anyhow::bail!(
+            "--ui tui requires interactive stdin and stdout TTYs; use --ui plain or --ui auto"
+        );
+    }
+
+    let qioqio_home = qioqio_profiles::QioqioHome::resolve(None);
+    let locale = crate::i18n::detect_locale(user_aux.language.as_deref());
+    let should_auto_setup = should_auto_trigger_setup_with(
+        qioqio_profiles::QioqioHome::config_path(&qioqio_home).is_file(),
+        args.mock_script.is_some(),
+        args.prompt.is_some(),
+        args.resume.is_some(),
+        crate::wiring::is_offline_env(),
+        is_no_config_env(),
+        io::stdin().is_terminal(),
+        io::stdout().is_terminal(),
+    );
+
     crate::wiring::apply_env_profile_defaults(
         &mut profile,
         args.model_profile.is_some(),
@@ -402,14 +209,25 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
     )?;
 
     let zero_config_default =
-        args.profile == "software-dev" && effective_overlays.is_empty() && args.sandbox.is_none();
+        args.profile == "software-dev" && args.profile_overlays.is_empty() && args.sandbox.is_none();
     if zero_config_default {
         if profile.sandbox.kind == qioqio_core::SandboxKind::GitWorktree
             && !is_inside_git_repo(&args.workdir)
         {
             profile.sandbox.kind = qioqio_core::SandboxKind::Local;
         }
-        if !args.workdir.join("Cargo.toml").exists() {
+        let default_swdev_cmds = [
+            "cargo check --workspace".to_owned(),
+            "cargo test --workspace".to_owned(),
+        ];
+        if !args.workdir.join("Cargo.toml").exists()
+            && profile
+                .plugins
+                .config
+                .m07_deterministic_verifier
+                .stop_verify_commands
+                == default_swdev_cmds
+        {
             profile
                 .plugins
                 .config
@@ -420,11 +238,14 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
     }
 
     let mut cfg = ControllerConfig::from_chat_args(&args, profile.clone());
+    cfg.locale = locale;
+    cfg.qioqio_home = Some(qioqio_home);
     if zero_config_default {
         cfg.run_stop_without_writes = false;
     }
     let initial_prompt = cfg.initial_prompt.clone();
-    let (controller, event_rx, hitl_rx) = InteractiveSessionController::spawn(cfg).await?;
+    let (controller, event_rx, hitl_rx) =
+        InteractiveSessionController::spawn_with_user_aux(cfg, user_aux).await?;
 
     match resolved_ui {
         ResolvedUiMode::Tui => {
@@ -435,12 +256,13 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
                 profile = %profile.scenario.id,
                 "starting interactive TUI session"
             );
-            let res = tui::run_tui(
+            let res = tui::run_tui_with_setup(
                 controller.clone(),
                 event_rx,
                 hitl_rx,
                 Arc::clone(log_guard.ring()),
                 initial_prompt,
+                should_auto_setup,
             )
             .await;
             let _ = controller.shutdown().await;
@@ -457,8 +279,14 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
                 profile = %profile.scenario.id,
                 "starting interactive plain REPL session"
             );
-            let res =
-                plain::run_plain(controller.clone(), event_rx, hitl_rx, initial_prompt).await;
+            let res = plain::run_plain_with_setup(
+                controller.clone(),
+                event_rx,
+                hitl_rx,
+                initial_prompt,
+                should_auto_setup,
+            )
+            .await;
             let _ = controller.shutdown().await;
             tracing::info!(
                 session_id = %controller.session_id(),
@@ -473,6 +301,7 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
 mod mod_tests {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
 

@@ -170,6 +170,8 @@ async fn controller_multiturn_followup_reuses_sandbox_blackboard_and_prefix_hash
         initial_prompt: Some("Create notes.txt".to_owned()),
         mock_script: Some(mock),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("spawn controller");
@@ -260,6 +262,8 @@ async fn controller_resume_from_session_dir_and_events_jsonl() {
         initial_prompt: Some("Prompt one".to_owned()),
         mock_script: Some(mock1),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("spawn 1");
@@ -298,6 +302,8 @@ async fn controller_resume_from_session_dir_and_events_jsonl() {
         initial_prompt: None,
         mock_script: Some(mock2.clone()),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("resume from dir");
@@ -327,6 +333,8 @@ async fn controller_resume_from_session_dir_and_events_jsonl() {
         initial_prompt: None,
         mock_script: Some(mock2),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("resume from jsonl");
@@ -364,6 +372,8 @@ async fn controller_mid_run_steering_inject_records_event_and_skips_wave2() {
         initial_prompt: Some("Start two-wave task".to_owned()),
         mock_script: Some(fixture_mock),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("spawn steer");
@@ -442,6 +452,8 @@ async fn controller_single_cancel_turn_cancels_active_turn_without_exiting() {
         initial_prompt: Some("Run slow command".to_owned()),
         mock_script: Some(mock),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("spawn cancel");

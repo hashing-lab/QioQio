@@ -74,8 +74,12 @@ fn plain_slash_completion_matches_prefix_and_preserves_utf8_boundaries() {
 
     let (start_ws, stats) = complete_slash_candidates("   /st", 6);
     assert_eq!(start_ws, 3);
-    assert_eq!(stats.len(), 1);
-    assert_eq!(stats[0].replacement, "/stats");
+    assert!(stats.iter().any(|p| p.replacement == "/stats"));
+    assert!(stats.iter().any(|p| p.replacement == "/status"));
+
+    let (start_stat, stat_exact) = complete_slash_candidates("   /stat", 8);
+    assert_eq!(start_stat, 3);
+    assert!(stat_exact.iter().any(|p| p.replacement == "/stats"));
 
     let (_, tree_cmds) = complete_slash_candidates("/tree", 5);
     assert_eq!(tree_cmds.len(), 2);
@@ -183,6 +187,8 @@ async fn plain_repl_multiturn_slash_and_quit_integration() {
         initial_prompt: None,
         mock_script: Some(mock),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("spawn controller");
@@ -257,6 +263,8 @@ async fn plain_repl_initial_prompt_and_immediate_eof_completes_turn() {
         initial_prompt: Some("hello".to_owned()),
         mock_script: Some(mock),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("spawn controller");
@@ -300,6 +308,8 @@ async fn plain_repl_whitespace_initial_prompt_skips_turn() {
         initial_prompt: Some("   ".to_owned()),
         mock_script: Some(mock),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("spawn controller");
@@ -359,6 +369,8 @@ async fn plain_repl_double_ctrl_c_idle_exits_and_non_utf8_recovers() {
         initial_prompt: None,
         mock_script: Some(mock),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("spawn controller");
@@ -437,6 +449,8 @@ async fn plain_repl_hitl_approve_reject_and_eof_fail_closed() {
         initial_prompt: Some("Clean up files".to_owned()),
         mock_script: Some(mock),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("spawn controller");
@@ -526,6 +540,8 @@ async fn plain_repl_ask_user_eof_fails_closed_ignoring_default() {
         initial_prompt: Some("Ask user then finish".to_owned()),
         mock_script: Some(mock),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("spawn controller");

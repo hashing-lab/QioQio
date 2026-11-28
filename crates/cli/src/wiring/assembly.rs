@@ -1,0 +1,574 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use anyhow::{Result, anyhow};
+use qioqio_core::{
+    BlackboardStore, ExecutorRegistry, HarnessPlugin, LlmProvider, PluginManager,
+    SandboxProvider, SessionState, Tool, ToolRegistry, WorktreeMergeQueue,
+};
+use qioqio_plugins::m01_exact_search::{ExactSearchConfig, ExactSearchPlugin};
+use qioqio_plugins::m02_progressive_skills::{ProgressiveSkillsConfig, ProgressiveSkillsPlugin};
+use qioqio_plugins::m03_deferred_tools::{DeferredToolsConfig, DeferredToolsPlugin};
+use qioqio_plugins::m04_state_blackboard::{BlackboardPluginConfig, StateBlackboardPlugin};
+use qioqio_plugins::m05_context_hygiene::{ContextHygieneConfig, ContextHygienePlugin};
+use qioqio_plugins::m06_sandbox_isolation::SandboxIsolationPlugin;
+use qioqio_plugins::m07_deterministic_verifier::{
+    DeterministicVerifierConfig, DeterministicVerifierPlugin, VerifierCommand,
+};
+use qioqio_plugins::m08_clean_critic::{CleanCriticPlugin, CriticPanelMember};
+use qioqio_plugins::m09_model_router::ModelRouterPlugin;
+use qioqio_plugins::m10_safety_guard::{
+    HitlApprover, SafetyGuardConfig, SafetyGuardPlugin, default_sensitive_file_globs,
+};
+use qioqio_plugins::m11_multi_agent_orchestrator::{
+    MultiAgentOrchestratorConfig, MultiAgentOrchestratorPlugin,
+};
+use qioqio_plugins::m12_temporary_scaffolds::{
+    TemporaryScaffoldsConfig, TemporaryScaffoldsPlugin,
+};
+use qioqio_profiles::ProfileConfig;
+use qioqio_tools::{
+    ApplyPatchTool, AstGrepWrapperTool, BashPtyTool, CodeModeConfig, DeferredToolMask,
+    HashlineEditTool, ReadTool, ToolSearchTool, WriteTool,
+};
+
+use crate::mock_script::ScriptedMockLlm;
+use crate::policy::{
+    ActivePluginContexts, AuditedRgBridgeTool, ConditionalCleanCriticPlugin, DeferredToolWrapper,
+    PolicyGuardedCodeModeTool, RuntimePolicyPlugin, ScriptAwareScaffoldsPlugin, SecretRedactor,
+    ToolSearchBridgeTool, collect_workspace_env_secrets,
+};
+use super::DEFAULT_STATIC_PREFIX;
+use super::blackboard::parse_bb_layer;
+use super::plugin_configs::{
+    build_m06_sandbox_config, build_m07_stop_checklist, build_m08_config, build_m09_config,
+    regex_escape_pattern,
+};
+
+fn wrap_tool_deferred(registry: &mut ToolRegistry, name: &str) -> Result<()> {
+    let Some(existing) = registry.get_registered(name).cloned() else {
+        return Ok(());
+    };
+    if existing.spec.deferred {
+        return Ok(());
+    }
+    registry.unregister(name);
+    let wrapped: Arc<dyn Tool> = Arc::new(DeferredToolWrapper::new(existing.tool));
+    match existing.owner_plugin {
+        Some(owner) => registry.register_for_plugin(owner, wrapped)?,
+        None => registry.register_builtin(wrapped)?,
+    }
+    Ok(())
+}
+
+pub(crate) struct AssembledPlugins {
+    pub plugins: Arc<PluginManager>,
+    pub tool_registry: Arc<RwLock<ToolRegistry>>,
+    pub safety_guard: Option<Arc<SafetyGuardPlugin>>,
+    pub runtime_policy: Option<Arc<RuntimePolicyPlugin>>,
+    pub progressive_skills: Option<Arc<ProgressiveSkillsPlugin>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_plugins_and_tools(
+    profile: &ProfileConfig,
+    workspace_root: &Path,
+    session: Arc<dyn SessionState>,
+    blackboard: Arc<dyn BlackboardStore>,
+    sandbox_provider: Option<Arc<dyn SandboxProvider>>,
+    merge_queue: Option<Arc<dyn WorktreeMergeQueue>>,
+    executor_registry: Arc<ExecutorRegistry>,
+    mock_script: Option<&Arc<ScriptedMockLlm>>,
+    reviewer_llm: Option<Arc<dyn LlmProvider>>,
+    secret_literals: Vec<String>,
+    hitl: Arc<dyn HitlApprover>,
+    teardown_on_exit: bool,
+    run_stop_without_writes: bool,
+    sandbox_plugin_override: Option<Arc<dyn HarnessPlugin>>,
+) -> Result<(Arc<PluginManager>, Arc<RwLock<ToolRegistry>>)> {
+    let assembled = assemble_plugins_and_tools_with_handles(
+        profile,
+        workspace_root,
+        session,
+        blackboard,
+        sandbox_provider,
+        merge_queue,
+        executor_registry,
+        mock_script,
+        reviewer_llm,
+        secret_literals,
+        None,
+        hitl,
+        teardown_on_exit,
+        run_stop_without_writes,
+        sandbox_plugin_override,
+    )?;
+    Ok((assembled.plugins, assembled.tool_registry))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_plugins_and_tools_with_handles(
+    profile: &ProfileConfig,
+    workspace_root: &Path,
+    session: Arc<dyn SessionState>,
+    blackboard: Arc<dyn BlackboardStore>,
+    sandbox_provider: Option<Arc<dyn SandboxProvider>>,
+    merge_queue: Option<Arc<dyn WorktreeMergeQueue>>,
+    executor_registry: Arc<ExecutorRegistry>,
+    mock_script: Option<&Arc<ScriptedMockLlm>>,
+    reviewer_llm: Option<Arc<dyn LlmProvider>>,
+    secret_literals: Vec<String>,
+    shared_redactor: Option<SecretRedactor>,
+    hitl: Arc<dyn HitlApprover>,
+    teardown_on_exit: bool,
+    run_stop_without_writes: bool,
+    mut sandbox_plugin_override: Option<Arc<dyn HarnessPlugin>>,
+) -> Result<AssembledPlugins> {
+    let enabled_ids = profile.plugins.effective_enabled();
+    let effective_max_stop_retries = if enabled_ids
+        .iter()
+        .any(|id| id == "m07_deterministic_verifier")
+    {
+        profile
+            .plugins
+            .max_stop_retries
+            .min(profile.plugins.config.m07_deterministic_verifier.max_stop_retries)
+    } else {
+        profile.plugins.max_stop_retries
+    };
+    let pm = Arc::new(PluginManager::with_disable_scaffolds(
+        effective_max_stop_retries,
+        profile.plugins.disable_scaffolds,
+    ));
+    let mut reg = ToolRegistry::new();
+
+    // Register 5 core FS/PTY tools
+    reg.register_builtin(Arc::new(ReadTool::new()))?;
+    reg.register_builtin(Arc::new(WriteTool::new()))?;
+    reg.register_builtin(Arc::new(HashlineEditTool::new()))?;
+    reg.register_builtin(Arc::new(ApplyPatchTool::new()))?;
+    reg.register_builtin(Arc::new(BashPtyTool::new()))?;
+
+    let shared_reg = Arc::new(RwLock::new(ToolRegistry::new()));
+    let active_contexts: ActivePluginContexts = Arc::new(RwLock::new(BTreeMap::new()));
+    if profile.plugins.config.m03_deferred_tools.enable_codemode {
+        reg.register_builtin(Arc::new(PolicyGuardedCodeModeTool::new(
+            Arc::downgrade(&pm),
+            Arc::clone(&shared_reg),
+            Arc::clone(&session),
+            Arc::clone(&blackboard),
+            Arc::clone(&active_contexts),
+            profile.scenario.default_role.clone(),
+            CodeModeConfig::default(),
+        )))?;
+    }
+
+    let mut deferred_plugin_opt: Option<Arc<DeferredToolsPlugin>> = None;
+    let mut safety_guard_opt: Option<Arc<SafetyGuardPlugin>> = None;
+    let mut progressive_skills_opt: Option<Arc<ProgressiveSkillsPlugin>> = None;
+
+    for plugin_id in &enabled_ids {
+        match plugin_id.as_str() {
+            "m01_exact_search" => {
+                let m01 = &profile.plugins.config.m01_exact_search;
+                let plugin = Arc::new(ExactSearchPlugin::new(ExactSearchConfig {
+                    rg_binary: PathBuf::from(&m01.rg_binary),
+                    ast_grep_binary: m01
+                        .enable_ast_grep
+                        .then(|| PathBuf::from(&m01.ast_grep_binary)),
+                    enable_ast_grep: m01.enable_ast_grep,
+                    default_max_results: m01.max_results,
+                    timeout_ms: 15_000,
+                    allow_outside_workdir: false,
+                }));
+                pm.mount(plugin, &mut reg)?;
+            }
+            "m02_progressive_skills" => {
+                let m02 = &profile.plugins.config.m02_progressive_skills;
+                let plugin = Arc::new(ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
+                    skill_roots: m02.skills_dirs.iter().map(PathBuf::from).collect(),
+                    agents_md_paths: m02.agents_md_paths.iter().map(PathBuf::from).collect(),
+                    max_agents_md_lines: 100,
+                    max_agents_md_bytes: m02.max_inline_skill_bytes,
+                    max_index_skills: 64,
+                }));
+                progressive_skills_opt = Some(Arc::clone(&plugin));
+                pm.mount(plugin, &mut reg)?;
+            }
+            "m03_deferred_tools" => {
+                let m03 = &profile.plugins.config.m03_deferred_tools;
+                let plugin = Arc::new(
+                    DeferredToolsPlugin::new(DeferredToolsConfig {
+                        enable_codemode: m03.enable_codemode,
+                        ..DeferredToolsConfig::default()
+                    })
+                    .with_tool_registry(Arc::clone(&shared_reg)),
+                );
+                deferred_plugin_opt = Some(Arc::clone(&plugin));
+                pm.mount(plugin, &mut reg)?;
+            }
+            "m04_state_blackboard" => {
+                let m04 = &profile.plugins.config.m04_state_blackboard;
+                let mut auto_project_layers = Vec::with_capacity(m04.auto_project_layers.len());
+                for raw_layer in &m04.auto_project_layers {
+                    auto_project_layers.push(parse_bb_layer(raw_layer)?);
+                }
+                let plugin = Arc::new(StateBlackboardPlugin::new(
+                    BlackboardPluginConfig {
+                        core_top_k: m04.top_k,
+                        working_top_k: m04.top_k,
+                        archive_top_k: m04.top_k.min(16),
+                        intents_top_k: m04.top_k,
+                        max_projection_chars: 12_000,
+                        default_lease_secs: m04.default_lease_secs,
+                        auto_project_layers,
+                    },
+                    Arc::clone(&blackboard),
+                ));
+                pm.mount(plugin, &mut reg)?;
+            }
+            "m05_context_hygiene" => {
+                let m05 = &profile.plugins.config.m05_context_hygiene;
+                let spill_path = {
+                    let p = PathBuf::from(&m05.spill_dir);
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        workspace_root.join(p)
+                    }
+                };
+                let mut cfg = ContextHygieneConfig {
+                    l1_spill_threshold_bytes: m05.spill_threshold_bytes,
+                    spill_dir: Some(spill_path),
+                    ..ContextHygieneConfig::default()
+                };
+                if !m05.pin_safety_rules {
+                    cfg.policy_constraint_patterns.clear();
+                }
+                pm.mount(Arc::new(ContextHygienePlugin::new(cfg)), &mut reg)?;
+            }
+            "m06_sandbox_isolation" => {
+                if let Some(plugin) = sandbox_plugin_override.take() {
+                    pm.mount(plugin, &mut reg)?;
+                } else {
+                    let cfg =
+                        build_m06_sandbox_config(profile, workspace_root, teardown_on_exit);
+                    pm.mount(
+                        Arc::new(SandboxIsolationPlugin::new(
+                            cfg,
+                            sandbox_provider.clone(),
+                            merge_queue.clone(),
+                        )),
+                        &mut reg,
+                    )?;
+                }
+            }
+            "m07_deterministic_verifier" => {
+                let m07 = &profile.plugins.config.m07_deterministic_verifier;
+                let post_tool_commands = m07
+                    .post_tool_commands
+                    .iter()
+                    .enumerate()
+                    .map(|(i, cmd)| {
+                        let mut vc = VerifierCommand::new(
+                            format!("post_tool_{i}"),
+                            "sh",
+                            vec!["-c".to_owned(), cmd.clone()],
+                        );
+                        vc.env
+                            .insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+                        vc
+                    })
+                    .collect();
+                let stop_checklist = build_m07_stop_checklist(m07);
+                let cfg = DeterministicVerifierConfig {
+                    post_tool_commands,
+                    stop_checklist,
+                    post_tool_fail_hard: true,
+                    require_all_stop_checks_pass: true,
+                    run_stop_without_writes,
+                    ..DeterministicVerifierConfig::default()
+                };
+                pm.mount(Arc::new(DeterministicVerifierPlugin::new(cfg)), &mut reg)?;
+            }
+            "m08_clean_critic" => {
+                let cfg = build_m08_config(profile);
+                let panel = match &reviewer_llm {
+                    Some(provider) => vec![CriticPanelMember {
+                        critic_id: "clean-critic-reviewer".to_owned(),
+                        model: profile
+                            .roles
+                            .get("reviewer")
+                            .and_then(|r| r.model.clone())
+                            .unwrap_or_else(|| profile.model.default_model.clone()),
+                        provider: Arc::clone(provider),
+                        reasoning_effort: Some(qioqio_core::ReasoningEffort::High),
+                    }],
+                    None => Vec::new(),
+                };
+                let verify_citations = cfg.verify_citations_on_stop;
+                let strict_citations = cfg.strict_line_symbol_match;
+                let inner = CleanCriticPlugin::new(cfg, panel);
+                let wrapper: Arc<dyn HarnessPlugin> = Arc::new(ConditionalCleanCriticPlugin::new(
+                    inner,
+                    mock_script.cloned(),
+                    verify_citations,
+                    strict_citations,
+                ));
+                pm.mount(wrapper, &mut reg)?;
+            }
+            "m09_model_router" => {
+                let cfg = build_m09_config(profile);
+                pm.mount(Arc::new(ModelRouterPlugin::new(cfg)), &mut reg)?;
+            }
+            "m10_safety_guard" => {
+                let m10 = &profile.plugins.config.m10_safety_guard;
+                let allowed_paths: Vec<PathBuf> = profile
+                    .safety
+                    .allowed_paths
+                    .iter()
+                    .map(|p| {
+                        if p == "." {
+                            workspace_root.to_path_buf()
+                        } else {
+                            PathBuf::from(p)
+                        }
+                    })
+                    .collect();
+                let writable_paths: Option<Vec<PathBuf>> = Some(
+                    profile
+                        .sandbox
+                        .writable_paths
+                        .iter()
+                        .map(PathBuf::from)
+                        .collect(),
+                );
+                let mut sensitive_globs = default_sensitive_file_globs();
+                for d in &profile.safety.denied_paths {
+                    if !sensitive_globs.contains(d) {
+                        sensitive_globs.push(d.clone());
+                    }
+                }
+                for d in &profile.sandbox.denied_paths {
+                    if !sensitive_globs.contains(d) {
+                        sensitive_globs.push(d.clone());
+                    }
+                }
+                let mut denied_command_patterns = Vec::new();
+                for pat in &profile.safety.denied_commands {
+                    if !pat.trim().is_empty() {
+                        denied_command_patterns.push(regex_escape_pattern(pat));
+                    }
+                }
+                let high_risk = SafetyGuardConfig::default().high_risk_command_patterns;
+                let mut require_approval_tools = BTreeSet::new();
+                let mut hitl_command_patterns = Vec::new();
+                let mut require_approval_on_patch_delete = false;
+                for action in &profile.safety.hitl_required_actions {
+                    match action.trim() {
+                        "" => {}
+                        "file_write" => {
+                            require_approval_tools.insert("write".to_owned());
+                            require_approval_tools.insert("hashline_edit".to_owned());
+                            require_approval_tools.insert("apply_patch".to_owned());
+                        }
+                        "shell_exec" => {
+                            require_approval_tools.insert("bash_pty".to_owned());
+                        }
+                        "destructive_write" => {
+                            require_approval_on_patch_delete = true;
+                            hitl_command_patterns
+                                .push(r"(?i)\b(rm|rmdir|shred|truncate)\b".to_owned());
+                            hitl_command_patterns
+                                .push(r"(?i)\bgit\s+(clean|reset\s+--hard)\b".to_owned());
+                            hitl_command_patterns.push(r"(?i)\b(mkfs|dd\s+if=)\b".to_owned());
+                        }
+                        "network_scan" => {
+                            hitl_command_patterns.push(
+                                r"(?i)\b(nmap|masscan|zmap|nikto|sqlmap|gobuster|ffuf|hydra|nc|ncat)\b"
+                                    .to_owned(),
+                            );
+                        }
+                        "exploit_exec" => {
+                            hitl_command_patterns
+                                .push(r"(?i)\b(msfconsole|msfvenom|exploit|poc_exec)\b".to_owned());
+                        }
+                        "credential_use" => {
+                            hitl_command_patterns.push(
+                                r"(?i)\b(ssh|scp|rsync|curl\s+.*(-u|--user|Authorization)|aws|gcloud)\b"
+                                    .to_owned(),
+                            );
+                        }
+                        other => {
+                            require_approval_tools.insert(other.to_owned());
+                        }
+                    }
+                }
+                let allowed_env_keys: BTreeSet<String> =
+                    profile.safety.env_allowlist.iter().cloned().collect();
+
+                let cfg = SafetyGuardConfig {
+                    allowed_paths,
+                    writable_paths,
+                    allow_work_dir: true,
+                    sensitive_file_globs: sensitive_globs,
+                    allowed_env_keys,
+                    extra_secret_literals: if m10.redact_secrets_in_output {
+                        let mut lits = collect_workspace_env_secrets(workspace_root);
+                        for s in &secret_literals {
+                            if !lits.contains(s) {
+                                lits.push(s.clone());
+                            }
+                        }
+                        lits
+                    } else {
+                        Vec::new()
+                    },
+                    capture_process_env: m10.redact_secrets_in_output,
+                    max_tool_calls: None,
+                    max_steps_override: Some(profile.safety.budget.max_steps),
+                    max_tokens_override: Some(profile.safety.budget.max_tokens),
+                    require_approval_tools,
+                    high_risk_command_patterns: high_risk,
+                    require_hitl_for_high_risk: m10.require_hitl_for_high_risk,
+                    enable_ask_user: m10.enable_ask_user,
+                    hitl_command_patterns,
+                    require_approval_on_patch_delete,
+                    denied_command_patterns,
+                    pin_safety_constraints: true,
+                };
+                let approver = Arc::clone(&hitl);
+                let sg = Arc::new(SafetyGuardPlugin::try_new(cfg, Some(approver))?);
+                safety_guard_opt = Some(Arc::clone(&sg));
+                pm.mount(sg, &mut reg)?;
+            }
+            "m11_multi_agent_orchestrator" => {
+                let m11 = &profile.plugins.config.m11_multi_agent_orchestrator;
+                let cfg = MultiAgentOrchestratorConfig {
+                    default_model: profile.model.default_model.clone(),
+                    default_static_prefix: profile
+                        .model
+                        .static_system_prefix
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_STATIC_PREFIX.to_owned()),
+                    default_budget: profile.safety.budget.to_budget_limits(),
+                    multi_agent_projection: true,
+                    projection_top_k: 12,
+                    default_lease_secs: profile.plugins.config.m04_state_blackboard.default_lease_secs,
+                };
+                let _ = m11;
+                pm.mount(
+                    Arc::new(MultiAgentOrchestratorPlugin::new(
+                        cfg,
+                        Arc::clone(&executor_registry),
+                        Some(Arc::clone(&blackboard)),
+                    )),
+                    &mut reg,
+                )?;
+            }
+            "m12_temporary_scaffolds" => {
+                let m12 = &profile.plugins.config.m12_temporary_scaffolds;
+                let cfg = TemporaryScaffoldsConfig {
+                    enable_loop_detection: m12.loop_detection_enabled,
+                    loop_window_size: m12.loop_window.max(2),
+                    enable_reflector: m12.reflector_enabled,
+                    enable_pre_completion_checklist: m12.pre_completion_checklist_enabled,
+                    ..TemporaryScaffoldsConfig::default()
+                };
+                let wrapper: Arc<dyn HarnessPlugin> = Arc::new(ScriptAwareScaffoldsPlugin::new(
+                    TemporaryScaffoldsPlugin::new(cfg),
+                    mock_script.is_some(),
+                ));
+                pm.mount(wrapper, &mut reg)?;
+            }
+            _ => {}
+        }
+    }
+
+    // Replace audited_rg with AuditedRgBridgeTool (enforces denied_paths + "matches"/"content" alias)
+    if reg.contains("audited_rg") {
+        let owner = reg
+            .get_registered("audited_rg")
+            .and_then(|r| r.owner_plugin.clone());
+        reg.unregister("audited_rg");
+        let bridge: Arc<dyn Tool> = Arc::new(AuditedRgBridgeTool::new(profile));
+        match owner {
+            Some(plugin_id) => reg.register_for_plugin(plugin_id, bridge)?,
+            None => reg.register_builtin(bridge)?,
+        }
+    } else {
+        reg.register_builtin(Arc::new(AuditedRgBridgeTool::new(profile)))?;
+    }
+    if enabled_ids.iter().any(|id| id == "m01_exact_search")
+        && profile.plugins.config.m01_exact_search.enable_ast_grep
+        && !reg.contains("ast_grep_wrapper")
+    {
+        reg.register_builtin(Arc::new(AstGrepWrapperTool::new()))?;
+    }
+    if !reg.contains("tool_search") {
+        let mask = Arc::new(DeferredToolMask::new());
+        reg.register_builtin(Arc::new(ToolSearchTool::new(Arc::clone(&shared_reg), mask)))?;
+    }
+    if let Some(existing_search) = reg.get_registered("tool_search").cloned() {
+        reg.unregister("tool_search");
+        let bridged: Arc<dyn Tool> =
+            Arc::new(ToolSearchBridgeTool::new(existing_search.tool, Arc::clone(&shared_reg)));
+        match existing_search.owner_plugin {
+            Some(plugin_id) => reg.register_for_plugin(plugin_id, bridged)?,
+            None => reg.register_builtin(bridged)?,
+        }
+    }
+
+    // Mark ast_grep_wrapper as deferred when M03 defer_by_default is enabled
+    // (core apply_patch remains non-deferred and directly visible).
+    if enabled_ids.iter().any(|id| id == "m03_deferred_tools")
+        && profile.plugins.config.m03_deferred_tools.defer_by_default
+    {
+        wrap_tool_deferred(&mut reg, "ast_grep_wrapper")?;
+    }
+
+    let runtime_redactor = match shared_redactor {
+        Some(r) => {
+            r.add_literals(secret_literals);
+            r
+        }
+        None => SecretRedactor::from_profile(profile, secret_literals),
+    };
+
+    // Mount RuntimePolicyPlugin LAST so it runs after M03::before_model and enforces masks/params
+    let runtime_policy = Arc::new(RuntimePolicyPlugin::with_shared_redactor(
+        profile.clone(),
+        active_contexts,
+        runtime_redactor.clone(),
+    ));
+    pm.mount(Arc::clone(&runtime_policy) as Arc<dyn HarnessPlugin>, &mut reg)?;
+
+    // Synchronize shared_reg so ToolSearchTool & PolicyGuardedCodeModeTool see the exact final ToolRegistry
+    {
+        let mut shared_guard = shared_reg
+            .write()
+            .map_err(|_| anyhow!("shared tool registry lock poisoned"))?;
+        *shared_guard = reg.clone();
+    }
+
+    if let Some(m03) = deferred_plugin_opt {
+        let specs = reg.all_specs();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let m03_clone = Arc::clone(&m03);
+            tokio::task::block_in_place(|| {
+                handle.block_on(async move {
+                    m03_clone.seed_catalog(specs).await;
+                });
+            });
+        }
+    }
+
+    Ok(AssembledPlugins {
+        plugins: pm,
+        tool_registry: shared_reg,
+        safety_guard: safety_guard_opt,
+        runtime_policy: Some(runtime_policy),
+        progressive_skills: progressive_skills_opt,
+    })
+}

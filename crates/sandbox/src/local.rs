@@ -94,6 +94,13 @@ impl LocalProcessProvider {
         self.sandbox_config.network_mode = network_mode;
         self
     }
+
+    pub fn proxy_for_handle(&self, handle_id: &str) -> Option<Arc<ScopedNetProxy>> {
+        self.provisioned
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(handle_id).and_then(|st| st.proxy.clone()))
+    }
 }
 
 #[async_trait]

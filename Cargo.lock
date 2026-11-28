@@ -2476,10 +2476,12 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.23.1",
  "clap",
  "crossterm",
  "futures",
  "globset",
+ "ignore",
  "ipnet",
  "qioqio-adapters",
  "qioqio-core",
@@ -2500,6 +2502,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-width",
+ "yaml_serde",
 ]
 
 [[package]]

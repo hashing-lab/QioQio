@@ -1,0 +1,456 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::{Arc, RwLock as StdRwLock};
+
+use anyhow::{Result, bail};
+use qioqio_adapters::{NativeExecutor, NativeExecutorConfig};
+use qioqio_core::{
+    AgentExecutor, AgentId, AgentRunOutcome, AgentTask, ChatMessage, EngineConfig,
+    ExecutionContext, ExecutorKindTag, ExecutorRegistry, FollowUpTask, PluginManager, SessionId,
+    TokenUsage, ToolDispatcher, ToolRegistry, WorktreeMergeQueue,
+};
+use qioqio_plugins::m10_safety_guard::HitlApprover;
+use qioqio_profiles::{BlackboardBackend, ProfileConfig, TopologyKind};
+use serde_json::json;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::interactive::history::format_external_history_prompt;
+use crate::interactive::hitl::HitlUiRequest;
+use crate::mock_script::ScriptedMockLlm;
+use crate::policy::EventEnrichingSession;
+use crate::progress::ProgressReporter;
+use crate::wiring::llm::RoleLlmWithGuard;
+use crate::wiring::{
+    build_acp_executor, build_generic_cli_executor, build_llm_for_role,
+    build_llm_for_role_with_guard, execute_external_with_guards, is_external_executor,
+    make_agent_task, run_coordinated_group_debate, run_hybrid_orchestration,
+};
+
+pub(crate) fn apply_profile_updates(
+    profile: &mut ProfileConfig,
+    default_model: &mut String,
+    metrics: &mut crate::interactive::history::SessionMetrics,
+    chosen_provider: Option<String>,
+    chosen_model: Option<String>,
+    chosen_scenario: Option<String>,
+) {
+    let prev_provider = profile.model.provider.clone();
+    if let Some(prov) = chosen_provider.filter(|s| !s.trim().is_empty()) {
+        profile.model.provider = prov;
+    }
+    if let Some(model) = chosen_model.filter(|s| !s.trim().is_empty()) {
+        profile.model.default_model = model.clone();
+        *default_model = model.clone();
+        metrics.model = model;
+    } else if profile.model.provider != prev_provider
+        && (profile.model.default_model.trim().is_empty()
+            || profile.model.default_model
+                == crate::interactive::onboarding::default_model_for_provider(&prev_provider)
+            || profile.model.provider == "ollama")
+    {
+        let m = crate::interactive::onboarding::default_model_for_provider(&profile.model.provider)
+            .to_owned();
+        profile.model.default_model = m.clone();
+        *default_model = m.clone();
+        metrics.model = m;
+    }
+    if let Some(scen) = chosen_scenario.filter(|s| !s.trim().is_empty()) {
+        profile.scenario.id = scen.clone();
+        metrics.profile_id = scen;
+    }
+}
+
+pub(crate) fn resolve_effective_default_role(
+    profile: &ProfileConfig,
+    mock_script: Option<&Arc<ScriptedMockLlm>>,
+) -> String {
+    let default_role = &profile.scenario.default_role;
+    if let Some(script) = mock_script
+        && profile
+            .roles
+            .get(default_role)
+            .is_none_or(|b| b.executor == ExecutorKindTag::Native)
+        && !script.initial_has_role(default_role)
+        && script.initial_has_role("worker")
+    {
+        "worker".to_owned()
+    } else {
+        default_role.clone()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_role_executors_with_guards(
+    profile: &ProfileConfig,
+    default_role: &str,
+    effective_default_role: &str,
+    workspace_root: &Path,
+    session_id: &SessionId,
+    bb_path: &Path,
+    bb_backend: BlackboardBackend,
+    exe_path: Option<&Path>,
+    engine_config: &EngineConfig,
+    plugins: &Arc<PluginManager>,
+    tool_registry: &Arc<StdRwLock<ToolRegistry>>,
+    dispatcher: &Arc<dyn ToolDispatcher>,
+    executor_registry: &Arc<ExecutorRegistry>,
+    hitl: &Arc<dyn HitlApprover>,
+    mock_script: Option<&Arc<ScriptedMockLlm>>,
+    role_llms: &mut BTreeMap<String, RoleLlmWithGuard>,
+) -> Result<BTreeMap<String, Arc<dyn AgentExecutor>>> {
+    let mut active_roles: BTreeSet<String> = ["planner", "worker", "reviewer"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    active_roles.insert(default_role.to_owned());
+    active_roles.insert(effective_default_role.to_owned());
+
+    let mut role_executors = BTreeMap::new();
+    for role_name in active_roles {
+        let binding = profile.roles.get(&role_name).cloned().unwrap_or_default();
+        let exec: Arc<dyn AgentExecutor> = match binding.executor {
+            ExecutorKindTag::Native => {
+                let llm = if let Some((cached, _)) = role_llms.get(&role_name) {
+                    Arc::clone(cached)
+                } else {
+                    let Ok((built, guard)) =
+                        build_llm_for_role_with_guard(profile, &role_name, mock_script)
+                    else {
+                        continue;
+                    };
+                    role_llms.insert(role_name.clone(), (Arc::clone(&built), guard));
+                    built
+                };
+                let cfg = NativeExecutorConfig::new(format!("native-{role_name}"))
+                    .with_supported_roles(vec![role_name.clone()])
+                    .with_engine_config(engine_config.clone());
+                Arc::new(NativeExecutor::with_dispatcher(
+                    cfg,
+                    llm,
+                    Arc::clone(plugins),
+                    Arc::clone(tool_registry),
+                    Some(Arc::clone(dispatcher)),
+                ))
+            }
+            ExecutorKindTag::Acp => build_acp_executor(
+                &role_name,
+                &binding,
+                profile,
+                workspace_root,
+                session_id.clone(),
+                Arc::clone(hitl),
+                exe_path,
+                bb_backend,
+                bb_path,
+            )?,
+            ExecutorKindTag::GenericCli => {
+                build_generic_cli_executor(&role_name, &binding, exe_path)?
+            }
+        };
+        let _ = executor_registry.register(Arc::clone(&exec));
+        role_executors.insert(role_name, exec);
+    }
+    Ok(role_executors)
+}
+
+async fn forward_hitl_reply<T: Send + 'static>(
+    ui_rx: oneshot::Receiver<T>,
+    mut orig_reply: oneshot::Sender<T>,
+) {
+    tokio::select! {
+        biased;
+        res = ui_rx => if let Ok(resp) = res { let _ = orig_reply.send(resp); },
+        _ = orig_reply.closed() => {}
+    }
+}
+
+pub(crate) async fn hitl_proxy_loop(
+    mut internal_rx: mpsc::Receiver<HitlUiRequest>,
+    ui_tx: mpsc::Sender<HitlUiRequest>,
+    hitl_state_tx: mpsc::UnboundedSender<bool>,
+) {
+    while let Some(req) = internal_rx.recv().await {
+        let _ = hitl_state_tx.send(true);
+        match req {
+            HitlUiRequest::Approve { request, reply } => {
+                let (tx, rx) = oneshot::channel();
+                if ui_tx
+                    .send(HitlUiRequest::Approve { request, reply: tx })
+                    .await
+                    .is_ok()
+                {
+                    forward_hitl_reply(rx, reply).await;
+                }
+            }
+            HitlUiRequest::AskUser { request, reply } => {
+                let (tx, rx) = oneshot::channel();
+                if ui_tx
+                    .send(HitlUiRequest::AskUser { request, reply: tx })
+                    .await
+                    .is_ok()
+                {
+                    forward_hitl_reply(rx, reply).await;
+                }
+            }
+        }
+        let _ = hitl_state_tx.send(false);
+    }
+}
+
+pub(crate) struct TurnRuntime {
+    pub profile: ProfileConfig,
+    pub effective_default_role: String,
+    pub base_ctx: ExecutionContext,
+    pub enriching_session: Arc<EventEnrichingSession>,
+    pub role_executors: BTreeMap<String, Arc<dyn AgentExecutor>>,
+    pub role_llms: BTreeMap<String, RoleLlmWithGuard>,
+    pub merge_queue: Option<Arc<dyn WorktreeMergeQueue>>,
+    pub mock_script: Option<Arc<ScriptedMockLlm>>,
+}
+
+fn build_turn_task(
+    profile: &ProfileConfig,
+    role: &str,
+    prompt: String,
+    is_followup: bool,
+    is_external: bool,
+    history: &[ChatMessage],
+) -> AgentTask {
+    let effective_prompt = if is_external && !history.is_empty() {
+        format_external_history_prompt(history, &prompt)
+    } else {
+        prompt
+    };
+    let mut task = make_agent_task(profile, role, effective_prompt.clone(), None, false);
+    if is_followup {
+        let mut followup = FollowUpTask::new(effective_prompt);
+        followup.assigned_role = Some(role.to_owned());
+        task.metadata
+            .insert("followup_task_id".to_owned(), json!(followup.id.to_string()));
+    }
+    task
+}
+
+fn build_native_role_executor(rt: &TurnRuntime, role: &str) -> Result<Arc<dyn AgentExecutor>> {
+    if let Some(exec) = rt.role_executors.get(role) {
+        return Ok(Arc::clone(exec));
+    }
+    let binding = rt.profile.roles.get(role).cloned().unwrap_or_default();
+    if binding.executor == ExecutorKindTag::Native {
+        let llm = if let Some((cached, _)) = rt.role_llms.get(role) {
+            Arc::clone(cached)
+        } else {
+            build_llm_for_role(&rt.profile, role, rt.mock_script.as_ref())?
+        };
+        if let (Some(plugins), Some(tool_registry)) =
+            (&rt.base_ctx.plugin_manager, &rt.base_ctx.tool_registry)
+        {
+            let m05 = &rt.profile.plugins.config.m05_context_hygiene;
+            let engine_config = EngineConfig {
+                compaction_message_threshold: m05.compaction_message_threshold,
+                compaction_keep_recent: m05.compaction_keep_recent,
+                compaction_target_tokens: m05.compaction_target_tokens,
+            };
+            let dispatcher: Arc<dyn ToolDispatcher> = Arc::new(
+                crate::policy::SafetyObservingDispatcher::new(
+                    Arc::new(qioqio_tools::ToolScheduler::new()),
+                    Arc::clone(&rt.base_ctx.session),
+                ),
+            );
+            let cfg = NativeExecutorConfig::new(format!("native-{role}"))
+                .with_supported_roles(vec![role.to_owned()])
+                .with_engine_config(engine_config);
+            return Ok(Arc::new(NativeExecutor::with_dispatcher(
+                cfg,
+                llm,
+                Arc::clone(plugins),
+                Arc::clone(tool_registry),
+                Some(dispatcher),
+            )));
+        }
+    }
+    bail!("no executor configured for role '{role}'")
+}
+
+async fn resolve_or_build_role_executor(
+    rt: &TurnRuntime,
+    role: &str,
+) -> Result<Arc<dyn AgentExecutor>> {
+    build_native_role_executor(rt, role)
+}
+
+async fn run_single_role_turn(
+    rt: &TurnRuntime,
+    role: &str,
+    prompt: String,
+    is_followup: bool,
+    history_snapshot: &[ChatMessage],
+) -> Result<AgentRunOutcome> {
+    let exec = resolve_or_build_role_executor(rt, role).await?;
+    rt.enriching_session.set_current_role(role);
+    let mut ctx = rt.base_ctx.clone();
+    ctx.agent_id = AgentId::from_string(role.to_owned());
+    let ext = is_external_executor(exec.as_ref());
+    let task = build_turn_task(&rt.profile, role, prompt, is_followup, ext, history_snapshot);
+    if ext {
+        execute_external_with_guards(
+            &rt.profile,
+            exec.as_ref(),
+            task,
+            &ctx,
+            rt.merge_queue.as_ref(),
+            false,
+        )
+        .await
+    } else {
+        Ok(exec.execute(task, &ctx).await?)
+    }
+}
+
+pub(crate) async fn execute_turn_once(
+    rt: &TurnRuntime,
+    prompt: String,
+    is_followup: bool,
+    history_snapshot: &[ChatMessage],
+) -> Result<AgentRunOutcome> {
+    let silent_progress = ProgressReporter::new_stderr(false, 0);
+    let ensure_role_executor = |role: &str| -> Result<Arc<dyn AgentExecutor>> {
+        build_native_role_executor(rt, role)
+    };
+    let has_external_role = ["planner", "worker", "reviewer"]
+        .into_iter()
+        .chain(std::iter::once(rt.effective_default_role.as_str()))
+        .any(|r| {
+            rt.profile
+                .roles
+                .get(r)
+                .is_some_and(|b| b.executor != ExecutorKindTag::Native)
+        });
+    let has_pw_mock = rt.mock_script.as_ref().is_some_and(|s| {
+        s.has_unconsumed_role("planner") && s.has_unconsumed_role("worker")
+    });
+
+    match rt.profile.scenario.topology {
+        TopologyKind::Single => {
+            run_single_role_turn(
+                rt,
+                &rt.effective_default_role,
+                prompt,
+                is_followup,
+                history_snapshot,
+            )
+            .await
+        }
+        TopologyKind::OrchestratorWorker | TopologyKind::BlackboardSwarm => {
+            if has_external_role {
+                run_hybrid_orchestration(
+                    &rt.profile,
+                    &prompt,
+                    &rt.role_executors,
+                    &ensure_role_executor,
+                    &rt.enriching_session,
+                    &silent_progress,
+                    &rt.base_ctx,
+                    rt.merge_queue.as_ref(),
+                    rt.mock_script.as_ref(),
+                )
+                .await
+            } else if has_pw_mock {
+                let mut total_usage = TokenUsage::default();
+                let planner = ensure_role_executor("planner")?;
+                rt.enriching_session.set_current_role("planner");
+                let mut p_ctx = rt.base_ctx.clone();
+                p_ctx.agent_id = AgentId::from_string("planner");
+                let mut p_task = make_agent_task(
+                    &rt.profile,
+                    "planner",
+                    prompt.clone(),
+                    Some("plan"),
+                    true,
+                );
+                p_task
+                    .metadata
+                    .insert("skip_stop_verify".to_owned(), json!(true));
+                let p_out = planner.execute(p_task, &p_ctx).await?;
+                total_usage.accumulate(&p_out.usage);
+                if !p_out.verified {
+                    return Ok(p_out);
+                }
+
+                let worker = ensure_role_executor("worker")?;
+                rt.enriching_session.set_current_role("worker");
+                let mut w_ctx = rt.base_ctx.clone();
+                w_ctx.agent_id = AgentId::from_string("worker");
+                let w_prompt = if p_out.final_output.is_empty() {
+                    prompt
+                } else {
+                    format!("{prompt}\n\nPlan:\n{}", p_out.final_output)
+                };
+                let w_task = build_turn_task(
+                    &rt.profile,
+                    "worker",
+                    w_prompt,
+                    is_followup,
+                    false,
+                    history_snapshot,
+                );
+                let mut w_out = worker.execute(w_task, &w_ctx).await?;
+                total_usage.accumulate(&w_out.usage);
+                w_out.steps = p_out.steps.saturating_add(w_out.steps);
+                w_out.usage = total_usage;
+                Ok(w_out)
+            } else {
+                run_single_role_turn(
+                    rt,
+                    &rt.effective_default_role,
+                    prompt,
+                    is_followup,
+                    history_snapshot,
+                )
+                .await
+            }
+        }
+        TopologyKind::GroupDebate => {
+            if has_external_role {
+                run_hybrid_orchestration(
+                    &rt.profile,
+                    &prompt,
+                    &rt.role_executors,
+                    &ensure_role_executor,
+                    &rt.enriching_session,
+                    &silent_progress,
+                    &rt.base_ctx,
+                    rt.merge_queue.as_ref(),
+                    rt.mock_script.as_ref(),
+                )
+                .await
+            } else if has_pw_mock
+                || (rt.mock_script.is_none()
+                    && (rt.role_executors.len() >= 2
+                        || build_llm_for_role(&rt.profile, &rt.effective_default_role, None)
+                            .is_ok()))
+            {
+                run_coordinated_group_debate(
+                    &rt.profile,
+                    &prompt,
+                    &rt.role_executors,
+                    &ensure_role_executor,
+                    &rt.enriching_session,
+                    &silent_progress,
+                    &rt.base_ctx,
+                    rt.mock_script.as_ref(),
+                )
+                .await
+            } else {
+                run_single_role_turn(
+                    rt,
+                    &rt.effective_default_role,
+                    prompt,
+                    is_followup,
+                    history_snapshot,
+                )
+                .await
+            }
+        }
+    }
+}

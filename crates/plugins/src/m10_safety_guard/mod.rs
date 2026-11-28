@@ -21,7 +21,7 @@ use tokio::sync::Mutex;
 
 pub use hitl::default_high_risk_command_patterns;
 pub use path_guard::{canonicalize_with_nonexistent_tail, default_sensitive_file_globs};
-pub use redaction::collect_workspace_env_secrets;
+pub use redaction::{Redactor, collect_workspace_env_secrets};
 
 pub const PLUGIN_ID: &str = "m10_safety_guard";
 
@@ -148,6 +148,8 @@ impl SafetyGuardPlugin {
         Self::build_with_error(config, hitl).0
     }
     pub fn config(&self) -> &SafetyGuardConfig { &self.config }
+
+    pub fn redactor(&self) -> &Redactor { &self.redactor }
 
     async fn log_hook_decision(&self, ctx: &PluginContext, stage: HookStage, decision: &str, reason: String) {
         let _ = ctx.session.append_event(EventEnvelope::new(

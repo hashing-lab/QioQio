@@ -24,7 +24,9 @@ qioqio-evals = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true }
+base64 = { workspace = true }
 globset = { workspace = true }
+ignore = { workspace = true }
 ipnet = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
@@ -39,3 +41,4 @@ futures = { workspace = true }
 ratatui = { workspace = true }
 rustyline = { workspace = true }
 unicode-width = { workspace = true }
+yaml_serde = { workspace = true }

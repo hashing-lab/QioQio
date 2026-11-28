@@ -5,7 +5,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Widget, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::i18n::{TextKey, tr};
 use crate::interactive::controller::RunUiState;
+use crate::interactive::distill;
+use crate::interactive::hud;
+use crate::interactive::interception;
+use crate::interactive::onboarding::OnboardingSession;
+use crate::interactive::palette_render;
 use crate::interactive::tui_state::{ChatAppState, PendingHitlModal};
 
 /// Pure 3-pane `ratatui` renderer for interactive TUI mode (`TestBackend`-compatible).
@@ -15,7 +21,12 @@ pub fn render(frame: &mut Frame<'_>, state: &mut ChatAppState) {
         return;
     }
 
-    let hints = if state.pending_hitl.is_none() {
+    let hints = if state.pending_hitl.is_none()
+        && state.onboarding.is_none()
+        && state.palette.is_none()
+        && state.pending_nl_diff.is_none()
+        && state.pending_distill.is_none()
+    {
         state.matching_slash_hints()
     } else {
         Vec::new()
@@ -27,16 +38,34 @@ pub fn render(frame: &mut Frame<'_>, state: &mut ChatAppState) {
         wrap_composer(&state.input, state.cursor_byte, composer_inner_w);
     let composer_body_h = u16::try_from(composer_lines.len().clamp(1, 5)).unwrap_or(5);
     let composer_box_h = composer_body_h.saturating_add(2);
-    let bottom_h = hint_rows.saturating_add(composer_box_h);
+    let gauge_h = if area.height >= 7 { 1 } else { 0 };
+    let interception_h = if state.pending_interception.is_some() && area.height >= 9 {
+        2u16
+    } else {
+        0u16
+    };
+    let bottom_h = interception_h
+        .saturating_add(hint_rows)
+        .saturating_add(composer_box_h)
+        .saturating_add(gauge_h);
+    let hud_h = if state.is_hud_visible(area.width) && area.height >= 12 {
+        2
+    } else {
+        0
+    };
 
-    let [status_area, transcript_area, bottom_area] = Layout::vertical([
+    let [status_area, hud_area, transcript_area, bottom_area] = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(hud_h),
         Constraint::Min(3),
         Constraint::Length(bottom_h.min(area.height.saturating_sub(4))),
     ])
     .areas(area);
 
     render_status_bar(frame, status_area, state);
+    if hud_h > 0 {
+        hud::render_swarm_hud(frame, hud_area, &state.hud, &state.metrics, state.locale);
+    }
     render_transcript(frame, transcript_area, state);
     render_bottom_area(
         frame,
@@ -49,20 +78,36 @@ pub fn render(frame: &mut Frame<'_>, state: &mut ChatAppState) {
         cursor_row,
     );
 
+    if let Some(palette) = state.palette.as_ref() {
+        palette_render::render_palette(frame, area, bottom_area, state, palette);
+    }
+    if let Some(diff) = state.pending_nl_diff.as_ref() {
+        palette_render::render_nl_diff_modal(frame, area, state, diff);
+    }
+    if let Some(pending) = state.pending_distill.as_ref() {
+        distill::render_distill_modal(frame, area, state, pending);
+    }
+    if let Some(onboarding) = state.onboarding.as_ref() {
+        render_onboarding_modal(frame, area, onboarding);
+    }
     if let Some(modal) = state.pending_hitl.as_ref() {
-        render_hitl_modal(frame, area, modal);
+        render_hitl_modal(frame, area, state, modal);
     }
 }
 
 fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &ChatAppState) {
+    let locale = state.locale;
     let (state_label, state_style) = match state.run_state {
-        RunUiState::Idle => ("Idle", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+        RunUiState::Idle => (
+            tr(locale, TextKey::StateIdle),
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        ),
         RunUiState::Running => (
-            "Running",
+            tr(locale, TextKey::StateRunning),
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         ),
         RunUiState::AwaitingApproval => (
-            "Awaiting Approval",
+            tr(locale, TextKey::StateAwaitingApproval),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ),
     };
@@ -77,20 +122,20 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &ChatAppState) {
 
     let line = if area.width >= 118 {
         Line::from(vec![
-            Span::styled(" Profile: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(tr(locale, TextKey::ProfileLabel), Style::default().fg(Color::DarkGray)),
             Span::styled(
                 m.profile_id.clone(),
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" | Role/Model: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(tr(locale, TextKey::RoleModelLabel), Style::default().fg(Color::DarkGray)),
             Span::raw(role_model),
-            Span::styled(" | State: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(tr(locale, TextKey::StateLabel), Style::default().fg(Color::DarkGray)),
             Span::styled(state_label, state_style),
-            Span::styled(" | Steps: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(tr(locale, TextKey::StepsLabel), Style::default().fg(Color::DarkGray)),
             Span::raw(m.step_count.to_string()),
-            Span::styled(" | Tokens: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(tr(locale, TextKey::TokensLabel), Style::default().fg(Color::DarkGray)),
             Span::raw(format!("{}/{}", m.usage.input_tokens, m.usage.output_tokens)),
-            Span::styled(" | Cache: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(tr(locale, TextKey::CacheLabel), Style::default().fg(Color::DarkGray)),
             Span::raw(format!("{cache_pct:.1}% ")),
         ])
     } else {
@@ -104,11 +149,11 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &ChatAppState) {
             Span::raw(role_model),
             Span::styled(" | ", Style::default().fg(Color::DarkGray)),
             Span::styled(state_label, state_style),
-            Span::styled(" | Steps:", Style::default().fg(Color::DarkGray)),
+            Span::styled(tr(locale, TextKey::ShortStepsLabel), Style::default().fg(Color::DarkGray)),
             Span::raw(m.step_count.to_string()),
-            Span::styled(" | Tok:", Style::default().fg(Color::DarkGray)),
+            Span::styled(tr(locale, TextKey::ShortTokensLabel), Style::default().fg(Color::DarkGray)),
             Span::raw(format!("{}/{}", m.usage.input_tokens, m.usage.output_tokens)),
-            Span::styled(" | Cache:", Style::default().fg(Color::DarkGray)),
+            Span::styled(tr(locale, TextKey::ShortCacheLabel), Style::default().fg(Color::DarkGray)),
             Span::raw(format!("{cache_pct:.1}% ")),
         ])
     };
@@ -118,10 +163,11 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &ChatAppState) {
 }
 
 fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &mut ChatAppState) {
+    let base_title = tr(state.locale, TextKey::TranscriptTitle);
     let title = if state.auto_follow || state.scroll_from_bottom == 0 {
-        " Transcript ".to_owned()
+        format!(" {base_title} ")
     } else {
-        format!(" Transcript [SCROLL -{}] ", state.scroll_from_bottom)
+        format!(" {base_title} [SCROLL -{}] ", state.scroll_from_bottom)
     };
     let block = Block::bordered().title(title);
     let inner = block.inner(area);
@@ -176,14 +222,30 @@ fn render_bottom_area(
     if area.height == 0 || area.width == 0 {
         return;
     }
+    let gauge_rows = if area.height >= 4 { 1u16 } else { 0u16 };
+    let interception_rows = if state.pending_interception.is_some()
+        && area.height >= 5 + gauge_rows
+    {
+        2u16
+    } else {
+        0u16
+    };
     let hint_rows = u16::try_from(hints.len().min(4))
         .unwrap_or(4)
-        .min(area.height.saturating_sub(3));
-    let [hint_area, composer_area] = Layout::vertical([
+        .min(area.height.saturating_sub(3 + gauge_rows + interception_rows));
+    let [interception_area, hint_area, composer_area, gauge_area] = Layout::vertical([
+        Constraint::Length(interception_rows),
         Constraint::Length(hint_rows),
         Constraint::Min(1),
+        Constraint::Length(gauge_rows),
     ])
     .areas(area);
+
+    if interception_rows > 0
+        && let Some(banner) = state.pending_interception.as_ref()
+    {
+        interception::render_interception_banner(frame, interception_area, banner, state.locale);
+    }
 
     if hint_rows > 0 {
         let hint_lines: Vec<Line<'static>> = hints
@@ -197,21 +259,24 @@ fn render_bottom_area(
                             .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(spec.description, Style::default().fg(Color::DarkGray)),
+                    Span::styled(tr(state.locale, spec.desc_key), Style::default().fg(Color::DarkGray)),
                 ])
             })
             .collect();
         frame.render_widget(Paragraph::new(hint_lines), hint_area);
     }
 
-    let mouse_label = if state.mouse_captured { "ON" } else { "OFF" };
-    let footer_hint = format!(
-        " Enter: Send | Shift/Alt+Enter: Newline | Ctrl+O: Expand | F2: Toggle Mouse Copy ({mouse_label}) "
-    );
-    let top_title = if let Some(notice) = &state.transient_notice {
-        format!(" Input ({notice}) ")
+    let mouse_label = if state.mouse_captured {
+        tr(state.locale, TextKey::OnLabel)
     } else {
-        " Input ".to_owned()
+        tr(state.locale, TextKey::OffLabel)
+    };
+    let footer_hint = tr(state.locale, TextKey::FooterHintFmt).replace("{mouse}", mouse_label);
+    let input_lbl = tr(state.locale, TextKey::InputTitle);
+    let top_title = if let Some(notice) = &state.transient_notice {
+        format!(" {input_lbl} ({notice}) ")
+    } else {
+        format!(" {input_lbl} ")
     };
 
     let block = Block::bordered()
@@ -229,7 +294,26 @@ fn render_bottom_area(
     let para = Paragraph::new(visible_lines).block(block);
     frame.render_widget(para, composer_area);
 
-    if state.pending_hitl.is_none() && inner.width > 0 && inner.height > 0 {
+    if gauge_rows > 0 {
+        let badge = hud::format_ctx_cache_badge(&state.hud, &state.metrics, state.locale);
+        let gauge_line = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(badge, Style::default().fg(Color::Cyan)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(gauge_line).style(Style::default().bg(Color::Black)),
+            gauge_area,
+        );
+    }
+
+    if state.pending_hitl.is_none()
+        && state.onboarding.is_none()
+        && state.palette.is_none()
+        && state.pending_nl_diff.is_none()
+        && state.pending_distill.is_none()
+        && inner.width > 0
+        && inner.height > 0
+    {
         let vis_row = cursor_row.saturating_sub(scroll_y).min(inner.height.saturating_sub(1));
         let vis_col = cursor_col.min(inner.width.saturating_sub(1));
         frame.set_cursor_position(Position::new(
@@ -239,7 +323,57 @@ fn render_bottom_area(
     }
 }
 
-fn render_hitl_modal(frame: &mut Frame<'_>, area: Rect, modal: &PendingHitlModal) {
+fn render_onboarding_modal(frame: &mut Frame<'_>, area: Rect, onboarding: &OnboardingSession) {
+    let modal_w = ((u32::from(area.width) * 82) / 100)
+        .max(48)
+        .min(u32::from(area.width.saturating_sub(2).max(1)));
+    let modal_h = 18u16.min(area.height.saturating_sub(2).max(4));
+    let w = u16::try_from(modal_w).unwrap_or(area.width);
+    let x = area.x.saturating_add(area.width.saturating_sub(w) / 2);
+    let y = area.y.saturating_add(area.height.saturating_sub(modal_h) / 2);
+    let modal_rect = Rect::new(x, y, w, modal_h);
+
+    frame.render_widget(Clear, modal_rect);
+    let mut lines: Vec<Line<'static>> = vec![Line::from(Span::styled(
+        tr(onboarding.locale, TextKey::SetupTuiHint),
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+    ))];
+    lines.push(Line::default());
+    for l in onboarding.current_prompt_lines() {
+        lines.push(Line::from(l));
+    }
+    if let Some(err) = &onboarding.error_message {
+        lines.push(Line::from(Span::styled(
+            err.clone(),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(vec![
+        Span::styled("> ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::raw(onboarding.input_buf.clone()),
+    ]));
+    lines.push(Line::from(Span::styled(
+        tr(onboarding.locale, TextKey::SetupEscSkip),
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let block = Block::bordered()
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Setup Wizard (/setup) ");
+    frame.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+        modal_rect,
+    );
+}
+
+fn render_hitl_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ChatAppState,
+    modal: &PendingHitlModal,
+) {
     let modal_w = ((u32::from(area.width) * 76) / 100)
         .max(44)
         .min(u32::from(area.width.saturating_sub(2).max(1)));
@@ -283,7 +417,7 @@ fn render_hitl_modal(frame: &mut Frame<'_>, area: Rect, modal: &PendingHitlModal
             let block = Block::bordered()
                 .border_type(BorderType::Double)
                 .border_style(Style::default().fg(Color::Yellow))
-                .title(" Approval Required ");
+                .title(tr(state.locale, TextKey::ApprovalRequiredTitle));
             frame.render_widget(
                 Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
                 modal_rect,
@@ -348,7 +482,7 @@ fn render_hitl_modal(frame: &mut Frame<'_>, area: Rect, modal: &PendingHitlModal
             let block = Block::bordered()
                 .border_type(BorderType::Double)
                 .border_style(Style::default().fg(Color::Cyan))
-                .title(" Agent Question ");
+                .title(tr(state.locale, TextKey::AgentQuestionTitle));
             let inner = block.inner(modal_rect);
             frame.render_widget(
                 Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),

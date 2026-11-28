@@ -1,22 +1,22 @@
 # 配置 Schema 与环境变量手册（CONFIG_AND_PROFILES）
 
-本文档严格对应 `crates/profiles/src/{schema,loader}.rs`、`crates/cli/src/{commands,wiring}.rs`、`crates/cli/src/interactive/{mod,controller,history,hitl}.rs` 与 `profiles/**/*.toml` 的真实实现。
+本文档严格对应 `crates/profiles/src/{schema,loader}.rs`、`crates/cli/src/{commands.rs,wiring/,policy/,auth/,i18n/}`、`crates/cli/src/interactive/{mod,controller,controller_runtime,controller_settings,controller_ux,history,hitl,settings,settings_catalog,settings_persist,interception}.rs` 与 `profiles/**/*.toml` 的真实实现。
 
 ---
 
-## 一、4 层配置合并与 `$unset` / `$append` 规则
+## 一、5 层配置合并（含 `$QIOQIO_HOME` 与 `UserAuxConfig`）与 `$unset` / `$append` 规则
 
-`qioqio-harness` 通过 `ProfileLoader` 按以下顺序对 `toml::Table` 执行深度合并，最后统一校验反序列化为 `ProfileConfig`：
+`qioqio-harness` 通过 `ProfileLoader::load_five_layer`（CLI `load_effective_profile_5layer`）按以下 5 层顺序对 `toml::Table` 执行深度合并，并在反序列化 `ProfileConfig` 前先从全局/项目表中剥离交互附属块 `[ui]` / `[ux]` / `[auth]`（解析为 `UserAuxConfig`，不触发 `ProfileConfig` 的 `deny_unknown_fields`）：
 
 1. **Layer 1 · Core Defaults**：内嵌常量 `CORE_DEFAULTS_TOML`（`crates/profiles/src/loader.rs`）。
-2. **Layer 2 · Model Profile**：`--model-profile <name|path>`（解析 `profiles/models/{claude,openai-codex,deepseek-gemini}.toml`）。
-3. **Layer 3 · Scenario Profile**：`--profile <name|path>`（默认为 `"software-dev"`，解析 `profiles/scenarios/{software-dev,code-audit,pentest-ctf,general-collab-proposal}.toml`）。
-4. **Layer 4 · 自动配置发现、CLI Overlay 与标志覆盖**：
-   - 未设置 `QIOQIO_NO_CONFIG=1` 时，按优先级从低到高自动发现并合并：
-     `~/.config/qioqio-harness/config.toml`（或 `$XDG_CONFIG_HOME/qioqio-harness/config.toml`）→ `~/.qioqio/config.toml` → `<workdir>/.qioqio/config.toml` → `QIOQIO_CONFIG`；
+2. **Layer 2 · User Global**：`$QIOQIO_HOME/config.toml`（默认 `~/.qioqio/config.toml`，若缺失则回退 `$XDG_CONFIG_HOME/qioqio-harness/config.toml`）；配套凭据单独保存在 `$QIOQIO_HOME/credentials.toml`（目录 `0700`、文件 `0600`，支持 `api_key` 与 `external_ref`）。
+3. **Layer 3 · Model Profile**：`--model-profile <name|path>`（解析 `profiles/models/{claude,openai-codex,deepseek-gemini}.toml`）。
+4. **Layer 4 · Scenario Profile**：`--profile <name|path>`（默认为 `"software-dev"`，解析 `profiles/scenarios/{software-dev,code-audit,pentest-ctf,general-collab-proposal}.toml`）。
+5. **Layer 5 · Project Config、CLI Overlay 与运行期覆盖**：
+   - 未设置 `QIOQIO_NO_CONFIG=1` 时，按优先级从低到高自动合并 `<workdir>/.qioqio/config.toml` → `<workdir>/.qioqio/profile.toml` → `QIOQIO_CONFIG`；
    - 再按参数顺序合并全部 `--profile-overlay <file.toml>`；
    - 在 `run` 子命令中应用结构化 CLI 参数（`--model`、`--provider`、`--sandbox`、`--topology`、`--max-steps`、`--max-tokens`、`--max-wall-secs`、`--disable-scaffolds`），最后按顺序执行 `--set key=value` 与 `--unset path`；
-   - 在 `chat`（及无子命令默认启动）中支持 `--model`、`--provider`、`--sandbox`、`--disable-scaffolds` 覆盖标志与环境变量自动推断（`QIOQIO_PROVIDER`、`QIOQIO_MODEL`、`QIOQIO_SANDBOX`、`*_MODEL` 与首可用 Provider API Key）。
+   - 在 `chat`（及无子命令默认启动）中支持 `--model`、`--provider`、`--sandbox`、`--disable-scaffolds` 覆盖标志与环境变量自动推断（`QIOQIO_PROVIDER`、`QIOQIO_MODEL`、`QIOQIO_SANDBOX`、`*_MODEL` 与 `/login`/本机扫描到的首个可用 Provider 凭据）。
 
 ### 深度合并与删除语法
 
@@ -31,7 +31,7 @@
 
 ### `${VAR:-default}` 环境变量展开边界
 
-- **仅在组装外部执行器环境变量时生效**：`crates/cli/src/wiring.rs::expand_env_template` 仅对 `roles.<name>.env`（合并了 `acp_templates.<name>.env` 之后）的**完整字符串值**生效：
+- **仅在组装外部执行器环境变量时生效**：`crates/cli/src/wiring/profile.rs::expand_env_template` 仅对 `roles.<name>.env`（合并了 `acp_templates.<name>.env` 之后）的**完整字符串值**生效：
   - `"${VAR:-default}"`：若宿主环境存在 `VAR` 则取其值，否则取 `default`；
   - `"${VAR}"`：若宿主环境存在 `VAR` 则取其值，否则为空字符串 `""`。
 - **不支持**在其他 TOML 字段（如 `prompt`、`docker_image`、`static_system_prefix`）或字符串拼接中展开 `${...}`。
@@ -247,7 +247,11 @@
 | `DEEPSEEK_API_KEY` | `wiring.rs` / `genai` | `provider = "deepseek"` 鉴权密钥（支持 `DEEPSEEK_MODEL`） | 联网调用 |
 | `OPENROUTER_API_KEY` / `GROQ_API_KEY` | `wiring.rs` / `genai` | 对应 Provider 鉴权密钥（支持 `OPENROUTER_MODEL` / `GROQ_MODEL`） | 联网调用 |
 | `QIOQIO_PROVIDER` / `QIOQIO_MODEL` / `QIOQIO_SANDBOX` | `crates/cli/src/wiring.rs` | 在未传对应 CLI 标志且非离线/Mock 时覆盖默认 Provider、模型与沙箱类型 | `run` / `chat` / `agents` 装配时 |
-| `QIOQIO_CONFIG` / `QIOQIO_NO_CONFIG` | `crates/cli/src/wiring.rs` | 追加显式自动配置文件路径，或设为 `1`/`true`/`yes` 禁用自动发现 `~/.qioqio/config.toml` 等 | `run` / `chat` / `agents` 装配时 |
+| `QIOQIO_CONFIG` / `QIOQIO_NO_CONFIG` | `crates/cli/src/wiring/profile.rs` | 追加显式自动配置文件路径，或设为 `1`/`true`/`yes` 禁用自动发现 `$QIOQIO_HOME/config.toml` 等 | `run` / `chat` / `agents` 装配时 |
+| `QIOQIO_HOME` | `crates/profiles/src/loader.rs` | 覆盖用户全局配置目录（默认 `~/.qioqio`，存放 `config.toml` 与 `0600` `credentials.toml`） | 配置/凭据/引导向导读写时 |
+| `QIOQIO_LANG` | `crates/cli/src/i18n/mod.rs` | 强制界面语言（优先级 `QIOQIO_LANG > [ui].language > LC_ALL > LC_MESSAGES > LANG > en-US`） | 启动检测与 `/lang` 兜底 |
+| `QIOQIO_IDLE_NOTIFY_MS` | `crates/cli/src/interactive/clipboard_notify.rs` | 轮次完成后触发 Bell + OSC 9 提醒的最小耗时阈值（毫秒） | 回合结束通知判定 |
+| `OPENCODE_HOME` / `CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `GEMINI_CLI_HOME` / `AIDER_CONF` | `crates/cli/src/auth/scanner.rs` | 覆盖对应外部 Agent 的本机配置扫描路径（仅在宿主侧只读扫描） | `setup` / `/setup` / `/provider` / `/login rescan` |
 | `RUST_LOG` | `crates/cli/src/main.rs` | 当 `QIOQIO_LOG` 未设置时的日志级别兜底 | CLI 启动 `init_tracing()` |
 
 ---
@@ -329,4 +333,8 @@ max_wall_secs = 300
   - 在多轮 `chat` 中对内置 `SandboxIsolationPlugin` 强制以 `auto_merge_on_success = false`、`teardown_on_exit = false`、`teardown_on_drop = false` 包装；首轮 `before_agent` 创建 `SandboxHandle` 后，跨多轮对话及 `/tree rollback` 持续复用同一沙箱（含 `QIOQIO_SANDBOX_ID`、`QIOQIO_SANDBOX_KIND` 与 `work_dir`）；
   - 仅在会话退出执行 `controller.shutdown()` -> `teardown_session(true)` 时，对 `git_worktree`（当配置 `sandbox.worktree_auto_merge = true` 且最近验证通过）执行冲突检测与串行 `enqueue_rebase_merge` 后再销毁沙箱。
 - **5. `M10` 异步 `ChannelHitlApprover`（严禁 `StdinHitlApprover`）**：
-  - `chat` 始终通过 `wiring::assemble_plugins_and_tools` 注入 `Arc::new(ChannelHitlApprover)`（覆盖高危审批 `require_hitl_for_high_risk` 与 `ask_user` 工具），前端断开、`oneshot` 丢弃、`EOF` 或 `Ctrl+C` 时严格 Fail-Closed 拒绝执行。
+  - `chat` 始终通过 `wiring::assemble_plugins_and_tools_with_handles` 注入 `Arc::new(ChannelHitlApprover)`（覆盖高危审批 `require_hitl_for_high_risk` 与 `ask_user` 工具），前端断开、`oneshot` 丢弃、`EOF` 或 `Ctrl+C` 时严格 Fail-Closed 拒绝执行。
+- **6. 首次运行自动引导（`/setup`）、`UserAuxConfig` 与运行期热插拔（`/settings` / `/model` / `[2]` 白名单）**：
+  - 当交互式 TTY 下缺少 `$QIOQIO_HOME/config.toml` 且非离线/非 `--mock-script`/非 `--prompt`/非 `--resume`/非 `QIOQIO_NO_CONFIG=1` 时，`should_auto_trigger_setup_with` 自动拉起 5 步 `/setup` 向导并写入 `UserAuxConfig`（`[ui].language`、`[ui].default_ui`、`[ux].bell_on_idle`、`[ux].hud_enabled`、`[ux].recent_models`、`[auth].auto_scan_external_creds`）与 `$QIOQIO_HOME/credentials.toml`；
+  - `/settings`、`/plugins`、`/model`、`/effort` 与自然语言 Diff 支持三档 Scope（`Session` / `User` / `Project`），并为每项改动标注 `🟢 Live`（零前缀缓存损耗）或 `🟡 Reset Prefix`（触发 `PrefixStabilityGuard::reset()` epoch 递增并重建受影响运行时句柄）；
+  - 当 `ScopedNetProxy` 拦截并选择 `[2]` 时，除实时写入代理策略、更新内存 `profile.safety.allowed_domains` 并调用 `RuntimePolicyPlugin::sync_profile` 外，还会按当前 Scope 通过 `"$append"` 持久化到 `<workdir>/.qioqio/profile.toml`（Project 层）或 `$QIOQIO_HOME/config.toml`（User 层）。

@@ -1,0 +1,447 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::i18n::{TextKey, tr};
+use crate::interactive::palette::{PaletteAction, PaletteMode, PaletteState};
+use crate::interactive::settings::{
+    SettingScope, apply_changes_to_candidate, effort_label, persist_global_model_defaults,
+    step_effort, toggle_setting_change,
+};
+use crate::interactive::slash::{SlashCommand, parse_slash_command_localized};
+use crate::interactive::tui::TuiAction;
+use crate::interactive::tui_state::ChatAppState;
+
+/// Routes a submitted composer string (handling TUI-local slash overlays like `/setup`, `/quit`, bare `/settings`, `/model`).
+pub fn execute_composer_submission(state: &mut ChatAppState, text: String) -> TuiAction {
+    if text.trim().is_empty() {
+        return TuiAction::Redraw;
+    }
+    match parse_slash_command_localized(&text, state.locale) {
+        Ok(Some(SlashCommand::MouseToggle)) => TuiAction::ToggleMouse,
+        Ok(Some(SlashCommand::Setup)) => {
+            state.open_onboarding();
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Quit)) => TuiAction::Exit,
+        Ok(Some(SlashCommand::Settings(tail))) if tail.trim().is_empty() => {
+            state.open_settings_console();
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Plugins(args))) if args.is_empty() => {
+            state.open_plugins_console();
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Model(args))) if args.is_empty() => {
+            state.open_model_picker();
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Provider)) => {
+            state.open_provider_picker();
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Effort(None))) => {
+            state.open_effort_picker();
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Rewind {
+            target: None,
+            mode: None,
+        })) if !state.rewind_nodes.is_empty() => {
+            state.open_rewind_picker();
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Copy)) => {
+            if let Some(seq) = state.copy_last_code_or_reply_osc52() {
+                TuiAction::EmitTerminalSeq(seq)
+            } else {
+                TuiAction::Redraw
+            }
+        }
+        _ => TuiAction::SubmitInput(text),
+    }
+}
+
+pub fn handle_nl_diff_key(state: &mut ChatAppState, key: KeyEvent) -> TuiAction {
+    let Some(diff) = state.pending_nl_diff.take() else {
+        return TuiAction::None;
+    };
+    match key.code {
+        KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+            let _ = apply_changes_to_candidate(
+                &diff.changes,
+                &mut state.profile_snapshot,
+                &mut state.user_aux,
+                &mut state.locale,
+            );
+            state.refresh_open_palette();
+            TuiAction::ApplySettingsDiff(diff)
+        }
+        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+            state.push_system_notice(tr(state.locale, TextKey::NlDiffCancelled));
+            TuiAction::Redraw
+        }
+        _ => {
+            state.pending_nl_diff = Some(diff);
+            TuiAction::None
+        }
+    }
+}
+
+pub fn handle_palette_key(state: &mut ChatAppState, key: KeyEvent) -> TuiAction {
+    let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let is_alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    let Some(mut palette) = state.palette.take() else {
+        return TuiAction::None;
+    };
+
+    if is_ctrl && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P')) {
+        if palette.mode == PaletteMode::ModelPicker {
+            state.palette = Some(palette);
+            if let Some(m) = state.cycle_recent_model() {
+                return TuiAction::SubmitInput(format!("/model {m}"));
+            }
+            return TuiAction::Redraw;
+        }
+        state.palette = Some(palette);
+        return TuiAction::None;
+    }
+
+    if is_ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+        if palette.mode == PaletteMode::ModelPicker {
+            return commit_model_picker_selection(state, &palette, true);
+        }
+        state.palette = Some(palette);
+        return TuiAction::None;
+    }
+
+    match key.code {
+        KeyCode::Esc => {
+            if palette.slash_composer_linked {
+                state.take_input();
+            }
+            TuiAction::Redraw
+        }
+        KeyCode::Up => {
+            palette.move_up();
+            state.palette = Some(palette);
+            TuiAction::Redraw
+        }
+        KeyCode::Down => {
+            palette.move_down();
+            state.palette = Some(palette);
+            TuiAction::Redraw
+        }
+        KeyCode::Left | KeyCode::Right => {
+            if palette.mode == PaletteMode::ModelPicker {
+                let forward = key.code == KeyCode::Right;
+                let next = step_effort(state.active_reasoning_effort(), forward);
+                state.set_active_reasoning_effort(next);
+                state.palette = Some(palette);
+                TuiAction::Redraw
+            } else if matches!(palette.mode, PaletteMode::SettingsConsole | PaletteMode::PluginsConsole) {
+                let next_scope = palette.scope.step(key.code == KeyCode::Right);
+                palette.scope = next_scope;
+                state.active_scope = next_scope;
+                state.palette = Some(palette);
+                state.refresh_open_palette();
+                TuiAction::Redraw
+            } else {
+                state.palette = Some(palette);
+                TuiAction::None
+            }
+        }
+        KeyCode::Tab => {
+            if let Some(at_pos) = palette.at_composer_linked {
+                if let Some(item) = palette.selected_item().cloned()
+                    && let PaletteAction::Custom(tag) = &item.action
+                    && let Some(rel) = tag.strip_prefix("@file:")
+                {
+                    replace_at_token(state, at_pos, rel);
+                    return TuiAction::Redraw;
+                }
+                state.palette = Some(palette);
+                TuiAction::None
+            } else if palette.mode.supports_section_tabs() {
+                palette.cycle_section();
+                state.palette = Some(palette);
+                TuiAction::Redraw
+            } else if palette.slash_composer_linked {
+                if let Some(sel) = palette.selected_item()
+                    && let Some(alias) = &sel.slash_alias
+                {
+                    let next_text = if alias.contains('<') {
+                        format!("{alias} ")
+                    } else {
+                        alias.clone()
+                    };
+                    state.input = next_text.clone();
+                    state.cursor_byte = state.input.len();
+                    palette.set_query(next_text);
+                }
+                state.palette = Some(palette);
+                TuiAction::Redraw
+            } else {
+                state.palette = Some(palette);
+                TuiAction::None
+            }
+        }
+        KeyCode::Backspace => {
+            if let Some(at_pos) = palette.at_composer_linked {
+                state.backspace();
+                if state.cursor_byte <= at_pos
+                    || !state.input.get(at_pos..).is_some_and(|s| s.starts_with('@'))
+                {
+                    return TuiAction::Redraw;
+                }
+                let end = state.cursor_byte.min(state.input.len());
+                let q = state.input[at_pos + 1..end].to_owned();
+                palette.set_query(q);
+            } else if palette.slash_composer_linked {
+                state.backspace();
+                if !state.input.trim_start().starts_with('/') {
+                    // Deleting '/' closes the composer-linked palette
+                    return TuiAction::Redraw;
+                }
+                palette.set_query(state.input.clone());
+            } else {
+                palette.backspace();
+            }
+            state.palette = Some(palette);
+            TuiAction::Redraw
+        }
+        KeyCode::Enter => {
+            if let Some(at_pos) = palette.at_composer_linked {
+                if let Some(item) = palette.selected_item().cloned()
+                    && let PaletteAction::Custom(tag) = &item.action
+                    && let Some(rel) = tag.strip_prefix("@file:")
+                {
+                    replace_at_token(state, at_pos, rel);
+                    return TuiAction::Redraw;
+                }
+                return TuiAction::Redraw;
+            }
+            if palette.slash_composer_linked {
+                let raw = state.input.trim().to_owned();
+                if raw.contains(char::is_whitespace) {
+                    let text = state.take_input();
+                    return execute_composer_submission(state, text);
+                }
+                if let Some(item) = palette.selected_item().cloned() {
+                    state.take_input();
+                    return execute_palette_item(state, item, palette.mode);
+                }
+                let text = state.take_input();
+                return execute_composer_submission(state, text);
+            }
+            if palette.mode == PaletteMode::ModelPicker {
+                return commit_model_picker_selection(state, &palette, false);
+            }
+            if let Some(item) = palette.selected_item().cloned() {
+                let is_console_toggle = matches!(
+                    palette.mode,
+                    PaletteMode::SettingsConsole | PaletteMode::PluginsConsole
+                ) && matches!(item.action, PaletteAction::ToggleSetting { .. });
+                let mode = palette.mode;
+                if is_console_toggle {
+                    state.palette = Some(palette);
+                }
+                execute_palette_item(state, item, mode)
+            } else {
+                if matches!(
+                    palette.mode,
+                    PaletteMode::SettingsConsole | PaletteMode::PluginsConsole
+                ) {
+                    state.palette = Some(palette);
+                }
+                TuiAction::Redraw
+            }
+        }
+        KeyCode::Char(ch) if !is_ctrl && !is_alt => {
+            if let Some(at_pos) = palette.at_composer_linked {
+                state.insert_char(ch);
+                if ch.is_whitespace() {
+                    return TuiAction::Redraw;
+                }
+                let end = state.cursor_byte.min(state.input.len());
+                let q = state.input.get(at_pos + 1..end).unwrap_or("").to_owned();
+                palette.set_query(q);
+            } else if palette.slash_composer_linked {
+                state.insert_char(ch);
+                palette.set_query(state.input.clone());
+            } else {
+                palette.push_char(ch);
+            }
+            state.palette = Some(palette);
+            TuiAction::Redraw
+        }
+        _ => {
+            state.palette = Some(palette);
+            TuiAction::None
+        }
+    }
+}
+
+fn commit_model_picker_selection(
+    state: &mut ChatAppState,
+    palette: &PaletteState,
+    persist_global: bool,
+) -> TuiAction {
+    let custom = palette.query.trim();
+    let model = if let Some(item) = palette.selected_item() {
+        if let PaletteAction::SelectModel { model } = &item.action {
+            model.clone()
+        } else {
+            item.id.clone()
+        }
+    } else if !custom.is_empty() {
+        custom.to_owned()
+    } else {
+        state.push_error_notice(tr(state.locale, TextKey::ModelEmptyRejected));
+        return TuiAction::Redraw;
+    };
+
+    state.record_session_model(&model);
+    let eff = state.active_reasoning_effort();
+    if persist_global {
+        if !cfg!(test) || state.qioqio_home_explicit {
+            let _ = persist_global_model_defaults(
+                &state.qioqio_home,
+                &model,
+                eff,
+                &state.user_aux.recent_models,
+            );
+        }
+        state.push_system_notice(format!(
+            "{} {model} ({})",
+            tr(state.locale, TextKey::ModelSavedGlobalPrefix),
+            effort_label(eff)
+        ));
+        return TuiAction::SubmitInput(format!("/model --save {model} --effort {}", effort_label(eff)));
+    }
+
+    state.push_system_notice(format!(
+        "{} {model} ({})",
+        tr(state.locale, TextKey::ModelUpdatedSessionPrefix),
+        effort_label(eff)
+    ));
+    TuiAction::SubmitInput(format!("/model {model} --effort {}", effort_label(eff)))
+}
+
+fn execute_palette_item(
+    state: &mut ChatAppState,
+    item: crate::interactive::palette::PaletteItem,
+    current_mode: PaletteMode,
+) -> TuiAction {
+    match item.action {
+        PaletteAction::OpenMode(mode) => {
+            match mode {
+                PaletteMode::SettingsConsole => state.open_settings_console(),
+                PaletteMode::PluginsConsole => state.open_plugins_console(),
+                PaletteMode::ModelPicker => state.open_model_picker(),
+                PaletteMode::ProviderPicker => state.open_provider_picker(),
+                PaletteMode::EffortPicker => state.open_effort_picker(),
+                PaletteMode::CommandPalette => state.open_command_palette(),
+                PaletteMode::RewindTimeline => state.open_rewind_picker(),
+                other => state.palette = Some(PaletteState::for_mode(other)),
+            }
+            TuiAction::Redraw
+        }
+        PaletteAction::SubmitCommand(cmd) => {
+            if cmd.ends_with(' ') {
+                state.input = cmd;
+                state.cursor_byte = state.input.len();
+                TuiAction::Redraw
+            } else {
+                execute_composer_submission(state, cmd)
+            }
+        }
+        PaletteAction::ToggleSetting { key } => {
+            if let Ok(ch) = toggle_setting_change(
+                &key,
+                &state.profile_snapshot,
+                &state.user_aux,
+                state.active_scope,
+                state.locale,
+            ) {
+                let new_val = ch.new_value.clone();
+                let _ = apply_changes_to_candidate(
+                    &[ch],
+                    &mut state.profile_snapshot,
+                    &mut state.user_aux,
+                    &mut state.locale,
+                );
+                if matches!(current_mode, PaletteMode::SettingsConsole | PaletteMode::PluginsConsole) {
+                    // Refresh in-place so the user sees the updated toggle badge immediately
+                    // while preserving filter query, section tab, and selection.
+                    state.refresh_open_palette();
+                }
+                return TuiAction::SubmitInput(format_settings_set_command(
+                    state,
+                    current_mode,
+                    &key,
+                    &new_val,
+                ));
+            }
+            TuiAction::Redraw
+        }
+        PaletteAction::SelectModel { model } => {
+            state.record_session_model(&model);
+            let eff = state.active_reasoning_effort();
+            TuiAction::SubmitInput(format!("/model {model} --effort {}", effort_label(eff)))
+        }
+        PaletteAction::SelectProvider { provider } => {
+            state.profile_snapshot.model.provider = provider.clone();
+            TuiAction::SubmitInput(format!("/provider {provider}"))
+        }
+        PaletteAction::SelectEffort { effort } => {
+            state.set_active_reasoning_effort(effort);
+            TuiAction::SubmitInput(format!("/effort {}", effort_label(effort)))
+        }
+        PaletteAction::SwitchRoleExecutor { role, executor } => {
+            TuiAction::SubmitInput(format_settings_set_command(
+                state,
+                current_mode,
+                &format!("{role}_executor"),
+                &executor,
+            ))
+        }
+        PaletteAction::Custom(cmd) => {
+            if let Some(eid) = cmd.strip_prefix("rewind_target:") {
+                state.open_rewind_mode_picker(eid);
+                TuiAction::Redraw
+            } else {
+                TuiAction::SubmitInput(cmd)
+            }
+        }
+    }
+}
+
+fn replace_at_token(state: &mut ChatAppState, at_pos: usize, rel_path: &str) {
+    let cur = state.cursor_byte.min(state.input.len());
+    if at_pos <= cur && state.input.is_char_boundary(at_pos) {
+        let rep = format!("@{rel_path} ");
+        state.input.replace_range(at_pos..cur, &rep);
+        state.cursor_byte = at_pos + rep.len();
+    }
+}
+
+fn format_settings_set_command(
+    state: &ChatAppState,
+    current_mode: PaletteMode,
+    key: &str,
+    value: &str,
+) -> String {
+    let include_scope = matches!(
+        current_mode,
+        PaletteMode::SettingsConsole | PaletteMode::PluginsConsole
+    ) || state.active_scope != SettingScope::Session
+        || state.active_scope != state.synced_scope;
+    if include_scope {
+        format!(
+            "/settings set --scope {} {key} {value}",
+            state.active_scope.code()
+        )
+    } else {
+        format!("/settings set {key} {value}")
+    }
+}

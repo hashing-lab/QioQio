@@ -1,95 +1,41 @@
 use std::collections::VecDeque;
 use std::io::{self, Stdout};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::cursor;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEventKind,
 };
-use crossterm::terminal::{
-    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
-    disable_raw_mode, enable_raw_mode,
-};
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use futures::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
+use crate::i18n::{Locale, TextKey, tr};
+use crate::interactive::clipboard_notify::format_osc9_and_bell;
 use crate::interactive::controller::{
     ControllerEvent, InteractiveSessionController, RunUiState,
 };
+use crate::interactive::distill::{self, PendingDistillSkill};
 use crate::interactive::hitl::HitlUiRequest;
-use crate::interactive::slash::{SlashCommand, parse_slash_command};
-use crate::interactive::tui_render;
-use crate::interactive::tui_state::{ChatAppState, PendingHitlModal};
-
-static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
-static PANIC_HOOK_ONCE: Once = Once::new();
-
-/// Restores terminal modes best-effort without panicking (safe for `Drop` and panic hooks).
-pub fn restore_terminal_best_effort() {
-    let mut out = io::stdout();
-    let _ = crossterm::execute!(
-        out,
-        EndSynchronizedUpdate,
-        DisableMouseCapture,
-        DisableBracketedPaste,
-        LeaveAlternateScreen,
-        cursor::Show
-    );
-    let _ = disable_raw_mode();
-}
-
-fn install_panic_hook() {
-    PANIC_HOOK_ONCE.call_once(|| {
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            if TUI_ACTIVE.swap(false, Ordering::SeqCst) {
-                restore_terminal_best_effort();
-            }
-            prev(info);
-        }));
-    });
-}
-
-/// RAII terminal mode guard restoring raw mode, alternate screen, mouse, paste, and cursor on drop.
-pub struct TerminalGuard {
-    active: bool,
-}
-
-impl TerminalGuard {
-    pub fn enter() -> Result<Self> {
-        install_panic_hook();
-        enable_raw_mode()?;
-        let mut out = io::stdout();
-        if let Err(err) = crossterm::execute!(
-            out,
-            EnterAlternateScreen,
-            EnableBracketedPaste,
-            EnableMouseCapture
-        ) {
-            let _ = disable_raw_mode();
-            return Err(err.into());
-        }
-        TUI_ACTIVE.store(true, Ordering::SeqCst);
-        Ok(Self { active: true })
-    }
-}
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            TUI_ACTIVE.store(false, Ordering::SeqCst);
-            restore_terminal_best_effort();
-        }
-    }
-}
+use crate::interactive::interception::{self, InterceptionBanner, InterceptionChoice};
+use crate::interactive::onboarding::TuiSetupEvent;
+use crate::interactive::settings::{
+    PendingSettingsDiff, effort_label, persist_global_model_defaults,
+};
+use crate::interactive::slash::{
+    SlashCommand, SlashOutcome, execute_slash_command, parse_slash_command_localized,
+};
+pub use crate::interactive::tui_modal::{
+    TerminalGuard, attach_hitl_request, emit_terminal_sequence, restore_terminal_best_effort,
+};
+use crate::interactive::tui_modal::handle_modal_key_event;
+use crate::interactive::tui_state::ChatAppState;
+use crate::interactive::{tui_palette, tui_render};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TuiAction {
@@ -98,24 +44,65 @@ pub enum TuiAction {
     CancelTurn,
     Exit,
     ToggleMouse,
+    EmitTerminalSeq(String),
     SubmitInput(String),
+    ApplySettingsDiff(PendingSettingsDiff),
+    ConfirmDistill(PendingDistillSkill),
+    ResolveInterception {
+        banner: InterceptionBanner,
+        choice: InterceptionChoice,
+    },
+    ApplySetup {
+        locale: Locale,
+        secrets: Vec<String>,
+        chosen_provider: Option<String>,
+        chosen_model: Option<String>,
+        chosen_scenario: Option<String>,
+    },
 }
 
 /// Runs the 30 FPS coalesced `ratatui` TUI event loop over `InteractiveSessionController`.
 pub async fn run_tui(
     controller: InteractiveSessionController,
+    event_rx: mpsc::UnboundedReceiver<ControllerEvent>,
+    hitl_rx: mpsc::Receiver<HitlUiRequest>,
+    log_ring: Arc<Mutex<VecDeque<String>>>,
+    initial_prompt: Option<String>,
+) -> Result<()> {
+    run_tui_with_setup(controller, event_rx, hitl_rx, log_ring, initial_prompt, false).await
+}
+
+fn dispatch_controller_event(state: &mut ChatAppState, ev: ControllerEvent) {
+    match &ev {
+        ControllerEvent::NotifyIdle(seq) | ControllerEvent::Osc52Sequence(seq) => {
+            emit_terminal_sequence(seq);
+        }
+        _ => {}
+    }
+    state.apply_controller_event(ev);
+}
+
+pub async fn run_tui_with_setup(
+    controller: InteractiveSessionController,
     mut event_rx: mpsc::UnboundedReceiver<ControllerEvent>,
     mut hitl_rx: mpsc::Receiver<HitlUiRequest>,
     _log_ring: Arc<Mutex<VecDeque<String>>>,
     _initial_prompt: Option<String>,
+    auto_setup: bool,
 ) -> Result<()> {
     let guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.clear()?;
 
     let mut state = ChatAppState::new(controller.metrics_snapshot());
+    state.set_locale(controller.locale());
+    state.set_qioqio_home(controller.qioqio_home().to_path_buf());
+    state.set_workdir(controller.workdir().to_path_buf());
     while let Ok(ev) = event_rx.try_recv() {
-        state.apply_controller_event(ev);
+        dispatch_controller_event(&mut state, ev);
+    }
+    if auto_setup {
+        state.open_onboarding();
     }
 
     let mut events = EventStream::new();
@@ -132,10 +119,10 @@ pub async fn run_tui(
             maybe_ev = event_rx.recv() => {
                 match maybe_ev {
                     Some(ev) => {
-                        state.apply_controller_event(ev);
+                        dispatch_controller_event(&mut state, ev);
                         for _ in 0..256 {
                             match event_rx.try_recv() {
-                                Ok(next) => state.apply_controller_event(next),
+                                Ok(next) => dispatch_controller_event(&mut state, next),
                                 Err(_) => break,
                             }
                         }
@@ -150,6 +137,12 @@ pub async fn run_tui(
             maybe_hitl = hitl_rx.recv(), if state.pending_hitl.is_none() => {
                 if let Some(req) = maybe_hitl {
                     attach_hitl_request(&mut state, req);
+                    if state.user_aux.bell_on_idle.unwrap_or(true) {
+                        emit_terminal_sequence(&format_osc9_and_bell(
+                            "qioqio-harness",
+                            tr(state.locale, TextKey::NotifyHitlNeeded),
+                        ));
+                    }
                     dirty = true;
                 }
             }
@@ -179,7 +172,7 @@ pub async fn run_tui(
                         if let Some(modal) = state.pending_hitl.as_mut() {
                             modal.insert_str(&text);
                         } else {
-                            state.insert_str(&text);
+                            state.handle_bracketed_paste(&text);
                         }
                         dirty = true;
                     }
@@ -187,6 +180,10 @@ pub async fn run_tui(
                         match handle_key_event(&mut state, key) {
                             TuiAction::None => {}
                             TuiAction::Redraw => dirty = true,
+                            TuiAction::EmitTerminalSeq(seq) => {
+                                emit_terminal_sequence(&seq);
+                                dirty = true;
+                            }
                             TuiAction::ToggleMouse => {
                                 toggle_mouse_capture(&mut terminal, &mut state)?;
                                 dirty = true;
@@ -199,12 +196,125 @@ pub async fn run_tui(
                                 dirty = true;
                             }
                             TuiAction::SubmitInput(text) => {
-                                if let Ok(Some(SlashCommand::Quit)) = parse_slash_command(&text) {
-                                    break;
+                                match parse_slash_command_localized(&text, state.locale) {
+                                    Ok(Some(SlashCommand::Quit)) => break,
+                                    Ok(Some(cmd)) => {
+                                        if state.active_scope != state.synced_scope
+                                            && should_sync_tui_scope_before(&cmd)
+                                        {
+                                            let _ = execute_slash_command(
+                                                SlashCommand::Settings(format!(
+                                                    "scope {}",
+                                                    state.active_scope.code()
+                                                )),
+                                                &controller,
+                                            )
+                                            .await;
+                                        }
+                                        match execute_slash_command(cmd, &controller).await {
+                                            Ok(SlashOutcome::Output(out)) => {
+                                                state.push_system_notice(out);
+                                            }
+                                            Ok(SlashOutcome::Osc52Copy { seq, notice }) => {
+                                                emit_terminal_sequence(&seq);
+                                                state.transient_notice = Some(notice.clone());
+                                                state.push_system_notice(notice);
+                                            }
+                                            Ok(SlashOutcome::ConfirmNlDiff(diff)) => {
+                                                state.preview_nl_settings_diff(diff);
+                                            }
+                                            Ok(SlashOutcome::ConfirmDistill(pending)) => {
+                                                state.preview_distill_skill(pending);
+                                            }
+                                            Ok(SlashOutcome::ClearView) => {
+                                                state.replace_history(Vec::new());
+                                                state.push_system_notice(tr(state.locale, TextKey::ViewCleared));
+                                            }
+                                            Ok(SlashOutcome::ToggleMouse) => {
+                                                toggle_mouse_capture(&mut terminal, &mut state)?;
+                                            }
+                                            Ok(SlashOutcome::OpenSetup) => {
+                                                state.open_onboarding();
+                                            }
+                                            Ok(SlashOutcome::OpenRewind { nodes, preselected_target }) => {
+                                                state.rewind_nodes = nodes;
+                                                if let Some(tgt) = preselected_target {
+                                                    state.open_rewind_mode_picker(&tgt);
+                                                } else {
+                                                    state.open_rewind_picker();
+                                                }
+                                            }
+                                            Ok(SlashOutcome::OpenSessionPicker(sessions)) => {
+                                                state.open_session_picker(sessions);
+                                            }
+                                            Ok(SlashOutcome::HistorySynced { notice, entries, metrics }) => {
+                                                state.replace_history(entries);
+                                                state.metrics = metrics;
+                                                state.push_system_notice(notice);
+                                            }
+                                            Ok(SlashOutcome::Exit) => break,
+                                            Err(err) => state.push_error_notice(err.to_string()),
+                                        }
+                                    }
+                                    Ok(None) | Err(_) => {
+                                        if let Err(err) = controller.submit_input(text).await {
+                                            state.push_error_notice(format!("submit failed: {err}"));
+                                        }
+                                    }
                                 }
-                                if let Err(err) = controller.submit_input(text).await {
-                                    state.push_error_notice(format!("submit failed: {err}"));
+                                dirty = true;
+                            }
+                            TuiAction::ApplySettingsDiff(diff) => {
+                                match execute_slash_command(
+                                    SlashCommand::ApplySettingsDiff(diff),
+                                    &controller,
+                                )
+                                .await
+                                {
+                                    Ok(SlashOutcome::Output(out)) => state.push_system_notice(out),
+                                    Err(err) => state.push_error_notice(err.to_string()),
+                                    _ => {}
                                 }
+                                dirty = true;
+                            }
+                            TuiAction::ConfirmDistill(pending) => {
+                                match execute_slash_command(
+                                    SlashCommand::ConfirmDistill(pending),
+                                    &controller,
+                                )
+                                .await
+                                {
+                                    Ok(SlashOutcome::Output(out)) => state.push_system_notice(out),
+                                    Err(err) => state.push_error_notice(err.to_string()),
+                                    _ => {}
+                                }
+                                dirty = true;
+                            }
+                            TuiAction::ResolveInterception { banner, choice } => {
+                                match controller.resolve_interception(banner, choice).await {
+                                    Ok(msg) => state.push_system_notice(msg),
+                                    Err(err) => state.push_error_notice(err.to_string()),
+                                }
+                                dirty = true;
+                            }
+                            TuiAction::ApplySetup {
+                                locale,
+                                secrets,
+                                chosen_provider,
+                                chosen_model,
+                                chosen_scenario,
+                            } => {
+                                let _ = execute_slash_command(
+                                    SlashCommand::ApplySetup {
+                                        locale,
+                                        secrets,
+                                        chosen_provider,
+                                        chosen_model,
+                                        chosen_scenario,
+                                    },
+                                    &controller,
+                                )
+                                .await;
                                 dirty = true;
                             }
                             TuiAction::Exit => break,
@@ -233,13 +343,15 @@ pub async fn run_tui(
     Ok(())
 }
 
-pub fn attach_hitl_request(state: &mut ChatAppState, req: HitlUiRequest) {
-    let modal = match req {
-        HitlUiRequest::Approve { request, reply } => PendingHitlModal::approve(request, reply),
-        HitlUiRequest::AskUser { request, reply } => PendingHitlModal::ask_user(request, reply),
-    };
-    state.pending_hitl = Some(modal);
-    state.run_state = RunUiState::AwaitingApproval;
+fn should_sync_tui_scope_before(cmd: &SlashCommand) -> bool {
+    match cmd {
+        SlashCommand::Settings(tail) => {
+            let low = tail.trim().to_ascii_lowercase();
+            !low.is_empty() && !low.starts_with("scope") && !low.starts_with("set --scope")
+        }
+        SlashCommand::Plugins(args) => !args.is_empty(),
+        _ => false,
+    }
 }
 
 fn toggle_mouse_capture(
@@ -249,10 +361,10 @@ fn toggle_mouse_capture(
     state.mouse_captured = !state.mouse_captured;
     if state.mouse_captured {
         crossterm::execute!(terminal.backend_mut(), EnableMouseCapture)?;
-        state.push_system_notice("Mouse capture enabled (scroll wheel active).");
+        state.push_system_notice(tr(state.locale, TextKey::MouseEnabled));
     } else {
         crossterm::execute!(terminal.backend_mut(), DisableMouseCapture)?;
-        state.push_system_notice("Mouse capture disabled (native terminal text selection active).");
+        state.push_system_notice(tr(state.locale, TextKey::MouseDisabled));
     }
     Ok(())
 }
@@ -274,6 +386,49 @@ pub fn handle_key_event(state: &mut ChatAppState, key: KeyEvent) -> TuiAction {
     if state.pending_hitl.is_some() {
         return handle_modal_key_event(state, key);
     }
+    if let Some(mut onboarding) = state.onboarding.take() {
+        match onboarding.handle_tui_key(key) {
+            Ok(TuiSetupEvent::Continue) => {
+                state.locale = onboarding.locale;
+                state.onboarding = Some(onboarding);
+                return TuiAction::Redraw;
+            }
+            Ok(TuiSetupEvent::Dismissed) => {
+                state.push_system_notice(tr(state.locale, TextKey::SetupCancelled));
+                return TuiAction::Redraw;
+            }
+            Ok(TuiSetupEvent::Completed(res)) => {
+                state.locale = res.locale;
+                for l in res.summary_lines {
+                    state.push_system_notice(l);
+                }
+                return TuiAction::ApplySetup {
+                    locale: res.locale,
+                    secrets: res.added_secrets,
+                    chosen_provider: res.chosen_provider,
+                    chosen_model: res.chosen_model,
+                    chosen_scenario: res.chosen_scenario,
+                };
+            }
+            Err(err) => {
+                state.push_error_notice(err.to_string());
+                return TuiAction::Redraw;
+            }
+        }
+    }
+
+    if state.pending_nl_diff.is_some() {
+        return tui_palette::handle_nl_diff_key(state, key);
+    }
+    if state.pending_distill.is_some() {
+        return distill::handle_distill_key(state, key);
+    }
+    if state.palette.is_some() {
+        return tui_palette::handle_palette_key(state, key);
+    }
+    if let Some(action) = interception::handle_interception_key_event(state, key) {
+        return action;
+    }
 
     let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let is_alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -282,7 +437,7 @@ pub fn handle_key_event(state: &mut ChatAppState, key: KeyEvent) -> TuiAction {
     if is_ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
         if state.run_state != RunUiState::Idle {
             state.last_ctrl_c = None;
-            state.transient_notice = Some("Cancelling turn...".to_owned());
+            state.transient_notice = Some(tr(state.locale, TextKey::CancellingTurn).to_owned());
             return TuiAction::CancelTurn;
         }
         let now = Instant::now();
@@ -292,7 +447,7 @@ pub fn handle_key_event(state: &mut ChatAppState, key: KeyEvent) -> TuiAction {
             return TuiAction::Exit;
         }
         state.last_ctrl_c = Some(now);
-        state.push_system_notice("Press Ctrl+C again within 1.5s or type /quit to exit.");
+        state.push_system_notice(tr(state.locale, TextKey::PressCtrlCAgain));
         return TuiAction::Redraw;
     }
 
@@ -305,6 +460,53 @@ pub fn handle_key_event(state: &mut ChatAppState, key: KeyEvent) -> TuiAction {
 
     match key.code {
         KeyCode::F(2) => TuiAction::ToggleMouse,
+        KeyCode::Char('h') | KeyCode::Char('H') if is_alt => {
+            state.set_hud_enabled(!state.hud.enabled);
+            TuiAction::Redraw
+        }
+        KeyCode::Char('y') | KeyCode::Char('Y') if is_ctrl => {
+            if let Some(seq) = state.copy_last_code_or_reply_osc52() {
+                TuiAction::EmitTerminalSeq(seq)
+            } else {
+                TuiAction::Redraw
+            }
+        }
+        KeyCode::Char('k') | KeyCode::Char('K') if is_ctrl => {
+            state.open_command_palette();
+            TuiAction::Redraw
+        }
+        KeyCode::Char('p') | KeyCode::Char('P') if is_ctrl => {
+            if let Some(next_model) = state.cycle_recent_model() {
+                state.push_system_notice(format!(
+                    "{} {next_model}",
+                    tr(state.locale, TextKey::ModelUpdatedSessionPrefix)
+                ));
+                TuiAction::SubmitInput(format!("/model {next_model}"))
+            } else {
+                TuiAction::Redraw
+            }
+        }
+        KeyCode::Char('s') | KeyCode::Char('S') if is_ctrl => {
+            let model = state.metrics.model.trim().to_owned();
+            if model.is_empty() {
+                return TuiAction::Redraw;
+            }
+            let eff = state.active_reasoning_effort();
+            if !cfg!(test) || state.qioqio_home_explicit {
+                let _ = persist_global_model_defaults(
+                    &state.qioqio_home,
+                    &model,
+                    eff,
+                    &state.user_aux.recent_models,
+                );
+            }
+            state.push_system_notice(format!(
+                "{} {model} ({})",
+                tr(state.locale, TextKey::ModelSavedGlobalPrefix),
+                effort_label(eff)
+            ));
+            TuiAction::SubmitInput(format!("/model --save {model} --effort {}", effort_label(eff)))
+        }
         KeyCode::Char('o') | KeyCode::Char('O') if is_ctrl => {
             if state.toggle_last_collapsible() {
                 TuiAction::Redraw
@@ -321,15 +523,22 @@ pub fn handle_key_event(state: &mut ChatAppState, key: KeyEvent) -> TuiAction {
             TuiAction::Redraw
         }
         KeyCode::Enter => {
-            let text = state.take_input();
-            if text.trim().is_empty() {
-                return TuiAction::Redraw;
+            let text = state.take_expanded_input();
+            tui_palette::execute_composer_submission(state, text)
+        }
+        KeyCode::Char('/') if state.input.is_empty() && !is_ctrl && !is_alt => {
+            state.insert_char('/');
+            state.open_slash_command_palette();
+            TuiAction::Redraw
+        }
+        KeyCode::Char('@') if !is_ctrl && !is_alt => {
+            let cur = state.cursor_byte.min(state.input.len());
+            let at_boundary = cur == 0 || state.input[..cur].ends_with(char::is_whitespace);
+            state.insert_char('@');
+            if at_boundary {
+                state.open_file_picker(Some(cur));
             }
-            match parse_slash_command(&text) {
-                Ok(Some(SlashCommand::MouseToggle)) => TuiAction::ToggleMouse,
-                Ok(Some(SlashCommand::Quit)) => TuiAction::Exit,
-                _ => TuiAction::SubmitInput(text),
-            }
+            TuiAction::Redraw
         }
         KeyCode::Tab => {
             if state.autocomplete_slash() {
@@ -399,91 +608,5 @@ pub fn handle_key_event(state: &mut ChatAppState, key: KeyEvent) -> TuiAction {
             TuiAction::Redraw
         }
         _ => TuiAction::None,
-    }
-}
-
-fn handle_modal_key_event(state: &mut ChatAppState, key: KeyEvent) -> TuiAction {
-    let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    if is_ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
-        if let Some(mut modal) = state.pending_hitl.take() {
-            modal.cancel_fail_closed();
-        }
-        return TuiAction::CancelTurn;
-    }
-
-    let Some(mut modal) = state.pending_hitl.take() else {
-        return TuiAction::None;
-    };
-
-    match &mut modal {
-        PendingHitlModal::Approve { .. } => match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                modal.send_approval(true, None);
-                state.run_state = RunUiState::Running;
-                TuiAction::Redraw
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                modal.send_approval(false, Some("rejected by user".to_owned()));
-                state.run_state = RunUiState::Running;
-                TuiAction::Redraw
-            }
-            _ => {
-                state.pending_hitl = Some(modal);
-                TuiAction::None
-            }
-        },
-        PendingHitlModal::AskUser { .. } => match key.code {
-            KeyCode::Esc => {
-                modal.cancel_fail_closed();
-                state.run_state = RunUiState::Running;
-                TuiAction::Redraw
-            }
-            KeyCode::Enter => match modal.submit_ask_user() {
-                Ok(()) => {
-                    state.transient_notice = None;
-                    state.run_state = RunUiState::Running;
-                    TuiAction::Redraw
-                }
-                Err(msg) => {
-                    state.transient_notice = Some(msg);
-                    state.pending_hitl = Some(modal);
-                    TuiAction::Redraw
-                }
-            },
-            KeyCode::Up => {
-                modal.select_prev_option();
-                state.pending_hitl = Some(modal);
-                TuiAction::Redraw
-            }
-            KeyCode::Down => {
-                modal.select_next_option();
-                state.pending_hitl = Some(modal);
-                TuiAction::Redraw
-            }
-            KeyCode::Left => {
-                modal.move_left();
-                state.pending_hitl = Some(modal);
-                TuiAction::Redraw
-            }
-            KeyCode::Right => {
-                modal.move_right();
-                state.pending_hitl = Some(modal);
-                TuiAction::Redraw
-            }
-            KeyCode::Backspace => {
-                modal.backspace();
-                state.pending_hitl = Some(modal);
-                TuiAction::Redraw
-            }
-            KeyCode::Char(ch) if !is_ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                modal.insert_char(ch);
-                state.pending_hitl = Some(modal);
-                TuiAction::Redraw
-            }
-            _ => {
-                state.pending_hitl = Some(modal);
-                TuiAction::None
-            }
-        },
     }
 }

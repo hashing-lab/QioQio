@@ -18,6 +18,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Run the 5-step onboarding & credential setup wizard
+    Setup(SetupArgs),
     /// Execute a task using a 4-layer profile and native/ACP/CLI executors
     Run(Box<RunArgs>),
     /// Start an interactive multi-turn chat session (TUI or plain REPL)
@@ -151,6 +153,21 @@ pub enum ChatUiMode {
     Auto,
     Tui,
     Plain,
+}
+
+#[derive(Debug, Args)]
+pub struct SetupArgs {
+    /// Interactive UI mode (auto resolves to tui when stdin and stdout are TTYs, else plain)
+    #[arg(long, value_enum, default_value_t = ChatUiMode::Auto)]
+    pub ui: ChatUiMode,
+
+    /// Workspace directory
+    #[arg(long, default_value = ".")]
+    pub workdir: PathBuf,
+
+    /// Explicit profiles directory override
+    #[arg(long)]
+    pub profiles_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

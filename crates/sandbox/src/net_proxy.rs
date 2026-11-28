@@ -3,16 +3,25 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use ipnet::IpNet;
 use qioqio_core::{CoreError, CoreResult};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{RwLock, broadcast, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const BLOCKED_EVENT_CHANNEL_CAPACITY: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockedNetEvent {
+    pub target: String,
+    pub reason: String,
+    pub timestamp: DateTime<Utc>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScopedNetworkPolicy {
@@ -24,8 +33,19 @@ pub struct ScopedNetworkPolicy {
 pub struct ScopedNetProxy {
     port: u16,
     token: String,
+    policy: Arc<RwLock<ScopedNetworkPolicy>>,
+    once_domains: Arc<RwLock<Vec<String>>>,
+    blocked_tx: broadcast::Sender<BlockedNetEvent>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: JoinHandle<()>,
+}
+
+struct ProxySharedState {
+    policy: Arc<RwLock<ScopedNetworkPolicy>>,
+    once_domains: Arc<RwLock<Vec<String>>>,
+    blocked_tx: broadcast::Sender<BlockedNetEvent>,
+    expected_basic: String,
+    expected_bearer: String,
 }
 
 impl ScopedNetProxy {
@@ -37,7 +57,16 @@ impl ScopedNetProxy {
         let expected_basic = format!("Basic {}", base64_encode(format!("qioqio:{token}").as_bytes()));
         let expected_bearer = format!("Bearer {token}");
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let shared = Arc::new((policy, expected_basic, expected_bearer));
+        let policy_lock = Arc::new(RwLock::new(policy));
+        let once_domains = Arc::new(RwLock::new(Vec::new()));
+        let (blocked_tx, _) = broadcast::channel(BLOCKED_EVENT_CHANNEL_CAPACITY);
+        let shared = Arc::new(ProxySharedState {
+            policy: Arc::clone(&policy_lock),
+            once_domains: Arc::clone(&once_domains),
+            blocked_tx: blocked_tx.clone(),
+            expected_basic,
+            expected_bearer,
+        });
         let accept_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -45,16 +74,51 @@ impl ScopedNetProxy {
                     changed = shutdown_rx.changed() => if changed.is_err() || *shutdown_rx.borrow() { break; },
                     accepted = listener.accept() => if let Ok((stream, _)) = accepted {
                         let cfg = Arc::clone(&shared);
-                        tokio::spawn(async move { let _ = handle_client(stream, &cfg.0, &cfg.1, &cfg.2).await; });
+                        tokio::spawn(async move { let _ = handle_client(stream, &cfg).await; });
                     }
                 }
             }
         });
-        Ok(Self { port, token, shutdown_tx, accept_task })
+        Ok(Self {
+            port,
+            token,
+            policy: policy_lock,
+            once_domains,
+            blocked_tx,
+            shutdown_tx,
+            accept_task,
+        })
     }
     pub fn port(&self) -> u16 { self.port }
     pub fn token(&self) -> &str { &self.token }
     pub fn proxy_url(&self) -> String { format!("http://qioqio:{}@127.0.0.1:{}", self.token, self.port) }
+
+    pub async fn add_allowed_domain(&self, domain: &str) {
+        let Some(norm) = normalize_domain_entry(domain) else {
+            return;
+        };
+        let mut guard = self.policy.write().await;
+        if !guard
+            .allowed_domains
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&norm))
+        {
+            guard.allowed_domains.push(norm);
+        }
+    }
+
+    pub async fn add_allowed_domain_once(&self, domain: &str) {
+        let Some(norm) = normalize_domain_entry(domain) else {
+            return;
+        };
+        let mut guard = self.once_domains.write().await;
+        guard.push(norm);
+    }
+
+    pub fn subscribe_blocked(&self) -> broadcast::Receiver<BlockedNetEvent> {
+        self.blocked_tx.subscribe()
+    }
+
     pub fn env_vars(&self) -> BTreeMap<String, String> {
         let url = self.proxy_url();
         let mut map = BTreeMap::from([("NO_PROXY".to_owned(), String::new()), ("no_proxy".to_owned(), String::new())]);
@@ -104,7 +168,57 @@ pub fn cidr_allowed(ip: IpAddr, allowed: &[IpNet]) -> bool {
     allowed.iter().any(|net| net.contains(&ip) || mapped.is_some_and(|v4| net.contains(&v4)))
 }
 
-async fn resolve_and_validate_target(host: &str, port: u16, policy: &ScopedNetworkPolicy) -> Result<SocketAddr, String> {
+fn normalize_domain_entry(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let host_part = if let Some(rest) = trimmed.strip_prefix('[') {
+        let (inner, after) = rest.split_once(']')?;
+        if let Some(port_part) = after.strip_prefix(':') {
+            port_part.parse::<u16>().ok()?;
+        } else if !after.is_empty() {
+            return None;
+        }
+        inner
+    } else if let Some((h, p)) = trimmed.rsplit_once(':')
+        && !h.contains(':')
+        && p.parse::<u16>().is_ok()
+    {
+        h
+    } else {
+        trimmed
+    };
+    let norm = host_part
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if norm.is_empty() || is_cloud_metadata_host(&norm) {
+        return None;
+    }
+    Some(norm)
+}
+
+async fn consume_once_domain(clean: &str, once_domains: &RwLock<Vec<String>>) -> bool {
+    let mut guard = once_domains.write().await;
+    if let Some(idx) = guard
+        .iter()
+        .position(|pat| domain_allowed(clean, std::slice::from_ref(pat)))
+    {
+        guard.remove(idx);
+        true
+    } else {
+        false
+    }
+}
+
+async fn resolve_and_validate_target(
+    host: &str,
+    port: u16,
+    policy: &RwLock<ScopedNetworkPolicy>,
+    once_domains: &RwLock<Vec<String>>,
+) -> Result<SocketAddr, String> {
     let clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
     if clean.is_empty() || port == 0 {
         return Err("empty host or invalid port".to_owned());
@@ -112,21 +226,47 @@ async fn resolve_and_validate_target(host: &str, port: u16, policy: &ScopedNetwo
     if is_cloud_metadata_host(clean) {
         return Err(format!("cloud metadata target '{clean}' is blocked"));
     }
-    if policy.allowed_domains.is_empty() && policy.allowed_cidrs.is_empty() {
-        return Err("fail-closed: empty allowed_domains and allowed_cidrs".to_owned());
-    }
+
+    let (allowed_domains, allowed_cidrs) = {
+        let guard = policy.read().await;
+        (guard.allowed_domains.clone(), guard.allowed_cidrs.clone())
+    };
+
     if let Ok(ip) = clean.parse::<IpAddr>() {
         if is_cloud_metadata_ip(ip) {
             return Err(format!("cloud metadata IP '{ip}' is blocked"));
         }
-        if !cidr_allowed(ip, &policy.allowed_cidrs) {
-            return Err(format!("IP '{ip}' is outside allowed_cidrs"));
+        if cidr_allowed(ip, &allowed_cidrs) || domain_allowed(clean, &allowed_domains) {
+            return Ok(SocketAddr::new(ip, port));
         }
-        return Ok(SocketAddr::new(ip, port));
+        if consume_once_domain(clean, once_domains).await {
+            return Ok(SocketAddr::new(ip, port));
+        }
+        if allowed_domains.is_empty() && allowed_cidrs.is_empty() {
+            return Err("fail-closed: empty allowed_domains and allowed_cidrs".to_owned());
+        }
+        return Err(format!("IP '{ip}' is outside allowed_cidrs"));
     }
-    if !policy.allowed_domains.is_empty() && !domain_allowed(clean, &policy.allowed_domains) {
-        return Err(format!("domain '{clean}' is outside allowed_domains"));
+
+    let mut matched_once = false;
+    let domain_explicitly_allowed =
+        !allowed_domains.is_empty() && domain_allowed(clean, &allowed_domains);
+    if !domain_explicitly_allowed {
+        if !allowed_domains.is_empty() {
+            if consume_once_domain(clean, once_domains).await {
+                matched_once = true;
+            } else {
+                return Err(format!("domain '{clean}' is outside allowed_domains"));
+            }
+        } else if allowed_cidrs.is_empty() {
+            if consume_once_domain(clean, once_domains).await {
+                matched_once = true;
+            } else {
+                return Err("fail-closed: empty allowed_domains and allowed_cidrs".to_owned());
+            }
+        }
     }
+
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean, port))
         .await
         .map_err(|e| format!("DNS resolution failed for '{clean}': {e}"))?
@@ -138,14 +278,18 @@ async fn resolve_and_validate_target(host: &str, port: u16, policy: &ScopedNetwo
         if is_cloud_metadata_ip(addr.ip()) {
             return Err(format!("resolved metadata IP '{}' blocked", addr.ip()));
         }
-        if !policy.allowed_cidrs.is_empty() && !cidr_allowed(addr.ip(), &policy.allowed_cidrs) {
-            return Err(format!("resolved IP '{}' outside allowed_cidrs", addr.ip()));
-        }
+    }
+    if !matched_once
+        && !allowed_cidrs.is_empty()
+        && let Some(disallowed) = addrs.iter().find(|a| !cidr_allowed(a.ip(), &allowed_cidrs))
+        && !consume_once_domain(clean, once_domains).await
+    {
+        return Err(format!("resolved IP '{}' outside allowed_cidrs", disallowed.ip()));
     }
     Ok(addrs[0])
 }
 
-async fn handle_client(mut client: TcpStream, policy: &ScopedNetworkPolicy, expected_basic: &str, expected_bearer: &str) -> std::io::Result<()> {
+async fn handle_client(mut client: TcpStream, cfg: &ProxySharedState) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
     let header_end = tokio::time::timeout(HEADER_READ_TIMEOUT, async {
@@ -168,14 +312,24 @@ async fn handle_client(mut client: TcpStream, policy: &ScopedNetworkPolicy, expe
     };
     let headers: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
     if !headers.iter().any(|l| l.split_once(':').is_some_and(|(k, v)| {
-        k.trim().eq_ignore_ascii_case("proxy-authorization") && (v.trim() == expected_basic || v.trim() == expected_bearer)
+        k.trim().eq_ignore_ascii_case("proxy-authorization") && (v.trim() == cfg.expected_basic || v.trim() == cfg.expected_bearer)
     })) {
         client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"qioqio\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await?;
         return Ok(());
     }
     if method.eq_ignore_ascii_case("CONNECT") {
         let Some((host, port)) = split_host_port(target, 443) else { return send_http_err(&mut client, "400 Bad Request", "invalid CONNECT target").await; };
-        let addr = match resolve_and_validate_target(&host, port, policy).await { Ok(a) => a, Err(m) => return send_http_err(&mut client, "403 Forbidden", &m).await };
+        let addr = match resolve_and_validate_target(&host, port, &cfg.policy, &cfg.once_domains).await {
+            Ok(a) => a,
+            Err(m) => {
+                let _ = cfg.blocked_tx.send(BlockedNetEvent {
+                    target: format!("{host}:{port}"),
+                    reason: m.clone(),
+                    timestamp: Utc::now(),
+                });
+                return send_http_err(&mut client, "403 Forbidden", &m).await;
+            }
+        };
         let Ok(mut upstream) = TcpStream::connect(addr).await else { return send_http_err(&mut client, "502 Bad Gateway", "upstream connect failed").await; };
         client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
         if hdr_end < buf.len() { upstream.write_all(&buf[hdr_end..]).await?; }
@@ -183,7 +337,17 @@ async fn handle_client(mut client: TcpStream, policy: &ScopedNetworkPolicy, expe
         return Ok(());
     }
     let Some((host, port, origin_path)) = parse_http_proxy_url(target) else { return send_http_err(&mut client, "400 Bad Request", "unsupported proxy URL").await; };
-    let addr = match resolve_and_validate_target(&host, port, policy).await { Ok(a) => a, Err(m) => return send_http_err(&mut client, "403 Forbidden", &m).await };
+    let addr = match resolve_and_validate_target(&host, port, &cfg.policy, &cfg.once_domains).await {
+        Ok(a) => a,
+        Err(m) => {
+            let _ = cfg.blocked_tx.send(BlockedNetEvent {
+                target: format!("{host}:{port}"),
+                reason: m.clone(),
+                timestamp: Utc::now(),
+            });
+            return send_http_err(&mut client, "403 Forbidden", &m).await;
+        }
+    };
     let Ok(mut upstream) = TcpStream::connect(addr).await else { return send_http_err(&mut client, "502 Bad Gateway", "upstream connect failed").await; };
     let mut out_req = format!("{method} {origin_path} {version}\r\n");
     for h in headers {

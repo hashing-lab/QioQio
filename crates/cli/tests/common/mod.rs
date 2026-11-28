@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const AMBIENT_API_KEY_VARS: &[&str] = &[
+const AMBIENT_SCRUB_VARS: &[&str] = &[
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
     "OPENAI_MODEL",
@@ -26,22 +26,64 @@ const AMBIENT_API_KEY_VARS: &[&str] = &[
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GEMINI_MODEL",
+    "GEMINI_BASE_URL",
     "DEEPSEEK_API_KEY",
     "DEEPSEEK_MODEL",
+    "DEEPSEEK_BASE_URL",
     "OPENROUTER_API_KEY",
     "OPEN_ROUTER_API_KEY",
     "OPENROUTER_MODEL",
+    "OPENROUTER_BASE_URL",
     "XAI_API_KEY",
     "GROQ_API_KEY",
     "GROQ_MODEL",
     "COHERE_API_KEY",
     "MISTRAL_API_KEY",
+    "OLLAMA_HOST",
     "QIOQIO_PROVIDER",
     "QIOQIO_MODEL",
     "QIOQIO_SANDBOX",
     "QIOQIO_CONFIG",
     "QIOQIO_NO_CONFIG",
+    "QIOQIO_LANG",
+    "QIOQIO_LOG",
+    "QIOQIO_BLACKBOARD_PATH",
+    "QIOQIO_AGENT_ID",
+    "QIOQIO_DEFAULT_LEASE_SECS",
+    "QIOQIO_HARNESS_BIN",
+    "PI_CODING_AGENT_DIR",
+    "CODEX_HOME",
+    "OPENCODE_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "GEMINI_CLI_HOME",
+    "AIDER_CONF",
+    "LC_ALL",
+    "LC_MESSAGES",
+    "NO_COLOR",
 ];
+
+fn sanitize_cmd_env(cmd: &mut Command, test_dir: &TestDir) {
+    for var in AMBIENT_SCRUB_VARS {
+        cmd.env_remove(var);
+    }
+    for (k, _) in env::vars_os() {
+        if let Some(s) = k.to_str()
+            && (s.ends_with("_API_KEY") || s.ends_with("_AUTH_TOKEN"))
+        {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.env("QIOQIO_OFFLINE", "1");
+    cmd.env("HOME", test_dir.home_dir());
+    cmd.env("QIOQIO_HOME", test_dir.qioqio_home());
+    cmd.env("XDG_CONFIG_HOME", test_dir.home_dir().join(".config"));
+    cmd.env("XDG_DATA_HOME", test_dir.home_dir().join(".local/share"));
+    cmd.env("XDG_STATE_HOME", test_dir.home_dir().join(".local/state"));
+    cmd.env("XDG_CACHE_HOME", test_dir.home_dir().join(".cache"));
+    cmd.env("LANG", "C.UTF-8");
+    #[cfg(windows)]
+    cmd.env("USERPROFILE", test_dir.home_dir());
+}
 
 /// Pure-`std` RAII temporary workspace directory (no external `tempfile` crate).
 pub struct TestDir {
@@ -65,6 +107,81 @@ impl TestDir {
 
     pub fn home_dir(&self) -> PathBuf {
         self.path.join(".isolated_home")
+    }
+
+    pub fn qioqio_home(&self) -> PathBuf {
+        self.home_dir().join(".qioqio")
+    }
+
+    fn write_home_file(&self, rel_under_home: &str, content: &str) -> PathBuf {
+        let p = self.home_dir().join(rel_under_home);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs inside isolated HOME");
+        }
+        fs::write(&p, content).expect("write file inside isolated HOME");
+        p
+    }
+
+    pub fn write_qioqio_config(&self, content: &str) -> PathBuf {
+        self.write_home_file(".qioqio/config.toml", content)
+    }
+
+    pub fn write_qioqio_credentials(&self, content: &str) -> PathBuf {
+        self.write_home_file(".qioqio/credentials.toml", content)
+    }
+
+    pub fn write_fake_pi_auth(&self, auth_json: &str) -> PathBuf {
+        self.write_home_file(".pi/agent/auth.json", auth_json)
+    }
+
+    pub fn write_fake_pi_models(&self, models_json: &str) -> PathBuf {
+        self.write_home_file(".pi/agent/models.json", models_json)
+    }
+
+    pub fn write_fake_opencode_auth(&self, auth_json: &str) -> PathBuf {
+        self.write_home_file(".local/share/opencode/auth.json", auth_json)
+    }
+
+    pub fn write_fake_codex_auth(&self, auth_json: &str, config_toml: Option<&str>) -> PathBuf {
+        if let Some(cfg) = config_toml {
+            self.write_home_file(".codex/config.toml", cfg);
+        }
+        self.write_home_file(".codex/auth.json", auth_json)
+    }
+
+    pub fn write_fake_claude_creds(
+        &self,
+        creds_json: &str,
+        settings_json: Option<&str>,
+    ) -> PathBuf {
+        if let Some(settings) = settings_json {
+            self.write_home_file(".claude/settings.json", settings);
+        }
+        self.write_home_file(".claude/.credentials.json", creds_json)
+    }
+
+    pub fn write_fake_gemini_env(&self, dotenv: &str) -> PathBuf {
+        self.write_home_file(".gemini/.env", dotenv)
+    }
+
+    pub fn write_fake_aider_conf(&self, yaml: &str) -> PathBuf {
+        self.write_home_file(".aider.conf.yml", yaml)
+    }
+
+    pub fn write_fake_bin(&self, name: &str, script_body: &str) -> PathBuf {
+        let bin_dir = self.mkdir(".fake_bin");
+        let bin_path = bin_dir.join(name);
+        fs::write(&bin_path, script_body).expect("write fake binary inside TestDir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&bin_path)
+                .expect("stat fake binary")
+                .permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&bin_path, perms).expect("chmod 0o755 fake binary");
+        }
+        bin_path
     }
 
     pub fn child(&self, rel: &str) -> PathBuf {
@@ -238,12 +355,7 @@ pub struct HarnessCmd {
 impl HarnessCmd {
     pub fn new(test_dir: &TestDir) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_qioqio-harness"));
-        for var in AMBIENT_API_KEY_VARS {
-            cmd.env_remove(var);
-        }
-        cmd.env("QIOQIO_OFFLINE", "1");
-        cmd.env("HOME", test_dir.home_dir());
-        cmd.env("XDG_CONFIG_HOME", test_dir.home_dir().join(".config"));
+        sanitize_cmd_env(&mut cmd, test_dir);
         cmd.current_dir(test_dir.path());
         Self { cmd }
     }
@@ -264,6 +376,46 @@ impl HarnessCmd {
 
     pub fn env(mut self, k: &str, v: impl AsRef<std::ffi::OsStr>) -> Self {
         self.cmd.env(k, v);
+        self
+    }
+
+    pub fn with_env(self, k: &str, v: impl AsRef<std::ffi::OsStr>) -> Self {
+        self.env(k, v)
+    }
+
+    pub fn with_envs<I, K, V>(mut self, vars: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<std::ffi::OsStr>,
+        V: AsRef<std::ffi::OsStr>,
+    {
+        for (k, v) in vars {
+            self.cmd.env(k, v);
+        }
+        self
+    }
+
+    pub fn with_lang(self, lang: &str) -> Self {
+        self.env("QIOQIO_LANG", lang)
+    }
+
+    pub fn allow_local_network(self) -> Self {
+        self.env_remove("QIOQIO_OFFLINE")
+    }
+
+    pub fn prepend_path(mut self, dir: &Path) -> Self {
+        let current_path = self
+            .cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("PATH"))
+            .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string))
+            .or_else(|| env::var_os("PATH"));
+        let mut paths = vec![dir.to_path_buf()];
+        if let Some(existing) = current_path {
+            paths.extend(env::split_paths(&existing));
+        }
+        let joined = env::join_paths(paths).expect("join PATH entries");
+        self.cmd.env("PATH", joined);
         self
     }
 
@@ -594,16 +746,11 @@ pub fn probe_bb_mcp_stdio(
     calls: &[(&str, Value)],
 ) -> Vec<Value> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_qioqio-harness"));
-    for var in AMBIENT_API_KEY_VARS {
-        cmd.env_remove(var);
-    }
+    sanitize_cmd_env(&mut cmd, test_dir);
     let mut child = cmd
         .args(["bb-mcp", "--blackboard"])
         .arg(bb_store)
         .args(["--backend", backend])
-        .env("QIOQIO_OFFLINE", "1")
-        .env("HOME", test_dir.home_dir())
-        .env("XDG_CONFIG_HOME", test_dir.home_dir().join(".config"))
         .current_dir(test_dir.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -798,12 +945,40 @@ impl ChatPipedDriver {
         );
     }
 
+    pub fn wait_for_stderr_contains(&self, substr: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(guard) = self.stderr_buf.lock()
+                && guard.contains(substr)
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "timed out after {timeout:?} waiting for stderr to contain '{substr}'\nstdout:\n{}\nstderr:\n{}",
+            self.stdout_snapshot(),
+            self.stderr_snapshot()
+        );
+    }
+
     pub fn send_line(&mut self, line: &str) {
         let stdin = self
             .stdin
             .as_mut()
             .expect("stdin already closed before send_line");
         writeln!(stdin, "{line}").expect("write line to piped stdin");
+        stdin.flush().expect("flush piped stdin");
+    }
+
+    pub fn send_raw(&mut self, bytes: &[u8]) {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .expect("stdin already closed before send_raw");
+        stdin
+            .write_all(bytes)
+            .expect("write raw bytes to piped stdin");
         stdin.flush().expect("flush piped stdin");
     }
 
@@ -906,11 +1081,45 @@ pub enum PtyStep {
         substr: String,
         timeout_ms: u64,
     },
+    WaitForRawPtyContains {
+        substr: String,
+        timeout_ms: u64,
+    },
     Resize {
         cols: u16,
         rows: u16,
     },
     SendSigint,
+}
+
+impl PtyStep {
+    pub fn ctrl(ch: char) -> Self {
+        let upper = ch.to_ascii_uppercase();
+        assert!(
+            ('@'..='_').contains(&upper),
+            "unsupported Ctrl key: {ch}"
+        );
+        Self::SendBytes(vec![(upper as u8) - b'@'])
+    }
+
+    pub fn alt(ch: char) -> Self {
+        let mut bytes = vec![0x1b];
+        let mut buf = [0u8; 4];
+        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        Self::SendBytes(bytes)
+    }
+
+    pub fn esc() -> Self {
+        Self::SendBytes(vec![0x1b])
+    }
+
+    pub fn bracketed_paste(text: &str) -> Self {
+        let mut bytes = Vec::with_capacity(text.len() + 12);
+        bytes.extend_from_slice(b"\x1b[200~");
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~");
+        Self::SendBytes(bytes)
+    }
 }
 
 pub struct PtyOutcome {
@@ -926,6 +1135,55 @@ impl PtyOutcome {
 
     pub fn stripped_text(&self) -> String {
         strip_ansi_escapes(&self.text_lossy())
+    }
+
+    pub fn contains_raw(&self, needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        self.raw_bytes.windows(needle.len()).any(|w| w == needle)
+    }
+
+    pub fn contains_osc52(&self) -> bool {
+        self.contains_raw(b"\x1b]52;")
+    }
+
+    pub fn extract_osc52_payload(&self) -> Option<String> {
+        let prefix = b"\x1b]52;";
+        let mut idx = 0usize;
+        let mut last_decoded: Option<String> = None;
+        while let Some(rel) = self.raw_bytes[idx..]
+            .windows(prefix.len())
+            .position(|w| w == prefix)
+        {
+            let start = idx + rel + prefix.len();
+            if let Some(semi) = self.raw_bytes[start..].iter().position(|&b| b == b';') {
+                let b64_start = start + semi + 1;
+                let rest = &self.raw_bytes[b64_start..];
+                let end_rel = rest
+                    .iter()
+                    .position(|&b| b == 0x07)
+                    .into_iter()
+                    .chain(rest.windows(2).position(|w| w == b"\x1b\\"))
+                    .min();
+                if let Some(end) = end_rel
+                    && let Ok(b64_str) = std::str::from_utf8(&rest[..end])
+                    && let Some(decoded) = try_decode_base64(b64_str)
+                {
+                    last_decoded = Some(String::from_utf8_lossy(&decoded).into_owned());
+                }
+            }
+            idx = start;
+        }
+        last_decoded
+    }
+
+    pub fn contains_bell(&self) -> bool {
+        self.raw_bytes.contains(&0x07)
+    }
+
+    pub fn contains_osc9(&self) -> bool {
+        self.contains_raw(b"\x1b]9;")
     }
 }
 
@@ -1024,6 +1282,11 @@ impl HarnessCmd {
                 }),
                 PtyStep::WaitForPtyContains { substr, timeout_ms } => json!({
                     "kind": "wait_for_pty_contains",
+                    "substr": substr,
+                    "timeout_ms": timeout_ms,
+                }),
+                PtyStep::WaitForRawPtyContains { substr, timeout_ms } => json!({
+                    "kind": "wait_for_raw_pty_contains",
                     "substr": substr,
                     "timeout_ms": timeout_ms,
                 }),
@@ -1193,6 +1456,20 @@ for step in cfg["steps"]:
                     break
                 fail_with(f"process exited rc={proc.returncode} before PTY contained '{sub}'")
             drain_once(0.02)
+    elif kind == "wait_for_raw_pty_contains":
+        step_end = min(deadline, time.monotonic() + step["timeout_ms"] / 1000.0)
+        sub_bytes = step["substr"].encode("utf-8")
+        def raw_pty_ok():
+            return sub_bytes in raw_buf
+        while not raw_pty_ok():
+            if time.monotonic() >= step_end:
+                fail_with(f"timeout waiting for raw PTY output to contain {step['substr']!r}")
+            if proc.poll() is not None:
+                drain_once(0.05)
+                if raw_pty_ok():
+                    break
+                fail_with(f"process exited rc={proc.returncode} before raw PTY contained {step['substr']!r}")
+            drain_once(0.02)
     elif kind == "resize":
         set_winsize(slave_fd, step["cols"], step["rows"])
         set_winsize(master_fd, step["cols"], step["rows"])
@@ -1272,7 +1549,7 @@ print(json.dumps({
     }
 }
 
-fn decode_base64(input: &str) -> Vec<u8> {
+fn try_decode_base64(input: &str) -> Option<Vec<u8>> {
     fn val(b: u8) -> Option<u8> {
         match b {
             b'A'..=b'Z' => Some(b - b'A'),
@@ -1287,24 +1564,31 @@ fn decode_base64(input: &str) -> Vec<u8> {
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
     let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
     for chunk in bytes.chunks(4) {
         if chunk.len() < 2 {
-            break;
+            return None;
         }
-        let a = val(chunk[0]).expect("valid base64 char");
-        let b = val(chunk[1]).expect("valid base64 char");
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
         if chunk.len() > 2 && chunk[2] != b'=' {
-            let c = val(chunk[2]).expect("valid base64 char");
+            let c = val(chunk[2])?;
             out.push((b << 4) | (c >> 2));
             if chunk.len() > 3 && chunk[3] != b'=' {
-                let d = val(chunk[3]).expect("valid base64 char");
+                let d = val(chunk[3])?;
                 out.push((c << 6) | d);
             }
         }
     }
-    out
+    Some(out)
+}
+
+fn decode_base64(input: &str) -> Vec<u8> {
+    try_decode_base64(input).expect("valid base64")
 }
 
 pub fn strip_ansi_escapes(input: &str) -> String {
@@ -1421,4 +1705,43 @@ pub fn assert_pty_restored(raw_pty_bytes: &[u8], cooked_restored: bool) {
         raw_text.contains("\x1b[?25h"),
         "PTY output missing cursor::Show (\\x1b[?25h)"
     );
+}
+
+pub fn assert_file_mode_0600(path: &Path) {
+    assert!(
+        path.exists(),
+        "expected file '{}' to exist for 0600 permission check",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)
+            .unwrap_or_else(|e| panic!("stat '{}': {e}", path.display()))
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode,
+            0o600,
+            "expected 0600 permissions on '{}', got {mode:#o}",
+            path.display()
+        );
+    }
+}
+
+pub fn tui_buffer_text(backend: &ratatui::backend::TestBackend) -> String {
+    let buf = backend.buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        let mut x = 0;
+        while x < buf.area.width {
+            let sym = buf[(x, y)].symbol();
+            out.push_str(sym);
+            let w = unicode_width::UnicodeWidthStr::width(sym);
+            x += w.max(1) as u16;
+        }
+        out.push('\n');
+    }
+    out
 }

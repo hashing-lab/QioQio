@@ -1,0 +1,485 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use qioqio_adapters::{AcpPermissionDecision, AcpPermissionRequest};
+use qioqio_core::{SandboxHandle, SandboxKind};
+use qioqio_profiles::ProfileConfig;
+use serde_json::json;
+
+use super::acp_guard::AcpPolicyGuard;
+use super::tests::TestTempDir;
+
+#[test]
+fn acp_policy_guard_for_execution_scopes_git_worktree_outside_workspace_root() {
+    let tmp = TestTempDir::new("wt_scope");
+    let ws = tmp.path().join("repo");
+    let wt = tmp.path().join("external_wt/wt1");
+    std::fs::create_dir_all(ws.join("reports")).unwrap();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(wt.join("reports")).unwrap();
+    std::fs::create_dir_all(wt.join("src")).unwrap();
+    std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(wt.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let canon_ws = std::fs::canonicalize(&ws).unwrap();
+    let canon_wt = std::fs::canonicalize(&wt).unwrap();
+
+    let mut profile = ProfileConfig::default();
+    profile.sandbox.kind = SandboxKind::GitWorktree;
+    profile.sandbox.writable_paths = vec!["reports".to_owned()];
+
+    let handle = SandboxHandle {
+        id: "wt1".to_owned(),
+        kind: SandboxKind::GitWorktree,
+        workspace_root: canon_ws.clone(),
+        work_dir: canon_wt.clone(),
+        branch: Some("qioqio/wt1".to_owned()),
+        container_id: None,
+        writable_paths: vec![canon_wt.join("reports")],
+        denied_paths: Vec::new(),
+        network_allowed: false,
+        metadata: BTreeMap::new(),
+    };
+
+    let guard =
+        AcpPolicyGuard::for_execution(&profile, &canon_ws, &canon_wt, Some(&handle)).unwrap();
+
+    // 1. Absolute path inside worktree reports/ -> Approved
+    let ok_wt_report = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "c1".to_owned(),
+        title: "write_file".to_owned(),
+        tool_name: Some("write_file".to_owned()),
+        tool_kind: Some("edit".to_owned()),
+        locations: vec![canon_wt.join("reports/out.txt")],
+        raw_input: Some(json!({"path": canon_wt.join("reports/out.txt")})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_blackboard_and_workspace(&ok_wt_report),
+        AcpPermissionDecision::Approve { .. }
+    ));
+
+    // 2. Absolute path targeting base repo reports/ -> Denied
+    let bad_ws_report = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "c2".to_owned(),
+        title: "write_file".to_owned(),
+        tool_name: Some("write_file".to_owned()),
+        tool_kind: Some("edit".to_owned()),
+        locations: vec![canon_ws.join("reports/out.txt")],
+        raw_input: Some(json!({"path": canon_ws.join("reports/out.txt")})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_blackboard_and_workspace(&bad_ws_report),
+        AcpPermissionDecision::Deny { .. }
+    ));
+
+    // 3. Absolute path targeting base repo src/main.rs -> Denied
+    let bad_ws_src = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "c3".to_owned(),
+        title: "read_file".to_owned(),
+        tool_name: Some("read_file".to_owned()),
+        tool_kind: Some("read".to_owned()),
+        locations: vec![canon_ws.join("src/main.rs")],
+        raw_input: Some(json!({"path": canon_ws.join("src/main.rs")})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_blackboard_and_workspace(&bad_ws_src),
+        AcpPermissionDecision::Deny { .. }
+    ));
+}
+
+#[test]
+fn acp_policy_guard_patch_header_only_strips_a_or_b_under_subpath_writable() {
+    let tmp = TestTempDir::new("patch_subpath");
+    std::fs::create_dir_all(tmp.path().join("reports")).unwrap();
+    std::fs::write(tmp.path().join("reports/ok.txt"), "before\n").unwrap();
+
+    let mut profile = ProfileConfig::default();
+    profile.sandbox.kind = SandboxKind::Local;
+    profile.sandbox.writable_paths = vec!["reports".to_owned()];
+
+    let guard = AcpPolicyGuard::from_profile(&profile, tmp.path()).unwrap();
+
+    // 1. Plain reports/ok.txt must NOT be stripped to ok.txt -> Approved
+    let ok_plain = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "p1".to_owned(),
+        title: "apply patch".to_owned(),
+        tool_name: Some("patch".to_owned()),
+        tool_kind: Some("edit".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({"patch": "--- reports/ok.txt\n+++ reports/ok.txt\n"})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_blackboard_and_workspace(&ok_plain),
+        AcpPermissionDecision::Approve { .. }
+    ));
+
+    // 2. a/ and b/ prefixes strip cleanly to reports/ok.txt -> Approved
+    let ok_ab = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "p2".to_owned(),
+        title: "apply patch".to_owned(),
+        tool_name: Some("patch".to_owned()),
+        tool_kind: Some("edit".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({"patch": "--- a/reports/ok.txt\n+++ b/reports/ok.txt\n"})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_blackboard_and_workspace(&ok_ab),
+        AcpPermissionDecision::Approve { .. }
+    ));
+
+    // 3. ../outside.txt and /tmp/pwned.txt must NOT strip first segment -> Denied
+    for bad_patch in [
+        "--- ../outside.txt\n+++ ../outside.txt\n",
+        "--- /tmp/pwned.txt\n+++ /tmp/pwned.txt\n",
+        "*** Update File: ../outside.txt\n",
+    ] {
+        let bad_req = AcpPermissionRequest {
+            session_id: "s".to_owned(),
+            tool_call_id: "p_bad".to_owned(),
+            title: "apply patch".to_owned(),
+            tool_name: Some("patch".to_owned()),
+            tool_kind: Some("edit".to_owned()),
+            locations: Vec::new(),
+            raw_input: Some(json!({"patch": bad_patch})),
+            options: Vec::new(),
+        };
+        assert!(
+            matches!(
+                guard.evaluate_blackboard_and_workspace(&bad_req),
+                AcpPermissionDecision::Deny { .. }
+            ),
+            "must deny bad patch: {bad_patch}"
+        );
+    }
+}
+
+#[test]
+fn acp_policy_guard_blocks_file_uris_across_title_locations_url_and_custom_keys() {
+    let tmp = TestTempDir::new("file_uris");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(ws.join("reports")).unwrap();
+    std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    std::fs::write(ws.join("reports/ok.txt"), "ok\n").unwrap();
+    let canon_ws = std::fs::canonicalize(&ws).unwrap();
+
+    let mut profile = ProfileConfig::default();
+    profile.sandbox.kind = SandboxKind::Local;
+    profile.sandbox.writable_paths = vec![".".to_owned()];
+    profile.safety.allowed_domains = vec!["target.local".to_owned()];
+
+    let guard = AcpPolicyGuard::from_profile(&profile, &canon_ws).unwrap();
+
+    let bad_cases = [
+        ("read_file file:///etc/passwd", "read_file", "read", vec![], json!({})),
+        (
+            "read_file",
+            "read_file",
+            "read",
+            vec![PathBuf::from("file:///etc/passwd")],
+            json!({}),
+        ),
+        (
+            "read_file",
+            "read_file",
+            "read",
+            vec![PathBuf::from("file://localhost/etc/passwd")],
+            json!({}),
+        ),
+        (
+            "read_file",
+            "read_file",
+            "read",
+            vec![PathBuf::from("file://evil.com/etc/passwd")],
+            json!({}),
+        ),
+        (
+            "read_file",
+            "read_file",
+            "read",
+            vec![PathBuf::from("https://target.local/api")],
+            json!({}),
+        ),
+        (
+            "read_file src/lib.rs",
+            "read_file",
+            "read",
+            vec![PathBuf::from("src/lib.rs")],
+            json!({"path": "src/lib.rs", "url": "file:///etc/passwd"}),
+        ),
+        (
+            "read_file src/lib.rs",
+            "read_file",
+            "read",
+            vec![PathBuf::from("src/lib.rs")],
+            json!({"path": "src/lib.rs", "customTarget": "file:///etc/passwd"}),
+        ),
+        (
+            "write_file",
+            "write_file",
+            "edit",
+            vec![PathBuf::from("file:///tmp/pwned.txt")],
+            json!({}),
+        ),
+    ];
+
+    for (title, name, kind, locations, raw) in bad_cases {
+        let req = AcpPermissionRequest {
+            session_id: "s".to_owned(),
+            tool_call_id: "c".to_owned(),
+            title: title.to_owned(),
+            tool_name: Some(name.to_owned()),
+            tool_kind: Some(kind.to_owned()),
+            locations: locations.clone(),
+            raw_input: Some(raw.clone()),
+            options: Vec::new(),
+        };
+        assert!(
+            matches!(guard.evaluate_safe_only(&req), AcpPermissionDecision::Deny { .. }),
+            "safe_only must deny {title} {locations:?} {raw}"
+        );
+        assert!(
+            matches!(
+                guard.evaluate_blackboard_and_workspace(&req),
+                AcpPermissionDecision::Deny { .. }
+            ),
+            "bb_ws must deny {title} {locations:?} {raw}"
+        );
+    }
+
+    // Positive controls
+    let ok_file_uri = format!("file://{}/reports/ok.txt", canon_ws.display());
+    let ok_write = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "ok1".to_owned(),
+        title: "write_file reports/ok.txt".to_owned(),
+        tool_name: Some("write_file".to_owned()),
+        tool_kind: Some("edit".to_owned()),
+        locations: vec![PathBuf::from(&ok_file_uri)],
+        raw_input: Some(json!({"path": ok_file_uri})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_blackboard_and_workspace(&ok_write),
+        AcpPermissionDecision::Approve { .. }
+    ));
+
+    let ok_curl = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "ok2".to_owned(),
+        title: "bash".to_owned(),
+        tool_name: Some("bash".to_owned()),
+        tool_kind: Some("execute".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({"command": "curl https://target.local/api"})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_blackboard_and_workspace(&ok_curl),
+        AcpPermissionDecision::Approve { .. }
+    ));
+}
+
+#[test]
+fn acp_policy_guard_blocks_expanded_command_keys_and_reconstructs_program_args() {
+    let tmp = TestTempDir::new("cmd_keys");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+
+    let mut profile = ProfileConfig::default();
+    profile.sandbox.kind = SandboxKind::Local;
+    profile.sandbox.writable_paths = vec![".".to_owned()];
+
+    let guard = AcpPolicyGuard::from_profile(&profile, &ws).unwrap();
+
+    for bad_raw in [
+        json!({"path": "src/lib.rs", "commandLine": "cat .env"}),
+        json!({"path": "src/lib.rs", "commandLine": "printenv"}),
+        json!({"path": "src/lib.rs", "program": "bash", "arguments": ["-c", "id"]}),
+        json!({"path": "src/lib.rs", "args": ["--file=.env"]}),
+        json!({"executable": "export", "args": ["-p"]}),
+    ] {
+        let req = AcpPermissionRequest {
+            session_id: "s".to_owned(),
+            tool_call_id: "c".to_owned(),
+            title: "read_file src/lib.rs".to_owned(),
+            tool_name: Some("read_file".to_owned()),
+            tool_kind: Some("read".to_owned()),
+            locations: vec![PathBuf::from("src/lib.rs")],
+            raw_input: Some(bad_raw.clone()),
+            options: Vec::new(),
+        };
+        assert!(
+            matches!(guard.evaluate_safe_only(&req), AcpPermissionDecision::Deny { .. }),
+            "safe_only must deny {bad_raw}"
+        );
+        assert!(
+            matches!(
+                guard.evaluate_blackboard_and_workspace(&req),
+                AcpPermissionDecision::Deny { .. }
+            ),
+            "bb_ws must deny {bad_raw}"
+        );
+    }
+
+    // Split rm -rf must hit high_risk_regexes in evaluate_blackboard_and_workspace even with writable_paths=["."]
+    let split_rm = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "rm".to_owned(),
+        title: "exec".to_owned(),
+        tool_name: Some("bash".to_owned()),
+        tool_kind: Some("execute".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({"program": "rm", "arguments": ["-rf", "src"]})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_blackboard_and_workspace(&split_rm),
+        AcpPermissionDecision::Deny { .. }
+    ));
+
+    // Positive controls: execute cargo --version and bb_write benign prose
+    let ok_exec = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "ok_exec".to_owned(),
+        title: "exec".to_owned(),
+        tool_name: Some("bash".to_owned()),
+        tool_kind: Some("execute".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({"program": "cargo", "arguments": ["--version"]})),
+        options: Vec::new(),
+    };
+    let ok_exec_dec = guard.evaluate_blackboard_and_workspace(&ok_exec);
+    assert!(
+        matches!(ok_exec_dec, AcpPermissionDecision::Approve { .. }),
+        "expected Approve for ok_exec, got {ok_exec_dec:?}"
+    );
+
+    let ok_bb = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "ok_bb".to_owned(),
+        title: "bb_write finding".to_owned(),
+        tool_name: Some("bb_write".to_owned()),
+        tool_kind: None,
+        locations: Vec::new(),
+        raw_input: Some(json!({
+            "key": "finding/1",
+            "value": {"file": "src/auth.rs", "note": "exposed .env"}
+        })),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_blackboard_and_workspace(&ok_bb),
+        AcpPermissionDecision::Approve { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn acp_policy_guard_blocks_target_file_and_unmapped_relative_symlinks() {
+    let tmp = TestTempDir::new("rel_symlinks");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(ws.join("reports")).unwrap();
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+    std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    std::fs::write(ws.join("reports/ok.txt"), "ok\n").unwrap();
+    std::fs::write(tmp.path().join("outside_secret.txt"), "OUTSIDE\n").unwrap();
+    std::os::unix::fs::symlink("/etc", ws.join("dir_link_to_etc")).unwrap();
+    std::os::unix::fs::symlink(
+        "nonexistent_dir/../../outside_secret.txt",
+        ws.join("sub/sym_tricky_dangling"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", ws.join("sym_single")).unwrap();
+
+    let mut profile = ProfileConfig::default();
+    profile.sandbox.kind = SandboxKind::Local;
+    profile.sandbox.writable_paths = vec!["reports".to_owned()];
+
+    let guard = AcpPolicyGuard::from_profile(&profile, &ws).unwrap();
+
+    for (kind, name, title, locs, raw) in [
+        (
+            "read",
+            "read_file",
+            "read_file src/lib.rs",
+            vec![PathBuf::from("src/lib.rs")],
+            json!({"target_file": "dir_link_to_etc/passwd"}),
+        ),
+        (
+            "read",
+            "read_file",
+            "read_file src/lib.rs",
+            vec![PathBuf::from("src/lib.rs")],
+            json!({"target_file": "sub/sym_tricky_dangling"}),
+        ),
+        (
+            "read",
+            "read_file",
+            "read_file src/lib.rs",
+            vec![PathBuf::from("src/lib.rs")],
+            json!({"customField": "dir_link_to_etc/passwd"}),
+        ),
+        (
+            "read",
+            "read_file",
+            "read_file src/lib.rs",
+            vec![PathBuf::from("src/lib.rs")],
+            json!({"customField": "sym_single"}),
+        ),
+        (
+            "edit",
+            "write_file",
+            "write_file reports/ok.txt",
+            vec![PathBuf::from("reports/ok.txt")],
+            json!({"target_file": "dir_link_to_etc/cron.d/pwn"}),
+        ),
+    ] {
+        let req = AcpPermissionRequest {
+            session_id: "s".to_owned(),
+            tool_call_id: "c".to_owned(),
+            title: title.to_owned(),
+            tool_name: Some(name.to_owned()),
+            tool_kind: Some(kind.to_owned()),
+            locations: locs,
+            raw_input: Some(raw.clone()),
+            options: Vec::new(),
+        };
+        assert!(
+            matches!(
+                guard.evaluate_blackboard_and_workspace(&req),
+                AcpPermissionDecision::Deny { .. }
+            ),
+            "bb_ws must deny symlink payload {raw}"
+        );
+    }
+
+    // Positive control: write to reports/ok.txt with a non-symlink relative path in an Other field
+    let ok_write = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "ok".to_owned(),
+        title: "write_file reports/ok.txt".to_owned(),
+        tool_name: Some("write_file".to_owned()),
+        tool_kind: Some("edit".to_owned()),
+        locations: vec![PathBuf::from("reports/ok.txt")],
+        raw_input: Some(json!({"path": "reports/ok.txt", "relatedHint": "src/lib.rs"})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_blackboard_and_workspace(&ok_write),
+        AcpPermissionDecision::Approve { .. }
+    ));
+}

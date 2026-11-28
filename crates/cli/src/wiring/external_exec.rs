@@ -1,0 +1,426 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Result, bail};
+use qioqio_core::{
+    AgentExecutor, AgentId, AgentRunOutcome, AgentTask, EventEnvelope, EventPayload,
+    ExecutionContext, ExecutorKind, HookStage, RunTermination, SandboxHandle, SandboxKind,
+    SandboxProvider, SandboxSpec, SessionState, WorktreeMergeQueue,
+};
+use qioqio_plugins::m07_deterministic_verifier::{
+    DeterministicVerifierConfig, DeterministicVerifierPlugin,
+};
+use qioqio_profiles::{AcpPermissionPolicyConfig, ProfileConfig};
+
+use crate::policy::resolve_git_target_branch;
+use super::plugin_configs::build_m07_stop_checklist;
+
+pub(super) fn normalize_external_rule_path(raw: &str, base: &Path) -> PathBuf {
+    let p = Path::new(raw);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base.join(p)
+    };
+    let mut lexical = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::Prefix(pref) => lexical.push(pref.as_os_str()),
+            std::path::Component::RootDir => {
+                lexical.push(std::path::Component::RootDir.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                lexical.pop();
+            }
+            std::path::Component::Normal(seg) => lexical.push(seg),
+        }
+    }
+    std::fs::canonicalize(&lexical).unwrap_or(lexical)
+}
+
+pub(super) fn external_writable_paths_cover_workspace(profile: &ProfileConfig, workspace_root: &Path) -> bool {
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    profile.sandbox.writable_paths.iter().any(|raw| {
+        if raw == "." {
+            return true;
+        }
+        let norm = normalize_external_rule_path(raw, &canon_ws);
+        norm == canon_ws
+    })
+}
+
+pub(super) async fn record_external_hook_block(
+    session: &Arc<dyn SessionState>,
+    agent_id: &AgentId,
+    executor_kind: ExecutorKind,
+    plugin_id: &str,
+    reason: &str,
+) {
+    let _ = session
+        .append_event(EventEnvelope::new(
+            None,
+            agent_id.clone(),
+            executor_kind,
+            EventPayload::HookDecision {
+                stage: HookStage::BeforeAgent,
+                plugin_id: plugin_id.to_owned(),
+                decision: "block".to_owned(),
+                reason: Some(reason.to_owned()),
+            },
+        ))
+        .await;
+}
+
+pub(super) async fn validate_external_sandbox_policy(
+    profile: &ProfileConfig,
+    workspace_root: &Path,
+    session: &Arc<dyn SessionState>,
+    agent_id: &AgentId,
+    role_name: &str,
+    executor_kind: &ExecutorKind,
+) -> Result<()> {
+    let covers_ws = external_writable_paths_cover_workspace(profile, workspace_root);
+    let resolved_acp_policy = if matches!(executor_kind, ExecutorKind::Acp { .. }) {
+        profile
+            .roles
+            .get(role_name)
+            .cloned()
+            .unwrap_or_default()
+            .resolve_acp(&profile.acp_templates)?
+            .acp_permission_policy
+    } else {
+        None
+    };
+    let is_ro_audit_acp = matches!(executor_kind, ExecutorKind::Acp { .. })
+        && profile.sandbox.writable_paths.is_empty()
+        && matches!(
+            resolved_acp_policy,
+            Some(
+                AcpPermissionPolicyConfig::ApproveSafeOnly
+                    | AcpPermissionPolicyConfig::ApproveSafeAndBlackboard
+                    | AcpPermissionPolicyConfig::DenyAll
+            )
+        );
+    match profile.sandbox.kind {
+        SandboxKind::Docker => {
+            let reason = format!(
+                "fail-closed: cannot confine external executor ({executor_kind:?}) inside Docker sandbox (read_only_rootfs={}, writable_paths={:?})",
+                profile.sandbox.read_only_rootfs, profile.sandbox.writable_paths
+            );
+            record_external_hook_block(
+                session,
+                agent_id,
+                executor_kind.clone(),
+                "m06_sandbox_isolation",
+                &reason,
+            )
+            .await;
+            bail!("{reason}");
+        }
+        SandboxKind::Local => {
+            if !covers_ws && !is_ro_audit_acp {
+                let reason = format!(
+                    "fail-closed: cannot confine external executor ({executor_kind:?}) in Local sandbox when writable_paths={:?} (read_only_rootfs={})",
+                    profile.sandbox.writable_paths, profile.sandbox.read_only_rootfs
+                );
+                record_external_hook_block(
+                    session,
+                    agent_id,
+                    executor_kind.clone(),
+                    "m06_sandbox_isolation",
+                    &reason,
+                )
+                .await;
+                bail!("{reason}");
+            }
+        }
+        SandboxKind::GitWorktree => {
+            let worktree_rw_ok = covers_ws
+                && !(profile.sandbox.read_only_rootfs && profile.sandbox.writable_paths.is_empty());
+            if !worktree_rw_ok && !is_ro_audit_acp {
+                let reason = format!(
+                    "fail-closed: cannot confine external executor ({executor_kind:?}) in GitWorktree sandbox when writable_paths={:?} (read_only_rootfs={})",
+                    profile.sandbox.writable_paths, profile.sandbox.read_only_rootfs
+                );
+                record_external_hook_block(
+                    session,
+                    agent_id,
+                    executor_kind.clone(),
+                    "m06_sandbox_isolation",
+                    &reason,
+                )
+                .await;
+                bail!("{reason}");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn build_external_sandbox_spec(profile: &ProfileConfig, workspace_root: &Path) -> SandboxSpec {
+    let writable_paths = profile
+        .sandbox
+        .writable_paths
+        .iter()
+        .map(|p| {
+            if p == "." {
+                workspace_root.to_path_buf()
+            } else {
+                PathBuf::from(p)
+            }
+        })
+        .collect();
+    let denied_paths = profile
+        .sandbox
+        .denied_paths
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    SandboxSpec {
+        kind: profile.sandbox.kind,
+        workspace_root: workspace_root.to_path_buf(),
+        writable_paths,
+        denied_paths,
+        network_allowed: profile.sandbox.network_allowed,
+        docker_image: profile.sandbox.docker_image.clone(),
+        env: BTreeMap::new(),
+        env_allowlist: profile.sandbox.env_allowlist.clone(),
+        read_only_rootfs: profile.sandbox.read_only_rootfs
+            || profile.sandbox.writable_paths.is_empty(),
+        cpu_limit: profile.sandbox.cpu_limit,
+        memory_limit_mb: profile.sandbox.memory_limit_mb,
+    }
+}
+
+pub(super) async fn provision_external_sandbox(
+    profile: &ProfileConfig,
+    base_ctx: &ExecutionContext,
+    agent_id: &AgentId,
+    executor_kind: &ExecutorKind,
+) -> Result<Option<(Arc<dyn SandboxProvider>, SandboxHandle)>> {
+    let m06_enabled = profile
+        .plugins
+        .effective_enabled()
+        .iter()
+        .any(|id| id == "m06_sandbox_isolation");
+    if profile.sandbox.kind != SandboxKind::GitWorktree && !m06_enabled {
+        return Ok(None);
+    }
+    let Some(provider) = base_ctx.sandbox.as_ref() else {
+        let reason = "fail-closed: SandboxProvider required for external execution but none bound";
+        record_external_hook_block(
+            &base_ctx.session,
+            agent_id,
+            executor_kind.clone(),
+            "m06_sandbox_isolation",
+            reason,
+        )
+        .await;
+        bail!("{reason}");
+    };
+    let spec = build_external_sandbox_spec(profile, &base_ctx.workspace_root);
+    match provider.provision(&spec).await {
+        Ok(handle) => Ok(Some((Arc::clone(provider), handle))),
+        Err(err) => {
+            let reason = format!("fail-closed: external sandbox provision failed: {err}");
+            record_external_hook_block(
+                &base_ctx.session,
+                agent_id,
+                executor_kind.clone(),
+                "m06_sandbox_isolation",
+                &reason,
+            )
+            .await;
+            bail!("{reason}");
+        }
+    }
+}
+
+pub(super) async fn run_m07_for_external(
+    profile: &ProfileConfig,
+    ctx: &ExecutionContext,
+    outcome: &mut AgentRunOutcome,
+) -> Result<()> {
+    let m07_enabled = profile
+        .plugins
+        .effective_enabled()
+        .iter()
+        .any(|id| id == "m07_deterministic_verifier");
+    if !m07_enabled {
+        return Ok(());
+    }
+    let m07 = &profile.plugins.config.m07_deterministic_verifier;
+    let stop_checklist = build_m07_stop_checklist(m07);
+    if stop_checklist.is_empty() {
+        return Ok(());
+    }
+
+    let verifier = DeterministicVerifierPlugin::new(DeterministicVerifierConfig {
+        stop_checklist,
+        require_all_stop_checks_pass: true,
+        run_stop_without_writes: true,
+        ..DeterministicVerifierConfig::default()
+    });
+    let report = verifier
+        .run_checklist(
+            &ctx.work_dir,
+            ctx.sandbox.as_ref(),
+            ctx.sandbox_handle.as_ref(),
+        )
+        .await;
+
+    ctx.session
+        .append_event(EventEnvelope::new(
+            None,
+            outcome.agent_id.clone(),
+            outcome.executor_kind.clone(),
+            EventPayload::VerificationResult {
+                verifier: "m07_deterministic_verifier".to_owned(),
+                passed: report.passed,
+                summary: report.summary.clone(),
+                diagnostics: report.diagnostics.clone(),
+            },
+        ))
+        .await?;
+
+    if !report.passed {
+        outcome.verified = false;
+        outcome.termination = RunTermination::Blocked {
+            reason: format!(
+                "[DeterministicVerifier] {}:\n{}",
+                report.summary,
+                report.diagnostics.join("\n\n")
+            ),
+        };
+    }
+
+    Ok(())
+}
+
+pub(super) async fn finalize_external_sandbox(
+    profile: &ProfileConfig,
+    workspace_root: &Path,
+    merge_queue: Option<&Arc<dyn WorktreeMergeQueue>>,
+    provisioned: Option<(Arc<dyn SandboxProvider>, SandboxHandle)>,
+    outcome: &mut AgentRunOutcome,
+) -> Result<()> {
+    let Some((provider, handle)) = provisioned else {
+        return Ok(());
+    };
+
+    let mut merge_err: Option<anyhow::Error> = None;
+    if handle.kind == SandboxKind::GitWorktree
+        && profile.sandbox.worktree_auto_merge
+        && outcome.verified
+        && let Some(mq) = merge_queue
+    {
+        let target_branch = resolve_git_target_branch(
+            workspace_root,
+            &profile.plugins.config.m06_sandbox_isolation.worktree_base_branch,
+        );
+        match mq.detect_conflicts(&handle, &target_branch).await {
+            Ok(report) if report.has_conflicts => {
+                outcome.verified = false;
+                outcome.termination = RunTermination::Blocked {
+                    reason: format!(
+                        "worktree merge conflict on {target_branch}: {:?}",
+                        report.conflicting_files
+                    ),
+                };
+            }
+            Ok(_) => match mq.enqueue_rebase_merge(&handle, &target_branch).await {
+                Ok(merge) if !merge.merged => {
+                    outcome.verified = false;
+                    outcome.termination = RunTermination::Blocked {
+                        reason: merge.message,
+                    };
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    outcome.verified = false;
+                    outcome.termination = RunTermination::Blocked {
+                        reason: err.to_string(),
+                    };
+                    merge_err = Some(err.into());
+                }
+            },
+            Err(err) => {
+                outcome.verified = false;
+                outcome.termination = RunTermination::Blocked {
+                    reason: err.to_string(),
+                };
+                merge_err = Some(err.into());
+            }
+        }
+    }
+
+    let teardown_res = provider.teardown(&handle).await;
+    if let Some(err) = merge_err {
+        return Err(err);
+    }
+    teardown_res?;
+    Ok(())
+}
+
+pub(crate) async fn execute_external_with_guards(
+    profile: &ProfileConfig,
+    exec: &dyn AgentExecutor,
+    task: AgentTask,
+    base_ctx: &ExecutionContext,
+    merge_queue: Option<&Arc<dyn WorktreeMergeQueue>>,
+    run_m07: bool,
+) -> Result<AgentRunOutcome> {
+    let exec_kind = exec.kind();
+    validate_external_sandbox_policy(
+        profile,
+        &base_ctx.workspace_root,
+        &base_ctx.session,
+        &base_ctx.agent_id,
+        &task.role,
+        &exec_kind,
+    )
+    .await?;
+
+    let provisioned =
+        provision_external_sandbox(profile, base_ctx, &base_ctx.agent_id, &exec_kind).await?;
+    let mut exec_ctx = base_ctx.clone();
+    if let Some((_, handle)) = &provisioned {
+        exec_ctx.work_dir = handle.work_dir.clone();
+        exec_ctx.sandbox_handle = Some(handle.clone());
+    }
+
+    let exec_res = exec.execute(task, &exec_ctx).await;
+    let mut outcome = match exec_res {
+        Ok(out) => out,
+        Err(err) => {
+            if let Some((provider, handle)) = provisioned {
+                let _ = provider.teardown(&handle).await;
+            }
+            return Err(err.into());
+        }
+    };
+
+    if run_m07 && outcome.verified
+        && let Err(err) = run_m07_for_external(profile, &exec_ctx, &mut outcome).await
+    {
+        if let Some((provider, handle)) = provisioned {
+            let _ = provider.teardown(&handle).await;
+        }
+        return Err(err);
+    }
+
+    finalize_external_sandbox(
+        profile,
+        &base_ctx.workspace_root,
+        merge_queue,
+        provisioned,
+        &mut outcome,
+    )
+    .await?;
+
+    outcome.head_event_id = base_ctx.session.head_event().await?;
+    Ok(outcome)
+}

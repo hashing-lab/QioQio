@@ -64,6 +64,7 @@ regex = "1.13"
 globset = "0.4"
 ipnet = "2.12"
 ignore = "0.4"
+base64 = "0.23"
 tempfile = "3.27"
 
 # Interactive CLI / TUI

@@ -19,8 +19,8 @@ pub use docker::{
 pub use error::{SandboxError, SandboxResult};
 pub use local::LocalProcessProvider;
 pub use net_proxy::{
-    ScopedNetProxy, ScopedNetworkPolicy, cidr_allowed, domain_allowed, is_cloud_metadata_host,
-    is_cloud_metadata_ip,
+    BlockedNetEvent, ScopedNetProxy, ScopedNetworkPolicy, cidr_allowed, domain_allowed,
+    is_cloud_metadata_host, is_cloud_metadata_ip,
 };
 pub use os_sandbox::{
     LocalSandboxConfig, OsNetworkMode, SandboxPolicyInputs, SandboxedPtyOutput,

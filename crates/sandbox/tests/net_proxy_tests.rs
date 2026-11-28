@@ -141,3 +141,60 @@ async fn scoped_net_proxy_auth_cidr_domain_metadata_and_connect_tunnel() {
     assert!(body_str.contains("200 OK") && body_str.ends_with("OK"), "tunnel failed: {body_str}");
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn scoped_net_proxy_dynamic_allowlist_once_and_blocked_events() {
+    let (srv_addr, hits) = spawn_local_http_server().await;
+    let proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
+        allowed_domains: vec!["only.allowed.local".to_owned()],
+        allowed_cidrs: vec![],
+    })
+    .await
+    .unwrap();
+    let auth = b64(&format!("qioqio:{}", proxy.token()));
+    let mut blocked_rx = proxy.subscribe_blocked();
+
+    // 1. Blocked request -> 403 + BlockedNetEvent emitted
+    let req_http = format!(
+        "GET http://127.0.0.1:{}/ HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n",
+        srv_addr.port()
+    );
+    let resp1 = send_proxy_request(proxy.port(), &req_http).await;
+    assert!(resp1.starts_with("HTTP/1.1 403"), "expected 403, got {resp1}");
+    let ev1 = blocked_rx.recv().await.expect("expected BlockedNetEvent");
+    assert_eq!(ev1.target, format!("127.0.0.1:{}", srv_addr.port()));
+    assert!(ev1.reason.contains("127.0.0.1"), "unexpected reason: {}", ev1.reason);
+
+    // 2. Allow once -> first succeeds (200), second fails (403) + emits BlockedNetEvent
+    proxy.add_allowed_domain_once("127.0.0.1").await;
+    let resp2 = send_proxy_request(proxy.port(), &req_http).await;
+    assert!(resp2.starts_with("HTTP/1.1 200") && resp2.ends_with("OK"), "expected 200, got {resp2}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let resp3 = send_proxy_request(proxy.port(), &req_http).await;
+    assert!(resp3.starts_with("HTTP/1.1 403"), "second request after once should 403, got {resp3}");
+    let ev2 = blocked_rx.recv().await.expect("expected second BlockedNetEvent");
+    assert_eq!(ev2.target, format!("127.0.0.1:{}", srv_addr.port()));
+
+    // 3. Session-level allow -> multiple requests succeed
+    proxy.add_allowed_domain("127.0.0.1").await;
+    for _ in 0..2 {
+        let ok = send_proxy_request(proxy.port(), &req_http).await;
+        assert!(ok.starts_with("HTTP/1.1 200") && ok.ends_with("OK"), "expected 200, got {ok}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+    // 4. Cloud metadata remains blocked even if passed to add_allowed_domain / add_allowed_domain_once
+    proxy.add_allowed_domain("169.254.169.254").await;
+    proxy.add_allowed_domain_once("metadata.google.internal").await;
+    for target in ["169.254.169.254:80", "metadata.google.internal:80"] {
+        let meta_resp = send_proxy_request(
+            proxy.port(),
+            &format!("CONNECT {target} HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n"),
+        )
+        .await;
+        assert!(meta_resp.starts_with("HTTP/1.1 403"), "metadata {target} must stay blocked, got {meta_resp}");
+        let meta_ev = blocked_rx.recv().await.expect("expected metadata BlockedNetEvent");
+        assert_eq!(meta_ev.target, target);
+    }
+}

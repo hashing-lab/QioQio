@@ -1,215 +1,41 @@
+use std::path::PathBuf;
 use std::time::Instant;
 
-use qioqio_plugins::m10_safety_guard::{
-    ApprovalRequest, ApprovalResponse, AskUserRequest, AskUserResponse,
-};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use tokio::sync::oneshot;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use qioqio_core::{EventId, ReasoningEffort};
+use qioqio_profiles::{ProfileConfig, QioqioHome, UserAuxConfig};
 
+use crate::auth::scanner::ScannerEnv;
+use crate::i18n::{Locale, TextKey, tr};
+use crate::interactive::clipboard_notify::{encode_osc52, extract_last_code_or_reply};
 use crate::interactive::controller::{
     ControllerEvent, RunUiState, SessionMetrics, TranscriptEntry, TranscriptKind,
 };
+use crate::interactive::distill::PendingDistillSkill;
+use crate::interactive::file_picker::list_workspace_files;
+pub use crate::interactive::hitl::PendingHitlModal;
+use crate::interactive::hud::SwarmHudState;
+use crate::interactive::interception::InterceptionBanner;
+use crate::interactive::onboarding::OnboardingSession;
+use crate::interactive::palette::{
+    PaletteMode, PaletteState, build_command_palette_items, build_effort_picker_items,
+    build_file_picker_items, build_model_picker_items, build_plugins_palette_items,
+    build_provider_picker_items, build_rewind_mode_items, build_rewind_timeline_items,
+    build_session_picker_items, build_settings_palette_items,
+};
+use crate::interactive::paste_pill::{
+    PastePill, insert_pasted_text, take_expanded_text, try_backspace_pill,
+};
+use crate::interactive::rewind::RewindTurnNode;
+use crate::interactive::session_ops::SessionSummary;
+use crate::interactive::settings::{
+    PendingSettingsDiff, SettingScope, load_default_model_and_effort_from_home,
+    load_user_aux_from_home, push_recent_model,
+};
 use crate::interactive::slash::{SLASH_COMMANDS, SlashCommandSpec};
-use crate::interactive::strip_ansi_csi;
-
-/// Active modal overlay waiting for a synchronous operator decision via `ChannelHitlApprover`.
-#[derive(Debug)]
-pub enum PendingHitlModal {
-    Approve {
-        request: ApprovalRequest,
-        reply: Option<oneshot::Sender<ApprovalResponse>>,
-    },
-    AskUser {
-        request: AskUserRequest,
-        reply: Option<oneshot::Sender<AskUserResponse>>,
-        answer: String,
-        cursor_byte: usize,
-        selected_option: Option<usize>,
-    },
-}
-
-impl PendingHitlModal {
-    pub fn approve(
-        request: ApprovalRequest,
-        reply: oneshot::Sender<ApprovalResponse>,
-    ) -> Self {
-        Self::Approve {
-            request,
-            reply: Some(reply),
-        }
-    }
-
-    pub fn ask_user(
-        request: AskUserRequest,
-        reply: oneshot::Sender<AskUserResponse>,
-    ) -> Self {
-        let selected_option = if request.options.is_empty() {
-            None
-        } else {
-            Some(0)
-        };
-        Self::AskUser {
-            request,
-            reply: Some(reply),
-            answer: String::new(),
-            cursor_byte: 0,
-            selected_option,
-        }
-    }
-
-    pub fn send_approval(&mut self, approved: bool, note: Option<String>) {
-        if let Self::Approve { reply, .. } = self
-            && let Some(tx) = reply.take()
-        {
-            let _ = tx.send(ApprovalResponse { approved, note });
-        }
-    }
-
-    pub fn cancel_fail_closed(&mut self) {
-        match self {
-            Self::Approve { reply, .. } => {
-                if let Some(tx) = reply.take() {
-                    let _ = tx.send(ApprovalResponse {
-                        approved: false,
-                        note: Some("cancelled by user".to_owned()),
-                    });
-                }
-            }
-            Self::AskUser { reply, .. } => {
-                if let Some(tx) = reply.take() {
-                    let _ = tx.send(AskUserResponse {
-                        answered: false,
-                        answer: "cancelled by user".to_owned(),
-                    });
-                }
-            }
-        }
-    }
-
-    pub fn submit_ask_user(&mut self) -> Result<(), String> {
-        let Self::AskUser {
-            request,
-            reply,
-            answer,
-            selected_option,
-            ..
-        } = self
-        else {
-            return Ok(());
-        };
-        let trimmed = answer.trim();
-        let chosen = if !trimmed.is_empty() {
-            answer.trim_end_matches(['\r', '\n']).to_owned()
-        } else if let Some(def) = &request.default_option {
-            def.clone()
-        } else if let Some(idx) = *selected_option
-            && let Some(opt) = request.options.get(idx)
-        {
-            opt.clone()
-        } else {
-            return Err("Enter an answer or press Esc to cancel.".to_owned());
-        };
-        if let Some(tx) = reply.take() {
-            let _ = tx.send(AskUserResponse {
-                answered: true,
-                answer: chosen,
-            });
-        }
-        Ok(())
-    }
-
-    pub fn insert_char(&mut self, ch: char) {
-        if let Self::AskUser { answer, cursor_byte, .. } = self && ch != '\n' && ch != '\r' {
-            text_insert_char(answer, cursor_byte, ch);
-        }
-    }
-
-    pub fn insert_str(&mut self, text: &str) {
-        for ch in text.chars() {
-            if ch != '\n' && ch != '\r' {
-                self.insert_char(ch);
-            }
-        }
-    }
-
-    pub fn backspace(&mut self) {
-        if let Self::AskUser { answer, cursor_byte, .. } = self {
-            text_backspace(answer, cursor_byte);
-        }
-    }
-
-    pub fn move_left(&mut self) {
-        if let Self::AskUser { answer, cursor_byte, .. } = self {
-            *cursor_byte = prev_char_boundary(answer, *cursor_byte);
-        }
-    }
-
-    pub fn move_right(&mut self) {
-        if let Self::AskUser { answer, cursor_byte, .. } = self {
-            *cursor_byte = next_char_boundary(answer, *cursor_byte);
-        }
-    }
-
-    pub fn select_prev_option(&mut self) {
-        if let Self::AskUser { request, selected_option, .. } = self && !request.options.is_empty() {
-            *selected_option = Some(match *selected_option {
-                Some(idx) if idx > 0 => idx - 1,
-                _ => request.options.len() - 1,
-            });
-        }
-    }
-
-    pub fn select_next_option(&mut self) {
-        if let Self::AskUser { request, selected_option, .. } = self && !request.options.is_empty() {
-            *selected_option = Some(match *selected_option {
-                Some(idx) => (idx + 1) % request.options.len(),
-                None => 0,
-            });
-        }
-    }
-}
-
-/// Cached visual representation of a single `TranscriptEntry` at a specific terminal width.
-#[derive(Clone, Debug)]
-pub struct TranscriptItem {
-    pub entry: TranscriptEntry,
-    pub collapsed: bool,
-    pub collapsible: bool,
-    cached_width: u16,
-    wrapped_lines: Vec<Line<'static>>,
-}
-
-impl TranscriptItem {
-    pub fn from_entry(entry: TranscriptEntry) -> Self {
-        let collapsible = is_entry_collapsible(&entry);
-        Self {
-            entry,
-            collapsed: collapsible,
-            collapsible,
-            cached_width: 0,
-            wrapped_lines: Vec::new(),
-        }
-    }
-
-    pub fn cached_width(&self) -> u16 {
-        self.cached_width
-    }
-
-    pub fn wrapped_lines(&self) -> &[Line<'static>] {
-        &self.wrapped_lines
-    }
-}
-
-/// Visible viewport slice derived in `O(log N)` from `cumulative_rows`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VisibleSlice {
-    pub first_item: usize,
-    pub skip_lines: usize,
-    pub first_row: usize,
-    pub end_row: usize,
-}
+pub(crate) use crate::interactive::tui_text::{
+    next_char_boundary, prev_char_boundary, text_backspace, text_insert_char,
+};
+pub use crate::interactive::tui_text::{TranscriptItem, VisibleSlice, wrap_transcript_item};
 
 /// Complete UI state for the `ratatui` interactive `chat` frontend.
 pub struct ChatAppState {
@@ -226,14 +52,40 @@ pub struct ChatAppState {
     pub input: String,
     pub cursor_byte: usize,
     pub pending_hitl: Option<PendingHitlModal>,
+    pub onboarding: Option<OnboardingSession>,
+    pub palette: Option<PaletteState>,
+    pub pending_nl_diff: Option<PendingSettingsDiff>,
+    pub pending_distill: Option<PendingDistillSkill>,
+    pub pending_interception: Option<InterceptionBanner>,
+    pub profile_snapshot: ProfileConfig,
+    pub user_aux: UserAuxConfig,
+    pub active_scope: SettingScope,
+    pub synced_scope: SettingScope,
+    pub locale: Locale,
+    pub qioqio_home: PathBuf,
+    pub qioqio_home_explicit: bool,
+    recent_models_overridden: bool,
     pub focused_collapsible: Option<usize>,
     pub last_ctrl_c: Option<Instant>,
     pub transient_notice: Option<String>,
+    pub hud: SwarmHudState,
+    pub workdir: Option<PathBuf>,
+    pub paste_pills: Vec<PastePill>,
+    pub rewind_nodes: Vec<RewindTurnNode>,
     wrap_recompute_count: usize,
 }
 
 impl ChatAppState {
     pub fn new(initial_metrics: SessionMetrics) -> Self {
+        let qioqio_home = if cfg!(test) {
+            PathBuf::from(".qioqio")
+        } else {
+            QioqioHome::resolve(None)
+        };
+        let mut profile_snapshot = ProfileConfig::default();
+        if !initial_metrics.model.trim().is_empty() {
+            profile_snapshot.model.default_model = initial_metrics.model.clone();
+        }
         Self {
             metrics: initial_metrics,
             run_state: RunUiState::Idle,
@@ -248,11 +100,371 @@ impl ChatAppState {
             input: String::new(),
             cursor_byte: 0,
             pending_hitl: None,
+            onboarding: None,
+            palette: None,
+            pending_nl_diff: None,
+            pending_distill: None,
+            pending_interception: None,
+            profile_snapshot,
+            user_aux: UserAuxConfig::default(),
+            active_scope: SettingScope::Session,
+            synced_scope: SettingScope::Session,
+            locale: Locale::EnUs,
+            qioqio_home,
+            qioqio_home_explicit: false,
+            recent_models_overridden: false,
             focused_collapsible: None,
             last_ctrl_c: None,
             transient_notice: None,
+            hud: SwarmHudState::default(),
+            workdir: None,
+            paste_pills: Vec::new(),
+            rewind_nodes: Vec::new(),
             wrap_recompute_count: 0,
         }
+    }
+
+    pub fn metrics(&self) -> &SessionMetrics {
+        &self.metrics
+    }
+
+    pub fn locale(&self) -> Locale {
+        self.locale
+    }
+
+    pub fn set_locale(&mut self, locale: Locale) {
+        self.locale = locale;
+    }
+
+    pub fn set_qioqio_home(&mut self, path: PathBuf) {
+        self.qioqio_home = path.clone();
+        self.qioqio_home_explicit = true;
+        self.hydrate_from_qioqio_home();
+    }
+
+    fn hydrate_from_qioqio_home(&mut self) {
+        let aux = load_user_aux_from_home(&self.qioqio_home);
+        if !self.recent_models_overridden && !aux.recent_models.is_empty() {
+            self.user_aux.recent_models = aux.recent_models;
+        }
+        let (def_model, eff) = load_default_model_and_effort_from_home(&self.qioqio_home);
+        if let Some(m) = def_model {
+            self.profile_snapshot.model.default_model = m;
+        }
+        if let Some(e) = eff {
+            self.profile_snapshot.model.reasoning_effort = Some(e);
+            self.profile_snapshot.model.reasoning_sandwich.execution = e;
+        }
+    }
+
+    pub fn active_palette_mode(&self) -> Option<PaletteMode> {
+        self.palette.as_ref().map(PaletteState::mode)
+    }
+
+    pub fn is_palette_open(&self) -> bool {
+        self.palette.is_some()
+    }
+
+    pub fn set_recent_models(&mut self, models: Vec<String>) {
+        self.user_aux.recent_models = models;
+        self.recent_models_overridden = true;
+    }
+
+    pub fn active_reasoning_effort(&self) -> ReasoningEffort {
+        self.profile_snapshot
+            .model
+            .reasoning_effort
+            .unwrap_or(ReasoningEffort::Medium)
+    }
+
+    pub fn set_active_reasoning_effort(&mut self, effort: ReasoningEffort) {
+        self.profile_snapshot.model.reasoning_effort = Some(effort);
+        self.profile_snapshot.model.reasoning_sandwich.execution = effort;
+    }
+
+    pub fn preview_nl_settings_diff(&mut self, diff: PendingSettingsDiff) {
+        self.palette = None;
+        self.pending_nl_diff = Some(diff);
+    }
+
+    pub fn has_pending_nl_diff(&self) -> bool {
+        self.pending_nl_diff.is_some()
+    }
+
+    pub fn preview_distill_skill(&mut self, pending: PendingDistillSkill) {
+        self.palette = None;
+        self.pending_distill = Some(pending);
+    }
+
+    pub fn push_net_interception_banner(&mut self, target: &str, reason: &str) {
+        self.pending_interception = Some(InterceptionBanner::from_net_event(target, reason));
+    }
+
+    pub fn push_m10_interception_banner(&mut self, tool: &str, reason: &str) {
+        self.pending_interception = Some(InterceptionBanner::from_m10_block(tool, reason));
+    }
+
+    pub fn open_command_palette(&mut self) {
+        let items = build_command_palette_items(
+            &self.profile_snapshot,
+            &self.user_aux,
+            self.active_scope,
+            self.locale,
+        );
+        self.palette = Some(PaletteState::with_items(PaletteMode::CommandPalette, items));
+    }
+
+    pub fn open_slash_command_palette(&mut self) {
+        let items = build_command_palette_items(
+            &self.profile_snapshot,
+            &self.user_aux,
+            self.active_scope,
+            self.locale,
+        );
+        let mut st = PaletteState::with_items(PaletteMode::CommandPalette, items);
+        st.slash_composer_linked = true;
+        st.set_query(self.input.clone());
+        self.palette = Some(st);
+    }
+
+    pub fn open_settings_console(&mut self) {
+        let items = build_settings_palette_items(
+            &self.profile_snapshot,
+            &self.user_aux,
+            self.active_scope,
+            self.locale,
+        );
+        let mut st = PaletteState::with_items(PaletteMode::SettingsConsole, items);
+        st.scope = self.active_scope;
+        self.palette = Some(st);
+    }
+
+    pub fn open_plugins_console(&mut self) {
+        let items = build_plugins_palette_items(
+            &self.profile_snapshot,
+            self.active_scope,
+            self.locale,
+        );
+        let mut st = PaletteState::with_items(PaletteMode::PluginsConsole, items);
+        st.scope = self.active_scope;
+        self.palette = Some(st);
+    }
+
+    pub fn open_model_picker(&mut self) {
+        if self.qioqio_home_explicit && !self.recent_models_overridden {
+            self.hydrate_from_qioqio_home();
+        }
+        let active_model = if self.metrics.model.trim().is_empty() {
+            self.profile_snapshot.model.default_model.clone()
+        } else {
+            self.metrics.model.clone()
+        };
+        let items = build_model_picker_items(&self.user_aux.recent_models, &active_model, &[]);
+        self.palette = Some(PaletteState::with_items(PaletteMode::ModelPicker, items));
+    }
+
+    pub fn open_model_picker_with_models(&mut self, models: &[&str]) {
+        let active_model = if self.metrics.model.trim().is_empty() {
+            self.profile_snapshot.model.default_model.clone()
+        } else {
+            self.metrics.model.clone()
+        };
+        let items = build_model_picker_items(&self.user_aux.recent_models, &active_model, models);
+        self.palette = Some(PaletteState::with_items(PaletteMode::ModelPicker, items));
+    }
+
+    pub fn open_provider_picker(&mut self) {
+        let env = if cfg!(test) {
+            ScannerEnv::default()
+        } else {
+            ScannerEnv::from_env()
+        };
+        let items = build_provider_picker_items(&self.profile_snapshot, &self.qioqio_home, &env);
+        self.palette = Some(PaletteState::with_items(PaletteMode::ProviderPicker, items));
+    }
+
+    pub fn open_effort_picker(&mut self) {
+        let items = build_effort_picker_items(self.active_reasoning_effort());
+        self.palette = Some(PaletteState::with_items(PaletteMode::EffortPicker, items));
+    }
+
+    pub fn set_hud_enabled(&mut self, enabled: bool) {
+        self.hud.enabled = enabled;
+        self.user_aux.hud_enabled = Some(enabled);
+    }
+
+    pub fn is_hud_visible(&self, terminal_width: u16) -> bool {
+        self.hud.enabled && terminal_width >= 85
+    }
+
+    pub fn update_swarm_hud(&mut self, f: impl FnOnce(&mut SwarmHudState)) {
+        f(&mut self.hud);
+    }
+
+    pub fn update_swarm_hud_sample(
+        &mut self,
+        lanes_summary: &str,
+        bb_entries: usize,
+        findings: usize,
+        intent_lock: Option<&str>,
+    ) {
+        self.hud.raw_lanes_override = Some(lanes_summary.to_owned());
+        self.hud.set_blackboard_counts(bb_entries, findings);
+        self.hud.set_intent_lock(intent_lock);
+    }
+
+    pub fn set_context_window(&mut self, tokens: u64) {
+        self.hud.set_context_window(tokens);
+    }
+
+    pub fn set_rewind_nodes_sample(&mut self, nodes: Vec<(&str, &str, usize, usize)>) {
+        self.rewind_nodes = nodes
+            .into_iter()
+            .enumerate()
+            .map(|(i, (eid, prompt, steps, files))| RewindTurnNode {
+                turn_index: i + 1,
+                target_event_id: EventId::from_string(eid),
+                user_event_id: EventId::from_string(eid),
+                timestamp: "00:00:00".to_owned(),
+                prompt_preview: prompt.to_owned(),
+                step_count: steps,
+                changed_files_count: files,
+                snapshot_id: None,
+            })
+            .collect();
+    }
+
+    pub fn open_rewind_picker(&mut self) {
+        let items = build_rewind_timeline_items(&self.rewind_nodes);
+        self.palette = Some(PaletteState::with_items(PaletteMode::RewindTimeline, items));
+    }
+
+    pub fn open_rewind_mode_picker(&mut self, target_event_id: &str) {
+        let items = build_rewind_mode_items(target_event_id, self.locale);
+        self.palette = Some(PaletteState::with_items(PaletteMode::RewindTimeline, items));
+    }
+
+    pub fn open_session_picker(&mut self, sessions: Vec<SessionSummary>) {
+        let items = build_session_picker_items(&sessions);
+        self.palette = Some(PaletteState::with_items(PaletteMode::SessionPicker, items));
+    }
+
+    pub fn set_workdir(&mut self, path: impl Into<PathBuf>) {
+        self.workdir = Some(path.into());
+    }
+
+    pub fn file_picker_candidates(&self) -> Vec<String> {
+        let dir = self
+            .workdir
+            .clone()
+            .or_else(|| std::env::current_dir().ok());
+        dir.map(|d| list_workspace_files(&d, 2000)).unwrap_or_default()
+    }
+
+    pub fn open_file_picker(&mut self, at_byte_offset: Option<usize>) {
+        let items = build_file_picker_items(self.file_picker_candidates());
+        let mut st = PaletteState::with_items(PaletteMode::FilePicker, items);
+        st.at_composer_linked = at_byte_offset;
+        self.palette = Some(st);
+    }
+
+    pub fn handle_bracketed_paste(&mut self, text: &str) {
+        insert_pasted_text(
+            &mut self.input,
+            &mut self.cursor_byte,
+            &mut self.paste_pills,
+            text,
+            self.locale,
+        );
+    }
+
+    pub fn apply_bracketed_paste(&mut self, text: &str) {
+        self.handle_bracketed_paste(text);
+    }
+
+    pub fn take_expanded_input(&mut self) -> String {
+        take_expanded_text(&mut self.input, &mut self.cursor_byte, &mut self.paste_pills)
+    }
+
+    pub fn copy_last_code_or_reply_osc52(&mut self) -> Option<String> {
+        let payload = extract_last_code_or_reply(self.items.iter().map(|it| &it.entry));
+        let Some(text) = payload else {
+            let notice = tr(self.locale, TextKey::Osc52NothingToCopy).to_owned();
+            self.transient_notice = Some(notice.clone());
+            self.push_system_notice(notice);
+            return None;
+        };
+        let seq = encode_osc52(&text);
+        let notice = tr(self.locale, TextKey::Osc52CopiedFmt)
+            .replace("{chars}", &text.chars().count().to_string());
+        self.transient_notice = Some(notice.clone());
+        self.push_system_notice(notice);
+        Some(seq)
+    }
+
+    pub fn cycle_recent_model(&mut self) -> Option<String> {
+        if self.user_aux.recent_models.is_empty() {
+            return None;
+        }
+        let cur = self.metrics.model.trim();
+        let next_idx = self
+            .user_aux
+            .recent_models
+            .iter()
+            .position(|m| m == cur)
+            .map(|i| (i + 1) % self.user_aux.recent_models.len())
+            .unwrap_or(0);
+        let next = self.user_aux.recent_models[next_idx].clone();
+        self.metrics.model = next.clone();
+        self.profile_snapshot.model.default_model = next.clone();
+        Some(next)
+    }
+
+    pub fn record_session_model(&mut self, model: &str) {
+        self.metrics.model = model.to_owned();
+        self.profile_snapshot.model.default_model = model.to_owned();
+        push_recent_model(&mut self.user_aux.recent_models, model);
+    }
+
+    pub fn refresh_open_palette(&mut self) {
+        let Some(cur) = self.palette.as_ref() else {
+            return;
+        };
+        let mode = cur.mode;
+        let query = cur.query.clone();
+        let selected = cur.selected;
+        let section_filter = cur.section_filter;
+        let linked = cur.slash_composer_linked;
+        match mode {
+            PaletteMode::CommandPalette => self.open_command_palette(),
+            PaletteMode::SettingsConsole => self.open_settings_console(),
+            PaletteMode::PluginsConsole => self.open_plugins_console(),
+            PaletteMode::ModelPicker => self.open_model_picker(),
+            PaletteMode::ProviderPicker => self.open_provider_picker(),
+            PaletteMode::EffortPicker => self.open_effort_picker(),
+            _ => return,
+        }
+        if let Some(p) = self.palette.as_mut() {
+            p.section_filter = section_filter;
+            p.slash_composer_linked = linked;
+            p.set_query(query);
+            if !p.filtered_indices.is_empty() {
+                p.selected = selected.min(p.filtered_indices.len().saturating_sub(1));
+            }
+        }
+    }
+
+    pub fn open_onboarding(&mut self) {
+        let env = if cfg!(test) {
+            ScannerEnv::default()
+        } else {
+            ScannerEnv::from_env()
+        };
+        self.onboarding = Some(OnboardingSession::new(
+            self.locale,
+            self.qioqio_home.clone(),
+            &env,
+        ));
     }
 
     pub fn total_rows(&self) -> usize {
@@ -358,6 +570,51 @@ impl ChatAppState {
             ControllerEvent::EventObserved(_) => {}
             ControllerEvent::MetricsUpdated(metrics) => self.metrics = metrics,
             ControllerEvent::HistoryReplaced(entries) => self.replace_history(entries),
+            ControllerEvent::LocaleChanged(locale) => self.locale = locale,
+            ControllerEvent::SettingsSynced {
+                profile,
+                user_aux,
+                scope,
+            } => {
+                self.profile_snapshot = *profile;
+                if !self.recent_models_overridden || !user_aux.recent_models.is_empty() {
+                    self.user_aux = *user_aux;
+                } else {
+                    let preserved = self.user_aux.recent_models.clone();
+                    self.user_aux = *user_aux;
+                    self.user_aux.recent_models = preserved;
+                }
+                self.synced_scope = scope;
+                self.active_scope = scope;
+                if let Some(enabled) = self.user_aux.hud_enabled {
+                    self.hud.enabled = enabled;
+                }
+                self.refresh_open_palette();
+            }
+            ControllerEvent::NlDiffConfirmRequested(diff) => {
+                self.preview_nl_settings_diff(diff);
+            }
+            ControllerEvent::DistillConfirmRequested(pending) => {
+                self.preview_distill_skill(pending);
+            }
+            ControllerEvent::InterceptionRequested(banner) => {
+                self.pending_interception = Some(banner);
+            }
+            ControllerEvent::HudUpdated(hud) => {
+                let win = self.hud.context_window_override;
+                let override_lanes = self.hud.raw_lanes_override.clone();
+                self.hud = hud;
+                if self.hud.context_window_override.is_none() {
+                    self.hud.context_window_override = win;
+                }
+                if self.hud.raw_lanes_override.is_none() {
+                    self.hud.raw_lanes_override = override_lanes;
+                }
+            }
+            ControllerEvent::RewindTimelineUpdated(nodes) => {
+                self.rewind_nodes = nodes;
+            }
+            ControllerEvent::NotifyIdle(_) | ControllerEvent::Osc52Sequence(_) => {}
             ControllerEvent::SystemNotice(msg) => self.push_system_notice(msg),
             ControllerEvent::ErrorNotice(msg) => self.push_error_notice(msg),
             ControllerEvent::ShutdownComplete => self.should_quit = true,
@@ -475,7 +732,11 @@ impl ChatAppState {
     }
 
     pub fn insert_char(&mut self, ch: char) {
-        text_insert_char(&mut self.input, &mut self.cursor_byte, if ch == '\r' { '\n' } else { ch });
+        text_insert_char(
+            &mut self.input,
+            &mut self.cursor_byte,
+            if ch == '\r' { '\n' } else { ch },
+        );
     }
 
     pub fn insert_str(&mut self, text: &str) {
@@ -486,7 +747,9 @@ impl ChatAppState {
     }
 
     pub fn backspace(&mut self) {
-        text_backspace(&mut self.input, &mut self.cursor_byte);
+        if !try_backspace_pill(&mut self.input, &mut self.cursor_byte, &mut self.paste_pills) {
+            text_backspace(&mut self.input, &mut self.cursor_byte);
+        }
     }
 
     pub fn delete(&mut self) {
@@ -520,247 +783,4 @@ impl ChatAppState {
         self.cursor_byte = 0;
         std::mem::take(&mut self.input)
     }
-}
-
-fn is_entry_collapsible(entry: &TranscriptEntry) -> bool {
-    match &entry.kind {
-        TranscriptKind::ToolResult { .. } => {
-            entry.content.lines().count() > 6 || entry.content.len() > 400
-        }
-        TranscriptKind::ToolCall { .. } => {
-            entry.content.lines().count() > 4 || entry.content.len() > 240
-        }
-        TranscriptKind::Compaction { .. } => {
-            entry.content.lines().count() > 6 || entry.content.len() > 400
-        }
-        _ => false,
-    }
-}
-
-fn entry_badge(entry: &TranscriptEntry) -> (String, Style, Style) {
-    let dim = Style::default().fg(Color::DarkGray);
-    let body = Style::default();
-    match &entry.kind {
-        TranscriptKind::User => (
-            "[You] ".to_owned(),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-            body,
-        ),
-        TranscriptKind::Assistant { model, .. } => {
-            let label = if model.trim().is_empty() {
-                "[Assistant] ".to_owned()
-            } else {
-                format!("[Assistant ({model})] ")
-            };
-            (
-                label,
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-                body,
-            )
-        }
-        TranscriptKind::Steering { source } => (
-            format!("[Steering:{source}] "),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-            Style::default().fg(Color::Yellow),
-        ),
-        TranscriptKind::ToolCall { tool_name, .. } => (
-            format!("[Tool -> {tool_name}] "),
-            Style::default()
-                .fg(Color::Blue)
-                .add_modifier(Modifier::BOLD),
-            dim,
-        ),
-        TranscriptKind::ToolResult {
-            tool_name,
-            is_error,
-            duration_ms,
-            ..
-        } => {
-            let status = if *is_error { "ERR" } else { "ok" };
-            let color = if *is_error { Color::Red } else { Color::Green };
-            (
-                format!("[Tool <- {tool_name} {status} {duration_ms}ms] "),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-                if *is_error {
-                    Style::default().fg(Color::Red)
-                } else {
-                    dim
-                },
-            )
-        }
-        TranscriptKind::Verification { verifier, passed } => {
-            let tag = if *passed { "PASS" } else { "FAIL" };
-            let color = if *passed {
-                Color::Magenta
-            } else {
-                Color::Red
-            };
-            (
-                format!("[Verify {verifier}:{tag}] "),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-                body,
-            )
-        }
-        TranscriptKind::HookDecision {
-            plugin_id,
-            decision,
-            ..
-        } => (format!("[Hook {plugin_id}:{decision}] "), dim, dim),
-        TranscriptKind::Blackboard { op, key } => (
-            format!("[BB {op} {key}] "),
-            Style::default().fg(Color::Cyan),
-            dim,
-        ),
-        TranscriptKind::Compaction { .. } => (
-            "[Compaction] ".to_owned(),
-            Style::default().fg(Color::Yellow),
-            dim,
-        ),
-        TranscriptKind::ExternalOutput {
-            executor_id,
-            stream,
-        } => (
-            format!("[{executor_id}:{stream}] "),
-            Style::default().fg(Color::Blue),
-            body,
-        ),
-        TranscriptKind::System => (
-            "[System] ".to_owned(),
-            Style::default().fg(Color::Gray),
-            Style::default().fg(Color::Gray),
-        ),
-        TranscriptKind::Error => (
-            "[Error] ".to_owned(),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            Style::default().fg(Color::Red),
-        ),
-    }
-}
-
-/// Pre-wraps a single `TranscriptItem` into styled `Line`s using `unicode-width`.
-pub fn wrap_transcript_item(item: &mut TranscriptItem, width: u16) {
-    let max_w = usize::from(width.max(1));
-    let (badge, badge_style, body_style) = entry_badge(&item.entry);
-    let cleaned = strip_ansi_csi(&item.entry.content).replace('\t', "    ");
-
-    let display_body = if item.collapsible && item.collapsed {
-        let total_lines = cleaned.lines().count().max(1);
-        let preview = cleaned
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("(empty)");
-        let clipped = clip_to_display_width(preview, max_w.saturating_sub(12).max(16));
-        format!("{clipped} [Ctrl+O to expand ({total_lines} lines)]")
-    } else {
-        cleaned
-    };
-
-    let mut out = Vec::new();
-    let mut is_first_logical = true;
-    for raw_line in display_body.split('\n') {
-        let line_text = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        let mut col = 0usize;
-
-        if is_first_logical {
-            is_first_logical = false;
-            spans.push(Span::styled(badge.clone(), badge_style));
-            col = UnicodeWidthStr::width(badge.as_str());
-        } else {
-            let indent = if max_w > 2 { "  " } else { "" };
-            if !indent.is_empty() {
-                spans.push(Span::raw(indent.to_owned()));
-                col = 2;
-            }
-        }
-
-        let mut chunk = String::new();
-        for ch in line_text.chars() {
-            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if col > 0 && col + cw > max_w {
-                if !chunk.is_empty() {
-                    spans.push(Span::styled(std::mem::take(&mut chunk), body_style));
-                }
-                out.push(Line::from(std::mem::take(&mut spans)));
-                let indent = if max_w > 2 { "  " } else { "" };
-                if !indent.is_empty() {
-                    spans.push(Span::raw(indent.to_owned()));
-                    col = 2;
-                } else {
-                    col = 0;
-                }
-            }
-            chunk.push(ch);
-            col = col.saturating_add(cw);
-        }
-
-        if !chunk.is_empty() || spans.is_empty() {
-            spans.push(Span::styled(chunk, body_style));
-        }
-        out.push(Line::from(spans));
-    }
-
-    if out.is_empty() {
-        out.push(Line::from(Span::styled(badge, badge_style)));
-    }
-    item.cached_width = width.max(1);
-    item.wrapped_lines = out;
-}
-
-fn clip_to_display_width(text: &str, max_cols: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + cw > max_cols {
-            out.push_str("...");
-            break;
-        }
-        out.push(ch);
-        used += cw;
-    }
-    out
-}
-
-fn text_insert_char(buf: &mut String, cursor_byte: &mut usize, ch: char) {
-    let pos = (*cursor_byte).min(buf.len());
-    buf.insert(pos, ch);
-    *cursor_byte = pos + ch.len_utf8();
-}
-
-fn text_backspace(buf: &mut String, cursor_byte: &mut usize) {
-    if *cursor_byte > 0 && *cursor_byte <= buf.len() {
-        let prev = prev_char_boundary(buf, *cursor_byte);
-        buf.drain(prev..*cursor_byte);
-        *cursor_byte = prev;
-    }
-}
-
-pub(crate) fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    if idx == 0 {
-        return 0;
-    }
-    let mut i = idx.min(s.len()).saturating_sub(1);
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-pub(crate) fn next_char_boundary(s: &str, idx: usize) -> usize {
-    if idx >= s.len() {
-        return s.len();
-    }
-    let mut i = idx.saturating_add(1);
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i.min(s.len())
 }

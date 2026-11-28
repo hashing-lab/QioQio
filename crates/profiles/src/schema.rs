@@ -1277,3 +1277,26 @@ impl SandboxConfig {
         }
     }
 }
+
+/// Auxiliary user-level UI/UX/Auth configuration sections extracted from
+/// `[ui]`, `[ux]`, and `[auth]` top-level TOML tables prior to `ProfileConfig`
+/// deserialization (preserving `#[serde(deny_unknown_fields)]` on `ProfileConfig`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UserAuxConfig {
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub default_ui: Option<String>,
+    #[serde(default)]
+    pub bell_on_idle: Option<bool>,
+    #[serde(default)]
+    pub hud_enabled: Option<bool>,
+    #[serde(default)]
+    pub recent_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<toml::Table>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ux: Option<toml::Table>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<toml::Table>,
+}

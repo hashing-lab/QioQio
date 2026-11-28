@@ -32,6 +32,9 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
         None => {
             qioqio_cli::interactive::run_chat(cli.chat, log_sink).await?;
         }
+        Some(Commands::Setup(args)) => {
+            qioqio_cli::interactive::onboarding::run_setup_cli(args).await?;
+        }
         Some(Commands::Run(args)) => {
             let as_json = args.json;
             let outcome = wiring::exec_run(*args).await?;

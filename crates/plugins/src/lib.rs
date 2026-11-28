@@ -44,7 +44,7 @@ pub use m09_model_router::{
 };
 pub use m10_safety_guard::{
     ApprovalRequest, ApprovalResponse, AskUserRequest, AskUserResponse, AskUserTool,
-    FailClosedHitlApprover, HitlApprover, SafetyGuardConfig, SafetyGuardPlugin,
+    FailClosedHitlApprover, HitlApprover, Redactor, SafetyGuardConfig, SafetyGuardPlugin,
     canonicalize_with_nonexistent_tail, collect_workspace_env_secrets, default_high_risk_command_patterns,
     default_sensitive_file_globs,
 };

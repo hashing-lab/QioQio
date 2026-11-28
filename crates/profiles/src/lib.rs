@@ -7,8 +7,9 @@ pub mod schema;
 
 pub use error::{ProfileError, ProfileResult};
 pub use loader::{
-    APPEND_DIRECTIVE, CORE_DEFAULTS_TOML, CliOp, CliOverrides, ProfileLoader, ProfileSource,
-    UNSET_SENTINEL, deep_merge_toml, strip_unset_sentinels,
+    APPEND_DIRECTIVE, CORE_DEFAULTS_TOML, CliOp, CliOverrides, FiveLayerSources, LoadedProfile,
+    ProfileLoader, ProfileSource, QioqioHome, UNSET_SENTINEL, deep_merge_toml,
+    extract_user_aux_config, load_effective_profile_with_user, strip_unset_sentinels,
 };
 pub use recommender::{
     CANONICAL_SCENARIOS, DEFAULT_LLM_CLASSIFIER_TIMEOUT, RecommendInput, RecommendationSource,
@@ -24,7 +25,7 @@ pub use schema::{
     M10SafetyGuardConfig, M11MultiAgentOrchestratorConfig, M12TemporaryScaffoldsConfig,
     ModelDefaultsConfig, NetworkPolicy, PluginConfigs, PluginsConfig, ProfileConfig,
     ReasoningSandwichConfig, RoleBinding, SCAFFOLD_PLUGIN_IDS, SafetyConfig, SandboxConfig,
-    ScenarioMetaConfig, TopologyKind,
+    ScenarioMetaConfig, TopologyKind, UserAuxConfig,
 };
 
 pub use qioqio_core::{

@@ -11,7 +11,7 @@
 ## 核心架构特性
 
 - **无重型 RAG / 无向量库**：不使用 Qdrant、pgvector、Neo4j 或常驻 Embedding 索引；坚持 `ripgrep` / `ast-grep` 实时精确检索、`SKILL.md` 三阶段渐进披露、共享黑板（`JSONL+Git` / `SQLite WAL`）与文件状态。
-- **零 `cdylib` 热插拔**：内置 `M01`–`M12` 插件全部为静态编译的异步 `HarnessPlugin` Trait 对象，支持 4 层声明式 TOML 装配与运行期可逆启停。
+- **零 `cdylib` 热插拔**：内置 `M01`–`M12` 插件全部为静态编译的异步 `HarnessPlugin` Trait 对象，支持 **5 层声明式 TOML 装配**（`CoreDefaults -> User ($QIOQIO_HOME/config.toml) -> Model -> Scenario -> Project (.qioqio/profile.toml) + Overlays`）与运行期交互式可逆启停（`🟢 Live` / `🟡 Reset Prefix`）。
 - **树状事件溯源**：全量事件以不可变 `EventEnvelope` 写入 `events.jsonl`（配合 `<log>.head` 原子 sidecar），支持 `replay` 与 `tree --rollback` 无损分叉回放。
 - **KV-Cache 优先纪律**：`static_system_prefix` 严格静态，工具 Schema 按 `BTreeMap` 递归规范化排序，角色/延迟工具可见性通过 `visible_tool_mask` 控制。
 - **Bitter Lesson 耐久分级**：插件显式声明 `Substrate` / `Capability` / `Scaffold`（含 90 天过期时间），支持 `--disable-scaffolds` 与 `--compare-deletion` 一键执行 Deletion Test。
@@ -164,25 +164,23 @@ QIOQIO_OFFLINE=1 $BIN chat \
   --prompt "总结当前目录状态"
 ```
 
-- **常用 Slash 命令**（TUI 与 Plain REPL 共享）：
-  - `/help`（或 `/?`）：显示全部交互命令；
-  - `/stats`：查看当前活跃 `<log>.head` 谱系的事件、工具耗时、Token 与 KV-Cache 命中率统计；
-  - `/tree` 与 `/tree rollback <event_id>`：查看事件树并以完整 ID 或 `>= 6` 字符唯一前缀无损回滚 `.head` 与会话上下文（运行中不可执行变更操作）；
-  - `/bb`（或 `/bb list`）与 `/bb read <key>`：查看黑板条目与活跃意图锁租约；
-  - `/compact`：手动触发 L2 上下文压缩并保留 `pinned_constraints`（运行中不可执行）；
-  - `/clear`：仅清空当前界面视图，不修改 `events.jsonl`；
-  - `/mouse`：在 TUI 模式下切换鼠标捕获；
-  - `/exit` / `/quit`：等待/取消清理持久沙箱并安全退出（退出码 `0`）。
-- **TUI 快捷键与异步安全交互（`--ui tui`）**：
-  - **输入与发送**：`Enter` 发送（当轮次正在运行中发送普通文本时，立即作为 `SteeringMessage` 注入下一执行波次）；`Shift+Enter` / `Alt+Enter` / `Ctrl+J` 换行；`Tab` 自动补全 `/` 命令；
-  - **视图与复制**：`Ctrl+O` 展开/折叠长工具输出摘要；`F2`（或 `/mouse`）切换鼠标捕获以便使用终端原生选中复制；`PageUp` / `PageDown` / `Up` / `Down` / 鼠标滚轮 / `Home` / `End`（输入非空时使用 `Ctrl+Home` / `Ctrl+End`）上下滚动；
-  - **中断与退出**：运行中或等待审批时单按 `Ctrl+C` 仅取消当前轮次（不退出进程）；空闲状态下 `1.5s` 内连按两次 `Ctrl+C` 或按 `Ctrl+D` 安全退出；
-  - **异步人工审批（HITL / `ask_user`）**：高危工具审批弹窗按 `[Y]` 同意、`[N]` 或 `[Esc]` 拒绝；`ask_user` 弹窗支持 `[Up]/[Down]` 选择候选项、`[Enter]` 提交、`[Esc]` 拒绝；按下 `Ctrl+C` 或断连时严格 Fail-Closed 拒绝。
+- **常用 Slash 命令**（共 30 条规范命令，TUI 与 Plain REPL 共享，全部 `/` 字面量保持英文，说明支持 `zh-CN` / `en-US` 双语）：
+  - **引导、语言与凭据诊断**：`/setup`（5 步向导与跨 Agent 凭据扫描）、`/lang [zh|en]`、`/login` / `/logout`、`/provider`、`/status`、`/doctor`；
+  - **动态设置与模型热切换**：`/settings`（`/config`，支持自然语言 Diff 确认与 `Session`/`User`/`Project` 三档 Scope）、`/plugins`（`M01`–`M12` 热插拔）、`/model [name]`、`/effort <low|medium|high|max>`；
+  - **时间机器、自进化、多 Agent 与黑板**：`/rewind`（仅记忆 vs 记忆+工作区快照双模式回退）、`/distill [skill-name]`（从验证通过的故障自愈谱系预览并写入 4 段式 `SKILL.md`，自动 `M02::refresh_index`）、`/new`、`/resume`、`/copy`（OSC 52 复制）、`/hud`、`/stats`、`/tree` / `/tree rollback <event_id>`、`/bb` / `/bb read <key>` / `/bb write <key> <value>`；
+  - **视图与会话控制**：`/compact`、`/clear`、`/mouse`、`/help`（`/?`）、`/exit` / `/quit`。
+- **TUI 快捷键与交互功能（`--ui tui`）**：
+  - **统一调色盘与热切换**：`Ctrl+K` 打开全局命令/设置/插件/模型/文件调色盘；`Ctrl+P` 轮换近期模型；`Ctrl+S` 保存全局默认模型与推理深度；`Alt+H` 显隐多 Agent Swarm HUD（底部显示 `[Ctx XX%]` / `[Cache XX%]`）；
+  - **输入、文件引用与 Shell 转义**：`Enter` 发送（运行中发送普通文本作为 `SteeringMessage` 注入）；`Shift+Enter` / `Alt+Enter` / `Ctrl+J` 换行；`Tab` 补全 `/` 命令；`@` 弹出工作区文件选择器；`!<cmd>`（注入下轮上下文）与 `!!<cmd>`（仅本地显示）在受限沙箱内运行；超长/多行粘贴自动折叠为 Paste Pill；
+  - **视图、复制与通知**：`Ctrl+O` 展开/折叠工具输出；`Ctrl+Y`（或 `/copy`）通过 OSC 52 复制最新代码块/回复；`F2`（或 `/mouse`）切换鼠标捕获；长轮次完成或 HITL 时触发 Bell + OSC 9；
+  - **可操作拦截横幅与 `/distill` Toast**：`ScopedNetProxy` 拦截时实时弹出 `[1] Allow once` / `[2] Allow in session/config` / `[3] Keep blocked` 横幅（绝不放宽 `os_sandbox` `$HOME` 封锁）；回合在报错/重试后通过验证时自动弹出 `/distill` 提示；
+  - **中断与退出 / HITL**：运行中单按 `Ctrl+C` 仅取消当前轮次；空闲时 `1.5s` 内连按两次 `Ctrl+C` 或按 `Ctrl+D` 安全退出；HITL 弹窗按 `[Y]`/`[N]`/`[Esc]` 异步决策（断连/`Ctrl+C` 严格 Fail-Closed）。
 
-### 3. 零参数直连真实 LLM（支持官方 & 第三方 Anthropic / OpenAI 兼容网关）
+### 3. 首次引导向导（`qioqio-harness setup`）与零参数直连真实 LLM
 
 1. 确保**未设置** `QIOQIO_OFFLINE=1`（或执行 `unset QIOQIO_OFFLINE`）。
-2. 设置对应环境变量（或一次性写入 `~/.qioqio/config.toml` / `<workdir>/.qioqio/config.toml`，程序启动时会自动加载），之后**直接运行二进制即可进入交互式对话**（无需传 `--profile`、`--profile-overlay` 或 `chat`）：
+2. **推荐：运行 `qioqio-harness setup`（或在首次交互式 TTY 启动时由自动引导触发）**，完成语言选择（`zh-CN`/`en-US`）、本机已有 Agent 凭据扫描（支持 `import` 或 `external_ref` 原位引用，以 `0600` 权限写入 `$QIOQIO_HOME/credentials.toml`）、默认模型与环境快检；也可随时在对话中运行 `/login`、`/model` 或 `/lang`。
+3. 如需通过环境变量或手工配置直连，设置对应变量（或写入 `$QIOQIO_HOME/config.toml` / `<workdir>/.qioqio/profile.toml`），之后**直接运行二进制即可进入交互式对话**：
 
 ```bash
 # 方式 A：官方或第三方 Anthropic 协议网关（例如中转站 / 智谱 / MiniMax / Kimi）
@@ -225,10 +223,10 @@ export ANTHROPIC_API_KEY="sk-..."
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 系统总览、9-Crate 零泄漏 DAG、双循环引擎与 6 阶段洋葱钩子 |
 | [docs/AGENTS.md](docs/AGENTS.md) | `<= 100` 行的仓库导航地图（根目录 [AGENTS.md](AGENTS.md) 软链接至该文件） |
-| [docs/CONFIG_AND_PROFILES.md](docs/CONFIG_AND_PROFILES.md) | 4 层 TOML 合并引擎、`$unset`/`$append` 语法、完整 Schema 与 `QIOQIO_*` 环境变量手册 |
+| [docs/CONFIG_AND_PROFILES.md](docs/CONFIG_AND_PROFILES.md) | 5 层 TOML 合并引擎（含 `$QIOQIO_HOME` / `UserAuxConfig`）、`$unset`/`$append` 语法、完整 Schema 与 `QIOQIO_*` 环境变量手册 |
 | [docs/EVALS_AND_DELETION_TEST.md](docs/EVALS_AND_DELETION_TEST.md) | `EvalSuiteManifest` / `MockScript` Schema、消融指标、回归用例提炼与 M12 删除测试 SOP |
-| [docs/EXTENDING.md](docs/EXTENDING.md) | `SKILL.md` 三阶段技能包编写指南与内置 `HarnessPlugin` 开发/注册规范 |
-| [docs/SECURITY_AND_SANDBOX.md](docs/SECURITY_AND_SANDBOX.md) | M10 Fail-Closed 安全围栏、3 层沙箱、HITL 策略及渗透沙箱容器构建清单 |
+| [docs/EXTENDING.md](docs/EXTENDING.md) | `SKILL.md` 三阶段技能包、`/distill`（`ACE-Lite`）自进化与内置 `HarnessPlugin` 开发/注册规范 |
+| [docs/SECURITY_AND_SANDBOX.md](docs/SECURITY_AND_SANDBOX.md) | M10 Fail-Closed 安全围栏、3 层沙箱、`ScopedNetProxy` 拦截横幅、宿主机凭据隔离与渗透沙箱清单 |
 | [docs/EXTERNAL_AGENTS.md](docs/EXTERNAL_AGENTS.md) | Claude Code / Pi-Agent / Codex / Gemini CLI / OpenCode ACP 接入与排障手册 |
-| [docs/PROTOCOLS_AND_SCHEMAS.md](docs/PROTOCOLS_AND_SCHEMAS.md) | CLI 9 子命令（含 `chat` 交互式会话）输出契约、`bb-mcp` 工具 Schema 与树状事件日志规范 |
+| [docs/PROTOCOLS_AND_SCHEMAS.md](docs/PROTOCOLS_AND_SCHEMAS.md) | CLI 10 子命令（含 `setup` 与 `chat` 30 条 Slash 命令）、`bb-mcp` 工具 Schema 与树状事件日志规范 |
 | [DELIVERY_SUMMARY.md](DELIVERY_SUMMARY.md) | 首版交付里程碑归档记录（含各 Crate 文件清单与原始验收报告） |

@@ -16,7 +16,12 @@ use qioqio_plugins::m06_sandbox_isolation::{
     PLUGIN_ID as M06_PLUGIN_ID, SandboxIsolationConfig, SandboxIsolationPlugin,
 };
 use qioqio_profiles::BlackboardBackend;
-use tokio::sync::RwLock;
+use qioqio_sandbox::{BlockedNetEvent, ScopedNetProxy};
+use tokio::sync::{RwLock, broadcast, mpsc};
+
+use crate::wiring::SandboxProxySource;
+
+pub(crate) type ProxyObserverTx = mpsc::UnboundedSender<(Arc<ScopedNetProxy>, broadcast::Receiver<BlockedNetEvent>)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunUiState {
@@ -217,6 +222,8 @@ pub struct PersistentSandboxPlugin {
     merge_queue: Option<Arc<dyn WorktreeMergeQueue>>,
     inner: SandboxIsolationPlugin,
     cached_handles: RwLock<BTreeMap<SessionId, CachedSandboxEntry>>,
+    proxy_source: SandboxProxySource,
+    proxy_tx: Option<ProxyObserverTx>,
 }
 
 impl PersistentSandboxPlugin {
@@ -245,7 +252,15 @@ impl PersistentSandboxPlugin {
             merge_queue,
             inner,
             cached_handles: RwLock::new(BTreeMap::new()),
+            proxy_source: SandboxProxySource::None,
+            proxy_tx: None,
         }
+    }
+
+    pub(crate) fn with_proxy_observer(mut self, proxy_source: SandboxProxySource, proxy_tx: ProxyObserverTx) -> Self {
+        self.proxy_source = proxy_source;
+        self.proxy_tx = Some(proxy_tx);
+        self
     }
 
     pub async fn current_handle(&self, session_id: &SessionId) -> Option<SandboxHandle> {
@@ -332,6 +347,11 @@ impl HarnessPlugin for PersistentSandboxPlugin {
             && let Some(handle) = start.sandbox_handle.clone()
             && let Some(provider) = self.provider.as_ref().or(ctx.sandbox.as_ref()).cloned()
         {
+            if let Some(tx) = &self.proxy_tx
+                && let Some(proxy) = self.proxy_source.proxy_for_handle(&handle.id)
+            {
+                let _ = tx.send((Arc::clone(&proxy), proxy.subscribe_blocked()));
+            }
             self.cached_handles.write().await.insert(
                 ctx.session_id.clone(),
                 CachedSandboxEntry { provider, handle, last_verified: false },

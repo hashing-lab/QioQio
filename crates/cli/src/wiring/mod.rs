@@ -1,0 +1,59 @@
+//! Profile loading, LLM/sandbox/plugin wiring, ACP policy guards, and CLI subcommand execution.
+
+pub mod acp_eval;
+pub mod acp_exec;
+pub mod acp_guard;
+pub mod acp_scan;
+pub mod assembly;
+pub mod blackboard;
+pub mod commands;
+pub mod debate;
+pub mod eval_cmd;
+pub mod exec_run;
+pub mod external_exec;
+pub mod llm;
+pub mod orchestration;
+pub mod plugin_configs;
+pub mod profile;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_acp;
+#[cfg(test)]
+mod tests_acp_hardening;
+#[cfg(test)]
+mod tests_acp_it6;
+#[cfg(test)]
+mod tests_replay;
+
+pub(crate) const DEFAULT_STATIC_PREFIX: &str = "You are qioqio-harness, an autonomous software engineering, security audit, and multi-agent reasoning harness.";
+
+pub(crate) use acp_exec::{build_acp_executor, build_generic_cli_executor};
+#[allow(unused_imports)]
+pub(crate) use assembly::{assemble_plugins_and_tools, assemble_plugins_and_tools_with_handles};
+pub use blackboard::{exec_bb, exec_bb_mcp};
+pub(crate) use blackboard::{open_blackboard_store, resolve_blackboard_path};
+pub(crate) use commands::compute_replay_stats;
+pub use commands::{
+    exec_agents, exec_recommend, exec_replay, exec_tree, format_replay_stats_text,
+};
+pub(crate) use debate::run_coordinated_group_debate;
+pub use eval_cmd::exec_eval;
+pub use exec_run::exec_run;
+pub(crate) use exec_run::{effective_model_for_role, is_external_executor, make_agent_task};
+pub(crate) use external_exec::{build_external_sandbox_spec, execute_external_with_guards};
+#[allow(unused_imports)]
+pub(crate) use llm::{build_llm_for_role, build_llm_for_role_with_guard};
+pub(crate) use orchestration::run_hybrid_orchestration;
+#[allow(unused_imports)]
+pub(crate) use plugin_configs::{
+    SandboxProxySource, build_local_sandbox_config, build_m06_sandbox_config,
+    build_sandbox_provider, build_sandbox_provider_with_proxy,
+};
+pub use profile::{load_effective_profile, load_effective_profile_5layer, resolve_profiles_dir};
+#[cfg(test)]
+pub(crate) use profile::load_effective_profile_5layer_with;
+pub(crate) use profile::{
+    apply_env_profile_defaults, is_offline_env, parse_sandbox_kind_str,
+};

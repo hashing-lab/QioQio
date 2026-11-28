@@ -65,6 +65,17 @@ appendices:
 3. 若出现编译或 Clippy 错误，修复后重跑，禁止跳过失败项直接结束。
 ```
 
+### 5. `/distill [skill-name]`（`ACE-Lite` 交互式技能自进化）
+
+在 `qioqio-harness chat` 中，当单轮任务先经历工具报错或 `M07` 验证重试（`ToolResult { is_error: true }` / `VerificationResult { passed: false }` / `HookDecision::Retry`），随后自我修复并通过确定性验证（`outcome.verified == true`）时：
+- **非侵入式提示 Toast**：控制器自动给出双语提示，建议执行 `/distill [skill-name]` 沉淀可复用经验。
+- **宿主侧隔离蒸馏（`crates/cli/src/interactive/distill.rs`）**：
+  - 仅在宿主控制器中读取当前 `events.jsonl` 活跃谱系（对比失败/重试步骤与最终成功/验证步骤），严禁在沙箱子进程内写技能；
+  - 全部文本经 `SecretRedactor` 脱敏为 `[REDACTED]` 后生成标准 4 段式 `SKILL.md`（含合法 `SkillFrontmatter` YAML 与 `## When to Use`、`## Procedure`、`## Pitfalls`、`## Verification` 四个章节）；在离线/Mock 环境下使用确定性模板蒸馏，仅在联网且无 `--mock-script` 时可选调用活跃 LLM 润色（仍经 `SecretRedactor` 双向脱敏与 `parse_skill_md` 校验）；
+  - `<skill-name>` 严格校验为单级安全目录名 `[A-Za-z0-9_-]+`（拒绝 `.`、`..`、`/`、`\` 与软链逃逸；省略时自动生成安全 slug）；
+  - 预览并等待用户显式确认（`Enter`/`y` 写入，已存在同名文件时给出覆盖警告；`Esc`/`n` 取消不落盘）；
+  - 写入 `<workdir>/.agents/skills/<skill-name>/SKILL.md` 后，立即调用 `ProgressiveSkillsPlugin::refresh_index(workspace_root, work_dir)`，确保**同一会话的下一轮**即可通过 `skill_load(name="<skill-name>", section="body")` 立即加载。
+
 ---
 
 ## Part B · 开发内置 `HarnessPlugin`（面向开发者）
@@ -117,5 +128,5 @@ Durability::Scaffold {
    - 将 `"m13_example"` 加入 `KNOWN_PLUGIN_IDS`（若为 `Scaffold`，同步加入 `SCAFFOLD_PLUGIN_IDS`）；
    - 在 `PluginConfigs` 增加 `pub m13_example: M13ExampleConfig`（带 `#[serde(deny_unknown_fields)]`）。
 3. 在 `crates/profiles/src/loader.rs` 的 `CORE_DEFAULTS_TOML` 中添加 `[plugins.config.m13_example]` 默认块（及视需要加入 `plugins.enabled`）。
-4. 在 `crates/cli/src/wiring.rs` 的 `assemble_plugins_and_tools` `match plugin_id.as_str()` 分支中完成配置映射与 `pm.mount(...)`。
+4. 在 `crates/cli/src/wiring/assembly.rs` 的 `assemble_plugins_and_tools_with_handles` `match plugin_id.as_str()` 分支中完成配置映射与 `pm.mount(...)`；如需支持交互式热插拔与双语文案，同步在 `crates/cli/src/interactive/settings_catalog.rs` 与 `crates/cli/src/i18n/{mod,en_us,zh_cn}.rs` 注册条目（`MessageCatalog` / `TextKey`）。
 5. 为插件编写单元测试及 `PluginManager::unmount` 可逆卸载测试。

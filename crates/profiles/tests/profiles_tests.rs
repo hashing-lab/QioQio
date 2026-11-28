@@ -10,8 +10,9 @@ use qioqio_core::{
 };
 use qioqio_profiles::{
     AcpMcpInjectionMode, AcpPermissionPolicyConfig, AcpTemplate, BlackboardBackend, CliOverrides,
-    NetworkPolicy, ProfileConfig, ProfileError, ProfileLoader, ProfileSource, RecommendInput,
-    RecommendationSource, RoleBinding, SafetyLevel, TaskRecommender, TopologyKind,
+    FiveLayerSources, NetworkPolicy, ProfileConfig, ProfileError, ProfileLoader, ProfileSource,
+    QioqioHome, RecommendInput, RecommendationSource, RoleBinding, SafetyLevel, TaskRecommender,
+    TopologyKind,
 };
 
 fn workspace_profiles_dir() -> PathBuf {
@@ -1355,6 +1356,230 @@ acp_permission_policy = "approve_safe_and_blackboard"
     assert_eq!(
         resolved.effective_acp_permission_policy(),
         AcpPermissionPolicyConfig::ApproveSafeAndBlackboard
+    );
+}
+
+#[test]
+fn qioqio_home_resolution_precedence() {
+    use std::ffi::OsStr;
+
+    let explicit = PathBuf::from("/custom/override");
+    assert_eq!(
+        QioqioHome::resolve_with(
+            Some(&explicit),
+            Some(OsStr::new("/env/qioqio")),
+            Some(OsStr::new("/home/alice")),
+            Some(OsStr::new("C:\\Users\\alice")),
+        ),
+        explicit
+    );
+
+    assert_eq!(
+        QioqioHome::resolve_with(
+            None,
+            Some(OsStr::new("/env/qioqio")),
+            Some(OsStr::new("/home/alice")),
+            Some(OsStr::new("C:\\Users\\alice")),
+        ),
+        PathBuf::from("/env/qioqio")
+    );
+
+    assert_eq!(
+        QioqioHome::resolve_with(
+            None,
+            Some(OsStr::new("   ")),
+            Some(OsStr::new("/home/alice")),
+            Some(OsStr::new("C:\\Users\\alice")),
+        ),
+        PathBuf::from("/home/alice/.qioqio")
+    );
+
+    assert_eq!(
+        QioqioHome::resolve_with(
+            None,
+            None,
+            None,
+            Some(OsStr::new("C:\\Users\\alice")),
+        ),
+        PathBuf::from("C:\\Users\\alice/.qioqio")
+    );
+
+    let home = PathBuf::from("/tmp/qioqio_home");
+    assert_eq!(
+        QioqioHome::config_path(&home),
+        PathBuf::from("/tmp/qioqio_home/config.toml")
+    );
+    assert_eq!(
+        QioqioHome::credentials_path(&home),
+        PathBuf::from("/tmp/qioqio_home/credentials.toml")
+    );
+}
+
+#[test]
+fn five_layer_precedence_and_user_aux_extraction() {
+    let user = ProfileSource::inline(
+        "user",
+        r#"
+[ui]
+language = "zh-CN"
+default_ui = "tui"
+
+[ux]
+bell_on_idle = true
+hud_enabled = true
+recent_models = ["user-model-a", "user-model-b"]
+
+[auth]
+default_provider = "openrouter"
+custom_future_flag = true
+
+[model]
+default_model = "user-model"
+
+[roles.worker]
+model = "user-worker"
+"#,
+    );
+    let model = ProfileSource::inline(
+        "model",
+        r#"
+[model]
+default_model = "model-layer"
+"#,
+    );
+    let scenario = ProfileSource::inline(
+        "scenario",
+        r#"
+[model]
+default_model = "scenario-layer"
+"#,
+    );
+    let project_compat = ProfileSource::inline(
+        "project_compat",
+        r#"
+[model]
+default_model = "project-compat"
+
+[ux]
+hud_enabled = false
+"#,
+    );
+    let project_canonical = ProfileSource::inline(
+        "project_canonical",
+        r#"
+[model]
+default_model = "project-canonical"
+"#,
+    );
+    let cli_overlay = ProfileSource::inline(
+        "cli_overlay",
+        r#"
+[roles.worker]
+model = "cli-overlay-worker"
+"#,
+    );
+    let mut cli_overrides = CliOverrides::default();
+    cli_overrides.set("model.default_model", "cli-override-model".into());
+
+    let project_overlays = [project_compat, project_canonical];
+    let cli_overlays = [cli_overlay];
+    let loaded = ProfileLoader::load_five_layer(&FiveLayerSources {
+        user: Some(&user),
+        model: Some(&model),
+        scenario: Some(&scenario),
+        project_overlays: &project_overlays,
+        cli_overlays: &cli_overlays,
+        cli_overrides: Some(&cli_overrides),
+    })
+    .expect("5-layer profile with [ui]/[ux]/[auth] should load cleanly");
+
+    // Precedence check:
+    // CliOverrides > CLI Overlay > Project (.qioqio/profile.toml > .qioqio/config.toml) > Scenario > Model > User > CoreDefaults
+    assert_eq!(loaded.profile.model.default_model, "cli-override-model");
+    assert_eq!(
+        loaded.profile.roles["worker"].model.as_deref(),
+        Some("cli-overlay-worker")
+    );
+
+    // Verify User < Model < Scenario < Project without CLI layer:
+    let no_cli = ProfileLoader::load_five_layer(&FiveLayerSources {
+        user: Some(&user),
+        model: Some(&model),
+        scenario: Some(&scenario),
+        project_overlays: &project_overlays,
+        cli_overlays: &[],
+        cli_overrides: None,
+    })
+    .unwrap();
+    assert_eq!(no_cli.profile.model.default_model, "project-canonical");
+
+    let no_project = ProfileLoader::load_five_layer(&FiveLayerSources {
+        user: Some(&user),
+        model: Some(&model),
+        scenario: Some(&scenario),
+        project_overlays: &[],
+        cli_overlays: &[],
+        cli_overrides: None,
+    })
+    .unwrap();
+    assert_eq!(no_project.profile.model.default_model, "scenario-layer");
+
+    let user_vs_model = ProfileLoader::load_five_layer(&FiveLayerSources {
+        user: Some(&user),
+        model: Some(&model),
+        scenario: None,
+        project_overlays: &[],
+        cli_overlays: &[],
+        cli_overrides: None,
+    })
+    .unwrap();
+    assert_eq!(user_vs_model.profile.model.default_model, "model-layer");
+
+    // UserAuxConfig check (including project override of hud_enabled and future [auth] keys)
+    assert_eq!(loaded.user_aux.language.as_deref(), Some("zh-CN"));
+    assert_eq!(loaded.user_aux.default_ui.as_deref(), Some("tui"));
+    assert_eq!(loaded.user_aux.bell_on_idle, Some(true));
+    assert_eq!(loaded.user_aux.hud_enabled, Some(false));
+    assert_eq!(
+        loaded.user_aux.recent_models,
+        vec!["user-model-a", "user-model-b"]
+    );
+    assert_eq!(
+        loaded
+            .user_aux
+            .auth
+            .as_ref()
+            .and_then(|t| t.get("default_provider"))
+            .and_then(|v| v.as_str()),
+        Some("openrouter")
+    );
+    assert_eq!(
+        loaded
+            .user_aux
+            .auth
+            .as_ref()
+            .and_then(|t| t.get("custom_future_flag"))
+            .and_then(toml::Value::as_bool),
+        Some(true)
+    );
+
+    // Non-table ui or unknown top-level key MUST still fail deny_unknown_fields
+    let bad_non_table_ui = ProfileSource::inline("bad_ui", "ui = 123\n");
+    assert!(
+        ProfileLoader::load_five_layer(&FiveLayerSources {
+            user: Some(&bad_non_table_ui),
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    let unknown_top_level = ProfileSource::inline("bad_top", "[unknown_section]\nfoo = 1\n");
+    assert!(
+        ProfileLoader::load_five_layer(&FiveLayerSources {
+            user: Some(&unknown_top_level),
+            ..Default::default()
+        })
+        .is_err()
     );
 }
 

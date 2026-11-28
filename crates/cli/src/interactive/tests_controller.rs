@@ -36,6 +36,8 @@ async fn controller_slash_stats_tree_bb_clear_and_compact() {
         initial_prompt: Some("[PINNED] Keep architecture clean.\nRead large_input.txt".to_owned()),
         mock_script: Some(compact_mock),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("spawn slash");
@@ -261,6 +263,8 @@ async fn controller_channel_hitl_approver_wired_and_emits_awaiting_approval() {
         initial_prompt: Some("Ask and delete doomed.txt".to_owned()),
         mock_script: Some(mock),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("spawn hitl");
@@ -353,6 +357,8 @@ async fn controller_error_recovery_emits_error_notice_and_returns_idle() {
         initial_prompt: Some("Trigger error".to_owned()),
         mock_script: Some(mock),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("spawn err");
@@ -463,6 +469,8 @@ async fn controller_git_worktree_reuses_sandbox_and_merges_on_shutdown() {
         initial_prompt: Some("Write wt_file1.txt".to_owned()),
         mock_script: Some(mock),
         run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
     })
     .await
     .expect("spawn wt");
