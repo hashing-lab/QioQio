@@ -19,7 +19,8 @@ import {
 import {
   buildCapabilityPreamble,
   detectSiteFromUrl,
-  formatToolResultsBatch,
+  formatToolResultsBatchWithMeta,
+  getSiteMaxInputChars,
   getSiteSpec,
   normalizeExtensionLoginUri,
   selectDefaultSkillIds,
@@ -220,7 +221,7 @@ function broadcastActiveTab(tab) {
     })
     .catch(() => {});
   if (site) {
-    void ensureContentScriptAndPushContext(tab.id, site.label);
+    void ensureContentScriptAndPushContext(tab.id, site.label, site.siteDomain);
   }
 }
 
@@ -273,7 +274,8 @@ async function fetchSnapshotCached(cfg, forceRefresh = false) {
   return snap;
 }
 
-async function buildPageContext(forceRefresh = false, siteLabel = "", tabId = null) {
+async function buildPageContext(forceRefresh = false, siteLabel = "", tabId = null, siteHint = "") {
+  const maxInputChars = getSiteMaxInputChars(siteHint || siteLabel);
   const [cfg, prefs, selection] = await Promise.all([loadConfig(), loadPrefs(), loadSelection()]);
   if (!cfg.token) {
     updateActionBadge(0, false);
@@ -284,6 +286,8 @@ async function buildPageContext(forceRefresh = false, siteLabel = "", tabId = nu
       selectedToolsCount: 0,
       selectedSkillsCount: 0,
       preamble: "",
+      compactPreamble: "",
+      maxInputChars,
       pendingApprovals: [],
       activeWorkspace: "",
       workspaceRoots: [],
@@ -317,14 +321,26 @@ async function buildPageContext(forceRefresh = false, siteLabel = "", tabId = nu
     const tools = callableTools.filter((t) => toolSet.has(t.id));
     const skills = callableSkills.filter((s) => skillSet.has(s.id));
 
+    const revision = snap?.capabilityRevision ?? 1;
     const preamble =
       tools.length + skills.length > 0
         ? buildCapabilityPreamble({
             tools,
             skills,
-            revision: snap?.capabilityRevision ?? 1,
+            revision,
             siteName: siteLabel || undefined,
             defaultWorkspace: activeWorkspace || undefined,
+          })
+        : "";
+    const compactPreamble =
+      tools.length + skills.length > 0
+        ? buildCapabilityPreamble({
+            tools,
+            skills,
+            revision,
+            siteName: siteLabel || undefined,
+            defaultWorkspace: activeWorkspace || undefined,
+            compact: true,
           })
         : "";
 
@@ -334,11 +350,13 @@ async function buildPageContext(forceRefresh = false, siteLabel = "", tabId = nu
     return {
       connected: true,
       loggedIn: true,
-      revision: snap?.capabilityRevision ?? 1,
+      revision,
       prefs,
       selectedToolsCount: tools.length,
       selectedSkillsCount: skills.length,
       preamble,
+      compactPreamble,
+      maxInputChars,
       pendingApprovals,
       activeWorkspace,
       workspaceRoots,
@@ -353,6 +371,8 @@ async function buildPageContext(forceRefresh = false, siteLabel = "", tabId = nu
       selectedToolsCount: 0,
       selectedSkillsCount: 0,
       preamble: "",
+      compactPreamble: "",
+      maxInputChars,
       pendingApprovals: [],
       activeWorkspace: "",
       workspaceRoots: [],
@@ -389,10 +409,20 @@ async function ensureContentScriptOnTab(tabId) {
   }
 }
 
-async function ensureContentScriptAndPushContext(tabId, siteLabel = "") {
+async function ensureContentScriptAndPushContext(tabId, siteLabel = "", siteHint = "") {
   const ready = await ensureContentScriptOnTab(tabId);
   if (!ready) return;
-  const ctx = await buildPageContext(false, siteLabel, tabId);
+  let resolvedHint = siteHint;
+  let resolvedLabel = siteLabel;
+  if (!resolvedHint && chrome.tabs?.get) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    const site = detectSiteFromUrl(tab?.url);
+    if (site) {
+      resolvedHint = site.siteDomain;
+      resolvedLabel = resolvedLabel || site.label;
+    }
+  }
+  const ctx = await buildPageContext(false, resolvedLabel, tabId, resolvedHint);
   await sendToTab(tabId, { type: "QIOQIO_CONTEXT_UPDATED", context: ctx });
 }
 
@@ -407,7 +437,7 @@ async function pushContextToSupportedTabs() {
   await Promise.all(
     targets.map(async ({ tab, site }) => {
       await ensureContentScriptOnTab(tab.id);
-      const ctx = await buildPageContext(false, site.label, tab.id);
+      const ctx = await buildPageContext(false, site.label, tab.id, site.siteDomain);
       await sendToTab(tab.id, { type: "QIOQIO_CONTEXT_UPDATED", context: ctx });
     }),
   );
@@ -654,11 +684,15 @@ async function executeTurnCalls(tabId, msg) {
       })
       .catch(() => {});
 
-    const formatted = formatToolResultsBatch(results);
+    const maxInputChars = getSiteMaxInputChars(siteDomain || msg?.siteId);
+    const batch = formatToolResultsBatchWithMeta(results, { maxChars: maxInputChars });
     await sendToTab(tabId, {
       type: "QIOQIO_DELIVER_TOOL_RESULTS",
       turnKey,
-      text: formatted,
+      text: batch.text,
+      wasCompacted: batch.wasCompacted,
+      originalChars: batch.originalChars,
+      maxInputChars,
       autoSend: Boolean(prefs.autoSendResults),
       results,
     });
@@ -716,7 +750,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "QIOQIO_GET_PAGE_CONTEXT") {
     const tabId = msg.tabId || sender?.tab?.id || null;
-    void buildPageContext(Boolean(msg.force), msg.siteLabel || "", tabId).then(sendResponse);
+    const siteHint = msg.siteDomain || sender?.tab?.url || msg.siteLabel || "";
+    void buildPageContext(Boolean(msg.force), msg.siteLabel || "", tabId, siteHint).then(
+      sendResponse,
+    );
     return true;
   }
 

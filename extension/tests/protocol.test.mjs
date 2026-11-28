@@ -4,6 +4,8 @@ import {
   detectSiteFromUrl,
   formatToolResultBlock,
   formatToolResultsBatch,
+  formatToolResultsBatchWithMeta,
+  getSiteMaxInputChars,
   hasCompletedToolCalls,
   normalizeExtensionLoginUri,
   normalizeExtensionPrefs,
@@ -197,5 +199,92 @@ describe("extension protocol helpers", () => {
     ]);
     expect(ids[0]).toBe("t-fs");
     expect(ids).toContain("t-git");
+  });
+
+  test("enforces DeepSeek 30,000-char safe budget with head/tail compaction and outputId paging hints", () => {
+    expect(getSiteMaxInputChars("chat.deepseek.com")).toBe(30_000);
+    expect(getSiteMaxInputChars("https://chat.deepseek.com/a/chat/s/123")).toBe(30_000);
+    expect(getSiteMaxInputChars("unknown.example.com")).toBe(30_000);
+
+    const compactPre = buildCapabilityPreamble({
+      revision: 3,
+      compact: true,
+      tools: [
+        {
+          name: "qioqio.fs.read_file",
+          origin: "builtin",
+          description: "Very long tool description that should be omitted in compact preamble mode.",
+          requiresApproval: false,
+        },
+        {
+          name: "qioqio.tools.read_output",
+          origin: "builtin",
+          description: "Read paged tool output",
+          requiresApproval: false,
+        },
+      ],
+      skills: [{ id: "rust", name: "Rust Expert" }],
+    });
+    expect(compactPre).toContain("- qioqio.fs.read_file");
+    expect(compactPre).not.toContain("Very long tool description");
+    expect(compactPre).toContain("qioqio.tools.read_output");
+
+    const hugeContent = `HEAD_MARKER\n${"line_content_with_\"quotes\"_and_escapes\n".repeat(1850)}\nTAIL_MARKER`;
+    expect(hugeContent.length).toBeGreaterThan(60_000);
+
+    const compacted = formatToolResultsBatchWithMeta(
+      [
+        {
+          call: { id: "c_big", name: "qioqio.fs.read_file" },
+          result: {
+            ok: true,
+            toolName: "qioqio.fs.read_file",
+            outputId: "out-42",
+            totalChars: hugeContent.length,
+            output: { content: hugeContent },
+            truncated: false,
+          },
+        },
+      ],
+      { maxChars: getSiteMaxInputChars("chat.deepseek.com") },
+    );
+    expect(compacted.wasCompacted).toBe(true);
+    expect(compacted.finalChars).toBeLessThanOrEqual(30_000);
+    expect(compacted.text.length).toBeLessThanOrEqual(30_000);
+    expect(compacted.text).toContain("HEAD_MARKER");
+    expect(compacted.text).toContain("TAIL_MARKER");
+    expect(compacted.text).toContain('"outputId":"out-42"');
+    expect(compacted.text).toContain("qioqio.tools.read_output");
+
+    // Verify JSON inside envelope parses cleanly
+    const start = compacted.text.indexOf(TOOL_RESULT_START) + TOOL_RESULT_START.length;
+    const end = compacted.text.indexOf(TOOL_RESULT_END);
+    const parsed = JSON.parse(compacted.text.slice(start, end).trim());
+    expect(parsed.truncated).toBe(true);
+    expect(parsed.outputId).toBe("out-42");
+
+    // Mixed batch keeps short results intact while capping total <= 30,000
+    const mixed = formatToolResultsBatchWithMeta(
+      [
+        {
+          call: { id: "c_short", name: "qioqio.git.status" },
+          result: { ok: true, toolName: "qioqio.git.status", output: { clean: true, branch: "main" } },
+        },
+        {
+          call: { id: "c_big_1", name: "qioqio.shell.exec" },
+          result: { ok: true, toolName: "qioqio.shell.exec", outputId: "out-1", output: "A".repeat(26_000) },
+        },
+        {
+          call: { id: "c_big_2", name: "qioqio.shell.exec" },
+          result: { ok: true, toolName: "qioqio.shell.exec", outputId: "out-2", output: "B".repeat(26_000) },
+        },
+      ],
+      { maxChars: 30_000 },
+    );
+    expect(mixed.wasCompacted).toBe(true);
+    expect(mixed.text.length).toBeLessThanOrEqual(30_000);
+    expect(mixed.text).toContain('"branch":"main"');
+    expect(mixed.text).toContain('"outputId":"out-1"');
+    expect(mixed.text).toContain('"outputId":"out-2"');
   });
 });

@@ -37,6 +37,8 @@
     selectedToolsCount: 0,
     selectedSkillsCount: 0,
     preamble: "",
+    compactPreamble: "",
+    maxInputChars: 30_000,
     activeWorkspace: "",
     workspaceRoots: [],
     pendingApprovals: [],
@@ -649,8 +651,17 @@
           !conversationHasPreamble() &&
           !userText.includes(CAPABILITY_PREAMBLE_MARKER)
         ) {
-          fillComposer(`${pageContext.preamble}\n\n${userText}`, false);
-          markConversationInjected();
+          const picked = pickFirstTurnPreamble(userText);
+          if (picked.preamble) {
+            fillComposer(`${picked.preamble}\n\n${userText}`, false);
+            markConversationInjected();
+          } else {
+            showTransientMessage(
+              picked.mode === "user_over_limit"
+                ? "内容超过站点单次字数上限，建议分段发送"
+                : "输入较长，本轮未附带能力声明",
+            );
+          }
         }
         window.requestAnimationFrame(() => {
           setTimeout(() => {
@@ -659,6 +670,34 @@
         });
       }
     }
+  }
+
+  function showTransientMessage(msg, ms = 3500) {
+    hudState.message = msg;
+    renderHud();
+    setTimeout(() => {
+      if (!isActiveInstance()) return;
+      if (hudState.message === msg) {
+        hudState.message = "";
+        renderHud();
+      }
+    }, ms);
+  }
+
+  function pickFirstTurnPreamble(userText) {
+    const limit = Number(pageContext.maxInputChars) || 30_000;
+    const full = pageContext.preamble || "";
+    const compact = pageContext.compactPreamble || "";
+    if (full && full.length + 2 + userText.length <= limit) {
+      return { preamble: full, mode: "full" };
+    }
+    if (compact && compact.length + 2 + userText.length <= limit) {
+      return { preamble: compact, mode: "compact" };
+    }
+    return {
+      preamble: "",
+      mode: userText.length > limit ? "user_over_limit" : "skipped",
+    };
   }
 
   function disableConversation({ sendPending = false } = {}) {
@@ -723,10 +762,20 @@
       return false;
     }
 
+    const picked = pickFirstTurnPreamble(userText);
+    if (!picked.preamble) {
+      showTransientMessage(
+        picked.mode === "user_over_limit"
+          ? "内容超过站点单次字数上限，建议分段发送"
+          : "输入较长，本轮未附带能力声明",
+      );
+      return false;
+    }
+
     event.preventDefault();
     event.stopImmediatePropagation();
 
-    const combined = `${pageContext.preamble}\n\n${userText}`;
+    const combined = `${picked.preamble}\n\n${userText}`;
     fillComposer(combined, false);
     markConversationInjected();
 
@@ -919,6 +968,15 @@
 
     const composer = findComposerElement();
     const existing = readComposerText(composer).trim();
+    const limit = Number(msg?.maxInputChars || pageContext.maxInputChars) || 30_000;
+    if (text.length > limit) {
+      hudState.pendingDeliveryText = text;
+      hudState.status = "approval";
+      hudState.message = "结果超过输入上限，请手动复制处理";
+      renderHud();
+      return;
+    }
+
     const canAutoSend =
       Boolean(msg?.autoSend) &&
       Boolean(composer) &&
@@ -931,7 +989,10 @@
         consecutiveAutoTurns += 1;
         hudState.pendingDeliveryText = "";
         hudState.status = "idle";
-        hudState.message = "已自动发回工具结果";
+        const okMsg = msg?.wasCompacted
+          ? "结果已按上限压缩，模型可按需续读"
+          : "已自动发回工具结果";
+        hudState.message = okMsg;
         renderHud();
         window.requestAnimationFrame(() => {
           setTimeout(async () => {
@@ -942,11 +1003,11 @@
               renderHud();
             } else {
               setTimeout(() => {
-                if (hudState.message === "已自动发回工具结果") {
+                if (hudState.message === okMsg) {
                   hudState.message = "";
                   renderHud();
                 }
-              }, 2200);
+              }, msg?.wasCompacted ? 3500 : 2200);
             }
           }, 60);
         });
@@ -1900,6 +1961,7 @@
         type: "QIOQIO_GET_PAGE_CONTEXT",
         force,
         siteLabel: site.label,
+        siteDomain: site.siteDomain,
       });
       if (ctx && typeof ctx === "object") {
         pageContext = ctx;

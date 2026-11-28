@@ -35,6 +35,10 @@ use crate::requests::RequestStore;
 use crate::skill_runtime::SkillRuntime;
 
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+pub const OUTPUT_SPILL_THRESHOLD_CHARS: usize = 12_000;
+const MAX_SPILLED_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SPILLED_OUTPUT_ENTRIES: usize = 40;
+const SPILLED_OUTPUT_TTL_MS: u64 = 30 * 60 * 1000;
 pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 30_000;
 const MAX_RECENT_EXECUTIONS: usize = 100;
 
@@ -96,6 +100,10 @@ pub struct ToolExecutionResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_id: Option<String>,
     pub output: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_chars: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub truncated: bool,
@@ -244,6 +252,7 @@ pub struct ToolRuntime {
     session_tool_grants: Mutex<BTreeMap<String, BTreeSet<String>>>,
     session_workspace_grants: Mutex<BTreeMap<String, Vec<String>>>,
     session_default_workspaces: Mutex<BTreeMap<String, String>>,
+    spilled_outputs: Arc<SpilledOutputStore>,
     recent: Mutex<VecDeque<ToolExecutionRecord>>,
     seq: AtomicU64,
     blocked_control_port: Arc<AtomicU16>,
@@ -257,6 +266,7 @@ impl ToolRuntime {
         deps.skills
             .attach_runtime_deps(Arc::clone(&approvals), Arc::clone(&deps.agents));
 
+        let spilled_outputs = Arc::new(SpilledOutputStore::default());
         let rt = Arc::new(Self {
             capabilities: Arc::clone(&deps.capabilities),
             agents: Arc::clone(&deps.agents),
@@ -267,6 +277,7 @@ impl ToolRuntime {
             session_tool_grants: Mutex::new(BTreeMap::new()),
             session_workspace_grants: Mutex::new(BTreeMap::new()),
             session_default_workspaces: Mutex::new(BTreeMap::new()),
+            spilled_outputs: Arc::clone(&spilled_outputs),
             recent: Mutex::new(VecDeque::new()),
             seq: AtomicU64::new(1),
             blocked_control_port: Arc::new(AtomicU16::new(18082)),
@@ -316,6 +327,12 @@ impl ToolRuntime {
                 Arc::new(ToolsSchemaHandler {
                     capabilities: Arc::clone(&deps.capabilities),
                     agents: Arc::clone(&deps.agents),
+                }),
+            );
+            handlers.insert(
+                "qioqio.tools.read_output".into(),
+                Arc::new(ToolsReadOutputHandler {
+                    spilled_outputs: Arc::clone(&spilled_outputs),
                 }),
             );
             handlers.insert(
@@ -726,6 +743,8 @@ impl ToolRuntime {
                 status: ExecutionOutcomeStatus::CancelledConfirmed,
                 approval_id: None,
                 output: Value::Null,
+                output_id: None,
+                total_chars: None,
                 error: Some("tool execution cancelled before start".into()),
                 truncated: false,
                 cancelled: true,
@@ -762,6 +781,8 @@ impl ToolRuntime {
                 status: ExecutionOutcomeStatus::Blocked,
                 approval_id: None,
                 output: Value::Null,
+                output_id: None,
+                total_chars: None,
                 error: Some(eval.reason),
                 truncated: false,
                 cancelled: false,
@@ -812,6 +833,8 @@ impl ToolRuntime {
                 status: ExecutionOutcomeStatus::Failed,
                 approval_id: None,
                 output: Value::Null,
+                output_id: None,
+                total_chars: None,
                 error: Some(format!("argument validation failed: {schema_err}")),
                 truncated: false,
                 cancelled: false,
@@ -922,6 +945,8 @@ impl ToolRuntime {
                             status,
                             approval_id: rej.approval_id,
                             output: Value::Null,
+                            output_id: None,
+                            total_chars: None,
                             error: Some(rej.message),
                             truncated: false,
                             cancelled,
@@ -949,6 +974,8 @@ impl ToolRuntime {
                     status: ExecutionOutcomeStatus::Blocked,
                     approval_id: None,
                     output: Value::Null,
+                    output_id: None,
+                    total_chars: None,
                     error: Some(ws_err),
                     truncated: false,
                     cancelled: false,
@@ -1036,6 +1063,8 @@ impl ToolRuntime {
                         status,
                         approval_id: rej.approval_id,
                         output: Value::Null,
+                        output_id: None,
+                        total_chars: None,
                         error: Some(rej.message),
                         truncated: false,
                         cancelled,
@@ -1064,6 +1093,8 @@ impl ToolRuntime {
                 status: ExecutionOutcomeStatus::Blocked,
                 approval_id,
                 output: Value::Null,
+                output_id: None,
+                total_chars: None,
                 error: Some("no registered handler".into()),
                 truncated: false,
                 cancelled: false,
@@ -1094,6 +1125,8 @@ impl ToolRuntime {
                 status: ExecutionOutcomeStatus::Failed,
                 approval_id,
                 output: Value::Null,
+                output_id: None,
+                total_chars: None,
                 error: Some(format!("argument validation failed: {schema_err}")),
                 truncated: false,
                 cancelled: false,
@@ -1123,6 +1156,8 @@ impl ToolRuntime {
                 status: ExecutionOutcomeStatus::CancelledConfirmed,
                 approval_id,
                 output: Value::Null,
+                output_id: None,
+                total_chars: None,
                 error: Some("tool execution cancelled before admission".into()),
                 truncated: false,
                 cancelled: true,
@@ -1257,6 +1292,8 @@ impl ToolRuntime {
                 status,
                 approval_id,
                 output: Value::Null,
+                output_id: None,
+                total_chars: None,
                 error: Some(err_msg),
                 truncated: false,
                 cancelled: matches!(status, ExecutionOutcomeStatus::CancelledConfirmed),
@@ -1345,7 +1382,19 @@ impl ToolRuntime {
         let duration_ms = started.elapsed().as_millis() as u64;
         let res = match outcome {
             Ok(raw_val) => {
+                let spill_raw = value_for_spill(&raw_val);
+                let spill_chars = spill_raw.chars().count();
                 let (output, truncated) = bound_output_value(raw_val, MAX_TOOL_OUTPUT_BYTES);
+                let (output_id, total_chars) = if tool.name != "qioqio.tools.read_output"
+                    && (truncated || spill_chars > OUTPUT_SPILL_THRESHOLD_CHARS)
+                {
+                    let (id, stored_chars) =
+                        self.spilled_outputs
+                            .store(session_id, &tool.name, spill_raw);
+                    (Some(id), Some(stored_chars))
+                } else {
+                    (None, None)
+                };
                 ToolExecutionResult {
                     execution_id,
                     tool_id: tool.id.clone(),
@@ -1354,6 +1403,8 @@ impl ToolRuntime {
                     status: ExecutionOutcomeStatus::Completed,
                     approval_id,
                     output,
+                    output_id,
+                    total_chars,
                     error: None,
                     truncated,
                     cancelled: false,
@@ -1381,6 +1432,8 @@ impl ToolRuntime {
                     status,
                     approval_id,
                     output: Value::Null,
+                    output_id: None,
+                    total_chars: None,
                     error: Some(err),
                     truncated: false,
                     cancelled,
@@ -1581,6 +1634,108 @@ fn utf8_truncate(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+fn value_for_spill(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        _ => serde_json::to_string(val).unwrap_or_default(),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SpilledOutputEntry {
+    output_id: String,
+    session_id: Option<String>,
+    tool_name: String,
+    content: String,
+    total_chars: usize,
+    created_at_ms: u64,
+}
+
+#[derive(Default)]
+struct SpilledOutputState {
+    seq: u64,
+    entries: VecDeque<SpilledOutputEntry>,
+}
+
+#[derive(Default)]
+struct SpilledOutputStore {
+    inner: Mutex<SpilledOutputState>,
+}
+
+impl SpilledOutputStore {
+    fn purge_expired(entries: &mut VecDeque<SpilledOutputEntry>, now_ms: u64) {
+        entries.retain(|e| now_ms.saturating_sub(e.created_at_ms) <= SPILLED_OUTPUT_TTL_MS);
+    }
+
+    fn store(&self, session_id: Option<&str>, tool_name: &str, raw: String) -> (String, usize) {
+        let now_ms = now_unix_ms();
+        let bounded = utf8_truncate(&raw, MAX_SPILLED_OUTPUT_BYTES).to_string();
+        let total_chars = bounded.chars().count();
+
+        let mut st = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::purge_expired(&mut st.entries, now_ms);
+        st.seq = st.seq.saturating_add(1);
+        let output_id = format!("out-{}", st.seq);
+        while st.entries.len() >= MAX_SPILLED_OUTPUT_ENTRIES {
+            let _ = st.entries.pop_front();
+        }
+        st.entries.push_back(SpilledOutputEntry {
+            output_id: output_id.clone(),
+            session_id: session_id.map(str::to_string),
+            tool_name: tool_name.to_string(),
+            content: bounded,
+            total_chars,
+            created_at_ms: now_ms,
+        });
+        (output_id, total_chars)
+    }
+
+    fn read(
+        &self,
+        output_id: &str,
+        session_id: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value, String> {
+        let now_ms = now_unix_ms();
+        let mut st = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::purge_expired(&mut st.entries, now_ms);
+        let Some(entry) = st.entries.iter().find(|e| e.output_id == output_id) else {
+            return Err(format!(
+                "outputId '{output_id}' not found or expired; re-run the tool if still needed"
+            ));
+        };
+        if entry.session_id.is_some() && entry.session_id.as_deref() != session_id {
+            return Err(format!(
+                "outputId '{output_id}' does not belong to the current session"
+            ));
+        }
+
+        let start = offset.min(entry.total_chars);
+        let slice: String = entry.content.chars().skip(start).take(limit).collect();
+        let returned_chars = slice.chars().count();
+        let next_offset = start.saturating_add(returned_chars);
+        let has_more = next_offset < entry.total_chars;
+
+        Ok(json!({
+            "outputId": entry.output_id,
+            "toolName": entry.tool_name,
+            "offset": start,
+            "returnedChars": returned_chars,
+            "totalChars": entry.total_chars,
+            "hasMore": has_more,
+            "nextOffset": next_offset,
+            "content": slice,
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1931,6 +2086,34 @@ impl ToolHandler for ToolsSchemaHandler {
                 "blockedReason": tool.blocked_reason,
                 "schema": tool.schema,
             }))
+        })
+    }
+}
+
+struct ToolsReadOutputHandler {
+    spilled_outputs: Arc<SpilledOutputStore>,
+}
+
+impl ToolHandler for ToolsReadOutputHandler {
+    fn call(&self, args: Value, ctx: ToolContext) -> ToolFuture<'_> {
+        Box::pin(async move {
+            let output_id = args
+                .get("outputId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "outputId is required".to_string())?;
+            let offset = usize::try_from(args.get("offset").and_then(Value::as_u64).unwrap_or(0))
+                .unwrap_or(usize::MAX);
+            let limit = usize::try_from(
+                args.get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20_000),
+            )
+            .unwrap_or(20_000)
+            .clamp(256, 26_000);
+            self.spilled_outputs
+                .read(output_id, ctx.session_id.as_deref(), offset, limit)
         })
     }
 }
@@ -2423,11 +2606,51 @@ mod tests {
             }),
         );
         let truncated = tool_rt
-            .execute_tool(&tid, json!({}), None, None, None, None)
+            .execute_tool(&tid, json!({}), Some("sess-limits"), None, None, None)
             .await;
         assert!(truncated.ok, "{truncated:?}");
         assert!(truncated.truncated);
         assert!(truncated.output["originalBytes"].as_u64().unwrap() > MAX_TOOL_OUTPUT_BYTES as u64);
+        let oid = truncated
+            .output_id
+            .clone()
+            .expect("truncated huge output must spill to output_id");
+        assert!(truncated.total_chars.unwrap_or(0) > 120 * 1024);
+
+        // Paging via qioqio.tools.read_output works without triggering approval & stays session-scoped
+        let page1 = tool_rt
+            .execute_tool(
+                "qioqio.tools.read_output",
+                json!({ "outputId": oid, "offset": 0, "limit": 20_000 }),
+                Some("sess-limits"),
+                None,
+                Some("chat.deepseek.com"),
+                None,
+            )
+            .await;
+        assert!(page1.ok, "{page1:?}");
+        assert_eq!(page1.output["returnedChars"], 20_000);
+        assert_eq!(page1.output["hasMore"], true);
+        assert_eq!(page1.output["nextOffset"], 20_000);
+
+        let wrong_sess = tool_rt
+            .execute_tool(
+                "qioqio.tools.read_output",
+                json!({ "outputId": truncated.output_id.as_deref().unwrap(), "offset": 0, "limit": 1000 }),
+                Some("other-sess"),
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert!(!wrong_sess.ok);
+        assert!(
+            wrong_sess
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("does not belong")
+        );
 
         // Timeout
         tool_rt.register_dynamic_handler(

@@ -3258,6 +3258,7 @@ pub fn default_builtin_handler_ids() -> BTreeSet<String> {
         "qioqio.skills.load",
         "qioqio.tools.search",
         "qioqio.tools.schema",
+        "qioqio.tools.read_output",
         "qioqio.runtime.status",
         "qioqio.agents.list",
         "qioqio.requests.recent",
@@ -3293,6 +3294,7 @@ pub fn is_builtin_discovery_tool(tool: &DiscoveredToolRecord) -> bool {
                 | "tool-builtin-skills-load"
                 | "tool-builtin-tools-search"
                 | "tool-builtin-tools-schema"
+                | "tool-builtin-tools-read-output"
         )
 }
 
@@ -3451,6 +3453,24 @@ fn build_tools_catalog(
                     "toolIdOrName": { "type": "string", "minLength": 1 }
                 },
                 "required": ["toolIdOrName"],
+                "additionalProperties": false
+            }),
+        ),
+        builtin_tool_record(
+            "tool-builtin-tools-read-output",
+            "qioqio.tools.read_output",
+            "按字符偏移分页读取被压缩或截断的大工具完整输出",
+            "builtin",
+            "qioqio-daemon::ToolRuntime",
+            true,
+            json!({
+                "type": "object",
+                "properties": {
+                    "outputId": { "type": "string", "minLength": 1 },
+                    "offset": { "type": "integer", "minimum": 0 },
+                    "limit": { "type": "integer", "minimum": 256, "maximum": 26000 }
+                },
+                "required": ["outputId"],
                 "additionalProperties": false
             }),
         ),
