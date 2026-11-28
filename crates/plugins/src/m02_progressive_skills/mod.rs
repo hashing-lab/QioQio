@@ -1,0 +1,400 @@
+pub mod rules;
+pub mod tool;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use qioqio_core::{
+    AgentStartContext, ChatMessage, CoreResult, Durability, HarnessPlugin, HookDecision,
+    ModelHookContext, PluginContext, PluginMetadata, Tool, ToolCallNext, ToolCallSpec, ToolContext,
+    ToolOutput,
+};
+use qioqio_tools::mux_session::INTERACTIVE_TERMINAL_RULE;
+use qioqio_tools::rule_globs::RuleDoc;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::RwLock;
+
+use crate::error::PluginResult;
+
+pub use rules::{
+    DEFAULT_ECOSYSTEM_RULES_BUDGET_BYTES, ECOSYSTEM_RULE_PRIORITY, discover_skills,
+    load_trusted_mcp_config, parse_skill_md,
+};
+pub use tool::SkillLoadTool;
+
+pub const PLUGIN_ID: &str = "m02_progressive_skills";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressiveSkillsConfig {
+    pub skill_roots: Vec<PathBuf>,
+    pub agents_md_paths: Vec<PathBuf>,
+    pub max_agents_md_lines: usize,
+    pub max_agents_md_bytes: usize,
+    pub max_index_skills: usize,
+}
+
+impl Default for ProgressiveSkillsConfig {
+    fn default() -> Self {
+        Self {
+            skill_roots: vec![PathBuf::from(".agents/skills"), PathBuf::from("skills")],
+            agents_md_paths: vec![PathBuf::from("AGENTS.md"), PathBuf::from("docs/AGENTS.md")],
+            max_agents_md_lines: 100,
+            max_agents_md_bytes: 8_192,
+            max_index_skills: 64,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct M02PolicyOptions {
+    pub untrusted_repo: bool,
+    pub untrusted_scenarios: Vec<String>,
+    pub ecosystem_rule_budget_bytes: usize,
+    pub load_ecosystem_rules: bool,
+    pub load_dynamic_glob_rules: bool,
+    pub enforce_trusted_mcp_gate: bool,
+    pub inject_interactive_terminal_rule: bool,
+}
+
+impl Default for M02PolicyOptions {
+    fn default() -> Self {
+        Self {
+            untrusted_repo: false,
+            untrusted_scenarios: vec!["code-audit".to_owned(), "pentest-ctf".to_owned()],
+            ecosystem_rule_budget_bytes: DEFAULT_ECOSYSTEM_RULES_BUDGET_BYTES,
+            load_ecosystem_rules: true,
+            load_dynamic_glob_rules: true,
+            enforce_trusted_mcp_gate: true,
+            inject_interactive_terminal_rule: true,
+        }
+    }
+}
+
+impl M02PolicyOptions {
+    pub fn with_untrusted_repo(mut self, untrusted: bool) -> Self {
+        self.untrusted_repo = untrusted;
+        self
+    }
+
+    pub fn with_ecosystem_rule_budget(mut self, max_bytes: usize) -> Self {
+        self.ecosystem_rule_budget_bytes = max_bytes;
+        self
+    }
+
+    pub fn with_interactive_terminal_rule(mut self, enabled: bool) -> Self {
+        self.inject_interactive_terminal_rule = enabled;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SkillFrontmatter {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub triggers: Vec<String>,
+    #[serde(default)]
+    pub appendices: BTreeMap<String, PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillEntry {
+    pub frontmatter: SkillFrontmatter,
+    pub skill_dir: PathBuf,
+    pub skill_md_path: PathBuf,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SkillCatalog {
+    pub skills: BTreeMap<String, SkillEntry>,
+    pub agents_map: Option<(PathBuf, String)>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct M02RuntimeState {
+    effective_untrusted: bool,
+    ecosystem_rules_bundle: Option<String>,
+    dynamic_rules: Vec<RuleDoc>,
+}
+
+pub struct ProgressiveSkillsPlugin {
+    meta: PluginMetadata,
+    config: ProgressiveSkillsConfig,
+    policy_options: M02PolicyOptions,
+    catalog: Arc<RwLock<SkillCatalog>>,
+    runtime: Arc<RwLock<M02RuntimeState>>,
+}
+
+impl ProgressiveSkillsPlugin {
+    pub fn new(config: ProgressiveSkillsConfig) -> Self {
+        Self {
+            meta: PluginMetadata {
+                id: PLUGIN_ID.to_owned(),
+                name: "progressive_skills".to_owned(),
+                version: "0.2.0".to_owned(),
+                durability: Durability::Substrate,
+                description: "3-stage SKILL.md YAML frontmatter index, on-demand body/appendix loader, multi-ecosystem rules & untrusted isolation.".to_owned(),
+            },
+            config,
+            policy_options: M02PolicyOptions::default(),
+            catalog: Arc::new(RwLock::new(SkillCatalog::default())),
+            runtime: Arc::new(RwLock::new(M02RuntimeState::default())),
+        }
+    }
+
+    pub fn with_policy_options(mut self, options: M02PolicyOptions) -> Self {
+        self.policy_options = options;
+        self
+    }
+
+    pub fn with_untrusted_repo(mut self, untrusted: bool) -> Self {
+        self.policy_options.untrusted_repo = untrusted;
+        self
+    }
+
+    pub fn with_ecosystem_rule_budget(mut self, max_bytes: usize) -> Self {
+        self.policy_options.ecosystem_rule_budget_bytes = max_bytes;
+        self
+    }
+
+    pub fn with_interactive_terminal_rule(mut self, enabled: bool) -> Self {
+        self.policy_options.inject_interactive_terminal_rule = enabled;
+        self
+    }
+
+    pub fn config(&self) -> &ProgressiveSkillsConfig {
+        &self.config
+    }
+
+    pub fn policy_options(&self) -> &M02PolicyOptions {
+        &self.policy_options
+    }
+
+    pub async fn refresh_index(&self, workspace_root: &Path, work_dir: &Path) {
+        let untrusted = self.policy_options.untrusted_repo;
+        self.refresh_index_with_trust(workspace_root, work_dir, untrusted)
+            .await;
+    }
+
+    async fn refresh_index_with_trust(
+        &self,
+        workspace_root: &Path,
+        work_dir: &Path,
+        effective_untrusted: bool,
+    ) {
+        let discovered = rules::discover_skills_with_trust(
+            workspace_root,
+            work_dir,
+            &self.config,
+            effective_untrusted,
+        );
+        {
+            let mut guard = self.catalog.write().await;
+            *guard = discovered;
+        }
+        let bundle = if !effective_untrusted && self.policy_options.load_ecosystem_rules {
+            rules::load_ecosystem_rules_bundle(
+                workspace_root,
+                work_dir,
+                &self.config,
+                self.policy_options.ecosystem_rule_budget_bytes,
+            )
+        } else {
+            None
+        };
+        let dynamic_rules = if !effective_untrusted && self.policy_options.load_dynamic_glob_rules {
+            rules::load_workspace_dynamic_rules(workspace_root, work_dir)
+        } else {
+            Vec::new()
+        };
+        let mut rt = self.runtime.write().await;
+        rt.effective_untrusted = effective_untrusted;
+        rt.ecosystem_rules_bundle = bundle;
+        rt.dynamic_rules = dynamic_rules;
+    }
+
+    pub async fn catalog_snapshot(&self) -> SkillCatalog {
+        self.catalog.read().await.clone()
+    }
+
+    pub async fn load_mcp_config(&self, workspace_root: &Path) -> PluginResult<Option<Value>> {
+        let rt = self.runtime.read().await;
+        let untrusted = self.policy_options.untrusted_repo || rt.effective_untrusted;
+        if !self.policy_options.enforce_trusted_mcp_gate && !untrusted {
+            let mcp_path = workspace_root.join(".mcp.json");
+            if !mcp_path.is_file() {
+                return Ok(None);
+            }
+            let raw = std::fs::read_to_string(&mcp_path)?;
+            return Ok(Some(serde_json::from_str(&raw)?));
+        }
+        load_trusted_mcp_config(workspace_root, untrusted)
+    }
+
+    fn resolve_effective_untrusted(&self, ctx: &PluginContext, start: &AgentStartContext) -> bool {
+        if self.policy_options.untrusted_repo {
+            return true;
+        }
+        if metadata_bool(&ctx.metadata, "untrusted_repo") == Some(true)
+            || metadata_bool(&start.metadata, "untrusted_repo") == Some(true)
+        {
+            return true;
+        }
+        let scenario = metadata_str(&start.metadata, "scenario")
+            .or_else(|| metadata_str(&start.metadata, "scenario_id"))
+            .or_else(|| metadata_str(&ctx.metadata, "scenario"))
+            .or_else(|| metadata_str(&ctx.metadata, "scenario_id"));
+        if let Some(s) = scenario {
+            let norm = s.trim().to_ascii_lowercase();
+            return self
+                .policy_options
+                .untrusted_scenarios
+                .iter()
+                .any(|u| u.trim().eq_ignore_ascii_case(&norm));
+        }
+        false
+    }
+}
+
+fn metadata_bool(map: &BTreeMap<String, Value>, key: &str) -> Option<bool> {
+    map.get(key).and_then(Value::as_bool)
+}
+
+fn metadata_str<'a>(map: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a str> {
+    map.get(key).and_then(Value::as_str)
+}
+
+impl Default for ProgressiveSkillsPlugin {
+    fn default() -> Self {
+        Self::new(ProgressiveSkillsConfig::default())
+    }
+}
+
+#[async_trait]
+impl HarnessPlugin for ProgressiveSkillsPlugin {
+    fn metadata(&self) -> &PluginMetadata {
+        &self.meta
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![Arc::new(SkillLoadTool {
+            catalog: Arc::clone(&self.catalog),
+        })]
+    }
+
+    async fn before_agent(
+        &self,
+        ctx: &PluginContext,
+        start: &mut AgentStartContext,
+    ) -> CoreResult<HookDecision> {
+        let untrusted = self.resolve_effective_untrusted(ctx, start);
+        self.refresh_index_with_trust(&ctx.workspace_root, &start.work_dir, untrusted)
+            .await;
+
+        if self.policy_options.inject_interactive_terminal_rule
+            && !start
+                .static_system_prefix
+                .contains(INTERACTIVE_TERMINAL_RULE)
+        {
+            if !start.static_system_prefix.trim().is_empty() {
+                start.static_system_prefix.push_str("\n\n");
+            }
+            start
+                .static_system_prefix
+                .push_str(INTERACTIVE_TERMINAL_RULE);
+        }
+
+        Ok(HookDecision::Continue)
+    }
+
+    async fn before_model(
+        &self,
+        _ctx: &PluginContext,
+        model_ctx: &mut ModelHookContext<'_>,
+    ) -> CoreResult<HookDecision> {
+        let guard = self.catalog.read().await;
+        let rt = self.runtime.read().await;
+
+        let mut sections = Vec::new();
+        if !rt.effective_untrusted {
+            if let Some(bundle) = &rt.ecosystem_rules_bundle {
+                sections.push(bundle.clone());
+            } else if !self.policy_options.load_ecosystem_rules
+                && let Some((path, map_text)) = &guard.agents_map
+            {
+                sections.push(format!(
+                    "[AGENTS.md Map ({})]\n{}",
+                    path.display(),
+                    map_text
+                ));
+            }
+        }
+
+        if !guard.skills.is_empty() {
+            let mut lines = vec![
+                "[Available Skills (Stage 1 Index — call 'skill_load' for full instructions)]"
+                    .to_owned(),
+            ];
+            for entry in guard.skills.values() {
+                let fm = &entry.frontmatter;
+                let tags = if fm.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [tags: {}]", fm.tags.join(", "))
+                };
+                lines.push(format!("- {}: {}{}", fm.name, fm.description, tags));
+            }
+            sections.push(lines.join("\n"));
+        }
+
+        if sections.is_empty() {
+            return Ok(HookDecision::Continue);
+        }
+
+        model_ctx
+            .messages
+            .insert(0, ChatMessage::system(sections.join("\n\n")));
+        Ok(HookDecision::Continue)
+    }
+
+    async fn wrap_tool_call<'a>(
+        &self,
+        ctx: &PluginContext,
+        tool_ctx: &ToolContext,
+        call: ToolCallSpec,
+        next: ToolCallNext<'a>,
+    ) -> CoreResult<ToolOutput> {
+        let tool_name = call.name.clone();
+        let args = call.arguments.clone();
+        let mut output = next.call(call).await?;
+        if output.is_error || !rules::is_rule_target_tool(&tool_name) {
+            return Ok(output);
+        }
+
+        let rt = self.runtime.read().await;
+        if rt.effective_untrusted
+            || !self.policy_options.load_dynamic_glob_rules
+            || rt.dynamic_rules.is_empty()
+        {
+            return Ok(output);
+        }
+
+        rules::attach_matching_rules(
+            &rt.dynamic_rules,
+            &ctx.workspace_root,
+            &tool_ctx.work_dir,
+            &tool_name,
+            &args,
+            &mut output,
+        );
+        Ok(output)
+    }
+}

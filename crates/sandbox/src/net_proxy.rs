@@ -12,6 +12,14 @@ use tokio::sync::{RwLock, broadcast, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+pub use crate::net_proxy_guard::{
+    HARNESS_POLICY_BLOCK_NOTE, HARNESS_POLICY_BLOCK_PREFIX, ScopedNetProxyConfig,
+};
+use crate::net_proxy_guard::{
+    DomainRateLimiter, TargetCircuitBreaker, build_forwarded_http_request,
+    format_harness_policy_block, normalize_host, parse_http_status_code, sanitize_header_value,
+};
+
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BLOCKED_EVENT_CHANNEL_CAPACITY: usize = 128;
@@ -46,10 +54,21 @@ struct ProxySharedState {
     blocked_tx: broadcast::Sender<BlockedNetEvent>,
     expected_basic: String,
     expected_bearer: String,
+    rate_limiter: Arc<DomainRateLimiter>,
+    circuit_breaker: Arc<TargetCircuitBreaker>,
+    session_header: Option<String>,
+    connect_timeout: Duration,
 }
 
 impl ScopedNetProxy {
     pub async fn start(policy: ScopedNetworkPolicy) -> CoreResult<Self> {
+        Self::start_with_config(policy, ScopedNetProxyConfig::default()).await
+    }
+
+    pub async fn start_with_config(
+        policy: ScopedNetworkPolicy,
+        config: ScopedNetProxyConfig,
+    ) -> CoreResult<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await
             .map_err(|e| CoreError::Sandbox(format!("ScopedNetProxy bind failed: {e}")))?;
         let port = listener.local_addr()?.port();
@@ -66,6 +85,16 @@ impl ScopedNetProxy {
             blocked_tx: blocked_tx.clone(),
             expected_basic,
             expected_bearer,
+            rate_limiter: Arc::new(DomainRateLimiter::new(config.qps_limit, config.qps_burst)),
+            circuit_breaker: Arc::new(TargetCircuitBreaker::new(
+                config.circuit_breaker_threshold,
+                config.circuit_breaker_cooldown_ms,
+            )),
+            session_header: config
+                .session_header_value
+                .as_deref()
+                .and_then(sanitize_header_value),
+            connect_timeout: Duration::from_millis(config.connect_timeout_ms),
         });
         let accept_task = tokio::spawn(async move {
             loop {
@@ -321,16 +350,12 @@ async fn handle_client(mut client: TcpStream, cfg: &ProxySharedState) -> std::io
         let Some((host, port)) = split_host_port(target, 443) else { return send_http_err(&mut client, "400 Bad Request", "invalid CONNECT target").await; };
         let addr = match resolve_and_validate_target(&host, port, &cfg.policy, &cfg.once_domains).await {
             Ok(a) => a,
-            Err(m) => {
-                let _ = cfg.blocked_tx.send(BlockedNetEvent {
-                    target: format!("{host}:{port}"),
-                    reason: m.clone(),
-                    timestamp: Utc::now(),
-                });
-                return send_http_err(&mut client, "403 Forbidden", &m).await;
-            }
+            Err(m) => return deny_with_policy_block(&mut client, cfg, &host, port, &m).await,
         };
-        let Ok(mut upstream) = TcpStream::connect(addr).await else { return send_http_err(&mut client, "502 Bad Gateway", "upstream connect failed").await; };
+        let Some(mut upstream) = enforce_guard_and_connect(&mut client, cfg, &host, port, addr).await? else {
+            return Ok(());
+        };
+        cfg.circuit_breaker.record_success(&normalize_host(&host), port);
         client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
         if hdr_end < buf.len() { upstream.write_all(&buf[hdr_end..]).await?; }
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
@@ -339,28 +364,166 @@ async fn handle_client(mut client: TcpStream, cfg: &ProxySharedState) -> std::io
     let Some((host, port, origin_path)) = parse_http_proxy_url(target) else { return send_http_err(&mut client, "400 Bad Request", "unsupported proxy URL").await; };
     let addr = match resolve_and_validate_target(&host, port, &cfg.policy, &cfg.once_domains).await {
         Ok(a) => a,
-        Err(m) => {
-            let _ = cfg.blocked_tx.send(BlockedNetEvent {
-                target: format!("{host}:{port}"),
-                reason: m.clone(),
-                timestamp: Utc::now(),
-            });
-            return send_http_err(&mut client, "403 Forbidden", &m).await;
-        }
+        Err(m) => return deny_with_policy_block(&mut client, cfg, &host, port, &m).await,
     };
-    let Ok(mut upstream) = TcpStream::connect(addr).await else { return send_http_err(&mut client, "502 Bad Gateway", "upstream connect failed").await; };
-    let mut out_req = format!("{method} {origin_path} {version}\r\n");
-    for h in headers {
-        let name = h.split(':').next().unwrap_or("").trim();
-        if !matches!(name.to_ascii_lowercase().as_str(), "proxy-authorization" | "proxy-connection" | "connection") {
-            out_req.push_str(h);
-            out_req.push_str("\r\n");
-        }
-    }
-    out_req.push_str("Connection: close\r\n\r\n");
+    let Some(mut upstream) = enforce_guard_and_connect(&mut client, cfg, &host, port, addr).await? else {
+        return Ok(());
+    };
+    let out_req = build_forwarded_http_request(
+        method,
+        &origin_path,
+        version,
+        &headers,
+        cfg.session_header.as_deref(),
+    );
     upstream.write_all(out_req.as_bytes()).await?;
     if hdr_end < buf.len() { upstream.write_all(&buf[hdr_end..]).await?; }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    forward_plain_http(client, upstream, cfg, &host, port).await
+}
+
+async fn deny_with_policy_block(
+    client: &mut TcpStream,
+    cfg: &ProxySharedState,
+    host: &str,
+    port: u16,
+    detail: &str,
+) -> std::io::Result<()> {
+    let reason = format_harness_policy_block(detail);
+    let _ = cfg.blocked_tx.send(BlockedNetEvent {
+        target: format!("{host}:{port}"),
+        reason: reason.clone(),
+        timestamp: Utc::now(),
+    });
+    send_http_err(client, "403 Forbidden", &reason).await
+}
+
+async fn connect_with_timeout(addr: SocketAddr, timeout: Duration) -> Result<TcpStream, String> {
+    if timeout.is_zero() {
+        return TcpStream::connect(addr).await.map_err(|e| e.to_string());
+    }
+    match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err(format!("connect timed out after {}ms", timeout.as_millis())),
+    }
+}
+
+async fn enforce_guard_and_connect(
+    client: &mut TcpStream,
+    cfg: &ProxySharedState,
+    host: &str,
+    port: u16,
+    addr: SocketAddr,
+) -> std::io::Result<Option<TcpStream>> {
+    let norm_host = normalize_host(host);
+    if let Err(alert) = cfg.circuit_breaker.check_allowed(&norm_host, port) {
+        let _ = cfg.blocked_tx.send(BlockedNetEvent {
+            target: format!("{host}:{port}"),
+            reason: alert.clone(),
+            timestamp: Utc::now(),
+        });
+        send_http_err(client, "503 Service Unavailable", &alert).await?;
+        return Ok(None);
+    }
+    match cfg.rate_limiter.acquire_wait(&norm_host) {
+        Ok(wait) if !wait.is_zero() => {
+            tokio::time::sleep(wait).await;
+            if let Err(alert) = cfg.circuit_breaker.check_allowed(&norm_host, port) {
+                let _ = cfg.blocked_tx.send(BlockedNetEvent {
+                    target: format!("{host}:{port}"),
+                    reason: alert.clone(),
+                    timestamp: Utc::now(),
+                });
+                send_http_err(client, "503 Service Unavailable", &alert).await?;
+                return Ok(None);
+            }
+        }
+        Ok(_) => {}
+        Err(retry) => {
+            let secs = retry.as_secs().max(1);
+            let body = format!("rate limit exceeded for '{norm_host}'; retry after {secs}s");
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nRetry-After: {secs}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            client.write_all(resp.as_bytes()).await?;
+            return Ok(None);
+        }
+    }
+    match connect_with_timeout(addr, cfg.connect_timeout).await {
+        Ok(stream) => Ok(Some(stream)),
+        Err(err_msg) => {
+            if let Some(alert) = cfg.circuit_breaker.record_failure(&norm_host, port, &err_msg) {
+                let _ = cfg.blocked_tx.send(BlockedNetEvent {
+                    target: format!("{host}:{port}"),
+                    reason: alert,
+                    timestamp: Utc::now(),
+                });
+            }
+            send_http_err(client, "502 Bad Gateway", &format!("upstream connect failed: {err_msg}")).await?;
+            Ok(None)
+        }
+    }
+}
+
+async fn forward_plain_http(
+    client: TcpStream,
+    upstream: TcpStream,
+    cfg: &ProxySharedState,
+    host: &str,
+    port: u16,
+) -> std::io::Result<()> {
+    let norm_host = normalize_host(host);
+    let (mut cl_read, mut cl_write) = client.into_split();
+    let (mut up_read, mut up_write) = upstream.into_split();
+    let c2u = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut cl_read, &mut up_write).await;
+        let _ = up_write.shutdown().await;
+    });
+
+    let mut status_buf = Vec::with_capacity(256);
+    let mut status_checked = false;
+    let mut is_502 = false;
+    let mut read_err = false;
+    let mut tmp_up = [0u8; 4096];
+    loop {
+        match up_read.read(&mut tmp_up).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if !status_checked {
+                    status_buf.extend_from_slice(&tmp_up[..n]);
+                    if status_buf.contains(&b'\n') || status_buf.len() >= 256 {
+                        is_502 = parse_http_status_code(&status_buf) == Some(502);
+                        status_checked = true;
+                    }
+                }
+                if cl_write.write_all(&tmp_up[..n]).await.is_err() {
+                    break;
+                }
+            }
+            Err(_) => {
+                read_err = true;
+                break;
+            }
+        }
+    }
+    if !status_checked && !status_buf.is_empty() {
+        is_502 = parse_http_status_code(&status_buf) == Some(502);
+    }
+    if is_502 || (read_err && status_buf.is_empty()) {
+        let reason = if is_502 { "upstream HTTP 502" } else { "upstream read error" };
+        if let Some(alert) = cfg.circuit_breaker.record_failure(&norm_host, port, reason) {
+            let _ = cfg.blocked_tx.send(BlockedNetEvent {
+                target: format!("{host}:{port}"),
+                reason: alert,
+                timestamp: Utc::now(),
+            });
+        }
+    } else if !status_buf.is_empty() {
+        cfg.circuit_breaker.record_success(&norm_host, port);
+    }
+    let _ = cl_write.shutdown().await;
+    c2u.abort();
     Ok(())
 }
 

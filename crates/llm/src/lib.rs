@@ -11,7 +11,10 @@ pub mod reasoning;
 
 pub use qioqio_core::LlmProvider;
 
-pub use failover::{FailoverConfig, FailoverProviderPool, FailoverTarget, is_transient_error};
+pub use failover::{
+    FailoverConfig, FailoverProviderPool, FailoverTarget, RateLimitTracker, is_rate_limit_error,
+    is_transient_error,
+};
 pub use genai_adapter::{EndpointOverride, GenaiLlmProvider, GenaiProviderConfig};
 pub use mock::MockLlmProvider;
 pub use prefix_guard::{PrefixStabilityGuard, PrefixValidator};

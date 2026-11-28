@@ -1,0 +1,305 @@
+pub mod delegate;
+pub mod roster_ctf;
+pub mod rosters;
+pub mod runtime;
+pub mod tools;
+pub mod types;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use qioqio_core::{
+    AgentExecutor, AgentRunOutcome, BlackboardQuery, BlackboardStore, ChatMessage, CoreError,
+    CoreResult, Durability, ExecutionContext, HarnessPlugin, HookDecision, InMemoryBlackboardStore,
+    ModelHookContext, PluginContext, PluginMetadata, SessionState, Tool, ToolCallNext,
+    ToolCallSpec, ToolContext, ToolOutput,
+};
+use qioqio_core::BlackboardLayer;
+use qioqio_llm::RateLimitTracker;
+use qioqio_tools::{SpawnSubagentTool, SubagentDelegate};
+use tokio::sync::Mutex as AsyncMutex;
+
+pub use delegate::OrchestratorSubagentDelegate;
+pub use types::{
+    AcpSubagentDelegate, CapabilityFilterSnapshot, CtfCandidateDeliverable, CtfDeliverableVerifier,
+    CtfVerificationOutcome, MultiAgentOrchestratorConfig, NativeSubagentRuntime,
+    OrchestrationRequest, OrchestrationResult, OrchestrationTopology, OrchestratorRuntimeOptions,
+    PLUGIN_ID, RosterExecutionRequest, RosterExecutionResult, SubtaskSpec, TeamRosterPreset,
+    WorkerOutcomeRecord, anonymize_debate_positions, anonymize_text,
+};
+
+use delegate::ConcurrencyGate;
+use rosters::run_roster_preset;
+use runtime::{RuntimeExecutor, select_executor_for, select_topology_for};
+use tools::{ListAvailableExecutorsTool, OrchestrateTeamTool};
+
+pub struct MultiAgentOrchestratorPlugin {
+    meta: PluginMetadata,
+    config: MultiAgentOrchestratorConfig,
+    executor_registry: Arc<qioqio_core::ExecutorRegistry>,
+    fallback_blackboard: Arc<dyn BlackboardStore>,
+    event_emit_lock: Arc<AsyncMutex<()>>,
+    runtime_options: OrchestratorRuntimeOptions,
+}
+
+impl MultiAgentOrchestratorPlugin {
+    pub fn new(
+        config: MultiAgentOrchestratorConfig,
+        executor_registry: Arc<qioqio_core::ExecutorRegistry>,
+        fallback_blackboard: Option<Arc<dyn BlackboardStore>>,
+    ) -> Self {
+        Self {
+            meta: PluginMetadata {
+                id: PLUGIN_ID.to_owned(),
+                name: "multi_agent_orchestrator".to_owned(),
+                version: "0.2.0".to_owned(),
+                durability: Durability::Capability,
+                description: "Adaptive topology orchestrator, context-isolated spawn_subagent runtime, 429 concurrency serialization, and DevSquad/AuditWolfpack/CtfStrike rosters.".to_owned(),
+            },
+            config,
+            executor_registry,
+            fallback_blackboard: fallback_blackboard
+                .unwrap_or_else(|| Arc::new(InMemoryBlackboardStore::new())),
+            event_emit_lock: Arc::new(AsyncMutex::new(())),
+            runtime_options: OrchestratorRuntimeOptions::default(),
+        }
+    }
+
+    pub fn with_runtime_options(mut self, options: OrchestratorRuntimeOptions) -> Self {
+        self.runtime_options = options;
+        self
+    }
+
+    pub fn with_rate_limit_tracker(mut self, tracker: Arc<RateLimitTracker>) -> Self {
+        self.runtime_options.rate_limit_tracker = tracker;
+        self
+    }
+
+    pub fn with_native_runtime(mut self, runtime: NativeSubagentRuntime) -> Self {
+        self.runtime_options.native_runtime = Some(runtime);
+        self
+    }
+
+    pub fn with_acp_delegate(mut self, delegate: Arc<dyn AcpSubagentDelegate>) -> Self {
+        self.runtime_options.acp_delegate = Some(delegate);
+        self
+    }
+
+    pub fn with_devils_advocate(
+        mut self,
+        verifier: Arc<dyn crate::m08_clean_critic::DevilsAdvocateVerifier>,
+    ) -> Self {
+        self.runtime_options.devils_advocate = Some(verifier);
+        self
+    }
+
+    pub fn with_spawn_subagent_tool(mut self, expose: bool) -> Self {
+        self.runtime_options.expose_spawn_subagent_tool = expose;
+        self
+    }
+
+    pub fn with_parent_session(mut self, session: Arc<dyn SessionState>) -> Self {
+        self.runtime_options.parent_session = Some(session);
+        self
+    }
+
+    pub fn config(&self) -> &MultiAgentOrchestratorConfig {
+        &self.config
+    }
+
+    pub fn runtime_options(&self) -> &OrchestratorRuntimeOptions {
+        &self.runtime_options
+    }
+
+    pub fn rate_limit_tracker(&self) -> Arc<RateLimitTracker> {
+        Arc::clone(&self.runtime_options.rate_limit_tracker)
+    }
+
+    pub fn subagent_delegate(&self) -> Arc<dyn SubagentDelegate> {
+        Arc::new(self.build_delegate())
+    }
+
+    fn build_delegate(&self) -> OrchestratorSubagentDelegate {
+        OrchestratorSubagentDelegate::new(
+            self.config.clone(),
+            Arc::clone(&self.executor_registry),
+            Arc::clone(&self.fallback_blackboard),
+            self.runtime_options.clone(),
+        )
+    }
+
+    fn build_gate(&self) -> ConcurrencyGate {
+        ConcurrencyGate::new(
+            Arc::clone(&self.runtime_options.rate_limit_tracker),
+            self.runtime_options.rate_limit_serialize_threshold,
+            self.runtime_options.max_concurrent_workers,
+        )
+    }
+
+    pub fn select_topology(&self, req: &OrchestrationRequest) -> OrchestrationTopology {
+        select_topology_for(&self.executor_registry, req)
+    }
+
+    pub fn select_executor(
+        &self,
+        spec: &SubtaskSpec,
+        exclude_ids: &BTreeSet<String>,
+    ) -> Option<Arc<dyn AgentExecutor>> {
+        select_executor_for(&self.executor_registry, spec, exclude_ids)
+    }
+
+    pub async fn orchestrate(
+        &self,
+        req: OrchestrationRequest,
+        base_ctx: &ExecutionContext,
+    ) -> CoreResult<OrchestrationResult> {
+        let gate = self.build_gate();
+        let rt = RuntimeExecutor {
+            config: &self.config,
+            executor_registry: &self.executor_registry,
+            event_emit_lock: &self.event_emit_lock,
+            gate: &gate,
+        };
+        rt.orchestrate(req, base_ctx).await
+    }
+
+    pub async fn run_roster(
+        &self,
+        req: RosterExecutionRequest,
+        base_ctx: &ExecutionContext,
+    ) -> CoreResult<RosterExecutionResult> {
+        let delegate = self.build_delegate();
+        run_roster_preset(
+            &self.config,
+            &self.executor_registry,
+            &self.runtime_options,
+            &delegate,
+            req,
+            base_ctx,
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl HarnessPlugin for MultiAgentOrchestratorPlugin {
+    fn metadata(&self) -> &PluginMetadata {
+        &self.meta
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        let mut list: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(OrchestrateTeamTool {
+                config: self.config.clone(),
+                executor_registry: Arc::clone(&self.executor_registry),
+                fallback_blackboard: Arc::clone(&self.fallback_blackboard),
+                rate_limit_tracker: Arc::clone(&self.runtime_options.rate_limit_tracker),
+                rate_limit_threshold: self.runtime_options.rate_limit_serialize_threshold,
+                max_concurrent_workers: self.runtime_options.max_concurrent_workers,
+            }),
+            Arc::new(ListAvailableExecutorsTool {
+                executor_registry: Arc::clone(&self.executor_registry),
+            }),
+        ];
+        if self.runtime_options.expose_spawn_subagent_tool {
+            list.push(Arc::new(SpawnSubagentTool::new(self.subagent_delegate())));
+        }
+        list
+    }
+
+    async fn before_model(
+        &self,
+        ctx: &PluginContext,
+        model_ctx: &mut ModelHookContext<'_>,
+    ) -> CoreResult<HookDecision> {
+        if !self.config.multi_agent_projection {
+            return Ok(HookDecision::Continue);
+        }
+        let core = ctx
+            .blackboard
+            .list(BlackboardQuery {
+                layer: Some(BlackboardLayer::Core),
+                kind: None,
+                prefix: None,
+                top_k: self.config.projection_top_k,
+            })
+            .await?;
+        let working = ctx
+            .blackboard
+            .list(BlackboardQuery {
+                layer: Some(BlackboardLayer::Working),
+                kind: None,
+                prefix: None,
+                top_k: self.config.projection_top_k,
+            })
+            .await?;
+        if core.is_empty() && working.is_empty() {
+            return Ok(HookDecision::Continue);
+        }
+        let mut lines = vec!["[Multi-Agent Blackboard Context]".to_owned()];
+        for e in core.iter().chain(working.iter()) {
+            lines.push(format!("- {}: {}", e.key, e.value));
+        }
+        model_ctx
+            .messages
+            .insert(0, ChatMessage::system(lines.join("\n")));
+        Ok(HookDecision::Continue)
+    }
+
+    async fn wrap_tool_call<'a>(
+        &self,
+        ctx: &PluginContext,
+        tool_ctx: &ToolContext,
+        call: ToolCallSpec,
+        next: ToolCallNext<'a>,
+    ) -> CoreResult<ToolOutput> {
+        if call.name != "orchestrate_team" {
+            return next.call(call).await;
+        }
+        let req: OrchestrationRequest = serde_json::from_value(call.arguments).map_err(|e| {
+            CoreError::tool(
+                "orchestrate_team",
+                format!("invalid OrchestrationRequest arguments: {e}"),
+            )
+        })?;
+        let exec_ctx = ExecutionContext {
+            session_id: ctx.session_id.clone(),
+            agent_id: ctx.agent_id.clone(),
+            workspace_root: ctx.workspace_root.clone(),
+            work_dir: tool_ctx.work_dir.clone(),
+            session: Arc::clone(&ctx.session),
+            event_log: Arc::clone(&ctx.event_log),
+            blackboard: Arc::clone(&ctx.blackboard),
+            sandbox: ctx.sandbox.clone(),
+            sandbox_handle: tool_ctx.sandbox_handle.clone(),
+            plugin_manager: None,
+            tool_registry: None,
+            blackboard_path: None,
+            env: tool_ctx.env.clone(),
+            cancel_rx: tool_ctx.cancel.clone(),
+        };
+        let res = self.orchestrate(req, &exec_ctx).await?;
+        Ok(ToolOutput::ok(serde_json::to_string_pretty(&res)?))
+    }
+
+    async fn after_agent(
+        &self,
+        ctx: &PluginContext,
+        _outcome: &mut AgentRunOutcome,
+    ) -> CoreResult<()> {
+        let intents = ctx.blackboard.list_intents().await?;
+        for claim in intents {
+            if claim.owner == ctx.agent_id {
+                let _ = ctx
+                    .blackboard
+                    .release_intent(&claim.key, &ctx.agent_id)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+}

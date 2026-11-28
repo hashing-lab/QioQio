@@ -13,47 +13,68 @@ pub mod m09_model_router;
 pub mod m10_safety_guard;
 pub mod m11_multi_agent_orchestrator;
 pub mod m12_temporary_scaffolds;
+pub mod m13_output_compressor;
 
 pub use qioqio_core::{Durability, HarnessPlugin, PluginMetadata};
 
 pub use error::{PluginError, PluginResult};
 pub use m01_exact_search::{AstGrepTool, AuditedRgTool, ExactSearchConfig, ExactSearchPlugin};
 pub use m02_progressive_skills::{
+    DEFAULT_ECOSYSTEM_RULES_BUDGET_BYTES, ECOSYSTEM_RULE_PRIORITY, M02PolicyOptions,
     ProgressiveSkillsConfig, ProgressiveSkillsPlugin, SkillCatalog, SkillEntry, SkillFrontmatter,
-    SkillLoadTool, discover_skills, parse_skill_md,
+    SkillLoadTool, discover_skills, load_trusted_mcp_config, parse_skill_md,
 };
 pub use m03_deferred_tools::{
     CodeModeBatchTool, DeferredToolsConfig, DeferredToolsPlugin, ToolSearchTool,
 };
 pub use m04_state_blackboard::{
-    BlackboardPluginConfig, JsonlGitConfig, JsonlGitStore, SqliteWalStore, StateBlackboardPlugin,
+    ATTEMPT_KEY_PREFIX, AttemptGateDecision, AttemptRecord, AttemptStatus, AttemptWriteOutcome,
+    AttemptWriteRequest, Blackboard, BlackboardDagEdge, BlackboardDagNode, BlackboardLedgerOptions,
+    BlackboardPluginConfig, DELIVERABLE_KEY_PREFIX, DeliverableRecord, DeliverableStatus,
+    DeliverableWriteRequest, EvidenceGrade, FactWriteOutcome, InputScope, JsonlGitConfig,
+    JsonlGitStore, LEDGER_QUERY_TOP_K, SqliteWalStore, StateBlackboardPlugin,
+    VerifiedEvidenceSnapshot, build_blackboard_snapshot, check_attempt_gate, export_dag_html,
+    load_attempts, load_deliverables, verify_evidence_event,
 };
 pub use m05_context_hygiene::{ContextHygieneConfig, ContextHygienePlugin, TreeRollbackHelper};
 pub use m06_sandbox_isolation::{SandboxIsolationConfig, SandboxIsolationPlugin};
 pub use m07_deterministic_verifier::{
-    CommandCheckOutcome, DeterministicVerifierConfig, DeterministicVerifierPlugin, LightCheckRule,
-    VerificationReport, VerifierCommand, run_verifier_command,
+    CommandCheckOutcome, DeterministicVerifierConfig, DeterministicVerifierOptions,
+    DeterministicVerifierPlugin, LightCheckRule, VerificationEvidence, VerificationReport,
+    VerifierCommand, audit_stop_lineage, claims_verification_pass, is_verification_command,
+    run_verifier_command,
 };
 pub use m08_clean_critic::{
     AnonymizedCandidate, Anonymizer, BrokenCitation, CandidateScore, CitationRef,
-    CitationVerificationReport, CitationVerifier, CleanCriticConfig, CleanCriticPlugin,
-    CriticPanelMember, DissentRecord, PanelReviewReport, ReviewArtifact, Rubric, RubricCriterion,
+    CitationVerificationReport, CitationVerifier, CleanCriticConfig, CleanCriticOptions,
+    CleanCriticPlugin, CriticPanelMember, DevilsAdvocateVerifier, DissentRecord,
+    FalsificationChallenge, FalsificationReport, FalsificationTarget, PanelDevilsAdvocateVerifier,
+    PanelReviewReport, ReviewArtifact, ReviewVerdict, Rubric, RubricCriterion,
 };
 pub use m09_model_router::{
     CooldownEntry, ModelRouterConfig, ModelRouterPlugin, StageRouteConfig, WorkflowStage,
 };
 pub use m10_safety_guard::{
-    ApprovalRequest, ApprovalResponse, AskUserRequest, AskUserResponse, AskUserTool,
-    FailClosedHitlApprover, HitlApprover, Redactor, SafetyGuardConfig, SafetyGuardPlugin,
-    canonicalize_with_nonexistent_tail, collect_workspace_env_secrets, default_high_risk_command_patterns,
-    default_sensitive_file_globs,
+    AI_IGNORE_FILES, AiIgnoreRules, ApprovalRequest, ApprovalResponse, AskUserRequest,
+    AskUserResponse, AskUserTool, FailClosedHitlApprover, HitlApprover, Redactor,
+    SafetyGuardConfig, SafetyGuardOptions, SafetyGuardPlugin, canonicalize_with_nonexistent_tail,
+    collect_workspace_env_secrets, default_high_risk_command_patterns,
+    default_sensitive_file_globs, ensure_policy_block_prefix,
 };
 pub use m11_multi_agent_orchestrator::{
-    CapabilityFilterSnapshot, MultiAgentOrchestratorConfig, MultiAgentOrchestratorPlugin,
-    OrchestrationRequest, OrchestrationResult, OrchestrationTopology, SubtaskSpec,
-    WorkerOutcomeRecord, anonymize_debate_positions, anonymize_text,
+    AcpSubagentDelegate, CapabilityFilterSnapshot, CtfCandidateDeliverable, CtfDeliverableVerifier,
+    CtfVerificationOutcome, MultiAgentOrchestratorConfig, MultiAgentOrchestratorPlugin,
+    NativeSubagentRuntime, OrchestrationRequest, OrchestrationResult, OrchestrationTopology,
+    OrchestratorRuntimeOptions, OrchestratorSubagentDelegate, RosterExecutionRequest,
+    RosterExecutionResult, SubtaskSpec, TeamRosterPreset, WorkerOutcomeRecord,
+    anonymize_debate_positions, anonymize_text,
 };
 pub use m12_temporary_scaffolds::{
     SCAFFOLD_EXPIRES_AT, SCAFFOLD_INTRODUCED_AT, TemporaryScaffoldsConfig,
     TemporaryScaffoldsPlugin,
+};
+pub use m13_output_compressor::{
+    CommandKind, FingerprintTracker, HostRtkBridge, OutputCompressorConfig,
+    OutputCompressorPlugin, RtkBridge, RtkRewriteRequest, SlotClockConfig,
+    dehydrate_command_output, detect_command_kind,
 };

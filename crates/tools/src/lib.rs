@@ -5,8 +5,12 @@ pub mod codemode;
 pub mod deferred;
 pub mod error;
 pub mod fs_tools;
+pub mod mux_session;
+pub mod rule_globs;
 pub mod scheduler;
 pub mod search;
+pub mod subagent;
+pub mod test_guard;
 
 use std::sync::{Arc, RwLock};
 
@@ -18,9 +22,27 @@ pub use fs_tools::{
     ApplyPatchTool, HashlineEditTool, LINE_HASH_LEN, ReadTool, WriteTool, compute_line_hash,
     resolve_workspace_path,
 };
+pub use mux_session::{
+    INTERACTIVE_TERMINAL_RULE, MuxBackendKind, MuxConfig, MuxSessionInfo, MuxSessionManager,
+    MuxSessionTool, detect_tmux, validate_session_id,
+};
 pub use qioqio_core::{Tool, ToolRegistry};
+pub use rule_globs::{
+    RuleDoc, load_workspace_rules, match_rules_for_path, normalize_workspace_rel_path,
+    parse_rule_doc,
+};
 pub use scheduler::ToolScheduler;
 pub use search::{AstGrepWrapperTool, AuditedRgTool};
+pub use subagent::{
+    DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_TOKEN_BUDGET_PCT, MAX_SUBAGENT_MAX_STEPS,
+    MAX_SUBAGENT_TOKEN_BUDGET_PCT, SpawnSubagentTool, SubagentDelegate, SubagentOutcome,
+    SubagentRequest, SubagentStrategy, validate_subagent_executor,
+};
+pub use test_guard::{
+    TestTamperFinding, TestTamperKind, detect_apply_patch_test_tampering,
+    detect_test_assertion_tampering, detect_tool_test_tampering, is_assertion_line,
+    is_test_file_path, preview_hashline_edit,
+};
 
 pub fn register_atomic_tools(registry: &mut ToolRegistry) -> qioqio_core::CoreResult<()> {
     registry.register_builtin(Arc::new(ReadTool::new()))?;
@@ -40,6 +62,18 @@ pub fn register_meta_tools(
 ) -> qioqio_core::CoreResult<()> {
     registry.register_builtin(Arc::new(ToolSearchTool::new(shared_registry.clone(), mask)))?;
     registry.register_builtin(Arc::new(CodeModeTool::new(shared_registry)))?;
+    Ok(())
+}
+
+pub fn register_session_tools(
+    registry: &mut ToolRegistry,
+    mux_manager: Arc<MuxSessionManager>,
+    subagent_delegate: Option<Arc<dyn SubagentDelegate>>,
+) -> qioqio_core::CoreResult<()> {
+    registry.register_builtin(Arc::new(MuxSessionTool::new(mux_manager)))?;
+    if let Some(delegate) = subagent_delegate {
+        registry.register_builtin(Arc::new(SpawnSubagentTool::new(delegate)))?;
+    }
     Ok(())
 }
 

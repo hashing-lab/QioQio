@@ -1,0 +1,309 @@
+pub mod dehydrator;
+pub mod fingerprint;
+pub mod rtk_bridge;
+pub mod types;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use qioqio_core::{
+    AgentRunOutcome, ChatMessage, CoreResult, Durability, HarnessPlugin, HookDecision,
+    ModelHookContext, PluginContext, PluginMetadata, ToolCallNext, ToolCallSpec, ToolContext,
+    ToolOutput,
+};
+use serde_json::{Value, json};
+
+pub use dehydrator::{dehydrate_command_output, detect_command_kind};
+pub use fingerprint::FingerprintTracker;
+pub use rtk_bridge::HostRtkBridge;
+pub use types::{
+    CommandKind, OutputCompressorConfig, PLUGIN_ID, RtkBridge, RtkRewriteRequest, SlotClockConfig,
+};
+
+fn sanitize_call_id(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "call".to_owned()
+    } else {
+        clean
+    }
+}
+
+fn format_compact_duration(secs: u64) -> String {
+    if secs == 0 {
+        return "0m".to_owned();
+    }
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if rem == 0 {
+        format!("{mins}m")
+    } else {
+        format!("{mins}m{rem}s")
+    }
+}
+
+pub struct OutputCompressorPlugin {
+    meta: PluginMetadata,
+    config: OutputCompressorConfig,
+    slot_clock: SlotClockConfig,
+    rtk_bridge: Option<Arc<dyn RtkBridge>>,
+    fingerprints: FingerprintTracker,
+}
+
+impl OutputCompressorPlugin {
+    pub fn new(config: OutputCompressorConfig) -> Self {
+        let rtk_bridge: Option<Arc<dyn RtkBridge>> = if config.enable_rtk_bridge {
+            Some(Arc::new(HostRtkBridge::default()))
+        } else {
+            None
+        };
+        Self {
+            meta: PluginMetadata {
+                id: PLUGIN_ID.to_owned(),
+                name: "output_compressor".to_owned(),
+                version: "0.1.0".to_owned(),
+                durability: Durability::Capability,
+                description: "Command output semantic dehydrator, optional RTK bridge, lossless spill pointer, structural fingerprint dedup, and KV-safe Slot-Clock.".to_owned(),
+            },
+            config,
+            slot_clock: SlotClockConfig::default(),
+            rtk_bridge,
+            fingerprints: FingerprintTracker::new(),
+        }
+    }
+
+    pub fn with_slot_clock(mut self, slot_clock: SlotClockConfig) -> Self {
+        self.slot_clock = slot_clock;
+        self
+    }
+
+    pub fn with_rtk_bridge(mut self, bridge: Arc<dyn RtkBridge>) -> Self {
+        self.config.enable_rtk_bridge = true;
+        self.rtk_bridge = Some(bridge);
+        self
+    }
+
+    pub fn with_terse_worker_mode(mut self, enabled: bool) -> Self {
+        self.config.terse_worker_mode = enabled;
+        self
+    }
+
+    pub fn config(&self) -> &OutputCompressorConfig {
+        &self.config
+    }
+
+    pub fn slot_clock(&self) -> &SlotClockConfig {
+        &self.slot_clock
+    }
+}
+
+impl Default for OutputCompressorPlugin {
+    fn default() -> Self {
+        Self::new(OutputCompressorConfig::default())
+    }
+}
+
+#[async_trait]
+impl HarnessPlugin for OutputCompressorPlugin {
+    fn metadata(&self) -> &PluginMetadata {
+        &self.meta
+    }
+
+    async fn before_model(
+        &self,
+        ctx: &PluginContext,
+        model_ctx: &mut ModelHookContext<'_>,
+    ) -> CoreResult<HookDecision> {
+        let mut parts = Vec::new();
+
+        if self.slot_clock.enabled {
+            let limits = ctx.session.budget_limits().await;
+            let usage = ctx.session.budget_usage().await;
+            let total_secs = self
+                .slot_clock
+                .total_budget_secs
+                .or((limits.max_wall_secs > 0).then_some(limits.max_wall_secs))
+                .unwrap_or(600);
+            let elapsed_secs = self
+                .slot_clock
+                .elapsed_secs_fn
+                .as_ref()
+                .map_or(usage.elapsed_secs, |f| f());
+            let remaining_secs = total_secs.saturating_sub(elapsed_secs);
+
+            parts.push(format!(
+                "[Clock: elapsed {}/{} · remaining {}]",
+                format_compact_duration(elapsed_secs),
+                format_compact_duration(total_secs),
+                format_compact_duration(remaining_secs)
+            ));
+
+            if total_secs > 0
+                && remaining_secs.saturating_mul(100)
+                    < total_secs.saturating_mul(u64::from(self.slot_clock.salvage_threshold_pct))
+            {
+                parts.push(format!(
+                    "[SALVAGE_MODE] Remaining wall budget < {}% — stop opening new branches and harvest/verify partial findings now.",
+                    self.slot_clock.salvage_threshold_pct
+                ));
+            }
+        }
+
+        if self.config.terse_worker_mode {
+            parts.push(
+                "[Terse Worker Mode] Keep intermediate narration terse; emit concise tool calls and verified facts only."
+                    .to_owned(),
+            );
+        }
+
+        if !parts.is_empty() {
+            model_ctx
+                .messages
+                .push(ChatMessage::user(parts.join("\n")));
+        }
+
+        Ok(HookDecision::Continue)
+    }
+
+    async fn wrap_tool_call<'a>(
+        &self,
+        ctx: &PluginContext,
+        tool_ctx: &ToolContext,
+        call: ToolCallSpec,
+        next: ToolCallNext<'a>,
+    ) -> CoreResult<ToolOutput> {
+        let call_id = call.call_id.clone();
+        let tool_name = call.name.clone();
+        let command = call
+            .arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let target_arg = call
+            .arguments
+            .get("path")
+            .or_else(|| call.arguments.get("session_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+
+        let mut out = next.call(call).await?;
+        if !self.config.enabled_tools.contains(&tool_name) || out.offloaded_path.is_some() {
+            return Ok(out);
+        }
+
+        let raw_content = out.content.clone();
+        let raw_len = raw_content.len();
+        let total_lines = raw_content.lines().count().max(1);
+        let exit_code = out
+            .metadata
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok());
+        let is_error = out.is_error;
+
+        let target_key = if !command.is_empty() {
+            format!("{tool_name}:{command}")
+        } else if !target_arg.is_empty() {
+            format!("{tool_name}:{target_arg}")
+        } else {
+            tool_name.clone()
+        };
+
+        let mut body = if raw_len >= self.config.min_compress_bytes {
+            let kind = detect_command_kind(&command);
+            let rtk_out = if self.config.enable_rtk_bridge
+                && let Some(bridge) = &self.rtk_bridge
+            {
+                let req = RtkRewriteRequest {
+                    command: command.clone(),
+                    raw_output: raw_content.clone(),
+                    exit_code,
+                };
+                bridge.compress(&req).await.filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
+            rtk_out.unwrap_or_else(|| {
+                dehydrate_command_output(kind, &command, &raw_content, exit_code, is_error)
+            })
+        } else {
+            raw_content.clone()
+        };
+
+        let mut spill_note = None;
+        if raw_len >= self.config.min_spill_bytes && body.len().saturating_mul(2) < raw_len {
+            let spill_rel_dir = PathBuf::from(&self.config.spill_dir_rel);
+            let spill_abs_dir = tool_ctx.work_dir.join(&spill_rel_dir);
+            tokio::fs::create_dir_all(&spill_abs_dir).await?;
+            let filename = format!("{}.raw.log", sanitize_call_id(call_id.as_str()));
+            let spill_abs_path = spill_abs_dir.join(&filename);
+            let spill_rel_path = spill_rel_dir.join(&filename);
+            tokio::fs::write(&spill_abs_path, raw_content.as_bytes()).await?;
+
+            let rel_disp = spill_rel_path.to_string_lossy().replace('\\', "/");
+            let pointer = format!(
+                "\n[raw spill: {rel_disp} (lines 1..={total_lines}, {raw_len} bytes) — inspect with read(path=\"{rel_disp}\", offset=1, limit=200)]"
+            );
+            out.offloaded_path = Some(spill_abs_path);
+            out.metadata.insert("m13_spill_path".to_owned(), json!(rel_disp));
+            spill_note = Some(pointer);
+        }
+
+        if self.config.enable_fingerprint_dedup
+            && let Some(prev_seq) = self.fingerprints.observe_or_dedup(
+                &ctx.session_id,
+                &target_key,
+                &raw_content,
+                exit_code,
+                is_error,
+            )
+        {
+            let exit_str = exit_code.map_or_else(
+                || if is_error { "err".to_owned() } else { "ok".to_owned() },
+                |c| c.to_string(),
+            );
+            body = format!(
+                "[Δ = 0] Identical structural output to call #{prev_seq} for '{target_key}' ({total_lines} lines, {raw_len} bytes, exit={exit_str})."
+            );
+            out.metadata.insert("m13_dedup".to_owned(), json!(true));
+        }
+
+        if let Some(pointer) = spill_note {
+            body.push_str(&pointer);
+        }
+
+        if body.len() < raw_len || out.metadata.contains_key("m13_dedup") {
+            out.metadata.insert("m13_compressed".to_owned(), json!(true));
+            out.metadata.insert("m13_raw_bytes".to_owned(), json!(raw_len));
+            out.metadata
+                .insert("m13_compressed_bytes".to_owned(), json!(body.len()));
+            out.content = body;
+        }
+
+        Ok(out)
+    }
+
+    async fn after_agent(
+        &self,
+        ctx: &PluginContext,
+        _outcome: &mut AgentRunOutcome,
+    ) -> CoreResult<()> {
+        self.fingerprints.clear_session(&ctx.session_id);
+        Ok(())
+    }
+}

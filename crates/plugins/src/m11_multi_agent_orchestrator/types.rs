@@ -1,0 +1,403 @@
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use qioqio_core::{
+    AgentRunOutcome, BudgetLimits, CapabilityFilter, CoreResult, EngineConfig, ExecutorKind,
+    ExecutorKindTag, HarnessPlugin, LlmProvider, SandboxHandle, SandboxProvider, SessionState,
+    TokenUsage, ToolContext, ToolRegistry,
+};
+use qioqio_llm::RateLimitTracker;
+use qioqio_tools::{SubagentOutcome, SubagentRequest};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::m04_state_blackboard::{DeliverableRecord, StateBlackboardPlugin};
+use crate::m07_deterministic_verifier::VerifierCommand;
+use crate::m08_clean_critic::{DevilsAdvocateVerifier, FalsificationReport};
+
+pub const PLUGIN_ID: &str = "m11_multi_agent_orchestrator";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "topology", rename_all = "snake_case")]
+pub enum OrchestrationTopology {
+    Single,
+    OrchestratorWorker,
+    BlackboardSwarm,
+    GroupDebate { max_rounds: u8 },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityFilterSnapshot {
+    pub requires_mcp: Option<bool>,
+    pub requires_streaming: Option<bool>,
+    pub requires_blackboard: Option<bool>,
+    pub required_role: Option<String>,
+    pub required_tool: Option<String>,
+}
+
+impl From<&CapabilityFilterSnapshot> for CapabilityFilter {
+    fn from(snap: &CapabilityFilterSnapshot) -> Self {
+        Self {
+            requires_mcp: snap.requires_mcp,
+            requires_streaming: snap.requires_streaming,
+            requires_blackboard: snap.requires_blackboard,
+            required_role: snap.required_role.clone(),
+            required_tool: snap.required_tool.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubtaskSpec {
+    pub key: String,
+    pub prompt: String,
+    pub role: String,
+    pub preferred_kind: Option<ExecutorKindTag>,
+    #[serde(default)]
+    pub capability_filter: CapabilityFilterSnapshot,
+    #[serde(default = "default_claim_lease_secs")]
+    pub claim_lease_secs: u64,
+}
+
+fn default_claim_lease_secs() -> u64 {
+    120
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OrchestrationRequest {
+    pub goal: String,
+    pub topology: Option<OrchestrationTopology>,
+    #[serde(default)]
+    pub subtasks: Vec<SubtaskSpec>,
+    pub verifiability: f64,
+    pub parallelizability: f64,
+    pub write_coupling: f64,
+    pub side_effect_risk: f64,
+    #[serde(default)]
+    pub needs_debate: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerOutcomeRecord {
+    pub subtask_key: String,
+    pub executor_id: String,
+    pub executor_kind: ExecutorKind,
+    pub outcome: AgentRunOutcome,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OrchestrationResult {
+    pub selected_topology: OrchestrationTopology,
+    pub rounds_executed: u8,
+    pub worker_outcomes: Vec<WorkerOutcomeRecord>,
+    pub final_summary: String,
+    pub minority_dissents: Vec<String>,
+    pub total_usage: TokenUsage,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MultiAgentOrchestratorConfig {
+    pub default_model: String,
+    pub default_static_prefix: String,
+    pub default_budget: BudgetLimits,
+    pub multi_agent_projection: bool,
+    pub projection_top_k: usize,
+    pub default_lease_secs: u64,
+}
+
+impl Default for MultiAgentOrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            default_model: "default".to_owned(),
+            default_static_prefix: "You are a collaborative engineering agent.".to_owned(),
+            default_budget: BudgetLimits::default(),
+            multi_agent_projection: false,
+            projection_top_k: 10,
+            default_lease_secs: 120,
+        }
+    }
+}
+
+#[async_trait]
+pub trait AcpSubagentDelegate: Send + Sync {
+    async fn spawn_acp(
+        &self,
+        adapter_name: &str,
+        ctx: &ToolContext,
+        req: SubagentRequest,
+    ) -> CoreResult<SubagentOutcome>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CtfCandidateDeliverable {
+    pub name: String,
+    pub kind: String,
+    pub value: String,
+    #[serde(default)]
+    pub evidence_event_id: Option<String>,
+    #[serde(default)]
+    pub from_facts: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CtfVerificationOutcome {
+    pub passed: bool,
+    pub verifier: String,
+    pub detail: String,
+    #[serde(default)]
+    pub verification_event_id: Option<String>,
+}
+
+#[async_trait]
+pub trait CtfDeliverableVerifier: Send + Sync {
+    async fn verify_candidate(
+        &self,
+        candidate: &CtfCandidateDeliverable,
+        work_dir: &Path,
+        sandbox: Option<&Arc<dyn SandboxProvider>>,
+        sandbox_handle: Option<&SandboxHandle>,
+    ) -> CoreResult<CtfVerificationOutcome>;
+}
+
+#[derive(Clone)]
+pub struct NativeSubagentRuntime {
+    pub llm: Arc<dyn LlmProvider>,
+    pub tool_registry: Arc<RwLock<ToolRegistry>>,
+    pub base_plugins: Vec<Arc<dyn HarnessPlugin>>,
+    pub engine_config: EngineConfig,
+}
+
+impl NativeSubagentRuntime {
+    pub fn new(
+        llm: Arc<dyn LlmProvider>,
+        tool_registry: Arc<RwLock<ToolRegistry>>,
+    ) -> Self {
+        Self {
+            llm,
+            tool_registry,
+            base_plugins: Vec::new(),
+            engine_config: EngineConfig::default(),
+        }
+    }
+
+    pub fn with_base_plugins(mut self, plugins: Vec<Arc<dyn HarnessPlugin>>) -> Self {
+        self.base_plugins = plugins;
+        self
+    }
+
+    pub fn with_engine_config(mut self, engine_config: EngineConfig) -> Self {
+        self.engine_config = engine_config;
+        self
+    }
+}
+
+#[derive(Clone)]
+pub struct OrchestratorRuntimeOptions {
+    pub max_concurrent_workers: usize,
+    pub rate_limit_tracker: Arc<RateLimitTracker>,
+    pub rate_limit_serialize_threshold: u32,
+    pub default_hypothesis_timeout_secs: u64,
+    pub expose_spawn_subagent_tool: bool,
+    pub native_runtime: Option<NativeSubagentRuntime>,
+    pub acp_delegate: Option<Arc<dyn AcpSubagentDelegate>>,
+    pub devils_advocate: Option<Arc<dyn DevilsAdvocateVerifier>>,
+    pub sandbox_provider: Option<Arc<dyn SandboxProvider>>,
+    pub parent_session: Option<Arc<dyn SessionState>>,
+    pub blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
+    pub ctf_verifier_command: Option<VerifierCommand>,
+    pub ctf_deliverable_verifier: Option<Arc<dyn CtfDeliverableVerifier>>,
+}
+
+impl Default for OrchestratorRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            max_concurrent_workers: 4,
+            rate_limit_tracker: Arc::new(RateLimitTracker::new()),
+            rate_limit_serialize_threshold: 1,
+            default_hypothesis_timeout_secs: 120,
+            expose_spawn_subagent_tool: false,
+            native_runtime: None,
+            acp_delegate: None,
+            devils_advocate: None,
+            sandbox_provider: None,
+            parent_session: None,
+            blackboard_plugin: None,
+            ctf_verifier_command: None,
+            ctf_deliverable_verifier: None,
+        }
+    }
+}
+
+impl OrchestratorRuntimeOptions {
+    pub fn with_max_concurrent_workers(mut self, max: usize) -> Self {
+        self.max_concurrent_workers = max.max(1);
+        self
+    }
+
+    pub fn with_rate_limit_tracker(mut self, tracker: Arc<RateLimitTracker>) -> Self {
+        self.rate_limit_tracker = tracker;
+        self
+    }
+
+    pub fn with_rate_limit_serialize_threshold(mut self, threshold: u32) -> Self {
+        self.rate_limit_serialize_threshold = threshold;
+        self
+    }
+
+    pub fn with_default_hypothesis_timeout_secs(mut self, secs: u64) -> Self {
+        self.default_hypothesis_timeout_secs = secs.max(1);
+        self
+    }
+
+    pub fn with_expose_spawn_subagent_tool(mut self, expose: bool) -> Self {
+        self.expose_spawn_subagent_tool = expose;
+        self
+    }
+
+    pub fn with_native_runtime(mut self, runtime: NativeSubagentRuntime) -> Self {
+        self.native_runtime = Some(runtime);
+        self
+    }
+
+    pub fn with_acp_delegate(mut self, delegate: Arc<dyn AcpSubagentDelegate>) -> Self {
+        self.acp_delegate = Some(delegate);
+        self
+    }
+
+    pub fn with_devils_advocate(mut self, verifier: Arc<dyn DevilsAdvocateVerifier>) -> Self {
+        self.devils_advocate = Some(verifier);
+        self
+    }
+
+    pub fn with_sandbox_provider(mut self, sandbox: Arc<dyn SandboxProvider>) -> Self {
+        self.sandbox_provider = Some(sandbox);
+        self
+    }
+
+    pub fn with_parent_session(mut self, session: Arc<dyn SessionState>) -> Self {
+        self.parent_session = Some(session);
+        self
+    }
+
+    pub fn with_blackboard_plugin(mut self, plugin: Arc<StateBlackboardPlugin>) -> Self {
+        self.blackboard_plugin = Some(plugin);
+        self
+    }
+
+    pub fn with_ctf_verifier_command(mut self, cmd: VerifierCommand) -> Self {
+        self.ctf_verifier_command = Some(cmd);
+        self
+    }
+
+    pub fn with_ctf_deliverable_verifier(
+        mut self,
+        verifier: Arc<dyn CtfDeliverableVerifier>,
+    ) -> Self {
+        self.ctf_deliverable_verifier = Some(verifier);
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TeamRosterPreset {
+    DevSquad,
+    AuditWolfpack,
+    CtfStrike,
+}
+
+impl TeamRosterPreset {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DevSquad => "dev-squad",
+            Self::AuditWolfpack => "audit-wolfpack",
+            Self::CtfStrike => "ctf-strike",
+        }
+    }
+
+    pub fn from_preset_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dev-squad" | "dev_squad" => Some(Self::DevSquad),
+            "audit-wolfpack" | "audit_wolfpack" => Some(Self::AuditWolfpack),
+            "ctf-strike" | "ctf_strike" => Some(Self::CtfStrike),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RosterExecutionRequest {
+    pub preset: TeamRosterPreset,
+    pub goal: String,
+    #[serde(default)]
+    pub target_files: Vec<String>,
+    #[serde(default)]
+    pub subtasks: Vec<SubtaskSpec>,
+    #[serde(default)]
+    pub hypothesis_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub ctf_verifier_command: Option<VerifierCommand>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RosterExecutionResult {
+    pub preset: TeamRosterPreset,
+    pub worker_outcomes: Vec<WorkerOutcomeRecord>,
+    pub subagent_outcomes: Vec<SubagentOutcome>,
+    pub final_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub falsification_report: Option<FalsificationReport>,
+    #[serde(default)]
+    pub surviving_findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_deliverable: Option<DeliverableRecord>,
+    pub short_circuited: bool,
+    pub serialized_due_to_429: bool,
+    pub total_usage: TokenUsage,
+}
+
+pub fn anonymize_text(raw: &str, extra_tokens: &[String]) -> String {
+    let mut out = raw.to_owned();
+    let mut tokens: Vec<String> = extra_tokens.to_vec();
+    for builtin in [
+        "claude",
+        "anthropic",
+        "openai",
+        "codex",
+        "gemini",
+        "deepseek",
+        "pi-agent",
+        "pi-acp",
+        "opencode",
+    ] {
+        tokens.push(builtin.to_owned());
+    }
+    tokens.sort_by_key(|t| std::cmp::Reverse(t.len()));
+    tokens.dedup();
+    for tok in tokens {
+        if tok.trim().is_empty() {
+            continue;
+        }
+        if let Ok(re) = Regex::new(&format!("(?i){}", regex::escape(&tok))) {
+            out = re.replace_all(&out, "[REDACTED_IDENTITY]").into_owned();
+        }
+    }
+    out
+}
+
+pub fn anonymize_debate_positions(
+    positions: &[(String, String)],
+    extra_tokens: &[String],
+) -> Vec<(String, String)> {
+    positions
+        .iter()
+        .enumerate()
+        .map(|(idx, (_orig_label, text))| {
+            (
+                format!("Participant {}", idx + 1),
+                anonymize_text(text, extra_tokens),
+            )
+        })
+        .collect()
+}

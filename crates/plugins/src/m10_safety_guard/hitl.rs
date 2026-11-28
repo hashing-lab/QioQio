@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
 use qioqio_core::{CoreError, CoreResult, HookStage, PluginContext};
+use qioqio_sandbox::HARNESS_POLICY_BLOCK_PREFIX;
+use qioqio_sandbox::net_proxy_guard::format_harness_policy_block;
 use regex::Regex;
 use serde_json::Value;
 
@@ -8,31 +10,58 @@ use super::{ApprovalRequest, HitlApprover, PLUGIN_ID};
 
 pub fn default_high_risk_command_patterns() -> Vec<String> {
     [
-        r"(?i)\brm\s+-[a-z]*r[a-z]*f\b", r"(?i)\brm\s+-[a-z]*f[a-z]*r\b",
-        r"(?i)\bgit\s+reset\s+--hard\b", r"(?i)\bgit\s+clean\s+-[a-z]*f",
-        r"(?i)\bgit\s+push\s+(?:--force|-f)\b", r"(?i)\bmkfs(?:\.[a-z0-9]+)?\b",
-        r"(?i)\bdd\s+if=", r"(?i)\b(?:shred|wipefs|fdisk|parted)\b",
-        r"(?i)\bchmod\s+-R\s+777\b", r"(?i)\bchown\s+-R\b",
-    ].into_iter().map(str::to_owned).collect()
+        r"(?i)\brm\s+-[a-z]*r[a-z]*f\b",
+        r"(?i)\brm\s+-[a-z]*f[a-z]*r\b",
+        r"(?i)\bgit\s+reset\s+--hard\b",
+        r"(?i)\bgit\s+clean\s+-[a-z]*f",
+        r"(?i)\bgit\s+push\s+(?:--force|-f)\b",
+        r"(?i)\bmkfs(?:\.[a-z0-9]+)?\b",
+        r"(?i)\bdd\s+if=",
+        r"(?i)\b(?:shred|wipefs|fdisk|parted)\b",
+        r"(?i)\bchmod\s+-R\s+777\b",
+        r"(?i)\bchown\s+-R\b",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+pub fn ensure_policy_block_prefix(msg: &str) -> String {
+    if msg.starts_with(HARNESS_POLICY_BLOCK_PREFIX) {
+        msg.to_owned()
+    } else {
+        format_harness_policy_block(msg)
+    }
 }
 
 pub fn is_apply_patch_deletion(args: &Value) -> bool {
-    args.get("patch").and_then(Value::as_str).is_some_and(|patch| {
-        patch.lines().any(|l| {
-            let t = l.trim_start();
-            t.starts_with("+++ /dev/null") || t.starts_with("*** Delete File:") || t.starts_with("deleted file mode")
+    args.get("patch")
+        .and_then(Value::as_str)
+        .is_some_and(|patch| {
+            patch.lines().any(|l| {
+                let t = l.trim_start();
+                t.starts_with("+++ /dev/null")
+                    || t.starts_with("*** Delete File:")
+                    || t.starts_with("deleted file mode")
+            })
         })
-    })
 }
 
 fn collect_command_strings(val: &Value, depth: usize, out: &mut Vec<String>) {
-    if depth > 12 { return; }
+    if depth > 12 {
+        return;
+    }
     match val {
         Value::String(s) if !s.trim().is_empty() => out.push(s.clone()),
-        Value::Array(arr) => arr.iter().for_each(|v| collect_command_strings(v, depth + 1, out)),
+        Value::Array(arr) => arr
+            .iter()
+            .for_each(|v| collect_command_strings(v, depth + 1, out)),
         Value::Object(map) => {
             for (k, v) in map {
-                if matches!(k.as_str(), "command" | "cmd" | "script" | "program" | "args" | "arguments") {
+                if matches!(
+                    k.as_str(),
+                    "command" | "cmd" | "script" | "program" | "args" | "arguments"
+                ) {
                     collect_command_strings(v, depth + 1, out);
                 }
             }
@@ -43,9 +72,16 @@ fn collect_command_strings(val: &Value, depth: usize, out: &mut Vec<String>) {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn check_denied_and_hitl(
-    ctx: &PluginContext, tool_name: &str, args: &Value, require_hitl_for_high_risk: bool,
-    require_approval_tools: &BTreeSet<String>, require_approval_on_patch_delete: bool,
-    denied_regexes: &[Regex], high_risk_regexes: &[Regex], hitl_regexes: &[Regex], hitl: &dyn HitlApprover,
+    ctx: &PluginContext,
+    tool_name: &str,
+    args: &Value,
+    require_hitl_for_high_risk: bool,
+    require_approval_tools: &BTreeSet<String>,
+    require_approval_on_patch_delete: bool,
+    denied_regexes: &[Regex],
+    high_risk_regexes: &[Regex],
+    hitl_regexes: &[Regex],
+    hitl: &dyn HitlApprover,
 ) -> CoreResult<()> {
     let mut cmds = Vec::new();
     if !denied_regexes.is_empty()
@@ -53,25 +89,47 @@ pub async fn check_denied_and_hitl(
     {
         collect_command_strings(args, 0, &mut cmds);
     }
-    if !denied_regexes.is_empty() && cmds.iter().any(|c| denied_regexes.iter().any(|re| re.is_match(c))) {
-        return Err(CoreError::SafetyViolation(format!("command in tool '{tool_name}' matched denied_commands policy")));
+    if !denied_regexes.is_empty()
+        && cmds
+            .iter()
+            .any(|c| denied_regexes.iter().any(|re| re.is_match(c)))
+    {
+        return Err(CoreError::SafetyViolation(format_harness_policy_block(
+            &format!("command in tool '{tool_name}' matched denied_commands policy"),
+        )));
     }
-    if !require_hitl_for_high_risk { return Ok(()); }
+    if !require_hitl_for_high_risk {
+        return Ok(());
+    }
 
     let high_risk = require_approval_tools.contains(tool_name)
-        || cmds.iter().any(|c| high_risk_regexes.iter().any(|re| re.is_match(c)))
-        || cmds.iter().any(|c| hitl_regexes.iter().any(|re| re.is_match(c)))
-        || (require_approval_on_patch_delete && tool_name == "apply_patch" && is_apply_patch_deletion(args));
+        || cmds
+            .iter()
+            .any(|c| high_risk_regexes.iter().any(|re| re.is_match(c)))
+        || cmds
+            .iter()
+            .any(|c| hitl_regexes.iter().any(|re| re.is_match(c)))
+        || (require_approval_on_patch_delete
+            && tool_name == "apply_patch"
+            && is_apply_patch_deletion(args));
     if high_risk {
-        let resp = hitl.request_approval(ApprovalRequest {
-            session_id: ctx.session_id.clone(), agent_id: ctx.agent_id.clone(),
-            tool_name: tool_name.to_owned(), arguments: args.clone(),
-            reason: format!("tool '{tool_name}' requires HITL approval"),
-        }).await?;
+        let resp = hitl
+            .request_approval(ApprovalRequest {
+                session_id: ctx.session_id.clone(),
+                agent_id: ctx.agent_id.clone(),
+                tool_name: tool_name.to_owned(),
+                arguments: args.clone(),
+                reason: format!("tool '{tool_name}' requires HITL approval"),
+            })
+            .await?;
         if !resp.approved {
+            let detail = resp
+                .note
+                .unwrap_or_else(|| format!("HITL denied tool '{tool_name}'"));
             return Err(CoreError::HookBlocked {
-                stage: HookStage::WrapToolCall, plugin_id: PLUGIN_ID.to_owned(),
-                reason: resp.note.unwrap_or_else(|| format!("HITL denied tool '{tool_name}'")),
+                stage: HookStage::WrapToolCall,
+                plugin_id: PLUGIN_ID.to_owned(),
+                reason: ensure_policy_block_prefix(&detail),
             });
         }
     }

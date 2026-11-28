@@ -1,0 +1,132 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+pub const PLUGIN_ID: &str = "m07_deterministic_verifier";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifierCommand {
+    pub name: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub timeout_ms: u64,
+    pub max_diagnostic_chars: usize,
+    pub required: bool,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+impl VerifierCommand {
+    pub fn new(name: impl Into<String>, program: impl Into<String>, args: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            program: program.into(),
+            args,
+            cwd: None,
+            timeout_ms: 120_000,
+            max_diagnostic_chars: 4_000,
+            required: true,
+            env: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LightCheckRule {
+    pub extension: String,
+    pub command: Option<VerifierCommand>,
+    pub validate_structured_syntax: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeterministicVerifierConfig {
+    pub watched_write_tools: BTreeSet<String>,
+    pub post_tool_rules: Vec<LightCheckRule>,
+    pub post_tool_commands: Vec<VerifierCommand>,
+    pub post_tool_fail_hard: bool,
+    pub stop_checklist: Vec<VerifierCommand>,
+    pub require_all_stop_checks_pass: bool,
+    pub run_stop_without_writes: bool,
+    pub expose_verify_tool: bool,
+}
+
+impl Default for DeterministicVerifierConfig {
+    fn default() -> Self {
+        Self {
+            watched_write_tools: ["write", "hashline_edit", "apply_patch"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            post_tool_rules: vec![
+                LightCheckRule {
+                    extension: "json".to_owned(),
+                    command: None,
+                    validate_structured_syntax: true,
+                },
+                LightCheckRule {
+                    extension: "yaml".to_owned(),
+                    command: None,
+                    validate_structured_syntax: true,
+                },
+                LightCheckRule {
+                    extension: "yml".to_owned(),
+                    command: None,
+                    validate_structured_syntax: true,
+                },
+            ],
+            post_tool_commands: Vec::new(),
+            post_tool_fail_hard: false,
+            stop_checklist: Vec::new(),
+            require_all_stop_checks_pass: true,
+            run_stop_without_writes: true,
+            expose_verify_tool: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeterministicVerifierOptions {
+    pub anti_hallucination_audit: bool,
+    pub require_non_empty_verification_output: bool,
+}
+
+impl Default for DeterministicVerifierOptions {
+    fn default() -> Self {
+        Self {
+            anti_hallucination_audit: true,
+            require_non_empty_verification_output: true,
+        }
+    }
+}
+
+impl DeterministicVerifierOptions {
+    pub fn with_anti_hallucination_audit(mut self, enabled: bool) -> Self {
+        self.anti_hallucination_audit = enabled;
+        self
+    }
+
+    pub fn with_require_non_empty_verification_output(mut self, require: bool) -> Self {
+        self.require_non_empty_verification_output = require;
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandCheckOutcome {
+    pub name: String,
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    pub diagnostic: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationReport {
+    pub passed: bool,
+    pub outcomes: Vec<CommandCheckOutcome>,
+    pub summary: String,
+    pub diagnostics: Vec<String>,
+}

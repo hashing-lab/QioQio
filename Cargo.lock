@@ -2562,6 +2562,7 @@ dependencies = [
  "chrono",
  "globset",
  "qioqio-core",
+ "qioqio-llm",
  "qioqio-sandbox",
  "qioqio-tools",
  "regex",
@@ -2571,6 +2572,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
  "yaml_serde",
 ]
@@ -2614,16 +2616,19 @@ version = "0.4.0"
 dependencies = [
  "async-trait",
  "futures",
+ "globset",
  "ignore",
  "qioqio-core",
  "qioqio-sandbox",
  "regex",
+ "rightkit-pty",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "yaml_serde",
 ]
 
 [[package]]
