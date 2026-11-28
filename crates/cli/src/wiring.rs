@@ -4902,6 +4902,141 @@ pub async fn exec_recommend(args: RecommendArgs) -> Result<Value> {
     Ok(serde_json::to_value(rec)?)
 }
 
+fn event_payload_type_name(payload: &EventPayload) -> &'static str {
+    match payload {
+        EventPayload::UserInput { .. } => "user_input",
+        EventPayload::SteeringInject { .. } => "steering_inject",
+        EventPayload::ModelRequest { .. } => "model_request",
+        EventPayload::ModelResponse { .. } => "model_response",
+        EventPayload::ToolCall { .. } => "tool_call",
+        EventPayload::ToolResult { .. } => "tool_result",
+        EventPayload::HookDecision { .. } => "hook_decision",
+        EventPayload::ExternalAgentOutput { .. } => "external_agent_output",
+        EventPayload::BlackboardMutation { .. } => "blackboard_mutation",
+        EventPayload::CompactionCheckpoint { .. } => "compaction_checkpoint",
+        EventPayload::VerificationResult { .. } => "verification_result",
+    }
+}
+
+fn compute_replay_stats(events: &[EventEnvelope]) -> Value {
+    let mut event_type_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tool_calls: usize = 0;
+    let mut tool_results: usize = 0;
+    let mut tool_duration_ms_total: u64 = 0;
+    let mut usage = TokenUsage::default();
+
+    for ev in events {
+        let type_name = event_payload_type_name(&ev.payload);
+        *event_type_counts.entry(type_name.to_owned()).or_insert(0) += 1;
+
+        match &ev.payload {
+            EventPayload::ToolCall { .. } => {
+                tool_calls = tool_calls.saturating_add(1);
+            }
+            EventPayload::ToolResult { duration_ms, .. } => {
+                tool_results = tool_results.saturating_add(1);
+                tool_duration_ms_total = tool_duration_ms_total.saturating_add(*duration_ms);
+            }
+            EventPayload::ModelResponse { usage: resp_usage, .. } => {
+                usage.accumulate(resp_usage);
+            }
+            _ => {}
+        }
+    }
+
+    let cache_hit_rate = if usage.input_tokens == 0 {
+        0.0
+    } else {
+        usage.cached_tokens as f64 / usage.input_tokens as f64
+    };
+
+    json!({
+        "total_events": events.len(),
+        "event_type_counts": event_type_counts,
+        "tool_calls": tool_calls,
+        "tool_results": tool_results,
+        "tool_duration_ms_total": tool_duration_ms_total,
+        "usage": {
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "cached_tokens": usage.cached_tokens,
+            "cache_creation_tokens": usage.cache_creation_tokens,
+            "reasoning_tokens": usage.reasoning_tokens,
+        },
+        "cache_hit_rate": cache_hit_rate,
+    })
+}
+
+pub fn format_replay_stats_text(val: &Value) -> String {
+    let head = val
+        .get("head")
+        .and_then(Value::as_str)
+        .unwrap_or("<none>");
+    let stats = val.get("stats");
+    let total_events = stats
+        .and_then(|s| s.get("total_events"))
+        .and_then(Value::as_u64)
+        .or_else(|| val.get("count").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let tool_calls = stats
+        .and_then(|s| s.get("tool_calls"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let tool_results = stats
+        .and_then(|s| s.get("tool_results"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let tool_duration_ms_total = stats
+        .and_then(|s| s.get("tool_duration_ms_total"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let usage = stats.and_then(|s| s.get("usage"));
+    let input_tokens = usage
+        .and_then(|u| u.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = usage
+        .and_then(|u| u.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cached_tokens = usage
+        .and_then(|u| u.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_creation_tokens = usage
+        .and_then(|u| u.get("cache_creation_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let reasoning_tokens = usage
+        .and_then(|u| u.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_hit_rate = stats
+        .and_then(|s| s.get("cache_hit_rate"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+
+    let type_summary = stats
+        .and_then(|s| s.get("event_type_counts"))
+        .and_then(Value::as_object)
+        .map(|map| {
+            if map.is_empty() {
+                "none".to_owned()
+            } else {
+                map.iter()
+                    .map(|(k, v)| format!("{k}={}", v.as_u64().unwrap_or(0)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        })
+        .unwrap_or_else(|| "none".to_owned());
+
+    format!(
+        "Replay stats (head={head}):\n  total_events: {total_events}\n  event_types: {type_summary}\n  tools: calls={tool_calls}, results={tool_results}, duration_ms_total={tool_duration_ms_total}\n  tokens: input={input_tokens}, output={output_tokens}, cached={cached_tokens}, cache_creation={cache_creation_tokens}, reasoning={reasoning_tokens}\n  cache_hit_rate: {:.2}% ({cache_hit_rate:.4})",
+        cache_hit_rate * 100.0
+    )
+}
+
 pub async fn exec_replay(args: ReplayArgs) -> Result<Value> {
     if !args.log.is_file() {
         bail!("event log '{}' does not exist", args.log.display());
@@ -4928,16 +5063,35 @@ pub async fn exec_replay(args: ReplayArgs) -> Result<Value> {
         let chain = log.lineage(&target).await?;
         (Some(head_str.clone()), chain)
     } else {
-        let head = log.head().await?.map(|h| h.as_str().to_owned());
-        (head, all)
+        let head = log.head().await?;
+        let head_str = head.as_ref().map(|h| h.as_str().to_owned());
+        let events = if args.stats
+            && let Some(head_id) = head.as_ref()
+        {
+            log.lineage(head_id).await?
+        } else {
+            all
+        };
+        (head_str, events)
     };
 
-    Ok(json!({
-        "log": args.log.display().to_string(),
-        "head": head_used,
-        "count": events.len(),
-        "events": events,
-    }))
+    if args.stats {
+        let stats = compute_replay_stats(&events);
+        Ok(json!({
+            "log": args.log.display().to_string(),
+            "head": head_used,
+            "count": events.len(),
+            "events": events,
+            "stats": stats,
+        }))
+    } else {
+        Ok(json!({
+            "log": args.log.display().to_string(),
+            "head": head_used,
+            "count": events.len(),
+            "events": events,
+        }))
+    }
 }
 
 pub async fn exec_tree(args: TreeArgs) -> Result<Value> {
@@ -6947,6 +7101,282 @@ mod tests {
         assert!(
             !should_run_hybrid_native_reviewer(&code_audit, &with_reviewer, Some(&script_with_rev)),
             "mock script after consuming reviewer turn must return false"
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_stats_computes_branch_lineage_metrics_after_rollback_and_fork() {
+        use qioqio_core::{AgentId, FinishReason, ToolCallId, ToolOutput};
+
+        let tmp = TestTempDir::new("replay_stats_lineage");
+        let log_path = tmp.path().join("events.jsonl");
+        let log = JsonlTreeEventLog::open(&log_path).expect("open event log");
+        let agent = AgentId::from_string("worker");
+
+        let root_id = log
+            .append(EventEnvelope::new(
+                None,
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::UserInput {
+                    content: "start".to_owned(),
+                    metadata: BTreeMap::new(),
+                },
+            ))
+            .await
+            .expect("append root");
+
+        // Branch A (later orphaned by rollback + fork)
+        let resp_a = log
+            .append(EventEnvelope::new(
+                Some(root_id.clone()),
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::ModelResponse {
+                    model: "m".to_owned(),
+                    content: "branch a".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage {
+                        input_tokens: 100,
+                        output_tokens: 20,
+                        cached_tokens: 40,
+                        cache_creation_tokens: 10,
+                        reasoning_tokens: 5,
+                    },
+                    finish_reason: FinishReason::Stop,
+                },
+            ))
+            .await
+            .expect("append resp_a");
+        let call_a = log
+            .append(EventEnvelope::new(
+                Some(resp_a),
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::ToolCall {
+                    call_id: ToolCallId::from_string("call-a"),
+                    tool_name: "read".to_owned(),
+                    arguments: json!({}),
+                },
+            ))
+            .await
+            .expect("append call_a");
+        let res_a = log
+            .append(EventEnvelope::new(
+                Some(call_a),
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::ToolResult {
+                    call_id: ToolCallId::from_string("call-a"),
+                    tool_name: "read".to_owned(),
+                    output: ToolOutput::ok("a"),
+                    duration_ms: 150,
+                },
+            ))
+            .await
+            .expect("append res_a");
+
+        // Rollback to root and fork Branch B
+        log.set_head(Some(root_id.clone()))
+            .await
+            .expect("rollback head to root");
+        let resp_b = log
+            .append(EventEnvelope::new(
+                Some(root_id),
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::ModelResponse {
+                    model: "m".to_owned(),
+                    content: "branch b".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage {
+                        input_tokens: 200,
+                        output_tokens: 50,
+                        cached_tokens: 100,
+                        cache_creation_tokens: 25,
+                        reasoning_tokens: 10,
+                    },
+                    finish_reason: FinishReason::Stop,
+                },
+            ))
+            .await
+            .expect("append resp_b");
+        let call_b = log
+            .append(EventEnvelope::new(
+                Some(resp_b),
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::ToolCall {
+                    call_id: ToolCallId::from_string("call-b"),
+                    tool_name: "bash_pty".to_owned(),
+                    arguments: json!({}),
+                },
+            ))
+            .await
+            .expect("append call_b");
+        let res_b = log
+            .append(EventEnvelope::new(
+                Some(call_b),
+                agent,
+                ExecutorKind::Native,
+                EventPayload::ToolResult {
+                    call_id: ToolCallId::from_string("call-b"),
+                    tool_name: "bash_pty".to_owned(),
+                    output: ToolOutput::ok("b"),
+                    duration_ms: 320,
+                },
+            ))
+            .await
+            .expect("append res_b");
+
+        // Active head is res_b (Branch B); Branch A must be excluded.
+        let val = exec_replay(ReplayArgs {
+            log: log_path.clone(),
+            head: None,
+            stats: true,
+            json: true,
+        })
+        .await
+        .expect("exec_replay --stats");
+
+        assert_eq!(val["head"], json!(res_b.as_str()));
+        assert_eq!(val["count"], json!(4));
+        let stats = &val["stats"];
+        assert_eq!(stats["total_events"], json!(4));
+        assert_eq!(stats["event_type_counts"]["user_input"], json!(1));
+        assert_eq!(stats["event_type_counts"]["model_response"], json!(1));
+        assert_eq!(stats["event_type_counts"]["tool_call"], json!(1));
+        assert_eq!(stats["event_type_counts"]["tool_result"], json!(1));
+        assert_eq!(stats["tool_calls"], json!(1));
+        assert_eq!(stats["tool_results"], json!(1));
+        assert_eq!(stats["tool_duration_ms_total"], json!(320));
+        assert_eq!(stats["usage"]["input_tokens"], json!(200));
+        assert_eq!(stats["usage"]["output_tokens"], json!(50));
+        assert_eq!(stats["usage"]["cached_tokens"], json!(100));
+        assert_eq!(stats["usage"]["cache_creation_tokens"], json!(25));
+        assert_eq!(stats["usage"]["reasoning_tokens"], json!(10));
+        let hit_rate = stats["cache_hit_rate"].as_f64().expect("cache_hit_rate f64");
+        assert!((hit_rate - 0.5).abs() < 1e-9);
+
+        let text = format_replay_stats_text(&val);
+        assert!(text.contains("total_events: 4"));
+        assert!(text.contains("duration_ms_total=320"));
+        assert!(text.contains("input=200"));
+        assert!(text.contains("cached=100"));
+        assert!(text.contains("50.00%"));
+
+        // Explicit --head targets Branch A cleanly.
+        let val_a = exec_replay(ReplayArgs {
+            log: log_path,
+            head: Some(res_a.as_str().to_owned()),
+            stats: true,
+            json: true,
+        })
+        .await
+        .expect("exec_replay --stats --head res_a");
+        assert_eq!(val_a["stats"]["tool_duration_ms_total"], json!(150));
+        assert_eq!(val_a["stats"]["usage"]["input_tokens"], json!(100));
+        let hit_a = val_a["stats"]["cache_hit_rate"]
+            .as_f64()
+            .expect("branch a cache_hit_rate");
+        assert!((hit_a - 0.4).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn replay_stats_zero_input_tokens_and_preserves_default_non_stats_output() {
+        use qioqio_core::{AgentId, ToolCallId, ToolOutput};
+
+        let tmp = TestTempDir::new("replay_stats_default");
+        let log_path = tmp.path().join("events.jsonl");
+        let log = JsonlTreeEventLog::open(&log_path).expect("open event log");
+        let agent = AgentId::from_string("worker");
+
+        let root_id = log
+            .append(EventEnvelope::new(
+                None,
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::UserInput {
+                    content: "root".to_owned(),
+                    metadata: BTreeMap::new(),
+                },
+            ))
+            .await
+            .expect("append root");
+        let _alt_branch = log
+            .append(EventEnvelope::new(
+                Some(root_id.clone()),
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::UserInput {
+                    content: "alt".to_owned(),
+                    metadata: BTreeMap::new(),
+                },
+            ))
+            .await
+            .expect("append alt");
+
+        log.set_head(Some(root_id.clone()))
+            .await
+            .expect("rollback to root");
+        let call_id = log
+            .append(EventEnvelope::new(
+                Some(root_id),
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::ToolCall {
+                    call_id: ToolCallId::from_string("c1"),
+                    tool_name: "read".to_owned(),
+                    arguments: json!({}),
+                },
+            ))
+            .await
+            .expect("append call");
+        let res_id = log
+            .append(EventEnvelope::new(
+                Some(call_id),
+                agent,
+                ExecutorKind::Native,
+                EventPayload::ToolResult {
+                    call_id: ToolCallId::from_string("c1"),
+                    tool_name: "read".to_owned(),
+                    output: ToolOutput::ok("ok"),
+                    duration_ms: 42,
+                },
+            ))
+            .await
+            .expect("append result");
+
+        // Zero input tokens -> cache_hit_rate == 0.0 (no NaN)
+        let stats_val = exec_replay(ReplayArgs {
+            log: log_path.clone(),
+            head: None,
+            stats: true,
+            json: true,
+        })
+        .await
+        .expect("exec_replay --stats");
+        assert_eq!(stats_val["head"], json!(res_id.as_str()));
+        assert_eq!(stats_val["stats"]["total_events"], json!(3));
+        assert_eq!(stats_val["stats"]["tool_duration_ms_total"], json!(42));
+        assert_eq!(stats_val["stats"]["usage"]["input_tokens"], json!(0));
+        assert_eq!(stats_val["stats"]["cache_hit_rate"], json!(0.0));
+
+        // Non-stats mode preserves exact legacy fields and full event list when --head is omitted.
+        let default_val = exec_replay(ReplayArgs {
+            log: log_path,
+            head: None,
+            stats: false,
+            json: true,
+        })
+        .await
+        .expect("exec_replay default");
+        assert!(default_val.get("stats").is_none());
+        assert_eq!(default_val["head"], json!(res_id.as_str()));
+        assert_eq!(default_val["count"], json!(4));
+        assert_eq!(
+            default_val["events"].as_array().map(Vec::len),
+            Some(4)
         );
     }
 }

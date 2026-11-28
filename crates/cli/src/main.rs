@@ -64,9 +64,12 @@ async fn dispatch(cli: Cli) -> anyhow::Result<bool> {
         }
         Commands::Replay(args) => {
             let as_json = args.json;
+            let show_stats = args.stats;
             let val = wiring::exec_replay(args).await?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&val)?);
+            } else if show_stats {
+                println!("{}", wiring::format_replay_stats_text(&val));
             } else {
                 let count = val
                     .get("count")

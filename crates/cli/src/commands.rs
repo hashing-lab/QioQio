@@ -184,6 +184,10 @@ pub struct ReplayArgs {
     #[arg(long)]
     pub head: Option<String>,
 
+    /// Compute and display statistics over the active branch lineage
+    #[arg(long)]
+    pub stats: bool,
+
     /// Emit structured JSON to stdout
     #[arg(long)]
     pub json: bool,
