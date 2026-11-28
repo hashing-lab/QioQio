@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "gpt-5-codex",
+        "content": "",
+        "reasoning_content": "Writing wt_module.py inside the isolated git worktree.",
+        "tool_calls": [
+          {
+            "call_id": "t6_call_1",
+            "name": "write",
+            "arguments": {
+              "path": "wt_module.py",
+              "content": "def square(x):\n    return x * x\n"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 280,
+          "output_tokens": 68,
+          "cached_tokens": 120,
+          "cache_creation_tokens": 32,
+          "reasoning_tokens": 18
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "gpt-5-codex",
+        "content": "Implemented wt_module.py in isolated git worktree.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 320,
+          "output_tokens": 28,
+          "cached_tokens": 220,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 12
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

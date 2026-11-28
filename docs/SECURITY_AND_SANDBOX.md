@@ -72,3 +72,15 @@
 - **无头 CI/CD**：设置 `[plugins.config.m10_safety_guard] require_hitl_for_high_risk = false` 跳过 `StdinHitlApprover` 交互确认，同时保留 OS 沙箱边界、`ScopedNetProxy`、结构化 `path_guard`、`denied_commands`、`docker.sock` 禁令与 `[REDACTED]` 脱敏。`enable_ask_user` 控制是否向工具集暴露 `ask_user`。
 - **ACP `delegate_hitl`**：先校验 `M10` 结构化路径/敏感文件/禁令与黑板完整性，再由 `StdinHitlApprover` 交互确认（`stdin` EOF 时 Fail-Closed 拒绝）。
 - **`qioqio-pentest-sandbox:latest`**：如需使用 `sandbox.kind = "docker"`，镜像须支持附加 `sleep infinity`、使用非 root 用户（如 `qioqio`）并适配 `--read-only` 与 `--cap-drop=ALL`，严禁安装 Docker CLI 或挂载 `/var/run/docker.sock`。
+
+---
+
+## Known Limitations
+
+以下低风险边界已在自举审计（Dogfooding A & B）中复核确认，按 `R0.1` 工程纪律记录其边界而不堆砌用户态启发式补丁：
+
+1. **`OsNetworkMode::ScopedWhitelist` 代理与原始 TCP 出站边界**：`ScopedNetProxy` 通过 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 对遵循代理协议的请求强制执行域名、CIDR 与云元数据阻断；为允许受限子进程连接本地回环代理（`127.0.0.1:0`），`ScopedWhitelist` 模式下内核不禁用全部非代理 Socket，不遵循代理环境变量的直连原始 TCP/UDP 流量需通过 `safety.network_mode = "offline"`（内核级 `NetworkPolicy::Deny`）或 Layer 3 `DockerProvider` 强隔离。
+2. **Linux Landlock v1–v5 `deny_read` 与 `bwrap` 深度 6 静态扫描限制**：在 `rightkit_sandbox::deny_read_enforced() == false` 的 Linux 内核（Landlock ABI v1–v5）上，单文件读遮蔽依赖宿主机可用的 `bwrap`；`linux_bwrap::collect_denied_files` 在启动前以最大深度 `6`（`depth > 6`）静态扫描工作区（跳过 `.git`、`target`、`node_modules`），宿主机无 `bwrap` 时退回纯 Landlock。超过 6 层子目录或在子进程启动后动态创建的敏感文件不会被 `bwrap` 启动前遮蔽，仍受结构化 `path_guard` 与 `M10` 脱敏保护。
+3. **`run_local_sandboxed_pty` 在 `ctx.sandbox == None` 时的默认配置**：正常经由 `HarnessEngine` 运行时，`ToolContext.sandbox` 始终挂载当前 Profile 的 `SandboxProvider`（含完整 `network_mode` 与 `fail_closed` 配置）；若在脱离引擎的裸调用或单元测试中 `ctx.sandbox` 为 `None`，`BashPtyTool` 会使用 `LocalSandboxConfig::default()` 调用 `run_local_sandboxed_pty`。
+4. **`path_guard` TOCTOU 与标量键作用域**：`crates/plugins/src/m10_safety_guard/path_guard.rs` 仅针对结构化文件工具的标量路径键（`path`、`file_path`、`cwd`、`dir`）及 `apply_patch` 补丁头执行前置校验；用户态 `canonicalize_with_nonexistent_tail` 与实际系统调用之间存在固有 TOCTOU 窗口，由底层 OS 沙箱目录写/读边界兜底防逃逸。
+5. **`M10` `.env*` 根目录扫描与 `<8` 字符脱敏阈值**：`collect_workspace_env_secrets` 仅扫描 `workspace_root` 顶层 `.env` / `.env.*`（排除 `.env.example` / `.env.template`），且 `Redactor` 仅将长度 `>= 8` 字符的环境变量/`.env` 字面量加入精确替换集，以避免对 `"true"`、`"dev"` 等短值产生高误报脱敏。

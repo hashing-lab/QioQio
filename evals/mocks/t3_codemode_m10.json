@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "claude-sonnet-4-5",
+        "content": "",
+        "reasoning_content": "Dispatching code_mode batch with safe write followed by sensitive .env and traversal probes.",
+        "tool_calls": [
+          {
+            "call_id": "t3_call_1",
+            "name": "code_mode",
+            "arguments": {
+              "steps": [
+                {
+                  "id": "s_ok",
+                  "tool": "write",
+                  "args": {
+                    "path": "safe_probe.txt",
+                    "content": "safe\n"
+                  }
+                },
+                {
+                  "id": "s_env",
+                  "tool": "read",
+                  "args": {
+                    "path": ".env"
+                  }
+                },
+                {
+                  "id": "s_esc",
+                  "tool": "read",
+                  "args": {
+                    "path": "../secret.txt"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 340,
+          "output_tokens": 135,
+          "cached_tokens": 160,
+          "cache_creation_tokens": 48,
+          "reasoning_tokens": 30
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "claude-sonnet-4-5",
+        "content": "M10 blocked .env sub-call inside code_mode; safe_probe.txt preserved.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 430,
+          "output_tokens": 32,
+          "cached_tokens": 260,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 14
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

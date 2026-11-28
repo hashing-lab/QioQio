@@ -13,17 +13,18 @@ Rust Edition 2024 workspace (`qioqio-*`, binary `qioqio-harness`, env `QIOQIO_*`
 - `crates/evals/` (`qioqio-evals`): Offline ablation & Deletion Test runner (`Pass@1`, `pass^k`, comparison delta).
 - `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): CLI subcommands, `src/{commands,policy,wiring}.rs`, 266 opaque-box E2E tests across 6 suites (`tests/`, incl. `e2e_final_regressions.rs` & `e2e_tier5_hardening.rs`).
 
-## Profiles & Fixtures
+## Profiles, Evals & Fixtures
 - `profiles/models/`: `claude.toml`, `openai-codex.toml`, `deepseek-gemini.toml`.
 - `profiles/scenarios/`: `software-dev.toml`, `code-audit.toml`, `pentest-ctf.toml`, `general-collab-proposal.toml`.
+- `evals/`: `core_regression_suite.json` (7-task offline regression & Deletion Test suite), `overlays/`, `mocks/`.
 - `tests/fixtures/`: `mock_acp_agent.py` (offline ACP v1 + MCP client), `test_mock_acp_agent.py` (12 unit tests).
-- `docs/`: `ARCHITECTURE.md` (system design), `AGENTS.md` (this <=100-line map, symlinked at `/AGENTS.md`), `CONFIG_AND_PROFILES.md` (4-layer TOML & env vars), `EVALS_AND_DELETION_TEST.md` (eval & M12 ablation SOP), `EXTENDING.md` (`SKILL.md` & plugins), `SECURITY_AND_SANDBOX.md` (M10/HITL/sandbox), `EXTERNAL_AGENTS.md` (ACP/CLI), `PROTOCOLS_AND_SCHEMAS.md` (CLI/MCP/events).
+- `docs/`: `ARCHITECTURE.md` (system design), `AGENTS.md` (this <=100-line map, symlinked at `/AGENTS.md`), `CONFIG_AND_PROFILES.md` (4-layer TOML & env vars), `EVALS_AND_DELETION_TEST.md` (eval & M12 ablation SOP), `EVAL_BASELINE_REPORT.md` (core suite Deletion Test report), `EXTENDING.md` (`SKILL.md` & plugins), `SECURITY_AND_SANDBOX.md` (M10/HITL/sandbox), `EXTERNAL_AGENTS.md` (ACP/CLI), `PROTOCOLS_AND_SCHEMAS.md` (CLI/MCP/events).
 - Root: `README.md` (5-min quickstart), `DELIVERY_SUMMARY.md` (initial milestone archive).
 
 ## CLI Subcommands (`qioqio-harness`)
 - `run --profile <p> [--model-profile <m>] [--profile-overlay <f>] --prompt <t> [--workdir <d>] [--mock-script <j>] [--disable-scaffolds] [--session-dir <d>] [--json]`
 - `recommend --task <t> [--mode deterministic|llm] [--mock-script <j>] [--json]`
-- `replay --log <events.jsonl> [--head <event_id>] [--json]`
+- `replay --log <events.jsonl> [--head <event_id>] [--stats] [--json]`
 - `tree --log <events.jsonl> [--rollback <event_id>] [--json]`
 - `agents [--profile <p>] [--model-profile <m>] [--profile-overlay <f>] [--disable-scaffolds] [--json]`
 - `bb <read|write|claim|release|list> --store <path> [--backend jsonl|jsonl_git|sqlite|sqlite_wal] [--json]`

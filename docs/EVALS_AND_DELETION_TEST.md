@@ -126,6 +126,14 @@
 
 ## 三、标准操作流程（SOP）
 
+> **仓库内基线套件**：版本化的 7 任务离线回归与 Deletion Test 套件位于 `evals/core_regression_suite.json`（配套 `evals/overlays/` 与 `evals/mocks/`），基线运行报告见 `docs/EVAL_BASELINE_REPORT.md`：
+> ```bash
+> QIOQIO_OFFLINE=1 ./target/release/qioqio-harness eval \
+>   --suite evals/core_regression_suite.json \
+>   --compare-deletion \
+>   --out docs/EVAL_BASELINE_REPORT.md
+> ```
+
 ### 3.1 SOP A：将真实运行失败的 `events.jsonl` 提炼为离线回归用例
 
 1. **导出并定位问题轨迹**：

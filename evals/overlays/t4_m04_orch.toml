@@ -1,0 +1,11 @@
+[scenario]
+topology = "orchestrator_worker"
+
+[sandbox]
+kind = "local"
+
+[plugins.config.m04_state_blackboard]
+backend = "sqlite_wal"
+
+[plugins.config.m07_deterministic_verifier]
+stop_verify_commands = []

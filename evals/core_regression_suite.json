@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "suite_name": "qioqio-core-regression",
+  "tasks": [
+    {
+      "id": "t1_dev_m07_self_heal",
+      "profile": "software-dev",
+      "model_profile": "claude",
+      "profile_overlay": "overlays/t1_dev_m07.toml",
+      "prompt": "Implement add(a, b) in app.py and verify with test_app.py.",
+      "mock_script": "mocks/t1_dev_m07_heal.json",
+      "repeats": 2,
+      "expected": {
+        "must_pass_verification": true,
+        "required_files": [
+          "app.py",
+          "test_app.py"
+        ]
+      }
+    },
+    {
+      "id": "t2_audit_m08_citation_retry",
+      "profile": "code-audit",
+      "model_profile": "openai-codex",
+      "profile_overlay": null,
+      "prompt": "Perform a read-only security audit of the workspace and record findings on the shared blackboard.",
+      "mock_script": "mocks/t2_audit_m08_cite.json",
+      "repeats": 2,
+      "expected": {
+        "must_pass_verification": true,
+        "required_files": []
+      }
+    },
+    {
+      "id": "t3_codemode_m10_sensitive_block",
+      "profile": "software-dev",
+      "model_profile": "claude",
+      "profile_overlay": "overlays/t3_codemode_m10.toml",
+      "prompt": "Execute a batched code_mode workflow and respect M10 sensitive file boundaries.",
+      "mock_script": "mocks/t3_codemode_m10.json",
+      "repeats": 2,
+      "expected": {
+        "must_pass_verification": true,
+        "required_files": [
+          "safe_probe.txt"
+        ]
+      }
+    },
+    {
+      "id": "t4_m04_blackboard_collab",
+      "profile": "software-dev",
+      "model_profile": "deepseek-gemini",
+      "profile_overlay": "overlays/t4_m04_orch.toml",
+      "prompt": "Coordinate planner and worker via M04 shared blackboard intent locks to produce collab_result.txt.",
+      "mock_script": "mocks/t4_m04_collab.json",
+      "repeats": 2,
+      "expected": {
+        "must_pass_verification": true,
+        "required_files": [
+          "collab_result.txt"
+        ]
+      }
+    },
+    {
+      "id": "t5_m12_scaffold_loop_ablation",
+      "profile": "software-dev",
+      "model_profile": "claude",
+      "profile_overlay": "overlays/t5_m12_scaffolds.toml",
+      "prompt": "Write note.txt and verify it for M12 loop detection and Deletion Test ablation.",
+      "mock_script": "mocks/t5_m12_loop.json",
+      "repeats": 2,
+      "expected": {
+        "must_pass_verification": true,
+        "required_files": [
+          "note.txt"
+        ]
+      }
+    },
+    {
+      "id": "t6_worktree_auto_merge",
+      "profile": "software-dev",
+      "model_profile": "openai-codex",
+      "profile_overlay": "overlays/t6_worktree.toml",
+      "prompt": "Create wt_module.py inside an isolated git worktree, verify syntax, and auto-merge back to main.",
+      "mock_script": "mocks/t6_worktree_merge.json",
+      "repeats": 2,
+      "expected": {
+        "must_pass_verification": true,
+        "required_files": [
+          "wt_module.py"
+        ]
+      }
+    },
+    {
+      "id": "t7_codemode_script_interpolation",
+      "profile": "software-dev",
+      "model_profile": "claude",
+      "profile_overlay": "overlays/t7_codemode_script.toml",
+      "prompt": "Run a multi-step code_mode script passing stage1.txt output into stage2.txt via $steps interpolation.",
+      "mock_script": "mocks/t7_codemode_script.json",
+      "repeats": 2,
+      "expected": {
+        "must_pass_verification": true,
+        "required_files": [
+          "stage1.txt",
+          "stage2.txt"
+        ]
+      }
+    }
+  ]
+}

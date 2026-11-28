@@ -1,0 +1,148 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "planner",
+      "action": "response",
+      "response": {
+        "model": "deepseek-reasoner",
+        "content": "",
+        "reasoning_content": "Claiming intent lock, publishing contract to core blackboard, and releasing intent.",
+        "tool_calls": [
+          {
+            "call_id": "t4_p_1",
+            "name": "bb_claim",
+            "arguments": {
+              "key": "intent/module_a",
+              "lease_secs": 120,
+              "note": "planning"
+            }
+          },
+          {
+            "call_id": "t4_p_2",
+            "name": "bb_write",
+            "arguments": {
+              "key": "planner/contract",
+              "layer": "core",
+              "kind": "fact",
+              "value": {
+                "target": "collab_result.txt"
+              }
+            }
+          },
+          {
+            "call_id": "t4_p_3",
+            "name": "bb_release",
+            "arguments": {
+              "key": "intent/module_a"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 310,
+          "output_tokens": 124,
+          "cached_tokens": 100,
+          "cache_creation_tokens": 40,
+          "reasoning_tokens": 52
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "planner",
+      "action": "response",
+      "response": {
+        "model": "deepseek-reasoner",
+        "content": "Published planner/contract to shared blackboard.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 350,
+          "output_tokens": 26,
+          "cached_tokens": 220,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 18
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "deepseek-chat",
+        "content": "",
+        "reasoning_content": "Claiming intent lock, reading planner/contract, writing collab_result.txt, updating worker/status, and releasing intent.",
+        "tool_calls": [
+          {
+            "call_id": "t4_w_1",
+            "name": "bb_claim",
+            "arguments": {
+              "key": "intent/module_a",
+              "lease_secs": 120,
+              "note": "executing"
+            }
+          },
+          {
+            "call_id": "t4_w_2",
+            "name": "bb_read",
+            "arguments": {
+              "key": "planner/contract"
+            }
+          },
+          {
+            "call_id": "t4_w_3",
+            "name": "write",
+            "arguments": {
+              "path": "collab_result.txt",
+              "content": "implemented per planner/contract\n"
+            }
+          },
+          {
+            "call_id": "t4_w_4",
+            "name": "bb_write",
+            "arguments": {
+              "key": "worker/status",
+              "layer": "working",
+              "kind": "finding",
+              "value": "collab_result.txt created"
+            }
+          },
+          {
+            "call_id": "t4_w_5",
+            "name": "bb_release",
+            "arguments": {
+              "key": "intent/module_a"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 420,
+          "output_tokens": 168,
+          "cached_tokens": 180,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 24
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "deepseek-chat",
+        "content": "Blackboard-coordinated task completed.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 460,
+          "output_tokens": 24,
+          "cached_tokens": 300,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 10
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

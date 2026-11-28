@@ -1,0 +1,8 @@
+[sandbox]
+kind = "local"
+
+[plugins.config.m07_deterministic_verifier]
+stop_verify_commands = []
+
+[plugins.config.m10_safety_guard]
+require_hitl_for_high_risk = false

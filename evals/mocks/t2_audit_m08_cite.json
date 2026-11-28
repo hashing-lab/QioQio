@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "gpt-5-codex",
+        "content": "Preliminary finding: unguarded branch at fake.rs:999 (`phantom`).",
+        "reasoning_content": "Reporting initial audit hypothesis before citation verification.",
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 290,
+          "output_tokens": 42,
+          "cached_tokens": 120,
+          "cache_creation_tokens": 32,
+          "reasoning_tokens": 28
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "gpt-5-codex",
+        "content": "",
+        "reasoning_content": "CitationVerifier flagged fake.rs:999 as non-existent. Recording retracted summary on shared blackboard.",
+        "tool_calls": [
+          {
+            "call_id": "t2_call_1",
+            "name": "bb_write",
+            "arguments": {
+              "key": "audit/summary",
+              "layer": "working",
+              "kind": "finding",
+              "value": "Retracted unverified citation fake.rs in empty workspace."
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 380,
+          "output_tokens": 86,
+          "cached_tokens": 220,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 36
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "gpt-5-codex",
+        "content": "Audit complete: retracted unverified citation fake.rs; workspace contains 0 files to cite.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 420,
+          "output_tokens": 38,
+          "cached_tokens": 280,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 18
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

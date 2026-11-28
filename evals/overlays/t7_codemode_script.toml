@@ -1,0 +1,5 @@
+[sandbox]
+kind = "local"
+
+[plugins.config.m07_deterministic_verifier]
+stop_verify_commands = ["python3 -c \"assert 'STAGE1_OK' in open('stage2.txt').read()\""]

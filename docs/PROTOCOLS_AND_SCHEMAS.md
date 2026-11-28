@@ -21,12 +21,12 @@
 |---|---|---|
 | `run` | 传入 `--json` 时输出 `AgentRunOutcome` JSON；否则仅打印 `final_output` 文本 | `task_id`, `agent_id`, `executor_kind`, `final_output`, `steps`, `usage` (`input_tokens`, `output_tokens`, `cached_tokens`, `cache_creation_tokens`, `reasoning_tokens`), `head_event_id`, `verified`, `termination` (`{"kind":"completed"\|"max_stop_retries_exceeded"\|"budget_exceeded"\|"cancelled"\|"blocked", ...}`) |
 | `recommend` | `--json` 输出完整结构；否则输出一行 `scenario=... topology=... sandbox=... safety=...` | `diagnostics` (`verifiability`, `breadth_parallelism`, `write_coupling`, `side_effect_risk`), `scenario_profile`, `topology`, `sandbox_kind`, `safety_level`, `recommended_plugins`, `source`, `rationale` |
-| `replay` | `--json` 输出完整事件；否则输出 `Replayed <count> event(s).` | `log`, `head`, `count`, `events` (`EventEnvelope[]`) |
+| `replay` | `--json` 输出 JSON；不传 `--stats` 时纯文本输出 `Replayed <count> event(s).`，传入 `--stats` 时输出多行统计摘要（`Replay stats (head=...):`） | `log`, `head`, `count`, `events` (`EventEnvelope[]`)；仅当传入 `--stats` 时额外包含 `stats` 对象（不传 `--stats` 时保持向后兼容，不输出 `stats`） |
 | `tree` | `--json` 输出 JSON；否则输出 `head=<event_id\|<none>>` | `log`, `head`, `total_events` |
 | `agents` | **始终输出 Pretty JSON** | `profile_name`, `scenario`, `sandbox`, `executors` (`role`, `id`, `kind`, `executor_kind`, `model`, `acp_command`, `acp_args`, `acp_permission_policy`, `mcp_injection_mode`, `cli_command`), `plugins` (`PluginMetadata[]`，已过滤内部 `cli_runtime_policy`), `tools` (`[{"name", "read_only", "deferred", "tags"}]`) |
 | `bb` | **始终输出 Pretty JSON**（支持 `read`/`write`/`claim`/`release`/`list`） | `read`: `{"found", "entry", ("key")}`<br>`write`: `{"key", "layer", "kind", "author", "version"}`<br>`claim`: `{"claimed", "key", "owner", "lease_secs"}`<br>`release`: `{"released", "key", "owner"}`<br>`list`: `{"entries": [...]}` |
 | `bb-mcp` | 不适用（运行 MCP stdio 服务） | 经由 `stdin` / `stdout` 传输 NDJSON-RPC 2.0 帧 |
-| `eval` | `--json` 或 `--format json` 输出 JSON；`--out *.md` 默认输出 Markdown | `EvalSuiteReport`: `schema_version`, `suite_name`, `scaffolds_disabled`, `pass_at_1`, `pass_k`, `total_tokens`, `latency_ms`, `tasks`, 可选 `comparison`（仅传入 `--compare-deletion` 进行两轮对比时填充；单独 `--disable-scaffolds` 只跑单轮禁用脚手架评测，不输出 `comparison`） |
+| `eval` | `--json` 或 `--format json` 输出 JSON；`--out *.md` 默认输出 Markdown；版本化离线回归集见 `evals/core_regression_suite.json` 与 `docs/EVAL_BASELINE_REPORT.md` | `EvalSuiteReport`: `schema_version`, `suite_name`, `scaffolds_disabled`, `pass_at_1`, `pass_k`, `total_tokens`, `latency_ms`, `tasks`, 可选 `comparison`（仅传入 `--compare-deletion` 进行两轮对比时填充；单独 `--disable-scaffolds` 只跑单轮禁用脚手架评测，不输出 `comparison`） |
 
 ---
 
@@ -85,5 +85,14 @@
 
 - **尾部半行崩溃恢复**：`JsonlTreeEventLog::open` 读取 `events.jsonl` 时，若**最后一行没有换行符 `\n` 且 UTF-8 或 JSON 解析失败**，视为进程崩溃导致的未完整写入，自动调用 `set_len` 截断回上一条完整记录末尾并 `sync_all()`；若**中间行**损坏或出现重复 `id`，则 Fail-Closed 返回 `CoreError::EventLog`。
 - **Sidecar 恢复**：若 `<log>.head` 缺失、损坏或指向不存在的 `event_id`，自动恢复为日志中最后一条事件（`state.events.last()`）。
-- **谱系校验（`replay`）**：`exec_replay` 会检查每条记录的 `parent_id` 必须存在于日志中（悬空 `parent_id` 直接报错）；传入 `--head <event_id>` 时沿 `parent_id` 链反向追溯并正序输出从根到目标节点的分支谱系（带环检测）。
+- **谱系校验与统计（`replay` / `replay --stats`）**：
+  - `exec_replay` 会检查日志中每条记录的 `parent_id` 必须存在（悬空 `parent_id` 直接 Fail-Closed 报错）。
+  - **分支谱系解析语义**：传入 `--head <event_id>` 时，沿 `parent_id` 链反向追溯并正序输出从根到目标节点的分支谱系（带环检测）；未传 `--head` 且传入 `--stats` 时，若 `<log>.head` sidecar 存在有效指针，自动按当前活跃 `<log>.head` 重建分支谱系（排除已回滚分叉的孤立分支），无有效 `.head` 时回退全量事件；未传 `--head` 且未传 `--stats` 时返回全部记录。
+  - **`--stats` 输出契约**：仅在传入 `--stats` 时在 JSON 根对象附加 `stats` 字段（不传 `--stats` 时输出结构与纯文本 `Replayed <count> event(s).` 完全保持向后兼容）：
+    - `stats.total_events` (`usize`)：当前活跃谱系（或回退全量）事件总数；
+    - `stats.event_type_counts` (`BTreeMap<String, usize>`)：按 `EventPayload` `type`（如 `user_input`、`model_response`、`tool_call`、`tool_result`）统计的计数映射；
+    - `stats.tool_calls` (`usize`)、`stats.tool_results` (`usize`)、`stats.tool_duration_ms_total` (`u64`)：工具调用数、结果数与耗时累计；
+    - `stats.usage`：`input_tokens`、`output_tokens`、`cached_tokens`、`cache_creation_tokens`、`reasoning_tokens` 累计；
+    - `stats.cache_hit_rate` (`f64`)：`cached_tokens / input_tokens`（`input_tokens == 0` 时为 `0.0`）。
+    - 纯文本模式（`replay --stats` 不带 `--json`）输出 `Replay stats (head=<head|"<none>">):` 多行摘要（含 `total_events`、`event_types`、`tools`、`tokens`、`cache_hit_rate`）。
 - **无损回滚分叉（`tree --rollback <event_id>`）**：校验目标 `event_id` 存在后，**只原子修改 `<log>.head` 指针而不删除或篡改 `events.jsonl` 历史行**；随后从该状态继续追加的新事件将把该 `<event_id>` 作为 `parent_id`，形成新的树状分叉。

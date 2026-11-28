@@ -1,0 +1,9 @@
+[sandbox]
+kind = "local"
+
+[plugins]
+max_stop_retries = 3
+
+[plugins.config.m07_deterministic_verifier]
+max_stop_retries = 3
+stop_verify_commands = ["python3 test_app.py"]

@@ -1,0 +1,6 @@
+[sandbox]
+kind = "git_worktree"
+worktree_auto_merge = true
+
+[plugins.config.m07_deterministic_verifier]
+stop_verify_commands = ["python3 -m py_compile wt_module.py"]

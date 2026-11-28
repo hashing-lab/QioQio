@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "claude-sonnet-4-5",
+        "content": "",
+        "reasoning_content": "Running newline-delimited code_mode script with $steps.s2.content interpolation.",
+        "tool_calls": [
+          {
+            "call_id": "t7_call_1",
+            "name": "code_mode",
+            "arguments": {
+              "script": "{\"id\":\"s1\",\"tool\":\"write\",\"args\":{\"path\":\"stage1.txt\",\"content\":\"STAGE1_OK\"}}\n{\"id\":\"s2\",\"tool\":\"read\",\"args\":{\"path\":\"stage1.txt\"}}\n{\"id\":\"s3\",\"tool\":\"write\",\"args\":{\"path\":\"stage2.txt\",\"content\":\"copied:$steps.s2.content\"}}"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 350,
+          "output_tokens": 128,
+          "cached_tokens": 150,
+          "cache_creation_tokens": 48,
+          "reasoning_tokens": 26
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "claude-sonnet-4-5",
+        "content": "Executed code_mode script with $steps.s2.content interpolation.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 410,
+          "output_tokens": 30,
+          "cached_tokens": 260,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 12
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}
