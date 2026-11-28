@@ -66,6 +66,10 @@ pub(crate) fn make_agent_task(
 
     let mut metadata = BTreeMap::new();
     metadata.insert("role".to_owned(), json!(role));
+    metadata.insert("scenario_id".to_owned(), json!(profile.scenario.id));
+    if crate::interactive::mode_switch::is_untrusted_env() || profile.sandbox.read_only_rootfs {
+        metadata.insert("untrusted_repo".to_owned(), json!(true));
+    }
     if let Some(stage) = stage_override {
         metadata.insert("stage".to_owned(), json!(stage));
     }

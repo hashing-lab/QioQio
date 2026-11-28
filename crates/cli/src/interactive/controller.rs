@@ -745,6 +745,7 @@ impl ActorState {
             merge_queue: self.merge_queue.clone(),
             mock_script: self.mock_script.clone(),
             plan_mode_active: self.plan_plugin.is_active(),
+            untrusted_repo: self.untrusted_repo,
         };
         let history_handle = self.history_plugin.history_handle();
         tokio::spawn(async move {

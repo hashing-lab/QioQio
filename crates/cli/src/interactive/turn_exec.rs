@@ -207,32 +207,35 @@ pub(crate) struct TurnRuntime {
     pub merge_queue: Option<Arc<dyn WorktreeMergeQueue>>,
     pub mock_script: Option<Arc<ScriptedMockLlm>>,
     pub plan_mode_active: bool,
+    pub untrusted_repo: bool,
 }
 
 fn build_turn_task(
-    profile: &ProfileConfig,
+    rt: &TurnRuntime,
     role: &str,
     prompt: String,
     is_followup: bool,
     is_external: bool,
     history: &[ChatMessage],
-    plan_mode_active: bool,
 ) -> AgentTask {
     let effective_prompt = if is_external && !history.is_empty() {
         format_external_history_prompt(history, &prompt)
     } else {
         prompt
     };
-    let mut task = make_agent_task(profile, role, effective_prompt.clone(), None, false);
+    let mut task = make_agent_task(&rt.profile, role, effective_prompt.clone(), None, false);
     if is_followup {
         let mut followup = FollowUpTask::new(effective_prompt);
         followup.assigned_role = Some(role.to_owned());
         task.metadata
             .insert("followup_task_id".to_owned(), json!(followup.id.to_string()));
     }
-    if plan_mode_active {
+    if rt.plan_mode_active {
         task.metadata
             .insert("skip_stop_verify".to_owned(), json!(true));
+    }
+    if rt.untrusted_repo {
+        task.metadata.insert("untrusted_repo".to_owned(), json!(true));
     }
     task
 }
@@ -297,15 +300,7 @@ async fn run_single_role_turn(
     let mut ctx = rt.base_ctx.clone();
     ctx.agent_id = AgentId::from_string(role.to_owned());
     let ext = is_external_executor(exec.as_ref());
-    let task = build_turn_task(
-        &rt.profile,
-        role,
-        prompt,
-        is_followup,
-        ext,
-        history_snapshot,
-        rt.plan_mode_active,
-    );
+    let task = build_turn_task(rt, role, prompt, is_followup, ext, history_snapshot);
     if ext {
         execute_external_with_guards(
             &rt.profile,
@@ -396,6 +391,11 @@ pub(crate) async fn execute_turn_once(
                 p_task
                     .metadata
                     .insert("skip_stop_verify".to_owned(), json!(true));
+                if rt.untrusted_repo {
+                    p_task
+                        .metadata
+                        .insert("untrusted_repo".to_owned(), json!(true));
+                }
                 let p_out = planner.execute(p_task, &p_ctx).await?;
                 total_usage.accumulate(&p_out.usage);
                 if !p_out.verified {
@@ -412,13 +412,12 @@ pub(crate) async fn execute_turn_once(
                     format!("{prompt}\n\nPlan:\n{}", p_out.final_output)
                 };
                 let w_task = build_turn_task(
-                    &rt.profile,
+                    rt,
                     "worker",
                     w_prompt,
                     is_followup,
                     false,
                     history_snapshot,
-                    rt.plan_mode_active,
                 );
                 let mut w_out = worker.execute(w_task, &w_ctx).await?;
                 total_usage.accumulate(&w_out.usage);

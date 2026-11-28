@@ -197,7 +197,11 @@ impl HarnessPlugin for InteractiveHistoryPlugin {
     }
 
     async fn before_model(&self, _ctx: &PluginContext, model_ctx: &mut ModelHookContext<'_>) -> CoreResult<HookDecision> {
-        if let Some(workdir) = &self.memory_workdir
+        let already_injected_by_m02 = model_ctx.messages.iter().any(|m| {
+            m.role == Role::System && m.content.contains("[Rule: .qioqio/MEMORY.md]")
+        });
+        if !already_injected_by_m02
+            && let Some(workdir) = &self.memory_workdir
             && let Some(mem) = crate::interactive::memory_history::load_project_memory_for_prompt(
                 workdir,
                 self.untrusted_repo.load(Ordering::Relaxed),
