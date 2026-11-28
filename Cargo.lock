@@ -2451,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-adapters"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -2472,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-cli"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2518,7 +2518,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-evals"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2538,7 +2538,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-llm"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -2553,7 +2553,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-plugins"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2574,7 +2574,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-profiles"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "qioqio-core",
@@ -2588,7 +2588,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-sandbox"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2607,7 +2607,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-tools"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "futures",
