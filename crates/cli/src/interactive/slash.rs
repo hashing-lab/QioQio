@@ -8,6 +8,7 @@ use crate::i18n::{Locale, TextKey, tr};
 use crate::interactive::controller::InteractiveSessionController;
 use crate::interactive::distill::PendingDistillSkill;
 use crate::interactive::history::{SessionMetrics, TranscriptEntry, format_event_tree};
+use crate::interactive::memory_history::HistoryHit;
 use crate::interactive::rewind::{RewindMode, RewindTurnNode, parse_rewind_args};
 use crate::interactive::session_ops::SessionSummary;
 use crate::interactive::settings::PendingSettingsDiff;
@@ -55,6 +56,18 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/mouse", usage: "/mouse", description: "Toggle terminal mouse capture in TUI mode", desc_key: TextKey::CmdMouse },
     SlashCommandSpec { name: "/exit", usage: "/exit", description: "Cleanly tear down sandbox and exit chat", desc_key: TextKey::CmdExit },
     SlashCommandSpec { name: "/quit", usage: "/quit", description: "Alias for /exit", desc_key: TextKey::CmdQuit },
+    SlashCommandSpec { name: "/history", usage: "/history [query]", description: "Search cross-session history via SQLite FTS5", desc_key: TextKey::CmdHistory },
+    SlashCommandSpec { name: "/seed", usage: "/seed <har_path | raw_curl>", description: "Import .har or curl auth traffic seed into core:auth_seeds", desc_key: TextKey::CmdSeed },
+    SlashCommandSpec { name: "/plan", usage: "/plan [on|off|status]", description: "Toggle or inspect read-only Plan Mode (core:plan)", desc_key: TextKey::CmdPlan },
+    SlashCommandSpec { name: "/approve", usage: "/approve", description: "Approve core:plan and unlock write execution", desc_key: TextKey::CmdApprove },
+    SlashCommandSpec { name: "/focus", usage: "/focus <agent_id|main>", description: "Focus Swarm HUD stream on <agent_id> or main", desc_key: TextKey::CmdFocus },
+    SlashCommandSpec { name: "/kill", usage: "/kill <agent_id>", description: "Abort a stuck subagent branch by <agent_id>", desc_key: TextKey::CmdKill },
+    SlashCommandSpec { name: "/team", usage: "/team <dev-squad|audit-wolfpack|ctf-strike>", description: "Switch multi-agent team preset (dev-squad | audit-wolfpack | ctf-strike)", desc_key: TextKey::CmdTeam },
+    SlashCommandSpec { name: "/retest", usage: "/retest [id]", description: "Re-run verification or targeted retest [id]", desc_key: TextKey::CmdRetest },
+    SlashCommandSpec { name: "/graph", usage: "/graph", description: "Render active multi-agent execution topology graph", desc_key: TextKey::CmdGraph },
+    SlashCommandSpec { name: "/detach", usage: "/detach", description: "Detach current session into background mux runner", desc_key: TextKey::CmdDetach },
+    SlashCommandSpec { name: "/mode", usage: "/mode [normal|plan|<scenario>|next]", description: "Cycle or select interaction mode (Normal, Plan Mode, or scenario preset)", desc_key: TextKey::CmdMode },
+    SlashCommandSpec { name: "/undo", usage: "/undo", description: "Undo Turn-0.5 auto-configured scenario preset and restore previous mode", desc_key: TextKey::CmdUndo },
 ];
 
 /// Parsed interactive slash command.
@@ -104,6 +117,18 @@ pub enum SlashCommand {
     Clear,
     MouseToggle,
     Quit,
+    History(Option<String>),
+    Seed(String),
+    Plan(Option<String>),
+    Approve,
+    Mode(Option<String>),
+    Undo,
+    Focus(Option<String>),
+    Kill(String),
+    Team(Option<String>),
+    Retest(Option<String>),
+    Graph,
+    Detach,
 }
 
 /// Outcome returned when executing a `SlashCommand`.
@@ -120,6 +145,10 @@ pub enum SlashOutcome {
         preselected_target: Option<String>,
     },
     OpenSessionPicker(Vec<SessionSummary>),
+    OpenHistorySearch {
+        query: Option<String>,
+        hits: Vec<HistoryHit>,
+    },
     Osc52Copy {
         seq: String,
         notice: String,
@@ -227,11 +256,17 @@ pub fn parse_slash_command_localized(
             }
             Ok(Some(SlashCommand::New))
         }
-        "/resume" => match parts.as_slice() {
-            [_] => Ok(Some(SlashCommand::Resume(None))),
-            [_, target] => Ok(Some(SlashCommand::Resume(Some((*target).to_owned())))),
-            _ => Err("usage: /resume [<session_id_or_path>]".to_owned()),
-        },
+        "/resume" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .unwrap_or_default();
+            if tail.is_empty() {
+                Ok(Some(SlashCommand::Resume(None)))
+            } else {
+                Ok(Some(SlashCommand::Resume(Some(tail))))
+            }
+        }
         "/copy" => {
             if parts.len() > 1 {
                 return Err("usage: /copy".to_owned());
@@ -302,6 +337,77 @@ pub fn parse_slash_command_localized(
                 return Err(format!("usage: {cmd}"));
             }
             Ok(Some(SlashCommand::Quit))
+        }
+        "/history" => match parts.as_slice() {
+            [] | [_] => Ok(Some(SlashCommand::History(None))),
+            [_, rest @ ..] => Ok(Some(SlashCommand::History(Some(rest.join(" "))))),
+        },
+        "/seed" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .unwrap_or_default();
+            if tail.is_empty() {
+                return Err(tr(locale, TextKey::SeedUsage).to_owned());
+            }
+            Ok(Some(SlashCommand::Seed(tail)))
+        }
+        "/plan" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Ok(Some(SlashCommand::Plan(tail)))
+        }
+        "/approve" => {
+            if parts.len() > 1 {
+                return Err("usage: /approve".to_owned());
+            }
+            Ok(Some(SlashCommand::Approve))
+        }
+        "/mode" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Ok(Some(SlashCommand::Mode(tail)))
+        }
+        "/undo" => {
+            if parts.len() > 1 {
+                return Err("usage: /undo".to_owned());
+            }
+            Ok(Some(SlashCommand::Undo))
+        }
+        "/focus" => match parts.as_slice() {
+            [_] => Ok(Some(SlashCommand::Focus(None))),
+            [_, target] => Ok(Some(SlashCommand::Focus(Some((*target).to_owned())))),
+            _ => Err(tr(locale, TextKey::FocusUsage).to_owned()),
+        },
+        "/kill" => match parts.as_slice() {
+            [_, id] => Ok(Some(SlashCommand::Kill((*id).to_owned()))),
+            _ => Err(tr(locale, TextKey::KillUsage).to_owned()),
+        },
+        "/team" => match parts.as_slice() {
+            [_] => Ok(Some(SlashCommand::Team(None))),
+            [_, preset] => Ok(Some(SlashCommand::Team(Some((*preset).to_owned())))),
+            _ => Err(tr(locale, TextKey::TeamUsage).to_owned()),
+        },
+        "/retest" => match parts.as_slice() {
+            [_] => Ok(Some(SlashCommand::Retest(None))),
+            [_, id] => Ok(Some(SlashCommand::Retest(Some((*id).to_owned())))),
+            _ => Err(tr(locale, TextKey::RetestUsage).to_owned()),
+        },
+        "/graph" => {
+            if parts.len() > 1 {
+                return Err("usage: /graph".to_owned());
+            }
+            Ok(Some(SlashCommand::Graph))
+        }
+        "/detach" => {
+            if parts.len() > 1 {
+                return Err("usage: /detach".to_owned());
+            }
+            Ok(Some(SlashCommand::Detach))
         }
         _ => Err(format!(
             "{} '{cmd}'; {}",
@@ -504,7 +610,19 @@ pub(crate) async fn execute_readonly_slash(
         | SlashCommand::Distill(_)
         | SlashCommand::ConfirmDistill(_)
         | SlashCommand::BbWrite { .. }
-        | SlashCommand::ApplySetup { .. } => None,
+        | SlashCommand::ApplySetup { .. }
+        | SlashCommand::History(_)
+        | SlashCommand::Seed(_)
+        | SlashCommand::Plan(_)
+        | SlashCommand::Approve
+        | SlashCommand::Mode(_)
+        | SlashCommand::Undo
+        | SlashCommand::Focus(_)
+        | SlashCommand::Kill(_)
+        | SlashCommand::Team(_)
+        | SlashCommand::Retest(_)
+        | SlashCommand::Graph
+        | SlashCommand::Detach => None,
     }
 }
 

@@ -97,15 +97,48 @@ fn summarize_session_dir(dir: &Path, is_current: bool) -> Option<SessionSummary>
     })
 }
 
+/// Collects deduplicated session root directories (`<qioqio_home>/sessions`,
+/// `<workdir>/.qioqio/sessions`, and `current_session_dir.parent()`).
+pub fn session_discovery_roots(
+    workdir: &Path,
+    current_session_dir: &Path,
+    qioqio_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |cand: PathBuf| {
+        let canon = std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+        if !roots.iter().any(|r: &PathBuf| {
+            std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()) == canon
+        }) {
+            roots.push(cand);
+        }
+    };
+    if let Some(home) = qioqio_home {
+        push_unique(home.join("sessions"));
+    }
+    push_unique(workdir.join(".qioqio").join("sessions"));
+    if let Some(parent) = current_session_dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        push_unique(parent.to_path_buf());
+    }
+    roots
+}
+
 /// Discovers persisted sessions under `<workdir>/.qioqio/sessions/*` and sibling session dirs,
 /// sorting non-current sessions first by modification time descending.
 pub fn discover_sessions(workdir: &Path, current_session_dir: &Path) -> Vec<SessionSummary> {
-    let mut roots = vec![workdir.join(".qioqio").join("sessions")];
-    if let Some(parent) = current_session_dir.parent()
-        && !roots.iter().any(|r| r == parent)
-    {
-        roots.push(parent.to_path_buf());
-    }
+    discover_sessions_with_home(workdir, current_session_dir, None)
+}
+
+/// Discovers persisted sessions across `<qioqio_home>/sessions/*`, `<workdir>/.qioqio/sessions/*`,
+/// and `current_session_dir.parent()`.
+pub fn discover_sessions_with_home(
+    workdir: &Path,
+    current_session_dir: &Path,
+    qioqio_home: Option<&Path>,
+) -> Vec<SessionSummary> {
+    let roots = session_discovery_roots(workdir, current_session_dir, qioqio_home);
 
     let canon_cur =
         std::fs::canonicalize(current_session_dir).unwrap_or_else(|_| current_session_dir.to_path_buf());
@@ -175,6 +208,18 @@ pub fn resolve_resume_target(
     raw_target: &str,
     locale: Locale,
 ) -> Result<PathBuf> {
+    resolve_resume_target_with_home(workdir, current_session_dir, None, raw_target, locale)
+}
+
+/// Resolves `/resume <id_or_path>` searching `<qioqio_home>/sessions`, `<workdir>/.qioqio/sessions`,
+/// and `current_session_dir.parent()`.
+pub fn resolve_resume_target_with_home(
+    workdir: &Path,
+    current_session_dir: &Path,
+    qioqio_home: Option<&Path>,
+    raw_target: &str,
+    locale: Locale,
+) -> Result<PathBuf> {
     let trimmed = raw_target.trim();
     if trimmed.is_empty() {
         bail!("{} ''", tr(locale, TextKey::ResumeNotFoundPrefix));
@@ -191,7 +236,7 @@ pub fn resolve_resume_target(
         return Ok(std::fs::canonicalize(&resolved).unwrap_or(resolved));
     }
 
-    let sessions = discover_sessions(workdir, current_session_dir);
+    let sessions = discover_sessions_with_home(workdir, current_session_dir, qioqio_home);
     if let Some(exact) = sessions.iter().find(|s| s.id == trimmed) {
         return Ok(exact.dir.clone());
     }
@@ -231,7 +276,13 @@ pub(in crate::interactive) async fn switch_to_resumed_session(
     state: &mut crate::interactive::controller::ActorState,
     target: &str,
 ) -> Result<(String, Vec<crate::interactive::history::TranscriptEntry>, SessionMetrics)> {
-    let resolved_dir = resolve_resume_target(&state.workdir, &state.session_dir, target, state.locale)?;
+    let resolved_dir = resolve_resume_target_with_home(
+        &state.workdir,
+        &state.session_dir,
+        Some(&state.qioqio_home),
+        target,
+        state.locale,
+    )?;
     let rp = resolve_resume_paths(&resolved_dir, None, state.bb_backend)?;
     let _ = state.persistent_sandbox.teardown_session(false).await;
     let new_id = SessionId::new();
@@ -324,7 +375,10 @@ async fn rebind_actor_session(
         )
         .with_proxy_observer(state.proxy_source.clone(), state.proxy_reg_tx.clone()),
     );
-    let history_plugin = Arc::new(InteractiveHistoryPlugin::new(history));
+    let history_plugin = Arc::new(
+        InteractiveHistoryPlugin::new(history)
+            .with_project_memory(state.workdir.clone(), Arc::clone(&state.shared_untrusted)),
+    );
 
     state.session_id = session_id.clone();
     state.session_dir = session_dir;
@@ -341,7 +395,10 @@ async fn rebind_actor_session(
     state.pending_bang_outputs.clear();
     state.turn_started_at = None;
     state.hud.lanes.clear();
+    state.hud.focused_lane = None;
+    state.hud.agent_streams.clear();
     state.hud.last_input_tokens = 0;
+    state.active_team_roles.clear();
 
     state.base_ctx.session_id = session_id;
     state.base_ctx.session = session;
@@ -353,10 +410,22 @@ async fn rebind_actor_session(
         .env
         .insert("QIOQIO_BLACKBOARD_PATH".to_owned(), bb_path.display().to_string());
 
+    state.plan_plugin.set_active(false);
+    let _ = state.lease_manager.revoke_all().await;
+    if state.interaction_mode == crate::interactive::mode_switch::InteractionMode::PlanMode {
+        state.interaction_mode = state.pre_plan_mode.clone();
+    }
+    state.sync_shared_mode();
+    state.turn05_attempted = restore_existing;
+    state.turn05_snapshot = None;
+    state.mode_manually_selected = false;
+
     state.sync_metrics_snapshot();
     state
         .rebuild_runtime_handles(true, true, false, true, true)
         .await?;
+    state.emit(crate::interactive::controller::ControllerEvent::Turn05AutoSwitched(None));
+    state.emit_mode_changed();
     state.refresh_hud_from_blackboard().await;
     state.emit_hud_updated();
     state.emit(crate::interactive::controller::ControllerEvent::RewindTimelineUpdated(timeline));

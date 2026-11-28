@@ -11,10 +11,12 @@ use crate::interactive::clipboard_notify::format_osc9_and_bell;
 use crate::interactive::controller::{
     ControllerEvent, InteractiveSessionController, RunUiState, TranscriptKind,
 };
-use crate::interactive::distill::format_distill_preview_plain;
 use crate::interactive::hitl::HitlUiRequest;
 use crate::interactive::interception::{
     InterceptionBanner, InterceptionChoice, InterceptionKind, format_interception_banner_plain,
+};
+use crate::interactive::memory_history::{
+    MemoryAppendResult, MemoryCommand, append_project_memory, parse_memory_command,
 };
 use crate::interactive::onboarding;
 use crate::interactive::plain_io::{
@@ -25,12 +27,8 @@ pub use crate::interactive::plain_io::{
     format_ask_user_prompt, format_hitl_approval_prompt, parse_approval_response,
     parse_ask_user_response,
 };
-use crate::interactive::rewind::{RewindMode, format_rewind_timeline_plain};
-use crate::interactive::session_ops::format_session_picker_plain;
-use crate::interactive::settings::format_nl_diff_text;
-use crate::interactive::slash::{
-    SlashCommand, SlashOutcome, execute_slash_command, parse_slash_command_localized,
-};
+use crate::interactive::plain_slash::{handle_interactive_login_plain, handle_plain_slash};
+use crate::interactive::slash::{SlashCommand, parse_slash_command_localized};
 
 pub(crate) struct InterruptWatcher {
     #[cfg(unix)]
@@ -69,6 +67,7 @@ struct PlainLoopState {
     active_locale: Locale,
     bell_on_idle: bool,
     pending_interception: Option<InterceptionBanner>,
+    focused_lane: Option<String>,
 }
 
 /// Runs the production `--ui plain` REPL over `rustyline` (`Behavior::Stdio`).
@@ -142,6 +141,7 @@ pub async fn run_plain_with_driver_and_setup(
         active_locale: controller.locale(),
         bell_on_idle: true,
         pending_interception: None,
+        focused_lane: None,
     };
     let mut initial_quit = false;
 
@@ -150,6 +150,8 @@ pub async fn run_plain_with_driver_and_setup(
     {
         if let Some(Ok(_)) = parse_bang_command(&prompt) {
             loop_state.running = true;
+        } else if parse_memory_command(&prompt).is_some() {
+            // `#` memory commands complete locally without entering the running turn loop
         } else {
             match parse_slash_command_localized(&prompt, loop_state.active_locale) {
                 Ok(None) => loop_state.running = true,
@@ -306,6 +308,9 @@ pub async fn run_plain_with_driver_and_setup(
                         if line.trim().is_empty() {
                             continue;
                         }
+                        let Some(line) = collect_seed_continuation(&driver, line, &mut stdin_eof).await else {
+                            continue;
+                        };
                         if let Some(banner) = loop_state.pending_interception.take()
                             && let Some(choice) = InterceptionChoice::parse(&line)
                         {
@@ -324,6 +329,31 @@ pub async fn run_plain_with_driver_and_setup(
                             driver.add_history(line.clone());
                             controller.submit_input(line).await?;
                             loop_state.running = true;
+                            continue;
+                        }
+                        if let Some(mem_cmd) = parse_memory_command(&line) {
+                            let entry = match mem_cmd {
+                                MemoryCommand::Empty => "",
+                                MemoryCommand::Entry(s) => s,
+                            };
+                            match append_project_memory(
+                                controller.workdir(),
+                                entry,
+                                loop_state.active_locale,
+                                controller.is_untrusted_repo(),
+                            ) {
+                                Ok(MemoryAppendResult::Appended { message, .. })
+                                | Ok(MemoryAppendResult::Empty { message }) => {
+                                    println!("{message}");
+                                }
+                                Ok(MemoryAppendResult::RejectedOverflow { message, .. }) => {
+                                    println!("[error] {message}");
+                                }
+                                Err(err) => {
+                                    println!("[error] {err}");
+                                }
+                            }
+                            let _ = io::stdout().flush();
                             continue;
                         }
                         match parse_slash_command_localized(&line, loop_state.active_locale) {
@@ -394,222 +424,6 @@ fn check_double_ctrl_c(last_idle_interrupt: &mut Option<Instant>, locale: Locale
     false
 }
 
-async fn handle_interactive_login_plain(
-    args: &[String],
-    driver: &PlainInputDriver,
-    controller: &InteractiveSessionController,
-    locale: Locale,
-) {
-    let provider = if args.is_empty() {
-        let _ = io::stdout().flush();
-        match driver.request_line(tr(locale, TextKey::LoginPromptProvider)).await {
-            Ok(Ok(line)) => line.trim().to_ascii_lowercase(),
-            _ => return,
-        }
-    } else {
-        args[0].trim().to_ascii_lowercase()
-    };
-
-    if provider.is_empty() {
-        return;
-    }
-    if provider == "rescan" || provider == "ollama" {
-        handle_plain_slash(SlashCommand::Login(vec![provider]), controller, driver, locale).await;
-        return;
-    }
-
-    if provider == "custom" {
-        let base_url = match driver.request_line(tr(locale, TextKey::LoginPromptBaseUrl)).await {
-            Ok(Ok(line)) => line.trim().to_owned(),
-            _ => return,
-        };
-        let api_key = match driver.request_line(tr(locale, TextKey::LoginPromptApiKey)).await {
-            Ok(Ok(line)) => line.trim().to_owned(),
-            _ => return,
-        };
-        handle_plain_slash(
-            SlashCommand::Login(vec!["custom".to_owned(), base_url, api_key]),
-            controller,
-            driver,
-            locale,
-        )
-        .await;
-    } else {
-        let api_key = match driver.request_line(tr(locale, TextKey::LoginPromptApiKey)).await {
-            Ok(Ok(line)) => line.trim().to_owned(),
-            _ => return,
-        };
-        handle_plain_slash(
-            SlashCommand::Login(vec![provider, api_key]),
-            controller,
-            driver,
-            locale,
-        )
-        .await;
-    }
-}
-
-fn is_cancel_reply(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "" | "cancel" | "q" | "quit" | "exit" | "取消"
-    )
-}
-
-async fn handle_plain_slash(
-    cmd: SlashCommand,
-    controller: &InteractiveSessionController,
-    driver: &PlainInputDriver,
-    locale: Locale,
-) {
-    let is_resume_or_rewind = matches!(cmd, SlashCommand::Resume(_) | SlashCommand::Rewind { .. });
-    match execute_slash_command(cmd, controller).await {
-        Ok(SlashOutcome::Output(text)) => println!("{text}"),
-        Ok(SlashOutcome::Osc52Copy { seq, notice }) => {
-            print!("{seq}");
-            let _ = io::stdout().flush();
-            println!("{notice}");
-        }
-        Ok(SlashOutcome::ConfirmNlDiff(diff)) => {
-            println!("{}", format_nl_diff_text(&diff, locale));
-            let _ = io::stdout().flush();
-            let confirmed = match driver.request_line(tr(locale, TextKey::NlDiffConfirmPrompt)).await {
-                Ok(Ok(ans)) => matches!(
-                    ans.trim().to_ascii_lowercase().as_str(),
-                    "y" | "yes" | "confirm" | "是" | "确认"
-                ),
-                _ => false,
-            };
-            if confirmed {
-                match execute_slash_command(SlashCommand::ApplySettingsDiff(diff), controller).await {
-                    Ok(SlashOutcome::Output(out)) => println!("{out}"),
-                    Err(err) => println!("[error] {err}"),
-                    _ => {}
-                }
-            } else {
-                println!("{}", tr(locale, TextKey::NlDiffCancelled));
-            }
-        }
-        Ok(SlashOutcome::ConfirmDistill(pending)) => {
-            println!("{}", format_distill_preview_plain(&pending, locale));
-            let _ = io::stdout().flush();
-            let confirmed = match driver.request_line(tr(locale, TextKey::DistillConfirmPrompt)).await {
-                Ok(Ok(ans)) => matches!(
-                    ans.trim().to_ascii_lowercase().as_str(),
-                    "y" | "yes" | "confirm" | "是" | "确认"
-                ),
-                _ => false,
-            };
-            if confirmed {
-                match execute_slash_command(SlashCommand::ConfirmDistill(pending), controller).await {
-                    Ok(SlashOutcome::Output(out)) => println!("{out}"),
-                    Err(err) => println!("[error] {err}"),
-                    _ => {}
-                }
-            } else {
-                println!("{}", tr(locale, TextKey::DistillCancelled));
-            }
-        }
-        Ok(SlashOutcome::OpenRewind {
-            nodes,
-            preselected_target,
-        }) => {
-            println!("{}", format_rewind_timeline_plain(&nodes, locale));
-            let _ = io::stdout().flush();
-            let chosen_target = match preselected_target {
-                Some(t) => t,
-                None => match driver.request_line(tr(locale, TextKey::RewindSelectTurnPrompt)).await {
-                    Ok(Ok(ans)) if !is_cancel_reply(&ans) => ans.trim().to_owned(),
-                    _ => {
-                        println!("{}", tr(locale, TextKey::RewindCancelled));
-                        let _ = io::stdout().flush();
-                        return;
-                    }
-                },
-            };
-            let chosen_mode = match driver.request_line(tr(locale, TextKey::RewindSelectModePrompt)).await {
-                Ok(Ok(ans)) if !is_cancel_reply(&ans) => match RewindMode::parse(&ans) {
-                    Some(m) => m,
-                    None => {
-                        println!("[error] {}", tr(locale, TextKey::RewindInvalidModeErr));
-                        let _ = io::stdout().flush();
-                        return;
-                    }
-                },
-                _ => {
-                    println!("{}", tr(locale, TextKey::RewindCancelled));
-                    let _ = io::stdout().flush();
-                    return;
-                }
-            };
-            Box::pin(handle_plain_slash(
-                SlashCommand::Rewind {
-                    target: Some(chosen_target),
-                    mode: Some(chosen_mode),
-                },
-                controller,
-                driver,
-                locale,
-            ))
-            .await;
-            return;
-        }
-        Ok(SlashOutcome::OpenSessionPicker(sessions)) => {
-            println!("{}", format_session_picker_plain(&sessions, locale));
-            let _ = io::stdout().flush();
-            let chosen = match driver.request_line(tr(locale, TextKey::ResumeSelectPrompt)).await {
-                Ok(Ok(ans)) if !is_cancel_reply(&ans) => ans.trim().to_owned(),
-                _ => {
-                    println!("{}", tr(locale, TextKey::ResumeCancelled));
-                    let _ = io::stdout().flush();
-                    return;
-                }
-            };
-            let target = if let Ok(idx) = chosen.parse::<usize>()
-                && idx >= 1
-                && idx <= sessions.len()
-            {
-                sessions[idx - 1].dir.display().to_string()
-            } else {
-                chosen
-            };
-            Box::pin(handle_plain_slash(
-                SlashCommand::Resume(Some(target)),
-                controller,
-                driver,
-                locale,
-            ))
-            .await;
-            return;
-        }
-        Ok(SlashOutcome::ClearView) => {
-            driver.clear_screen();
-            println!("{}", tr(locale, TextKey::ViewCleared));
-        }
-        Ok(SlashOutcome::ToggleMouse) => {
-            println!("{}", tr(locale, TextKey::MouseTuiOnly));
-        }
-        Ok(SlashOutcome::OpenSetup) => {}
-        Ok(SlashOutcome::HistorySynced { notice, entries, .. }) => {
-            println!("{notice} ({} transcript entry/entries).", entries.len());
-            if is_resume_or_rewind && !entries.is_empty() {
-                for entry in entries.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
-                    let label = match entry.kind {
-                        TranscriptKind::User => "user",
-                        TranscriptKind::Assistant { .. } => "assistant",
-                        TranscriptKind::Steering { .. } => "steering",
-                        _ => continue,
-                    };
-                    println!("  [{label}] {}", truncate_single_line(&entry.content, 160));
-                }
-            }
-        }
-        Ok(SlashOutcome::Exit) => {}
-        Err(err) => println!("[error] {err}"),
-    }
-    let _ = io::stdout().flush();
-}
-
 fn drain_remaining_events(
     event_rx: &mut mpsc::UnboundedReceiver<ControllerEvent>,
     controller: &InteractiveSessionController,
@@ -632,11 +446,25 @@ fn handle_plain_event(
             loop_state.running = state != RunUiState::Idle;
         }
         ControllerEvent::TranscriptAdded(entry) => {
-            print_transcript_entry(&entry);
+            let show = match loop_state.focused_lane.as_deref() {
+                None => true,
+                Some(target) => {
+                    matches!(
+                        entry.kind,
+                        TranscriptKind::User | TranscriptKind::System | TranscriptKind::Error
+                    ) || crate::interactive::hud::lane_base_role(&entry.agent_id)
+                        == crate::interactive::hud::lane_base_role(target)
+                }
+            };
+            if show {
+                print_transcript_entry(&entry);
+            }
+        }
+        ControllerEvent::HudUpdated(hud) => {
+            loop_state.focused_lane = hud.focused_lane;
         }
         ControllerEvent::EventObserved(_)
         | ControllerEvent::MetricsUpdated(_)
-        | ControllerEvent::HudUpdated(_)
         | ControllerEvent::RewindTimelineUpdated(_)
         | ControllerEvent::NlDiffConfirmRequested(_)
         | ControllerEvent::DistillConfirmRequested(_) => {}
@@ -653,6 +481,15 @@ fn handle_plain_event(
         ControllerEvent::LocaleChanged(loc) => {
             loop_state.active_locale = loc;
         }
+        ControllerEvent::ModeChanged { .. } => {}
+        ControllerEvent::Turn05AutoSwitched(Some(banner)) => {
+            println!(
+                "{}",
+                tr(loop_state.active_locale, TextKey::Turn05PlainBannerFmt)
+                    .replace("{preset}", &banner.to_scenario)
+            );
+        }
+        ControllerEvent::Turn05AutoSwitched(None) => {}
         ControllerEvent::NotifyIdle(seq) | ControllerEvent::Osc52Sequence(seq) => {
             print!("{seq}");
         }
@@ -744,4 +581,41 @@ async fn resolve_plain_net_interception(
             }
         }
     }
+}
+
+fn is_seed_continuation_start(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    matches!(
+        trimmed.get(..5),
+        Some(prefix)
+            if prefix.eq_ignore_ascii_case("/seed")
+                && trimmed[5..].chars().next().is_some_and(char::is_whitespace)
+    ) && line.trim_end().ends_with('\\')
+}
+
+async fn collect_seed_continuation(
+    driver: &PlainInputDriver,
+    first_line: String,
+    stdin_eof: &mut bool,
+) -> Option<String> {
+    if !is_seed_continuation_start(&first_line) {
+        return Some(first_line);
+    }
+    let mut combined = first_line;
+    while combined.trim_end().ends_with('\\') {
+        match driver.request_line("... ").await {
+            Ok(Ok(next_line)) => {
+                combined.push('\n');
+                combined.push_str(&next_line);
+            }
+            Ok(Err(ReadlineError::Eof)) | Err(_) => {
+                *stdin_eof = true;
+                break;
+            }
+            Ok(Err(ReadlineError::Interrupted)) | Ok(Err(_)) => {
+                return None;
+            }
+        }
+    }
+    Some(combined)
 }

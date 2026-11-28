@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use qioqio_core::{
-    AgentId, AgentRunOutcome, CoreError, EngineConfig, EventEnvelope, EventPayload, ExecutorKind,
-    HarnessEngine, HarnessPlugin, HookStage, PluginContext,
+    AgentId, AgentRunOutcome, CoreError, CoreResult, EngineConfig, EventEnvelope, EventPayload,
+    ExecutorKind, HarnessEngine, HarnessPlugin, HookStage, LlmProvider, LlmRequest, LlmResponse,
+    PluginContext,
 };
 use qioqio_sandbox::BlockedNetEvent;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -12,8 +13,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::i18n::{TextKey, tr};
 use crate::interactive::clipboard_notify::{format_osc9_and_bell, should_notify_idle};
 use crate::interactive::controller::{
-    ActiveTurn, ActorMessage, ActorState, CompactPlaceholderLlm, ControllerCommand, ControllerEvent,
-    ProxyObserverRx,
+    ActiveTurn, ActorMessage, ActorState, ControllerCommand, ControllerEvent, ProxyObserverRx,
 };
 use crate::interactive::distill::extract_latest_verified_recovery;
 use crate::interactive::history::{
@@ -23,12 +23,27 @@ use crate::interactive::interception::{
     InterceptionBanner, InterceptionChoice, InterceptionKind, extract_target_host,
     handle_net_interception_choice, persist_allowed_domain,
 };
+use crate::interactive::slash::{SlashCommand, SlashOutcome};
 use crate::interactive::turn_exec::{apply_profile_updates, build_role_executors_with_guards};
 use crate::wiring::{
     assemble_plugins_and_tools_with_handles, build_llm_for_role_with_guard,
     build_m06_sandbox_config, build_sandbox_provider_with_proxy, open_blackboard_store,
     resolve_blackboard_path,
 };
+
+pub(super) struct CompactPlaceholderLlm;
+
+#[async_trait::async_trait]
+impl LlmProvider for CompactPlaceholderLlm {
+    fn provider_id(&self) -> &str {
+        "compact-placeholder"
+    }
+    async fn complete(&self, _req: LlmRequest) -> CoreResult<LlmResponse> {
+        Err(CoreError::InvalidState(
+            "compact placeholder LLM cannot execute model turns".to_owned(),
+        ))
+    }
+}
 
 impl ActorState {
     pub(super) fn reset_prefix_guards(&self) {
@@ -94,6 +109,7 @@ impl ActorState {
             chosen_model,
             chosen_scenario,
         );
+        self.sync_untrusted_repo();
         if let Some(rp) = &self.runtime_policy {
             rp.sync_profile(self.profile.clone());
         }
@@ -224,6 +240,18 @@ impl ActorState {
             let tool_registry = assembled.tool_registry;
             plugins.mount(
                 Arc::clone(&self.history_plugin) as Arc<dyn HarnessPlugin>,
+                &mut *tool_registry
+                    .write()
+                    .map_err(|_| anyhow!("tool registry lock poisoned"))?,
+            )?;
+            plugins.mount(
+                Arc::clone(&self.plan_plugin) as Arc<dyn HarnessPlugin>,
+                &mut *tool_registry
+                    .write()
+                    .map_err(|_| anyhow!("tool registry lock poisoned"))?,
+            )?;
+            plugins.mount(
+                Arc::clone(&self.lease_manager) as Arc<dyn HarnessPlugin>,
                 &mut *tool_registry
                     .write()
                     .map_err(|_| anyhow!("tool registry lock poisoned"))?,
@@ -612,6 +640,7 @@ async fn finish_active_turn(
     proxy_reg_rx: &mut ProxyObserverRx,
     done: std::result::Result<Result<AgentRunOutcome>, oneshot::error::RecvError>,
 ) {
+    let _ = state.lease_manager.revoke_all().await;
     state.drain_observed(obs_rx);
     state.drain_net_interceptions(proxy_reg_rx).await;
     if let Err(err) = sync_history_after_turn(
@@ -679,6 +708,7 @@ pub(super) async fn cancel_and_drain(
         let _ = active.done_rx.await;
         state.drain_observed(obs_rx);
     }
+    let _ = state.lease_manager.revoke_all().await;
 }
 
 async fn handle_actor_msg(
@@ -690,7 +720,10 @@ async fn handle_actor_msg(
 ) -> bool {
     match msg {
         ActorMessage::Slash { cmd, reply } => {
-            let res = state.run_slash(cmd, active_turn.is_some()).await;
+            let res = match cmd {
+                SlashCommand::Plan(arg) => state.execute_plan_slash(arg.as_deref(), active_turn).await,
+                other => state.run_slash(other, active_turn.is_some()).await,
+            };
             state.drain_observed(obs_rx);
             let _ = reply.send(res);
             false
@@ -703,6 +736,31 @@ async fn handle_actor_msg(
         }
         ActorMessage::Command(ControllerCommand::CancelTurn) => {
             if let Some(active) = active_turn { let _ = active.cancel_tx.send(true); }
+            false
+        }
+        ActorMessage::Command(ControllerCommand::CycleMode) => {
+            let next = state.interaction_mode.cycle_next();
+            if let Err(err) = state.switch_interaction_mode(next, true, active_turn.is_some()).await {
+                state.emit(ControllerEvent::ErrorNotice(err.to_string()));
+            }
+            false
+        }
+        ActorMessage::Command(ControllerCommand::SwitchMode(mode)) => {
+            if let Err(err) = state.switch_interaction_mode(mode, true, active_turn.is_some()).await {
+                state.emit(ControllerEvent::ErrorNotice(err.to_string()));
+            }
+            false
+        }
+        ActorMessage::Command(ControllerCommand::UndoTurn05) => {
+            match state.execute_turn05_undo(active_turn.is_some()).await {
+                Ok(SlashOutcome::Output(msg)) => state.emit(ControllerEvent::SystemNotice(msg)),
+                Ok(_) => {}
+                Err(err) => state.emit(ControllerEvent::ErrorNotice(err.to_string())),
+            }
+            false
+        }
+        ActorMessage::Command(ControllerCommand::FocusHud(target)) => {
+            state.handle_focus_hud_command(target);
             false
         }
         ActorMessage::Command(ControllerCommand::Shutdown) => {

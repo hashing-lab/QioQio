@@ -15,7 +15,9 @@ use crate::auth::{
 use crate::commands::{ChatUiMode, SetupArgs};
 use crate::i18n::{Locale, TextKey, detect_locale, tr};
 use crate::interactive::controller::InteractiveSessionController;
-use crate::interactive::doctor::format_doctor_text;
+use crate::interactive::doctor::{
+    DefaultToolProbeRunner, ToolProbeRunner, format_doctor_text_with_probe,
+};
 use crate::interactive::plain::PlainInputDriver;
 use crate::interactive::slash::{SlashCommand, execute_slash_command};
 
@@ -366,6 +368,14 @@ impl OnboardingSession {
     }
 
     pub fn finish_and_persist(&mut self) -> Result<SetupApplyResult> {
+        self.finish_and_persist_with_env_and_probe(&ScannerEnv::from_env(), &DefaultToolProbeRunner)
+    }
+
+    pub fn finish_and_persist_with_env_and_probe(
+        &mut self,
+        env: &ScannerEnv,
+        probe: &dyn ToolProbeRunner,
+    ) -> Result<SetupApplyResult> {
         self.step = SetupStep::Completed;
         let mut added_secrets = Vec::new();
         let mut chosen_provider: Option<String> = None;
@@ -490,11 +500,12 @@ impl OnboardingSession {
         if let Some(p) = &chosen_provider {
             doc_profile.model.provider = p.clone();
         }
-        let doctor = format_doctor_text(
+        let doctor = format_doctor_text_with_probe(
             self.locale,
             &doc_profile,
             &self.qioqio_home,
-            &ScannerEnv::from_env(),
+            env,
+            probe,
         );
         summary_lines.push(doctor);
 

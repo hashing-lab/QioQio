@@ -206,6 +206,7 @@ pub(crate) struct TurnRuntime {
     pub role_llms: BTreeMap<String, RoleLlmWithGuard>,
     pub merge_queue: Option<Arc<dyn WorktreeMergeQueue>>,
     pub mock_script: Option<Arc<ScriptedMockLlm>>,
+    pub plan_mode_active: bool,
 }
 
 fn build_turn_task(
@@ -215,6 +216,7 @@ fn build_turn_task(
     is_followup: bool,
     is_external: bool,
     history: &[ChatMessage],
+    plan_mode_active: bool,
 ) -> AgentTask {
     let effective_prompt = if is_external && !history.is_empty() {
         format_external_history_prompt(history, &prompt)
@@ -227,6 +229,10 @@ fn build_turn_task(
         followup.assigned_role = Some(role.to_owned());
         task.metadata
             .insert("followup_task_id".to_owned(), json!(followup.id.to_string()));
+    }
+    if plan_mode_active {
+        task.metadata
+            .insert("skip_stop_verify".to_owned(), json!(true));
     }
     task
 }
@@ -291,7 +297,15 @@ async fn run_single_role_turn(
     let mut ctx = rt.base_ctx.clone();
     ctx.agent_id = AgentId::from_string(role.to_owned());
     let ext = is_external_executor(exec.as_ref());
-    let task = build_turn_task(&rt.profile, role, prompt, is_followup, ext, history_snapshot);
+    let task = build_turn_task(
+        &rt.profile,
+        role,
+        prompt,
+        is_followup,
+        ext,
+        history_snapshot,
+        rt.plan_mode_active,
+    );
     if ext {
         execute_external_with_guards(
             &rt.profile,
@@ -329,6 +343,17 @@ pub(crate) async fn execute_turn_once(
     let has_pw_mock = rt.mock_script.as_ref().is_some_and(|s| {
         s.has_unconsumed_role("planner") && s.has_unconsumed_role("worker")
     });
+
+    if rt.plan_mode_active {
+        return run_single_role_turn(
+            rt,
+            &rt.effective_default_role,
+            prompt,
+            is_followup,
+            history_snapshot,
+        )
+        .await;
+    }
 
     match rt.profile.scenario.topology {
         TopologyKind::Single => {
@@ -393,6 +418,7 @@ pub(crate) async fn execute_turn_once(
                     is_followup,
                     false,
                     history_snapshot,
+                    rt.plan_mode_active,
                 );
                 let mut w_out = worker.execute(w_task, &w_ctx).await?;
                 total_usage.accumulate(&w_out.usage);

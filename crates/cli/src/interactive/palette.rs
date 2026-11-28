@@ -22,6 +22,7 @@ pub enum PaletteMode {
     FilePicker,
     SessionPicker,
     RewindTimeline,
+    HistorySearch,
 }
 
 impl PaletteMode {
@@ -36,6 +37,7 @@ impl PaletteMode {
             Self::FilePicker => tr(locale, TextKey::PaletteTitleFiles),
             Self::SessionPicker => tr(locale, TextKey::PaletteTitleSessions),
             Self::RewindTimeline => tr(locale, TextKey::PaletteTitleRewind),
+            Self::HistorySearch => tr(locale, TextKey::PaletteTitleHistory),
         }
     }
 
@@ -56,6 +58,7 @@ pub enum PaletteSection {
     Files,
     Sessions,
     Timeline,
+    History,
 }
 
 impl PaletteSection {
@@ -92,6 +95,10 @@ impl PaletteSection {
                 Locale::EnUs => "Timeline",
                 Locale::ZhCn => "时间线节点",
             },
+            Self::History => match locale {
+                Locale::EnUs => "History Search (FTS5)",
+                Locale::ZhCn => "历史对话检索 (FTS5)",
+            },
         }
     }
 }
@@ -105,6 +112,9 @@ pub enum PaletteAction {
     SelectProvider { provider: String },
     SelectEffort { effort: ReasoningEffort },
     SwitchRoleExecutor { role: String, executor: String },
+    SelectHistorySession { session_dir: String },
+    FocusAgent { target: String },
+    SwitchTeam { preset: String },
     Custom(String),
 }
 
@@ -201,9 +211,10 @@ impl PaletteState {
                 list
             }
             PaletteMode::EffortPicker => build_effort_picker_items(ReasoningEffort::Medium),
-            PaletteMode::FilePicker | PaletteMode::SessionPicker | PaletteMode::RewindTimeline => {
-                Vec::new()
-            }
+            PaletteMode::FilePicker
+            | PaletteMode::SessionPicker
+            | PaletteMode::RewindTimeline
+            | PaletteMode::HistorySearch => Vec::new(),
         };
         let mut st = Self::with_items(mode, items);
         st.allow_custom_input = mode == PaletteMode::ModelPicker;

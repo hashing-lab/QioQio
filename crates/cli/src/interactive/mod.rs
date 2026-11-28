@@ -1,3 +1,4 @@
+pub mod backend_hook;
 pub mod bang_exec;
 pub mod clipboard_notify;
 pub mod controller;
@@ -12,6 +13,8 @@ pub mod hitl;
 pub mod hud;
 pub mod interception;
 pub mod log_sink;
+pub mod memory_history;
+pub mod mode_switch;
 pub mod onboarding;
 pub mod palette;
 pub mod palette_items;
@@ -19,24 +22,42 @@ pub mod palette_render;
 pub mod paste_pill;
 pub mod plain;
 pub mod plain_io;
+pub mod plain_slash;
+pub mod plan_lease;
 pub mod rewind;
+pub mod seed;
+mod seed_parse;
 pub mod session_ops;
 pub mod settings;
 pub mod settings_catalog;
 pub mod settings_nl;
 pub mod settings_persist;
 pub mod slash;
+pub mod swarm_control;
 pub mod tui;
 pub mod tui_modal;
 pub mod tui_palette;
 pub mod tui_render;
 pub mod tui_state;
+pub mod tui_state_ops;
 pub mod tui_text;
 pub mod turn_exec;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_controller;
+#[cfg(test)]
+mod tests_delta_r2;
+#[cfg(test)]
+mod tests_delta_r3;
+#[cfg(test)]
+mod tests_delta_r4;
+#[cfg(test)]
+mod tests_delta_r4_flows;
+#[cfg(test)]
+mod tests_delta_r5;
+#[cfg(test)]
+mod tests_delta_r6;
 #[cfg(test)]
 mod tests_history;
 #[cfg(test)]
@@ -139,6 +160,13 @@ pub fn should_auto_trigger_setup_with(
         && stdout_is_tty
 }
 
+fn has_explicit_cli_profile_arg() -> bool {
+    std::env::args_os().any(|arg| {
+        let s = arg.to_string_lossy();
+        s == "--profile" || s.starts_with("--profile=")
+    })
+}
+
 /// Interactive `qioqio-harness chat` entrypoint dispatching to `ratatui` TUI or `rustyline` REPL.
 pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result<()> {
     if !args.workdir.exists() || !args.workdir.is_dir() {
@@ -161,16 +189,41 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
         disable_scaffolds: args.disable_scaffolds.then_some(true),
         ..CliOverrides::default()
     };
-    let (loaded, has_overlays) = crate::wiring::load_effective_profile_5layer(
+    let explicit_profile = has_explicit_cli_profile_arg()
+        || args.profile != "software-dev"
+        || !args.profile_overlays.is_empty();
+    let preferred_scenario = if !explicit_profile {
+        mode_switch::read_project_default_scenario(&args.workdir)
+    } else {
+        None
+    };
+    let effective_scenario = preferred_scenario.as_deref().unwrap_or(&args.profile);
+    let (loaded_profile, user_aux, has_overlays) = match crate::wiring::load_effective_profile_5layer(
         &profiles_dir,
         &args.workdir,
         args.model_profile.as_deref(),
-        Some(&args.profile),
+        Some(effective_scenario),
         &args.profile_overlays,
         Some(&overrides),
-    )?;
-    let user_aux = loaded.user_aux;
-    let mut profile = loaded.profile;
+    ) {
+        Ok((loaded, has_ov)) => (loaded.profile, loaded.user_aux, has_ov),
+        Err(err) if mode_switch::is_project_profile_corrupt(&args.workdir) => {
+            tracing::warn!(
+                error = %err,
+                "ignoring corrupt .qioqio/profile.toml and falling back to base scenario profile"
+            );
+            let p = crate::wiring::load_effective_profile(
+                &profiles_dir,
+                args.model_profile.as_deref(),
+                Some(effective_scenario),
+                &args.profile_overlays,
+                Some(&overrides),
+            )?;
+            (p, qioqio_profiles::UserAuxConfig::default(), !args.profile_overlays.is_empty())
+        }
+        Err(err) => return Err(err),
+    };
+    let mut profile = loaded_profile;
 
     let effective_ui_arg = match (args.ui, user_aux.default_ui.as_deref()) {
         (ChatUiMode::Auto, Some(s)) if s.trim().eq_ignore_ascii_case("plain") => ChatUiMode::Plain,
@@ -208,8 +261,10 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
         args.mock_script.is_some() || crate::wiring::is_offline_env(),
     )?;
 
-    let zero_config_default =
-        args.profile == "software-dev" && args.profile_overlays.is_empty() && args.sandbox.is_none();
+    let zero_config_default = preferred_scenario.is_none()
+        && args.profile == "software-dev"
+        && args.profile_overlays.is_empty()
+        && args.sandbox.is_none();
     if zero_config_default {
         if profile.sandbox.kind == qioqio_core::SandboxKind::GitWorktree
             && !is_inside_git_repo(&args.workdir)
@@ -244,8 +299,13 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
         cfg.run_stop_without_writes = false;
     }
     let initial_prompt = cfg.initial_prompt.clone();
+    let spawn_opts = controller::ControllerSpawnOptions {
+        user_aux: Some(user_aux),
+        explicit_profile,
+        ..controller::ControllerSpawnOptions::default()
+    };
     let (controller, event_rx, hitl_rx) =
-        InteractiveSessionController::spawn_with_user_aux(cfg, user_aux).await?;
+        InteractiveSessionController::spawn_with_options(cfg, spawn_opts).await?;
 
     match resolved_ui {
         ResolvedUiMode::Tui => {
