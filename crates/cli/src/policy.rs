@@ -1163,13 +1163,7 @@ impl HarnessPlugin for RuntimePolicyPlugin {
             .ok()
             .and_then(|g| {
                 let key = (ctx.session_id.clone(), ctx.agent_id.as_str().to_owned());
-                g.get(&key)
-                    .cloned()
-                    .or_else(|| {
-                        g.iter()
-                            .find(|((sid, _), _)| sid == &ctx.session_id)
-                            .map(|(_, mask)| mask.clone())
-                    })
+                g.get(&key).cloned()
             })
             .flatten();
 
@@ -1653,12 +1647,7 @@ impl PolicyGuardedCodeModeTool {
                     tool_ctx.session_id.clone(),
                     tool_ctx.agent_id.as_str().to_owned(),
                 );
-                guard.get(&key).cloned().or_else(|| {
-                    guard
-                        .iter()
-                        .find(|((sid, _), _)| sid == &tool_ctx.session_id)
-                        .map(|(_, ctx)| ctx.clone())
-                })
+                guard.get(&key).cloned()
             });
 
         match cached {
@@ -2985,6 +2974,172 @@ mod tests {
         assert_eq!(
             targets,
             vec!["reports/ok.txt".to_owned(), "../outside.txt".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn active_masks_does_not_leak_across_agents_in_same_session() {
+        use qioqio_core::{AgentId, DefaultSessionState, InMemoryBlackboardStore, InMemoryEventLog};
+        use qioqio_profiles::{ExecutorKindTag, RoleBinding};
+
+        let tmp = PolicyTempDir::new("mask_iso");
+        let mut profile = ProfileConfig::default();
+        profile.scenario.topology = TopologyKind::OrchestratorWorker;
+        profile.roles.insert(
+            "worker".to_owned(),
+            RoleBinding {
+                executor: ExecutorKindTag::Native,
+                visible_tools: Some(vec!["read".to_owned(), "write".to_owned()]),
+                ..RoleBinding::default()
+            },
+        );
+        let plugin = RuntimePolicyPlugin::new(profile);
+        let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+        let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+            SessionId::from_string("sess-iso"),
+            Arc::clone(&log),
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+
+        let mut worker_meta = BTreeMap::new();
+        worker_meta.insert("role".to_owned(), json!("worker"));
+        let worker_pctx = PluginContext {
+            session_id: session.session_id().clone(),
+            agent_id: AgentId::from_string("worker"),
+            executor_kind: ExecutorKind::Native,
+            workspace_root: tmp.path().to_path_buf(),
+            work_dir: tmp.path().to_path_buf(),
+            session: Arc::clone(&session),
+            event_log: Arc::clone(&log),
+            blackboard: Arc::clone(&bb),
+            sandbox: None,
+            sandbox_handle: None,
+            metadata: worker_meta,
+        };
+        let mut messages = Vec::new();
+        let mut mask = Some(["read".to_owned(), "write".to_owned()].into_iter().collect());
+        let pinned = Vec::new();
+        let mut mctx = ModelHookContext {
+            step: 0,
+            static_system_prefix: "FROZEN",
+            messages: &mut messages,
+            tools: &[],
+            visible_tool_mask: &mut mask,
+            pinned_constraints: &pinned,
+            role: "worker",
+        };
+        plugin.before_model(&worker_pctx, &mut mctx).await.unwrap();
+
+        // Another agent in the same session without its own mask entry must NOT inherit worker's active_mask
+        let mut other_meta = BTreeMap::new();
+        other_meta.insert("role".to_owned(), json!("reviewer"));
+        let other_pctx = PluginContext {
+            agent_id: AgentId::from_string("other_agent"),
+            metadata: other_meta,
+            ..worker_pctx.clone()
+        };
+        let other_tctx = ToolContext::new(
+            session.session_id().clone(),
+            AgentId::from_string("other_agent"),
+            tmp.path().to_path_buf(),
+        );
+        let out = plugin
+            .wrap_tool_call(
+                &other_pctx,
+                &other_tctx,
+                ToolCallSpec::new(ToolCallId::from_string("c1"), "audited_rg", json!({})),
+                ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("allowed")) })),
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        assert_eq!(out.content, "allowed");
+
+        // And a planner in the same session enforces its own role policy independently
+        let mut planner_meta = BTreeMap::new();
+        planner_meta.insert("role".to_owned(), json!("planner"));
+        let planner_pctx = PluginContext {
+            agent_id: AgentId::from_string("planner"),
+            metadata: planner_meta,
+            ..worker_pctx
+        };
+        let planner_tctx = ToolContext::new(
+            session.session_id().clone(),
+            AgentId::from_string("planner"),
+            tmp.path().to_path_buf(),
+        );
+        let planner_out = plugin
+            .wrap_tool_call(
+                &planner_pctx,
+                &planner_tctx,
+                ToolCallSpec::new(ToolCallId::from_string("c2"), "write", json!({"path": "a.txt", "content": "x"})),
+                ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("nope")) })),
+            )
+            .await
+            .unwrap();
+        assert!(planner_out.is_error);
+        assert!(planner_out.content.contains("blocked for read-only planner"));
+    }
+
+    #[test]
+    fn resolve_plugin_context_does_not_leak_across_agents_in_same_session() {
+        use qioqio_core::{AgentId, DefaultSessionState, InMemoryBlackboardStore, InMemoryEventLog};
+
+        let tmp = PolicyTempDir::new("ctx_iso");
+        let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+        let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+            SessionId::from_string("sess-ctx"),
+            Arc::clone(&log),
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+        let active_contexts: ActivePluginContexts = Arc::new(RwLock::new(BTreeMap::new()));
+
+        let mut worker_meta = BTreeMap::new();
+        worker_meta.insert("role".to_owned(), json!("worker"));
+        let worker_ctx = PluginContext {
+            session_id: session.session_id().clone(),
+            agent_id: AgentId::from_string("worker"),
+            executor_kind: ExecutorKind::Native,
+            workspace_root: tmp.path().to_path_buf(),
+            work_dir: tmp.path().to_path_buf(),
+            session: Arc::clone(&session),
+            event_log: Arc::clone(&log),
+            blackboard: Arc::clone(&bb),
+            sandbox: None,
+            sandbox_handle: None,
+            metadata: worker_meta,
+        };
+        active_contexts
+            .write()
+            .unwrap()
+            .insert((session.session_id().clone(), "worker".to_owned()), worker_ctx);
+
+        let pm = Arc::new(PluginManager::new(1));
+        let reg = Arc::new(RwLock::new(ToolRegistry::new()));
+        let cm = PolicyGuardedCodeModeTool::new(
+            Arc::downgrade(&pm),
+            reg,
+            Arc::clone(&session),
+            bb,
+            active_contexts,
+            "planner".to_owned(),
+            CodeModeConfig::default(),
+        );
+
+        let other_tool_ctx = ToolContext::new(
+            session.session_id().clone(),
+            AgentId::from_string("other_agent"),
+            tmp.path().to_path_buf(),
+        );
+        let resolved = cm.resolve_plugin_context(&other_tool_ctx);
+        assert_eq!(resolved.agent_id, AgentId::from_string("other_agent"));
+        assert_eq!(
+            resolved.metadata.get("role").and_then(Value::as_str),
+            Some("planner")
         );
     }
 }

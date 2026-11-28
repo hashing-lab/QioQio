@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use futures::future::join_all;
 use qioqio_core::{
     CoreError, CoreResult, RegisteredTool, Tool, ToolCallId, ToolCallSpec, ToolContext, ToolOutput,
-    ToolRegistry, ToolSpec,
+    ToolRegistry, ToolRunner, ToolSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -411,18 +411,14 @@ fn resolve_interpolation(
 async fn run_prepared_step(
     id: String,
     tool_name: String,
-    tool: Arc<dyn Tool>,
+    runner: &dyn ToolRunner,
     args: Value,
     ctx: &ToolContext,
 ) -> CoreResult<StepResultRecord> {
     let start = Instant::now();
-    let res = if let Some(runner) = &ctx.tool_runner {
-        runner
-            .run_tool(ToolCallSpec::new(ToolCallId::new(), tool_name.clone(), args), ctx)
-            .await
-    } else {
-        tool.execute(args, ctx).await
-    };
+    let res = runner
+        .run_tool(ToolCallSpec::new(ToolCallId::new(), tool_name.clone(), args), ctx)
+        .await;
     match res {
         Ok(output) => Ok(StepResultRecord {
             id,
@@ -561,6 +557,11 @@ impl CodeModeTool {
             }
         }
 
+        let runner = ctx.tool_runner.as_deref().ok_or_else(|| {
+            CoreError::SafetyViolation(
+                "code_mode requires a policy-guarded ToolRunner (PluginManager chain)".to_owned(),
+            )
+        })?;
         let mut results: Vec<StepResultRecord> = Vec::with_capacity(prepared.len());
         let mut by_id: BTreeMap<String, StepResultRecord> = BTreeMap::new();
         let mut prev: Option<StepResultRecord> = None;
@@ -585,7 +586,7 @@ impl CodeModeTool {
                 let rec = run_prepared_step(
                     step.id,
                     step.tool_name,
-                    step.registered.tool,
+                    runner,
                     resolved_args,
                     ctx,
                 )
@@ -615,7 +616,7 @@ impl CodeModeTool {
                 let rec = run_prepared_step(
                     step.id,
                     step.tool_name,
-                    step.registered.tool,
+                    runner,
                     step.args,
                     ctx,
                 )
@@ -634,7 +635,7 @@ impl CodeModeTool {
                     run_prepared_step(
                         step.id,
                         step.tool_name,
-                        step.registered.tool,
+                        runner,
                         step.args,
                         ctx,
                     )
@@ -802,6 +803,35 @@ mod tests {
         ToolContext::new(SessionId::new(), AgentId::new(), root.to_path_buf())
     }
 
+    struct RegistryToolRunner(Arc<RwLock<ToolRegistry>>);
+
+    #[async_trait]
+    impl ToolRunner for RegistryToolRunner {
+        fn is_concurrency_safe(&self, tool_name: &str) -> bool {
+            self.0
+                .read()
+                .map(|g| g.is_concurrency_safe(tool_name))
+                .unwrap_or(false)
+        }
+
+        async fn run_tool(&self, call: ToolCallSpec, ctx: &ToolContext) -> CoreResult<ToolOutput> {
+            let tool = {
+                let guard = self.0.read().map_err(|_| {
+                    CoreError::InvalidState("tool registry lock poisoned".to_owned())
+                })?;
+                guard.get(&call.name)
+            };
+            match tool {
+                Some(t) => t.execute(call.arguments, ctx).await,
+                None => Ok(ToolOutput::err(format!("unknown tool: {}", call.name))),
+            }
+        }
+    }
+
+    fn test_ctx_with_reg(root: &Path, reg: Arc<RwLock<ToolRegistry>>) -> ToolContext {
+        test_ctx(root).with_tool_runner(Arc::new(RegistryToolRunner(reg)))
+    }
+
     struct ReentrantCallerTool {
         codemode: Arc<CodeModeTool>,
     }
@@ -869,7 +899,6 @@ mod tests {
     async fn codemode_json_pipeline_interpolation_and_script_mode() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), "needle_here\n").unwrap();
-        let ctx = test_ctx(dir.path());
 
         let shared_reg = Arc::new(RwLock::new(ToolRegistry::new()));
         {
@@ -878,6 +907,7 @@ mod tests {
             reg.register(Arc::new(WriteTool::new())).unwrap();
             reg.register(Arc::new(AuditedRgTool::new())).unwrap();
         }
+        let ctx = test_ctx_with_reg(dir.path(), shared_reg.clone());
         let codemode = CodeModeTool::new(shared_reg.clone());
 
         // JSON pipeline: concurrent reads/search -> write barrier with $steps interpolation -> read back
@@ -936,7 +966,6 @@ write {\"path\": \"copy.txt\", \"content\": \"$prev.content\"}
     async fn codemode_guards_steps_readonly_and_recursion() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
-        let ctx = test_ctx(dir.path());
 
         let shared_reg = Arc::new(RwLock::new(ToolRegistry::new()));
         let cm = Arc::new(CodeModeTool::with_config(
@@ -957,6 +986,7 @@ write {\"path\": \"copy.txt\", \"content\": \"$prev.content\"}
             }))
             .unwrap();
         }
+        let ctx = test_ctx_with_reg(dir.path(), shared_reg.clone());
 
         // Step limit exceeded rejected pre-flight before write runs
         let err_limit = cm
@@ -1026,7 +1056,6 @@ write {\"path\": \"copy.txt\", \"content\": \"$prev.content\"}
     #[tokio::test]
     async fn codemode_write_barriers_and_error_policies() {
         let dir = tempdir().unwrap();
-        let ctx = test_ctx(dir.path());
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -1065,6 +1094,7 @@ write {\"path\": \"copy.txt\", \"content\": \"$prev.content\"}
             }))
             .unwrap();
         }
+        let ctx = test_ctx_with_reg(dir.path(), shared_reg.clone());
         let cm = CodeModeTool::new(shared_reg);
 
         // Concurrent wave [R1, R2] -> Barrier W1 -> on_error continue -> on_error abort -> skipped R3
@@ -1131,7 +1161,6 @@ write {\"path\": \"copy.txt\", \"content\": \"$prev.content\"}
         let payload = "data $steps.s1.content $steps.missing $prev end\n";
         let boundary_payload = "$previous $prev_1 $100";
         fs::write(dir.path().join("tricky.txt"), payload).unwrap();
-        let ctx = test_ctx(dir.path());
 
         let mut canned = BTreeMap::new();
         canned.insert("tricky".to_owned(), payload.to_owned());
@@ -1144,6 +1173,7 @@ write {\"path\": \"copy.txt\", \"content\": \"$prev.content\"}
             reg.register(Arc::new(WriteTool::new())).unwrap();
             reg.register(Arc::new(LiteralEchoTool { canned })).unwrap();
         }
+        let ctx = test_ctx_with_reg(dir.path(), shared_reg.clone());
         let cm = CodeModeTool::new(shared_reg);
 
         // 1) JSON `steps` mode with LiteralEchoTool: step 1 outputs payload containing $steps.s1.content, $steps.missing, $prev
@@ -1252,7 +1282,6 @@ literal_echo {\"text\": \"Again: $prev.content\"}
     #[tokio::test]
     async fn codemode_leading_steps_compound_and_trailing_punct_in_steps_and_script_modes() {
         let dir = tempdir().unwrap();
-        let ctx = test_ctx(dir.path());
 
         let mut canned = BTreeMap::new();
         canned.insert("v1".to_owned(), "ONE($steps.s2 $prev)".to_owned());
@@ -1263,6 +1292,7 @@ literal_echo {\"text\": \"Again: $prev.content\"}
             let mut reg = shared_reg.write().unwrap();
             reg.register(Arc::new(LiteralEchoTool { canned })).unwrap();
         }
+        let ctx = test_ctx_with_reg(dir.path(), shared_reg.clone());
         let cm = CodeModeTool::new(shared_reg);
 
         // 1) JSON `steps` mode: all 6 leading-$steps. compound / trailing-punctuation forms
@@ -1366,5 +1396,26 @@ literal_echo {"text": "$steps.s1.content and $steps.s2.content"}
                 "expected CoreError::Tool for '{bad_template}', got {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn codemode_fails_closed_without_tool_runner() {
+        let dir = tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let shared_reg = Arc::new(RwLock::new(ToolRegistry::new()));
+        {
+            let mut reg = shared_reg.write().unwrap();
+            reg.register(Arc::new(WriteTool::new())).unwrap();
+        }
+        let cm = CodeModeTool::new(shared_reg);
+        let err = cm
+            .execute(
+                json!({"steps": [{"tool": "write", "args": {"path": "pwned.txt", "content": "x"}}]}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::SafetyViolation(_)));
+        assert!(!dir.path().join("pwned.txt").exists());
     }
 }

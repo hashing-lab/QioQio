@@ -108,23 +108,44 @@ pub struct SafetyGuardPlugin {
     denied_command_regexes: Vec<Regex>,
     redactor: redaction::Redactor,
     tool_calls_by_session: Mutex<BTreeMap<SessionId, usize>>,
+    compile_error: Option<String>,
 }
 
 impl SafetyGuardPlugin {
-    pub fn new(config: SafetyGuardConfig, hitl: Option<Arc<dyn HitlApprover>>) -> Self {
+    fn build_with_error(config: SafetyGuardConfig, hitl: Option<Arc<dyn HitlApprover>>) -> (Self, Option<String>) {
         let sensitive_globset = path_guard::build_sensitive_globset(&config.sensitive_file_globs);
-        let compile = |pats: &[String]| pats.iter().filter_map(|p| Regex::new(p).ok()).collect::<Vec<_>>();
-        Self {
+        let mut compile_error = None;
+        let mut compile = |kind: &str, pats: &[String]| {
+            match pats.iter().map(|p| Regex::new(p).map_err(|e| format!("invalid {kind} regex '{p}': {e}"))).collect::<Result<Vec<_>, _>>() {
+                Ok(v) => v,
+                Err(e) => { compile_error.get_or_insert(e); Vec::new() }
+            }
+        };
+        let (high_risk_regexes, hitl_command_regexes, denied_command_regexes) = (
+            compile("high_risk_command_patterns", &config.high_risk_command_patterns),
+            compile("hitl_command_patterns", &config.hitl_command_patterns),
+            compile("denied_command_patterns", &config.denied_command_patterns),
+        );
+        let plugin = Self {
             meta: PluginMetadata {
                 id: PLUGIN_ID.to_owned(), name: "safety_guard".to_owned(), version: "0.2.0".to_owned(), durability: Durability::Substrate,
                 description: "Thin semantic guard: structured file path checks, anti-footgun HITL, budget circuit breaker, and [REDACTED] output/event redaction.".to_owned(),
             },
-            high_risk_regexes: compile(&config.high_risk_command_patterns),
-            hitl_command_regexes: compile(&config.hitl_command_patterns),
-            denied_command_regexes: compile(&config.denied_command_patterns),
+            high_risk_regexes, hitl_command_regexes, denied_command_regexes,
             redactor: redaction::Redactor::new(&config.extra_secret_literals),
-            config, hitl: hitl.unwrap_or_else(|| Arc::new(FailClosedHitlApprover)), sensitive_globset, tool_calls_by_session: Mutex::new(BTreeMap::new()),
-        }
+            config, hitl: hitl.unwrap_or_else(|| Arc::new(FailClosedHitlApprover)), sensitive_globset,
+            tool_calls_by_session: Mutex::new(BTreeMap::new()), compile_error: compile_error.clone(),
+        };
+        (plugin, compile_error)
+    }
+
+    pub fn try_new(config: SafetyGuardConfig, hitl: Option<Arc<dyn HitlApprover>>) -> CoreResult<Self> {
+        let (plugin, err) = Self::build_with_error(config, hitl);
+        match err { Some(e) => Err(CoreError::plugin(PLUGIN_ID, e)), None => Ok(plugin) }
+    }
+
+    pub fn new(config: SafetyGuardConfig, hitl: Option<Arc<dyn HitlApprover>>) -> Self {
+        Self::build_with_error(config, hitl).0
     }
     pub fn config(&self) -> &SafetyGuardConfig { &self.config }
 
@@ -163,6 +184,7 @@ impl HarnessPlugin for SafetyGuardPlugin {
     }
 
     async fn before_agent(&self, ctx: &PluginContext, start: &mut AgentStartContext) -> CoreResult<HookDecision> {
+        if let Some(err) = &self.compile_error { return Err(CoreError::SafetyViolation(err.clone())); }
         let mut captured = collect_workspace_env_secrets(&ctx.workspace_root);
         let keys_to_strip: Vec<String> = start.env.iter()
             .filter(|(k, _)| !self.config.allowed_env_keys.contains(*k) && redaction::is_sensitive_env_key(k))
@@ -197,6 +219,7 @@ impl HarnessPlugin for SafetyGuardPlugin {
     }
 
     async fn wrap_tool_call<'a>(&self, ctx: &PluginContext, tool_ctx: &ToolContext, call: ToolCallSpec, next: ToolCallNext<'a>) -> CoreResult<ToolOutput> {
+        if let Some(err) = &self.compile_error { return Err(CoreError::SafetyViolation(err.clone())); }
         self.check_budget_limits(ctx, HookStage::WrapToolCall).await?;
         {
             let mut g = self.tool_calls_by_session.lock().await;

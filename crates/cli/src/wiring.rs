@@ -261,7 +261,7 @@ fn is_offline_env() -> bool {
 
 fn has_provider_api_key_with(provider: &str, get_env: impl Fn(&str) -> Option<String>) -> bool {
     let key_names: &[&str] = match provider.trim().to_ascii_lowercase().as_str() {
-        "anthropic" => &["ANTHROPIC_API_KEY"],
+        "anthropic" => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
         "openai" | "codex" => &["OPENAI_API_KEY"],
         "gemini" | "google" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         "deepseek" => &["DEEPSEEK_API_KEY"],
@@ -417,6 +417,30 @@ fn build_genai_provider_config_with(
             EndpointOverride::new()
                 .with_base_url("https://openrouter.ai/api/v1/")
                 .with_adapter_kind("open_router")
+                .with_api_key(api_key),
+        );
+    } else if provider_lower == "anthropic"
+        && let Some(raw_base_url) = get_env("ANTHROPIC_BASE_URL").filter(|v| !v.trim().is_empty())
+    {
+        let stripped = raw_base_url.trim().trim_end_matches('/');
+        let normalized_base_url = if stripped.ends_with("/v1") {
+            format!("{stripped}/")
+        } else {
+            format!("{stripped}/v1/")
+        };
+        let api_key = get_env("ANTHROPIC_API_KEY")
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| get_env("ANTHROPIC_AUTH_TOKEN").filter(|v| !v.trim().is_empty()))
+            .ok_or_else(|| {
+                anyhow!(
+                    "fail-closed: no API key environment variable found for provider '{}' (set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN)",
+                    profile.model.provider
+                )
+            })?;
+        cfg = cfg.with_endpoint(
+            EndpointOverride::new()
+                .with_base_url(normalized_base_url)
+                .with_adapter_kind("anthropic")
                 .with_api_key(api_key),
         );
     }
@@ -1033,7 +1057,7 @@ fn assemble_plugins_and_tools(
                     pin_safety_constraints: true,
                 };
                 let approver = Arc::new(StdinHitlApprover);
-                pm.mount(Arc::new(SafetyGuardPlugin::new(cfg, Some(approver))), &mut reg)?;
+                pm.mount(Arc::new(SafetyGuardPlugin::try_new(cfg, Some(approver))?), &mut reg)?;
             }
             "m11_multi_agent_orchestrator" => {
                 let m11 = &profile.plugins.config.m11_multi_agent_orchestrator;
@@ -4399,7 +4423,7 @@ async fn run_hybrid_orchestration(
         return Ok(w_out);
     }
 
-    // Reviewer step: honor external ACP / GenericCli reviewer if configured; otherwise run native CleanCritic when a mock reviewer turn is present.
+    // Reviewer step: honor external ACP / GenericCli reviewer if configured; otherwise run native CleanCritic in live runs (when m08_clean_critic is enabled) or when a mock reviewer turn is present.
     let reviewer_is_external = profile
         .roles
         .get("reviewer")
@@ -4514,9 +4538,8 @@ async fn run_hybrid_orchestration(
             };
         }
     } else {
-        let run_reviewer = mock_script
-            .map(|s| s.has_unconsumed_role("reviewer"))
-            .unwrap_or(false);
+        let run_reviewer =
+            should_run_hybrid_native_reviewer(profile, role_executors, mock_script);
         if run_reviewer && let Ok(reviewer_llm) = build_llm_for_role(profile, "reviewer", mock_script) {
             progress.emit_stage(
                 "reviewer",
@@ -4535,7 +4558,12 @@ async fn run_hybrid_orchestration(
                     .and_then(|r| r.model.clone())
                     .unwrap_or_else(|| profile.model.default_model.clone()),
                 provider: Arc::new(RubricNormalizingLlm::new(reviewer_llm)),
-                reasoning_effort: Some(qioqio_core::ReasoningEffort::High),
+                reasoning_effort: profile
+                    .roles
+                    .get("reviewer")
+                    .and_then(|r| r.reasoning_effort)
+                    .or(profile.model.reasoning_effort)
+                    .or(Some(qioqio_core::ReasoningEffort::High)),
             }];
             let critic = CleanCriticPlugin::new(critic_cfg, panel);
             let artifact = ReviewArtifact {
@@ -4605,6 +4633,24 @@ async fn run_hybrid_orchestration(
     w_out.usage = total_usage;
     w_out.head_event_id = base_ctx.session.head_event().await?;
     Ok(w_out)
+}
+
+fn should_run_hybrid_native_reviewer(
+    profile: &ProfileConfig,
+    role_executors: &BTreeMap<String, Arc<dyn AgentExecutor>>,
+    mock_script: Option<&Arc<ScriptedMockLlm>>,
+) -> bool {
+    match mock_script {
+        Some(script) => script.has_unconsumed_role("reviewer"),
+        None => {
+            profile
+                .plugins
+                .effective_enabled()
+                .iter()
+                .any(|p| p == "m08_clean_critic")
+                && role_executors.contains_key("reviewer")
+        }
+    }
 }
 
 fn build_external_review_prompt(
@@ -6680,5 +6726,227 @@ mod tests {
         // Fail closed when offline or key missing.
         assert!(build_genai_provider_config_with(&profile, true, |_| Some("sk".to_owned())).is_err());
         assert!(build_genai_provider_config_with(&profile, false, |_| None).is_err());
+    }
+
+    #[test]
+    fn has_provider_api_key_accepts_anthropic_key_and_auth_token_fallback() {
+        assert!(has_provider_api_key_with("anthropic", |k| {
+            (k == "ANTHROPIC_API_KEY").then(|| "sk-ant-dummy-1".to_owned())
+        }));
+        assert!(has_provider_api_key_with("anthropic", |k| {
+            (k == "ANTHROPIC_AUTH_TOKEN").then(|| "auth-tok-dummy-2".to_owned())
+        }));
+        assert!(!has_provider_api_key_with("anthropic", |_| None));
+        assert!(!has_provider_api_key_with("anthropic", |k| {
+            (k == "ANTHROPIC_AUTH_TOKEN").then(|| "   ".to_owned())
+        }));
+    }
+
+    #[test]
+    fn build_genai_provider_config_wires_anthropic_base_url_and_auth_token() {
+        let mut profile = ProfileConfig::default();
+        profile.model.provider = "anthropic".to_owned();
+        profile.model.default_model = "claude-sonnet-4-5".to_owned();
+        profile.model.cache_mode = qioqio_core::CacheMode::Off;
+
+        // 1. Base URL without /v1 gets /v1/ appended
+        let cfg = build_genai_provider_config_with(&profile, false, |k| match k {
+            "ANTHROPIC_API_KEY" => Some("sk-ant-dummy-test-1".to_owned()),
+            "ANTHROPIC_BASE_URL" => Some("https://open.bigmodel.cn/api/anthropic".to_owned()),
+            _ => None,
+        })
+        .expect("anthropic config with base url should build");
+
+        let endpoint = cfg
+            .default_endpoint
+            .as_ref()
+            .expect("anthropic with ANTHROPIC_BASE_URL must attach EndpointOverride");
+        assert_eq!(
+            endpoint.base_url.as_deref(),
+            Some("https://open.bigmodel.cn/api/anthropic/v1/")
+        );
+        assert_eq!(endpoint.adapter_kind.as_deref(), Some("anthropic"));
+        assert_eq!(endpoint.api_key.as_deref(), Some("sk-ant-dummy-test-1"));
+
+        let provider = GenaiLlmProvider::new(cfg).expect("GenaiLlmProvider must accept anthropic");
+        assert_eq!(provider.provider_id(), "anthropic");
+
+        // 2. Base URL ending with /v1/ or /v1 normalizes to .../v1/, with ANTHROPIC_AUTH_TOKEN fallback
+        for raw_url in [
+            "https://open.bigmodel.cn/api/anthropic/v1/",
+            "https://open.bigmodel.cn/api/anthropic/v1",
+            "https://open.bigmodel.cn/api/anthropic/",
+        ] {
+            let cfg_norm = build_genai_provider_config_with(&profile, false, |k| match k {
+                "ANTHROPIC_AUTH_TOKEN" => Some("auth-tok-dummy-test-2".to_owned()),
+                "ANTHROPIC_BASE_URL" => Some(raw_url.to_owned()),
+                _ => None,
+            })
+            .expect("anthropic config with auth token fallback should build");
+            let ep = cfg_norm
+                .default_endpoint
+                .as_ref()
+                .expect("endpoint override expected");
+            assert_eq!(
+                ep.base_url.as_deref(),
+                Some("https://open.bigmodel.cn/api/anthropic/v1/"),
+                "raw url '{raw_url}' must normalize to .../v1/"
+            );
+            assert_eq!(ep.adapter_kind.as_deref(), Some("anthropic"));
+            assert_eq!(ep.api_key.as_deref(), Some("auth-tok-dummy-test-2"));
+        }
+
+        // 3. ANTHROPIC_BASE_URL unset or whitespace preserves default_endpoint = None
+        for empty_url in [None, Some("   ".to_owned())] {
+            let cfg_default = build_genai_provider_config_with(&profile, false, |k| match k {
+                "ANTHROPIC_API_KEY" => Some("sk-ant-dummy-test-3".to_owned()),
+                "ANTHROPIC_BASE_URL" => empty_url.clone(),
+                _ => None,
+            })
+            .expect("anthropic config without base url should build");
+            assert_eq!(cfg_default.default_endpoint, None);
+        }
+
+        // 4. Fail closed when offline or key missing
+        assert!(build_genai_provider_config_with(&profile, true, |_| Some("sk".to_owned())).is_err());
+        assert!(build_genai_provider_config_with(&profile, false, |_| None).is_err());
+    }
+
+    struct DummyTestExecutor {
+        caps: AgentCapabilities,
+    }
+
+    impl DummyTestExecutor {
+        fn new() -> Self {
+            Self {
+                caps: AgentCapabilities {
+                    executor_kind: ExecutorKind::Native,
+                    supports_mcp: false,
+                    supports_streaming: false,
+                    supports_blackboard: false,
+                    supports_cancel: false,
+                    declared_tools: Vec::new(),
+                    supported_roles: vec!["reviewer".to_owned()],
+                },
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AgentExecutor for DummyTestExecutor {
+        fn id(&self) -> &str {
+            "dummy-test-executor"
+        }
+
+        fn kind(&self) -> ExecutorKind {
+            ExecutorKind::Native
+        }
+
+        fn capabilities(&self) -> &AgentCapabilities {
+            &self.caps
+        }
+
+        async fn execute(
+            &self,
+            _task: AgentTask,
+            _ctx: &ExecutionContext,
+        ) -> CoreResult<AgentRunOutcome> {
+            unreachable!("dummy executor is never invoked in unit test")
+        }
+
+        async fn cancel(&self, _task_id: &TaskId) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn should_run_hybrid_native_reviewer_live_requires_m08_and_reviewer_executor() {
+        let profiles_dir = resolve_profiles_dir(None);
+        let code_audit =
+            load_effective_profile(&profiles_dir, None, Some("code-audit"), &[], None)
+                .expect("load code-audit profile");
+        let software_dev =
+            load_effective_profile(&profiles_dir, None, Some("software-dev"), &[], None)
+                .expect("load software-dev profile");
+
+        let empty_executors: BTreeMap<String, Arc<dyn AgentExecutor>> = BTreeMap::new();
+        assert!(
+            !should_run_hybrid_native_reviewer(&code_audit, &empty_executors, None),
+            "live run without reviewer executor must not run native reviewer"
+        );
+
+        let mut with_reviewer: BTreeMap<String, Arc<dyn AgentExecutor>> = BTreeMap::new();
+        with_reviewer.insert("reviewer".to_owned(), Arc::new(DummyTestExecutor::new()));
+
+        assert!(
+            should_run_hybrid_native_reviewer(&code_audit, &with_reviewer, None),
+            "live code-audit run with m08_clean_critic and reviewer executor must run native reviewer"
+        );
+        assert!(
+            !should_run_hybrid_native_reviewer(&software_dev, &with_reviewer, None),
+            "live software-dev run without m08_clean_critic must not run native reviewer"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_run_hybrid_native_reviewer_mock_script_checks_unconsumed_reviewer_turn() {
+        let profiles_dir = resolve_profiles_dir(None);
+        let code_audit =
+            load_effective_profile(&profiles_dir, None, Some("code-audit"), &[], None)
+                .expect("load code-audit profile");
+        let mut with_reviewer: BTreeMap<String, Arc<dyn AgentExecutor>> = BTreeMap::new();
+        with_reviewer.insert("reviewer".to_owned(), Arc::new(DummyTestExecutor::new()));
+
+        let no_reviewer_json = r#"{
+            "schema_version": 1,
+            "turns": [
+                { "role": "planner", "action": "response", "response": { "content": "plan" } },
+                { "role": "worker", "action": "response", "response": { "content": "work" } }
+            ]
+        }"#;
+        let parsed_no_rev =
+            qioqio_evals::MockScript::from_json_str(no_reviewer_json, "no_rev.json")
+                .expect("valid mock script");
+        let script_no_rev = Arc::new(ScriptedMockLlm::from_script("mock", parsed_no_rev));
+        assert!(
+            !should_run_hybrid_native_reviewer(&code_audit, &with_reviewer, Some(&script_no_rev)),
+            "mock script without reviewer turn must return false even on code-audit"
+        );
+
+        let with_reviewer_json = r#"{
+            "schema_version": 1,
+            "turns": [
+                { "role": "reviewer", "action": "response", "response": { "content": "{}" } }
+            ]
+        }"#;
+        let parsed_with_rev =
+            qioqio_evals::MockScript::from_json_str(with_reviewer_json, "with_rev.json")
+                .expect("valid mock script");
+        let script_with_rev = Arc::new(ScriptedMockLlm::from_script("mock", parsed_with_rev));
+        assert!(
+            should_run_hybrid_native_reviewer(&code_audit, &with_reviewer, Some(&script_with_rev)),
+            "mock script with unconsumed reviewer turn must return true"
+        );
+
+        let _ = script_with_rev
+            .provider_for_role("reviewer")
+            .complete(qioqio_core::LlmRequest {
+                model: "mock".to_owned(),
+                static_system_prefix: String::new(),
+                messages: Vec::new(),
+                tools: Vec::new(),
+                visible_tool_mask: None,
+                reasoning_effort: None,
+                cache_hint: None,
+                temperature: None,
+                max_tokens: None,
+                timeout_ms: None,
+            })
+            .await
+            .expect("consume reviewer turn");
+        assert!(
+            !should_run_hybrid_native_reviewer(&code_audit, &with_reviewer, Some(&script_with_rev)),
+            "mock script after consuming reviewer turn must return false"
+        );
     }
 }

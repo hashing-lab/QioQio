@@ -389,3 +389,84 @@ async fn m10_blocks_code_mode_and_code_mode_batch_substeps_under_both_mount_orde
         }
     }
 }
+
+#[tokio::test]
+async fn m10_invalid_regex_fails_closed_on_try_new_and_runtime_hooks() {
+    let ws = TempDir::new().unwrap();
+    let (_log, ctx) = make_exec_ctx(ws.path());
+    let pctx = PluginContext {
+        session_id: ctx.session_id.clone(),
+        agent_id: ctx.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: ws.path().to_path_buf(),
+        work_dir: ws.path().to_path_buf(),
+        session: ctx.session.clone(),
+        event_log: ctx.event_log.clone(),
+        blackboard: ctx.blackboard.clone(),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let tctx = ToolContext::new(ctx.session_id.clone(), ctx.agent_id.clone(), ws.path().to_path_buf());
+
+    for (label, cfg) in [
+        (
+            "denied_command_patterns",
+            SafetyGuardConfig {
+                denied_command_patterns: vec!["[unclosed".to_owned()],
+                ..Default::default()
+            },
+        ),
+        (
+            "hitl_command_patterns",
+            SafetyGuardConfig {
+                hitl_command_patterns: vec!["[unclosed".to_owned()],
+                ..Default::default()
+            },
+        ),
+        (
+            "high_risk_command_patterns",
+            SafetyGuardConfig {
+                high_risk_command_patterns: vec!["[unclosed".to_owned()],
+                ..Default::default()
+            },
+        ),
+    ] {
+        let err = match SafetyGuardPlugin::try_new(cfg.clone(), None) {
+            Ok(_) => panic!("expected Err for invalid regex in {label}"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, CoreError::Plugin { ref plugin_id, .. } if plugin_id == "m10_safety_guard"),
+            "expected CoreError::Plugin for {label}, got {err:?}"
+        );
+
+        let plugin = SafetyGuardPlugin::new(cfg, None);
+        let mut start = AgentStartContext {
+            static_system_prefix: "FROZEN".to_owned(),
+            work_dir: ws.path().to_path_buf(),
+            sandbox_handle: None,
+            env: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+        };
+        let before_err = plugin.before_agent(&pctx, &mut start).await.unwrap_err();
+        assert!(
+            matches!(before_err, CoreError::SafetyViolation(_)),
+            "expected SafetyViolation in before_agent for {label}, got {before_err:?}"
+        );
+
+        let wrap_err = plugin
+            .wrap_tool_call(
+                &pctx,
+                &tctx,
+                ToolCallSpec::new(ToolCallId::new(), "bash_pty", json!({"command": "echo hi"})),
+                ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("ok")) })),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(wrap_err, CoreError::SafetyViolation(_)),
+            "expected SafetyViolation in wrap_tool_call for {label}, got {wrap_err:?}"
+        );
+    }
+}
