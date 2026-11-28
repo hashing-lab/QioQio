@@ -1,6 +1,7 @@
 //! Library target for `qioqio-cli`, exposing command parsing, mock scripting, policy bridges, and wiring.
 
 pub mod commands;
+pub mod interactive;
 pub mod mock_script;
 pub mod policy;
 pub mod progress;
@@ -13,7 +14,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser};
     use qioqio_core::{
         AgentId, EventLog, ExecutorKind, FinishReason, HarnessPlugin, InMemoryBlackboardStore,
         InMemoryEventLog, LlmRequest, LlmResponse, PluginContext, SessionId, SessionState,
@@ -23,7 +24,7 @@ mod tests {
     use qioqio_profiles::ProfileConfig;
     use serde_json::json;
 
-    use crate::commands::{Cli, EvalArgs, EvalOutputFormat, RunArgs};
+    use crate::commands::{ChatUiMode, Cli, Commands, EvalArgs, EvalOutputFormat, RunArgs};
     use crate::mock_script::ScriptedMockLlm;
     use crate::policy::{ActivePluginContexts, RuntimePolicyPlugin};
     use crate::wiring::{exec_eval, exec_run};
@@ -97,6 +98,7 @@ mod tests {
         let sub_names: Vec<&str> = cmd.get_subcommands().map(clap::Command::get_name).collect();
         for expected in [
             "run",
+            "chat",
             "recommend",
             "replay",
             "tree",
@@ -109,6 +111,118 @@ mod tests {
                 sub_names.contains(&expected),
                 "missing subcommand '{expected}' in {sub_names:?}"
             );
+        }
+    }
+
+    #[test]
+    fn chat_args_defaults_and_flags_parse_correctly() {
+        Cli::command().debug_assert();
+
+        let bare_cli = Cli::try_parse_from(["qioqio-harness"])
+            .expect("parse bare binary with zero args");
+        assert!(bare_cli.command.is_none());
+        assert_eq!(bare_cli.chat.profile, "software-dev");
+        assert_eq!(bare_cli.chat.workdir, PathBuf::from("."));
+        assert_eq!(bare_cli.chat.ui, ChatUiMode::Auto);
+        assert!(bare_cli.chat.model.is_none());
+        assert!(bare_cli.chat.provider.is_none());
+        assert!(bare_cli.chat.sandbox.is_none());
+
+        let bare_flags_cli = Cli::try_parse_from([
+            "qioqio-harness",
+            "--ui",
+            "plain",
+            "--model",
+            "glm-4.7",
+            "--provider",
+            "anthropic",
+            "--sandbox",
+            "local",
+        ])
+        .expect("parse bare binary with flattened chat flags");
+        assert!(bare_flags_cli.command.is_none());
+        assert_eq!(bare_flags_cli.chat.ui, ChatUiMode::Plain);
+        assert_eq!(bare_flags_cli.chat.model.as_deref(), Some("glm-4.7"));
+        assert_eq!(bare_flags_cli.chat.provider.as_deref(), Some("anthropic"));
+        assert_eq!(bare_flags_cli.chat.sandbox.as_deref(), Some("local"));
+
+        let default_cli = Cli::try_parse_from(["qioqio-harness", "chat"])
+            .expect("parse bare chat command");
+        match default_cli.command {
+            Some(Commands::Chat(args)) => {
+                assert_eq!(args.profile, "software-dev");
+                assert_eq!(args.workdir, PathBuf::from("."));
+                assert_eq!(args.ui, ChatUiMode::Auto);
+                assert!(args.model_profile.is_none());
+                assert!(args.profile_overlays.is_empty());
+                assert!(args.profiles_dir.is_none());
+                assert!(args.session_dir.is_none());
+                assert!(args.resume.is_none());
+                assert!(args.prompt.is_none());
+                assert!(args.mock_script.is_none());
+                assert!(!args.disable_scaffolds);
+                assert!(args.model.is_none());
+                assert!(args.provider.is_none());
+                assert!(args.sandbox.is_none());
+            }
+            other => panic!("expected Some(Commands::Chat), got {other:?}"),
+        }
+
+        let full_cli = Cli::try_parse_from([
+            "qioqio-harness",
+            "chat",
+            "--profile",
+            "code-audit",
+            "--model-profile",
+            "claude",
+            "--profile-overlay",
+            "a.toml",
+            "--profile-overlay",
+            "b.toml",
+            "--profiles-dir",
+            "/tmp/profiles",
+            "--workdir",
+            "/tmp/ws",
+            "--session-dir",
+            "/tmp/sess",
+            "--resume",
+            "/tmp/sess/events.jsonl",
+            "--ui",
+            "plain",
+            "--prompt",
+            "hello",
+            "--mock-script",
+            "mock.json",
+            "--disable-scaffolds",
+            "--model",
+            "claude-sonnet-4-5",
+            "--provider",
+            "anthropic",
+            "--sandbox",
+            "local",
+        ])
+        .expect("parse chat command with all flags");
+        match full_cli.command {
+            Some(Commands::Chat(args)) => {
+                assert_eq!(args.profile, "code-audit");
+                assert_eq!(args.model_profile.as_deref(), Some("claude"));
+                assert_eq!(
+                    args.profile_overlays,
+                    vec![PathBuf::from("a.toml"), PathBuf::from("b.toml")]
+                );
+                assert_eq!(args.profiles_dir, Some(PathBuf::from("/tmp/profiles")));
+                assert_eq!(args.workdir, PathBuf::from("/tmp/ws"));
+                assert_eq!(args.session_dir, Some(PathBuf::from("/tmp/sess")));
+                assert_eq!(args.resume, Some(PathBuf::from("/tmp/sess/events.jsonl")));
+                assert_eq!(args.ui, ChatUiMode::Plain);
+                assert_eq!(args.prompt.as_deref(), Some("hello"));
+                assert_eq!(args.mock_script, Some(PathBuf::from("mock.json")));
+                assert!(args.disable_scaffolds);
+                assert_eq!(args.model.as_deref(), Some("claude-sonnet-4-5"));
+                assert_eq!(args.provider.as_deref(), Some("anthropic"));
+                assert_eq!(args.sandbox.as_deref(), Some("local"));
+            }
+            other => panic!("expected Some(Commands::Chat), got {other:?}"),
         }
     }
 

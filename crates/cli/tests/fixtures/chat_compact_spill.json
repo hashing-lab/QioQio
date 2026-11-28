@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Reading large_input.txt to trigger M05 L1 spill-to-disk.",
+        "tool_calls": [
+          {
+            "call_id": "cmp_read_1",
+            "name": "read",
+            "arguments": {
+              "path": "large_input.txt",
+              "offset": 1,
+              "limit": 1000
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 150,
+          "output_tokens": 32,
+          "cached_tokens": 0,
+          "cache_creation_tokens": 60,
+          "reasoning_tokens": 8
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Read large_input.txt cleanly.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 320,
+          "output_tokens": 24,
+          "cached_tokens": 120,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Writing summary.txt prior to /compact.",
+        "tool_calls": [
+          {
+            "call_id": "cmp_write_2",
+            "name": "write",
+            "arguments": {
+              "path": "summary.txt",
+              "content": "compaction candidate summary\n"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 360,
+          "output_tokens": 30,
+          "cached_tokens": 240,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 6
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Summary artifact written before compact.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 400,
+          "output_tokens": 22,
+          "cached_tokens": 290,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Post-compaction turn preserved pinned constraints.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 240,
+          "output_tokens": 20,
+          "cached_tokens": 180,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

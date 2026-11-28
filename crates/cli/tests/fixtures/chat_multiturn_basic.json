@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Turn 1 reply: session initialized.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 100,
+          "output_tokens": 20,
+          "cached_tokens": 0,
+          "cache_creation_tokens": 60,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Turn 2 reply: context reused across FollowUpTask.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 140,
+          "output_tokens": 24,
+          "cached_tokens": 90,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Turn 3 reply: third turn completed.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 180,
+          "output_tokens": 22,
+          "cached_tokens": 130,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Turn 4 reply: fourth turn completed.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 220,
+          "output_tokens": 20,
+          "cached_tokens": 170,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Turn 5 reply: fifth turn completed.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 260,
+          "output_tokens": 20,
+          "cached_tokens": 210,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

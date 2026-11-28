@@ -1,25 +1,27 @@
 # 协议与 Schema 契约（PROTOCOLS_AND_SCHEMAS）
 
-本文档严格对应 `crates/cli/src/{main,commands,wiring}.rs`、`crates/adapters/src/blackboard_mcp.rs` 与 `crates/core/src/event.rs`。
+本文档严格对应 `crates/cli/src/{main,commands,wiring}.rs`、`crates/cli/src/interactive/{mod,hitl,slash,history,controller,tui,tui_state,tui_render,plain}.rs`、`crates/adapters/src/blackboard_mcp.rs` 与 `crates/core/src/event.rs`。
 
 ---
 
-## 一、CLI 输出流、退出码与 8 个子命令 JSON 契约
+## 一、CLI 输出流、退出码与 9 个子命令契约
 
-### 1.1 流分离与退出码约定（`crates/cli/src/main.rs`）
+### 1.1 流分离与退出码约定（`crates/cli/src/main.rs`、`crates/cli/src/interactive/mod.rs`）
 
-- **`stderr` 专用于诊断日志与可选进度摘要**：
-  - `init_tracing()` 强制将 `tracing_subscriber` 绑定到 `std::io::stderr`（过滤器优先级：`QIOQIO_LOG` > `RUST_LOG` > `"warn"`），确保 `stdout` 在 `--json` 与 `bb-mcp` 模式下绝对纯净；
-  - `run` 与 `eval` 支持 `--progress` / `--no-progress`（缺省仅在 `stderr` 为交互终端 TTY 时自动开启，非 TTY 默认关闭）：开启时通过 `ProgressReporter` 严格向 `stderr` 输出单行进度（如 `[qioqio] stage=...`、`[qioqio] step=3/64 tool=... ok (118ms) | tokens: ...`、`[qioqio] verify=... | termination=...`、`[qioqio] eval ...`），绝不污染 `stdout`，且绝不输出原始工具参数、环境变量或文件内容。
+- **`stderr` 专用于诊断日志与可选进度摘要（含 `chat` TUI 隔离重定向）**：
+  - `init_tracing()` 通过 `SharedLogSink`（过滤器优先级：`QIOQIO_LOG` > `RUST_LOG` > `"warn"`）默认将 `tracing_subscriber` 绑定到 `std::io::stderr`，确保 `stdout` 在 `--json` 与 `bb-mcp` 模式下绝对纯净；
+  - `run` 与 `eval` 支持 `--progress` / `--no-progress`（缺省仅在 `stderr` 为交互终端 TTY 时自动开启，非 TTY 默认关闭）：开启时通过 `ProgressReporter` 严格向 `stderr` 输出单行进度（如 `[qioqio] stage=...`、`[qioqio] step=3/64 tool=... ok (118ms) | tokens: ...`、`[qioqio] verify=... | termination=...`、`[qioqio] eval ...`），绝不污染 `stdout`，且绝不输出原始工具参数、环境变量或文件内容；
+  - 在 `chat --ui tui` 全屏交替缓冲区模式下，`LogSinkGuard` 通过 `SharedLogSink::redirect_to_file(..., 512)` 将 `tracing_subscriber` 输出（经 `strip_ansi_csi` 剥离 ANSI CSI/OSC 转义序列后）写入 `<session_dir>/session.log` 与 `512` 行有界内存环形缓冲区，避免污染 `ratatui` 画面；退出或 `Drop` 时自动恢复绑定 `stderr`。
 - **退出码**：
-  - `0`（`ExitCode::SUCCESS`）：命令执行成功；其中 `run` 必须同时满足 `outcome.verified == true` 且 `RunTermination::Completed`。
-  - `1`（`ExitCode::FAILURE`）：任何错误退出，或 `run` 返回 `!outcome.verified` / 非 `Completed` 终止状态（同时向 `stderr` 打印 `run did not verify cleanly: ...`）。
+  - `0`（`ExitCode::SUCCESS`）：命令执行成功；其中 `run` 必须同时满足 `outcome.verified == true` 且 `RunTermination::Completed`；`chat` 在 `/exit`、`/quit`、`Ctrl+D`、空闲时 `1.5s` 内连按两次 `Ctrl+C` 或 `--ui plain` 遇到 `stdin` `EOF` 时执行沙箱清理后以 `0` 正常退出。
+  - `1`（`ExitCode::FAILURE`）：任何初始化或运行期错误退出（如非 TTY 下强制 `--ui tui`），或 `run` 返回 `!outcome.verified` / 非 `Completed` 终止状态（同时向 `stderr` 打印 `run did not verify cleanly: ...`）。
 
-### 1.2 8 个子命令输入与输出结构
+### 1.2 9 个子命令输入与输出结构
 
-| 子命令 | `--json` 行为 | 核心 JSON 输出字段 |
+| 子命令 | `--json` 行为 | 核心 JSON 输出字段 / 协议输出 |
 |---|---|---|
 | `run` | 传入 `--json` 时输出 `AgentRunOutcome` JSON；否则仅打印 `final_output` 文本 | `task_id`, `agent_id`, `executor_kind`, `final_output`, `steps`, `usage` (`input_tokens`, `output_tokens`, `cached_tokens`, `cache_creation_tokens`, `reasoning_tokens`), `head_event_id`, `verified`, `termination` (`{"kind":"completed"\|"max_stop_retries_exceeded"\|"budget_exceeded"\|"cancelled"\|"blocked", ...}`) |
+| `chat` | 不适用（无 `--json`；交互式双前端会话） | `--ui auto\|tui\|plain`（仅当 `stdin` 与 `stdout` 同为 `IsTerminal` 时解析为 `tui`，否则为 `plain`）；共享事件流持久化到 `<session_dir>/events.jsonl` 与 `<log>.head`，TUI 日志重定向至 `<session_dir>/session.log` |
 | `recommend` | `--json` 输出完整结构；否则输出一行 `scenario=... topology=... sandbox=... safety=...` | `diagnostics` (`verifiability`, `breadth_parallelism`, `write_coupling`, `side_effect_risk`), `scenario_profile`, `topology`, `sandbox_kind`, `safety_level`, `recommended_plugins`, `source`, `rationale` |
 | `replay` | `--json` 输出 JSON；不传 `--stats` 时纯文本输出 `Replayed <count> event(s).`，传入 `--stats` 时输出多行统计摘要（`Replay stats (head=...):`） | `log`, `head`, `count`, `events` (`EventEnvelope[]`)；仅当传入 `--stats` 时额外包含 `stats` 对象（不传 `--stats` 时保持向后兼容，不输出 `stats`） |
 | `tree` | `--json` 输出 JSON；否则输出 `head=<event_id\|<none>>` | `log`, `head`, `total_events` |
@@ -27,6 +29,31 @@
 | `bb` | **始终输出 Pretty JSON**（支持 `read`/`write`/`claim`/`release`/`list`） | `read`: `{"found", "entry", ("key")}`<br>`write`: `{"key", "layer", "kind", "author", "version"}`<br>`claim`: `{"claimed", "key", "owner", "lease_secs"}`<br>`release`: `{"released", "key", "owner"}`<br>`list`: `{"entries": [...]}` |
 | `bb-mcp` | 不适用（运行 MCP stdio 服务） | 经由 `stdin` / `stdout` 传输 NDJSON-RPC 2.0 帧 |
 | `eval` | `--json` 或 `--format json` 输出 JSON；`--out *.md` 默认输出 Markdown；版本化离线回归集见 `evals/core_regression_suite.json` 与 `docs/EVAL_BASELINE_REPORT.md` | `EvalSuiteReport`: `schema_version`, `suite_name`, `scaffolds_disabled`, `pass_at_1`, `pass_k`, `total_tokens`, `latency_ms`, `tasks`, 可选 `comparison`（仅传入 `--compare-deletion` 进行两轮对比时填充；单独 `--disable-scaffolds` 只跑单轮禁用脚手架评测，不输出 `comparison`） |
+
+### 1.3 `chat` 交互协议、Slash 命令与异步 `ChannelHitlApprover`
+
+- **CLI 参数契约（`ChatArgs`，`crates/cli/src/commands.rs`）**：
+  - 支持 `--profile <p>`（默认 `"software-dev"`）、`--model-profile <m>`、`--profile-overlay <f>`（可重复）、`--profiles-dir <d>`、`--workdir <d>`（默认 `"."`）、`--session-dir <d>`（默认 `<workdir>/.qioqio/sessions/<id>`）、`--resume <session_dir_or_log>`、`--ui auto|tui|plain`（默认 `auto`；非 TTY 下显式指定 `--ui tui` 直接报错退出）、`--prompt <initial_prompt>`、`--mock-script <j>`、`--disable-scaffolds`。
+  - **显式排除的 `RunArgs` 标志**：`chat` 不接受 `--json`、`--progress`/`--no-progress`，也不接受 `--model`、`--provider`、`--sandbox`、`--topology`、`--max-steps`、`--max-tokens`、`--max-wall-secs`、`--set`、`--unset`（需结构化覆盖时请通过 `--profile-overlay` 传入）。
+- **多轮延续与中途转向协议（`InteractiveSessionController` / `InteractiveHistoryPlugin`）**：
+  - 第 2 轮起以 `FollowUpTask` 延续同一会话，复用同一个持久化 `SandboxHandle`、`BlackboardStore` 与 `JsonlTreeEventLog`；Native 模式下由 `InteractiveHistoryPlugin::before_model` 将 `active_history` 拼接在 `Role::System` 消息之后，保持 `static_system_prefix` 与 `static_prefix_hash` 严格不变（外部 `acp`/`generic_cli` 执行器则通过 `format_external_history_prompt` 注入序列化对话历史）。
+  - 轮次运行期间提交的非 `/` 用户文本通过 `session.push_steering(SteeringMessage::new(raw, "user"))` 注入下一执行波次，并在日志中落盘 `EventPayload::SteeringInject { content, source: "user" }`（JSON `"type": "steering_inject"`，见 `3.2`）。单按 `Ctrl+C` 仅触发当前轮次 `CancellationToken`（`watch::Sender<bool>`）而不退出进程。
+- **共享 Slash 命令集（`SLASH_COMMANDS`，`crates/cli/src/interactive/slash.rs`）**：
+  - 共 11 条规范命令（含 `/?` 与 `/bb list` 别名）：
+    - `/help`（别名 `/?`）：输出交互命令说明；
+    - `/stats`：复用 `compute_replay_stats` 统计当前 `<log>.head` 活跃谱系的事件、工具耗时、Token 与缓存命中率；
+    - `/tree`：按树形输出 `events.jsonl` 全量事件（以 `*` 标注活跃谱系、以 `[HEAD]` 标注当前 head）；
+    - `/tree rollback <event_id>`：支持完整 `event_id` 或 `>= 6` 字符唯一前缀匹配，通过 `TreeRollbackHelper::rollback_and_rebuild_messages` 原子更新 `<log>.head`（见 `3.3`）、执行 `sanitize_unpaired_tool_calls` 并同步 `active_history` 与 UI 指标；
+    - `/bb`（别名 `/bb list`）：列出黑板条目（最多 `top_k = 64`，值预览截断 80 字符）与活跃意图锁；
+    - `/bb read <key>`：读取指定黑板键的完整 JSON 值及关联意图锁租约；
+    - `/compact`：触发 `HarnessEngine::compact_messages` 执行 L2 上下文压缩，保留 `safety.pinned_constraints` 与 `[PINNED]` 约束；
+    - `/clear`：仅清空 UI 视图记录，**不修改 `events.jsonl` 或 `<log>.head`**；
+    - `/mouse`：仅在 `--ui tui` 模式下切换 `crossterm` 鼠标捕获（`--ui plain` 返回提示）；
+    - `/exit` / `/quit`：取消活跃轮次（如有）、排空事件并执行沙箱/会话清理后以退出码 `0` 退出。
+  - 变更类命令（`/tree rollback`、`/compact`）在轮次运行中会被控制器拒绝，需先按 `Ctrl+C` 取消当前轮次。
+- **异步 `ChannelHitlApprover` 协议（`crates/cli/src/interactive/hitl.rs`）**：
+  - 通过 `tokio::sync::{mpsc, oneshot}` 传递 `HitlUiRequest::Approve { request: ApprovalRequest, reply }` 与 `HitlUiRequest::AskUser { request: AskUserRequest, reply }` 至当前活跃前端（TUI 弹出 `[Y]/[N]/[Esc]` 或 `ask_user` 模态浮层；Plain REPL 暂停进度输出后读取单行确认）。
+  - **严格 Fail-Closed**：当 UI 通道关闭（`SendError`）、前端丢弃 `oneshot` 应答（`RecvError`）、遇到 `EOF` 或 `Ctrl+C` 取消时，强制返回 `approved: false` / `answered: false`（显式忽略 `AskUserRequest::default_option`），**交互模式下绝不使用阻塞式 `StdinHitlApprover`**。
 
 ---
 

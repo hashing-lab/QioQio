@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "error",
+      "error": {
+        "kind": "permanent",
+        "message": "mock permanent provider failure"
+      }
+    }
+  ]
+}

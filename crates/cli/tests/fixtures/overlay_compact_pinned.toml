@@ -1,0 +1,18 @@
+[sandbox]
+kind = "local"
+
+[safety]
+pinned_constraints = [
+  "NEVER read .env or private key files.",
+  "Always preserve user-approved architecture constraints.",
+]
+
+[plugins.config.m05_context_hygiene]
+spill_threshold_bytes = 16384
+compaction_keep_recent = 2
+compaction_target_tokens = 1200
+pin_safety_rules = true
+
+[plugins.config.m07_deterministic_verifier]
+stop_verify_commands = []
+poc_replay_command = "$unset"

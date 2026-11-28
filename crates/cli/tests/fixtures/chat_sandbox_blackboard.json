@@ -1,0 +1,172 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Writing notes.txt and recording state on blackboard.",
+        "tool_calls": [
+          {
+            "call_id": "sb_t1_write",
+            "name": "write",
+            "arguments": {
+              "path": "notes.txt",
+              "content": "turn1-sandbox-note\n"
+            }
+          },
+          {
+            "call_id": "sb_t1_bb_write",
+            "name": "bb_write",
+            "arguments": {
+              "key": "chat/status",
+              "layer": "working",
+              "kind": "fact",
+              "value": "ready"
+            }
+          },
+          {
+            "call_id": "sb_t1_bb_claim",
+            "name": "bb_claim",
+            "arguments": {
+              "key": "intent/notes",
+              "lease_secs": 120,
+              "note": "editing notes"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 160,
+          "output_tokens": 64,
+          "cached_tokens": 0,
+          "cache_creation_tokens": 80,
+          "reasoning_tokens": 16
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Turn 1 wrote notes.txt and updated blackboard.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 220,
+          "output_tokens": 24,
+          "cached_tokens": 140,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Reading notes.txt and blackboard entry across FollowUpTask.",
+        "tool_calls": [
+          {
+            "call_id": "sb_t2_read",
+            "name": "read",
+            "arguments": {
+              "path": "notes.txt"
+            }
+          },
+          {
+            "call_id": "sb_t2_bb_read",
+            "name": "bb_read",
+            "arguments": {
+              "key": "chat/status"
+            }
+          },
+          {
+            "call_id": "sb_t2_bb_release",
+            "name": "bb_release",
+            "arguments": {
+              "key": "intent/notes"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 280,
+          "output_tokens": 52,
+          "cached_tokens": 200,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 12
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Turn 2 verified notes.txt and blackboard state.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 340,
+          "output_tokens": 22,
+          "cached_tokens": 260,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Writing followup.txt in Turn 3.",
+        "tool_calls": [
+          {
+            "call_id": "sb_t3_write",
+            "name": "write",
+            "arguments": {
+              "path": "followup.txt",
+              "content": "turn3-followup\n"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 380,
+          "output_tokens": 36,
+          "cached_tokens": 300,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 8
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Turn 3 completed followup.txt.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 410,
+          "output_tokens": 20,
+          "cached_tokens": 330,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

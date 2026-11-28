@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Executing destructive rm -rf guarded by M10 HITL.",
+        "tool_calls": [
+          {
+            "call_id": "hitl_rm_1",
+            "name": "bash_pty",
+            "arguments": {
+              "command": "rm -rf ./scratch_hitl_dir"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 150,
+          "output_tokens": 32,
+          "cached_tokens": 0,
+          "cache_creation_tokens": 60,
+          "reasoning_tokens": 8
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Destructive bash_pty turn finished.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 210,
+          "output_tokens": 22,
+          "cached_tokens": 120,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Deleting patch_del.txt via apply_patch guarded by M10 HITL.",
+        "tool_calls": [
+          {
+            "call_id": "hitl_patch_del_2",
+            "name": "apply_patch",
+            "arguments": {
+              "patch": "--- a/patch_del.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-delete me\n"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 250,
+          "output_tokens": 40,
+          "cached_tokens": 170,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 10
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Patch delete turn finished.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 290,
+          "output_tokens": 20,
+          "cached_tokens": 210,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Writing post_hitl.txt in follow-up turn.",
+        "tool_calls": [
+          {
+            "call_id": "hitl_followup_3",
+            "name": "write",
+            "arguments": {
+              "path": "post_hitl.txt",
+              "content": "persisted after hitl\n"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 330,
+          "output_tokens": 30,
+          "cached_tokens": 250,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 8
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Post-HITL follow-up completed.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 360,
+          "output_tokens": 18,
+          "cached_tokens": 280,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

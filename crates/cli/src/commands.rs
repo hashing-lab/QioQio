@@ -10,13 +10,18 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 )]
 pub struct Cli {
     #[command(subcommand)]
-    pub command: Commands,
+    pub command: Option<Commands>,
+
+    #[command(flatten)]
+    pub chat: ChatArgs,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Execute a task using a 4-layer profile and native/ACP/CLI executors
     Run(Box<RunArgs>),
+    /// Start an interactive multi-turn chat session (TUI or plain REPL)
+    Chat(Box<ChatArgs>),
     /// Recommend a 4-D task diagnostic profile, topology, and sandbox
     Recommend(RecommendArgs),
     /// Replay events (or lineage up to a head event) from an event log JSONL
@@ -139,6 +144,72 @@ impl RunArgs {
             std::io::IsTerminal::is_terminal(&std::io::stderr())
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ChatUiMode {
+    Auto,
+    Tui,
+    Plain,
+}
+
+#[derive(Debug, Args)]
+pub struct ChatArgs {
+    /// Scenario profile name or TOML path (e.g. software-dev, code-audit, pentest-ctf, general-collab-proposal)
+    #[arg(long, default_value = "software-dev")]
+    pub profile: String,
+
+    /// Optional model profile name or TOML path (e.g. claude, openai-codex, deepseek-gemini)
+    #[arg(long)]
+    pub model_profile: Option<String>,
+
+    /// Optional Layer-4 TOML overlay file(s)
+    #[arg(long = "profile-overlay")]
+    pub profile_overlays: Vec<PathBuf>,
+
+    /// Explicit profiles directory override
+    #[arg(long)]
+    pub profiles_dir: Option<PathBuf>,
+
+    /// Workspace directory
+    #[arg(long, default_value = ".")]
+    pub workdir: PathBuf,
+
+    /// Explicit session artifact directory (defaults to <workdir>/.qioqio/sessions/<id>)
+    #[arg(long)]
+    pub session_dir: Option<PathBuf>,
+
+    /// Resume an existing session directory or events.jsonl log along its active .head lineage
+    #[arg(long)]
+    pub resume: Option<PathBuf>,
+
+    /// Interactive UI mode (auto resolves to tui when stdin and stdout are TTYs, else plain)
+    #[arg(long, value_enum, default_value_t = ChatUiMode::Auto)]
+    pub ui: ChatUiMode,
+
+    /// Optional initial prompt executed immediately on session start
+    #[arg(long)]
+    pub prompt: Option<String>,
+
+    /// Optional offline MockLlmProvider script JSON path
+    #[arg(long)]
+    pub mock_script: Option<PathBuf>,
+
+    /// Disable all Durability::Scaffold plugins (e.g. m12_temporary_scaffolds)
+    #[arg(long)]
+    pub disable_scaffolds: bool,
+
+    /// Override default model ID
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Override default model provider
+    #[arg(long)]
+    pub provider: Option<String>,
+
+    /// Override sandbox kind (local | git_worktree | docker)
+    #[arg(long)]
+    pub sandbox: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

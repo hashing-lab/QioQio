@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Running rm -rf ./keep_or_remove under M10 HITL gate.",
+        "tool_calls": [
+          {
+            "call_id": "single_rm_1",
+            "name": "bash_pty",
+            "arguments": {
+              "command": "rm -rf ./keep_or_remove"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 140,
+          "output_tokens": 28,
+          "cached_tokens": 0,
+          "cache_creation_tokens": 50,
+          "reasoning_tokens": 8
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Single rm_rf turn completed.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 190,
+          "output_tokens": 18,
+          "cached_tokens": 110,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

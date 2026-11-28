@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "中文测试：第一轮回复。\n```rust\nfn 测试函数() -> &'static str {\n    \"你好世界 🚀\"\n}\n```\n多字节字符宽度与代码块渲染正常。",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 130,
+          "output_tokens": 44,
+          "cached_tokens": 0,
+          "cache_creation_tokens": 50,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "第二轮回复：继续处理 CJK 全角标点与长行自动折行验证。\n- 项目A：已完成\n- 项目B：已验证",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 190,
+          "output_tokens": 36,
+          "cached_tokens": 110,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

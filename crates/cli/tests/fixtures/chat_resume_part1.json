@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Creating session_a.txt and publishing arch/decision on blackboard.",
+        "tool_calls": [
+          {
+            "call_id": "res_a_write_1",
+            "name": "write",
+            "arguments": {
+              "path": "session_a.txt",
+              "content": "created in session A\n"
+            }
+          },
+          {
+            "call_id": "res_a_bb_1",
+            "name": "bb_write",
+            "arguments": {
+              "key": "arch/decision",
+              "layer": "core",
+              "kind": "fact",
+              "value": "use-jsonl"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 120,
+          "output_tokens": 42,
+          "cached_tokens": 0,
+          "cache_creation_tokens": 60,
+          "reasoning_tokens": 8
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Session A completed initial setup.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 160,
+          "output_tokens": 24,
+          "cached_tokens": 80,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Creating branch_a.txt in second turn of session A.",
+        "tool_calls": [
+          {
+            "call_id": "res_a_write_2",
+            "name": "write",
+            "arguments": {
+              "path": "branch_a.txt",
+              "content": "branch A\n"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 200,
+          "output_tokens": 30,
+          "cached_tokens": 120,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 6
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Session A turn 2 finished.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 230,
+          "output_tokens": 20,
+          "cached_tokens": 150,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

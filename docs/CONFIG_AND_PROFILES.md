@@ -1,6 +1,6 @@
 # 配置 Schema 与环境变量手册（CONFIG_AND_PROFILES）
 
-本文档严格对应 `crates/profiles/src/{schema,loader}.rs`、`crates/cli/src/{commands,wiring}.rs` 与 `profiles/**/*.toml` 的真实实现。
+本文档严格对应 `crates/profiles/src/{schema,loader}.rs`、`crates/cli/src/{commands,wiring}.rs`、`crates/cli/src/interactive/{mod,controller,history,hitl}.rs` 与 `profiles/**/*.toml` 的真实实现。
 
 ---
 
@@ -11,10 +11,12 @@
 1. **Layer 1 · Core Defaults**：内嵌常量 `CORE_DEFAULTS_TOML`（`crates/profiles/src/loader.rs`）。
 2. **Layer 2 · Model Profile**：`--model-profile <name|path>`（解析 `profiles/models/{claude,openai-codex,deepseek-gemini}.toml`）。
 3. **Layer 3 · Scenario Profile**：`--profile <name|path>`（默认为 `"software-dev"`，解析 `profiles/scenarios/{software-dev,code-audit,pentest-ctf,general-collab-proposal}.toml`）。
-4. **Layer 4 · CLI Overlay 与标志覆盖**：
-   - 先按参数顺序合并全部 `--profile-overlay <file.toml>`；
-   - 再应用结构化 CLI 参数（`--model`、`--provider`、`--sandbox`、`--topology`、`--max-steps`、`--max-tokens`、`--max-wall-secs`、`--disable-scaffolds`）；
-   - 最后按顺序执行 `--set key=value` 与 `--unset path`。
+4. **Layer 4 · 自动配置发现、CLI Overlay 与标志覆盖**：
+   - 未设置 `QIOQIO_NO_CONFIG=1` 时，按优先级从低到高自动发现并合并：
+     `~/.config/qioqio-harness/config.toml`（或 `$XDG_CONFIG_HOME/qioqio-harness/config.toml`）→ `~/.qioqio/config.toml` → `<workdir>/.qioqio/config.toml` → `QIOQIO_CONFIG`；
+   - 再按参数顺序合并全部 `--profile-overlay <file.toml>`；
+   - 在 `run` 子命令中应用结构化 CLI 参数（`--model`、`--provider`、`--sandbox`、`--topology`、`--max-steps`、`--max-tokens`、`--max-wall-secs`、`--disable-scaffolds`），最后按顺序执行 `--set key=value` 与 `--unset path`；
+   - 在 `chat`（及无子命令默认启动）中支持 `--model`、`--provider`、`--sandbox`、`--disable-scaffolds` 覆盖标志与环境变量自动推断（`QIOQIO_PROVIDER`、`QIOQIO_MODEL`、`QIOQIO_SANDBOX`、`*_MODEL` 与首可用 Provider API Key）。
 
 ### 深度合并与删除语法
 
@@ -197,8 +199,8 @@
 | | `enable_reasoning_sandwich` | `bool` | `true` | 启用 Reasoning Sandwich |
 | | `failover_cooldown_secs` | `u64` | `60` | 容灾基础冷却时间 |
 | `m10_safety_guard` | `fail_closed` | `bool` | `true` | 安全策略 Fail-Closed 总开关 |
-| | `require_hitl_for_high_risk` | `bool` | `true` | 高危 HITL 审批开关（设为 `false` 时跳过 `HitlApprover` 交互确认以支持无人值守 CI/CD，但仍保留 `denied_commands`、敏感文件、路径白名单、网络 Scope、`docker.sock`、env-dump 与预算等硬围栏） |
-| | `enable_ask_user` | `bool` | `true` | 控制 `SafetyGuardPlugin::tools()` 是否注册并暴露 `ask_user` 工具 |
+| | `require_hitl_for_high_risk` | `bool` | `true` | 高危 HITL 审批开关（设为 `false` 时跳过 `HitlApprover` 交互确认以支持无人值守 CI/CD，但仍保留 `denied_commands`、敏感文件、路径白名单、网络 Scope、`docker.sock`、env-dump 与预算等硬围栏；`chat` 模式下通过异步 `ChannelHitlApprover` 投递至 TUI/Plain 前端，绝不使用 `StdinHitlApprover`） |
+| | `enable_ask_user` | `bool` | `true` | 控制 `SafetyGuardPlugin::tools()` 是否注册并暴露 `ask_user` 工具（`chat` 模式下经 `ChannelHitlApprover` 异步弹窗/单行交互） |
 | | `redact_secrets_in_output` | `bool` | `true` | 提取 `.env` 密钥并对工具/模型/持久化事件脱敏 |
 | `m11_multi_agent_orchestrator` | `default_topology` | `Enum` | `"single"` | `single` \| `orchestrator_worker` \| `blackboard_swarm` \| `group_debate` |
 | | `adaptive_escalation` | `bool` | `true` | 自适应升级拓扑开关 |
@@ -239,11 +241,13 @@
 | `QIOQIO_SANDBOX_ID` | `m06_sandbox_isolation.rs` | 沙箱创建后写入 `AgentStartContext.env` 的沙箱句柄 ID | `before_agent` 阶段 |
 | `QIOQIO_SANDBOX_KIND` | `m06_sandbox_isolation.rs` | 沙箱创建后写入 `AgentStartContext.env` 的沙箱类型（`local`/`gitworktree`/`docker`） | `before_agent` 阶段 |
 | `QIOQIO_MOCK_ACP_MODE` | `tests/fixtures/mock_acp_agent.py` | 仅用于离线测试夹具切换 Mock ACP 行为模式 | 运行 `tests/fixtures/` 测试时 |
-| `ANTHROPIC_API_KEY` | `wiring.rs` / `claude.toml` / `genai` | `provider = "anthropic"` 鉴权密钥；也在 `claude_code` 模板透传 | 联网调用与外部 ACP 子进程启动 |
-| `OPENAI_API_KEY` | `wiring.rs` / `openai-codex.toml` / `genai` | `provider = "openai" \| "codex"` 鉴权密钥 | 联网调用与外部 ACP 子进程启动 |
-| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | `wiring.rs` / `deepseek-gemini.toml` / `genai` | `provider = "gemini" \| "google"` 鉴权密钥 | 联网调用与外部 ACP 子进程启动 |
-| `DEEPSEEK_API_KEY` | `wiring.rs` / `genai` | `provider = "deepseek"` 鉴权密钥 | 联网调用 |
-| `OPENROUTER_API_KEY` / `GROQ_API_KEY` | `wiring.rs` / `genai` | 对应 Provider 鉴权密钥 | 联网调用 |
+| `ANTHROPIC_API_KEY` | `wiring.rs` / `claude.toml` / `genai` | `provider = "anthropic"` 鉴权密钥（支持 `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL` 与 `ANTHROPIC_MODEL`） | 联网调用与外部 ACP 子进程启动 |
+| `OPENAI_API_KEY` | `wiring.rs` / `openai-codex.toml` / `genai` | `provider = "openai" \| "codex"` 鉴权密钥（支持 `OPENAI_BASE_URL` 与 `OPENAI_MODEL`） | 联网调用与外部 ACP 子进程启动 |
+| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | `wiring.rs` / `deepseek-gemini.toml` / `genai` | `provider = "gemini" \| "google"` 鉴权密钥（支持 `GEMINI_MODEL`） | 联网调用与外部 ACP 子进程启动 |
+| `DEEPSEEK_API_KEY` | `wiring.rs` / `genai` | `provider = "deepseek"` 鉴权密钥（支持 `DEEPSEEK_MODEL`） | 联网调用 |
+| `OPENROUTER_API_KEY` / `GROQ_API_KEY` | `wiring.rs` / `genai` | 对应 Provider 鉴权密钥（支持 `OPENROUTER_MODEL` / `GROQ_MODEL`） | 联网调用 |
+| `QIOQIO_PROVIDER` / `QIOQIO_MODEL` / `QIOQIO_SANDBOX` | `crates/cli/src/wiring.rs` | 在未传对应 CLI 标志且非离线/Mock 时覆盖默认 Provider、模型与沙箱类型 | `run` / `chat` / `agents` 装配时 |
+| `QIOQIO_CONFIG` / `QIOQIO_NO_CONFIG` | `crates/cli/src/wiring.rs` | 追加显式自动配置文件路径，或设为 `1`/`true`/`yes` 禁用自动发现 `~/.qioqio/config.toml` 等 | `run` / `chat` / `agents` 装配时 |
 | `RUST_LOG` | `crates/cli/src/main.rs` | 当 `QIOQIO_LOG` 未设置时的日志级别兜底 | CLI 启动 `init_tracing()` |
 
 ---
@@ -299,7 +303,30 @@ max_wall_secs = 300
 
 ## 五、CLI 运行期 `stderr` 进度控制（`--progress` / `--no-progress`）
 
-`run` 与 `eval` 子命令均支持可选标志：
+`run` 与 `eval` 子命令均支持可选标志（`chat` 不提供这两个标志，而是通过 TUI/Plain 前端展示进度，并在 `--ui tui` 下借助 `SharedLogSink` 将 `QIOQIO_LOG`/`RUST_LOG` 重定向到 `<session_dir>/session.log` 与 `512` 行环形缓冲区）：
 - 默认行为：仅当 `stderr` 为交互式终端（`std::io::IsTerminal`）时自动输出单行进度摘要；管道、重定向或非 TTY 场景（包括 `--json` 脚本调用）默认关闭；
 - `--progress`：强制向 `stderr` 输出阶段、步进与 Token 进度摘要（不影响 `--json` `stdout` 纯净度）；
 - `--no-progress`：强制关闭全部进度输出（与 `--progress` 互斥）。
+
+---
+
+## 六、`chat` 交互模式的配置装配与生命周期
+
+- **0. 零参数默认启动与目录自适应**（`crates/cli/src/main.rs`、`crates/cli/src/interactive/mod.rs`）：
+  - 直接执行 `qioqio-harness`（无子命令）默认进入 `chat` 会话；
+  - 当处于默认 `software-dev` 且未显式覆盖沙箱或配置叠加文件时，若工作目录不在 Git 仓库内则自动退化为 `local` 沙箱，若不存在 `Cargo.toml` 则清空默认 `cargo` `stop_verify_commands`，且 `run_stop_without_writes = false`（仅在实际写文件后运行 Stop 验证）。
+- **1. `--ui auto|tui|plain` TTY 检测规则**（`crates/cli/src/interactive/mod.rs`）：
+  - `--ui auto`（默认）：仅当 `stdin.is_terminal()` **与** `stdout.is_terminal()` 同时为 `true` 时解析为 `ratatui` TUI；只要任一端为管道/非 TTY（如脚本驱动或重定向输出），自动回退为 `rustyline` Plain REPL（`Behavior::Stdio`）；
+  - 显式传入 `--ui tui` 时若 `stdin` 或 `stdout` 非 TTY，直接 Fail-Closed 报错退出（提示改用 `--ui plain` 或 `--ui auto`）。
+- **2. `--resume <session_dir_or_log>` 会话恢复装配**：
+  - 接收已有 `<session_dir>`（自动读取 `<dir>/events.jsonl`）或具体的 `events.jsonl` 文件路径；未显式传 `--session-dir` 时沿用日志文件所在目录；
+  - 启动时校验全量事件的 `parent_id` 引用完整性，沿 `<log>.head` 活跃谱系重放步数与 Token 累计，重建 `active_history`（自动补全未闭合工具调用为 `"[cancelled before tool completion]"`）并恢复 `UserInput`/`SteeringInject` 中的 `[PINNED]` 约束；
+  - 黑板存储优先读取 `QIOQIO_BLACKBOARD_PATH`，否则基于 `<session_dir>` 与 `m04_state_blackboard.backend`（`jsonl_git` / `sqlite_wal` / `in_memory`）自动挂载。
+- **3. `M05` 上下文卫生与 `/compact`、`InteractiveHistoryPlugin`**：
+  - 手动 `/compact` 与轮次内自动压缩均遵循 `[plugins.config.m05_context_hygiene]`（`compaction_keep_recent`、`compaction_target_tokens`、`pin_safety_rules`），强制保留 `[safety].pinned_constraints` 与会话内 `[PINNED]` 规则；
+  - `InteractiveHistoryPlugin::before_model` 仅将已提交历史拼接到 `Role::System` 前缀之后，绝不修改 `model.static_system_prefix`，保证跨轮及 `--resume` 后的 KV-Cache 前缀命中。
+- **4. `M06` 持久沙箱生命周期（`PersistentSandboxPlugin`）**：
+  - 在多轮 `chat` 中对内置 `SandboxIsolationPlugin` 强制以 `auto_merge_on_success = false`、`teardown_on_exit = false`、`teardown_on_drop = false` 包装；首轮 `before_agent` 创建 `SandboxHandle` 后，跨多轮对话及 `/tree rollback` 持续复用同一沙箱（含 `QIOQIO_SANDBOX_ID`、`QIOQIO_SANDBOX_KIND` 与 `work_dir`）；
+  - 仅在会话退出执行 `controller.shutdown()` -> `teardown_session(true)` 时，对 `git_worktree`（当配置 `sandbox.worktree_auto_merge = true` 且最近验证通过）执行冲突检测与串行 `enqueue_rebase_merge` 后再销毁沙箱。
+- **5. `M10` 异步 `ChannelHitlApprover`（严禁 `StdinHitlApprover`）**：
+  - `chat` 始终通过 `wiring::assemble_plugins_and_tools` 注入 `Arc::new(ChannelHitlApprover)`（覆盖高危审批 `require_hitl_for_high_risk` 与 `ask_user` 工具），前端断开、`oneshot` 丢弃、`EOF` 或 `Ctrl+C` 时严格 Fail-Closed 拒绝执行。

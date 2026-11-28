@@ -17,7 +17,7 @@ fn t1_f01_top_level_help_lists_all_subcommands() {
     let dir = TestDir::new("f01_help");
     let out = HarnessCmd::new(&dir).arg("--help").run();
     assert!(out.success, "--help failed: {}", out.stderr);
-    for sub in ["run", "recommend", "replay", "tree", "agents", "bb", "bb-mcp", "eval"] {
+    for sub in ["run", "chat", "recommend", "replay", "tree", "agents", "bb", "bb-mcp", "eval"] {
         assert!(
             out.stdout.contains(sub),
             "top-level --help missing subcommand '{sub}':\n{}",

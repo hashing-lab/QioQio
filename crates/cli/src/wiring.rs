@@ -92,7 +92,7 @@ use crate::policy::{
     policy_path_within_writable, resolve_git_target_branch,
 };
 
-const DEFAULT_STATIC_PREFIX: &str = "You are qioqio-harness, an autonomous software engineering, security audit, and multi-agent reasoning harness.";
+pub(crate) const DEFAULT_STATIC_PREFIX: &str = "You are qioqio-harness, an autonomous software engineering, security audit, and multi-agent reasoning harness.";
 
 pub fn resolve_profiles_dir(explicit: Option<&Path>) -> PathBuf {
     if let Some(dir) = explicit {
@@ -203,7 +203,7 @@ pub fn load_effective_profile(
     Ok(config)
 }
 
-fn parse_sandbox_kind_str(raw: &str) -> Result<SandboxKind> {
+pub(crate) fn parse_sandbox_kind_str(raw: &str) -> Result<SandboxKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "local" => Ok(SandboxKind::Local),
         "git_worktree" | "worktree" => Ok(SandboxKind::GitWorktree),
@@ -253,7 +253,7 @@ fn build_cli_overrides(args: &RunArgs) -> Result<CliOverrides> {
     Ok(ov)
 }
 
-fn is_offline_env() -> bool {
+pub(crate) fn is_offline_env() -> bool {
     std::env::var("QIOQIO_OFFLINE")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -281,6 +281,230 @@ fn has_provider_api_key_with(provider: &str, get_env: impl Fn(&str) -> Option<St
     })
 }
 
+fn normalize_v1_base_url(raw_base_url: &str) -> String {
+    let stripped = raw_base_url.trim().trim_end_matches('/');
+    if stripped.ends_with("/v1") {
+        format!("{stripped}/")
+    } else {
+        format!("{stripped}/v1/")
+    }
+}
+
+fn non_empty_env(get_env: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    get_env(key)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+pub(crate) fn discover_auto_config_overlays_with(
+    workdir: &Path,
+    home: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+    explicit_config_env: Option<&str>,
+    disable_config: bool,
+) -> Vec<PathBuf> {
+    if disable_config {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    let xdg_base = xdg_config_home
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|h| h.join(".config")));
+    if let Some(base) = xdg_base {
+        let p = base.join("qioqio-harness").join("config.toml");
+        if p.is_file() {
+            candidates.push(p);
+        }
+    }
+    if let Some(h) = home {
+        let p = h.join(".qioqio").join("config.toml");
+        if p.is_file() {
+            candidates.push(p);
+        }
+    }
+    let ws_cfg = workdir.join(".qioqio").join("config.toml");
+    if ws_cfg.is_file() {
+        candidates.push(ws_cfg);
+    }
+    if let Some(explicit) = explicit_config_env.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(PathBuf::from(explicit));
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for p in candidates {
+        let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+pub(crate) fn discover_auto_config_overlays(workdir: &Path) -> Vec<PathBuf> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    let disable_config = std::env::var("QIOQIO_NO_CONFIG")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let explicit_cfg = std::env::var("QIOQIO_CONFIG").ok();
+    discover_auto_config_overlays_with(
+        workdir,
+        home.as_deref(),
+        xdg.as_deref(),
+        explicit_cfg.as_deref(),
+        disable_config,
+    )
+}
+
+fn override_default_and_native_roles(profile: &mut ProfileConfig, new_model: &str) {
+    let old_default = profile.model.default_model.clone();
+    profile.model.default_model = new_model.to_owned();
+    for binding in profile.roles.values_mut() {
+        if binding.executor == ExecutorKindTag::Native
+            && (binding.model.is_none() || binding.model.as_deref() == Some(old_default.as_str()))
+        {
+            binding.model = Some(new_model.to_owned());
+        }
+    }
+    profile.model.fallback_models.clear();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_env_profile_defaults_with(
+    profile: &mut ProfileConfig,
+    explicit_model_profile: bool,
+    has_overlays: bool,
+    explicit_provider: bool,
+    explicit_model: bool,
+    explicit_sandbox: bool,
+    is_mock_or_offline: bool,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    if is_mock_or_offline {
+        return Ok(());
+    }
+
+    if !explicit_sandbox && let Some(sb) = non_empty_env(&get_env, "QIOQIO_SANDBOX") {
+        profile.sandbox.kind = parse_sandbox_kind_str(&sb)?;
+    }
+
+    let mut auto_detected_model: Option<String> = None;
+    if !explicit_provider && let Some(prov) = non_empty_env(&get_env, "QIOQIO_PROVIDER") {
+        profile.model.provider = prov;
+    } else if !explicit_model_profile
+        && !has_overlays
+        && !explicit_provider
+        && !has_provider_api_key_with(&profile.model.provider, &get_env)
+    {
+        if non_empty_env(&get_env, "OPENAI_API_KEY").is_some() {
+            profile.model.provider = "openai".to_owned();
+            auto_detected_model = Some(
+                non_empty_env(&get_env, "OPENAI_MODEL")
+                    .unwrap_or_else(|| "gpt-5-codex".to_owned()),
+            );
+        } else if non_empty_env(&get_env, "DEEPSEEK_API_KEY").is_some() {
+            profile.model.provider = "deepseek".to_owned();
+            auto_detected_model = Some(
+                non_empty_env(&get_env, "DEEPSEEK_MODEL")
+                    .unwrap_or_else(|| "deepseek-chat".to_owned()),
+            );
+        } else if non_empty_env(&get_env, "GEMINI_API_KEY").is_some()
+            || non_empty_env(&get_env, "GOOGLE_API_KEY").is_some()
+        {
+            profile.model.provider = "gemini".to_owned();
+            auto_detected_model = Some(
+                non_empty_env(&get_env, "GEMINI_MODEL")
+                    .unwrap_or_else(|| "gemini-2.5-pro".to_owned()),
+            );
+        } else if non_empty_env(&get_env, "OPENROUTER_API_KEY").is_some()
+            || non_empty_env(&get_env, "OPEN_ROUTER_API_KEY").is_some()
+        {
+            profile.model.provider = "openrouter".to_owned();
+            auto_detected_model = Some(
+                non_empty_env(&get_env, "OPENROUTER_MODEL")
+                    .unwrap_or_else(|| "anthropic/claude-sonnet-4.5".to_owned()),
+            );
+        } else if non_empty_env(&get_env, "GROQ_API_KEY").is_some() {
+            profile.model.provider = "groq".to_owned();
+            auto_detected_model = Some(
+                non_empty_env(&get_env, "GROQ_MODEL")
+                    .unwrap_or_else(|| "llama-3.3-70b-versatile".to_owned()),
+            );
+        }
+    }
+
+    if let Some(detected_model) = auto_detected_model
+        && !explicit_model
+    {
+        override_default_and_native_roles(profile, &detected_model);
+    }
+
+    if !explicit_model {
+        if let Some(qioqio_model) = non_empty_env(&get_env, "QIOQIO_MODEL") {
+            override_default_and_native_roles(profile, &qioqio_model);
+        } else if !has_overlays {
+            let prov_lower = profile.model.provider.trim().to_ascii_lowercase();
+            let provider_model_var = match prov_lower.as_str() {
+                "anthropic" => Some("ANTHROPIC_MODEL"),
+                "openai" | "codex" => Some("OPENAI_MODEL"),
+                "deepseek" => Some("DEEPSEEK_MODEL"),
+                "gemini" | "google" => Some("GEMINI_MODEL"),
+                "openrouter" | "open_router" => Some("OPENROUTER_MODEL"),
+                "groq" => Some("GROQ_MODEL"),
+                _ => None,
+            };
+            if let Some(var) = provider_model_var
+                && let Some(m) = non_empty_env(&get_env, var)
+            {
+                override_default_and_native_roles(profile, &m);
+            }
+            let has_custom_base = (prov_lower == "anthropic"
+                && non_empty_env(&get_env, "ANTHROPIC_BASE_URL").is_some())
+                || (matches!(prov_lower.as_str(), "openai" | "codex")
+                    && non_empty_env(&get_env, "OPENAI_BASE_URL").is_some());
+            if has_custom_base {
+                profile.model.fallback_models.clear();
+            }
+        }
+    }
+
+    profile.validate()?;
+    Ok(())
+}
+
+pub(crate) fn apply_env_profile_defaults(
+    profile: &mut ProfileConfig,
+    explicit_model_profile: bool,
+    has_overlays: bool,
+    explicit_provider: bool,
+    explicit_model: bool,
+    explicit_sandbox: bool,
+    is_mock_or_offline: bool,
+) -> Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    apply_env_profile_defaults_with(
+        profile,
+        explicit_model_profile,
+        has_overlays,
+        explicit_provider,
+        explicit_model,
+        explicit_sandbox,
+        is_mock_or_offline,
+        |k| std::env::var(k).ok(),
+    )
+}
+
 fn expand_env_template(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(inner) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
@@ -292,7 +516,7 @@ fn expand_env_template(raw: &str) -> String {
     raw.to_owned()
 }
 
-fn resolve_blackboard_path(
+pub(crate) fn resolve_blackboard_path(
     env_override: Option<PathBuf>,
     session_dir: &Path,
     backend: BlackboardBackend,
@@ -310,7 +534,7 @@ fn resolve_blackboard_path(
     }
 }
 
-fn open_blackboard_store(
+pub(crate) fn open_blackboard_store(
     backend: BlackboardBackend,
     path: &Path,
 ) -> Result<Arc<dyn BlackboardStore>> {
@@ -383,7 +607,7 @@ fn build_genai_provider_config_with(
     }
     if !has_provider_api_key_with(&profile.model.provider, &get_env) {
         bail!(
-            "fail-closed: no API key environment variable found for provider '{}' (set API key or pass --mock-script <path>)",
+            "fail-closed: no API key environment variable found for provider '{}' (set ANTHROPIC_API_KEY / OPENAI_API_KEY / DEEPSEEK_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY, create ~/.qioqio/config.toml, or pass --mock-script <path>)",
             profile.model.provider
         );
     }
@@ -422,12 +646,7 @@ fn build_genai_provider_config_with(
     } else if provider_lower == "anthropic"
         && let Some(raw_base_url) = get_env("ANTHROPIC_BASE_URL").filter(|v| !v.trim().is_empty())
     {
-        let stripped = raw_base_url.trim().trim_end_matches('/');
-        let normalized_base_url = if stripped.ends_with("/v1") {
-            format!("{stripped}/")
-        } else {
-            format!("{stripped}/v1/")
-        };
+        let normalized_base_url = normalize_v1_base_url(&raw_base_url);
         let api_key = get_env("ANTHROPIC_API_KEY")
             .filter(|v| !v.trim().is_empty())
             .or_else(|| get_env("ANTHROPIC_AUTH_TOKEN").filter(|v| !v.trim().is_empty()))
@@ -441,6 +660,24 @@ fn build_genai_provider_config_with(
             EndpointOverride::new()
                 .with_base_url(normalized_base_url)
                 .with_adapter_kind("anthropic")
+                .with_api_key(api_key),
+        );
+    } else if matches!(provider_lower.as_str(), "openai" | "codex")
+        && let Some(raw_base_url) = get_env("OPENAI_BASE_URL").filter(|v| !v.trim().is_empty())
+    {
+        let normalized_base_url = normalize_v1_base_url(&raw_base_url);
+        let api_key = get_env("OPENAI_API_KEY")
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow!(
+                    "fail-closed: no API key environment variable found for provider '{}' (set OPENAI_API_KEY)",
+                    profile.model.provider
+                )
+            })?;
+        cfg = cfg.with_endpoint(
+            EndpointOverride::new()
+                .with_base_url(normalized_base_url)
+                .with_adapter_kind("openai")
                 .with_api_key(api_key),
         );
     }
@@ -476,7 +713,7 @@ fn build_live_llm_provider(profile: &ProfileConfig) -> Result<Arc<dyn LlmProvide
     Ok(Arc::new(pool))
 }
 
-fn build_llm_for_role(
+pub(crate) fn build_llm_for_role(
     profile: &ProfileConfig,
     role: &str,
     mock_script: Option<&Arc<ScriptedMockLlm>>,
@@ -504,7 +741,7 @@ fn build_llm_for_role(
     build_live_llm_provider(profile)
 }
 
-type SandboxComponents = (Option<Arc<dyn SandboxProvider>>, Option<Arc<dyn WorktreeMergeQueue>>);
+pub(crate) type SandboxComponents = (Option<Arc<dyn SandboxProvider>>, Option<Arc<dyn WorktreeMergeQueue>>);
 
 fn build_local_sandbox_config(profile: &ProfileConfig) -> LocalSandboxConfig {
     let allowed_cidrs = profile
@@ -528,7 +765,7 @@ fn build_local_sandbox_config(profile: &ProfileConfig) -> LocalSandboxConfig {
     }
 }
 
-fn build_sandbox_provider(profile: &ProfileConfig) -> SandboxComponents {
+pub(crate) fn build_sandbox_provider(profile: &ProfileConfig) -> SandboxComponents {
     match profile.sandbox.kind {
         SandboxKind::Local => (
             Some(Arc::new(
@@ -713,8 +950,54 @@ fn wrap_tool_deferred(registry: &mut ToolRegistry, name: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn build_m06_sandbox_config(
+    profile: &ProfileConfig,
+    workspace_root: &Path,
+    teardown_on_exit: bool,
+) -> SandboxIsolationConfig {
+    let m06 = &profile.plugins.config.m06_sandbox_isolation;
+    let target_branch =
+        resolve_git_target_branch(workspace_root, &m06.worktree_base_branch);
+    let writable_paths = profile
+        .sandbox
+        .writable_paths
+        .iter()
+        .map(|p| {
+            if p == "." {
+                workspace_root.to_path_buf()
+            } else {
+                PathBuf::from(p)
+            }
+        })
+        .collect();
+    let denied_paths = profile
+        .sandbox
+        .denied_paths
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+
+    SandboxIsolationConfig {
+        kind: profile.sandbox.kind,
+        require_sandbox: true,
+        strict_kind_match: true,
+        writable_paths,
+        denied_paths,
+        network_allowed: profile.sandbox.network_allowed,
+        docker_image: profile.sandbox.docker_image.clone(),
+        env_allowlist: profile.sandbox.env_allowlist.clone(),
+        read_only_rootfs: profile.sandbox.read_only_rootfs,
+        cpu_limit: profile.sandbox.cpu_limit,
+        memory_limit_mb: profile.sandbox.memory_limit_mb,
+        target_branch,
+        auto_merge_on_success: profile.sandbox.worktree_auto_merge,
+        teardown_on_exit,
+        teardown_on_drop: true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn assemble_plugins_and_tools(
+pub(crate) fn assemble_plugins_and_tools(
     profile: &ProfileConfig,
     workspace_root: &Path,
     session: Arc<dyn SessionState>,
@@ -725,6 +1008,10 @@ fn assemble_plugins_and_tools(
     mock_script: Option<&Arc<ScriptedMockLlm>>,
     reviewer_llm: Option<Arc<dyn LlmProvider>>,
     secret_literals: Vec<String>,
+    hitl: Arc<dyn HitlApprover>,
+    teardown_on_exit: bool,
+    run_stop_without_writes: bool,
+    mut sandbox_plugin_override: Option<Arc<dyn HarnessPlugin>>,
 ) -> Result<(Arc<PluginManager>, Arc<RwLock<ToolRegistry>>)> {
     let enabled_ids = profile.plugins.effective_enabled();
     let effective_max_stop_retries = if enabled_ids
@@ -840,53 +1127,20 @@ fn assemble_plugins_and_tools(
                 pm.mount(Arc::new(ContextHygienePlugin::new(cfg)), &mut reg)?;
             }
             "m06_sandbox_isolation" => {
-                let m06 = &profile.plugins.config.m06_sandbox_isolation;
-                let target_branch =
-                    resolve_git_target_branch(workspace_root, &m06.worktree_base_branch);
-                let writable_paths = profile
-                    .sandbox
-                    .writable_paths
-                    .iter()
-                    .map(|p| {
-                        if p == "." {
-                            workspace_root.to_path_buf()
-                        } else {
-                            PathBuf::from(p)
-                        }
-                    })
-                    .collect();
-                let denied_paths = profile
-                    .sandbox
-                    .denied_paths
-                    .iter()
-                    .map(PathBuf::from)
-                    .collect();
-
-                let cfg = SandboxIsolationConfig {
-                    kind: profile.sandbox.kind,
-                    require_sandbox: true,
-                    strict_kind_match: true,
-                    writable_paths,
-                    denied_paths,
-                    network_allowed: profile.sandbox.network_allowed,
-                    docker_image: profile.sandbox.docker_image.clone(),
-                    env_allowlist: profile.sandbox.env_allowlist.clone(),
-                    read_only_rootfs: profile.sandbox.read_only_rootfs,
-                    cpu_limit: profile.sandbox.cpu_limit,
-                    memory_limit_mb: profile.sandbox.memory_limit_mb,
-                    target_branch,
-                    auto_merge_on_success: profile.sandbox.worktree_auto_merge,
-                    teardown_on_exit: true,
-                    teardown_on_drop: true,
-                };
-                pm.mount(
-                    Arc::new(SandboxIsolationPlugin::new(
-                        cfg,
-                        sandbox_provider.clone(),
-                        merge_queue.clone(),
-                    )),
-                    &mut reg,
-                )?;
+                if let Some(plugin) = sandbox_plugin_override.take() {
+                    pm.mount(plugin, &mut reg)?;
+                } else {
+                    let cfg =
+                        build_m06_sandbox_config(profile, workspace_root, teardown_on_exit);
+                    pm.mount(
+                        Arc::new(SandboxIsolationPlugin::new(
+                            cfg,
+                            sandbox_provider.clone(),
+                            merge_queue.clone(),
+                        )),
+                        &mut reg,
+                    )?;
+                }
             }
             "m07_deterministic_verifier" => {
                 let m07 = &profile.plugins.config.m07_deterministic_verifier;
@@ -911,7 +1165,7 @@ fn assemble_plugins_and_tools(
                     stop_checklist,
                     post_tool_fail_hard: true,
                     require_all_stop_checks_pass: true,
-                    run_stop_without_writes: true,
+                    run_stop_without_writes,
                     ..DeterministicVerifierConfig::default()
                 };
                 pm.mount(Arc::new(DeterministicVerifierPlugin::new(cfg)), &mut reg)?;
@@ -1056,7 +1310,7 @@ fn assemble_plugins_and_tools(
                     denied_command_patterns,
                     pin_safety_constraints: true,
                 };
-                let approver = Arc::new(StdinHitlApprover);
+                let approver = Arc::clone(&hitl);
                 pm.mount(Arc::new(SafetyGuardPlugin::try_new(cfg, Some(approver))?), &mut reg)?;
             }
             "m11_multi_agent_orchestrator" => {
@@ -3226,7 +3480,7 @@ impl AgentExecutor for ScopingAcpExecutor {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_acp_executor(
+pub(crate) fn build_acp_executor(
     role_name: &str,
     binding: &RoleBinding,
     profile: &ProfileConfig,
@@ -3278,7 +3532,7 @@ fn build_acp_executor(
     Ok(Arc::new(scoping))
 }
 
-fn build_generic_cli_executor(
+pub(crate) fn build_generic_cli_executor(
     role_name: &str,
     binding: &RoleBinding,
     exe_path: Option<&Path>,
@@ -3362,12 +3616,24 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
     let progress_enabled = args.effective_progress();
     let profiles_dir = resolve_profiles_dir(args.profiles_dir.as_deref());
     let overrides = build_cli_overrides(&args)?;
-    let profile = load_effective_profile(
+    let mut effective_overlays = discover_auto_config_overlays(&args.workdir);
+    effective_overlays.extend(args.profile_overlays.iter().cloned());
+    let has_overlays = !effective_overlays.is_empty();
+    let mut profile = load_effective_profile(
         &profiles_dir,
         args.model_profile.as_deref(),
         Some(&args.profile),
-        &args.profile_overlays,
+        &effective_overlays,
         Some(&overrides),
+    )?;
+    apply_env_profile_defaults(
+        &mut profile,
+        args.model_profile.is_some(),
+        has_overlays,
+        args.provider.is_some(),
+        args.model.is_some(),
+        args.sandbox.is_some(),
+        args.mock_script.is_some() || is_offline_env(),
     )?;
 
     let workspace_root = std::fs::canonicalize(&args.workdir).unwrap_or_else(|_| args.workdir.clone());
@@ -3457,6 +3723,8 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
         None
     };
 
+    let hitl: Arc<dyn HitlApprover> = Arc::new(StdinHitlApprover);
+
     let (plugins, tool_registry) = assemble_plugins_and_tools(
         &profile,
         &workspace_root,
@@ -3468,6 +3736,10 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
         mock_script.as_ref(),
         reviewer_llm,
         workspace_secrets,
+        Arc::clone(&hitl),
+        true,
+        true,
+        None,
     )?;
 
     let engine_config = EngineConfig {
@@ -3499,7 +3771,6 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
         .collect();
     active_roles.insert(default_role.clone());
 
-    let hitl: Arc<dyn HitlApprover> = Arc::new(StdinHitlApprover);
     let mut role_executors: BTreeMap<String, Arc<dyn AgentExecutor>> = BTreeMap::new();
     for role_name in active_roles {
         let binding = profile
@@ -3760,7 +4031,7 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
     Ok(outcome)
 }
 
-fn effective_model_for_role(profile: &ProfileConfig, role: &str) -> Option<String> {
+pub(crate) fn effective_model_for_role(profile: &ProfileConfig, role: &str) -> Option<String> {
     profile
         .roles
         .get(role)
@@ -3769,7 +4040,7 @@ fn effective_model_for_role(profile: &ProfileConfig, role: &str) -> Option<Strin
         .or_else(|| Some(profile.model.default_model.clone()))
 }
 
-fn is_external_executor(exec: &dyn AgentExecutor) -> bool {
+pub(crate) fn is_external_executor(exec: &dyn AgentExecutor) -> bool {
     matches!(
         exec.kind(),
         ExecutorKind::Acp { .. } | ExecutorKind::GenericCli { .. }
@@ -4125,7 +4396,7 @@ async fn finalize_external_sandbox(
     Ok(())
 }
 
-async fn execute_external_with_guards(
+pub(crate) async fn execute_external_with_guards(
     profile: &ProfileConfig,
     exec: &dyn AgentExecutor,
     task: AgentTask,
@@ -4186,7 +4457,7 @@ async fn execute_external_with_guards(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_hybrid_orchestration(
+pub(crate) async fn run_hybrid_orchestration(
     profile: &ProfileConfig,
     prompt: &str,
     role_executors: &BTreeMap<String, Arc<dyn AgentExecutor>>,
@@ -4694,7 +4965,7 @@ fn external_reviewer_passed(outcome: &AgentRunOutcome) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_coordinated_group_debate(
+pub(crate) async fn run_coordinated_group_debate(
     profile: &ProfileConfig,
     prompt: &str,
     _role_executors: &BTreeMap<String, Arc<dyn AgentExecutor>>,
@@ -4918,7 +5189,7 @@ fn event_payload_type_name(payload: &EventPayload) -> &'static str {
     }
 }
 
-fn compute_replay_stats(events: &[EventEnvelope]) -> Value {
+pub(crate) fn compute_replay_stats(events: &[EventEnvelope]) -> Value {
     let mut event_type_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut tool_calls: usize = 0;
     let mut tool_results: usize = 0;
@@ -5125,12 +5396,24 @@ pub async fn exec_agents(args: AgentsArgs) -> Result<Value> {
         disable_scaffolds: args.disable_scaffolds.then_some(true),
         ..CliOverrides::default()
     };
-    let profile = load_effective_profile(
+    let mut effective_overlays = discover_auto_config_overlays(Path::new("."));
+    effective_overlays.extend(args.profile_overlays.iter().cloned());
+    let has_overlays = !effective_overlays.is_empty();
+    let mut profile = load_effective_profile(
         &profiles_dir,
         args.model_profile.as_deref(),
         Some(&args.profile),
-        &args.profile_overlays,
+        &effective_overlays,
         Some(&overrides),
+    )?;
+    apply_env_profile_defaults(
+        &mut profile,
+        args.model_profile.is_some(),
+        has_overlays,
+        false,
+        false,
+        false,
+        is_offline_env(),
     )?;
 
     let mut executors = Vec::new();
@@ -5183,6 +5466,10 @@ pub async fn exec_agents(args: AgentsArgs) -> Result<Value> {
         None,
         None,
         Vec::new(),
+        Arc::new(qioqio_plugins::m10_safety_guard::FailClosedHitlApprover),
+        true,
+        true,
+        None,
     )?;
 
     let plugins: Vec<Value> = pm
@@ -7378,5 +7665,172 @@ mod tests {
             default_val["events"].as_array().map(Vec::len),
             Some(4)
         );
+    }
+
+    #[test]
+    fn build_genai_provider_config_wires_openai_base_url() {
+        let mut profile = ProfileConfig::default();
+        profile.model.provider = "openai".to_owned();
+        profile.model.default_model = "gpt-5-codex".to_owned();
+        profile.model.cache_mode = qioqio_core::CacheMode::Off;
+
+        let cfg = build_genai_provider_config_with(&profile, false, |k| match k {
+            "OPENAI_API_KEY" => Some("sk-oa-dummy-1".to_owned()),
+            "OPENAI_BASE_URL" => Some("https://proxy.example.com/custom".to_owned()),
+            _ => None,
+        })
+        .expect("openai config with base url should build");
+        let ep = cfg
+            .default_endpoint
+            .as_ref()
+            .expect("openai with OPENAI_BASE_URL must attach EndpointOverride");
+        assert_eq!(
+            ep.base_url.as_deref(),
+            Some("https://proxy.example.com/custom/v1/")
+        );
+        assert_eq!(ep.adapter_kind.as_deref(), Some("openai"));
+        assert_eq!(ep.api_key.as_deref(), Some("sk-oa-dummy-1"));
+
+        let cfg_v1 = build_genai_provider_config_with(&profile, false, |k| match k {
+            "OPENAI_API_KEY" => Some("sk-oa-dummy-2".to_owned()),
+            "OPENAI_BASE_URL" => Some("https://proxy.example.com/v1".to_owned()),
+            _ => None,
+        })
+        .expect("openai config with /v1 base url");
+        assert_eq!(
+            cfg_v1
+                .default_endpoint
+                .as_ref()
+                .and_then(|e| e.base_url.as_deref()),
+            Some("https://proxy.example.com/v1/")
+        );
+    }
+
+    #[test]
+    fn discover_auto_config_overlays_orders_dedups_and_respects_disable() {
+        let dir = TestTempDir::new("auto_cfg");
+        let workdir = dir.path().join("ws");
+        let home = dir.path().join("home");
+        let xdg = dir.path().join("xdg");
+        std::fs::create_dir_all(workdir.join(".qioqio")).expect("ws .qioqio");
+        std::fs::create_dir_all(home.join(".qioqio")).expect("home .qioqio");
+        std::fs::create_dir_all(xdg.join("qioqio-harness")).expect("xdg dir");
+
+        let xdg_cfg = xdg.join("qioqio-harness").join("config.toml");
+        let home_cfg = home.join(".qioqio").join("config.toml");
+        let ws_cfg = workdir.join(".qioqio").join("config.toml");
+        let extra_cfg = dir.path().join("explicit.toml");
+        std::fs::write(&xdg_cfg, "[sandbox]\nkind = \"local\"\n").unwrap();
+        std::fs::write(&home_cfg, "[sandbox]\nkind = \"local\"\n").unwrap();
+        std::fs::write(&ws_cfg, "[sandbox]\nkind = \"local\"\n").unwrap();
+
+        let found = discover_auto_config_overlays_with(
+            &workdir,
+            Some(&home),
+            Some(&xdg),
+            Some(extra_cfg.to_str().unwrap()),
+            false,
+        );
+        assert_eq!(found, vec![xdg_cfg.clone(), home_cfg.clone(), ws_cfg.clone(), extra_cfg]);
+
+        // Deduplicates when workdir == home.
+        let deduped = discover_auto_config_overlays_with(&home, Some(&home), Some(&xdg), None, false);
+        assert_eq!(deduped, vec![xdg_cfg, home_cfg]);
+
+        // QIOQIO_NO_CONFIG suppresses discovery.
+        let disabled = discover_auto_config_overlays_with(
+            &workdir,
+            Some(&home),
+            Some(&xdg),
+            Some("explicit.toml"),
+            true,
+        );
+        assert!(disabled.is_empty());
+    }
+
+    #[test]
+    fn apply_env_profile_defaults_detects_provider_model_and_clears_fallbacks() {
+        let profiles_dir = resolve_profiles_dir(None);
+        let base_profile = load_effective_profile(&profiles_dir, None, Some("software-dev"), &[], None)
+            .expect("load software-dev");
+
+        // 1. OpenAI auto-detection when ANTHROPIC_API_KEY is absent
+        let mut p_openai = base_profile.clone();
+        p_openai.model.fallback_models = vec!["claude-3-7-sonnet-latest".to_owned()];
+        apply_env_profile_defaults_with(&mut p_openai, false, false, false, false, false, false, |k| {
+            match k {
+                "OPENAI_API_KEY" => Some("sk-oa".to_owned()),
+                "OPENAI_MODEL" => Some("gpt-4.1".to_owned()),
+                _ => None,
+            }
+        })
+        .expect("openai auto-detect");
+        assert_eq!(p_openai.model.provider, "openai");
+        assert_eq!(p_openai.model.default_model, "gpt-4.1");
+        assert_eq!(
+            p_openai.roles.get("worker").and_then(|r| r.model.as_deref()),
+            Some("gpt-4.1")
+        );
+        assert!(p_openai.model.fallback_models.is_empty());
+
+        // 2. DeepSeek & OpenRouter auto-detection
+        let mut p_ds = base_profile.clone();
+        apply_env_profile_defaults_with(&mut p_ds, false, false, false, false, false, false, |k| {
+            (k == "DEEPSEEK_API_KEY").then(|| "sk-ds".to_owned())
+        })
+        .expect("deepseek auto-detect");
+        assert_eq!(p_ds.model.provider, "deepseek");
+        assert_eq!(p_ds.model.default_model, "deepseek-chat");
+
+        let mut p_or = base_profile.clone();
+        apply_env_profile_defaults_with(&mut p_or, false, false, false, false, false, false, |k| {
+            (k == "OPENROUTER_API_KEY").then(|| "sk-or".to_owned())
+        })
+        .expect("openrouter auto-detect");
+        assert_eq!(p_or.model.provider, "openrouter");
+        assert_eq!(p_or.model.default_model, "anthropic/claude-sonnet-4.5");
+
+        // 3. ANTHROPIC_BASE_URL + ANTHROPIC_MODEL clears fallbacks & overrides native roles
+        let mut p_ant = base_profile.clone();
+        p_ant.model.fallback_models = vec!["claude-3-7-sonnet-latest".to_owned()];
+        apply_env_profile_defaults_with(&mut p_ant, false, false, false, false, false, false, |k| {
+            match k {
+                "ANTHROPIC_API_KEY" => Some("sk-ant".to_owned()),
+                "ANTHROPIC_BASE_URL" => Some("https://open.bigmodel.cn/api/anthropic".to_owned()),
+                "ANTHROPIC_MODEL" => Some("glm-4.7".to_owned()),
+                _ => None,
+            }
+        })
+        .expect("anthropic custom base url");
+        assert_eq!(p_ant.model.provider, "anthropic");
+        assert_eq!(p_ant.model.default_model, "glm-4.7");
+        assert_eq!(
+            p_ant.roles.get("planner").and_then(|r| r.model.as_deref()),
+            Some("glm-4.7")
+        );
+        assert!(p_ant.model.fallback_models.is_empty());
+
+        // 4. QIOQIO_PROVIDER / QIOQIO_MODEL / QIOQIO_SANDBOX override defaults, while mock/offline is no-op
+        let mut p_q = base_profile.clone();
+        apply_env_profile_defaults_with(&mut p_q, false, false, false, false, false, false, |k| {
+            match k {
+                "QIOQIO_PROVIDER" => Some("openrouter".to_owned()),
+                "QIOQIO_MODEL" => Some("qwen/qwen3-coder".to_owned()),
+                "QIOQIO_SANDBOX" => Some("local".to_owned()),
+                _ => None,
+            }
+        })
+        .expect("QIOQIO_* overrides");
+        assert_eq!(p_q.model.provider, "openrouter");
+        assert_eq!(p_q.model.default_model, "qwen/qwen3-coder");
+        assert_eq!(p_q.sandbox.kind, SandboxKind::Local);
+
+        let mut p_off = base_profile;
+        let before_model = p_off.model.default_model.clone();
+        apply_env_profile_defaults_with(&mut p_off, false, false, false, false, false, true, |_| {
+            Some("ignored".to_owned())
+        })
+        .expect("offline no-op");
+        assert_eq!(p_off.model.default_model, before_model);
     }
 }

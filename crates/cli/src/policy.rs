@@ -28,6 +28,7 @@ use qioqio_tools::CodeModeConfig;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 use crate::mock_script::ScriptedMockLlm;
 use crate::progress::ProgressReporter;
@@ -220,6 +221,7 @@ pub struct EventEnrichingSession {
     current_role: RwLock<String>,
     redactor: SecretRedactor,
     progress: Option<Arc<ProgressReporter>>,
+    event_observer: Option<mpsc::UnboundedSender<EventEnvelope>>,
 }
 
 impl EventEnrichingSession {
@@ -244,11 +246,17 @@ impl EventEnrichingSession {
             current_role: RwLock::new(initial_role.to_owned()),
             redactor,
             progress: None,
+            event_observer: None,
         }
     }
 
     pub fn with_progress(mut self, reporter: Arc<ProgressReporter>) -> Self {
         self.progress = Some(reporter);
+        self
+    }
+
+    pub fn with_event_observer(mut self, tx: mpsc::UnboundedSender<EventEnvelope>) -> Self {
+        self.event_observer = Some(tx);
         self
     }
 
@@ -390,7 +398,16 @@ impl SessionState for EventEnrichingSession {
         if let Some(reporter) = &self.progress {
             reporter.on_event(&event);
         }
-        self.inner.append_event(event).await
+        let fallback = self.event_observer.as_ref().map(|_| event.clone());
+        let event_id = self.inner.append_event(event).await?;
+        if let Some(tx) = &self.event_observer {
+            let observed = match self.inner.event_log().get(&event_id).await {
+                Ok(Some(persisted)) => persisted,
+                _ => fallback.expect("fallback cloned when observer is present"),
+            };
+            let _ = tx.send(observed);
+        }
+        Ok(event_id)
     }
 
     async fn rollback_to(&self, event_id: &EventId) -> CoreResult<()> {
@@ -3141,5 +3158,90 @@ mod tests {
             resolved.metadata.get("role").and_then(Value::as_str),
             Some("planner")
         );
+    }
+
+    #[tokio::test]
+    async fn event_enriching_session_observer_receives_redacted_persisted_envelope_and_ignores_dropped_rx() {
+        use qioqio_core::{AgentId, DefaultSessionState, InMemoryEventLog};
+
+        let mut profile = ProfileConfig::default();
+        profile.plugins.config.m10_safety_guard.redact_secrets_in_output = true;
+
+        let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+        let inner: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+            SessionId::from_string("sess-obs"),
+            Arc::clone(&log),
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let session = EventEnrichingSession::new(
+            inner,
+            &profile,
+            "worker",
+            vec!["SuperSecretLiteral42".to_owned()],
+        )
+        .with_event_observer(tx);
+
+        let id1 = session
+            .append_event(EventEnvelope::new(
+                None,
+                AgentId::from_string("worker"),
+                ExecutorKind::Native,
+                EventPayload::UserInput {
+                    content: "first prompt".to_owned(),
+                    metadata: BTreeMap::new(),
+                },
+            ))
+            .await
+            .expect("append first event");
+
+        let id2 = session
+            .append_event(EventEnvelope::new(
+                None,
+                AgentId::from_string("worker"),
+                ExecutorKind::Native,
+                EventPayload::ModelResponse {
+                    model: "mock".to_owned(),
+                    content: "leaked SuperSecretLiteral42".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: qioqio_core::TokenUsage::default(),
+                    finish_reason: qioqio_core::FinishReason::Stop,
+                },
+            ))
+            .await
+            .expect("append second event");
+
+        let ev1 = rx.recv().await.expect("observer receives event 1");
+        assert_eq!(ev1.id, id1);
+        assert_eq!(ev1.parent_id, None);
+
+        let ev2 = rx.recv().await.expect("observer receives event 2");
+        assert_eq!(ev2.id, id2);
+        assert_eq!(ev2.parent_id, Some(id1));
+        match ev2.payload {
+            EventPayload::ModelResponse { content, .. } => {
+                assert!(!content.contains("SuperSecretLiteral42"));
+                assert!(content.contains("[REDACTED]"));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        // Drop receiver and verify append_event continues cleanly without error.
+        drop(rx);
+        let id3 = session
+            .append_event(EventEnvelope::new(
+                None,
+                AgentId::from_string("worker"),
+                ExecutorKind::Native,
+                EventPayload::UserInput {
+                    content: "after drop".to_owned(),
+                    metadata: BTreeMap::new(),
+                },
+            ))
+            .await
+            .expect("append after receiver dropped must succeed");
+        let persisted3 = log.get(&id3).await.expect("get event 3").expect("exists");
+        assert_eq!(persisted3.parent_id, Some(id2));
     }
 }

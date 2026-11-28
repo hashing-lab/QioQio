@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Requesting custom deployment tag without default_option.",
+        "tool_calls": [
+          {
+            "call_id": "ask_no_def_1",
+            "name": "ask_user",
+            "arguments": {
+              "question": "Enter custom deployment tag:",
+              "options": []
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 125,
+          "output_tokens": 26,
+          "cached_tokens": 0,
+          "cache_creation_tokens": 45,
+          "reasoning_tokens": 6
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Custom deployment tag acknowledged.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 170,
+          "output_tokens": 18,
+          "cached_tokens": 100,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

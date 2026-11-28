@@ -4,26 +4,35 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use qioqio_cli::commands::{self, Cli, Commands, EvalOutputFormat};
+use qioqio_cli::interactive::SharedLogSink;
 use qioqio_cli::wiring;
 use qioqio_core::RunTermination;
 use tracing_subscriber::EnvFilter;
 
-fn init_tracing() {
+fn init_tracing() -> SharedLogSink {
     let filter = EnvFilter::try_from_env("QIOQIO_LOG")
         .or_else(|_| EnvFilter::try_from_default_env())
         .unwrap_or_else(|_| EnvFilter::new("warn"));
 
-    // Diagnostics MUST go strictly to stderr so --json stdout and bb-mcp stdio framing stay clean.
+    let log_sink = SharedLogSink::default();
+
+    // Diagnostics default to stderr so --json stdout and bb-mcp stdio framing stay clean,
+    // while `chat --ui tui` can temporarily redirect logs to <session_dir>/session.log.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+        .with_writer(log_sink.clone())
         .with_target(false)
         .try_init();
+
+    log_sink
 }
 
-async fn dispatch(cli: Cli) -> anyhow::Result<bool> {
+async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
     match cli.command {
-        Commands::Run(args) => {
+        None => {
+            qioqio_cli::interactive::run_chat(cli.chat, log_sink).await?;
+        }
+        Some(Commands::Run(args)) => {
             let as_json = args.json;
             let outcome = wiring::exec_run(*args).await?;
             if as_json {
@@ -39,7 +48,10 @@ async fn dispatch(cli: Cli) -> anyhow::Result<bool> {
                 return Ok(false);
             }
         }
-        Commands::Recommend(args) => {
+        Some(Commands::Chat(args)) => {
+            qioqio_cli::interactive::run_chat(*args, log_sink).await?;
+        }
+        Some(Commands::Recommend(args)) => {
             let as_json = args.json;
             let val = wiring::exec_recommend(args).await?;
             if as_json {
@@ -62,7 +74,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<bool> {
                 );
             }
         }
-        Commands::Replay(args) => {
+        Some(Commands::Replay(args)) => {
             let as_json = args.json;
             let show_stats = args.stats;
             let val = wiring::exec_replay(args).await?;
@@ -78,7 +90,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<bool> {
                 println!("Replayed {count} event(s).");
             }
         }
-        Commands::Tree(args) => {
+        Some(Commands::Tree(args)) => {
             let as_json = args.json;
             let val = wiring::exec_tree(args).await?;
             if as_json {
@@ -91,12 +103,12 @@ async fn dispatch(cli: Cli) -> anyhow::Result<bool> {
                 println!("head={head}");
             }
         }
-        Commands::Agents(args) => {
+        Some(Commands::Agents(args)) => {
             let _as_json = args.json;
             let val = wiring::exec_agents(args).await?;
             println!("{}", serde_json::to_string_pretty(&val)?);
         }
-        Commands::Bb(args) => {
+        Some(Commands::Bb(args)) => {
             let _as_json = match &args.op {
                 commands::BbSubcommand::Read(a) => a.json,
                 commands::BbSubcommand::Write(a) => a.json,
@@ -107,10 +119,10 @@ async fn dispatch(cli: Cli) -> anyhow::Result<bool> {
             let val = wiring::exec_bb(args).await?;
             println!("{}", serde_json::to_string_pretty(&val)?);
         }
-        Commands::BbMcp(args) => {
+        Some(Commands::BbMcp(args)) => {
             wiring::exec_bb_mcp(args).await?;
         }
-        Commands::Eval(args) => {
+        Some(Commands::Eval(args)) => {
             let effective_format = args.effective_output_format();
             let as_json = args.json || matches!(effective_format, EvalOutputFormat::Json);
             let explicit_md = matches!(effective_format, EvalOutputFormat::Markdown) && !args.json;
@@ -129,9 +141,9 @@ async fn dispatch(cli: Cli) -> anyhow::Result<bool> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_tracing();
+    let log_sink = init_tracing();
     let cli = Cli::parse();
-    match dispatch(cli).await {
+    match dispatch(cli, log_sink).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(err) => {

@@ -1,0 +1,9 @@
+[sandbox]
+kind = "local"
+
+[safety.budget]
+max_steps = 1
+
+[plugins.config.m07_deterministic_verifier]
+stop_verify_commands = []
+poc_replay_command = "$unset"

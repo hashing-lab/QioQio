@@ -11,7 +11,7 @@ Rust Edition 2024 workspace (`qioqio-*`, binary `qioqio-harness`, env `QIOQIO_*`
 - `crates/plugins/` (`qioqio-plugins`): `m01_exact_search`..`m12_temporary_scaffolds` (incl. slim `m10_safety_guard/`), `JsonlGitStore`, `SqliteWalStore`.
 - `crates/profiles/` (`qioqio-profiles`): 4-layer TOML loader (`$unset`), 4-D `TaskRecommender`.
 - `crates/evals/` (`qioqio-evals`): Offline ablation & Deletion Test runner (`Pass@1`, `pass^k`, comparison delta).
-- `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): CLI subcommands, `src/{commands,policy,wiring}.rs`, 266 opaque-box E2E tests across 6 suites (`tests/`, incl. `e2e_final_regressions.rs` & `e2e_tier5_hardening.rs`).
+- `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): CLI subcommands, `src/{commands,policy,wiring}.rs`, `src/interactive/` (`InteractiveSessionController`, `ChannelHitlApprover`, `ratatui` TUI, `rustyline` plain REPL, `SharedLogSink`), 371 opaque-box E2E tests across 7 suites (`tests/`, incl. `e2e_chat.rs`, `e2e_final_regressions.rs` & `e2e_tier5_hardening.rs`).
 
 ## Profiles, Evals & Fixtures
 - `profiles/models/`: `claude.toml`, `openai-codex.toml`, `deepseek-gemini.toml`.
@@ -23,6 +23,7 @@ Rust Edition 2024 workspace (`qioqio-*`, binary `qioqio-harness`, env `QIOQIO_*`
 
 ## CLI Subcommands (`qioqio-harness`)
 - `run --profile <p> [--model-profile <m>] [--profile-overlay <f>] --prompt <t> [--workdir <d>] [--mock-script <j>] [--disable-scaffolds] [--session-dir <d>] [--json]`
+- `chat [--profile <p>] [--model-profile <m>] [--profile-overlay <f>] [--profiles-dir <d>] [--workdir <d>] [--session-dir <d>] [--resume <p>] [--ui auto|tui|plain] [--prompt <t>] [--mock-script <j>] [--disable-scaffolds]`
 - `recommend --task <t> [--mode deterministic|llm] [--mock-script <j>] [--json]`
 - `replay --log <events.jsonl> [--head <event_id>] [--stats] [--json]`
 - `tree --log <events.jsonl> [--rollback <event_id>] [--json]`

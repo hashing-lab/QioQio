@@ -1,0 +1,8 @@
+[sandbox]
+kind = "local"
+read_only_rootfs = false
+writable_paths = ["."]
+
+[plugins.config.m07_deterministic_verifier]
+stop_verify_commands = []
+poc_replay_command = "$unset"

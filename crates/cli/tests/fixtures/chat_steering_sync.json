@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Wave 1 runs marker-synchronized wait; wave 2 writes after_steer.txt unless steered.",
+        "tool_calls": [
+          {
+            "call_id": "steer_wave1_bash",
+            "name": "bash_pty",
+            "arguments": {
+              "command": "python3 -c \"import pathlib,time; pathlib.Path('.turn_started').write_text('1'); d=time.time()+8.0; [time.sleep(0.05) for _ in iter(lambda: time.time()<d and not pathlib.Path('.steer_sent').exists(), False)]; print('wave1-done')\"",
+              "timeout_ms": 12000
+            }
+          },
+          {
+            "call_id": "steer_wave2_write",
+            "name": "write",
+            "arguments": {
+              "path": "after_steer.txt",
+              "content": "wave2-unsteered\n"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 180,
+          "output_tokens": 70,
+          "cached_tokens": 0,
+          "cache_creation_tokens": 80,
+          "reasoning_tokens": 16
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Steered response complete.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 260,
+          "output_tokens": 24,
+          "cached_tokens": 160,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Writing steered_followup.txt on follow-up turn.",
+        "tool_calls": [
+          {
+            "call_id": "steer_t2_write",
+            "name": "write",
+            "arguments": {
+              "path": "steered_followup.txt",
+              "content": "follow-up after steer\n"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 300,
+          "output_tokens": 34,
+          "cached_tokens": 220,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 8
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Follow-up turn after steering complete.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 330,
+          "output_tokens": 20,
+          "cached_tokens": 250,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

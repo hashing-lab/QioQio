@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Asking user for target environment.",
+        "tool_calls": [
+          {
+            "call_id": "ask_env_1",
+            "name": "ask_user",
+            "arguments": {
+              "question": "Select target environment?",
+              "options": ["dev", "staging"],
+              "default_option": "staging"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 130,
+          "output_tokens": 30,
+          "cached_tokens": 0,
+          "cache_creation_tokens": 50,
+          "reasoning_tokens": 6
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Ask-user answer received and applied.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 180,
+          "output_tokens": 20,
+          "cached_tokens": 110,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "reasoning_content": "Writing env_choice.txt after ask_user turn.",
+        "tool_calls": [
+          {
+            "call_id": "ask_write_2",
+            "name": "write",
+            "arguments": {
+              "path": "env_choice.txt",
+              "content": "selected\n"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 220,
+          "output_tokens": 28,
+          "cached_tokens": 150,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 6
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Follow-up turn after ask_user complete.",
+        "reasoning_content": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 250,
+          "output_tokens": 18,
+          "cached_tokens": 180,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

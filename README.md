@@ -140,27 +140,82 @@ EOF
 QIOQIO_OFFLINE=1 $BIN eval --suite /tmp/qioqio-quickstart/suite.json --compare-deletion --json
 ```
 
-### 2. 真实 LLM API 试跑
+### 2. 多轮交互式对话（`qioqio-harness chat`）
 
-1. 确保**未设置** `QIOQIO_OFFLINE=1`（或执行 `unset QIOQIO_OFFLINE`）。
-2. 按选用的 `--model-profile`（或 `[model].provider`）设置对应环境变量：
-   - `claude`（`provider = "anthropic"`）：`ANTHROPIC_API_KEY`
-   - `openai-codex`（`provider = "openai"`）：`OPENAI_API_KEY`
-   - `deepseek-gemini`（`provider = "deepseek"`，备选模型含 Gemini）：`DEEPSEEK_API_KEY`（使用 Gemini 时同时设置 `GEMINI_API_KEY` 或 `GOOGLE_API_KEY`）
-   - 其他支持 Provider：`OPENROUTER_API_KEY`、`GROQ_API_KEY`
-3. 在 Git 仓库目录执行（`software-dev` 默认使用 `git_worktree` 与 `cargo check`/`cargo test` Stop 校验）：
+`qioqio-harness chat` 提供常驻多轮交互式会话，共用同一沙箱句柄、黑板存储、`JsonlTreeEventLog` 与不变的 `static_system_prefix`（KV-Cache 友好），支持 `--ui auto`（`stdin` 与 `stdout` 同为 TTY 时启动高性能 `ratatui` TUI，否则自动回退 `rustyline` Plain REPL）、`--ui plain`（保留终端原生回滚）与 `--resume <session_dir_or_log>` 断点续聊：
 
 ```bash
-export ANTHROPIC_API_KEY="sk-ant-..."
-unset QIOQIO_OFFLINE
-
-./target/release/qioqio-harness run \
-  --model-profile claude \
+# 交互式启动（TTY 下自动进入 ratatui TUI；管道/非 TTY 下自动回退 plain REPL）
+QIOQIO_OFFLINE=1 $BIN chat \
   --profile software-dev \
-  --workdir /path/to/your/git-repo \
-  --prompt "检查编译警告并修复问题" \
-  --json
+  --profile-overlay /tmp/qioqio-quickstart/overlay.toml \
+  --workdir /tmp/qioqio-quickstart \
+  --mock-script /tmp/qioqio-quickstart/mock.json \
+  --ui auto
+
+# 轻量 plain REPL，从已有会话目录或 events.jsonl 沿 .head 恢复并先执行首轮提示词
+QIOQIO_OFFLINE=1 $BIN chat \
+  --profile software-dev \
+  --profile-overlay /tmp/qioqio-quickstart/overlay.toml \
+  --workdir /tmp/qioqio-quickstart \
+  --mock-script /tmp/qioqio-quickstart/mock.json \
+  --ui plain \
+  --resume /tmp/qioqio-quickstart/session \
+  --prompt "总结当前目录状态"
 ```
+
+- **常用 Slash 命令**（TUI 与 Plain REPL 共享）：
+  - `/help`（或 `/?`）：显示全部交互命令；
+  - `/stats`：查看当前活跃 `<log>.head` 谱系的事件、工具耗时、Token 与 KV-Cache 命中率统计；
+  - `/tree` 与 `/tree rollback <event_id>`：查看事件树并以完整 ID 或 `>= 6` 字符唯一前缀无损回滚 `.head` 与会话上下文（运行中不可执行变更操作）；
+  - `/bb`（或 `/bb list`）与 `/bb read <key>`：查看黑板条目与活跃意图锁租约；
+  - `/compact`：手动触发 L2 上下文压缩并保留 `pinned_constraints`（运行中不可执行）；
+  - `/clear`：仅清空当前界面视图，不修改 `events.jsonl`；
+  - `/mouse`：在 TUI 模式下切换鼠标捕获；
+  - `/exit` / `/quit`：等待/取消清理持久沙箱并安全退出（退出码 `0`）。
+- **TUI 快捷键与异步安全交互（`--ui tui`）**：
+  - **输入与发送**：`Enter` 发送（当轮次正在运行中发送普通文本时，立即作为 `SteeringMessage` 注入下一执行波次）；`Shift+Enter` / `Alt+Enter` / `Ctrl+J` 换行；`Tab` 自动补全 `/` 命令；
+  - **视图与复制**：`Ctrl+O` 展开/折叠长工具输出摘要；`F2`（或 `/mouse`）切换鼠标捕获以便使用终端原生选中复制；`PageUp` / `PageDown` / `Up` / `Down` / 鼠标滚轮 / `Home` / `End`（输入非空时使用 `Ctrl+Home` / `Ctrl+End`）上下滚动；
+  - **中断与退出**：运行中或等待审批时单按 `Ctrl+C` 仅取消当前轮次（不退出进程）；空闲状态下 `1.5s` 内连按两次 `Ctrl+C` 或按 `Ctrl+D` 安全退出；
+  - **异步人工审批（HITL / `ask_user`）**：高危工具审批弹窗按 `[Y]` 同意、`[N]` 或 `[Esc]` 拒绝；`ask_user` 弹窗支持 `[Up]/[Down]` 选择候选项、`[Enter]` 提交、`[Esc]` 拒绝；按下 `Ctrl+C` 或断连时严格 Fail-Closed 拒绝。
+
+### 3. 零参数直连真实 LLM（支持官方 & 第三方 Anthropic / OpenAI 兼容网关）
+
+1. 确保**未设置** `QIOQIO_OFFLINE=1`（或执行 `unset QIOQIO_OFFLINE`）。
+2. 设置对应环境变量（或一次性写入 `~/.qioqio/config.toml` / `<workdir>/.qioqio/config.toml`，程序启动时会自动加载），之后**直接运行二进制即可进入交互式对话**（无需传 `--profile`、`--profile-overlay` 或 `chat`）：
+
+```bash
+# 方式 A：官方或第三方 Anthropic 协议网关（例如中转站 / 智谱 / MiniMax / Kimi）
+export ANTHROPIC_BASE_URL="https://your-anthropic-gateway.example.com"
+export ANTHROPIC_API_KEY="sk-ant-..."          # 也支持 ANTHROPIC_AUTH_TOKEN
+export ANTHROPIC_MODEL="your-model-name"       # 可选；设置后自动覆盖默认模型并清空 fallback_models
+./target/debug/qioqio-harness
+
+# 方式 B：OpenAI / 兼容网关 / DeepSeek / Gemini / OpenRouter（会自动识别可用的 API Key）
+export OPENAI_API_KEY="sk-..."
+export OPENAI_BASE_URL="https://your-openai-gateway.example.com/v1" # 可选
+export OPENAI_MODEL="gpt-5-codex"                                   # 可选
+./target/debug/qioqio-harness
+
+# 方式 C：一次性写入 ~/.qioqio/config.toml（或项目级 .qioqio/config.toml）后零参数直接启动
+mkdir -p ~/.qioqio
+cat > ~/.qioqio/config.toml <<'EOF'
+[model]
+provider = "anthropic"
+default_model = "your-model-name"
+fallback_models = []
+
+[roles.worker]
+model = "your-model-name"
+EOF
+export ANTHROPIC_BASE_URL="https://your-anthropic-gateway.example.com"
+export ANTHROPIC_API_KEY="sk-..."
+./target/debug/qioqio-harness
+```
+
+> 说明：
+> - 直接运行 `./target/debug/qioqio-harness`（无子命令）等价于 `qioqio-harness chat`；在非 Git 目录自动退化为 `local` 沙箱，在非 Rust 目录（无 `Cargo.toml`）自动跳过默认 `cargo` Stop 校验，在 Rust 仓库中默认仅当实际发生写文件后才在回合结束执行校验。
+> - 也仍可通过 `run` / `chat` 显式传入 `--model-profile`、`--profile`、`--profile-overlay`、`--model`、`--provider`、`--sandbox` 或通过 `QIOQIO_CONFIG` / `QIOQIO_NO_CONFIG=1` 控制配置文件加载。
 
 ---
 
@@ -175,5 +230,5 @@ unset QIOQIO_OFFLINE
 | [docs/EXTENDING.md](docs/EXTENDING.md) | `SKILL.md` 三阶段技能包编写指南与内置 `HarnessPlugin` 开发/注册规范 |
 | [docs/SECURITY_AND_SANDBOX.md](docs/SECURITY_AND_SANDBOX.md) | M10 Fail-Closed 安全围栏、3 层沙箱、HITL 策略及渗透沙箱容器构建清单 |
 | [docs/EXTERNAL_AGENTS.md](docs/EXTERNAL_AGENTS.md) | Claude Code / Pi-Agent / Codex / Gemini CLI / OpenCode ACP 接入与排障手册 |
-| [docs/PROTOCOLS_AND_SCHEMAS.md](docs/PROTOCOLS_AND_SCHEMAS.md) | CLI 8 子命令 JSON 输出契约、`bb-mcp` 工具 Schema 与树状事件日志规范 |
+| [docs/PROTOCOLS_AND_SCHEMAS.md](docs/PROTOCOLS_AND_SCHEMAS.md) | CLI 9 子命令（含 `chat` 交互式会话）输出契约、`bb-mcp` 工具 Schema 与树状事件日志规范 |
 | [DELIVERY_SUMMARY.md](DELIVERY_SUMMARY.md) | 首版交付里程碑归档记录（含各 Crate 文件清单与原始验收报告） |
