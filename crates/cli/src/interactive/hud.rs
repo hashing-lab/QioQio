@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use ratatui::Frame;
@@ -6,8 +7,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::i18n::Locale;
+use crate::i18n::{Locale, TextKey, tr};
 use crate::interactive::history::SessionMetrics;
+
+const MAX_AGENT_STREAM_LINES: usize = 120;
 
 /// Single agent role lane entry displayed in the collapsible Swarm HUD.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +25,8 @@ pub struct SwarmHudState {
     pub enabled: bool,
     pub lanes: Vec<SwarmLaneStatus>,
     pub raw_lanes_override: Option<String>,
+    pub focused_lane: Option<String>,
+    pub agent_streams: BTreeMap<String, Vec<String>>,
     pub bb_entries: usize,
     pub bb_findings: usize,
     pub bb_keys_preview: Vec<String>,
@@ -42,6 +47,8 @@ impl Default for SwarmHudState {
             enabled: true,
             lanes: Vec::new(),
             raw_lanes_override: None,
+            focused_lane: None,
+            agent_streams: BTreeMap::new(),
             bb_entries: 0,
             bb_findings: 0,
             bb_keys_preview: Vec::new(),
@@ -58,7 +65,7 @@ impl Default for SwarmHudState {
     }
 }
 
-fn lane_base_role(label: &str) -> String {
+pub(crate) fn lane_base_role(label: &str) -> String {
     label
         .split(|c: char| c.is_whitespace() || c == '[')
         .next()
@@ -68,6 +75,87 @@ fn lane_base_role(label: &str) -> String {
 }
 
 impl SwarmHudState {
+    pub fn focused_name(&self) -> &str {
+        self.focused_lane.as_deref().unwrap_or("main")
+    }
+
+    pub fn lane_role_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for lane in &self.lanes {
+            let base = lane_base_role(&lane.role_label);
+            if !base.is_empty() && base != "main" && !out.contains(&base) {
+                out.push(base);
+            }
+        }
+        for key in self.agent_streams.keys() {
+            let base = lane_base_role(key);
+            if !base.is_empty() && base != "main" && !out.contains(&base) {
+                out.push(base);
+            }
+        }
+        out
+    }
+
+    pub fn set_focus(&mut self, target: Option<&str>) {
+        self.focused_lane = target
+            .map(lane_base_role)
+            .filter(|id| !id.is_empty() && id != "main");
+    }
+
+    pub fn cycle_focus(&mut self) -> Option<String> {
+        let roles = self.lane_role_ids();
+        if roles.is_empty() {
+            self.focused_lane = None;
+            return None;
+        }
+        let next = match self.focused_lane.as_deref() {
+            None => Some(roles[0].clone()),
+            Some(cur) => {
+                let norm = lane_base_role(cur);
+                match roles.iter().position(|r| r == &norm) {
+                    Some(idx) if idx + 1 < roles.len() => Some(roles[idx + 1].clone()),
+                    Some(_) => None,
+                    None => Some(roles[0].clone()),
+                }
+            }
+        };
+        self.focused_lane = next.clone();
+        next
+    }
+
+    pub fn push_agent_line(&mut self, agent_id: &str, line: impl Into<String>) {
+        let key = lane_base_role(agent_id);
+        if key.is_empty() {
+            return;
+        }
+        let text = line.into();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let buf = self.agent_streams.entry(key).or_default();
+        buf.push(trimmed.to_owned());
+        if buf.len() > MAX_AGENT_STREAM_LINES {
+            let drain_n = buf.len() - MAX_AGENT_STREAM_LINES;
+            buf.drain(0..drain_n);
+        }
+    }
+
+    pub fn focused_stream_lines(&self) -> &[String] {
+        self.focused_lane
+            .as_deref()
+            .map(|id| self.stream_lines_for(id))
+            .unwrap_or(&[])
+    }
+
+    pub fn stream_lines_for(&self, agent_id: &str) -> &[String] {
+        let key = lane_base_role(agent_id);
+        self.agent_streams
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     pub fn set_lane(&mut self, role: &str, status: &str) {
         self.raw_lanes_override = None;
         let base = lane_base_role(role);
@@ -126,9 +214,19 @@ impl SwarmHudState {
                 Locale::ZhCn => "协作泳道: 空闲（单轮就绪）".to_owned(),
             };
         }
+        let focused = self.focused_lane.as_deref().map(lane_base_role);
         self.lanes
             .iter()
-            .map(|l| format!("{} {}", l.role_label, l.status))
+            .map(|l| {
+                let is_focused = focused
+                    .as_deref()
+                    .is_some_and(|f| lane_base_role(&l.role_label) == f);
+                if is_focused {
+                    format!("▸{} {}", l.role_label, l.status)
+                } else {
+                    format!("{} {}", l.role_label, l.status)
+                }
+            })
             .collect::<Vec<_>>()
             .join(" -> ")
     }
@@ -225,17 +323,46 @@ pub fn render_swarm_hud(
     let max_tokens = hud.max_tokens.max(1);
     let lock_txt = hud.intent_lock.as_deref().unwrap_or("-");
 
-    let line1 = Line::from(vec![
-        Span::styled(
-            " HUD ",
-            Style::default()
-                .bg(Color::Blue)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(lanes_txt, Style::default().fg(Color::Cyan)),
-    ]);
+    let focus_tag = format!(
+        "[{}: {}]",
+        tr(locale, TextKey::HudFocusedTagPrefix),
+        hud.focused_name()
+    );
+    let line1 = if hud.focused_lane.is_some() {
+        Line::from(vec![
+            Span::styled(
+                " HUD ",
+                Style::default()
+                    .bg(Color::Blue)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!(" {focus_tag} "),
+                Style::default()
+                    .bg(Color::Yellow)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(lanes_txt, Style::default().fg(Color::Cyan)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(
+                " HUD ",
+                Style::default()
+                    .bg(Color::Blue)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(lanes_txt, Style::default().fg(Color::Cyan)),
+            Span::raw("  "),
+            Span::styled(focus_tag, Style::default().fg(Color::DarkGray)),
+        ])
+    };
 
     let summary_txt = match locale {
         Locale::EnUs => format!(
@@ -286,6 +413,8 @@ pub fn format_hud_plain(
     let lanes = hud.format_lanes_line(locale);
     let lock_txt = hud.intent_lock.as_deref().unwrap_or("none");
     let badge = format_ctx_cache_badge(hud, metrics, locale);
+    let focus_lbl = tr(locale, TextKey::HudFocusedTagPrefix);
+    let focus_name = hud.focused_name();
     let keys = if hud.bb_keys_preview.is_empty() {
         String::new()
     } else {
@@ -293,7 +422,10 @@ pub fn format_hud_plain(
     };
     match locale {
         Locale::EnUs => {
-            let _ = writeln!(out, "[Swarm HUD: {state_tag}] {lanes}");
+            let _ = writeln!(
+                out,
+                "[Swarm HUD: {state_tag} | {focus_lbl}: {focus_name}] {lanes}"
+            );
             let _ = writeln!(
                 out,
                 "  Blackboard: {} entries{} ({} findings) | Intent lock: {}",
@@ -312,7 +444,10 @@ pub fn format_hud_plain(
             );
         }
         Locale::ZhCn => {
-            let _ = writeln!(out, "[Swarm HUD: {state_tag}] {lanes}");
+            let _ = writeln!(
+                out,
+                "[Swarm HUD: {state_tag} | {focus_lbl}: {focus_name}] {lanes}"
+            );
             let _ = writeln!(
                 out,
                 "  黑板条目: {} 条{} ({} 条发现) | 意图锁: {}",
@@ -329,6 +464,16 @@ pub fn format_hud_plain(
                 hud.max_tokens,
                 badge
             );
+        }
+    }
+    if hud.focused_lane.is_some() {
+        let stream = hud.focused_stream_lines();
+        if !stream.is_empty() {
+            let start = stream.len().saturating_sub(10);
+            let _ = write!(out, "\n  Stream ({focus_name}):");
+            for line in &stream[start..] {
+                let _ = write!(out, "\n    {line}");
+            }
         }
     }
     out

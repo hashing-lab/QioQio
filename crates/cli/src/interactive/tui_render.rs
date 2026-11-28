@@ -5,11 +5,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Widget, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::i18n::{TextKey, tr};
-use crate::interactive::controller::RunUiState;
+use crate::i18n::{Locale, TextKey, tr};
+use crate::interactive::controller::{RunUiState, TranscriptKind};
 use crate::interactive::distill;
 use crate::interactive::hud;
 use crate::interactive::interception;
+use crate::interactive::mode_switch;
 use crate::interactive::onboarding::OnboardingSession;
 use crate::interactive::palette_render;
 use crate::interactive::tui_state::{ChatAppState, PendingHitlModal};
@@ -48,21 +49,32 @@ pub fn render(frame: &mut Frame<'_>, state: &mut ChatAppState) {
         .saturating_add(hint_rows)
         .saturating_add(composer_box_h)
         .saturating_add(gauge_h);
+    let turn05_h = if state.turn05_banner.is_some() && area.height >= 10 {
+        1u16
+    } else {
+        0u16
+    };
     let hud_h = if state.is_hud_visible(area.width) && area.height >= 12 {
         2
     } else {
         0
     };
 
-    let [status_area, hud_area, transcript_area, bottom_area] = Layout::vertical([
+    let [status_area, banner_area, hud_area, transcript_area, bottom_area] = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(turn05_h),
         Constraint::Length(hud_h),
         Constraint::Min(3),
-        Constraint::Length(bottom_h.min(area.height.saturating_sub(4))),
+        Constraint::Length(bottom_h.min(area.height.saturating_sub(4 + turn05_h))),
     ])
     .areas(area);
 
     render_status_bar(frame, status_area, state);
+    if turn05_h > 0
+        && let Some(banner) = state.turn05_banner.as_ref()
+    {
+        mode_switch::render_turn05_banner(frame, banner_area, banner, state.locale);
+    }
     if hud_h > 0 {
         hud::render_swarm_hud(frame, hud_area, &state.hud, &state.metrics, state.locale);
     }
@@ -164,10 +176,18 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &ChatAppState) {
 
 fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &mut ChatAppState) {
     let base_title = tr(state.locale, TextKey::TranscriptTitle);
+    let focus_tag = format!(
+        "{}: {}",
+        tr(state.locale, TextKey::HudFocusedTagPrefix),
+        state.hud.focused_name()
+    );
     let title = if state.auto_follow || state.scroll_from_bottom == 0 {
-        format!(" {base_title} ")
+        format!(" {base_title} [{focus_tag}] ")
     } else {
-        format!(" {base_title} [SCROLL -{}] ", state.scroll_from_bottom)
+        format!(
+            " {base_title} [{focus_tag}] [SCROLL -{}] ",
+            state.scroll_from_bottom
+        )
     };
     let block = Block::bordered().title(title);
     let inner = block.inner(area);
@@ -179,9 +199,64 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &mut ChatAppState
 
     state.ensure_layout(inner.width);
     let viewport_h = usize::from(inner.height);
-    let slice = state.visible_slice(viewport_h);
-
     let buf = frame.buffer_mut();
+
+    if let Some(target) = state.hud.focused_lane.clone() {
+        let norm_target = hud::lane_base_role(&target);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut has_agent_items = false;
+        for item in &state.items {
+            let is_target_agent = hud::lane_base_role(&item.entry.agent_id) == norm_target;
+            if is_target_agent {
+                has_agent_items = true;
+            }
+            if is_target_agent
+                || matches!(item.entry.kind, TranscriptKind::System | TranscriptKind::Error)
+            {
+                lines.extend(item.wrapped_lines().iter().cloned());
+            }
+        }
+        if !has_agent_items {
+            for raw_line in state.hud.stream_lines_for(&norm_target) {
+                lines.push(Line::from(Span::styled(
+                    raw_line.clone(),
+                    Style::default().fg(Color::Cyan),
+                )));
+            }
+        }
+        if lines.is_empty() {
+            let waiting = match state.locale {
+                Locale::EnUs => {
+                    format!("[{norm_target}] waiting for agent output... (Tab to cycle)")
+                }
+                Locale::ZhCn => {
+                    format!("[{norm_target}] 等待子代理输出...（按 Tab 切换视角）")
+                }
+            };
+            lines.push(Line::from(Span::styled(
+                waiting,
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        let max_scroll = lines.len().saturating_sub(viewport_h);
+        let scroll = state.scroll_from_bottom.min(max_scroll);
+        let end_row = lines.len().saturating_sub(scroll);
+        let start_row = end_row.saturating_sub(viewport_h);
+        for (row_offset, line) in lines[start_row..end_row].iter().enumerate() {
+            let row_rect = Rect::new(
+                inner.x,
+                inner
+                    .y
+                    .saturating_add(u16::try_from(row_offset).unwrap_or(u16::MAX)),
+                inner.width,
+                1,
+            );
+            line.render(row_rect, buf);
+        }
+        return;
+    }
+
+    let slice = state.visible_slice(viewport_h);
     let mut row_offset = 0usize;
     for (rel_idx, item) in state.items.iter().enumerate().skip(slice.first_item) {
         let skip = if rel_idx == slice.first_item {
@@ -296,10 +371,14 @@ fn render_bottom_area(
 
     if gauge_rows > 0 {
         let badge = hud::format_ctx_cache_badge(&state.hud, &state.metrics, state.locale);
-        let gauge_line = Line::from(vec![
-            Span::raw(" "),
-            Span::styled(badge, Style::default().fg(Color::Cyan)),
-        ]);
+        let mut gauge_spans = mode_switch::format_mode_capsule_spans(
+            &state.interaction_mode,
+            state.locale,
+            gauge_area.width,
+        );
+        gauge_spans.push(Span::raw(" "));
+        gauge_spans.push(Span::styled(badge, Style::default().fg(Color::Cyan)));
+        let gauge_line = Line::from(gauge_spans);
         frame.render_widget(
             Paragraph::new(gauge_line).style(Style::default().bg(Color::Black)),
             gauge_area,

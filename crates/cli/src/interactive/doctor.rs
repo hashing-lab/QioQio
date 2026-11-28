@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use anyhow::{Result, bail};
 use qioqio_profiles::{ProfileConfig, QioqioHome};
@@ -215,12 +216,153 @@ pub fn format_provider_text(
     out.trim_end().to_owned()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeCategory {
+    Core,
+    SmartContractAudit,
+    TerminalMux,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolProbeSpec {
+    pub bin: &'static str,
+    pub aliases: &'static [&'static str],
+    pub display_name: &'static str,
+    pub category: ProbeCategory,
+    pub version_args: &'static [&'static str],
+    pub optional: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolProbeResult {
+    pub found_bin: String,
+    pub path: PathBuf,
+    pub version: Option<String>,
+}
+
+pub trait ToolProbeRunner {
+    fn probe(&self, spec: &ToolProbeSpec, env: &ScannerEnv) -> Option<ToolProbeResult>;
+}
+
+pub const EXTENDED_TOOL_PROBES: &[ToolProbeSpec] = &[
+    ToolProbeSpec {
+        bin: "heimdall",
+        aliases: &["heimdall-rs"],
+        display_name: "heimdall (heimdall-rs)",
+        category: ProbeCategory::SmartContractAudit,
+        version_args: &["--version"],
+        optional: true,
+    },
+    ToolProbeSpec {
+        bin: "bifrost",
+        aliases: &[],
+        display_name: "bifrost",
+        category: ProbeCategory::SmartContractAudit,
+        version_args: &["--version"],
+        optional: true,
+    },
+    ToolProbeSpec {
+        bin: "forge",
+        aliases: &[],
+        display_name: "forge",
+        category: ProbeCategory::SmartContractAudit,
+        version_args: &["--version"],
+        optional: true,
+    },
+    ToolProbeSpec {
+        bin: "cast",
+        aliases: &[],
+        display_name: "cast",
+        category: ProbeCategory::SmartContractAudit,
+        version_args: &["--version"],
+        optional: true,
+    },
+    ToolProbeSpec {
+        bin: "anvil",
+        aliases: &[],
+        display_name: "anvil",
+        category: ProbeCategory::SmartContractAudit,
+        version_args: &["--version"],
+        optional: true,
+    },
+    ToolProbeSpec {
+        bin: "slither",
+        aliases: &[],
+        display_name: "slither",
+        category: ProbeCategory::SmartContractAudit,
+        version_args: &["--version"],
+        optional: true,
+    },
+    ToolProbeSpec {
+        bin: "aderyn",
+        aliases: &[],
+        display_name: "aderyn",
+        category: ProbeCategory::SmartContractAudit,
+        version_args: &["--version"],
+        optional: true,
+    },
+    ToolProbeSpec {
+        bin: "tmux",
+        aliases: &[],
+        display_name: "tmux",
+        category: ProbeCategory::TerminalMux,
+        version_args: &["-V"],
+        optional: true,
+    },
+];
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultToolProbeRunner;
+
+fn extract_first_non_empty_line(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(80).collect())
+}
+
+impl ToolProbeRunner for DefaultToolProbeRunner {
+    fn probe(&self, spec: &ToolProbeSpec, env: &ScannerEnv) -> Option<ToolProbeResult> {
+        for candidate in std::iter::once(spec.bin).chain(spec.aliases.iter().copied()) {
+            if let Some(path) = find_binary_in_path(env.path.as_ref(), candidate) {
+                let version = std::process::Command::new(&path)
+                    .args(spec.version_args)
+                    .stdin(Stdio::null())
+                    .output()
+                    .ok()
+                    .and_then(|out| {
+                        extract_first_non_empty_line(&out.stdout)
+                            .or_else(|| extract_first_non_empty_line(&out.stderr))
+                    });
+                return Some(ToolProbeResult {
+                    found_bin: candidate.to_owned(),
+                    path,
+                    version,
+                });
+            }
+        }
+        None
+    }
+}
+
 /// Formats `/doctor` diagnostics for OS Sandbox, ScopedNetProxy, CLI tools, credentials store, and ACP adapters.
 pub fn format_doctor_text(
     locale: Locale,
     profile: &ProfileConfig,
     qioqio_home: &Path,
     env: &ScannerEnv,
+) -> String {
+    format_doctor_text_with_probe(locale, profile, qioqio_home, env, &DefaultToolProbeRunner)
+}
+
+/// Formats `/doctor` diagnostics using a custom `ToolProbeRunner` for offline testing.
+pub fn format_doctor_text_with_probe(
+    locale: Locale,
+    profile: &ProfileConfig,
+    qioqio_home: &Path,
+    env: &ScannerEnv,
+    probe_runner: &dyn ToolProbeRunner,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{}", tr(locale, TextKey::DoctorHeader));
@@ -299,6 +441,69 @@ pub fn format_doctor_text(
             ""
         };
         let _ = writeln!(out, "    - {}: {bin_status}{sub_note}", acp.binary);
+    }
+
+    let _ = writeln!(out, "{}", tr(locale, TextKey::DoctorAuditChainHeader));
+    for spec in EXTENDED_TOOL_PROBES
+        .iter()
+        .filter(|s| s.category == ProbeCategory::SmartContractAudit)
+    {
+        match probe_runner.probe(spec, env) {
+            Some(res) => {
+                let ver_part = res
+                    .version
+                    .as_deref()
+                    .map(|v| format!(" ({v})"))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "    - {}: {}{ver_part} [{}: {}]",
+                    spec.display_name,
+                    tr(locale, TextKey::DoctorToolFoundLabel),
+                    res.found_bin,
+                    res.path.display()
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "    - {}: {}",
+                    spec.display_name,
+                    tr(locale, TextKey::DoctorToolOptionalMissing)
+                );
+            }
+        }
+    }
+
+    let _ = writeln!(out, "{}", tr(locale, TextKey::DoctorTerminalMuxHeader));
+    for spec in EXTENDED_TOOL_PROBES
+        .iter()
+        .filter(|s| s.category == ProbeCategory::TerminalMux)
+    {
+        match probe_runner.probe(spec, env) {
+            Some(res) => {
+                let ver_part = res
+                    .version
+                    .as_deref()
+                    .map(|v| format!(" ({v})"))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "    - {}: {}{ver_part} [{}]",
+                    spec.display_name,
+                    tr(locale, TextKey::DoctorToolFoundLabel),
+                    res.path.display()
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "    - {}: {}",
+                    spec.display_name,
+                    tr(locale, TextKey::DoctorTmuxMissingFallback)
+                );
+            }
+        }
     }
 
     out.trim_end().to_owned()

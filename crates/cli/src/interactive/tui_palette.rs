@@ -1,6 +1,11 @@
+use std::path::PathBuf;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::i18n::{TextKey, tr};
+use crate::interactive::memory_history::{
+    MemoryAppendResult, MemoryCommand, append_project_memory, parse_memory_command,
+};
 use crate::interactive::palette::{PaletteAction, PaletteMode, PaletteState};
 use crate::interactive::settings::{
     SettingScope, apply_changes_to_candidate, effort_label, persist_global_model_defaults,
@@ -13,6 +18,32 @@ use crate::interactive::tui_state::ChatAppState;
 /// Routes a submitted composer string (handling TUI-local slash overlays like `/setup`, `/quit`, bare `/settings`, `/model`).
 pub fn execute_composer_submission(state: &mut ChatAppState, text: String) -> TuiAction {
     if text.trim().is_empty() {
+        return TuiAction::Redraw;
+    }
+    if let Some(mem_cmd) = parse_memory_command(&text) {
+        let entry = match mem_cmd {
+            MemoryCommand::Empty => "",
+            MemoryCommand::Entry(s) => s,
+        };
+        let workdir = state
+            .workdir
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        match append_project_memory(&workdir, entry, state.locale, state.untrusted_repo) {
+            Ok(MemoryAppendResult::Appended { message, .. })
+            | Ok(MemoryAppendResult::Empty { message }) => {
+                state.transient_notice = Some(message.clone());
+                state.push_system_notice(message);
+            }
+            Ok(MemoryAppendResult::RejectedOverflow { message, .. }) => {
+                state.transient_notice = Some(message.clone());
+                state.push_error_notice(message);
+            }
+            Err(err) => {
+                state.transient_notice = Some(err.clone());
+                state.push_error_notice(err);
+            }
+        }
         return TuiAction::Redraw;
     }
     match parse_slash_command_localized(&text, state.locale) {
@@ -47,6 +78,10 @@ pub fn execute_composer_submission(state: &mut ChatAppState, text: String) -> Tu
             mode: None,
         })) if !state.rewind_nodes.is_empty() => {
             state.open_rewind_picker();
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::History(query))) => {
+            state.open_history_search(query);
             TuiAction::Redraw
         }
         Ok(Some(SlashCommand::Copy)) => {
@@ -117,7 +152,7 @@ pub fn handle_palette_key(state: &mut ChatAppState, key: KeyEvent) -> TuiAction 
     match key.code {
         KeyCode::Esc => {
             if palette.slash_composer_linked {
-                state.take_input();
+                state.take_expanded_input();
             }
             TuiAction::Redraw
         }
@@ -169,7 +204,9 @@ pub fn handle_palette_key(state: &mut ChatAppState, key: KeyEvent) -> TuiAction 
                 if let Some(sel) = palette.selected_item()
                     && let Some(alias) = &sel.slash_alias
                 {
-                    let next_text = if alias.contains('<') {
+                    let needs_space =
+                        matches!(&sel.action, PaletteAction::SubmitCommand(c) if c.ends_with(' '));
+                    let next_text = if needs_space {
                         format!("{alias} ")
                     } else {
                         alias.clone()
@@ -203,6 +240,9 @@ pub fn handle_palette_key(state: &mut ChatAppState, key: KeyEvent) -> TuiAction 
                     return TuiAction::Redraw;
                 }
                 palette.set_query(state.input.clone());
+            } else if palette.mode == PaletteMode::HistorySearch {
+                palette.query.pop();
+                state.refresh_history_search_palette(&mut palette);
             } else {
                 palette.backspace();
             }
@@ -223,14 +263,14 @@ pub fn handle_palette_key(state: &mut ChatAppState, key: KeyEvent) -> TuiAction 
             if palette.slash_composer_linked {
                 let raw = state.input.trim().to_owned();
                 if raw.contains(char::is_whitespace) {
-                    let text = state.take_input();
+                    let text = state.take_expanded_input();
                     return execute_composer_submission(state, text);
                 }
                 if let Some(item) = palette.selected_item().cloned() {
-                    state.take_input();
+                    state.take_expanded_input();
                     return execute_palette_item(state, item, palette.mode);
                 }
-                let text = state.take_input();
+                let text = state.take_expanded_input();
                 return execute_composer_submission(state, text);
             }
             if palette.mode == PaletteMode::ModelPicker {
@@ -268,6 +308,9 @@ pub fn handle_palette_key(state: &mut ChatAppState, key: KeyEvent) -> TuiAction 
             } else if palette.slash_composer_linked {
                 state.insert_char(ch);
                 palette.set_query(state.input.clone());
+            } else if palette.mode == PaletteMode::HistorySearch {
+                palette.query.push(ch);
+                state.refresh_history_search_palette(&mut palette);
             } else {
                 palette.push_char(ch);
             }
@@ -342,6 +385,7 @@ fn execute_palette_item(
                 PaletteMode::EffortPicker => state.open_effort_picker(),
                 PaletteMode::CommandPalette => state.open_command_palette(),
                 PaletteMode::RewindTimeline => state.open_rewind_picker(),
+                PaletteMode::HistorySearch => state.open_history_search(None),
                 other => state.palette = Some(PaletteState::for_mode(other)),
             }
             TuiAction::Redraw
@@ -404,6 +448,15 @@ fn execute_palette_item(
                 &format!("{role}_executor"),
                 &executor,
             ))
+        }
+        PaletteAction::SelectHistorySession { session_dir } => {
+            TuiAction::SubmitInput(format!("/resume {session_dir}"))
+        }
+        PaletteAction::FocusAgent { target } => {
+            TuiAction::SubmitInput(format!("/focus {target}"))
+        }
+        PaletteAction::SwitchTeam { preset } => {
+            TuiAction::SubmitInput(format!("/team {preset}"))
         }
         PaletteAction::Custom(cmd) => {
             if let Some(eid) = cmd.strip_prefix("rewind_target:") {

@@ -2508,6 +2508,7 @@ dependencies = [
  "qioqio-tools",
  "ratatui",
  "regex",
+ "rusqlite",
  "rustyline",
  "serde",
  "serde_json",

@@ -173,7 +173,19 @@ impl ActorState {
             | SlashCommand::Copy
             | SlashCommand::Distill(_)
             | SlashCommand::ConfirmDistill(_)
-            | SlashCommand::BbWrite { .. } => self.run_ux_slash(cmd, has_active_turn).await,
+            | SlashCommand::BbWrite { .. }
+            | SlashCommand::History(_)
+            | SlashCommand::Seed(_)
+            | SlashCommand::Plan(_)
+            | SlashCommand::Approve
+            | SlashCommand::Mode(_)
+            | SlashCommand::Undo
+            | SlashCommand::Focus(_)
+            | SlashCommand::Kill(_)
+            | SlashCommand::Team(_)
+            | SlashCommand::Retest(_)
+            | SlashCommand::Graph
+            | SlashCommand::Detach => self.run_ux_slash(cmd, has_active_turn).await,
             _ => unreachable!("readonly slash handled above"),
         }
     }
@@ -199,6 +211,7 @@ impl ActorState {
         let prev_locale = self.locale;
         self.profile = cand_profile;
         self.user_aux = cand_aux;
+        self.sync_untrusted_repo();
         self.hud.enabled = self.user_aux.hud_enabled.unwrap_or(true);
         if cand_locale != prev_locale {
             self.set_active_locale(cand_locale);

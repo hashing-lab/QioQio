@@ -25,21 +25,15 @@ use crate::interactive::rewind::{
     build_rewind_timeline, execute_rewind, save_turn_snapshots,
 };
 use crate::interactive::session_ops::{
-    discover_sessions, switch_to_new_session, switch_to_resumed_session,
+    discover_sessions_with_home, switch_to_new_session, switch_to_resumed_session,
 };
 use crate::interactive::slash::{SlashCommand, SlashOutcome, parse_slash_command_localized};
+use crate::interactive::swarm_control::capitalize_role;
 use crate::wiring::is_offline_env;
 use qioqio_core::SteeringMessage;
 
-fn capitalize_role(role: &str) -> String {
-    let mut chars = role.chars();
-    match chars.next() {
-        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-        None => "Agent".to_owned(),
-    }
-}
-
 impl ActorState {
+
     pub(super) fn emit_hud_updated(&self) {
         self.emit(ControllerEvent::HudUpdated(self.hud.clone()));
     }
@@ -119,28 +113,55 @@ impl ActorState {
         let mut need_bb_refresh = false;
         let mut changed = false;
 
+        let agent_key = env.agent_id.as_str();
         match &env.payload {
             EventPayload::ModelRequest { .. } => {
                 self.hud.set_lane(&role_lbl, "thinking");
+                self.hud.push_agent_line(agent_key, "thinking...");
                 changed = true;
             }
             EventPayload::ToolCall { tool_name, .. } => {
                 let step = self.metrics.step_count.saturating_add(1);
                 self.hud
                     .set_lane(&role_lbl, &format!("running {tool_name} (step {step}/{max_steps})"));
+                self.hud.push_agent_line(
+                    agent_key,
+                    format!("tool -> {tool_name} (step {step}/{max_steps})"),
+                );
+                changed = true;
+            }
+            EventPayload::ToolResult {
+                tool_name, output, ..
+            } => {
+                let status = if output.is_error { "ERR" } else { "ok" };
+                self.hud
+                    .push_agent_line(agent_key, format!("tool <- {tool_name}: {status}"));
                 changed = true;
             }
             EventPayload::ModelResponse {
-                usage, tool_calls, ..
+                usage,
+                content,
+                tool_calls,
+                ..
             } => {
                 self.hud.last_input_tokens = usage.input_tokens;
                 if tool_calls.is_empty() {
                     self.hud.set_lane(&role_lbl, "✓");
                 }
+                if !content.trim().is_empty() {
+                    let preview: String = content.trim().lines().next().unwrap_or("").chars().take(160).collect();
+                    self.hud.push_agent_line(agent_key, preview);
+                }
+                changed = true;
+            }
+            EventPayload::SteeringInject { content, source } => {
+                self.hud
+                    .push_agent_line(agent_key, format!("[steering:{source}] {content}"));
                 changed = true;
             }
             EventPayload::ExternalAgentOutput {
                 executor_id,
+                content,
                 is_final,
                 ..
             } => {
@@ -150,10 +171,23 @@ impl ActorState {
                     format!("running {executor_id}")
                 };
                 self.hud.set_lane(&role_lbl, &st);
+                if !content.trim().is_empty() {
+                    let preview: String = content.trim().lines().next().unwrap_or("").chars().take(160).collect();
+                    self.hud
+                        .push_agent_line(agent_key, format!("[{executor_id}] {preview}"));
+                }
                 changed = true;
             }
-            EventPayload::VerificationResult { passed, .. } => {
+            EventPayload::VerificationResult {
+                verifier,
+                passed,
+                summary,
+                ..
+            } => {
                 self.hud.set_lane(&role_lbl, if *passed { "✓" } else { "✗" });
+                let tag = if *passed { "PASS" } else { "FAIL" };
+                self.hud
+                    .push_agent_line(agent_key, format!("[verify {verifier}:{tag}] {summary}"));
                 changed = true;
             }
             EventPayload::BlackboardMutation { .. } => {
@@ -403,7 +437,8 @@ impl ActorState {
                 if has_active_turn {
                     bail!("{}", tr(self.locale, TextKey::ResumeActiveTurnRejected));
                 }
-                let sessions = discover_sessions(&self.workdir, &self.session_dir);
+                let sessions =
+                    discover_sessions_with_home(&self.workdir, &self.session_dir, Some(&self.qioqio_home));
                 if sessions.is_empty() {
                     Ok(SlashOutcome::Output(
                         tr(self.locale, TextKey::ResumeNoSessions).to_owned(),
@@ -512,6 +547,21 @@ impl ActorState {
                     .replace("{path}", &written.display().to_string());
                 Ok(SlashOutcome::Output(msg))
             }
+            SlashCommand::History(query) => self.run_history_slash(query),
+            SlashCommand::Seed(raw) => self.execute_seed_slash(&raw).await,
+            SlashCommand::Plan(arg) => {
+                let mut no_turn = None;
+                self.execute_plan_slash(arg.as_deref(), &mut no_turn).await
+            }
+            SlashCommand::Approve => self.execute_approve_slash(has_active_turn).await,
+            SlashCommand::Mode(arg) => self.execute_mode_slash(arg.as_deref(), has_active_turn).await,
+            SlashCommand::Undo => self.execute_turn05_undo(has_active_turn).await,
+            SlashCommand::Focus(target) => self.execute_focus_slash(target.as_deref()).await,
+            SlashCommand::Kill(agent_id) => self.execute_kill_slash(&agent_id).await,
+            SlashCommand::Team(raw) => self.execute_team_slash(raw.as_deref(), has_active_turn).await,
+            SlashCommand::Retest(target) => self.execute_retest_slash(target.as_deref()).await,
+            SlashCommand::Graph => self.execute_graph_slash().await,
+            SlashCommand::Detach => self.execute_detach_slash().await,
             _ => unreachable!("non-ux slash routed elsewhere"),
         }
     }
@@ -538,12 +588,22 @@ impl ActorState {
             }
             return false;
         }
+        if self.handle_memory_hash_input(&raw) {
+            return false;
+        }
         match parse_slash_command_localized(&raw, self.locale) {
             Err(msg) => {
                 self.emit(ControllerEvent::ErrorNotice(msg));
                 false
             }
-            Ok(Some(cmd)) => match self.run_slash(cmd, active_turn.is_some()).await {
+            Ok(Some(cmd)) => {
+                let slash_res = match cmd {
+                    SlashCommand::Plan(arg) => {
+                        self.execute_plan_slash(arg.as_deref(), active_turn).await
+                    }
+                    other => self.run_slash(other, active_turn.is_some()).await,
+                };
+                match slash_res {
                 Ok(SlashOutcome::Exit) => {
                     crate::interactive::controller_runtime::cancel_and_drain(
                         active_turn,
@@ -591,9 +651,9 @@ impl ActorState {
                     ));
                     false
                 }
-                Ok(SlashOutcome::OpenRewind { .. }) | Ok(SlashOutcome::OpenSessionPicker(_)) => {
-                    false
-                }
+                Ok(SlashOutcome::OpenRewind { .. })
+                | Ok(SlashOutcome::OpenSessionPicker(_))
+                | Ok(SlashOutcome::OpenHistorySearch { .. }) => false,
                 Ok(SlashOutcome::HistorySynced {
                     notice,
                     entries,
@@ -608,8 +668,15 @@ impl ActorState {
                     self.emit(ControllerEvent::ErrorNotice(err.to_string()));
                     false
                 }
-            },
+            }
+            }
             Ok(None) => {
+                if self
+                    .try_handle_at_agent_steering(&raw, active_turn.is_some())
+                    .await
+                {
+                    return false;
+                }
                 if active_turn.is_some() {
                     if let Err(err) = self
                         .base_ctx
@@ -620,6 +687,7 @@ impl ActorState {
                         self.emit(ControllerEvent::ErrorNotice(err.to_string()));
                     }
                 } else {
+                    self.prepare_turn05_before_spawn(&raw).await;
                     let with_files = expand_at_file_references(&self.workdir, &raw);
                     let effective_prompt = if self.pending_bang_outputs.is_empty() {
                         with_files

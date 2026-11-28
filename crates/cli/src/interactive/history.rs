@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::{Context, Result, bail};
@@ -147,6 +148,8 @@ pub struct InteractiveHistoryPlugin {
     meta: PluginMetadata,
     active_history: Arc<RwLock<Vec<ChatMessage>>>,
     turn_prefix_len: StdMutex<Option<usize>>,
+    memory_workdir: Option<PathBuf>,
+    untrusted_repo: Arc<AtomicBool>,
 }
 
 impl InteractiveHistoryPlugin {
@@ -161,7 +164,19 @@ impl InteractiveHistoryPlugin {
             },
             active_history: Arc::new(RwLock::new(initial_history)),
             turn_prefix_len: StdMutex::new(None),
+            memory_workdir: None,
+            untrusted_repo: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_project_memory(
+        mut self,
+        workdir: PathBuf,
+        untrusted_repo: Arc<AtomicBool>,
+    ) -> Self {
+        self.memory_workdir = Some(workdir);
+        self.untrusted_repo = untrusted_repo;
+        self
     }
 
     pub fn history_handle(&self) -> Arc<RwLock<Vec<ChatMessage>>> {
@@ -182,6 +197,22 @@ impl HarnessPlugin for InteractiveHistoryPlugin {
     }
 
     async fn before_model(&self, _ctx: &PluginContext, model_ctx: &mut ModelHookContext<'_>) -> CoreResult<HookDecision> {
+        if let Some(workdir) = &self.memory_workdir
+            && let Some(mem) = crate::interactive::memory_history::load_project_memory_for_prompt(
+                workdir,
+                self.untrusted_repo.load(Ordering::Relaxed),
+            )
+        {
+            let insert_at = model_ctx
+                .messages
+                .iter()
+                .position(|m| m.role != Role::System)
+                .unwrap_or(model_ctx.messages.len());
+            model_ctx.messages.insert(
+                insert_at,
+                ChatMessage::system(format!("[Project Memory (.qioqio/MEMORY.md)]\n{mem}")),
+            );
+        }
         if model_ctx.messages.iter().any(|m| m.role == Role::System && m.content.starts_with("Compaction summary:\n")) {
             return Ok(HookDecision::Continue);
         }

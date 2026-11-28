@@ -18,11 +18,12 @@ use tokio::time::MissedTickBehavior;
 use crate::i18n::{Locale, TextKey, tr};
 use crate::interactive::clipboard_notify::format_osc9_and_bell;
 use crate::interactive::controller::{
-    ControllerEvent, InteractiveSessionController, RunUiState,
+    ControllerCommand, ControllerEvent, InteractiveSessionController, RunUiState,
 };
 use crate::interactive::distill::{self, PendingDistillSkill};
 use crate::interactive::hitl::HitlUiRequest;
 use crate::interactive::interception::{self, InterceptionBanner, InterceptionChoice};
+use crate::interactive::mode_switch::InteractionMode;
 use crate::interactive::onboarding::TuiSetupEvent;
 use crate::interactive::settings::{
     PendingSettingsDiff, effort_label, persist_global_model_defaults,
@@ -46,6 +47,9 @@ pub enum TuiAction {
     ToggleMouse,
     EmitTerminalSeq(String),
     SubmitInput(String),
+    SwitchMode(InteractionMode),
+    FocusHud(Option<String>),
+    UndoTurn05,
     ApplySettingsDiff(PendingSettingsDiff),
     ConfirmDistill(PendingDistillSkill),
     ResolveInterception {
@@ -98,6 +102,10 @@ pub async fn run_tui_with_setup(
     state.set_locale(controller.locale());
     state.set_qioqio_home(controller.qioqio_home().to_path_buf());
     state.set_workdir(controller.workdir().to_path_buf());
+    state.set_session_dir(controller.session_dir().to_path_buf());
+    state.set_untrusted_repo(controller.is_untrusted_repo());
+    state.interaction_mode = controller.interaction_mode();
+    state.plan_mode_active = controller.is_plan_mode();
     while let Ok(ev) = event_rx.try_recv() {
         dispatch_controller_event(&mut state, ev);
     }
@@ -247,6 +255,9 @@ pub async fn run_tui_with_setup(
                                             Ok(SlashOutcome::OpenSessionPicker(sessions)) => {
                                                 state.open_session_picker(sessions);
                                             }
+                                            Ok(SlashOutcome::OpenHistorySearch { query, hits }) => {
+                                                state.open_history_search_from_hits(query, &hits);
+                                            }
                                             Ok(SlashOutcome::HistorySynced { notice, entries, metrics }) => {
                                                 state.replace_history(entries);
                                                 state.metrics = metrics;
@@ -261,6 +272,33 @@ pub async fn run_tui_with_setup(
                                             state.push_error_notice(format!("submit failed: {err}"));
                                         }
                                     }
+                                }
+                                dirty = true;
+                            }
+                            TuiAction::SwitchMode(mode) => {
+                                match execute_slash_command(
+                                    SlashCommand::Mode(Some(mode.cli_token())),
+                                    &controller,
+                                )
+                                .await
+                                {
+                                    Ok(SlashOutcome::Output(out)) => state.push_system_notice(out),
+                                    Err(err) => state.push_error_notice(err.to_string()),
+                                    _ => {}
+                                }
+                                dirty = true;
+                            }
+                            TuiAction::FocusHud(target) => {
+                                if let Err(err) = controller.send(ControllerCommand::FocusHud(target)) {
+                                    state.push_error_notice(err.to_string());
+                                }
+                                dirty = true;
+                            }
+                            TuiAction::UndoTurn05 => {
+                                match execute_slash_command(SlashCommand::Undo, &controller).await {
+                                    Ok(SlashOutcome::Output(out)) => state.push_system_notice(out),
+                                    Err(err) => state.push_error_notice(err.to_string()),
+                                    _ => {}
                                 }
                                 dirty = true;
                             }
@@ -540,11 +578,54 @@ pub fn handle_key_event(state: &mut ChatAppState, key: KeyEvent) -> TuiAction {
             }
             TuiAction::Redraw
         }
+        KeyCode::BackTab => {
+            if state.run_state != RunUiState::Idle {
+                state.push_error_notice(tr(state.locale, TextKey::SettingsActiveTurnRejected));
+                return TuiAction::Redraw;
+            }
+            let next = state.interaction_mode.cycle_next();
+            state.interaction_mode = next.clone();
+            state.plan_mode_active = matches!(next, InteractionMode::PlanMode);
+            state.turn05_banner = None;
+            TuiAction::SwitchMode(next)
+        }
+        KeyCode::Tab if is_shift => {
+            if state.run_state != RunUiState::Idle {
+                state.push_error_notice(tr(state.locale, TextKey::SettingsActiveTurnRejected));
+                return TuiAction::Redraw;
+            }
+            let next = state.interaction_mode.cycle_next();
+            state.interaction_mode = next.clone();
+            state.plan_mode_active = matches!(next, InteractionMode::PlanMode);
+            state.turn05_banner = None;
+            TuiAction::SwitchMode(next)
+        }
+        KeyCode::Char('z') | KeyCode::Char('Z') if is_ctrl => {
+            if state.turn05_banner.is_none() {
+                return TuiAction::None;
+            }
+            if state.run_state != RunUiState::Idle {
+                state.push_system_notice(tr(state.locale, TextKey::Turn05UndoActiveTurnRejected));
+                return TuiAction::Redraw;
+            }
+            if let Some(banner) = state.turn05_banner.take() {
+                state.interaction_mode = banner.previous_mode;
+                state.plan_mode_active =
+                    matches!(state.interaction_mode, InteractionMode::PlanMode);
+            }
+            TuiAction::UndoTurn05
+        }
         KeyCode::Tab => {
             if state.autocomplete_slash() {
                 TuiAction::Redraw
             } else {
-                TuiAction::None
+                let before = state.hud.focused_lane.clone();
+                let next = state.hud.cycle_focus();
+                if before != next {
+                    TuiAction::FocusHud(next)
+                } else {
+                    TuiAction::None
+                }
             }
         }
         KeyCode::PageUp => {

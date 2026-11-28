@@ -40,6 +40,18 @@ fn slash_zh_keywords(name: &str) -> (&'static str, Vec<&'static str>) {
         "/tree" => ("事件树谱系", vec!["事件树", "分支", "tree"]),
         "/bb" => ("查看状态黑板", vec!["黑板", "blackboard"]),
         "/bb write" => ("写入状态黑板", vec!["黑板", "写入", "blackboard"]),
+        "/history" => ("全文检索历史对话 (FTS5)", vec!["历史", "检索", "搜索", "history", "fts5"]),
+        "/seed" => ("导入鉴权流量种子 (.har / curl)", vec!["鉴权", "种子", "抓包", "seed", "har", "curl"]),
+        "/plan" => ("切换只读规划模式 (Plan Mode)", vec!["规划", "只读", "方案", "plan"]),
+        "/approve" => ("批准规划方案并放开写执行", vec!["批准", "放行", "approve", "plan"]),
+        "/focus" => ("切换 Swarm HUD 观察视角", vec!["聚焦", "视角", "泳道", "focus", "hud"]),
+        "/kill" => ("中止卡死的子代理分支", vec!["中止", "终止", "杀掉", "kill", "agent"]),
+        "/team" => ("切换多 Agent 编队预设", vec!["编队", "团队", "预设", "team", "squad", "wolfpack"]),
+        "/retest" => ("重新触发验证复测", vec!["复测", "重测", "验证", "retest", "verify"]),
+        "/graph" => ("查看多 Agent 执行拓扑图", vec!["拓扑", "图谱", "graph", "swarm"]),
+        "/detach" => ("分离会话至后台复用器运行", vec!["分离", "后台", "复用器", "detach", "mux", "tmux"]),
+        "/mode" => ("切换交互模式 (Normal / Plan / 场景)", vec!["模式", "场景", "只读", "mode", "plan", "scenario"]),
+        "/undo" => ("撤销 Turn-0.5 自动装配场景", vec!["撤销", "恢复", "undo", "turn05"]),
         "/quit" | "/exit" => ("退出会话", vec!["退出", "关闭", "quit", "exit"]),
         _ => ("斜杠命令", vec![]),
     }
@@ -63,6 +75,7 @@ pub fn build_command_palette_items(
             "/provider" => PaletteAction::OpenMode(PaletteMode::ProviderPicker),
             "/effort" => PaletteAction::OpenMode(PaletteMode::EffortPicker),
             "/rewind" => PaletteAction::OpenMode(PaletteMode::RewindTimeline),
+            "/history" => PaletteAction::OpenMode(PaletteMode::HistorySearch),
             "/resume" => PaletteAction::SubmitCommand("/resume".to_owned()),
             "/hud" => PaletteAction::SubmitCommand("/hud".to_owned()),
             _ => {
@@ -158,6 +171,47 @@ pub fn build_command_palette_items(
             },
         });
     }
+
+    for (preset, desc_en, desc_zh) in [
+        ("dev-squad", "Switch team preset to dev-squad (architect, worker, reviewer)", "切换编队预设为 dev-squad（architect / worker / reviewer）"),
+        ("audit-wolfpack", "Switch team preset to audit-wolfpack (coordinator, auditor, verifier)", "切换编队预设为 audit-wolfpack（coordinator / auditor / verifier）"),
+        ("ctf-strike", "Switch team preset to ctf-strike (recon, exploiter, reporter)", "切换编队预设为 ctf-strike（recon / exploiter / reporter）"),
+    ] {
+        items.push(PaletteItem {
+            id: format!("team:{preset}"),
+            section: PaletteSection::InfraAndRoles,
+            slash_alias: Some(format!("/team {preset}")),
+            label_en: format!("Team: {preset}"),
+            label_zh: format!("编队预设: {preset}"),
+            desc_en: desc_en.to_owned(),
+            desc_zh: desc_zh.to_owned(),
+            keywords: vec!["/team".to_owned(), preset.to_owned(), "编队".to_owned()],
+            value_display: None,
+            kv_impact: Some(KvCacheImpact::Live),
+            durability: None,
+            scope: None,
+            action: PaletteAction::SwitchTeam {
+                preset: preset.to_owned(),
+            },
+        });
+    }
+    items.push(PaletteItem {
+        id: "focus:main".to_owned(),
+        section: PaletteSection::InfraAndRoles,
+        slash_alias: Some("/focus main".to_owned()),
+        label_en: "Focus HUD: main".to_owned(),
+        label_zh: "切换 HUD 视角: main".to_owned(),
+        desc_en: "Reset Swarm HUD view to main coordinator aggregate stream".to_owned(),
+        desc_zh: "将 Swarm HUD 观察视角恢复为主控汇总流 (main)".to_owned(),
+        keywords: vec!["/focus".to_owned(), "main".to_owned(), "hud".to_owned(), "聚焦".to_owned()],
+        value_display: None,
+        kv_impact: Some(KvCacheImpact::Live),
+        durability: None,
+        scope: None,
+        action: PaletteAction::FocusAgent {
+            target: "main".to_owned(),
+        },
+    });
 
     for model in [
         "claude-sonnet-4-5",

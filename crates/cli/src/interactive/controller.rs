@@ -1,16 +1,15 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
-use async_trait::async_trait;
 use qioqio_core::{
-    AgentExecutor, AgentId, AgentRunOutcome, BlackboardStore, ChatMessage, CoreError, CoreResult,
-    DefaultSessionState, EngineConfig, EventEnvelope, EventLog, EventPayload, ExecutionContext,
-    ExecutorRegistry, HarnessEngine, HarnessPlugin, JsonlTreeEventLog, LlmProvider, LlmRequest,
-    LlmResponse, SessionId, SessionState, SnapshotCapable, SnapshotId, ToolDispatcher,
-    WorktreeMergeQueue,
+    AgentExecutor, AgentId, AgentRunOutcome, BlackboardStore, ChatMessage, DefaultSessionState,
+    EngineConfig, EventEnvelope, EventLog, EventPayload, ExecutionContext, ExecutorRegistry,
+    HarnessEngine, HarnessPlugin, JsonlTreeEventLog, LlmProvider, SessionId, SessionState,
+    SnapshotCapable, SnapshotId, ToolDispatcher, WorktreeMergeQueue,
 };
 use qioqio_llm::PrefixStabilityGuard;
 use qioqio_plugins::m02_progressive_skills::ProgressiveSkillsPlugin;
@@ -24,6 +23,7 @@ use crate::auth::scanner::ScannerEnv;
 use crate::auth::store::collect_active_secret_literals;
 use crate::commands::ChatArgs;
 use crate::i18n::Locale;
+use crate::interactive::backend_hook::{ControllerBackendHook, OfflineDefaultBackendHook};
 use crate::interactive::distill::PendingDistillSkill;
 use crate::interactive::history::{
     InteractiveHistoryPlugin, PersistentSandboxPlugin, ProxyObserverTx, event_to_transcript_entry,
@@ -33,6 +33,11 @@ pub use crate::interactive::history::{RunUiState, SessionMetrics, TranscriptEntr
 use crate::interactive::hitl::{ChannelHitlApprover, HitlUiRequest};
 use crate::interactive::hud::SwarmHudState;
 use crate::interactive::interception::{InterceptionBanner, InterceptionChoice};
+use crate::interactive::mode_switch::{
+    InteractionMode, Turn05Banner, Turn05RollbackSnapshot,
+    apply_scenario_overlay_preserving_prefix, read_project_default_scenario,
+};
+use crate::interactive::plan_lease::{PlanModePlugin, TaskScopedLeaseManager};
 use crate::interactive::rewind::{
     RewindTurnNode, build_rewind_timeline, ensure_session_dir_git_excluded, init_snapshot_provider,
     load_turn_snapshots,
@@ -43,6 +48,7 @@ use crate::interactive::turn_exec::{
     TurnRuntime, build_role_executors_with_guards, execute_turn_once, hitl_proxy_loop,
     resolve_effective_default_role,
 };
+use crate::interactive::controller_runtime::CompactPlaceholderLlm;
 use crate::mock_script::ScriptedMockLlm;
 use crate::policy::{
     EventEnrichingSession, RubricNormalizingLlm, RuntimePolicyPlugin, SafetyObservingDispatcher,
@@ -80,8 +86,39 @@ impl ControllerConfig {
     }
 }
 
+pub use crate::interactive::mode_switch::{
+    is_untrusted_env, is_untrusted_env_value, is_untrusted_profile, is_untrusted_user_aux,
+};
+
+#[derive(Clone)]
+pub struct ControllerSpawnOptions {
+    pub user_aux: Option<UserAuxConfig>,
+    pub backend_hook: Arc<dyn ControllerBackendHook>,
+    pub untrusted_repo: bool,
+    pub explicit_profile: bool,
+}
+
+impl Default for ControllerSpawnOptions {
+    fn default() -> Self {
+        Self {
+            user_aux: None,
+            backend_hook: Arc::new(OfflineDefaultBackendHook),
+            untrusted_repo: false,
+            explicit_profile: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
-pub enum ControllerCommand { SubmitInput(String), CancelTurn, Shutdown }
+pub enum ControllerCommand {
+    SubmitInput(String),
+    CancelTurn,
+    Shutdown,
+    CycleMode,
+    SwitchMode(InteractionMode),
+    UndoTurn05,
+    FocusHud(Option<String>),
+}
 
 #[derive(Clone, Debug)]
 pub enum ControllerEvent {
@@ -91,6 +128,12 @@ pub enum ControllerEvent {
     MetricsUpdated(SessionMetrics),
     HistoryReplaced(Vec<TranscriptEntry>),
     LocaleChanged(Locale),
+    ModeChanged {
+        mode: InteractionMode,
+        scenario_id: String,
+        plan_active: bool,
+    },
+    Turn05AutoSwitched(Option<Turn05Banner>),
     SettingsSynced {
         profile: Box<ProfileConfig>,
         user_aux: Box<UserAuxConfig>,
@@ -118,16 +161,6 @@ pub(super) enum ActorMessage {
     },
 }
 
-pub(super) struct CompactPlaceholderLlm;
-
-#[async_trait]
-impl LlmProvider for CompactPlaceholderLlm {
-    fn provider_id(&self) -> &str { "compact-placeholder" }
-    async fn complete(&self, _req: LlmRequest) -> CoreResult<LlmResponse> {
-        Err(CoreError::InvalidState("compact placeholder LLM cannot execute model turns".to_owned()))
-    }
-}
-
 /// Shared UI-agnostic controller handle driving multi-turn interactive `chat` sessions.
 #[derive(Clone)]
 pub struct InteractiveSessionController {
@@ -141,10 +174,15 @@ pub struct InteractiveSessionController {
     blackboard: Arc<dyn BlackboardStore>,
     session: Arc<dyn SessionState>,
     history_plugin: Arc<InteractiveHistoryPlugin>,
+    plan_plugin: Arc<PlanModePlugin>,
+    lease_manager: Arc<TaskScopedLeaseManager>,
     persistent_sandbox: Arc<PersistentSandboxPlugin>,
     metrics_snapshot: Arc<StdRwLock<SessionMetrics>>,
     shared_locale: Arc<StdRwLock<Locale>>,
+    shared_mode: Arc<StdRwLock<InteractionMode>>,
     shared_guards: Arc<StdRwLock<Vec<Arc<PrefixStabilityGuard>>>>,
+    backend_hook: Arc<dyn ControllerBackendHook>,
+    shared_untrusted: Arc<AtomicBool>,
     qioqio_home: PathBuf,
     workdir: PathBuf,
 }
@@ -153,30 +191,59 @@ impl InteractiveSessionController {
     pub async fn spawn(
         config: ControllerConfig,
     ) -> Result<(Self, mpsc::UnboundedReceiver<ControllerEvent>, mpsc::Receiver<HitlUiRequest>)> {
-        let explicit_home = config.qioqio_home.is_some();
-        let user_aux = if !cfg!(test) || explicit_home {
-            let home = config
-                .qioqio_home
-                .clone()
-                .unwrap_or_else(|| QioqioHome::resolve(None));
-            load_user_aux_from_home(&home)
-        } else {
-            UserAuxConfig::default()
-        };
-        Self::spawn_with_user_aux(config, user_aux).await
+        Self::spawn_with_options(config, ControllerSpawnOptions::default()).await
     }
 
     pub async fn spawn_with_user_aux(
         config: ControllerConfig,
         user_aux: UserAuxConfig,
     ) -> Result<(Self, mpsc::UnboundedReceiver<ControllerEvent>, mpsc::Receiver<HitlUiRequest>)> {
+        Self::spawn_with_options(
+            config,
+            ControllerSpawnOptions {
+                user_aux: Some(user_aux),
+                ..ControllerSpawnOptions::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn spawn_with_options(
+        config: ControllerConfig,
+        options: ControllerSpawnOptions,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<ControllerEvent>, mpsc::Receiver<HitlUiRequest>)> {
+        let explicit_home = config.qioqio_home.is_some();
+        let user_aux = match options.user_aux {
+            Some(aux) => aux,
+            None => {
+                if !cfg!(test) || explicit_home {
+                    let home = config
+                        .qioqio_home
+                        .clone()
+                        .unwrap_or_else(|| QioqioHome::resolve(None));
+                    load_user_aux_from_home(&home)
+                } else {
+                    UserAuxConfig::default()
+                }
+            }
+        };
+        let backend_hook = options.backend_hook;
+        let untrusted_forced =
+            options.untrusted_repo || is_untrusted_env() || is_untrusted_user_aux(&user_aux);
         if !config.workdir.exists() || !config.workdir.is_dir() {
             bail!("chat workdir '{}' does not exist or is not a directory", config.workdir.display());
         }
         let workspace_root = std::fs::canonicalize(&config.workdir).unwrap_or_else(|_| config.workdir.clone());
         ensure_qioqio_git_excluded(&workspace_root);
 
-        let profile = config.profile;
+        let mut profile = config.profile;
+        if !options.explicit_profile
+            && profile.scenario.id == "software-dev"
+            && let Some(saved_scenario) = read_project_default_scenario(&workspace_root)
+            && saved_scenario != "software-dev"
+        {
+            apply_scenario_overlay_preserving_prefix(&mut profile, &saved_scenario);
+        }
         let bb_backend = profile.plugins.config.m04_state_blackboard.backend;
         let session_id = SessionId::new();
         let (session_dir, log_path, bb_path, is_resumed) = resolve_session_paths(
@@ -254,7 +321,12 @@ impl InteractiveSessionController {
             )
             .with_proxy_observer(proxy_source.clone(), proxy_reg_tx.clone()),
         );
-        let history_plugin = Arc::new(InteractiveHistoryPlugin::new(initial_history));
+        let untrusted_repo = untrusted_forced || is_untrusted_profile(&profile);
+        let shared_untrusted = Arc::new(AtomicBool::new(untrusted_repo));
+        let history_plugin = Arc::new(
+            InteractiveHistoryPlugin::new(initial_history)
+                .with_project_memory(workspace_root.clone(), Arc::clone(&shared_untrusted)),
+        );
         let mut role_llms: BTreeMap<String, RoleLlmWithGuard> = BTreeMap::new();
         let mut extra_guards: Vec<Arc<PrefixStabilityGuard>> = Vec::new();
         let reviewer_llm = if mock_script.is_some() || !is_offline_env() {
@@ -282,10 +354,14 @@ impl InteractiveSessionController {
         let safety_guard = assembled.safety_guard;
         let runtime_policy = assembled.runtime_policy;
         let progressive_skills = assembled.progressive_skills;
-        plugins.mount(
-            Arc::clone(&history_plugin) as Arc<dyn HarnessPlugin>,
-            &mut *tool_registry.write().map_err(|_| anyhow!("tool registry lock poisoned"))?,
-        )?;
+        let plan_plugin = Arc::new(PlanModePlugin::new());
+        let lease_manager = Arc::new(TaskScopedLeaseManager::new());
+        {
+            let mut reg_guard = tool_registry.write().map_err(|_| anyhow!("tool registry lock poisoned"))?;
+            plugins.mount(Arc::clone(&history_plugin) as Arc<dyn HarnessPlugin>, &mut reg_guard)?;
+            plugins.mount(Arc::clone(&plan_plugin) as Arc<dyn HarnessPlugin>, &mut reg_guard)?;
+            plugins.mount(Arc::clone(&lease_manager) as Arc<dyn HarnessPlugin>, &mut reg_guard)?;
+        }
 
         let m05 = &profile.plugins.config.m05_context_hygiene;
         let engine_config = EngineConfig {
@@ -337,9 +413,16 @@ impl InteractiveSessionController {
         let (hitl_state_tx, hitl_state_rx) = mpsc::unbounded_channel();
         let metrics_snapshot = Arc::new(StdRwLock::new(initial_metrics.clone()));
         let shared_locale = Arc::new(StdRwLock::new(config.locale));
+        let interaction_mode = InteractionMode::from_scenario_id(&profile.scenario.id);
+        let shared_mode = Arc::new(StdRwLock::new(interaction_mode.clone()));
         let shared_guards = Arc::new(StdRwLock::new(Vec::new()));
         let hud = SwarmHudState { enabled: user_aux.hud_enabled.unwrap_or(true), ..SwarmHudState::default() };
         let _ = event_tx.send(ControllerEvent::LocaleChanged(config.locale));
+        let _ = event_tx.send(ControllerEvent::ModeChanged {
+            mode: interaction_mode.clone(),
+            scenario_id: profile.scenario.id.clone(),
+            plan_active: false,
+        });
         let _ = event_tx.send(ControllerEvent::MetricsUpdated(initial_metrics.clone()));
         let _ = event_tx.send(ControllerEvent::HudUpdated(hud.clone()));
         let _ = event_tx.send(ControllerEvent::SettingsSynced {
@@ -356,7 +439,10 @@ impl InteractiveSessionController {
 
         let mut actor_state = ActorState {
             profile, effective_default_role, default_model, base_ctx, enriching_session,
-            history_plugin: Arc::clone(&history_plugin), persistent_sandbox: Arc::clone(&persistent_sandbox),
+            history_plugin: Arc::clone(&history_plugin),
+            plan_plugin: Arc::clone(&plan_plugin),
+            lease_manager: Arc::clone(&lease_manager),
+            persistent_sandbox: Arc::clone(&persistent_sandbox),
             compact_engine, role_executors, role_llms, extra_guards,
             shared_guards: Arc::clone(&shared_guards),
             merge_queue, mock_script, metrics: initial_metrics,
@@ -364,6 +450,13 @@ impl InteractiveSessionController {
             event_tx, shutdown_tx, obs_tx,
             locale: config.locale,
             shared_locale: Arc::clone(&shared_locale),
+            interaction_mode: interaction_mode.clone(),
+            pre_plan_mode: interaction_mode,
+            shared_mode: Arc::clone(&shared_mode),
+            explicit_profile: options.explicit_profile,
+            mode_manually_selected: false,
+            turn05_attempted: is_resumed,
+            turn05_snapshot: None,
             qioqio_home: qioqio_home.clone(),
             workdir: workspace_root.clone(),
             session_dir: session_dir.clone(),
@@ -395,6 +488,11 @@ impl InteractiveSessionController {
             pending_bang_outputs: Vec::new(),
             turn_started_at: None,
             hud,
+            active_team_roles: Vec::new(),
+            backend_hook: Arc::clone(&backend_hook),
+            untrusted_repo,
+            untrusted_forced,
+            shared_untrusted: Arc::clone(&shared_untrusted),
         };
         actor_state.sync_shared_guards();
         actor_state.refresh_hud_from_blackboard().await;
@@ -407,8 +505,9 @@ impl InteractiveSessionController {
 
         let handle = Self {
             actor_tx, shutdown_rx, session_id, session_dir, log_path, bb_path,
-            event_log, blackboard, session, history_plugin, persistent_sandbox, metrics_snapshot,
-            shared_locale, shared_guards, qioqio_home, workdir: workspace_root,
+            event_log, blackboard, session, history_plugin, plan_plugin, lease_manager,
+            persistent_sandbox, metrics_snapshot, shared_locale, shared_mode, shared_guards,
+            backend_hook, shared_untrusted, qioqio_home, workdir: workspace_root,
         };
         if let Some(prompt) = config.initial_prompt && !prompt.trim().is_empty() {
             handle.submit_input(prompt).await?;
@@ -452,6 +551,13 @@ impl InteractiveSessionController {
     pub fn blackboard(&self) -> &Arc<dyn BlackboardStore> { &self.blackboard }
     pub fn session(&self) -> &Arc<dyn SessionState> { &self.session }
     pub fn history_plugin(&self) -> &Arc<InteractiveHistoryPlugin> { &self.history_plugin }
+    pub fn plan_plugin(&self) -> &Arc<PlanModePlugin> { &self.plan_plugin }
+    pub fn is_plan_mode(&self) -> bool { self.plan_plugin.is_active() }
+    pub fn lease_manager(&self) -> &Arc<TaskScopedLeaseManager> { &self.lease_manager }
+    pub async fn active_turn_leases(&self) -> Vec<String> { self.lease_manager.active_lease_ids().await }
+    pub fn interaction_mode(&self) -> InteractionMode {
+        self.shared_mode.read().map(|g| g.clone()).unwrap_or_default()
+    }
     pub fn persistent_sandbox(&self) -> &Arc<PersistentSandboxPlugin> { &self.persistent_sandbox }
     pub fn metrics_snapshot(&self) -> SessionMetrics {
         self.metrics_snapshot.read().map(|g| g.clone()).unwrap_or_default()
@@ -464,6 +570,12 @@ impl InteractiveSessionController {
     }
     pub fn workdir(&self) -> &Path {
         &self.workdir
+    }
+    pub fn backend_hook(&self) -> &Arc<dyn ControllerBackendHook> {
+        &self.backend_hook
+    }
+    pub fn is_untrusted_repo(&self) -> bool {
+        self.shared_untrusted.load(Ordering::Relaxed)
     }
     pub fn prefix_guard_epochs(&self) -> Vec<u64> {
         self.shared_guards
@@ -488,6 +600,8 @@ pub(super) struct ActorState {
     pub(super) base_ctx: ExecutionContext,
     pub(super) enriching_session: Arc<EventEnrichingSession>,
     pub(super) history_plugin: Arc<InteractiveHistoryPlugin>,
+    pub(super) plan_plugin: Arc<PlanModePlugin>,
+    pub(super) lease_manager: Arc<TaskScopedLeaseManager>,
     pub(super) persistent_sandbox: Arc<PersistentSandboxPlugin>,
     pub(super) compact_engine: Arc<HarnessEngine>,
     pub(super) role_executors: BTreeMap<String, Arc<dyn AgentExecutor>>,
@@ -504,6 +618,13 @@ pub(super) struct ActorState {
     pub(super) obs_tx: mpsc::UnboundedSender<EventEnvelope>,
     pub(super) locale: Locale,
     pub(super) shared_locale: Arc<StdRwLock<Locale>>,
+    pub(super) interaction_mode: InteractionMode,
+    pub(super) pre_plan_mode: InteractionMode,
+    pub(super) shared_mode: Arc<StdRwLock<InteractionMode>>,
+    pub(super) explicit_profile: bool,
+    pub(super) mode_manually_selected: bool,
+    pub(super) turn05_attempted: bool,
+    pub(super) turn05_snapshot: Option<Turn05RollbackSnapshot>,
     pub(super) qioqio_home: PathBuf,
     pub(super) workdir: PathBuf,
     pub(super) session_dir: PathBuf,
@@ -535,9 +656,22 @@ pub(super) struct ActorState {
     pub(super) pending_bang_outputs: Vec<String>,
     pub(super) turn_started_at: Option<Instant>,
     pub(super) hud: SwarmHudState,
+    pub(super) active_team_roles: Vec<String>,
+    pub(super) backend_hook: Arc<dyn ControllerBackendHook>,
+    pub(super) untrusted_repo: bool,
+    pub(super) untrusted_forced: bool,
+    pub(super) shared_untrusted: Arc<AtomicBool>,
 }
 
 impl ActorState {
+    pub(super) fn sync_untrusted_repo(&mut self) {
+        self.untrusted_repo = self.untrusted_forced
+            || is_untrusted_profile(&self.profile)
+            || is_untrusted_user_aux(&self.user_aux);
+        self.shared_untrusted
+            .store(self.untrusted_repo, Ordering::Relaxed);
+    }
+
     pub(super) fn emit(&self, ev: ControllerEvent) { let _ = self.event_tx.send(ev); }
 
     pub(super) async fn register_secrets(&self, secrets: Vec<String>) {
@@ -610,6 +744,7 @@ impl ActorState {
             role_llms: self.role_llms.clone(),
             merge_queue: self.merge_queue.clone(),
             mock_script: self.mock_script.clone(),
+            plan_mode_active: self.plan_plugin.is_active(),
         };
         let history_handle = self.history_plugin.history_handle();
         tokio::spawn(async move {
