@@ -6,6 +6,7 @@ pub mod docker;
 pub mod error;
 pub mod local;
 pub mod net_proxy;
+pub mod net_proxy_guard;
 pub mod os_sandbox;
 pub mod snapshot;
 pub mod worktree;
@@ -19,7 +20,8 @@ pub use docker::{
 pub use error::{SandboxError, SandboxResult};
 pub use local::LocalProcessProvider;
 pub use net_proxy::{
-    BlockedNetEvent, ScopedNetProxy, ScopedNetworkPolicy, cidr_allowed, domain_allowed,
+    BlockedNetEvent, HARNESS_POLICY_BLOCK_NOTE, HARNESS_POLICY_BLOCK_PREFIX, ScopedNetProxy,
+    ScopedNetProxyConfig, ScopedNetworkPolicy, cidr_allowed, domain_allowed,
     is_cloud_metadata_host, is_cloud_metadata_ip,
 };
 pub use os_sandbox::{

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -88,6 +89,72 @@ fn is_control_or_non_model_error(err: &CoreError) -> bool {
     )
 }
 
+/// Classifies whether an error represents an HTTP 429 / rate-limit failure.
+pub fn is_rate_limit_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Model(msg) => {
+            if msg.contains("[permanent:") {
+                return false;
+            }
+            if msg.contains("[transient:429]") {
+                return true;
+            }
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("429")
+                || lower.contains("rate limit")
+                || lower.contains("too many requests")
+        }
+        _ => false,
+    }
+}
+
+/// Thread-safe 429 / rate-limit telemetry shared between [`FailoverProviderPool`]
+/// and downstream orchestrators (e.g. R7 concurrency serialization).
+#[derive(Debug, Default)]
+pub struct RateLimitTracker {
+    consecutive_429: AtomicU32,
+    total_429: AtomicU64,
+}
+
+impl RateLimitTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a 429 / rate-limit observation, incrementing both consecutive and total counters.
+    pub fn observe_429(&self) {
+        let mut cur = self.consecutive_429.load(Ordering::SeqCst);
+        while let Err(next) = self.consecutive_429.compare_exchange_weak(
+            cur,
+            cur.saturating_add(1),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            cur = next;
+        }
+        self.total_429.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Resets `consecutive_429` to zero (e.g. after a successful response) while preserving
+    /// the cumulative `total_429` counter.
+    pub fn reset(&self) {
+        self.consecutive_429.store(0, Ordering::SeqCst);
+    }
+
+    pub fn consecutive_429(&self) -> u32 {
+        self.consecutive_429.load(Ordering::SeqCst)
+    }
+
+    pub fn total_429(&self) -> u64 {
+        self.total_429.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` when `threshold > 0` and `consecutive_429 >= threshold`.
+    pub fn is_rate_limited(&self, threshold: u32) -> bool {
+        threshold > 0 && self.consecutive_429() >= threshold
+    }
+}
+
 /// Priority-ordered multi-provider failover pool with per-provider cooldown tracking
 /// and automatic recovery once cooldown expires.
 pub struct FailoverProviderPool {
@@ -95,6 +162,7 @@ pub struct FailoverProviderPool {
     targets: Vec<FailoverTarget>,
     config: FailoverConfig,
     cooldown_until: Mutex<Vec<Option<Instant>>>,
+    rate_limit_tracker: Arc<RateLimitTracker>,
 }
 
 impl FailoverProviderPool {
@@ -114,6 +182,7 @@ impl FailoverProviderPool {
             targets,
             config,
             cooldown_until: Mutex::new(vec![None; len]),
+            rate_limit_tracker: Arc::new(RateLimitTracker::new()),
         })
     }
 
@@ -124,6 +193,17 @@ impl FailoverProviderPool {
     ) -> CoreResult<Self> {
         let targets = providers.into_iter().map(FailoverTarget::new).collect();
         Self::new(pool_id, targets, config)
+    }
+
+    /// Attaches an externally shared [`RateLimitTracker`] to this failover pool.
+    pub fn with_rate_limit_tracker(mut self, tracker: Arc<RateLimitTracker>) -> Self {
+        self.rate_limit_tracker = tracker;
+        self
+    }
+
+    /// Returns a handle to the [`RateLimitTracker`] updated by this pool.
+    pub fn rate_limit_tracker(&self) -> Arc<RateLimitTracker> {
+        Arc::clone(&self.rate_limit_tracker)
     }
 
     pub fn config(&self) -> FailoverConfig {
@@ -213,8 +293,14 @@ impl LlmProvider for FailoverProviderPool {
             let target = &self.targets[idx];
             let req = Self::prepare_request(&request, target);
             match target.provider.complete(req).await {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => {
+                    self.rate_limit_tracker.reset();
+                    return Ok(resp);
+                }
                 Err(err) => {
+                    if is_rate_limit_error(&err) {
+                        self.rate_limit_tracker.observe_429();
+                    }
                     if !self.should_failover(&err) {
                         return Err(err);
                     }
@@ -248,10 +334,17 @@ impl LlmProvider for FailoverProviderPool {
             match target.provider.stream(req).await {
                 Ok(mut inner_rx) => match inner_rx.recv().await {
                     Some(Ok(first_chunk)) => {
+                        self.rate_limit_tracker.reset();
                         let (tx, rx) = tokio::sync::mpsc::channel(64);
                         if tx.send(Ok(first_chunk)).await.is_ok() {
+                            let tracker = Arc::clone(&self.rate_limit_tracker);
                             tokio::spawn(async move {
                                 while let Some(item) = inner_rx.recv().await {
+                                    if let Err(err) = &item
+                                        && is_rate_limit_error(err)
+                                    {
+                                        tracker.observe_429();
+                                    }
                                     if tx.send(item).await.is_err() {
                                         break;
                                     }
@@ -261,6 +354,9 @@ impl LlmProvider for FailoverProviderPool {
                         return Ok(rx);
                     }
                     Some(Err(err)) => {
+                        if is_rate_limit_error(&err) {
+                            self.rate_limit_tracker.observe_429();
+                        }
                         if !self.should_failover(&err) {
                             return Err(err);
                         }
@@ -268,11 +364,15 @@ impl LlmProvider for FailoverProviderPool {
                         failures.push(format!("{}: {err}", target.provider.provider_id()));
                     }
                     None => {
+                        self.rate_limit_tracker.reset();
                         let (_tx, rx) = tokio::sync::mpsc::channel(1);
                         return Ok(rx);
                     }
                 },
                 Err(err) => {
+                    if is_rate_limit_error(&err) {
+                        self.rate_limit_tracker.observe_429();
+                    }
                     if !self.should_failover(&err) {
                         return Err(err);
                     }
