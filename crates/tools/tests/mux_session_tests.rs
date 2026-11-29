@@ -62,13 +62,13 @@ async fn builtin_mux_full_lifecycle() {
         ..MuxConfig::default()
     };
     let mgr = MuxSessionManager::new(cfg, ws.path()).unwrap();
-    assert_eq!(mgr.backend_kind(), MuxBackendKind::BuiltinMux);
+    assert_eq!(mgr.backend_kind(), MuxBackendKind::Builtin);
     assert!(mgr.socket_path().is_none());
 
     let env = BTreeMap::from([("MUX_TEST_VAR".to_owned(), "hello_mux_env".to_owned())]);
     let info = mgr.new_session("s1", "sh", ws.path(), &env).await.unwrap();
     assert_eq!(info.id, "s1");
-    assert_eq!(info.backend, MuxBackendKind::BuiltinMux);
+    assert_eq!(info.backend, MuxBackendKind::Builtin);
     assert!(info.alive);
 
     // Duplicate session ID must fail

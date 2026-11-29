@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "case_id": "p1_truster",
+  "source": "dvd",
+  "dvd_tag": "v4.1.0",
+  "label": "vulnerable",
+  "title": "Unprivileged arbitrary call from the flash-loan entry point",
+  "dvd_dir": "truster",
+  "libs": [
+    "forge-std",
+    "openzeppelin-contracts",
+    "solmate"
+  ],
+  "exploit": [
+    "exploit/TrusterPoolExploit.t.sol"
+  ],
+  "regression": [
+    "regression/TrusterPool.t.sol"
+  ],
+  "support": [],
+  "mechanism": "access_control",
+  "severity": "critical",
+  "summary": "flashLoan(amount, borrower, target, data) forwards attacker-supplied calldata to an attacker-chosen target from the pool's own context. An approval on the pool's token is enough to drain it.",
+  "root_causes": [
+    {
+      "contract": "TrusterLenderPool",
+      "function": "flashLoan"
+    }
+  ]
+}

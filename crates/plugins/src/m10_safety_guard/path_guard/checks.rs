@@ -1,0 +1,276 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use globset::GlobSet;
+use qioqio_core::{CoreError, CoreResult, PluginContext, ToolContext};
+use qioqio_sandbox::net_proxy_guard::format_harness_policy_block;
+use serde_json::Value;
+
+use super::ai_ignore::AiIgnoreRules;
+use super::canonicalize::canonicalize_with_nonexistent_tail;
+
+pub const STRUCTURED_FILE_TOOLS: &[&str] = &[
+    "read",
+    "write",
+    "hashline_edit",
+    "apply_patch",
+    "audited_rg",
+    "ast_grep_wrapper",
+];
+pub const WRITE_FILE_TOOLS: &[&str] = &["write", "hashline_edit", "apply_patch"];
+
+fn clean_patch_header(raw: &str, strip_prefix: usize) -> Option<String> {
+    let p = raw.split('\t').next().unwrap_or(raw).trim().trim_matches('"');
+    if p.is_empty() || p == "/dev/null" {
+        return None;
+    }
+    if strip_prefix == 1
+        && let Some(r) = p.strip_prefix("a/").or_else(|| p.strip_prefix("b/"))
+    {
+        return Some(r.to_owned());
+    }
+    Some(p.to_owned())
+}
+
+pub fn extract_structured_tool_paths(tool_name: &str, args: &Value) -> Vec<String> {
+    if !STRUCTURED_FILE_TOOLS.contains(&tool_name) {
+        return Vec::new();
+    }
+    let mut out = BTreeSet::new();
+    for key in ["path", "file_path", "cwd", "dir", "target"] {
+        if let Some(s) = args
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert(
+                s.strip_prefix("file://localhost")
+                    .or_else(|| s.strip_prefix("file://"))
+                    .unwrap_or(s)
+                    .to_owned(),
+            );
+        }
+    }
+    if let Some(arr) = args.get("paths").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.insert(
+                    s.strip_prefix("file://localhost")
+                        .or_else(|| s.strip_prefix("file://"))
+                        .unwrap_or(s)
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    if tool_name == "apply_patch"
+        && let Some(patch) = args
+            .get("patch")
+            .or_else(|| args.get("diff"))
+            .and_then(Value::as_str)
+    {
+        let strip = args
+            .get("strip_prefix")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as usize;
+        for line in patch.lines() {
+            let t = line.trim_start();
+            if let Some(r) = line.strip_prefix("--- ").or_else(|| line.strip_prefix("+++ ")) {
+                if let Some(c) = clean_patch_header(r, strip) {
+                    out.insert(c);
+                }
+            } else if let Some(r) = t
+                .strip_prefix("*** Update File: ")
+                .or_else(|| t.strip_prefix("*** Add File: "))
+                .or_else(|| t.strip_prefix("*** Delete File: "))
+                .or_else(|| t.strip_prefix("*** Move to: "))
+                && let Some(c) = clean_patch_header(r, 0)
+            {
+                out.insert(c);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn resolve_roots(base: &Path, paths: &[PathBuf]) -> CoreResult<Vec<PathBuf>> {
+    paths
+        .iter()
+        .map(|p| {
+            let abs = if p.is_absolute() {
+                p.clone()
+            } else {
+                base.join(p)
+            };
+            canonicalize_with_nonexistent_tail(&abs).map_err(CoreError::Io)
+        })
+        .collect()
+}
+
+pub(super) fn is_canon_ai_ignored(
+    ai_ignore: &AiIgnoreRules,
+    canon: &Path,
+    canon_work_dir: Option<&Path>,
+    canon_ws_root: Option<&Path>,
+) -> Option<bool> {
+    let mut matched_root = false;
+    if let Some(wd) = canon_work_dir
+        && let Ok(rel) = canon.strip_prefix(wd)
+    {
+        matched_root = true;
+        if ai_ignore.is_ignored(rel) {
+            return Some(true);
+        }
+    }
+    if let Some(ws) = canon_ws_root
+        && let Ok(rel) = canon.strip_prefix(ws)
+    {
+        matched_root = true;
+        if ai_ignore.is_ignored(rel) {
+            return Some(true);
+        }
+    }
+    matched_root.then_some(false)
+}
+
+fn is_path_ai_ignored(
+    ai_ignore: &AiIgnoreRules,
+    canon: &Path,
+    raw: &str,
+    canon_work_dir: Option<&Path>,
+    canon_ws_root: Option<&Path>,
+) -> bool {
+    if ai_ignore.is_empty() {
+        return false;
+    }
+    if is_canon_ai_ignored(ai_ignore, canon, canon_work_dir, canon_ws_root) == Some(true) {
+        return true;
+    }
+    let raw_p = Path::new(raw);
+    !raw_p.is_absolute() && ai_ignore.is_ignored(raw_p)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_structured_tool_paths(
+    ctx: &PluginContext,
+    tool_ctx: &ToolContext,
+    tool_name: &str,
+    args: &Value,
+    allowed_paths: &[PathBuf],
+    writable_paths: Option<&[PathBuf]>,
+    allow_work_dir: bool,
+    sensitive_globset: &GlobSet,
+) -> CoreResult<()> {
+    check_structured_tool_paths_with_options(
+        ctx,
+        tool_ctx,
+        tool_name,
+        args,
+        allowed_paths,
+        writable_paths,
+        allow_work_dir,
+        sensitive_globset,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_structured_tool_paths_with_options(
+    ctx: &PluginContext,
+    tool_ctx: &ToolContext,
+    tool_name: &str,
+    args: &Value,
+    allowed_paths: &[PathBuf],
+    writable_paths: Option<&[PathBuf]>,
+    allow_work_dir: bool,
+    sensitive_globset: &GlobSet,
+    enforce_ai_ignore_files: bool,
+) -> CoreResult<()> {
+    let candidates = extract_structured_tool_paths(tool_name, args);
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let canon_work_dir = canonicalize_with_nonexistent_tail(&tool_ctx.work_dir).ok();
+    let canon_ws_root = canonicalize_with_nonexistent_tail(&ctx.workspace_root).ok();
+
+    let mut allowed_roots = Vec::new();
+    if allow_work_dir {
+        allowed_roots.push(canonicalize_with_nonexistent_tail(&tool_ctx.work_dir)?);
+        if ctx.workspace_root != tool_ctx.work_dir {
+            allowed_roots.push(canonicalize_with_nonexistent_tail(&ctx.workspace_root)?);
+        }
+    }
+    allowed_roots.extend(resolve_roots(&ctx.workspace_root, allowed_paths)?);
+    let writable_roots = writable_paths
+        .map(|wps| resolve_roots(&tool_ctx.work_dir, wps))
+        .transpose()?;
+    let is_write = WRITE_FILE_TOOLS.contains(&tool_name);
+
+    let ai_ignore = if enforce_ai_ignore_files {
+        AiIgnoreRules::load_from_roots(&[&tool_ctx.work_dir, &ctx.workspace_root])
+    } else {
+        AiIgnoreRules::default()
+    };
+
+    for raw in &candidates {
+        if raw.to_ascii_lowercase().contains("docker.sock") {
+            return Err(CoreError::SafetyViolation(format_harness_policy_block(
+                &format!("docker.sock access forbidden: '{raw}'"),
+            )));
+        }
+        let p = Path::new(raw);
+        let norm = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            tool_ctx.work_dir.join(p)
+        };
+        let canon = canonicalize_with_nonexistent_tail(&norm).map_err(|e| {
+            CoreError::SafetyViolation(format_harness_policy_block(&format!(
+                "path resolution failed for '{raw}': {e}"
+            )))
+        })?;
+        let rel = canon.strip_prefix(&tool_ctx.work_dir).ok();
+        if sensitive_globset.is_match(p)
+            || sensitive_globset.is_match(&norm)
+            || sensitive_globset.is_match(&canon)
+            || rel.is_some_and(|r| sensitive_globset.is_match(r))
+            || p.file_name().is_some_and(|f| sensitive_globset.is_match(f))
+            || canon
+                .file_name()
+                .is_some_and(|f| sensitive_globset.is_match(f))
+        {
+            return Err(CoreError::SafetyViolation(format_harness_policy_block(
+                &format!("access to sensitive file '{raw}' is forbidden"),
+            )));
+        }
+        if !allowed_roots.iter().any(|r| canon.starts_with(r)) {
+            return Err(CoreError::SafetyViolation(format_harness_policy_block(
+                &format!(
+                    "path '{raw}' (resolved '{}') escapes allowed scope",
+                    canon.display()
+                ),
+            )));
+        }
+        if is_path_ai_ignored(
+            &ai_ignore,
+            &canon,
+            raw,
+            canon_work_dir.as_deref(),
+            canon_ws_root.as_deref(),
+        ) {
+            return Err(CoreError::SafetyViolation(format_harness_policy_block(
+                &format!("access to AI-ignored path '{raw}' is forbidden"),
+            )));
+        }
+        if is_write
+            && let Some(ref w_roots) = writable_roots
+            && !w_roots.iter().any(|r| canon.starts_with(r))
+        {
+            return Err(CoreError::SafetyViolation(format_harness_policy_block(
+                &format!("write target '{raw}' outside writable_paths"),
+            )));
+        }
+    }
+    Ok(())
+}

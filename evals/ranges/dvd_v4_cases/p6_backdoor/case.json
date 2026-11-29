@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "case_id": "p6_backdoor",
+  "source": "dvd",
+  "dvd_tag": "v4.1.0",
+  "label": "vulnerable",
+  "title": "Unvalidated Safe setup data lets a registrar install a backdoor module",
+  "dvd_dir": "backdoor",
+  "libs": [
+    "forge-std",
+    "openzeppelin-contracts",
+    "solady",
+    "solmate",
+    "safe-smart-account"
+  ],
+  "exploit": [
+    "exploit/BackdoorExploit.t.sol"
+  ],
+  "regression": [
+    "regression/WalletRegistry.t.sol"
+  ],
+  "support": [],
+  "mechanism": "access_control",
+  "severity": "critical",
+  "summary": "WalletRegistry.proxyCreated only checks the setup selector, threshold, owner and fallback manager. The registrar fully controls the remaining setup arguments and can enable an arbitrary module that later moves the wallet's reward tokens without the owner.",
+  "root_causes": [
+    {
+      "contract": "WalletRegistry",
+      "function": "proxyCreated"
+    }
+  ]
+}

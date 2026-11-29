@@ -1,0 +1,356 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use super::{BlackboardBackend, KNOWN_PLUGIN_IDS, SCAFFOLD_PLUGIN_IDS, TopologyKind};
+
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginsConfig {
+    #[serde(default)]
+    pub enabled: Vec<String>,
+    pub disable_scaffolds: bool,
+    pub max_stop_retries: usize,
+    pub config: PluginConfigs,
+}
+
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: KNOWN_PLUGIN_IDS
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
+            disable_scaffolds: false,
+            max_stop_retries: 3,
+            config: PluginConfigs::default(),
+        }
+    }
+}
+
+impl PluginsConfig {
+    /// Returns enabled plugin IDs in order, deduplicated, excluding scaffold plugins
+    /// when `disable_scaffolds` is `true`.
+    pub fn effective_enabled(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::with_capacity(self.enabled.len());
+        for id in &self.enabled {
+            if self.disable_scaffolds && SCAFFOLD_PLUGIN_IDS.contains(&id.as_str()) {
+                continue;
+            }
+            if seen.insert(id.clone()) {
+                out.push(id.clone());
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginConfigs {
+    pub m01_exact_search: M01ExactSearchConfig,
+    pub m02_progressive_skills: M02ProgressiveSkillsConfig,
+    pub m03_deferred_tools: M03DeferredToolsConfig,
+    pub m04_state_blackboard: M04StateBlackboardConfig,
+    pub m05_context_hygiene: M05ContextHygieneConfig,
+    pub m06_sandbox_isolation: M06SandboxIsolationConfig,
+    pub m07_deterministic_verifier: M07DeterministicVerifierConfig,
+    pub m08_clean_critic: M08CleanCriticConfig,
+    pub m09_model_router: M09ModelRouterConfig,
+    pub m10_safety_guard: M10SafetyGuardConfig,
+    pub m11_multi_agent_orchestrator: M11MultiAgentOrchestratorConfig,
+    pub m12_temporary_scaffolds: M12TemporaryScaffoldsConfig,
+    #[serde(default)]
+    pub m13_output_compressor: M13OutputCompressorConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M01ExactSearchConfig {
+    pub rg_binary: String,
+    pub default_mode: String,
+    pub max_results: usize,
+    pub ast_grep_binary: String,
+    pub enable_ast_grep: bool,
+}
+
+impl Default for M01ExactSearchConfig {
+    fn default() -> Self {
+        Self {
+            rg_binary: "rg".to_owned(),
+            default_mode: "files_with_matches".to_owned(),
+            max_results: 200,
+            ast_grep_binary: "sg".to_owned(),
+            enable_ast_grep: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M02ProgressiveSkillsConfig {
+    #[serde(default)]
+    pub skills_dirs: Vec<String>,
+    #[serde(default)]
+    pub agents_md_paths: Vec<String>,
+    pub max_inline_skill_bytes: usize,
+}
+
+impl Default for M02ProgressiveSkillsConfig {
+    fn default() -> Self {
+        Self {
+            skills_dirs: vec!["skills".to_owned(), ".agents/skills".to_owned()],
+            agents_md_paths: vec!["AGENTS.md".to_owned(), "docs/AGENTS.md".to_owned()],
+            max_inline_skill_bytes: 16_384,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M03DeferredToolsConfig {
+    pub defer_by_default: bool,
+    pub enable_codemode: bool,
+    pub codemode_timeout_ms: u64,
+}
+
+impl Default for M03DeferredToolsConfig {
+    fn default() -> Self {
+        Self {
+            defer_by_default: true,
+            enable_codemode: true,
+            codemode_timeout_ms: 15_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M04StateBlackboardConfig {
+    pub backend: BlackboardBackend,
+    pub top_k: usize,
+    pub default_lease_secs: u64,
+    #[serde(default)]
+    pub auto_project_layers: Vec<String>,
+}
+
+impl Default for M04StateBlackboardConfig {
+    fn default() -> Self {
+        Self {
+            backend: BlackboardBackend::JsonlGit,
+            top_k: 32,
+            default_lease_secs: 120,
+            auto_project_layers: vec!["core".to_owned(), "working".to_owned()],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M05ContextHygieneConfig {
+    pub spill_threshold_bytes: usize,
+    pub spill_dir: String,
+    #[serde(default)]
+    pub compaction_message_threshold: Option<usize>,
+    pub compaction_keep_recent: usize,
+    pub compaction_target_tokens: usize,
+    pub pin_safety_rules: bool,
+}
+
+impl Default for M05ContextHygieneConfig {
+    fn default() -> Self {
+        Self {
+            spill_threshold_bytes: 16_384,
+            spill_dir: ".qioqio/spills".to_owned(),
+            compaction_message_threshold: Some(40),
+            compaction_keep_recent: 6,
+            compaction_target_tokens: 4000,
+            pin_safety_rules: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M06SandboxIsolationConfig {
+    pub auto_provision: bool,
+    pub worktree_base_branch: String,
+    pub serial_merge_queue: bool,
+    pub detect_write_conflicts: bool,
+}
+
+impl Default for M06SandboxIsolationConfig {
+    fn default() -> Self {
+        Self {
+            auto_provision: true,
+            worktree_base_branch: "HEAD".to_owned(),
+            serial_merge_queue: true,
+            detect_write_conflicts: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M07DeterministicVerifierConfig {
+    #[serde(default)]
+    pub post_tool_commands: Vec<String>,
+    #[serde(default)]
+    pub stop_verify_commands: Vec<String>,
+    pub max_stop_retries: usize,
+    pub fail_on_missing_verifier: bool,
+    #[serde(default)]
+    pub poc_replay_command: Option<String>,
+}
+
+impl Default for M07DeterministicVerifierConfig {
+    fn default() -> Self {
+        Self {
+            post_tool_commands: Vec::new(),
+            stop_verify_commands: Vec::new(),
+            max_stop_retries: 3,
+            fail_on_missing_verifier: false,
+            poc_replay_command: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M08CleanCriticConfig {
+    pub anonymize_author: bool,
+    pub preserve_minority_dissent: bool,
+    pub verify_citations: bool,
+    #[serde(default)]
+    pub rubric_weights: BTreeMap<String, f32>,
+    pub min_pass_score: f32,
+}
+
+impl Default for M08CleanCriticConfig {
+    fn default() -> Self {
+        Self {
+            anonymize_author: true,
+            preserve_minority_dissent: true,
+            verify_citations: true,
+            rubric_weights: BTreeMap::new(),
+            min_pass_score: 0.7,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M09ModelRouterConfig {
+    pub enable_stage_routing: bool,
+    pub enable_reasoning_sandwich: bool,
+    pub failover_cooldown_secs: u64,
+}
+
+impl Default for M09ModelRouterConfig {
+    fn default() -> Self {
+        Self {
+            enable_stage_routing: true,
+            enable_reasoning_sandwich: true,
+            failover_cooldown_secs: 60,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M10SafetyGuardConfig {
+    pub fail_closed: bool,
+    pub require_hitl_for_high_risk: bool,
+    pub enable_ask_user: bool,
+    pub redact_secrets_in_output: bool,
+}
+
+impl Default for M10SafetyGuardConfig {
+    fn default() -> Self {
+        Self {
+            fail_closed: true,
+            require_hitl_for_high_risk: true,
+            enable_ask_user: true,
+            redact_secrets_in_output: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M11MultiAgentOrchestratorConfig {
+    pub default_topology: TopologyKind,
+    pub adaptive_escalation: bool,
+    pub max_debate_rounds: usize,
+    pub max_concurrent_workers: usize,
+    pub allow_mixed_acp_native: bool,
+}
+
+impl Default for M11MultiAgentOrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            default_topology: TopologyKind::Single,
+            adaptive_escalation: true,
+            max_debate_rounds: 2,
+            max_concurrent_workers: 4,
+            allow_mixed_acp_native: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M12TemporaryScaffoldsConfig {
+    pub loop_detection_enabled: bool,
+    pub loop_window: usize,
+    pub reflector_enabled: bool,
+    pub pre_completion_checklist_enabled: bool,
+    pub introduced_at: String,
+    pub expires_at: String,
+    pub rationale: String,
+}
+
+impl Default for M12TemporaryScaffoldsConfig {
+    fn default() -> Self {
+        Self {
+            loop_detection_enabled: true,
+            loop_window: 6,
+            reflector_enabled: true,
+            pre_completion_checklist_enabled: true,
+            introduced_at: "2026-11-26".to_owned(),
+            expires_at: "2027-02-24".to_owned(),
+            rationale: "90-day scaffold for loop detection, reflection, and pre-completion checklist"
+                .to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct M13OutputCompressorConfig {
+    pub enable_dehydrator: bool,
+    pub enable_rtk_bridge: bool,
+    pub enable_fingerprint_dedup: bool,
+    pub terse_worker_mode: bool,
+    pub slot_clock_enabled: bool,
+    pub min_compress_bytes: usize,
+    pub min_spill_bytes: usize,
+    pub spill_dir: String,
+}
+
+impl Default for M13OutputCompressorConfig {
+    fn default() -> Self {
+        Self {
+            enable_dehydrator: true,
+            enable_rtk_bridge: false,
+            enable_fingerprint_dedup: true,
+            terse_worker_mode: false,
+            slot_clock_enabled: true,
+            min_compress_bytes: 128,
+            min_spill_bytes: 4096,
+            spill_dir: ".qioqio/spills".to_owned(),
+        }
+    }
+}

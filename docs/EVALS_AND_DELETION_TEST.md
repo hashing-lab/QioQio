@@ -124,6 +124,12 @@
 
 ---
 
+## 2.5 靶场资产（v0.7.0 `wt-bench-driven-skills` 合龙）
+
+- `evals/` 下除 `core_regression_suite.json` 外还携带 DVD-v4 10 题靶场清单与 GEPA 引擎离线配置（`crates/evals` 的 `forge`/`gepa`/`audit` 模块），全部可离线运行，不访问外部服务。
+- `skills/smart-contract-audit/` 已升级为靶场驱动版本（`references/` 附录按需披露）；运行评测前可用 `qioqio-harness eval --suite <manifest>` 自检清单完整性。
+- 外部临时缓存（`/tmp/qioqio-bench-cache`、`~/.cache/qioqio-redteam`）不参与评测，可安全清理。
+
 ## 三、标准操作流程（SOP）
 
 > **仓库内基线套件**：版本化的 7 任务离线回归与 Deletion Test 套件位于 `evals/core_regression_suite.json`（配套 `evals/overlays/` 与 `evals/mocks/`），基线运行报告见 `docs/EVAL_BASELINE_REPORT.md`：

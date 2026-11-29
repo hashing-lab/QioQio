@@ -1,32 +1,42 @@
+//! `mux_session`: persistent interactive terminal sessions over host `tmux`,
+//! host `rmux` (daemon-backed `rmux-sdk`, CLI fallback), or the built-in
+//! pure-Rust `rightkit-pty` + `vt100` fallback.
+
 mod builtin;
+mod chunked_io;
+mod rmux_backend;
+mod rmux_cli;
+mod routing;
+mod tmux;
 mod tool;
+mod wait;
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command as TokioCommand;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::{ToolError, ToolsResult};
 
 use builtin::{BuiltinSession, BuiltinWriter, spawn_builtin_session, write_builtin_keys};
+use rmux_backend::RmuxBackend;
+use rmux_sdk::RmuxEndpoint;
+use tmux::TmuxBackend;
 pub use tool::MuxSessionTool;
+pub use routing::{describe_active_backend, detect_rmux, detect_tmux, resolve_backend_kind, rmux_host_available};
+use routing::{MUX_SEQ, allocate_scope_sockets, create_private_dir};
 
 pub const INTERACTIVE_TERMINAL_RULE: &str = "\
 [Interactive & Persistent Terminal Rule]\n\
 NEVER run bare `gdb`, `r2`, `radare2`, `lldb`, `anvil`, `psql`, `mysql`, `sqlite3`, \
 or interactive REPLs (e.g. `python3`, `node`, `irb`) inside one-shot `bash_pty`. \
-Always use `mux_session` (`new_session`, `send_keys`, `capture_pane`, `list_sessions`, `kill_session`) \
-for stateful interactive sessions, or pass explicit non-interactive batch flags \
-(e.g. `gdb -batch`, `r2 -q -c`).";
+Always use `mux_session` (`new_session`, `send_keys`, `capture_pane`, `wait_for`, \
+`list_sessions`, `kill_session`) for stateful interactive sessions, \
+or pass explicit non-interactive batch flags (e.g. `gdb -batch`, `r2 -q -c`).";
 
-const MAX_UNIX_SOCK_BYTES: usize = 96;
 const DEFAULT_PANE_LINES: usize = 200;
 pub(super) const MAX_PANE_LINES: usize = 2000;
 const DEFAULT_MAX_BUFFER_BYTES: usize = 1_048_576;
@@ -35,20 +45,40 @@ const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 10_000;
 pub(super) const MAX_WAIT_MS: u64 = 10_000;
 
-static MUX_SEQ: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Backend selection. `Auto` routes by host availability: Unix prefers host
+/// `tmux`, then host `rmux`, then the built-in mux; Windows prefers host
+/// `rmux` (native ConPTY + named pipe), then `tmux`, then built-in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MuxBackendKind {
+    #[default]
+    Auto,
     Tmux,
-    BuiltinMux,
+    Rmux,
+    Builtin,
+}
+
+/// Large-input transport for `send_keys`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MuxSendMode {
+    /// Chunked literal keys; payloads over 3 KiB automatically bridge through
+    /// the multiplexer buffer (`load-buffer` / `paste-buffer -d`).
+    #[default]
+    Auto,
+    /// Always bridge through the buffer, regardless of payload size.
+    PasteBuffer,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MuxConfig {
     pub prefer_tmux: bool,
     pub force_builtin: bool,
+    #[serde(default)]
+    pub backend: MuxBackendKind,
     pub tmux_binary: PathBuf,
+    #[serde(default = "default_rmux_binary")]
+    pub rmux_binary: PathBuf,
     pub socket_dir: Option<PathBuf>,
     pub default_pane_lines: usize,
     pub max_buffer_bytes: usize,
@@ -57,12 +87,18 @@ pub struct MuxConfig {
     pub command_timeout_ms: u64,
 }
 
+fn default_rmux_binary() -> PathBuf {
+    PathBuf::from("rmux")
+}
+
 impl Default for MuxConfig {
     fn default() -> Self {
         Self {
             prefer_tmux: true,
             force_builtin: false,
+            backend: MuxBackendKind::Auto,
             tmux_binary: PathBuf::from("tmux"),
+            rmux_binary: default_rmux_binary(),
             socket_dir: None,
             default_pane_lines: DEFAULT_PANE_LINES,
             max_buffer_bytes: DEFAULT_MAX_BUFFER_BYTES,
@@ -85,8 +121,8 @@ pub struct MuxSessionInfo {
 }
 
 pub(super) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
@@ -112,82 +148,7 @@ pub fn validate_session_id(id: &str) -> ToolsResult<()> {
     Ok(())
 }
 
-pub fn detect_tmux(binary: &Path) -> bool {
-    if binary.as_os_str().is_empty() {
-        return false;
-    }
-    let is_executable = |p: &Path| -> bool {
-        if !p.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::metadata(p)
-                .map(|m| m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
-    };
-
-    if binary.is_absolute() || binary.components().count() > 1 {
-        return is_executable(binary);
-    }
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| is_executable(&dir.join(binary)))
-}
-
-fn create_private_dir(dir: &Path) -> ToolsResult<()> {
-    fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
-fn allocate_tmux_socket_path(
-    config: &MuxConfig,
-    scope_root: &Path,
-) -> ToolsResult<(PathBuf, Option<PathBuf>)> {
-    let seq = MUX_SEQ.fetch_add(1, Ordering::Relaxed);
-    if let Some(dir) = &config.socket_dir {
-        let candidate = dir.join("mux.sock");
-        if candidate.as_os_str().len() <= MAX_UNIX_SOCK_BYTES {
-            create_private_dir(dir)?;
-            return Ok((candidate, None));
-        }
-    } else {
-        let preferred_dir = scope_root.join(".qioqio").join("mux").join(format!("s-{seq}"));
-        let candidate = preferred_dir.join("mux.sock");
-        if candidate.as_os_str().len() <= MAX_UNIX_SOCK_BYTES {
-            create_private_dir(&preferred_dir)?;
-            return Ok((candidate, Some(preferred_dir)));
-        }
-    }
-
-    let short_dir = std::env::temp_dir().join(format!("qmux-{}-{seq}", std::process::id()));
-    let sock = short_dir.join("mux.sock");
-    if sock.as_os_str().len() > MAX_UNIX_SOCK_BYTES {
-        return Err(ToolError::InvalidInput {
-            tool: "mux_session".to_owned(),
-            message: format!(
-                "tmux socket path '{}' exceeds {MAX_UNIX_SOCK_BYTES}-byte Unix sun_path limit",
-                sock.display()
-            ),
-        });
-    }
-    create_private_dir(&short_dir)?;
-    Ok((sock, Some(short_dir)))
-}
-
-fn format_shell_with_env(command: &str, env: &BTreeMap<String, String>) -> String {
+pub(super) fn format_shell_with_env(command: &str, env: &BTreeMap<String, String>) -> String {
     if env.is_empty() {
         return command.to_owned();
     }
@@ -201,16 +162,16 @@ fn format_shell_with_env(command: &str, env: &BTreeMap<String, String>) -> Strin
     format!("{exports}{command}")
 }
 
-struct TmuxTrackedSession {
-    info: MuxSessionInfo,
+enum BackendImpl {
+    Tmux(Box<TmuxBackend>),
+    Rmux(Arc<RmuxBackend>),
+    Builtin,
 }
 
 pub struct MuxSessionManager {
     config: MuxConfig,
     backend: MuxBackendKind,
-    socket_path: Option<PathBuf>,
-    owned_socket_dir: Option<PathBuf>,
-    tmux_sessions: AsyncMutex<BTreeMap<String, TmuxTrackedSession>>,
+    backend_impl: BackendImpl,
     builtin_sessions: AsyncMutex<BTreeMap<String, BuiltinSession>>,
 }
 
@@ -223,24 +184,37 @@ impl MuxSessionManager {
         config.max_buffer_bytes = config.max_buffer_bytes.max(1024);
         config.command_timeout_ms = config.command_timeout_ms.max(200);
 
-        let use_tmux = cfg!(unix)
-            && config.prefer_tmux
-            && !config.force_builtin
-            && detect_tmux(&config.tmux_binary);
-
-        let (backend, socket_path, owned_socket_dir) = if use_tmux {
-            let (sock, owned) = allocate_tmux_socket_path(&config, &scope_root)?;
-            (MuxBackendKind::Tmux, Some(sock), owned)
-        } else {
-            (MuxBackendKind::BuiltinMux, None, None)
+        let backend = resolve_backend_kind(&config);
+        let backend_impl = match backend {
+            MuxBackendKind::Tmux => {
+                let (sock, _rmux_sock, owned) = allocate_scope_sockets(&config, &scope_root)?;
+                BackendImpl::Tmux(Box::new(TmuxBackend::new(&config, sock, owned, scope_root)))
+            }
+            MuxBackendKind::Rmux => {
+                let (_tmux_sock, rmux_sock, owned) = allocate_scope_sockets(&config, &scope_root)?;
+                let endpoint = if cfg!(unix) {
+                    RmuxEndpoint::UnixSocket(rmux_sock)
+                } else {
+                    let seq = MUX_SEQ.fetch_add(1, Ordering::Relaxed);
+                    RmuxEndpoint::WindowsPipe(format!(
+                        "\\\\.\\pipe\\qioqio-rmux-{}-{seq}",
+                        std::process::id()
+                    ))
+                };
+                if let Some(dir) = owned {
+                    // The rmux daemon owns its socket lifecycle; we only
+                    // ensure the private directory exists for staging.
+                    create_private_dir(&dir)?;
+                }
+                BackendImpl::Rmux(Arc::new(RmuxBackend::new(&config, endpoint, scope_root)))
+            }
+            MuxBackendKind::Builtin | MuxBackendKind::Auto => BackendImpl::Builtin,
         };
 
         Ok(Self {
             config,
             backend,
-            socket_path,
-            owned_socket_dir,
-            tmux_sessions: AsyncMutex::new(BTreeMap::new()),
+            backend_impl,
             builtin_sessions: AsyncMutex::new(BTreeMap::new()),
         })
     }
@@ -249,42 +223,26 @@ impl MuxSessionManager {
         self.backend
     }
 
-    pub fn socket_path(&self) -> Option<&Path> {
-        self.socket_path.as_deref()
+    pub fn active_backend_description(&self) -> &'static str {
+        describe_active_backend(self.backend)
     }
 
-    async fn run_tmux(
-        &self,
-        args: &[&str],
-        env: &BTreeMap<String, String>,
-    ) -> ToolsResult<(i32, String, String)> {
-        let sock = self.socket_path.as_ref().ok_or_else(|| ToolError::InvalidInput {
-            tool: "mux_session".to_owned(),
-            message: "tmux socket path is not initialized".to_owned(),
-        })?;
-        let sock_str = sock.to_string_lossy().into_owned();
+    pub fn socket_path(&self) -> Option<&Path> {
+        match &self.backend_impl {
+            BackendImpl::Tmux(b) => Some(b.socket_path.as_path()),
+            BackendImpl::Rmux(b) => match b.endpoint() {
+                RmuxEndpoint::UnixSocket(p) => Some(p.as_path()),
+                _ => None,
+            },
+            BackendImpl::Builtin => None,
+        }
+    }
 
-        let mut cmd = TokioCommand::new(&self.config.tmux_binary);
-        cmd.arg("-f").arg("/dev/null").arg("-S").arg(&sock_str);
-        cmd.args(args);
-        cmd.envs(env);
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-        cmd.kill_on_drop(true);
-
-        let timeout = Duration::from_millis(self.config.command_timeout_ms);
-        let output = tokio::time::timeout(timeout, cmd.output())
-            .await
-            .map_err(|_| ToolError::Timeout {
-                tool: "mux_session".to_owned(),
-                timeout_ms: self.config.command_timeout_ms,
-            })??;
-
-        let code = output.status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        Ok((code, stdout, stderr))
+    fn rmux_backend(&self) -> Option<&RmuxBackend> {
+        match &self.backend_impl {
+            BackendImpl::Rmux(b) => Some(b),
+            _ => None,
+        }
     }
 
     pub async fn new_session(
@@ -307,10 +265,10 @@ impl MuxSessionManager {
                 message: format!("cwd '{}' is not a directory", cwd.display()),
             });
         }
-
-        match self.backend {
-            MuxBackendKind::Tmux => self.tmux_new_session(id, command, cwd, env).await,
-            MuxBackendKind::BuiltinMux => {
+        match &self.backend_impl {
+            BackendImpl::Tmux(b) => b.new_session(id, command, cwd, env).await,
+            BackendImpl::Rmux(b) => b.new_session(id, command, cwd, env).await,
+            BackendImpl::Builtin => {
                 let mut sessions = self.builtin_sessions.lock().await;
                 if sessions.contains_key(id) {
                     return Err(ToolError::Conflict {
@@ -326,81 +284,22 @@ impl MuxSessionManager {
         }
     }
 
-    async fn tmux_new_session(
-        &self,
-        id: &str,
-        command: &str,
-        cwd: &Path,
-        env: &BTreeMap<String, String>,
-    ) -> ToolsResult<MuxSessionInfo> {
-        let mut sessions = self.tmux_sessions.lock().await;
-        if sessions.contains_key(id) {
-            return Err(ToolError::Conflict {
-                tool: "mux_session".to_owned(),
-                message: format!("session '{id}' already exists"),
-            });
-        }
-        if let Some(sock) = &self.socket_path
-            && let Some(parent) = sock.parent()
-        {
-            create_private_dir(parent)?;
-        }
-
-        let shell_cmd = format_shell_with_env(command, env);
-        let cols_s = self.config.default_cols.to_string();
-        let rows_s = self.config.default_rows.to_string();
-        let cwd_s = cwd.to_string_lossy().into_owned();
-        let (code, _out, err) = self
-            .run_tmux(
-                &[
-                    "new-session",
-                    "-d",
-                    "-s",
-                    id,
-                    "-x",
-                    &cols_s,
-                    "-y",
-                    &rows_s,
-                    "-c",
-                    &cwd_s,
-                    "--",
-                    "sh",
-                    "-c",
-                    &shell_cmd,
-                ],
-                env,
-            )
-            .await?;
-
-        if code != 0 {
-            return Err(ToolError::Conflict {
-                tool: "mux_session".to_owned(),
-                message: format!("tmux new-session failed (exit {code}): {}", err.trim()),
-            });
-        }
-
-        let _ = self
-            .run_tmux(&["set-option", "-t", id, "remain-on-exit", "on"], env)
-            .await;
-
-        let info = MuxSessionInfo {
-            id: id.to_owned(),
-            backend: MuxBackendKind::Tmux,
-            command: command.to_owned(),
-            cwd: cwd.to_path_buf(),
-            alive: true,
-            socket_path: self.socket_path.clone(),
-            created_at_ms: now_ms(),
-        };
-        sessions.insert(id.to_owned(), TmuxTrackedSession { info: info.clone() });
-        Ok(info)
+    pub async fn send_keys(&self, id: &str, keys: &str, enter: bool) -> ToolsResult<()> {
+        self.send_keys_with_mode(id, keys, enter, MuxSendMode::Auto).await
     }
 
-    pub async fn send_keys(&self, id: &str, keys: &str, enter: bool) -> ToolsResult<()> {
+    pub async fn send_keys_with_mode(
+        &self,
+        id: &str,
+        keys: &str,
+        enter: bool,
+        mode: MuxSendMode,
+    ) -> ToolsResult<()> {
         validate_session_id(id)?;
-        match self.backend {
-            MuxBackendKind::Tmux => self.tmux_send_keys(id, keys, enter).await,
-            MuxBackendKind::BuiltinMux => {
+        match &self.backend_impl {
+            BackendImpl::Tmux(b) => b.send_keys(id, keys, enter, mode).await,
+            BackendImpl::Rmux(b) => b.send_keys(id, keys, enter, mode).await,
+            BackendImpl::Builtin => {
                 let (writer, is_pty) = {
                     let mut sessions = self.builtin_sessions.lock().await;
                     let sess = sessions.get_mut(id).ok_or_else(|| ToolError::NotFound {
@@ -419,55 +318,9 @@ impl MuxSessionManager {
                     };
                     (writer, sess.is_pty)
                 };
-                write_builtin_keys(writer, is_pty, keys, enter).await
+                write_builtin_keys(writer, is_pty, keys, enter, mode).await
             }
         }
-    }
-
-    async fn tmux_send_keys(&self, id: &str, keys: &str, enter: bool) -> ToolsResult<()> {
-        {
-            let sessions = self.tmux_sessions.lock().await;
-            if !sessions.contains_key(id) {
-                return Err(ToolError::NotFound {
-                    tool: "mux_session".to_owned(),
-                    target: id.to_owned(),
-                });
-            }
-        }
-        let empty_env = BTreeMap::new();
-        if matches!(keys, "C-c" | "^C") {
-            let (code, _o, err) = self
-                .run_tmux(&["send-keys", "-t", id, "C-c"], &empty_env)
-                .await?;
-            if code != 0 {
-                return Err(ToolError::InvalidInput {
-                    tool: "mux_session".to_owned(),
-                    message: format!("tmux send-keys C-c failed: {}", err.trim()),
-                });
-            }
-        } else if !keys.is_empty() {
-            let (code, _o, err) = self
-                .run_tmux(&["send-keys", "-l", "-t", id, "--", keys], &empty_env)
-                .await?;
-            if code != 0 {
-                return Err(ToolError::InvalidInput {
-                    tool: "mux_session".to_owned(),
-                    message: format!("tmux send-keys failed: {}", err.trim()),
-                });
-            }
-        }
-        if enter {
-            let (code, _o, err) = self
-                .run_tmux(&["send-keys", "-t", id, "Enter"], &empty_env)
-                .await?;
-            if code != 0 {
-                return Err(ToolError::InvalidInput {
-                    tool: "mux_session".to_owned(),
-                    message: format!("tmux send-keys Enter failed: {}", err.trim()),
-                });
-            }
-        }
-        Ok(())
     }
 
     pub async fn capture_pane(&self, id: &str, tail_lines: Option<usize>) -> ToolsResult<String> {
@@ -475,110 +328,32 @@ impl MuxSessionManager {
         let lines = tail_lines
             .unwrap_or(self.config.default_pane_lines)
             .clamp(1, MAX_PANE_LINES);
-
-        match self.backend {
-            MuxBackendKind::Tmux => {
-                {
-                    let sessions = self.tmux_sessions.lock().await;
-                    if !sessions.contains_key(id) {
-                        return Err(ToolError::NotFound {
-                            tool: "mux_session".to_owned(),
-                            target: id.to_owned(),
-                        });
-                    }
-                }
-                let start_arg = format!("-{lines}");
-                let empty_env = BTreeMap::new();
-                let (code, stdout, err) = self
-                    .run_tmux(
-                        &["capture-pane", "-p", "-J", "-t", id, "-S", &start_arg],
-                        &empty_env,
-                    )
-                    .await?;
-                if code != 0 {
-                    return Err(ToolError::NotFound {
-                        tool: "mux_session".to_owned(),
-                        target: format!("{id} ({})", err.trim()),
-                    });
-                }
-                let trimmed = stdout.trim_end_matches('\n');
-                let all_lines: Vec<&str> = trimmed.split('\n').collect();
-                let start = all_lines.len().saturating_sub(lines);
-                Ok(all_lines[start..].join("\n"))
-            }
-            MuxBackendKind::BuiltinMux => {
-                let buf = {
+        match &self.backend_impl {
+            BackendImpl::Tmux(b) => b.capture_pane(id, Some(lines)).await,
+            BackendImpl::Rmux(b) => b.capture_pane(id, Some(lines)).await,
+            BackendImpl::Builtin => {
+                let output = {
                     let sessions = self.builtin_sessions.lock().await;
                     let sess = sessions.get(id).ok_or_else(|| ToolError::NotFound {
                         tool: "mux_session".to_owned(),
                         target: id.to_owned(),
                     })?;
-                    Arc::clone(&sess.buffer)
+                    Arc::clone(&sess.output)
                 };
-                let guard = buf.lock().map_err(|_| ToolError::Conflict {
+                let guard = output.lock().map_err(|_| ToolError::Conflict {
                     tool: "mux_session".to_owned(),
-                    message: "session buffer lock poisoned".to_owned(),
+                    message: "session output lock poisoned".to_owned(),
                 })?;
-                Ok(guard.tail_lines(lines))
+                Ok(guard.capture(lines))
             }
         }
     }
 
     pub async fn list_sessions(&self) -> ToolsResult<Vec<MuxSessionInfo>> {
-        match self.backend {
-            MuxBackendKind::Tmux => {
-                let empty_env = BTreeMap::new();
-                let (code, stdout, stderr) = self
-                    .run_tmux(
-                        &[
-                            "list-sessions",
-                            "-F",
-                            "#{session_name}\t#{pane_dead}\t#{pane_current_command}",
-                        ],
-                        &empty_env,
-                    )
-                    .await?;
-                let mut tracked = self.tmux_sessions.lock().await;
-                if code != 0 {
-                    let lower = stderr.to_ascii_lowercase();
-                    if lower.contains("no server running")
-                        || lower.contains("no sessions")
-                        || lower.contains("failed to connect")
-                        || lower.contains("no such file")
-                    {
-                        return Ok(Vec::new());
-                    }
-                    return Err(ToolError::Sandbox(format!(
-                        "tmux list-sessions failed (exit {code}): {}",
-                        stderr.trim()
-                    )));
-                }
-                let mut result = Vec::new();
-                for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
-                    let mut cols = line.split('\t');
-                    let Some(name) = cols.next().map(str::trim) else {
-                        continue;
-                    };
-                    let pane_dead = cols.next().map(str::trim) == Some("1");
-                    let cur_cmd = cols.next().map(str::trim).unwrap_or("");
-                    if let Some(entry) = tracked.get_mut(name) {
-                        entry.info.alive = !pane_dead;
-                        result.push(entry.info.clone());
-                    } else {
-                        result.push(MuxSessionInfo {
-                            id: name.to_owned(),
-                            backend: MuxBackendKind::Tmux,
-                            command: cur_cmd.to_owned(),
-                            cwd: PathBuf::new(),
-                            alive: !pane_dead,
-                            socket_path: self.socket_path.clone(),
-                            created_at_ms: 0,
-                        });
-                    }
-                }
-                Ok(result)
-            }
-            MuxBackendKind::BuiltinMux => {
+        match &self.backend_impl {
+            BackendImpl::Tmux(b) => b.list_sessions().await,
+            BackendImpl::Rmux(b) => b.list_sessions().await,
+            BackendImpl::Builtin => {
                 let mut sessions = self.builtin_sessions.lock().await;
                 let mut result = Vec::with_capacity(sessions.len());
                 for sess in sessions.values_mut() {
@@ -592,24 +367,10 @@ impl MuxSessionManager {
 
     pub async fn kill_session(&self, id: &str) -> ToolsResult<()> {
         validate_session_id(id)?;
-        match self.backend {
-            MuxBackendKind::Tmux => {
-                let mut sessions = self.tmux_sessions.lock().await;
-                if sessions.remove(id).is_none() {
-                    return Err(ToolError::NotFound {
-                        tool: "mux_session".to_owned(),
-                        target: id.to_owned(),
-                    });
-                }
-                let empty_env = BTreeMap::new();
-                let _ = self.run_tmux(&["kill-session", "-t", id], &empty_env).await;
-                if sessions.is_empty() {
-                    let _ = self.run_tmux(&["kill-server"], &empty_env).await;
-                    self.cleanup_socket_files();
-                }
-                Ok(())
-            }
-            MuxBackendKind::BuiltinMux => {
+        match &self.backend_impl {
+            BackendImpl::Tmux(b) => b.kill_session(id).await,
+            BackendImpl::Rmux(b) => b.kill_session(id).await,
+            BackendImpl::Builtin => {
                 let removed = {
                     let mut sessions = self.builtin_sessions.lock().await;
                     sessions.remove(id)
@@ -625,23 +386,10 @@ impl MuxSessionManager {
     }
 
     pub async fn cleanup_all(&self) -> ToolsResult<()> {
-        match self.backend {
-            MuxBackendKind::Tmux => {
-                let ids: Vec<String> = {
-                    let mut sessions = self.tmux_sessions.lock().await;
-                    std::mem::take(&mut *sessions).into_keys().collect()
-                };
-                let empty_env = BTreeMap::new();
-                for id in ids {
-                    let _ = self
-                        .run_tmux(&["kill-session", "-t", &id], &empty_env)
-                        .await;
-                }
-                let _ = self.run_tmux(&["kill-server"], &empty_env).await;
-                self.cleanup_socket_files();
-                Ok(())
-            }
-            MuxBackendKind::BuiltinMux => {
+        match &self.backend_impl {
+            BackendImpl::Tmux(b) => b.cleanup_all().await,
+            BackendImpl::Rmux(b) => b.cleanup_all().await,
+            BackendImpl::Builtin => {
                 let drained: Vec<BuiltinSession> = {
                     let mut sessions = self.builtin_sessions.lock().await;
                     std::mem::take(&mut *sessions).into_values().collect()
@@ -651,15 +399,6 @@ impl MuxSessionManager {
                 }
                 Ok(())
             }
-        }
-    }
-
-    fn cleanup_socket_files(&self) {
-        if let Some(sock) = &self.socket_path {
-            let _ = fs::remove_file(sock);
-        }
-        if let Some(dir) = &self.owned_socket_dir {
-            let _ = fs::remove_dir_all(dir);
         }
     }
 }
@@ -674,22 +413,19 @@ impl Drop for MuxSessionManager {
             }
             sessions.clear();
         }
-        if self.backend == MuxBackendKind::Tmux
-            && let Some(sock) = &self.socket_path
-        {
-            if sock.exists() {
-                let _ = std::process::Command::new(&self.config.tmux_binary)
-                    .arg("-f")
-                    .arg("/dev/null")
-                    .arg("-S")
-                    .arg(sock)
-                    .arg("kill-server")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+        match &self.backend_impl {
+            BackendImpl::Tmux(b) => b.force_kill_server(),
+            BackendImpl::Rmux(b) => {
+                // Daemon-backed teardown is async; spawn a detached best-effort
+                // cleanup so sessions and child processes never outlive us.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let backend = Arc::clone(b);
+                    handle.spawn(async move {
+                        let _ = backend.cleanup_all().await;
+                    });
+                }
             }
-            self.cleanup_socket_files();
+            BackendImpl::Builtin => {}
         }
     }
 }

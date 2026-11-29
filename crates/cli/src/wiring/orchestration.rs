@@ -7,6 +7,7 @@ use qioqio_core::{
     BlackboardOp, EventEnvelope, EventPayload, ExecutionContext, ExecutorKind, ExecutorKindTag,
     IntentClaim, RunTermination, TokenUsage, WorktreeMergeQueue,
 };
+use qioqio_plugins::m04_state_blackboard::clamp_intent_lease_secs;
 use qioqio_plugins::m08_clean_critic::{
     CleanCriticConfig, CleanCriticPlugin, CriticPanelMember, ReviewArtifact,
 };
@@ -163,7 +164,9 @@ pub(crate) async fn run_hybrid_orchestration(
     };
 
     let lock_key = "task/worker".to_owned();
-    let lease_secs = profile.plugins.config.m04_state_blackboard.default_lease_secs;
+    let lease_secs = clamp_intent_lease_secs(
+        profile.plugins.config.m04_state_blackboard.default_lease_secs,
+    );
     let claimed = match base_ctx
         .blackboard
         .claim_intent(IntentClaim::new(

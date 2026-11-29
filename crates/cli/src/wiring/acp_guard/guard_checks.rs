@@ -1,0 +1,474 @@
+use super::*;
+
+impl AcpPolicyGuard {
+    pub(crate) fn bb_tool_identity(view: &AcpPermissionRequest) -> Option<bool> {
+        let cand_lower = if let Some(name) = &view.tool_name {
+            name.to_ascii_lowercase()
+        } else {
+            view.title
+                .split_whitespace()
+                .next()?
+                .to_ascii_lowercase()
+        };
+        let norm = Self::normalize_bb_name(&cand_lower);
+        match norm {
+            "bb_read" | "bb_list" => Some(true),
+            "bb_write" | "bb_claim" | "bb_claim_intent" | "bb_release" | "bb_release_intent" => {
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
+    fn has_deep_forbidden_bb_key(val: &Value, depth: usize) -> Option<String> {
+        if depth > 32 {
+            return Some("rawInput nesting depth exceeded".to_owned());
+        }
+        match val {
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Some(reason) = Self::has_deep_forbidden_bb_key(item, depth + 1) {
+                        return Some(reason);
+                    }
+                }
+                None
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    let norm = Self::normalize_json_key(k);
+                    if matches!(
+                        norm.as_str(),
+                        "command"
+                            | "cmd"
+                            | "shell"
+                            | "exec"
+                            | "script"
+                            | "patch"
+                            | "diff"
+                            | "argv"
+                            | "stdin"
+                            | "commandline"
+                            | "shellcommand"
+                            | "runcommand"
+                            | "program"
+                            | "executable"
+                            | "bin"
+                            | "args"
+                            | "arguments"
+                            | "cli"
+                    ) {
+                        return Some(format!("forbidden nested key '{k}' in blackboard request"));
+                    }
+                    if let Some(reason) = Self::has_deep_forbidden_bb_key(v, depth + 1) {
+                        return Some(reason);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn validate_bb_request(&self, view: &AcpPermissionRequest) -> std::result::Result<(), String> {
+        if matches!(
+            view.tool_kind.as_deref(),
+            Some("edit" | "delete" | "move" | "execute" | "fetch" | "switch_mode")
+        ) {
+            return Err(format!(
+                "fail-closed denied blackboard request with disallowed tool_kind '{:?}'",
+                view.tool_kind
+            ));
+        }
+        if !view.locations.is_empty() {
+            return Err("fail-closed denied blackboard request with non-empty locations".to_owned());
+        }
+        if Self::contains_docker_sock(view) {
+            return Err(format!(
+                "fail-closed M10 blocked docker.sock access in '{}'",
+                view.title
+            ));
+        }
+        if Self::has_shell_metacharacters(&view.title)
+            || view
+                .tool_name
+                .as_deref()
+                .is_some_and(Self::has_shell_metacharacters)
+        {
+            return Err(format!(
+                "fail-closed denied shell metacharacters in blackboard request '{}'",
+                view.title
+            ));
+        }
+        let header_matches_regex = |regexes: &[Regex]| {
+            regexes.iter().any(|re| {
+                re.is_match(&view.title)
+                    || view
+                        .tool_name
+                        .as_deref()
+                        .is_some_and(|name| re.is_match(name))
+            })
+        };
+        if header_matches_regex(&self.high_risk_regexes) {
+            return Err(format!(
+                "fail-closed denied high-risk pattern in blackboard request '{}'",
+                view.title
+            ));
+        }
+        if header_matches_regex(&self.denied_command_regexes) {
+            return Err(format!(
+                "fail-closed M10 blocked denied command pattern in '{}'",
+                view.title
+            ));
+        }
+        if acp_is_env_dump(&view.title)
+            || view.tool_name.as_deref().is_some_and(acp_is_env_dump)
+        {
+            return Err(format!(
+                "fail-closed M10 blocked env-dump tokens in blackboard request '{}'",
+                view.title
+            ));
+        }
+
+        if let Some(raw) = &view.raw_input {
+            let Value::Object(map) = raw else {
+                if matches!(raw, Value::Null) {
+                    return Ok(());
+                }
+                return Err(
+                    "fail-closed denied non-object rawInput in blackboard request".to_owned(),
+                );
+            };
+            for k in map.keys() {
+                let norm = Self::normalize_json_key(k);
+                if matches!(
+                    norm.as_str(),
+                    "path"
+                        | "file"
+                        | "filepath"
+                        | "target"
+                        | "targetpath"
+                        | "oldpath"
+                        | "newpath"
+                        | "dir"
+                        | "dirpath"
+                        | "directory"
+                        | "cwd"
+                        | "cwdpath"
+                        | "workdir"
+                        | "workingdir"
+                        | "workingdirectory"
+                        | "root"
+                        | "rootpath"
+                        | "from"
+                        | "to"
+                        | "paths"
+                        | "files"
+                        | "filepaths"
+                        | "targets"
+                        | "targetpaths"
+                        | "locations"
+                        | "source"
+                        | "sourcepath"
+                        | "sources"
+                        | "src"
+                        | "srcpath"
+                        | "destination"
+                        | "destinations"
+                        | "dest"
+                        | "dst"
+                        | "dstpath"
+                        | "targetfile"
+                        | "targetfiles"
+                        | "sourcefile"
+                        | "sourcefiles"
+                        | "srcfile"
+                        | "srcfiles"
+                        | "destfile"
+                        | "destfiles"
+                        | "destinationfile"
+                        | "destinationfiles"
+                        | "dstfile"
+                        | "dstfiles"
+                        | "relpath"
+                        | "relpaths"
+                        | "relativepath"
+                        | "relativepaths"
+                        | "fspath"
+                        | "localpath"
+                        | "fileuri"
+                        | "fileuris"
+                        | "filepathuri"
+                        | "pathuri"
+                        | "symlinktarget"
+                        | "inputfile"
+                        | "outputfile"
+                        | "oldfile"
+                        | "newfile"
+                        | "url"
+                        | "urls"
+                        | "uri"
+                        | "uris"
+                        | "patch"
+                        | "diff"
+                        | "command"
+                        | "cmd"
+                        | "shell"
+                        | "exec"
+                        | "script"
+                        | "code"
+                        | "edits"
+                        | "argv"
+                        | "stdin"
+                        | "commandline"
+                        | "shellcommand"
+                        | "runcommand"
+                        | "program"
+                        | "executable"
+                        | "bin"
+                        | "args"
+                        | "arguments"
+                        | "cli"
+                ) {
+                    return Err(format!(
+                        "fail-closed denied smuggled top-level key '{k}' in blackboard request"
+                    ));
+                }
+            }
+            if let Some(reason) = Self::has_deep_forbidden_bb_key(raw, 0) {
+                return Err(format!("fail-closed {reason}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn tokenize_alnum_lower(s: &str) -> Vec<String> {
+        s.to_ascii_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|tok| !tok.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn contains_keyword(tokens: &[&str], kw: &str) -> bool {
+        let kw_toks: Vec<&str> = kw
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect();
+        !kw_toks.is_empty()
+            && kw_toks.len() <= tokens.len()
+            && tokens.windows(kw_toks.len()).any(|w| w == kw_toks.as_slice())
+    }
+
+    pub(crate) fn classify_request(&self, view: &AcpPermissionRequest) -> (bool, bool, bool, bool, bool) {
+        let bb_ro_opt = Self::bb_tool_identity(view);
+        let is_bb = bb_ro_opt.is_some();
+        let is_bb_read_only = bb_ro_opt.unwrap_or(false);
+
+        let haystack = format!(
+            "{} {}",
+            view.tool_name.as_deref().unwrap_or(""),
+            view.title
+        );
+        let tokens = Self::tokenize_alnum_lower(&haystack);
+        let tok_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        let has_ws_sh_exec = haystack
+            .split_whitespace()
+            .any(|tok| matches!(tok.to_ascii_lowercase().as_str(), "sh" | "/bin/sh"));
+
+        let is_cmd = !is_bb
+            && (view.tool_kind.as_deref() == Some("execute")
+                || Self::raw_input_has_command_payload(view.raw_input.as_ref())
+                || Self::has_shell_metacharacters(&view.title)
+                || view
+                    .tool_name
+                    .as_deref()
+                    .is_some_and(Self::has_shell_metacharacters)
+                || has_ws_sh_exec
+                || [
+                    "exec", "bash", "shell", "command", "run", "bash_pty", "zsh", "env",
+                    "printenv", "environ",
+                ]
+                .iter()
+                .any(|kw| Self::contains_keyword(&tok_refs, kw)));
+        let is_write = !is_bb
+            && (matches!(
+                view.tool_kind.as_deref(),
+                Some("edit" | "delete" | "move")
+            ) || [
+                "write",
+                "edit",
+                "delete",
+                "remove",
+                "rm",
+                "patch",
+                "apply_patch",
+                "hashline_edit",
+                "create",
+                "mkdir",
+                "chmod",
+                "chown",
+                "mv",
+                "cp",
+            ]
+            .iter()
+            .any(|kw| Self::contains_keyword(&tok_refs, kw)));
+        let is_read = !is_cmd
+            && !is_write
+            && (is_bb_read_only || (!is_bb && is_safe_permission_request(view)));
+
+        (is_bb, is_bb_read_only, is_cmd, is_write, is_read)
+    }
+
+
+    pub(super) fn resolve_candidate_path(&self, raw: &str) -> std::io::Result<PathBuf> {
+        let parsed = parse_policy_uri_or_path(raw)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        if parsed.contains("://") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "non-file URI rejected fail-closed",
+            ));
+        }
+        let p = Path::new(&parsed);
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.effective_root.join(p)
+        };
+        canonicalize_with_nonexistent_tail(&joined)
+    }
+
+    pub(super) fn path_matches_sensitive(&self, raw: &str, canon: &Path) -> bool {
+        let unwrapped = parse_policy_uri_or_path(raw).unwrap_or_else(|_| raw.to_owned());
+        let raw_path = Path::new(&unwrapped);
+        let rel_canon = canon.strip_prefix(&self.effective_root).ok();
+        self.sensitive_globset.is_match(raw_path)
+            || self.sensitive_globset.is_match(canon)
+            || rel_canon.is_some_and(|rel| self.sensitive_globset.is_match(rel))
+            || raw_path
+                .file_name()
+                .is_some_and(|n| self.sensitive_globset.is_match(n))
+            || canon
+                .file_name()
+                .is_some_and(|n| self.sensitive_globset.is_match(n))
+    }
+
+    pub(crate) fn matches_regexes(&self, regexes: &[Regex], view: &AcpPermissionRequest) -> bool {
+        let mut strings = vec![view.title.clone()];
+        if let Some(name) = &view.tool_name {
+            strings.push(name.clone());
+        }
+        if let Some(raw) = &view.raw_input {
+            Self::collect_json_strings(raw, &mut strings);
+            Self::collect_command_strings(raw, 0, &mut strings);
+        }
+        strings
+            .iter()
+            .any(|s| regexes.iter().any(|re| re.is_match(s)))
+    }
+
+    pub(crate) fn check_m10_hard_blocks(
+        &self,
+        view: &AcpPermissionRequest,
+        is_cmd: bool,
+        is_bb: bool,
+    ) -> std::result::Result<Vec<String>, String> {
+        if Self::contains_docker_sock(view) {
+            return Err(format!(
+                "fail-closed M10 blocked docker.sock access in '{}'",
+                view.title
+            ));
+        }
+        if is_bb {
+            return Ok(Vec::new());
+        }
+
+        if acp_is_env_dump(&view.title)
+            || view.tool_name.as_deref().is_some_and(acp_is_env_dump)
+        {
+            return Err(format!(
+                "fail-closed M10 blocked env-dump command in '{}'",
+                view.title
+            ));
+        }
+        if let Some(raw) = &view.raw_input {
+            let mut cmd_strings = Vec::new();
+            Self::collect_command_strings(raw, 0, &mut cmd_strings);
+            for s in cmd_strings {
+                if acp_is_env_dump(&s) {
+                    return Err(format!(
+                        "fail-closed M10 blocked env-dump command in '{}'",
+                        view.title
+                    ));
+                }
+            }
+        }
+
+        if self.matches_regexes(&self.denied_command_regexes, view) {
+            return Err(format!(
+                "fail-closed M10 blocked denied command pattern in '{}'",
+                view.title
+            ));
+        }
+
+        let paths = self.extract_candidate_paths(view, is_bb);
+        for raw in &paths {
+            let canon = self.resolve_candidate_path(raw).map_err(|err| {
+                format!("fail-closed M10 could not resolve path '{raw}': {err}")
+            })?;
+            if self.path_matches_sensitive(raw, &canon) {
+                return Err(format!(
+                    "fail-closed M10 blocked sensitive path '{raw}'"
+                ));
+            }
+            if !self.allowed_roots.iter().any(|root| canon.starts_with(root)) {
+                return Err(format!(
+                    "fail-closed M10 blocked out-of-scope path '{raw}'"
+                ));
+            }
+        }
+
+        if self.enforce_network_scope {
+            let mut vals_to_scan = Vec::new();
+            if let Some(raw) = &view.raw_input {
+                match raw {
+                    Value::Object(_) => vals_to_scan.push(raw.clone()),
+                    Value::String(s) => vals_to_scan.push(json!({ "command": s })),
+                    Value::Array(_) => vals_to_scan.push(json!({ "args": raw })),
+                    _ => {}
+                }
+            }
+            if is_cmd || Self::has_shell_metacharacters(&view.title) {
+                vals_to_scan.push(json!({ "command": view.title }));
+            } else {
+                vals_to_scan.push(json!({ "text": view.title }));
+            }
+            for val in &vals_to_scan {
+                let targets = acp_extract_network_targets(val)
+                    .map_err(|err| format!("fail-closed M10 network guard: {err}"))?;
+                for cidr in targets.cidrs {
+                    let allowed = self
+                        .allowed_cidrs
+                        .iter()
+                        .any(|net| net.contains(&cidr.addr()))
+                        || sandbox_cidr_allowed(cidr.addr(), &self.allowed_cidrs);
+                    if !allowed {
+                        return Err(format!(
+                            "fail-closed M10 blocked disallowed network CIDR '{cidr}'"
+                        ));
+                    }
+                }
+                for dom in targets.domains {
+                    if !sandbox_domain_allowed(&dom, &self.allowed_domains) {
+                        return Err(format!(
+                            "fail-closed M10 blocked disallowed network domain '{dom}'"
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(paths)
+    }
+}
+

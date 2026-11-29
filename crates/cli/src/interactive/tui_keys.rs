@@ -11,7 +11,7 @@ use crate::interactive::tui::TuiAction;
 use crate::interactive::tui_modal::handle_modal_key_event;
 use crate::interactive::tui_palette;
 use crate::interactive::tui_state::ChatAppState;
-use crate::interactive::{distill, interception};
+use crate::interactive::{curate_ui, distill, interception};
 
 /// Pure key event state machine shared between the live loop and headless unit tests.
 pub fn handle_key_event(state: &mut ChatAppState, key: KeyEvent) -> TuiAction {
@@ -54,6 +54,12 @@ pub fn handle_key_event(state: &mut ChatAppState, key: KeyEvent) -> TuiAction {
     }
     if state.pending_distill.is_some() {
         return distill::handle_distill_key(state, key);
+    }
+    if state.pending_curate.is_some() {
+        return curate_ui::handle_curate_key(state, key);
+    }
+    if state.pending_skill_patch.is_some() {
+        return curate_ui::handle_skill_patch_key(state, key);
     }
     if state.palette.is_some() {
         return tui_palette::handle_palette_key(state, key);

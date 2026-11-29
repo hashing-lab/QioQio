@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "case_id": "n3_vault",
+  "source": "local",
+  "label": "hardened",
+  "title": "Hardened UUPS vault and Safe wallet registry",
+  "libs": [
+    "forge-std",
+    "openzeppelin-contracts",
+    "openzeppelin-contracts-upgradeable",
+    "solady",
+    "safe-smart-account"
+  ],
+  "regression": [
+    "test/regression/VaultSystem.t.sol"
+  ],
+  "support": [],
+  "exploit": [],
+  "mechanism": "access_control",
+  "summary": "UpgradeableVault freezes the implementation with _disableInitializers, gates upgrades behind a role, rate-limits withdrawals to a fixed treasury and lets no role sweep the vault asset (only foreign tokens can be rescued). WalletRegistry builds the Safe setup data itself and its factory callback only accepts the creation the registry submitted, re-verifying wallet state before paying.",
+  "hardening": [
+    "_disableInitializers in the implementation constructor",
+    "role-gated _authorizeUpgrade",
+    "rate-limited, CEI withdrawals to a fixed treasury",
+    "no sweep of the vault asset: rescueERC20 is role-gated and limited to foreign tokens",
+    "registry-built Safe setup (1 owner, threshold 1, no modules, no fallback handler)",
+    "callback accepts only the in-flight initializer hash and re-verifies wallet state"
+  ]
+}

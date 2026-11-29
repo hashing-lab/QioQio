@@ -2,6 +2,9 @@ use std::io::{self, Write};
 
 use crate::i18n::{Locale, TextKey, tr};
 use crate::interactive::controller::{InteractiveSessionController, TranscriptKind};
+use crate::interactive::curate_ui::{
+    format_curate_preview_plain, format_skill_patch_preview_plain,
+};
 use crate::interactive::distill::format_distill_preview_plain;
 use crate::interactive::memory_history::format_history_hits_plain;
 use crate::interactive::plain_io::{PlainInputDriver, truncate_single_line};
@@ -118,6 +121,40 @@ pub(super) async fn handle_plain_slash(
             };
             if confirmed {
                 match execute_slash_command(SlashCommand::ConfirmDistill(pending), controller).await {
+                    Ok(SlashOutcome::Output(out)) => println!("{out}"),
+                    Err(err) => println!("[error] {err}"),
+                    _ => {}
+                }
+            } else {
+                println!("{}", tr(locale, TextKey::DistillCancelled));
+            }
+        }
+        Ok(SlashOutcome::ConfirmCurate(plan)) => {
+            println!("{}", format_curate_preview_plain(&plan, locale));
+            let _ = io::stdout().flush();
+            let confirmed = matches!(
+                driver.request_line(tr(locale, TextKey::CurateConfirmPrompt)).await,
+                Ok(Ok(ans)) if matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "confirm" | "是" | "确认")
+            );
+            if confirmed {
+                match execute_slash_command(SlashCommand::ConfirmCurate(plan), controller).await {
+                    Ok(SlashOutcome::Output(out)) => println!("{out}"),
+                    Err(err) => println!("[error] {err}"),
+                    _ => {}
+                }
+            } else {
+                println!("{}", tr(locale, TextKey::CurateCancelled));
+            }
+        }
+        Ok(SlashOutcome::ConfirmSkillPatch(pending)) => {
+            println!("{}", format_skill_patch_preview_plain(&pending, locale));
+            let _ = io::stdout().flush();
+            let confirmed = matches!(
+                driver.request_line(tr(locale, TextKey::DistillPatchConfirmPrompt)).await,
+                Ok(Ok(ans)) if matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "confirm" | "是" | "确认")
+            );
+            if confirmed {
+                match execute_slash_command(SlashCommand::ConfirmSkillPatch(pending), controller).await {
                     Ok(SlashOutcome::Output(out)) => println!("{out}"),
                     Err(err) => println!("[error] {err}"),
                     _ => {}

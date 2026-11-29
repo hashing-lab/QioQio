@@ -16,6 +16,8 @@ use tokio::sync::Mutex;
 
 use crate::error::PluginResult;
 
+use super::types::clamp_intent_lease_secs;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonlGitConfig {
     pub path: PathBuf,
@@ -80,7 +82,11 @@ impl JsonlState {
             JsonlRecord::Delete { key, .. } => {
                 self.entries.remove(&key);
             }
-            JsonlRecord::ClaimIntent { claim, .. } => {
+            JsonlRecord::ClaimIntent { mut claim, .. } => {
+                // Every replayed record passes through here before any expiry check: a lease
+                // written before the clamp existed is sanitized on load instead of bricking the
+                // store for every later reader.
+                claim.lease_secs = clamp_intent_lease_secs(claim.lease_secs);
                 self.intents.insert(claim.key.clone(), claim);
             }
             JsonlRecord::ReleaseIntent { key, .. } => {
@@ -503,6 +509,12 @@ impl BlackboardStore for JsonlGitStore {
                 "intent claim key must not be empty".to_owned(),
             ));
         }
+        // Never let a hostile lease reach the log: the persisted record and the in-memory state
+        // both carry the clamped value.
+        let claim = IntentClaim {
+            lease_secs: clamp_intent_lease_secs(claim.lease_secs),
+            ..claim
+        };
         let now = Utc::now();
         self.with_locked_tx(true, move |config, state| {
             if let Some(existing) = state.intents.get(&claim.key)

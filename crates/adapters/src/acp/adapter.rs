@@ -1,0 +1,368 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use agent_client_protocol::v1::schema::{
+    EnvVariable, McpServer, McpServerStdio, PromptResponse, StopReason,
+};
+use qioqio_core::{
+    AgentCapabilities, CoreError, CoreResult, EventPayload, ExecutionContext, ExecutorKind, TaskId,
+    TokenUsage,
+};
+use serde_json::{Value, json};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use super::types::{AcpAgentAdapterConfig, AcpMcpServerSpec};
+
+pub(super) struct AcpCancelGuard {
+    pub(super) task_id: TaskId,
+    pub(super) active: Arc<Mutex<HashMap<TaskId, CancellationToken>>>,
+    pub(super) bridge_handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for AcpCancelGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.bridge_handle.take() {
+            handle.abort();
+        }
+        let mut guard = match self.active.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.remove(&self.task_id);
+    }
+}
+
+pub(super) enum StreamItem {
+    Event(EventPayload),
+    TextChunk(String),
+    Usage {
+        usage: TokenUsage,
+        cumulative: bool,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct RunResultSlot {
+    pub(super) stop_reason: Option<StopReason>,
+    pub(super) wall_timed_out: bool,
+    pub(super) token_budget_reason: Option<String>,
+    pub(super) cancelled: bool,
+    pub(super) error: Option<String>,
+    pub(super) prompt_usage: Option<TokenUsage>,
+}
+
+pub(super) fn parse_acp_meta_usage(meta: Option<&serde_json::Map<String, Value>>) -> Option<TokenUsage> {
+    let map = meta?;
+    let get_u64 = |keys: &[&str]| -> u64 {
+        keys.iter()
+            .find_map(|k| map.get(*k).and_then(Value::as_u64))
+            .unwrap_or(0)
+    };
+    let input_tokens = get_u64(&["input_tokens", "inputTokens"]);
+    let output_tokens = get_u64(&["output_tokens", "outputTokens"]);
+    let cached_tokens = get_u64(&[
+        "cached_tokens",
+        "cachedTokens",
+        "cached_read_tokens",
+        "cachedReadTokens",
+    ]);
+    let cache_creation_tokens = get_u64(&["cache_creation_tokens", "cachedWriteTokens"]);
+    let reasoning_tokens = get_u64(&[
+        "reasoning_tokens",
+        "reasoningTokens",
+        "thought_tokens",
+        "thoughtTokens",
+    ]);
+    if input_tokens == 0
+        && output_tokens == 0
+        && cached_tokens == 0
+        && cache_creation_tokens == 0
+        && reasoning_tokens == 0
+    {
+        return None;
+    }
+    Some(TokenUsage {
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        cache_creation_tokens,
+        reasoning_tokens,
+    })
+}
+
+pub(super) fn parse_prompt_response_usage(resp: &PromptResponse) -> Option<TokenUsage> {
+    if let Some(u) = resp.usage.as_ref() {
+        return Some(TokenUsage {
+            input_tokens: u.input_tokens,
+            output_tokens: u.output_tokens,
+            cached_tokens: u.cached_read_tokens.unwrap_or(0),
+            cache_creation_tokens: u.cached_write_tokens.unwrap_or(0),
+            reasoning_tokens: u.thought_tokens.unwrap_or(0),
+        });
+    }
+    parse_acp_meta_usage(resp.meta.as_ref())
+}
+
+pub(super) fn usage_delta(target: &TokenUsage, current: &TokenUsage) -> TokenUsage {
+    TokenUsage {
+        input_tokens: target.input_tokens.saturating_sub(current.input_tokens),
+        output_tokens: target.output_tokens.saturating_sub(current.output_tokens),
+        cached_tokens: target.cached_tokens.saturating_sub(current.cached_tokens),
+        cache_creation_tokens: target
+            .cache_creation_tokens
+            .saturating_sub(current.cache_creation_tokens),
+        reasoning_tokens: target
+            .reasoning_tokens
+            .saturating_sub(current.reasoning_tokens),
+    }
+}
+
+pub(super) fn merge_usage_max(dst: &mut TokenUsage, src: &TokenUsage) {
+    dst.input_tokens = dst.input_tokens.max(src.input_tokens);
+    dst.output_tokens = dst.output_tokens.max(src.output_tokens);
+    dst.cached_tokens = dst.cached_tokens.max(src.cached_tokens);
+    dst.cache_creation_tokens = dst.cache_creation_tokens.max(src.cache_creation_tokens);
+    dst.reasoning_tokens = dst.reasoning_tokens.max(src.reasoning_tokens);
+}
+
+pub struct AcpAgentAdapter {
+    pub(super) config: AcpAgentAdapterConfig,
+    pub(super) capabilities: AgentCapabilities,
+    pub(super) active_cancels: Arc<Mutex<HashMap<TaskId, CancellationToken>>>,
+}
+
+impl AcpAgentAdapter {
+    pub fn new(config: AcpAgentAdapterConfig) -> Self {
+        let executor_kind = ExecutorKind::Acp {
+            adapter: config.adapter_name.clone(),
+        };
+        let capabilities = AgentCapabilities {
+            executor_kind,
+            supports_mcp: true,
+            supports_streaming: true,
+            supports_blackboard: true,
+            supports_cancel: true,
+            declared_tools: config.declared_tools.clone(),
+            supported_roles: config.supported_roles.clone(),
+        };
+        Self {
+            config,
+            capabilities,
+            active_cancels: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn config(&self) -> &AcpAgentAdapterConfig {
+        &self.config
+    }
+
+    pub(super) fn resolve_abs_cwd(work_dir: &std::path::Path) -> CoreResult<PathBuf> {
+        if work_dir.is_absolute() {
+            Ok(work_dir.to_path_buf())
+        } else {
+            Ok(std::env::current_dir()?.join(work_dir))
+        }
+    }
+
+    pub(super) fn build_env(&self, ctx: &ExecutionContext) -> BTreeMap<String, String> {
+        let mut merged = self.config.env.clone();
+        merged.extend(ctx.env.clone());
+        merged.insert(
+            "QIOQIO_SESSION_ID".to_owned(),
+            ctx.session_id.as_str().to_owned(),
+        );
+        merged.insert(
+            "QIOQIO_AGENT_ID".to_owned(),
+            ctx.agent_id.as_str().to_owned(),
+        );
+        if let Some(bb_path) = &ctx.blackboard_path {
+            merged.insert(
+                "QIOQIO_BLACKBOARD_PATH".to_owned(),
+                bb_path.display().to_string(),
+            );
+        }
+        merged
+    }
+
+    pub(super) fn build_mcp_server_specs(&self, ctx: &ExecutionContext) -> Vec<AcpMcpServerSpec> {
+        let mut specs = self.config.mcp_servers.clone();
+
+        let already_has_bb = self
+            .config
+            .mcp_servers
+            .iter()
+            .any(|s| s.name == "qioqio-blackboard");
+
+        if self.config.auto_inject_blackboard_mcp
+            && !already_has_bb
+            && let Some(bb_path) = &ctx.blackboard_path
+        {
+            let bb_str = bb_path.display().to_string();
+            let cmd = self
+                .config
+                .blackboard_mcp_command
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("qioqio-harness"));
+            let args = if self.config.blackboard_mcp_args.is_empty() {
+                vec!["bb-mcp".to_owned(), "--blackboard".to_owned(), bb_str.clone()]
+            } else {
+                self.config.blackboard_mcp_args.clone()
+            };
+
+            let spec = AcpMcpServerSpec::new("qioqio-blackboard", cmd)
+                .with_args(args)
+                .with_env("QIOQIO_BLACKBOARD_PATH", bb_str)
+                .with_env("QIOQIO_SESSION_ID", ctx.session_id.as_str())
+                .with_env("QIOQIO_AGENT_ID", ctx.agent_id.as_str());
+            specs.push(spec);
+        }
+
+        specs
+    }
+}
+
+static PI_ISOLATED_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(super) struct PiIsolatedAgentDir {
+    path: PathBuf,
+}
+
+impl PiIsolatedAgentDir {
+    pub(super) fn create(
+        specs: &[AcpMcpServerSpec],
+        merged_env: &BTreeMap<String, String>,
+    ) -> CoreResult<Self> {
+        let seq = PI_ISOLATED_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "qioqio_pi_agent_{}_{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let guard = Self { path: dir };
+        guard.populate(specs, merged_env)?;
+        Ok(guard)
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn resolve_host_pi_agent_dir(merged_env: &BTreeMap<String, String>) -> Option<PathBuf> {
+        if let Some(dir) = merged_env
+            .get("PI_CODING_AGENT_DIR")
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(PathBuf::from(dir));
+        }
+        if let Some(dir) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(dir));
+        }
+        let home = merged_env
+            .get("HOME")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })?;
+        Some(home.join(".pi").join("agent"))
+    }
+
+    fn populate(
+        &self,
+        specs: &[AcpMcpServerSpec],
+        merged_env: &BTreeMap<String, String>,
+    ) -> CoreResult<()> {
+        // Safely mirror non-MCP host files (auth/settings/models/bin) without mutating
+        // the host directory or reading/logging any credential contents.
+        if let Some(host_dir) = Self::resolve_host_pi_agent_dir(merged_env)
+            && host_dir.is_dir()
+            && std::fs::canonicalize(&host_dir).ok() != std::fs::canonicalize(&self.path).ok()
+            && let Ok(entries) = std::fs::read_dir(&host_dir)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_lossy = name.to_string_lossy();
+                if matches!(name_lossy.as_ref(), "mcp.json" | "sessions" | "tmp" | ".DS_Store") {
+                    continue;
+                }
+                let src = entry.path();
+                let dst = self.path.join(&name);
+                #[cfg(unix)]
+                {
+                    let _ = std::os::unix::fs::symlink(&src, &dst);
+                }
+                #[cfg(not(unix))]
+                {
+                    if src.is_file() {
+                        let _ = std::fs::copy(&src, &dst);
+                    }
+                }
+            }
+        }
+
+        let mut servers_obj = serde_json::Map::new();
+        for spec in specs {
+            let mut entry = serde_json::Map::new();
+            entry.insert("type".to_owned(), Value::String("stdio".to_owned()));
+            entry.insert(
+                "command".to_owned(),
+                Value::String(spec.command.display().to_string()),
+            );
+            entry.insert(
+                "args".to_owned(),
+                Value::Array(spec.args.iter().cloned().map(Value::String).collect()),
+            );
+            if !spec.env.is_empty() {
+                let env_map: serde_json::Map<String, Value> = spec
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                entry.insert("env".to_owned(), Value::Object(env_map));
+            }
+            servers_obj.insert(spec.name.clone(), Value::Object(entry));
+        }
+        let mcp_doc = json!({ "mcpServers": Value::Object(servers_obj) });
+        let serialized = serde_json::to_string_pretty(&mcp_doc)
+            .map_err(|err| CoreError::InvalidState(format!("failed to serialize mcp.json: {err}")))?;
+        let mcp_path = self.path.join("mcp.json");
+        std::fs::write(&mcp_path, serialized)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&mcp_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for PiIsolatedAgentDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+pub(super) fn spec_to_acp_mcp(spec: &AcpMcpServerSpec) -> McpServer {
+    let env_vars: Vec<EnvVariable> = spec
+        .env
+        .iter()
+        .map(|(k, v)| EnvVariable::new(k.clone(), v.clone()))
+        .collect();
+    McpServer::Stdio(
+        McpServerStdio::new(spec.name.clone(), spec.command.clone())
+            .args(spec.args.clone())
+            .env(env_vars),
+    )
+}

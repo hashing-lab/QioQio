@@ -318,6 +318,7 @@ impl ActorState {
             self.safety_guard = assembled.safety_guard;
             self.runtime_policy = assembled.runtime_policy;
             self.progressive_skills = assembled.progressive_skills;
+            self.wire_m02_evolution();
             self.orchestrator = assembled.orchestrator;
             self.output_compressor = assembled.output_compressor;
             self.base_ctx.plugin_manager = Some(Arc::clone(&plugins));

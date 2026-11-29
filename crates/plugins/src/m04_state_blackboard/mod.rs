@@ -40,7 +40,7 @@ pub use types::{
     AttemptWriteRequest, Blackboard, BlackboardDagEdge, BlackboardDagNode, BlackboardLedgerOptions,
     BlackboardPluginConfig, DELIVERABLE_KEY_PREFIX, DeliverableRecord, DeliverableStatus,
     DeliverableWriteRequest, EvidenceGrade, FactWriteOutcome, InputScope, LEDGER_QUERY_TOP_K,
-    PLUGIN_ID,
+    MAX_INTENT_LEASE_SECS, PLUGIN_ID, clamp_intent_lease_secs,
 };
 
 use deliverables::{

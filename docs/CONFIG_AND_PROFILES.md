@@ -230,6 +230,21 @@
 > - **`M07` `DeterministicVerifierOptions`**（`crates/plugins/src/m07_deterministic_verifier/types.rs`）：`anti_hallucination_audit`（默认 `true`，拦截无工具实证的口嗨通过）、`require_non_empty_verification_output`（默认 `true`）。
 > - **`ScopedNetProxyConfig`**（`crates/sandbox/src/net_proxy_guard.rs`）：`qps_limit`、`qps_burst`、`circuit_breaker_threshold`、`circuit_breaker_cooldown_ms`（`30000`）、`session_header_value`（`X-Harness-Session`）、`connect_timeout_ms`（`10000`）。
 
+### 2.7.1 `[evolution]` 技能自进化与馆长巡检（v0.7.0）
+
+| 字段 | 类型 / 默认值 | 语义 |
+|---|---|---|
+| `distill_on_verified_recovery` | `bool` / `true` | 验证通过的自我修复是否触发 `/distill` Patch 模式提炼 `SKILL.md` |
+| `min_failed_attempts_for_distill` | `usize` / `2` | 触发提炼前同问题的最少失败尝试次数 |
+| `apply_only_between_sessions` | `bool` / `true` | 技能补丁仅在会话边界应用（冻结索引边界，防中途漂移） |
+| `auto_curate_mode` | `"off" \| "prompt" \| "daemon_idle"` / `"prompt"` | 馆长巡检模式：`off` 关闭；`prompt` 空闲时仅提示 `/curate`；`daemon_idle` 空闲检查点自动执行可逆归档闭环（脏标记 0 消耗短路 -> 双门限 -> `72h` 冷却 -> 内置与 `pinned: true` 只读锁 -> 5 次新手保护期全链生效） |
+| `curate_min_skill_mutations` | `usize` / `10` | 双门限之一：单技能自上次巡检以来的最少变更数 |
+| `curate_min_sessions_delta` | `usize` / `25` | 双门限之二：自上次巡检以来的最少验证会话增量（与前者取或） |
+| `curate_cooldown_hours` | `u64` / `72` | 两次巡检之间的冷却时间（下限被钉死为 `72h`） |
+| `skill_probation_uses` | `usize` / `5` | 新手保护期：激活次数未达该值且创建未满 14 天的技能免于归档 |
+
+配套 CLI：`qioqio-harness curate [--workdir <d>] [--dry-run] [--force] [--json]`；配套 Slash：`/curate [--dry-run|--force]`。
+
 ### 2.8 交互附属块 `UserAuxConfig`（`[ui]` / `[ux]` / `[auth]`）
 
 `UserAuxConfig`（`crates/profiles/src/schema.rs`）在 `ProfileConfig` 反序列化前从 `$QIOQIO_HOME/config.toml` 与 `<workdir>/.qioqio/profile.toml` 中预先剥离并合并：

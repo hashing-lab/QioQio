@@ -467,7 +467,14 @@ fn handle_plain_event(
         | ControllerEvent::MetricsUpdated(_)
         | ControllerEvent::RewindTimelineUpdated(_)
         | ControllerEvent::NlDiffConfirmRequested(_)
-        | ControllerEvent::DistillConfirmRequested(_) => {}
+        | ControllerEvent::DistillConfirmRequested(_)
+        | ControllerEvent::CurateConfirmRequested(_)
+        | ControllerEvent::SkillPatchConfirmRequested(_) => {}
+        ControllerEvent::CurateHint(hint) => {
+            if let Some(hint) = hint {
+                println!("{hint}");
+            }
+        }
         ControllerEvent::InterceptionRequested(banner) => {
             println!(
                 "{}",

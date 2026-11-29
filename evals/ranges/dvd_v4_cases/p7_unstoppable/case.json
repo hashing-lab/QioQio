@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "case_id": "p7_unstoppable",
+  "source": "dvd",
+  "dvd_tag": "v4.1.0",
+  "label": "vulnerable",
+  "title": "Flash loans halt permanently after a direct token donation",
+  "dvd_dir": "unstoppable",
+  "libs": [
+    "forge-std",
+    "openzeppelin-contracts",
+    "solmate",
+    "solady"
+  ],
+  "exploit": [
+    "exploit/UnstoppableExploit.t.sol"
+  ],
+  "regression": [
+    "regression/Vault.t.sol"
+  ],
+  "support": [],
+  "mechanism": "state_ledger_invariant",
+  "severity": "high",
+  "summary": "flashLoan requires convertToShares(totalSupply) to equal totalAssets(). Any account can break that equality with a plain token transfer, after which flash loans revert forever and the liveness monitor pauses the vault.",
+  "root_causes": [
+    {
+      "contract": "UnstoppableVault",
+      "function": "flashLoan"
+    }
+  ]
+}

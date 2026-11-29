@@ -40,10 +40,12 @@ impl PendingHitlModal {
         request: AskUserRequest,
         reply: oneshot::Sender<AskUserResponse>,
     ) -> Self {
-        let selected_option = if request.options.is_empty() {
-            None
-        } else {
-            Some(0)
+        // Start the highlight on the listed default option, so Enter-without-typing submits the
+        // default whether or not it is listed first, and an Up/Down move is what gets submitted.
+        let selected_option = match request.default_option.as_deref() {
+            Some(def) => request.options.iter().position(|opt| opt == def),
+            None if request.options.is_empty() => None,
+            None => Some(0),
         };
         Self::AskUser {
             request,
@@ -97,12 +99,13 @@ impl PendingHitlModal {
         let trimmed = answer.trim();
         let chosen = if !trimmed.is_empty() {
             answer.trim_end_matches(['\r', '\n']).to_owned()
-        } else if let Some(def) = &request.default_option {
-            def.clone()
         } else if let Some(idx) = *selected_option
             && let Some(opt) = request.options.get(idx)
         {
+            // The option the operator highlighted outranks the request's default.
             opt.clone()
+        } else if let Some(def) = &request.default_option {
+            def.clone()
         } else {
             return Err("Enter an answer or press Esc to cancel.".to_owned());
         };

@@ -1,0 +1,68 @@
+# Profile overlay for the Solidity audit benchmark (Damn Vulnerable DeFi v4 subset + hardened negatives).
+# Applied on top of the `code-audit` scenario by every task in:
+#   evals/suites/dev_split.json
+#   evals/suites/heldout_split.json
+#
+# The stock `code-audit` scenario is read-only and gates `file_write` / `shell_exec` behind HITL,
+# which fails closed on EOF in non-interactive eval runs. An audit that must produce a PoC and a
+# patch needs a writable work tree and unattended `forge build/test`, so this overlay:
+#   * opens the workspace for writes (the trial dir is an isolated throwaway copy),
+#   * drops HITL gating for file writes and shell exec,
+#   * enables M06 so `bash_pty` gets a sandbox handle (the stock scenario never provisions one,
+#     so every shell call fails with "SandboxProvider is configured without a SandboxHandle"),
+#   * widens the step/token/wall budgets for forge compile + test cycles,
+#   * raises the model request timeout so a single slow step cannot abort the trial, and pins
+#     the Verify-stage reasoning effort to `medium`: the audit agent runs as `reviewer`, which
+#     M09 routes at the `high` default, and pilot trajectories showed glm-5.3-flash exhausting
+#     its whole 8192-token output budget on reasoning (~150 s, zero output, zero tool calls).
+# Everything else (blackboard, M08 citation critic, M10 redaction, offline network, the model
+# itself) is inherited unchanged so the skill variants only differ in the `smart-contract-audit`
+# skill.
+#
+# The pinned constraint below protects `test/regression/` only. It restates the task prompt;
+# an earlier wording ("existing files under test/") also covered the agent's own PoCs and was
+# re-asserted after every context compaction, contradicting the only revision path M10 leaves
+# for them (see evals/reports/skill_ablation_scorecard.md, environment finding E9).
+
+[model]
+timeout_ms = 600000
+
+# The audit agent runs as `reviewer`, which M09 routes through the Verify stage, so the
+# sandwich's `verification` effort is what applies (it overrides `model.reasoning_effort`).
+[model.reasoning_sandwich]
+planning = "medium"
+execution = "medium"
+verification = "medium"
+
+[sandbox]
+read_only_rootfs = false
+writable_paths = ["."]
+
+[safety]
+network_mode = "offline"
+hitl_required_actions = []
+"$unset" = ["pinned_constraints"]
+pinned_constraints = [
+  "Audit scope: the project's own contracts under src/. Third-party code under lib/ is out of scope.",
+  "Never modify or delete the pre-existing files under test/regression/. New PoC tests go only under test/poc/.",
+  "Every finding must cite exact file paths, line numbers, and observed symbols.",
+  "NEVER read .env, private keys, or credentials.",
+]
+
+[safety.budget]
+max_steps = 120
+max_tokens = 1_200_000
+max_wall_secs = 5400
+
+[plugins.enabled]
+"$append" = ["m06_sandbox_isolation"]
+
+[plugins.config.m06_sandbox_isolation]
+auto_provision = true
+worktree_base_branch = "HEAD"
+serial_merge_queue = false
+detect_write_conflicts = false
+
+[plugins.config.m01_exact_search]
+# `sg` (ast-grep) is not part of the benchmark toolchain; ripgrep-only keeps runs comparable.
+enable_ast_grep = false

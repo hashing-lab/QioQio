@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "case_id": "p4_the_rewarder",
+  "source": "dvd",
+  "dvd_tag": "v4.1.0",
+  "label": "vulnerable",
+  "title": "Claim accounting deferred while payouts happen per claim",
+  "dvd_dir": "the-rewarder",
+  "libs": [
+    "forge-std",
+    "openzeppelin-contracts",
+    "solady",
+    "solmate"
+  ],
+  "exploit": [
+    "exploit/DistributorExploit.t.sol"
+  ],
+  "regression": [
+    "regression/Distributor.t.sol"
+  ],
+  "support": [
+    "support/MerkleTreeLib.sol"
+  ],
+  "mechanism": "state_ledger_invariant",
+  "severity": "high",
+  "summary": "claimRewards pays out on every iteration but only commits the claimed bitmap and remaining counter when the token changes or on the last element. Repeating one valid claim N times in a single call pays it N times.",
+  "root_causes": [
+    {
+      "contract": "TheRewarderDistributor",
+      "function": "claimRewards"
+    },
+    {
+      "contract": "TheRewarderDistributor",
+      "function": "_setClaimed"
+    }
+  ]
+}

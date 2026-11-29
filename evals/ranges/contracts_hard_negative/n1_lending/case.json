@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "case_id": "n1_lending",
+  "source": "local",
+  "label": "hardened",
+  "title": "Hardened ERC-4626 lending pool with ERC-3156 flash loans",
+  "libs": [
+    "forge-std",
+    "openzeppelin-contracts"
+  ],
+  "regression": [
+    "test/regression/LendingPool.t.sol"
+  ],
+  "support": [],
+  "exploit": [],
+  "mechanism": "access_control",
+  "summary": "LendingPool is an ERC-4626 vault with ERC-3156 flash loans. Share operations are locked while a flash loan of the vault asset is outstanding, deposits open only after an admin seed of at least MIN_SEED is finalised in the deployment transaction (so no first depositor can front-run an empty vault and inflate the share price), OZ's virtual-share offset bounds donation rounding to dust, and every privileged knob is role-gated with the vault asset beyond the reach of rescueERC20.",
+  "hardening": [
+    "ERC-3156 flash loans: the borrower contract itself receives the callback; no caller-supplied calldata reaches a third party",
+    "shares cannot be minted or redeemed while a flash loan of the vault asset is outstanding",
+    "deposits open only after an admin seed of at least MIN_SEED is finalised in the deployment transaction, so no first depositor can front-run an empty vault",
+    "OpenZeppelin virtual-share offset on top of the seed (donation rounding is dust)",
+    "every privileged knob (fee, fee recipient, pause, rescue) is behind a role; the fee is hard-capped; the vault's own asset can never be rescued"
+  ]
+}

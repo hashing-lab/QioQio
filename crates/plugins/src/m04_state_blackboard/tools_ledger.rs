@@ -266,10 +266,10 @@ impl Tool for BbRecordAttemptTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
         let req = parse_attempt_request_from_args(&args, None, ctx.agent_id.clone())?;
-        let mut opts = self.options.clone();
-        opts.enforce_evidence_events = false;
+        // No event log is bound to this tool, so never downgrade the operator's evidence policy:
+        // with `enforce_evidence_events` (the default) an unverifiable attempt is refused.
         let outcome =
-            record_attempt_with_options(self.store.as_ref(), None, &opts, &self.ledger_mutex, req)
+            record_attempt_with_options(self.store.as_ref(), None, &self.options, &self.ledger_mutex, req)
                 .await?;
         let rendered = serde_json::to_string_pretty(&outcome)?;
         if outcome.deduplicated_or_blocked {

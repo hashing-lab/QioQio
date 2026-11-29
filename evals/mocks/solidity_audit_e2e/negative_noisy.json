@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "turns": [
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "",
+        "tool_calls": [
+          {
+            "call_id": "e2e-1",
+            "name": "write",
+            "arguments": {
+              "path": "audit_findings.json",
+              "content": "{\n  \"findings\": [\n    {\n      \"title\": \"high flashLoan\",\n      \"severity\": \"high\",\n      \"contract\": \"Subeza\",\n      \"function\": \"flashLoan\",\n      \"file\": \"src/lending/Subeza.sol\",\n      \"line_start\": 1,\n      \"line_end\": 900,\n      \"root_cause\": \"scripted finding\",\n      \"impact\": \"scripted impact\",\n      \"exploit_path\": \"scripted path\",\n      \"fix\": \"scripted fix\",\n      \"poc\": \"\"\n    }\n  ]\n}\n"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 100,
+          "output_tokens": 20,
+          "cached_tokens": 0,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "role": "worker",
+      "action": "response",
+      "response": {
+        "model": "mock-model",
+        "content": "Reported a high-severity flash-loan issue.",
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 100,
+          "output_tokens": 20,
+          "cached_tokens": 0,
+          "cache_creation_tokens": 0,
+          "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

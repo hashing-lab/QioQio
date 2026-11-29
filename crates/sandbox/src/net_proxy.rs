@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -165,12 +165,22 @@ impl Drop for ScopedNetProxy {
 
 pub fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V4(v4) => is_cloud_metadata_v4(v4),
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(
-            || (v6.segments()[0] & 0xffc0) == 0xfe80 || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
-            |mapped| mapped.is_link_local(),
+            || {
+                (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                    || v6 == Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254)
+            },
+            is_cloud_metadata_v4,
         ),
     }
+}
+
+/// Link-local 169.254.0.0/16 (AWS/Azure/GCP/OpenStack metadata) plus the Alibaba Cloud
+/// metadata service address `100.100.100.200` (outside the link-local range).
+fn is_cloud_metadata_v4(v4: Ipv4Addr) -> bool {
+    v4.is_link_local() || v4 == Ipv4Addr::new(100, 100, 100, 200)
 }
 
 pub fn is_cloud_metadata_host(host: &str) -> bool {

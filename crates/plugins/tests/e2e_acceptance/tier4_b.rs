@@ -462,7 +462,7 @@ async fn t4_05_long_session_m13_dehydration_spill_recovery_dedup_and_rtk_bridge(
 
 #[tokio::test]
 async fn t4_06_persistent_mux_real_tmux_and_builtin_mux_parity_under_engine() {
-    let mut backends = vec![(true, MuxBackendKind::BuiltinMux)];
+    let mut backends = vec![(true, MuxBackendKind::Builtin)];
     if detect_tmux(Path::new("tmux")) {
         backends.push((false, MuxBackendKind::Tmux));
     }

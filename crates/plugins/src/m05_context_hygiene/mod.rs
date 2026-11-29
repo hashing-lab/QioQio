@@ -1,5 +1,13 @@
 #[cfg(test)]
 mod tests;
+pub mod sticky_goal;
+
+pub use sticky_goal::{
+    STICKY_GOAL_AUDIT_DECISION, STICKY_GOAL_MAX_CHARS, STICKY_GOAL_TAG, current_sticky_goal,
+    initial_user_goal, is_summary_message, latest_pinned_sticky_goal, latest_sticky_goal_audit,
+    normalize_goal_text, parse_sticky_goal_line, render_sticky_header, sticky_goal_from_summary,
+    sticky_goal_line, superseded_sticky_goals,
+};
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -308,6 +316,15 @@ impl HarnessPlugin for ContextHygienePlugin {
                 .join("\n")
         };
 
+        // Sticky top-level goal (initial prompt or explicit `/goal`): resolved here, before
+        // the summary is built, and re-asserted verbatim at the head of the summary so it is
+        // never squeezed out by the char budget applied to the body below.
+        let sticky_goal = sticky_goal::resolve_sticky_goal(ctx, compact_ctx).await;
+        let header = sticky_goal::render_sticky_header(
+            sticky_goal.as_deref(),
+            &compact_ctx.pinned_constraints,
+        );
+
         let raw_summary = format!(
             "Compacted {} messages | Active pinned constraints: {}\n\n[Primary Task]\n{}\n\n[Executed Tools & Offloaded Paths]\n{}\n\n[Latest Assistant Findings]\n{}",
             compact_ctx.messages.len(),
@@ -322,8 +339,12 @@ impl HarnessPlugin for ContextHygienePlugin {
             .max_summary_chars
             .min(compact_ctx.target_token_budget.saturating_mul(4))
             .max(128);
-        let bounded = head_chars_safe(&raw_summary, budget_chars);
-        compact_ctx.compacted_summary = Some(bounded);
+        // The header is exempt from the budget; only the digest body is bounded.
+        let body_budget = budget_chars
+            .saturating_sub(header.chars().count())
+            .max(128);
+        let bounded = head_chars_safe(&raw_summary, body_budget);
+        compact_ctx.compacted_summary = Some(format!("{header}\n{bounded}"));
 
         Ok(HookDecision::Continue)
     }

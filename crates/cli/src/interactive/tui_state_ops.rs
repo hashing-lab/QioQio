@@ -113,6 +113,9 @@ impl ChatAppState {
                 if state == RunUiState::Idle {
                     self.pending_hitl = None;
                 }
+                if state != RunUiState::Idle {
+                    self.curate_hint = None;
+                }
             }
             ControllerEvent::TranscriptAdded(entry) => self.push_entry(entry),
             ControllerEvent::EventObserved(_) => {}
@@ -158,6 +161,15 @@ impl ChatAppState {
             }
             ControllerEvent::DistillConfirmRequested(pending) => {
                 self.preview_distill_skill(pending);
+            }
+            ControllerEvent::CurateConfirmRequested(plan) => {
+                self.preview_curate_plan(plan);
+            }
+            ControllerEvent::SkillPatchConfirmRequested(pending) => {
+                self.preview_skill_patch(pending);
+            }
+            ControllerEvent::CurateHint(hint) => {
+                self.curate_hint = hint;
             }
             ControllerEvent::InterceptionRequested(banner) => {
                 self.pending_interception = Some(banner);

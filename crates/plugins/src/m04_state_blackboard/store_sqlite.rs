@@ -13,6 +13,8 @@ use serde_json::Value;
 
 use crate::error::PluginResult;
 
+use super::types::clamp_intent_lease_secs;
+
 fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     matches!(
         err.sqlite_error_code(),
@@ -231,7 +233,9 @@ fn row_to_intent(row: &rusqlite::Row<'_>) -> rusqlite::Result<IntentClaim> {
         .map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
         })?;
-    let lease_secs = u64::try_from(lease_i).unwrap_or(0);
+    // Every row passes through here before any expiry check: a lease written before the clamp
+    // existed (or by another writer) is sanitized on load instead of poisoning the connection.
+    let lease_secs = clamp_intent_lease_secs(u64::try_from(lease_i).unwrap_or(0));
 
     Ok(IntentClaim {
         key,
@@ -427,7 +431,8 @@ impl BlackboardStore for SqliteWalStore {
             }
 
             let acquired_str = claim.acquired_at.to_rfc3339();
-            let lease_i = i64::try_from(claim.lease_secs).unwrap_or(i64::MAX);
+            let lease_i = i64::try_from(clamp_intent_lease_secs(claim.lease_secs))
+                .unwrap_or(i64::MAX);
             tx.execute(
                 "INSERT INTO bb_intents (key, owner, acquired_at, lease_secs, note)
                  VALUES (?1, ?2, ?3, ?4, ?5)

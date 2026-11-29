@@ -9,6 +9,7 @@ use qioqio_core::{
 use serde_json::{Value, json};
 
 use super::store_sqlite::{str_to_kind, str_to_layer};
+use super::types::clamp_intent_lease_secs;
 
 fn parse_layer_opt(val: Option<&str>) -> CoreResult<Option<BlackboardLayer>> {
     match val {
@@ -163,10 +164,11 @@ pub(crate) async fn exec_bb_claim(
         .get("key")
         .and_then(Value::as_str)
         .ok_or_else(|| CoreError::tool("bb_claim", "missing required string 'key'"))?;
-    let lease_secs = args
-        .get("lease_secs")
-        .and_then(Value::as_u64)
-        .unwrap_or(default_lease_secs);
+    let lease_secs = clamp_intent_lease_secs(
+        args.get("lease_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(default_lease_secs),
+    );
     let from_facts = parse_from_facts(args);
     let note = match (
         args.get("note").and_then(Value::as_str),

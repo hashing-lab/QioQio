@@ -102,10 +102,17 @@ pub fn take_expanded_text(
 ) -> String {
     let mut text = std::mem::take(input);
     *cursor_byte = 0;
-    for pill in pills.drain(..) {
-        if let Some(pos) = text.find(&pill.display) {
-            text.replace_range(pos..pos + pill.display.len(), &pill.raw_text);
-        }
+    // Anchor every pill on the *un-expanded* buffer, then splice from the end so earlier offsets
+    // stay valid. Searching the already-expanded text let a label occurring inside another
+    // pill's payload hijack the replacement.
+    let mut anchors: Vec<(usize, &PastePill)> = pills
+        .iter()
+        .filter_map(|pill| text.find(&pill.display).map(|pos| (pos, pill)))
+        .collect();
+    anchors.sort_by_key(|(pos, _)| std::cmp::Reverse(*pos));
+    for (pos, pill) in anchors {
+        text.replace_range(pos..pos + pill.display.len(), &pill.raw_text);
     }
+    pills.clear();
     text
 }

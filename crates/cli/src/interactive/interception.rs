@@ -368,6 +368,8 @@ pub fn handle_interception_key_event(
         || state.onboarding.is_some()
         || state.pending_nl_diff.is_some()
         || state.pending_distill.is_some()
+        || state.pending_curate.is_some()
+        || state.pending_skill_patch.is_some()
         || state.palette.is_some()
     {
         return None;

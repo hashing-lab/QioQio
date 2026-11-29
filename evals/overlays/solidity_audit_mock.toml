@@ -1,0 +1,33 @@
+# Overlay for the offline mock smoke suite (evals/mocks/solidity_audit_e2e).
+# Same sandbox/budget shape as evals/overlays/solidity_audit.toml, but without the LLM critic
+# loop so a scripted run ends as soon as the mock turns are consumed.
+
+[sandbox]
+read_only_rootfs = false
+writable_paths = ["."]
+
+[safety]
+network_mode = "offline"
+hitl_required_actions = []
+"$unset" = ["pinned_constraints"]
+pinned_constraints = ["Audit scope: the project's own contracts under src/."]
+
+[safety.budget]
+max_steps = 20
+max_tokens = 100000
+max_wall_secs = 900
+
+[plugins]
+"$unset" = ["m08_clean_critic"]
+
+[plugins.enabled]
+"$append" = ["m06_sandbox_isolation"]
+
+[plugins.config.m06_sandbox_isolation]
+auto_provision = true
+worktree_base_branch = "HEAD"
+serial_merge_queue = false
+detect_write_conflicts = false
+
+[plugins.config.m01_exact_search]
+enable_ast_grep = false

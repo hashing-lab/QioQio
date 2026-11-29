@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "case_id": "p5_selfie",
+  "source": "dvd",
+  "dvd_tag": "v4.1.0",
+  "label": "vulnerable",
+  "title": "Governance gate reads live voting power instead of a snapshot",
+  "dvd_dir": "selfie",
+  "libs": [
+    "forge-std",
+    "openzeppelin-contracts"
+  ],
+  "exploit": [
+    "exploit/SelfieExploit.t.sol"
+  ],
+  "regression": [
+    "regression/LendingGovernance.t.sol"
+  ],
+  "support": [],
+  "mechanism": "state_ledger_invariant",
+  "severity": "critical",
+  "summary": "SimpleGovernance._hasEnoughVotes uses getVotes(who) at queue time. Tokens borrowed from the pool in the same transaction count as voting power, so anyone can queue an arbitrary action and drain the pool through emergencyExit after the delay.",
+  "root_causes": [
+    {
+      "contract": "SimpleGovernance",
+      "function": "_hasEnoughVotes"
+    },
+    {
+      "contract": "SimpleGovernance",
+      "function": "queueAction"
+    }
+  ]
+}

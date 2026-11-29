@@ -1,20 +1,46 @@
 //! Offline ablation evaluation and Bitter Lesson Deletion Test runner.
+//!
+//! Two families of suites run through the same [`EvalRunner`]:
+//!
+//! * the original scaffolds/Deletion-Test suites (`Pass@1`, `pass^k`, required files), and
+//! * Solidity audit suites whose tasks reference a built benchmark case. Each audit trial is
+//!   seeded from the case workspace, verified by the Detect ([`audit`]) and Patch
+//!   ([`audit_patch`]) verifiers with `forge`, and costed from its `events.jsonl`
+//!   ([`trajectory`]). Suites that declare `skill_ablation` run every skill variant in an
+//!   isolated child process and rank them with the GEPA comparator ([`gepa`]).
 
+pub mod ablation;
+pub mod audit;
+pub mod audit_patch;
 pub mod error;
+pub mod forge;
+pub mod gepa;
+pub mod orchestrator;
 pub mod report;
+pub mod rescore;
 pub mod runner;
 pub mod suite;
+pub mod trajectory;
+pub mod workspace;
 
+pub use ablation::{AblationVariant, SkillAblationReport, TaskAuditRow};
+pub use audit::{AuditCase, AuditFinding, CaseLabel, DetectOutcome, RootCause};
+pub use audit_patch::{PatchOutcome, verify_patch};
 pub use error::{EvalError, EvalResult};
+pub use gepa::{CandidateMetrics, GepaComparison, compare as gepa_compare, dominates};
 pub use report::{
-    AblationComparison, AblationSummary, EvalSuiteReport, EvalTaskReport, EvalTrialReport,
-    compute_pass_metrics,
+    AblationComparison, AblationSummary, AuditSuiteSummary, AuditTrialSummary, EvalSuiteReport,
+    EvalTaskReport, EvalTrialReport, compute_audit_summary, compute_pass_metrics,
 };
-pub use runner::{EvalRunOptions, EvalRunner, EvalTrialExecutor, EvalTrialOutcome, EvalTrialRequest};
+pub use runner::{
+    EvalRunOptions, EvalRunner, EvalTrialExecutor, EvalTrialOutcome, EvalTrialRequest,
+};
 pub use suite::{
     CURRENT_EVAL_SCHEMA_VERSION, EvalExpected, EvalSuiteManifest, EvalTaskManifest, MockErrorKind,
     MockErrorSpec, MockResponseSpec, MockScript, MockToolCallSpec, MockTurn, MockTurnAction,
+    SkillAblationSpec, SkillVariant,
 };
+pub use trajectory::TrajectoryStats;
 
 #[cfg(test)]
 mod tests {
@@ -115,6 +141,8 @@ mod tests {
         let suite = EvalSuiteManifest {
             schema_version: 1,
             suite_name: "ablation-unit".to_owned(),
+            source: None,
+            skill_ablation: None,
             tasks: vec![EvalTaskManifest {
                 id: "t1".to_owned(),
                 profile: "software-dev".to_owned(),
@@ -123,6 +151,7 @@ mod tests {
                 prompt: "build out.txt".to_owned(),
                 mock_script: None,
                 repeats: 2,
+                audit: None,
                 expected: EvalExpected {
                     must_pass_verification: true,
                     required_files: vec!["out.txt".to_owned()],
@@ -170,6 +199,8 @@ mod tests {
         let suite = EvalSuiteManifest {
             schema_version: 1,
             suite_name: "missing-file".to_owned(),
+            source: None,
+            skill_ablation: None,
             tasks: vec![EvalTaskManifest {
                 id: "t-miss".to_owned(),
                 profile: "software-dev".to_owned(),
@@ -178,6 +209,7 @@ mod tests {
                 prompt: "do work".to_owned(),
                 mock_script: None,
                 repeats: 2,
+                audit: None,
                 expected: EvalExpected {
                     must_pass_verification: true,
                     required_files: vec!["never_created.txt".to_owned()],
@@ -208,6 +240,8 @@ mod tests {
         let suite = EvalSuiteManifest {
             schema_version: 1,
             suite_name: "single-pass-no-scaffolds".to_owned(),
+            source: None,
+            skill_ablation: None,
             tasks: vec![EvalTaskManifest {
                 id: "t1".to_owned(),
                 profile: "software-dev".to_owned(),
@@ -216,6 +250,7 @@ mod tests {
                 prompt: "build out.txt".to_owned(),
                 mock_script: None,
                 repeats: 2,
+                audit: None,
                 expected: EvalExpected {
                     must_pass_verification: true,
                     required_files: vec!["out.txt".to_owned()],
@@ -254,6 +289,8 @@ mod tests {
         let suite = EvalSuiteManifest {
             schema_version: 1,
             suite_name: "compare-deletion-only".to_owned(),
+            source: None,
+            skill_ablation: None,
             tasks: vec![EvalTaskManifest {
                 id: "t1".to_owned(),
                 profile: "software-dev".to_owned(),
@@ -262,6 +299,7 @@ mod tests {
                 prompt: "build out.txt".to_owned(),
                 mock_script: None,
                 repeats: 2,
+                audit: None,
                 expected: EvalExpected {
                     must_pass_verification: true,
                     required_files: vec!["out.txt".to_owned()],
@@ -291,7 +329,10 @@ mod tests {
 
         assert_eq!(executor.calls.load(Ordering::Relaxed), 4);
         assert!(report.scaffolds_disabled);
-        let cmp = report.comparison.as_ref().expect("comparison must be present");
+        let cmp = report
+            .comparison
+            .as_ref()
+            .expect("comparison must be present");
         assert!((cmp.baseline.pass_at_1 - 1.0).abs() < 1e-9);
         assert!((cmp.without_scaffolds.pass_at_1 - 0.0).abs() < 1e-9);
         assert!((cmp.delta_pass_at_1 + 1.0).abs() < 1e-9);

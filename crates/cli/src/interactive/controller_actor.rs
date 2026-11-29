@@ -207,7 +207,7 @@ impl ActorState {
 
     pub(super) fn handle_turn_verified_m5(&mut self, lineage: &[EventEnvelope], verified: bool) {
         self.last_turn_verified = Some(verified);
-        if !verified {
+        if !verified || !self.profile.evolution.distill_on_verified_recovery {
             return;
         }
         let latest_turn_slice = lineage
@@ -352,6 +352,10 @@ async fn finish_active_turn(
         .drain_steering()
         .await
         .unwrap_or_default();
+    let (telemetry_verified, telemetry_steps) = match &done {
+        Ok(Ok(outcome)) => (Some(outcome.verified), outcome.steps),
+        _ => (None, 0),
+    };
     match done {
         Ok(Ok(outcome)) => {
             state.handle_turn_verified_m5(&latest_lineage, outcome.verified);
@@ -397,6 +401,8 @@ async fn finish_active_turn(
     }
     state.emit(ControllerEvent::MetricsUpdated(state.metrics.clone()));
     state.emit(ControllerEvent::StatusChanged(RunUiState::Idle));
+    state.record_turn_skill_telemetry(telemetry_verified, telemetry_steps).await;
+    state.maybe_emit_curate_hint().await;
 }
 
 pub(super) async fn cancel_and_drain(

@@ -1,0 +1,381 @@
+use std::collections::BTreeMap;
+
+use qioqio_core::{CacheMode, ExecutorKind, ExecutorKindTag, ReasoningEffort};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ProfileError, ProfileResult};
+
+use super::{AcpMcpInjectionMode, AcpPermissionPolicyConfig, TopologyKind};
+
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDefaultsConfig {
+    pub provider: String,
+    pub default_model: String,
+    #[serde(default)]
+    pub classifier_model: Option<String>,
+    #[serde(default)]
+    pub fallback_models: Vec<String>,
+    #[serde(default)]
+    pub static_system_prefix: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    pub cache_mode: CacheMode,
+    pub reasoning_sandwich: ReasoningSandwichConfig,
+    pub failover: FailoverConfig,
+}
+
+impl Default for ModelDefaultsConfig {
+    fn default() -> Self {
+        Self {
+            provider: "anthropic".to_owned(),
+            default_model: "claude-sonnet-4-5".to_owned(),
+            classifier_model: Some("claude-3-5-haiku-latest".to_owned()),
+            fallback_models: Vec::new(),
+            static_system_prefix: None,
+            reasoning_effort: Some(ReasoningEffort::Medium),
+            temperature: Some(0.2),
+            max_tokens: Some(8192),
+            timeout_ms: Some(120_000),
+            cache_mode: CacheMode::Ephemeral,
+            reasoning_sandwich: ReasoningSandwichConfig::default(),
+            failover: FailoverConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReasoningSandwichConfig {
+    pub enabled: bool,
+    pub planning: ReasoningEffort,
+    pub execution: ReasoningEffort,
+    pub verification: ReasoningEffort,
+}
+
+impl Default for ReasoningSandwichConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            planning: ReasoningEffort::High,
+            execution: ReasoningEffort::Medium,
+            verification: ReasoningEffort::High,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailoverConfig {
+    pub cooldown_secs: u64,
+    pub max_retries: usize,
+}
+
+impl Default for FailoverConfig {
+    fn default() -> Self {
+        Self {
+            cooldown_secs: 60,
+            max_retries: 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioMetaConfig {
+    pub id: String,
+    pub topology: TopologyKind,
+    pub default_role: String,
+    pub verification_required: bool,
+}
+
+impl Default for ScenarioMetaConfig {
+    fn default() -> Self {
+        Self {
+            id: "software-dev".to_owned(),
+            topology: TopologyKind::Single,
+            default_role: "worker".to_owned(),
+            verification_required: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoleBinding {
+    pub executor: ExecutorKindTag,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+    pub acp_template: Option<String>,
+    pub acp_command: Option<String>,
+    pub acp_args: Option<Vec<String>>,
+    pub cli_command: Option<String>,
+    pub cli_args: Vec<String>,
+    pub adapter_name: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub visible_tools: Option<Vec<String>>,
+    pub role_prompt: Option<String>,
+    pub acp_permission_policy: Option<AcpPermissionPolicyConfig>,
+    pub mcp_injection_mode: Option<AcpMcpInjectionMode>,
+}
+
+impl Default for RoleBinding {
+    fn default() -> Self {
+        Self {
+            executor: ExecutorKindTag::Native,
+            model: None,
+            reasoning_effort: None,
+            temperature: None,
+            max_tokens: None,
+            acp_template: None,
+            acp_command: None,
+            acp_args: None,
+            cli_command: None,
+            cli_args: Vec::new(),
+            adapter_name: None,
+            env: BTreeMap::new(),
+            visible_tools: None,
+            role_prompt: None,
+            acp_permission_policy: None,
+            mcp_injection_mode: None,
+        }
+    }
+}
+
+impl RoleBinding {
+    /// Returns the explicit `acp_args` slice or an empty slice when unset.
+    pub fn effective_acp_args(&self) -> &[String] {
+        self.acp_args.as_deref().unwrap_or(&[])
+    }
+
+    /// Returns the effective ACP permission policy (`ApproveSafeOnly` when unset).
+    pub fn effective_acp_permission_policy(&self) -> AcpPermissionPolicyConfig {
+        self.acp_permission_policy.unwrap_or_default()
+    }
+
+    /// Returns the effective MCP injection mode (`AcpNative` when unset).
+    pub fn effective_mcp_injection_mode(&self) -> AcpMcpInjectionMode {
+        self.mcp_injection_mode.unwrap_or_default()
+    }
+
+    /// Resolves `acp_template` into concrete ACP command/args/adapter/env fields.
+    /// Role-level values take precedence over template defaults.
+    pub fn resolve_acp(&self, templates: &BTreeMap<String, AcpTemplate>) -> ProfileResult<Self> {
+        let mut resolved = self.clone();
+        let Some(template_name) = self.acp_template.as_deref() else {
+            return Ok(resolved);
+        };
+
+        let tpl = templates.get(template_name).ok_or_else(|| {
+            ProfileError::validation(
+                "acp_template",
+                format!("referenced ACP template '{template_name}' does not exist"),
+            )
+        })?;
+
+        if resolved
+            .adapter_name
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            resolved.adapter_name = Some(tpl.adapter_name.clone());
+        }
+        if resolved
+            .acp_command
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            resolved.acp_command = Some(tpl.acp_command.clone());
+        }
+        if resolved.acp_args.is_none() {
+            resolved.acp_args = Some(tpl.acp_args.clone());
+        }
+        if resolved.acp_permission_policy.is_none() {
+            resolved.acp_permission_policy = tpl.acp_permission_policy;
+        }
+        if resolved.mcp_injection_mode.is_none() {
+            resolved.mcp_injection_mode = tpl.mcp_injection_mode;
+        }
+
+        let mut merged_env = tpl.env.clone();
+        for (k, v) in &self.env {
+            merged_env.insert(k.clone(), v.clone());
+        }
+        resolved.env = merged_env;
+
+        Ok(resolved)
+    }
+
+    pub fn to_executor_kind(
+        &self,
+        templates: &BTreeMap<String, AcpTemplate>,
+    ) -> ProfileResult<ExecutorKind> {
+        match self.executor {
+            ExecutorKindTag::Native => Ok(ExecutorKind::Native),
+            ExecutorKindTag::Acp => {
+                let resolved = self.resolve_acp(templates)?;
+                let cmd = resolved
+                    .acp_command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ProfileError::validation(
+                            "acp_command",
+                            "acp executor requires a non-empty acp_command (directly or via acp_template)",
+                        )
+                    })?;
+                let adapter = resolved
+                    .adapter_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(cmd)
+                    .to_owned();
+                Ok(ExecutorKind::Acp { adapter })
+            }
+            ExecutorKindTag::GenericCli => {
+                let command = self
+                    .cli_command
+                    .as_deref()
+                    .or(self.acp_command.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ProfileError::validation(
+                            "cli_command",
+                            "generic_cli executor requires a non-empty cli_command",
+                        )
+                    })?
+                    .to_owned();
+                Ok(ExecutorKind::GenericCli { command })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AcpTemplate {
+    pub adapter_name: String,
+    pub acp_command: String,
+    pub acp_args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub supports_mcp_injection: bool,
+    pub acp_permission_policy: Option<AcpPermissionPolicyConfig>,
+    pub mcp_injection_mode: Option<AcpMcpInjectionMode>,
+}
+
+impl Default for AcpTemplate {
+    fn default() -> Self {
+        Self {
+            adapter_name: String::new(),
+            acp_command: String::new(),
+            acp_args: Vec::new(),
+            env: BTreeMap::new(),
+            supports_mcp_injection: true,
+            acp_permission_policy: None,
+            mcp_injection_mode: None,
+        }
+    }
+}
+
+impl AcpTemplate {
+    pub fn pi_agent() -> Self {
+        Self {
+            adapter_name: "pi-acp".to_owned(),
+            acp_command: "pi-acp".to_owned(),
+            acp_args: Vec::new(),
+            env: BTreeMap::new(),
+            supports_mcp_injection: true,
+            acp_permission_policy: None,
+            mcp_injection_mode: Some(AcpMcpInjectionMode::Both),
+        }
+    }
+
+    pub fn claude_code() -> Self {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "ANTHROPIC_API_KEY".to_owned(),
+            "${ANTHROPIC_API_KEY:-}".to_owned(),
+        );
+        Self {
+            adapter_name: "claude-agent-acp".to_owned(),
+            acp_command: "npx".to_owned(),
+            acp_args: vec![
+                "-y".to_owned(),
+                "@agentclientprotocol/claude-agent-acp".to_owned(),
+            ],
+            env,
+            supports_mcp_injection: true,
+            acp_permission_policy: None,
+            mcp_injection_mode: None,
+        }
+    }
+
+    pub fn codex() -> Self {
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_API_KEY".to_owned(), "${OPENAI_API_KEY:-}".to_owned());
+        Self {
+            adapter_name: "codex-acp".to_owned(),
+            acp_command: "npx".to_owned(),
+            acp_args: vec!["-y".to_owned(), "@zed-industries/codex-acp".to_owned()],
+            env,
+            supports_mcp_injection: true,
+            acp_permission_policy: None,
+            mcp_injection_mode: None,
+        }
+    }
+
+    pub fn gemini_cli() -> Self {
+        let mut env = BTreeMap::new();
+        env.insert("GEMINI_API_KEY".to_owned(), "${GEMINI_API_KEY:-}".to_owned());
+        Self {
+            adapter_name: "gemini-cli".to_owned(),
+            acp_command: "gemini-cli".to_owned(),
+            acp_args: vec!["--acp".to_owned()],
+            env,
+            supports_mcp_injection: true,
+            acp_permission_policy: None,
+            mcp_injection_mode: None,
+        }
+    }
+
+    pub fn opencode() -> Self {
+        Self {
+            adapter_name: "opencode".to_owned(),
+            acp_command: "opencode".to_owned(),
+            acp_args: vec!["acp".to_owned()],
+            env: BTreeMap::new(),
+            supports_mcp_injection: true,
+            acp_permission_policy: None,
+            mcp_injection_mode: None,
+        }
+    }
+
+    pub fn builtin_presets() -> BTreeMap<String, Self> {
+        let mut map = BTreeMap::new();
+        map.insert("pi_agent".to_owned(), Self::pi_agent());
+        map.insert("claude_code".to_owned(), Self::claude_code());
+        map.insert("codex".to_owned(), Self::codex());
+        map.insert("gemini_cli".to_owned(), Self::gemini_cli());
+        map.insert("opencode".to_owned(), Self::opencode());
+        map
+    }
+}
