@@ -33,6 +33,36 @@ pub fn resolve_profiles_dir(explicit: Option<&Path>) -> PathBuf {
     PathBuf::from("/etc/qioqio-harness/profiles")
 }
 
+pub(crate) fn resolve_builtin_skills_dir() -> Option<PathBuf> {
+    let has_builtin = |dir: &Path| {
+        dir.join("smart-contract-audit/SKILL.md").is_file()
+            || dir.join("ctf-pentest/SKILL.md").is_file()
+    };
+    if let Some(env_dir) = std::env::var_os("QIOQIO_SKILLS_DIR").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(env_dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let cwd_skills = PathBuf::from("skills");
+    if has_builtin(&cwd_skills) {
+        return Some(cwd_skills);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            let candidate = anc.join("skills");
+            if has_builtin(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    let manifest_skills = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+    if has_builtin(&manifest_skills) {
+        return Some(manifest_skills);
+    }
+    None
+}
+
 fn resolve_named_profile_path(
     profiles_dir: &Path,
     subdir: &str,
@@ -323,9 +353,9 @@ pub(super) fn has_provider_api_key_with(provider: &str, get_env: impl Fn(&str) -
     })
 }
 
-pub(super) fn normalize_v1_base_url(raw_base_url: &str) -> String {
+pub(crate) fn normalize_v1_base_url(raw_base_url: &str) -> String {
     let stripped = raw_base_url.trim().trim_end_matches('/');
-    if stripped.ends_with("/v1") {
+    if crate::auth::has_versioned_api_path(stripped) {
         format!("{stripped}/")
     } else {
         format!("{stripped}/v1/")

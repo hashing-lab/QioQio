@@ -4,10 +4,12 @@ use anyhow::{Result, anyhow, bail};
 use qioqio_core::{ChatMessage, LlmRequest, ReasoningEffort};
 use qioqio_profiles::KNOWN_PLUGIN_IDS;
 
-use crate::auth::BUILTIN_PROVIDERS;
-use crate::auth::canonical_provider_name;
+use crate::auth::model_discovery::collect_local_model_candidates;
 use crate::auth::scanner::{ScannerEnv, scan_host_credentials};
-use crate::auth::store::{load_credentials, set_toml_subtable_value, update_user_config};
+use crate::auth::store::{
+    load_credentials, set_toml_subtable_value, update_user_config, upsert_provider_entry,
+};
+use crate::auth::{BUILTIN_PROVIDERS, StoredProviderEntry, canonical_provider_name};
 use crate::i18n::{Locale, TextKey, tr};
 use crate::interactive::controller::{ActorState, ControllerEvent};
 use crate::interactive::doctor::{
@@ -24,6 +26,51 @@ use crate::interactive::settings::{
 use crate::interactive::settings_nl::parse_nl_settings_with_context;
 use crate::interactive::slash::{SlashCommand, SlashOutcome, execute_readonly_slash};
 use crate::wiring::is_offline_env;
+
+pub(crate) fn auto_import_agent_credential(
+    qioqio_home: &std::path::Path,
+    target_prov: &str,
+    model: &str,
+    import_agent: bool,
+    env: &ScannerEnv,
+) -> Vec<String> {
+    let report = scan_host_credentials(env);
+    let Some(cred) = report
+        .credentials
+        .into_iter()
+        .find(|c| c.provider == target_prov && c.secret.is_some())
+    else {
+        return Vec::new();
+    };
+    let mut added = Vec::new();
+    if let Some(sec) = &cred.secret {
+        added.push(sec.clone());
+    }
+    let existing = load_credentials(qioqio_home)
+        .ok()
+        .and_then(|c| c.providers.get(target_prov).cloned());
+    let missing_or_empty = existing.is_none_or(|e| {
+        e.api_key
+            .as_deref()
+            .is_none_or(|k| k.trim().is_empty())
+            && e.external_ref.is_none()
+    });
+    if import_agent || missing_or_empty {
+        let _ = upsert_provider_entry(
+            qioqio_home,
+            target_prov,
+            StoredProviderEntry {
+                api_key: cred.secret,
+                base_url: cred.base_url,
+                adapter_kind: cred.adapter_kind,
+                source: Some("imported".to_owned()),
+                external_ref: None,
+                model: Some(model.to_owned()),
+            },
+        );
+    }
+    added
+}
 
 impl ActorState {
     pub(super) async fn run_slash(&mut self, cmd: SlashCommand, has_active_turn: bool) -> Result<SlashOutcome> {
@@ -472,16 +519,30 @@ impl ActorState {
                 .model
                 .reasoning_effort
                 .unwrap_or(ReasoningEffort::Medium);
-            let recent = if self.user_aux.recent_models.is_empty() {
-                "(none)".to_owned()
+            let env = if cfg!(test) {
+                ScannerEnv::default()
             } else {
-                self.user_aux.recent_models.join(", ")
+                ScannerEnv::from_env()
             };
+            let discovered = collect_local_model_candidates(
+                &self.profile,
+                &self.user_aux,
+                &self.qioqio_home,
+                &env,
+                &[],
+            );
+            let preview: Vec<String> = discovered
+                .iter()
+                .take(16)
+                .map(|m| format!("  - {} ({}, {})", m.model_id, m.provider, m.source_label))
+                .collect();
             return Ok(SlashOutcome::Output(format!(
-                "{} {} (effort: {}, recent: {recent})\nusage: /model <name> | /model --save <name>",
+                "{} {} (provider: {}, effort: {})\n{}\nusage: /model <name> | /model --save <name>",
                 tr(self.locale, TextKey::ModelCurrentPrefix),
                 self.default_model,
-                effort_label(eff)
+                self.profile.model.provider,
+                effort_label(eff),
+                preview.join("\n")
             )));
         }
         if has_active_turn {
@@ -489,6 +550,8 @@ impl ActorState {
         }
 
         let mut save_global = false;
+        let mut import_agent = false;
+        let mut provider_override: Option<String> = None;
         let mut effort_override: Option<ReasoningEffort> = None;
         let mut name_parts: Vec<String> = Vec::new();
         let mut i = 0usize;
@@ -496,6 +559,14 @@ impl ActorState {
             let tok = args[i].as_str();
             if tok == "--save" || (i == 0 && tok.eq_ignore_ascii_case("save")) {
                 save_global = true;
+            } else if tok == "--import-agent" {
+                import_agent = true;
+            } else if tok == "--provider" && i + 1 < args.len() {
+                let p = canonical_provider_name(&args[i + 1]);
+                if !p.is_empty() {
+                    provider_override = Some(p);
+                }
+                i += 1;
             } else if tok == "--effort" && i + 1 < args.len() {
                 effort_override = parse_effort(&args[i + 1]);
                 i += 1;
@@ -518,6 +589,22 @@ impl ActorState {
         }
         let model = model_trimmed.to_owned();
 
+        if let Some(ref target_prov) = provider_override
+            && (import_agent || !cfg!(test))
+        {
+            let env = ScannerEnv::from_env();
+            let added = auto_import_agent_credential(
+                &self.qioqio_home,
+                target_prov,
+                &model,
+                import_agent,
+                &env,
+            );
+            if !added.is_empty() {
+                self.register_secrets(added).await;
+            }
+        }
+
         if let Some(eff) = effort_override {
             self.profile.model.reasoning_effort = Some(eff);
             self.profile.model.reasoning_sandwich.execution = eff;
@@ -533,7 +620,13 @@ impl ActorState {
             rb.model = Some(model.clone());
         }
         push_recent_model(&mut self.user_aux.recent_models, &model);
-        self.apply_runtime_updates(None, Some(model.clone()), None);
+        let switching_provider = provider_override
+            .as_deref()
+            .is_some_and(|p| p != self.profile.model.provider);
+        self.apply_runtime_updates(provider_override.clone(), Some(model.clone()), None);
+        if (switching_provider || import_agent) && self.mock_script.is_none() {
+            self.clear_native_role_executors();
+        }
 
         if save_global && self.persist_user_config {
             let eff = self
@@ -541,6 +634,16 @@ impl ActorState {
                 .model
                 .reasoning_effort
                 .unwrap_or(ReasoningEffort::Medium);
+            if let Some(prov) = &provider_override {
+                let _ = update_user_config(&self.qioqio_home, |tbl| {
+                    set_toml_subtable_value(
+                        tbl,
+                        "model",
+                        "provider",
+                        toml::Value::String(prov.clone()),
+                    );
+                });
+            }
             persist_global_model_defaults(
                 &self.qioqio_home,
                 &model,
@@ -555,8 +658,9 @@ impl ActorState {
         }
 
         Ok(SlashOutcome::Output(format!(
-            "{} {model}",
-            tr(self.locale, TextKey::ModelUpdatedSessionPrefix)
+            "{} {model} ({})",
+            tr(self.locale, TextKey::ModelUpdatedSessionPrefix),
+            self.profile.model.provider
         )))
     }
 

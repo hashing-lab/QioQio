@@ -5,6 +5,7 @@ pub mod types;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use qioqio_core::{
@@ -61,6 +62,8 @@ pub struct OutputCompressorPlugin {
     slot_clock: SlotClockConfig,
     rtk_bridge: Option<Arc<dyn RtkBridge>>,
     fingerprints: FingerprintTracker,
+    saved_bytes: AtomicU64,
+    compressed_calls: AtomicU64,
 }
 
 impl OutputCompressorPlugin {
@@ -82,7 +85,16 @@ impl OutputCompressorPlugin {
             slot_clock: SlotClockConfig::default(),
             rtk_bridge,
             fingerprints: FingerprintTracker::new(),
+            saved_bytes: AtomicU64::new(0),
+            compressed_calls: AtomicU64::new(0),
         }
+    }
+
+    pub fn compression_stats(&self) -> (u64, u64) {
+        (
+            self.saved_bytes.load(Ordering::Relaxed),
+            self.compressed_calls.load(Ordering::Relaxed),
+        )
     }
 
     pub fn with_slot_clock(mut self, slot_clock: SlotClockConfig) -> Self {
@@ -288,6 +300,9 @@ impl HarnessPlugin for OutputCompressorPlugin {
         }
 
         if body.len() < raw_len || out.metadata.contains_key("m13_dedup") {
+            let saved = u64::try_from(raw_len.saturating_sub(body.len())).unwrap_or(0);
+            self.saved_bytes.fetch_add(saved, Ordering::Relaxed);
+            self.compressed_calls.fetch_add(1, Ordering::Relaxed);
             out.metadata.insert("m13_compressed".to_owned(), json!(true));
             out.metadata.insert("m13_raw_bytes".to_owned(), json!(raw_len));
             out.metadata

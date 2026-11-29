@@ -1,6 +1,6 @@
 # 安全护栏、HITL 与沙箱运维手册（SECURITY_AND_SANDBOX）
 
-本文档严格对应 `crates/sandbox/src/{os_sandbox,net_proxy,local,worktree,docker}.rs`、`crates/plugins/src/m10_safety_guard/{mod,path_guard,hitl,redaction}.rs`、`crates/plugins/src/m06_sandbox_isolation.rs`、`crates/tools/src/codemode.rs` 与 `crates/cli/src/{policy/,wiring/,auth/,interactive/{hitl,interception,distill,bang_exec}.rs}`。
+本文档严格对应 `crates/sandbox/src/{os_sandbox,net_proxy,net_proxy_guard,local,worktree,docker}.rs`、`crates/plugins/src/m10_safety_guard/{mod,path_guard,hitl,redaction}.rs`、`crates/plugins/src/m07_deterministic_verifier/{mod,runner,anti_hallucination,types}.rs`、`crates/plugins/src/m06_sandbox_isolation.rs`、`crates/tools/src/codemode.rs` 与 `crates/cli/src/{policy/,wiring/,auth/,interactive/{hitl,interception,distill,bang_exec}.rs}`。
 
 ---
 
@@ -10,7 +10,7 @@
 
 ### 1.1 跨平台 OS 原生沙箱（`rightkit-sandbox 0.6.6`，MIT OR Apache-2.0）
 
-`LocalProcessProvider`、`GitWorktreeProvider`、`bash_pty`（`crates/tools/src/bash_pty.rs`）、`M07` 验证命令（`crates/plugins/src/m07_deterministic_verifier.rs`）与 `GenericCliAdapter` 均统一经 `crates/sandbox/src/os_sandbox.rs` 进入 OS 原生受限沙箱：
+`LocalProcessProvider`、`GitWorktreeProvider`、`bash_pty`（`crates/tools/src/bash_pty.rs`）、`M07` 验证命令（`crates/plugins/src/m07_deterministic_verifier/`）与 `GenericCliAdapter` 均统一经 `crates/sandbox/src/os_sandbox.rs` 进入 OS 原生受限沙箱：
 
 - **macOS（Seatbelt）**：
   - 仅授予工作区根目录（按 `writable_paths` 区分读写或只读）、安全探测到的工具链/解释器目录（`pin_read_roots`）及每次运行独占临时目录（`ScopedSandboxTempDir`，`0700`）；**默认不授予整个 `$HOME` 读权限**，从内核层物理阻断读取 `~/.ssh`、`~/.aws` 等宿主机目录。
@@ -23,20 +23,24 @@
   - `run_local_sandboxed_pty` 在捕获 `SandboxError::Unsupported`（如 Windows 暂不支持受限 PTY）时自动无缝降级为同策略下的 `Sandbox::spawn_piped` / `Sandbox::spawn`。
 - **Fail-Closed 铁律**：当 `safety.fail_closed = true` 且宿主机不具备所需 OS 沙箱能力（例如老旧内核无 Landlock）或策略非法时，`ensure_os_sandbox_supported` 直接返回 `CoreError::SafetyViolation` 拒绝裸跑，严禁静默降级为无保护裸进程。
 
-### 1.2 本地白名单网络代理（`crates/sandbox/src/net_proxy.rs`）
+### 1.2 本地白名单网络代理（`crates/sandbox/src/{net_proxy,net_proxy_guard}.rs`）
 
 - **离线模式（`safety.network_mode = "offline"` 或 `sandbox.network_allowed = false`）**：在 `rightkit-sandbox` 策略中直接下发 `NetworkPolicy::Deny`，从内核层面物理断网。
 - **白名单模式（`safety.network_mode = "scoped_whitelist"` 且 `sandbox.network_allowed = true`）**：
   - 本仓采用纯 Rust Tokio 实现的 `ScopedNetProxy`（因评估 `nono-proxy 0.82.0` 时发现其仅含 `system-keyring` feature 且无条件拉入 `aws-lc-rs`/`aws-lc-sys` 与 ~360 个云 SDK 依赖并缺少 IP/CIDR 过滤）。
   - 监听 `127.0.0.1:0` 随机端口并生成会话级随机 Token（无正确 `Proxy-Authorization` 直接返回 `407 Proxy Authentication Required`），通过 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 注入受限子进程；`NO_PROXY` 清空，强制流量经由代理。
   - 代理在建连前执行 **DNS 解析一次**：严格核验 `safety.allowed_domains`（含 `Arc<RwLock<ScopedNetworkPolicy>>` 支撑的运行期动态 `add_allowed_domain` / `add_allowed_domain_once`）与解析后全部 IP 的 `safety.allowed_cidrs`，并硬编码阻断云元数据端点（`169.254.0.0/16`、`fe80::/10`、`::ffff:169.254.0.0/112`、`fd00:ec2::254`、`metadata.google.internal` 等）以防 DNS 重绑定。
+  - **防绕过语义头（`[HARNESS_POLICY_BLOCK: DO_NOT_BYPASS]`）**：代理拒绝与 `M10` / HITL 平台策略拒绝统一附加固定前缀 `[HARNESS_POLICY_BLOCK: DO_NOT_BYPASS]` 与 `HARNESS_POLICY_BLOCK_NOTE` 说明，明确告知模型该拦截来自 Harness 平台边界而非目标服务器/WAF 报错，严禁尝试绕过。
+  - **按域名速率整形（`DomainRateLimiter`）**：当配置 `ScopedNetProxyConfig::{qps_limit, qps_burst}` 时按规范化域名维持令牌桶平滑限速；等待超出 `30s` 上限直接返回 `429 Too Many Requests`。
+  - **目标活性熔断（`TargetCircuitBreaker`）**：按 `(host, port)` 统计连续上游建连失败/超时或 HTTP `502` 响应，达到 `circuit_breaker_threshold` 后触发冷却熔断（默认 `30000ms`），期间快速返回 `[HARNESS_CIRCUIT_BREAKER_OPEN]` 防止扫描误报，冷却期满进入单次半开探测。
+  - **可审计会话打标（`X-Harness-Session`）**：配置 `session_header_value` 时，在转发明文 HTTP 请求前剥离 hop-by-hop 头（`Proxy-Authorization` / `Proxy-Connection`）及外部伪造值，并注入单一净化后的 `X-Harness-Session` 请求头。
   - **可操作拦截横幅（`crates/cli/src/interactive/interception.rs`）**：通过 `ScopedNetProxy::subscribe_blocked()` 订阅 `BlockedNetEvent`，在 `chat` TUI 底部横幅 / Plain `[1]/[2]/[3]` 提示用户实时处置：`[1]` 单次放行、`[2]` 加入会话及项目/用户配置白名单（`.qioqio/profile.toml` `$append` 或 `$QIOQIO_HOME/config.toml`）、`[3]` 保持拦截；严格解析 IPv6 目标（含 `[ipv6]:port` 与 `ipv6:port`）并 Fail-Closed 拒绝通配符 `*` 与云元数据端点，全部拦截与处置均落盘 `EventPayload::HookDecision` 审计事件，**绝不放宽 `os_sandbox.rs` 对 `$HOME` 的内核封锁**。`M10` `HookDecision::Block` 横幅仅作通知与 `/settings` 跳转提示，同样严禁绕过任何硬边界。
 
 ---
 
-## 二、`M10` 薄语义治理插件（`<= 600` 行）与全链路防护边界
+## 二、`M10` 模块化语义治理与 `M07` 防口嗨验证边界
 
-原 ~14,000 行手写 Bash 词法猜测代码已彻底删除，重写为模块化薄插件 `crates/plugins/src/m10_safety_guard/`（生产代码总计 `<= 600` 行）：
+原 ~14,000 行手写 Bash 词法猜测代码已彻底删除，重写为模块化薄插件 `crates/plugins/src/m10_safety_guard/`：
 
 | 子模块 | 职责边界 |
 |---|---|
@@ -49,6 +53,11 @@
 
 - `HarnessEngine` 将 `PluginManager::wrapped_tool_runner` 绑定到 `ToolContext.tool_runner`；
 - `CodeModeTool`（`crates/tools/src/codemode.rs`）与 `DeferredToolsPlugin` 的 `code_mode_batch`（`crates/plugins/src/m03_deferred_tools.rs`）中**每一个子步骤**都必须通过 `ctx.tool_runner` 完整走过 `wrap_tool_call` 洋葱链（含 `M10` `path_guard` / `hitl` / `[REDACTED]` 脱敏与 `RuntimePolicyPlugin` `visible_tool_mask`），严禁裸调底层 `tool.execute(...)`；缺少 `tool_runner` 时 `code_mode_batch` 按 Fail-Closed 返回 `SafetyViolation`，同时禁止 `code_mode` 与 `code_mode_batch` 互相嵌套递归。
+
+### `M07` `on_stop` 工具真实退出码防口嗨核对（`crates/plugins/src/m07_deterministic_verifier/anti_hallucination.rs`）
+
+- 当 `DeterministicVerifierOptions::anti_hallucination_audit = true`（默认开启）时，若模型在最终回复中命中“测试/验证已通过”等断言短语（如 `all tests passed` / `全部测试通过`，排除否定上下文），`audit_stop_lineage` 会沿着 `events.jsonl` 当前活跃分支追溯真实工具调用谱系；
+- 核对是否存在对应的验证命令执行记录（`deterministic_verify`、`bash_pty` / `mux_session` 运行 `cargo test` / `pytest` / `jest` / `forge test` / `go test` 等，或 `code_mode` 验证步骤），且其真实返回为 **`is_error == false`（退出码 `0`）与非空验证输出**（当 `require_non_empty_verification_output = true`）；若未执行、命令失败或输出为空，则直接在 `on_stop` 返回 `HookDecision::Retry` 拦截“口嗨通过”。
 
 ### 外部 ACP 只读审计权限档位
 
@@ -81,6 +90,8 @@
 - **跨 Agent 凭据扫描与 `0600` 存储（`crates/cli/src/auth/scanner*.rs`、`store.rs`）**：仅在**宿主进程**只读扫描已安装的外部 Agent 配置（`~/.pi`、`~/.claude`、`~/.codex`、`~/.gemini`、`~/.config/opencode`、`~/.aider.conf.yml` 等）并支持通过 `external_ref` 原位引用或导入至 `$QIOQIO_HOME/credentials.toml`（目录 `0700`、文件 `0600`）。受限沙箱子进程通过 `os_sandbox.rs` 物理隔离 `$HOME`，完全无法读取上述凭据文件。
 - **全链路脱敏同步**：加载/写入或 `/login` 新增的密钥（含 `.env` 与 `external_ref` 解析出的真实值）实时注册到 `SecretRedactor` 与 `SafetyGuardPlugin::redactor()`，对工具输出、模型响应、`events.jsonl` 与 `/distill` 蒸馏内容统一脱敏为 `[REDACTED]`。
 - **`/distill` 宿主独占写入**：`/distill` 仅在宿主控制器中写 `<workdir>/.agents/skills/<skill-name>/SKILL.md`（带单级目录名校验与软链逃逸检查），沙箱子进程无法越权修改宿主 `~/.qioqio` 或任意路径。
+- **`--untrusted-repo` 防投毒与 M10 测试文件防篡改全链路**：`run --untrusted-repo`、`chat --untrusted-repo`、`daemon --untrusted-repo` 及默认只读场景（`code-audit`、`pentest-ctf`）会将不可信标记统一贯通至 `M02`（屏蔽工作区恶意 `AGENTS.md` / `CLAUDE.md` / `.cursor/rules` / `.qioqio/MEMORY.md` / `.mcp.json`，同时仍加载内置只读 `skills/`）、`InteractiveHistoryPlugin`（跳过 `.qioqio/MEMORY.md`）与 `M10`（强制执行 `.aiignore`/`.claudeignore` 边界与 `protect_existing_tests` 防篡改锁）。
+- **Daemon 出站全链路脱敏（`M10OutboundRedactor`）**：`crates/cli/src/wiring/daemon_bridge.rs` 将工作区 `.env*`、凭据库明文及 `DefaultSecretRedactor` 共同注入 `qioqio_daemon::OutboundRedactor`，防止密钥经本地 Socket / stdio / WebSocket / Webhook 泄漏。
 - **`!` / `!!` Shell 转义隔离（`crates/cli/src/interactive/bang_exec.rs`）**：所有 `!<cmd>` 与 `!!<cmd>` 均复用 `PersistentSandboxPlugin` / `SandboxProvider` 在受限沙箱内执行（保留 `$HOME` 阻断与 `ScopedNetProxy`），输出经 `SecretRedactor` 脱敏后再展示或排队注入下一轮上下文。
 
 ---

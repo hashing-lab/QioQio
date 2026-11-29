@@ -7,9 +7,15 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use qioqio_core::{
     AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardQuery,
-    BlackboardStore, SessionId, SessionState, SteeringMessage,
+    BlackboardStore, ExecutionContext, SessionId, SessionState, SteeringMessage,
+};
+use qioqio_plugins::m04_state_blackboard::StateBlackboardPlugin;
+use qioqio_plugins::m11_multi_agent_orchestrator::{
+    MultiAgentOrchestratorPlugin, TeamRosterPreset,
 };
 use serde_json::json;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::i18n::Locale;
 
@@ -103,9 +109,32 @@ pub struct TeamSwitchOutcome {
     pub message: String,
 }
 
+/// Live engine handles bound into `ControllerBackendHook` once runtime assembly finishes.
+#[derive(Clone)]
+pub struct LiveBackendBinding {
+    pub orchestrator: Option<Arc<MultiAgentOrchestratorPlugin>>,
+    pub blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
+    pub base_ctx: ExecutionContext,
+    pub detach_tx: Option<mpsc::UnboundedSender<()>>,
+}
+
 /// Trait decoupling multi-agent & session orchestration commands from backend runtime details.
 #[async_trait]
 pub trait ControllerBackendHook: Send + Sync {
+    fn bind_live_runtime(&self, _binding: LiveBackendBinding) {}
+
+    fn active_roster(&self) -> Option<TeamRosterPreset> {
+        None
+    }
+
+    fn register_subagent_channel(
+        &self,
+        _agent_id: &str,
+        _cancel: CancellationToken,
+        _steering_tx: mpsc::UnboundedSender<SteeringMessage>,
+    ) {
+    }
+
     async fn steer_agent(
         &self,
         agent_id: &str,

@@ -1,0 +1,455 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock as StdRwLock};
+
+use async_trait::async_trait;
+use qioqio_core::{EventId, SessionId, SessionStatus};
+use qioqio_daemon::{
+    BackendNotification, DaemonError, DaemonHostConfig, DaemonResult, DaemonRunOptions,
+    DaemonSessionBackend, DefaultSecretRedactor, IpcEndpoint, OutboundRedactor, PendingHitlItem,
+    WebhookConfig, WsServerConfig, start_daemon,
+};
+use qioqio_profiles::{CliOverrides, QioqioHome};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+
+use crate::auth::scanner::ScannerEnv;
+use crate::auth::store::collect_active_secret_literals;
+use crate::commands::DaemonArgs;
+use crate::i18n::detect_locale;
+use crate::interactive::backend_hook::ControllerBackendHook;
+use crate::interactive::controller::{
+    ControllerConfig, ControllerEvent, ControllerSpawnOptions, InteractiveSessionController,
+    RunUiState,
+};
+use crate::interactive::hitl::HitlUiRequest;
+use crate::interactive::live_backend_hook::LiveEngineBackendHook;
+use crate::interactive::rewind::RewindMode;
+use crate::interactive::slash::{SlashCommand, execute_slash_command};
+use crate::policy::{SecretRedactor, collect_workspace_env_secrets};
+use crate::wiring::{
+    apply_env_profile_defaults, is_offline_env, load_effective_profile_5layer, resolve_profiles_dir,
+};
+
+enum PendingHitlReply {
+    Approval(oneshot::Sender<qioqio_plugins::m10_safety_guard::ApprovalResponse>),
+    AskUser(oneshot::Sender<qioqio_plugins::m10_safety_guard::AskUserResponse>),
+}
+
+/// Outbound daemon redactor combining `M10` profile/auth literals with `DefaultSecretRedactor`.
+pub struct M10OutboundRedactor {
+    policy_redactor: SecretRedactor,
+    default_redactor: DefaultSecretRedactor,
+}
+
+impl M10OutboundRedactor {
+    pub fn new(policy_redactor: SecretRedactor) -> Self {
+        Self {
+            policy_redactor,
+            default_redactor: DefaultSecretRedactor::new(),
+        }
+    }
+}
+
+impl OutboundRedactor for M10OutboundRedactor {
+    fn redact_text(&self, input: &str) -> String {
+        let first = self.policy_redactor.redact_str(input);
+        self.default_redactor.redact_text(&first)
+    }
+}
+
+/// Bridges a live [`InteractiveSessionController`] into [`qioqio_daemon::DaemonSessionBackend`].
+pub struct ControllerDaemonBackend {
+    session_id: SessionId,
+    ctrl: InteractiveSessionController,
+    status: Arc<StdRwLock<SessionStatus>>,
+    pending_hitl: Arc<AsyncMutex<HashMap<String, (PendingHitlItem, PendingHitlReply)>>>,
+}
+
+impl ControllerDaemonBackend {
+    pub fn new(
+        ctrl: InteractiveSessionController,
+        mut event_rx: mpsc::UnboundedReceiver<ControllerEvent>,
+        mut hitl_rx: mpsc::Receiver<HitlUiRequest>,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<BackendNotification>) {
+        let (notify_tx, notify_rx) = mpsc::unbounded_channel();
+        let status = Arc::new(StdRwLock::new(SessionStatus::Active));
+        let pending_hitl: Arc<AsyncMutex<HashMap<String, (PendingHitlItem, PendingHitlReply)>>> =
+            Arc::new(AsyncMutex::new(HashMap::new()));
+
+        let ev_tx = notify_tx.clone();
+        let ev_status = Arc::clone(&status);
+        tokio::spawn(async move {
+            while let Some(ev) = event_rx.recv().await {
+                match ev {
+                    ControllerEvent::EventObserved(envelope) => {
+                        let _ = ev_tx.send(BackendNotification::Event(envelope));
+                    }
+                    ControllerEvent::StatusChanged(ui_state) => {
+                        let mapped = match ui_state {
+                            RunUiState::Idle | RunUiState::Running => SessionStatus::Active,
+                            RunUiState::AwaitingApproval => SessionStatus::Paused,
+                        };
+                        if let Ok(mut g) = ev_status.write() {
+                            *g = mapped;
+                        }
+                        let _ = ev_tx.send(BackendNotification::StatusChanged(mapped));
+                    }
+                    ControllerEvent::InterceptionRequested(banner) => {
+                        let _ = ev_tx.send(BackendNotification::ActionableAlert {
+                            kind: format!("{:?}", banner.kind),
+                            message: format!("{}: {}", banner.target, banner.reason),
+                            options: vec![
+                                "allow_once".to_owned(),
+                                "allow_session".to_owned(),
+                                "keep_blocked".to_owned(),
+                            ],
+                        });
+                    }
+                    ControllerEvent::ErrorNotice(err) => {
+                        let _ = ev_tx.send(BackendNotification::ActionableAlert {
+                            kind: "error".to_owned(),
+                            message: err,
+                            options: Vec::new(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let hitl_tx = notify_tx;
+        let hitl_map = Arc::clone(&pending_hitl);
+        tokio::spawn(async move {
+            let mut seq = 0u64;
+            while let Some(req) = hitl_rx.recv().await {
+                seq = seq.saturating_add(1);
+                let req_id = format!("hitl-{seq}");
+                match req {
+                    HitlUiRequest::Approve { request, reply } => {
+                        let item = PendingHitlItem {
+                            request_id: req_id.clone(),
+                            prompt: format!("Approve tool '{}'?", request.tool_name),
+                            high_risk_reason: request.reason,
+                        };
+                        hitl_map
+                            .lock()
+                            .await
+                            .insert(req_id, (item.clone(), PendingHitlReply::Approval(reply)));
+                        let _ = hitl_tx.send(BackendNotification::PendingHitl(item));
+                    }
+                    HitlUiRequest::AskUser { request, reply } => {
+                        let item = PendingHitlItem {
+                            request_id: req_id.clone(),
+                            prompt: request.question,
+                            high_risk_reason: if request.options.is_empty() {
+                                "ask_user".to_owned()
+                            } else {
+                                format!("options: {}", request.options.join(" | "))
+                            },
+                        };
+                        hitl_map
+                            .lock()
+                            .await
+                            .insert(req_id, (item.clone(), PendingHitlReply::AskUser(reply)));
+                        let _ = hitl_tx.send(BackendNotification::PendingHitl(item));
+                    }
+                }
+            }
+        });
+
+        let session_id = ctrl.session_id().clone();
+        let backend = Arc::new(Self {
+            session_id,
+            ctrl,
+            status,
+            pending_hitl,
+        });
+        (backend, notify_rx)
+    }
+}
+
+#[async_trait]
+impl DaemonSessionBackend for ControllerDaemonBackend {
+    fn session_id(&self) -> SessionId {
+        self.session_id.clone()
+    }
+
+    async fn status(&self) -> SessionStatus {
+        self.status
+            .read()
+            .map(|g| *g)
+            .unwrap_or(SessionStatus::Active)
+    }
+
+    async fn head_event_id(&self) -> Option<EventId> {
+        self.ctrl.event_log().head().await.ok().flatten()
+    }
+
+    async fn pending_hitl(&self) -> Vec<PendingHitlItem> {
+        let guard = self.pending_hitl.lock().await;
+        let mut items: Vec<PendingHitlItem> =
+            guard.values().map(|(item, _)| item.clone()).collect();
+        items.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        items
+    }
+
+    async fn submit_follow_up(
+        &self,
+        prompt: String,
+        attachments: Vec<qioqio_daemon::AttachmentRef>,
+    ) -> DaemonResult<()> {
+        let mut full = prompt;
+        for att in attachments {
+            let trimmed = att.path.trim();
+            if !trimmed.is_empty() {
+                full.push_str(&format!("\n@{trimmed}"));
+            }
+        }
+        self.ctrl
+            .submit_input(full)
+            .await
+            .map_err(|e| DaemonError::Backend(e.to_string()))
+    }
+
+    async fn submit_steer(
+        &self,
+        target_agent: Option<String>,
+        message: String,
+    ) -> DaemonResult<()> {
+        let line = match target_agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(agent) => format!("@{agent} {message}"),
+            None => message,
+        };
+        self.ctrl
+            .submit_input(line)
+            .await
+            .map_err(|e| DaemonError::Backend(e.to_string()))
+    }
+
+    async fn submit_hitl_decision(
+        &self,
+        request_id: String,
+        approved: bool,
+        user_input: Option<String>,
+    ) -> DaemonResult<()> {
+        let entry = self.pending_hitl.lock().await.remove(&request_id);
+        let Some((_, reply)) = entry else {
+            return Err(DaemonError::Backend(format!(
+                "unknown or already resolved HITL request '{request_id}'"
+            )));
+        };
+        match reply {
+            PendingHitlReply::Approval(tx) => {
+                let _ = tx.send(qioqio_plugins::m10_safety_guard::ApprovalResponse {
+                    approved,
+                    note: user_input,
+                });
+            }
+            PendingHitlReply::AskUser(tx) => {
+                let _ = tx.send(qioqio_plugins::m10_safety_guard::AskUserResponse {
+                    answered: approved,
+                    answer: user_input.unwrap_or_default(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn cancel_current_turn(&self, target_agent: Option<String>) -> DaemonResult<()> {
+        if let Some(agent) = target_agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            execute_slash_command(SlashCommand::Kill(agent.to_owned()), &self.ctrl)
+                .await
+                .map_err(|e| DaemonError::Backend(e.to_string()))?;
+            return Ok(());
+        }
+        self.ctrl
+            .cancel_turn()
+            .await
+            .map_err(|e| DaemonError::Backend(e.to_string()))
+    }
+
+    async fn rewind(&self, target_event_id: EventId, include_workspace: bool) -> DaemonResult<()> {
+        execute_slash_command(
+            SlashCommand::Rewind {
+                target: Some(target_event_id.as_str().to_owned()),
+                mode: Some(if include_workspace {
+                    RewindMode::MemoryAndWorkspace
+                } else {
+                    RewindMode::MemoryOnly
+                }),
+            },
+            &self.ctrl,
+        )
+        .await
+        .map_err(|e| DaemonError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> DaemonResult<()> {
+        self.ctrl
+            .shutdown()
+            .await
+            .map_err(|e| DaemonError::Backend(e.to_string()))
+    }
+}
+
+fn resolve_ipc_endpoint(
+    explicit_path: Option<PathBuf>,
+    session_key: &str,
+) -> DaemonResult<IpcEndpoint> {
+    if let Some(p) = explicit_path {
+        #[cfg(unix)]
+        {
+            return Ok(IpcEndpoint::UnixSocket(p));
+        }
+        #[cfg(windows)]
+        {
+            return Ok(IpcEndpoint::NamedPipe(p.to_string_lossy().into_owned()));
+        }
+    }
+    IpcEndpoint::default_for_session(session_key)
+}
+
+/// Runs `qioqio-harness daemon`, hosting a real [`InteractiveSessionController`] over local IPC,
+/// `--stdio` (`ssh://`), and/or authenticated WebSocket (`--ws`).
+pub async fn exec_daemon(args: DaemonArgs) -> anyhow::Result<()> {
+    if !args.workdir.exists() || !args.workdir.is_dir() {
+        anyhow::bail!(
+            "daemon workdir '{}' does not exist or is not a directory",
+            args.workdir.display()
+        );
+    }
+
+    let profiles_dir = resolve_profiles_dir(args.profiles_dir.as_deref());
+    let overrides = CliOverrides {
+        disable_scaffolds: args.disable_scaffolds.then_some(true),
+        ..CliOverrides::default()
+    };
+    let (loaded, has_overlays) = load_effective_profile_5layer(
+        &profiles_dir,
+        &args.workdir,
+        args.model_profile.as_deref(),
+        Some(&args.profile),
+        &args.profile_overlays,
+        Some(&overrides),
+    )?;
+    let mut profile = loaded.profile;
+    apply_env_profile_defaults(
+        &mut profile,
+        args.model_profile.is_some(),
+        has_overlays,
+        false,
+        false,
+        false,
+        args.mock_script.is_some() || is_offline_env(),
+    )?;
+
+    let qioqio_home = QioqioHome::resolve(None);
+    let locale = detect_locale(loaded.user_aux.language.as_deref());
+    let session_dir = args.session_dir.clone().or_else(|| {
+        args.session_id
+            .as_deref()
+            .map(|sid| args.workdir.join(".qioqio").join("sessions").join(sid))
+    });
+
+    let mut secret_literals = collect_workspace_env_secrets(&args.workdir);
+    if !cfg!(test) {
+        let env = ScannerEnv::from_env();
+        for s in collect_active_secret_literals(Some(&qioqio_home), &env) {
+            if !secret_literals.contains(&s) {
+                secret_literals.push(s);
+            }
+        }
+    }
+    let outbound_redactor = Arc::new(M10OutboundRedactor::new(SecretRedactor::from_profile(
+        &profile,
+        secret_literals,
+    )));
+
+    let hook: Arc<dyn ControllerBackendHook> = Arc::new(LiveEngineBackendHook::new());
+    let cfg = ControllerConfig {
+        profile,
+        workdir: args.workdir.clone(),
+        session_dir,
+        resume: None,
+        initial_prompt: None,
+        mock_script: args.mock_script.clone(),
+        run_stop_without_writes: true,
+        locale,
+        qioqio_home: Some(qioqio_home),
+    };
+    let spawn_opts = ControllerSpawnOptions {
+        user_aux: Some(loaded.user_aux),
+        backend_hook: hook,
+        untrusted_repo: args.untrusted_repo,
+        explicit_profile: args.profile != "software-dev" || !args.profile_overlays.is_empty(),
+    };
+
+    let (ctrl, event_rx, hitl_rx) =
+        InteractiveSessionController::spawn_with_options(cfg, spawn_opts).await?;
+    let session_key = args
+        .session_id
+        .clone()
+        .unwrap_or_else(|| ctrl.session_id().as_str().to_owned());
+    let (backend, notify_rx) = ControllerDaemonBackend::new(ctrl.clone(), event_rx, hitl_rx);
+
+    let ws_config = if let Some(raw_ws) = &args.ws {
+        let addr: SocketAddr = raw_ws.parse()?;
+        Some(if addr.ip().is_loopback() {
+            WsServerConfig::loopback(addr.port(), args.token.clone())
+        } else {
+            WsServerConfig::remote(addr, args.token.clone().unwrap_or_default())
+        })
+    } else {
+        None
+    };
+
+    let ipc_endpoint = if args.ipc_path.is_some() || !args.stdio {
+        Some(resolve_ipc_endpoint(args.ipc_path.clone(), &session_key)?)
+    } else {
+        None
+    };
+
+    let webhook = args.webhook.as_ref().map(|url| {
+        let mut w = WebhookConfig::new(url.clone());
+        if let Some(tok) = &args.token {
+            w = w.with_bearer_token(tok.clone());
+        }
+        w
+    });
+
+    let options = DaemonRunOptions {
+        ipc_endpoint,
+        ws_config,
+        stdio: args.stdio,
+        host_config: DaemonHostConfig {
+            auth_token: args.token,
+            redactor: outbound_redactor,
+            webhook,
+            ..DaemonHostConfig::default()
+        },
+    };
+
+    let running = start_daemon(backend, notify_rx, options).await?;
+    if !args.stdio {
+        eprintln!(
+            "qioqio-daemon listening session={} ipc={:?} ws={:?}",
+            running.host.session_id(),
+            running.ipc_endpoint,
+            running.ws_local_addr
+        );
+    }
+
+    let shutdown_host = Arc::clone(&running.host);
+    tokio::select! {
+        res = running.wait() => {
+            res?;
+        }
+        _ = tokio::signal::ctrl_c() => {
+            shutdown_host.trigger_shutdown();
+            let _ = ctrl.shutdown().await;
+        }
+    }
+    Ok(())
+}

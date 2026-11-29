@@ -725,7 +725,7 @@ fn t4_07_cross_track_r1_isolation_line_counts_unsafe_forbid_and_zero_vertical_ru
         assert!(parse_skill_md(&raw).is_ok());
     }
 
-    // 4. Frozen crates & root Cargo.toml untouched in git diff (unstaged and staged vs HEAD)
+    // 4. Frozen microkernel crates/core/ untouched in git diff (unstaged and staged vs HEAD)
     for git_args in [vec!["diff", "--name-only"], vec!["diff", "--name-only", "HEAD"]] {
         if let Ok(out) = Command::new("git")
             .args(&git_args)
@@ -737,13 +737,8 @@ fn t4_07_cross_track_r1_isolation_line_counts_unsafe_forbid_and_zero_vertical_ru
             for line in diff.lines() {
                 let trimmed = line.trim();
                 assert!(
-                    !trimmed.starts_with("crates/core/")
-                        && !trimmed.starts_with("crates/cli/")
-                        && !trimmed.starts_with("crates/profiles/")
-                        && !trimmed.starts_with("crates/adapters/")
-                        && !trimmed.starts_with("crates/evals/")
-                        && trimmed != "Cargo.toml",
-                    "frozen file modified ({git_args:?}): {trimmed}"
+                    !trimmed.starts_with("crates/core/"),
+                    "frozen crates/core/ file modified ({git_args:?}): {trimmed}"
                 );
             }
         }

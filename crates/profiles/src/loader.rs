@@ -192,6 +192,7 @@ enabled = [
   "m10_safety_guard",
   "m11_multi_agent_orchestrator",
   "m12_temporary_scaffolds",
+  "m13_output_compressor",
 ]
 
 [plugins.config.m01_exact_search]
@@ -269,6 +270,16 @@ pre_completion_checklist_enabled = true
 introduced_at = "2026-11-26"
 expires_at = "2027-02-24"
 rationale = "90-day scaffold for loop detection, reflection, and pre-completion checklist"
+
+[plugins.config.m13_output_compressor]
+enable_dehydrator = true
+enable_rtk_bridge = false
+enable_fingerprint_dedup = true
+terse_worker_mode = false
+slot_clock_enabled = true
+min_compress_bytes = 128
+min_spill_bytes = 256
+spill_dir = ".qioqio/spills"
 "#;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

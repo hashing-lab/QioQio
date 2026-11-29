@@ -2,11 +2,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ipnet::IpNet;
-use qioqio_core::{SandboxKind, SandboxProvider, WorktreeMergeQueue};
+use qioqio_core::{SandboxKind, SandboxProvider, SessionState, ToolRegistry, WorktreeMergeQueue};
+use qioqio_llm::RateLimitTracker;
+use qioqio_plugins::m04_state_blackboard::StateBlackboardPlugin;
 use qioqio_plugins::m06_sandbox_isolation::SandboxIsolationConfig;
 use qioqio_plugins::m07_deterministic_verifier::VerifierCommand;
 use qioqio_plugins::m08_clean_critic::{CleanCriticConfig, Rubric, RubricCriterion};
 use qioqio_plugins::m09_model_router::{ModelRouterConfig, StageRouteConfig, WorkflowStage};
+use qioqio_plugins::m11_multi_agent_orchestrator::{
+    NativeSubagentRuntime, OrchestratorRuntimeOptions,
+};
+use qioqio_plugins::m13_output_compressor::{
+    OutputCompressorConfig, OutputCompressorPlugin, SlotClockConfig,
+};
 use qioqio_profiles::{M07DeterministicVerifierConfig, NetworkPolicy, ProfileConfig};
 use qioqio_sandbox::{
     DockerConfig, DockerProvider, GitWorktreeProvider, LocalProcessProvider, LocalSandboxConfig,
@@ -327,4 +335,59 @@ pub(crate) fn regex_escape_pattern(raw: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+pub(crate) fn build_m13_plugin(profile: &ProfileConfig) -> Arc<OutputCompressorPlugin> {
+    let m13 = &profile.plugins.config.m13_output_compressor;
+    let mut cfg = OutputCompressorConfig {
+        min_compress_bytes: m13.min_compress_bytes,
+        min_spill_bytes: m13.min_spill_bytes,
+        spill_dir_rel: m13.spill_dir.clone(),
+        enable_rtk_bridge: m13.enable_rtk_bridge,
+        enable_fingerprint_dedup: m13.enable_fingerprint_dedup,
+        terse_worker_mode: m13.terse_worker_mode,
+        ..OutputCompressorConfig::default()
+    };
+    if !m13.enable_dehydrator {
+        cfg.enabled_tools.clear();
+    }
+    let slot_clock = SlotClockConfig {
+        enabled: m13.slot_clock_enabled,
+        total_budget_secs: Some(profile.safety.budget.max_wall_secs),
+        ..SlotClockConfig::default()
+    };
+    Arc::new(OutputCompressorPlugin::new(cfg).with_slot_clock(slot_clock))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_m11_runtime_options(
+    profile: &ProfileConfig,
+    session: Arc<dyn SessionState>,
+    sandbox_provider: Option<Arc<dyn SandboxProvider>>,
+    blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
+    rate_limit_tracker: Arc<RateLimitTracker>,
+    shared_reg: Arc<std::sync::RwLock<ToolRegistry>>,
+    mock_script: Option<&Arc<crate::mock_script::ScriptedMockLlm>>,
+) -> OrchestratorRuntimeOptions {
+    let m11 = &profile.plugins.config.m11_multi_agent_orchestrator;
+    let mut opts = OrchestratorRuntimeOptions::default()
+        .with_max_concurrent_workers(m11.max_concurrent_workers)
+        .with_rate_limit_tracker(Arc::clone(&rate_limit_tracker))
+        .with_expose_spawn_subagent_tool(true)
+        .with_parent_session(session);
+    if let Some(sb) = sandbox_provider {
+        opts = opts.with_sandbox_provider(sb);
+    }
+    if let Some(bb) = blackboard_plugin {
+        opts = opts.with_blackboard_plugin(bb);
+    }
+    if let Ok((worker_llm, _)) = super::llm::build_llm_for_role_with_guard_and_tracker(
+        profile,
+        "worker",
+        mock_script,
+        Some(rate_limit_tracker),
+    ) {
+        opts = opts.with_native_runtime(NativeSubagentRuntime::new(worker_llm, shared_reg));
+    }
+    opts
 }

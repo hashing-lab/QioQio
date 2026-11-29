@@ -51,6 +51,12 @@ impl ActorState {
             self.metrics.usage.total_tokens(),
             limits.max_tokens,
         );
+        if let Some((saved_bytes, compressed_calls)) =
+            self.output_compressor.as_ref().map(|m| m.compression_stats())
+        {
+            self.hud.m13_saved_bytes = saved_bytes;
+            self.hud.m13_compressed_calls = compressed_calls;
+        }
     }
 
     pub(super) async fn refresh_hud_from_blackboard(&mut self) {

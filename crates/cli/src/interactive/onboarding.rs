@@ -18,6 +18,7 @@ use crate::interactive::controller::InteractiveSessionController;
 use crate::interactive::doctor::{
     DefaultToolProbeRunner, ToolProbeRunner, format_doctor_text_with_probe,
 };
+use crate::interactive::onboarding_options::{SetupOption, filter_options};
 use crate::interactive::plain::PlainInputDriver;
 use crate::interactive::slash::{SlashCommand, execute_slash_command};
 
@@ -61,6 +62,8 @@ pub struct OnboardingSession {
     pub step: SetupStep,
     pub report: ScanReport,
     pub input_buf: String,
+    pub selected_idx: usize,
+    pub nav_touched: bool,
     cred_plan: ChosenCredentialPlan,
     manual_provider: String,
     manual_base_url: Option<String>,
@@ -79,6 +82,8 @@ impl OnboardingSession {
             step: SetupStep::Step1Language,
             report,
             input_buf: String::new(),
+            selected_idx: 0,
+            nav_touched: false,
             cred_plan: ChosenCredentialPlan::None,
             manual_provider: String::new(),
             manual_base_url: None,
@@ -87,6 +92,50 @@ impl OnboardingSession {
             error_message: None,
             output_lines: Vec::new(),
         }
+    }
+
+    pub fn active_setup_provider(&self) -> Option<&str> {
+        match &self.cred_plan {
+            ChosenCredentialPlan::Import { cred } | ChosenCredentialPlan::ExternalRef { cred, .. } => {
+                Some(cred.provider.as_str())
+            }
+            ChosenCredentialPlan::Ollama { .. } => Some("ollama"),
+            ChosenCredentialPlan::Manual { provider, .. } => Some(provider.as_str()),
+            ChosenCredentialPlan::None => self.report.credentials.first().map(|c| c.provider.as_str()),
+        }
+    }
+
+    pub fn active_cred_models(&self) -> Option<(Vec<String>, &'static str)> {
+        let cred = match &self.cred_plan {
+            ChosenCredentialPlan::Import { cred } | ChosenCredentialPlan::ExternalRef { cred, .. } => {
+                Some(cred)
+            }
+            ChosenCredentialPlan::None => self.report.credentials.first(),
+            _ => None,
+        }?;
+        let mut mlist = cred.models.clone();
+        if let Some(h) = &cred.model_hint
+            && !mlist.contains(h)
+        {
+            mlist.insert(0, h.clone());
+        }
+        (!mlist.is_empty()).then_some((mlist, cred.source.display_label()))
+    }
+
+    pub fn filtered_options(&self) -> Vec<SetupOption> {
+        filter_options(self)
+    }
+
+    pub fn supports_list_selection(&self) -> bool {
+        !matches!(
+            self.step,
+            SetupStep::Step2ManualBaseUrl | SetupStep::Step2ManualKey | SetupStep::Completed
+        )
+    }
+
+    fn reset_step_nav(&mut self) {
+        self.selected_idx = 0;
+        self.nav_touched = false;
     }
 
     pub fn current_prompt_lines(&self) -> Vec<String> {
@@ -360,6 +409,7 @@ impl OnboardingSession {
             }
             SetupStep::Completed => {}
         }
+        self.reset_step_nav();
         Ok(None)
     }
 
@@ -388,16 +438,17 @@ impl OnboardingSession {
                 if let Some(sec) = &cred.secret {
                     added_secrets.push(sec.clone());
                 }
+                let chosen_or_hint_model = self.chosen_model.clone().or_else(|| cred.model_hint.clone());
                 upsert_provider_entry(
                     &self.qioqio_home,
                     &cred.provider,
                     StoredProviderEntry {
                         api_key: cred.secret.clone(),
                         base_url: cred.base_url.clone(),
-                        adapter_kind: None,
+                        adapter_kind: cred.adapter_kind.clone(),
                         source: Some("imported".to_owned()),
                         external_ref: None,
-                        model: cred.model_hint.clone(),
+                        model: chosen_or_hint_model,
                     },
                 )?;
             }
@@ -406,16 +457,17 @@ impl OnboardingSession {
                 if let Some(sec) = &cred.secret {
                     added_secrets.push(sec.clone());
                 }
+                let chosen_or_hint_model = self.chosen_model.clone().or_else(|| cred.model_hint.clone());
                 upsert_provider_entry(
                     &self.qioqio_home,
                     &cred.provider,
                     StoredProviderEntry {
                         api_key: None,
                         base_url: cred.base_url.clone(),
-                        adapter_kind: None,
+                        adapter_kind: cred.adapter_kind.clone(),
                         source: Some("external_ref".to_owned()),
                         external_ref: Some(ref_spec.clone()),
-                        model: cred.model_hint.clone(),
+                        model: chosen_or_hint_model,
                     },
                 )?;
             }
@@ -526,22 +578,65 @@ impl OnboardingSession {
             KeyCode::Char('d') | KeyCode::Char('D') if is_ctrl => {
                 return Ok(TuiSetupEvent::Dismissed);
             }
+            KeyCode::Up => {
+                let opts = self.filtered_options();
+                if !opts.is_empty() {
+                    if self.selected_idx == 0 {
+                        self.selected_idx = opts.len().saturating_sub(1);
+                    } else {
+                        self.selected_idx -= 1;
+                    }
+                    self.nav_touched = true;
+                }
+            }
+            KeyCode::Down => {
+                let opts = self.filtered_options();
+                if !opts.is_empty() {
+                    self.selected_idx = (self.selected_idx + 1) % opts.len();
+                    self.nav_touched = true;
+                }
+            }
             KeyCode::Enter => {
-                let line = std::mem::take(&mut self.input_buf);
+                let typed = std::mem::take(&mut self.input_buf);
+                let line = if self.supports_list_selection() {
+                    let opts = filter_options_with_query(self, &typed);
+                    if typed.trim().is_empty() && !self.nav_touched && self.step == SetupStep::Step2Credentials {
+                        String::new()
+                    } else if let Some(chosen) = opts.get(self.selected_idx).or_else(|| opts.first()) {
+                        chosen.token.clone()
+                    } else {
+                        typed
+                    }
+                } else {
+                    typed
+                };
                 if let Some(res) = self.submit_line(&line)? {
                     return Ok(TuiSetupEvent::Completed(res));
                 }
             }
             KeyCode::Backspace => {
                 self.input_buf.pop();
+                let opts = self.filtered_options();
+                if opts.is_empty() {
+                    self.selected_idx = 0;
+                } else {
+                    self.selected_idx = self.selected_idx.min(opts.len() - 1);
+                }
             }
             KeyCode::Char(ch) if !is_ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.input_buf.push(ch);
+                self.selected_idx = 0;
             }
             _ => {}
         }
         Ok(TuiSetupEvent::Continue)
     }
+}
+
+fn filter_options_with_query(session: &OnboardingSession, query: &str) -> Vec<SetupOption> {
+    let mut clone = session.clone();
+    clone.input_buf = query.to_owned();
+    filter_options(&clone)
 }
 
 pub enum TuiSetupEvent {

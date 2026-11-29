@@ -259,8 +259,17 @@ impl ActorState {
             self.safety_guard = assembled.safety_guard;
             self.runtime_policy = assembled.runtime_policy;
             self.progressive_skills = assembled.progressive_skills;
+            self.orchestrator = assembled.orchestrator;
+            self.output_compressor = assembled.output_compressor;
             self.base_ctx.plugin_manager = Some(Arc::clone(&plugins));
             self.base_ctx.tool_registry = Some(Arc::clone(&tool_registry));
+            self.backend_hook
+                .bind_live_runtime(crate::interactive::backend_hook::LiveBackendBinding {
+                    orchestrator: self.orchestrator.clone(),
+                    blackboard_plugin: assembled.blackboard_plugin,
+                    base_ctx: self.base_ctx.clone(),
+                    detach_tx: None,
+                });
 
             let m05 = &self.profile.plugins.config.m05_context_hygiene;
             let engine_config = EngineConfig {

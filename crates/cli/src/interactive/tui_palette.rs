@@ -46,6 +46,10 @@ pub fn execute_composer_submission(state: &mut ChatAppState, text: String) -> Tu
         }
         return TuiAction::Redraw;
     }
+    if text.trim().eq_ignore_ascii_case("/kill") {
+        state.open_slash_option_picker("/kill");
+        return TuiAction::Redraw;
+    }
     match parse_slash_command_localized(&text, state.locale) {
         Ok(Some(SlashCommand::MouseToggle)) => TuiAction::ToggleMouse,
         Ok(Some(SlashCommand::Setup)) => {
@@ -62,8 +66,13 @@ pub fn execute_composer_submission(state: &mut ChatAppState, text: String) -> Tu
             TuiAction::Redraw
         }
         Ok(Some(SlashCommand::Model(args))) if args.is_empty() => {
+            state.fetching_live_models = !crate::wiring::is_offline_env();
             state.open_model_picker();
-            TuiAction::Redraw
+            if state.fetching_live_models {
+                TuiAction::FetchLiveModels
+            } else {
+                TuiAction::Redraw
+            }
         }
         Ok(Some(SlashCommand::Provider)) => {
             state.open_provider_picker();
@@ -71,6 +80,42 @@ pub fn execute_composer_submission(state: &mut ChatAppState, text: String) -> Tu
         }
         Ok(Some(SlashCommand::Effort(None))) => {
             state.open_effort_picker();
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Lang(None))) => {
+            state.open_slash_option_picker("/lang");
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Team(None))) => {
+            state.open_slash_option_picker("/team");
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Mode(None))) => {
+            state.open_slash_option_picker("/mode");
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Hud(None))) => {
+            state.open_slash_option_picker("/hud");
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Plan(None))) => {
+            state.open_slash_option_picker("/plan");
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Focus(None))) => {
+            state.open_slash_option_picker("/focus");
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Kill(id))) if id.trim().is_empty() => {
+            state.open_slash_option_picker("/kill");
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Login(args))) if args.is_empty() => {
+            state.open_slash_option_picker("/login");
+            TuiAction::Redraw
+        }
+        Ok(Some(SlashCommand::Logout(None))) => {
+            state.open_slash_option_picker("/logout");
             TuiAction::Redraw
         }
         Ok(Some(SlashCommand::Rewind {
@@ -330,21 +375,35 @@ fn commit_model_picker_selection(
     persist_global: bool,
 ) -> TuiAction {
     let custom = palette.query.trim();
-    let model = if let Some(item) = palette.selected_item() {
-        if let PaletteAction::SelectModel { model } = &item.action {
-            model.clone()
+    let (model, chosen_provider, import_agent) = if let Some(item) = palette.selected_item() {
+        if let PaletteAction::SelectModel {
+            model,
+            provider,
+            import_from_agent,
+            available: _,
+        } = &item.action
+        {
+            (model.clone(), provider.clone(), *import_from_agent)
         } else {
-            item.id.clone()
+            (item.id.clone(), None, false)
         }
     } else if !custom.is_empty() {
-        custom.to_owned()
+        (custom.to_owned(), None, false)
     } else {
         state.push_error_notice(tr(state.locale, TextKey::ModelEmptyRejected));
         return TuiAction::Redraw;
     };
 
+    if let Some(prov) = &chosen_provider {
+        state.profile_snapshot.model.provider = prov.clone();
+    }
     state.record_session_model(&model);
     let eff = state.active_reasoning_effort();
+    let prov_flags = match (chosen_provider.as_deref(), import_agent) {
+        (Some(p), true) => format!(" --provider {p} --import-agent"),
+        (Some(p), false) => format!(" --provider {p}"),
+        (None, _) => String::new(),
+    };
     if persist_global {
         if !cfg!(test) || state.qioqio_home_explicit {
             let _ = persist_global_model_defaults(
@@ -359,7 +418,10 @@ fn commit_model_picker_selection(
             tr(state.locale, TextKey::ModelSavedGlobalPrefix),
             effort_label(eff)
         ));
-        return TuiAction::SubmitInput(format!("/model --save {model} --effort {}", effort_label(eff)));
+        return TuiAction::SubmitInput(format!(
+            "/model --save{prov_flags} {model} --effort {}",
+            effort_label(eff)
+        ));
     }
 
     state.push_system_notice(format!(
@@ -367,7 +429,10 @@ fn commit_model_picker_selection(
         tr(state.locale, TextKey::ModelUpdatedSessionPrefix),
         effort_label(eff)
     ));
-    TuiAction::SubmitInput(format!("/model {model} --effort {}", effort_label(eff)))
+    TuiAction::SubmitInput(format!(
+        "/model{prov_flags} {model} --effort {}",
+        effort_label(eff)
+    ))
 }
 
 fn execute_palette_item(
@@ -380,7 +445,13 @@ fn execute_palette_item(
             match mode {
                 PaletteMode::SettingsConsole => state.open_settings_console(),
                 PaletteMode::PluginsConsole => state.open_plugins_console(),
-                PaletteMode::ModelPicker => state.open_model_picker(),
+                PaletteMode::ModelPicker => {
+                    state.fetching_live_models = !crate::wiring::is_offline_env();
+                    state.open_model_picker();
+                    if state.fetching_live_models {
+                        return TuiAction::FetchLiveModels;
+                    }
+                }
                 PaletteMode::ProviderPicker => state.open_provider_picker(),
                 PaletteMode::EffortPicker => state.open_effort_picker(),
                 PaletteMode::CommandPalette => state.open_command_palette(),
@@ -428,10 +499,26 @@ fn execute_palette_item(
             }
             TuiAction::Redraw
         }
-        PaletteAction::SelectModel { model } => {
+        PaletteAction::SelectModel {
+            model,
+            provider,
+            import_from_agent,
+            available: _,
+        } => {
+            if let Some(prov) = &provider {
+                state.profile_snapshot.model.provider = prov.clone();
+            }
             state.record_session_model(&model);
             let eff = state.active_reasoning_effort();
-            TuiAction::SubmitInput(format!("/model {model} --effort {}", effort_label(eff)))
+            let prov_flags = match (provider.as_deref(), import_from_agent) {
+                (Some(p), true) => format!(" --provider {p} --import-agent"),
+                (Some(p), false) => format!(" --provider {p}"),
+                (None, _) => String::new(),
+            };
+            TuiAction::SubmitInput(format!(
+                "/model{prov_flags} {model} --effort {}",
+                effort_label(eff)
+            ))
         }
         PaletteAction::SelectProvider { provider } => {
             state.profile_snapshot.model.provider = provider.clone();
@@ -461,6 +548,9 @@ fn execute_palette_item(
         PaletteAction::Custom(cmd) => {
             if let Some(eid) = cmd.strip_prefix("rewind_target:") {
                 state.open_rewind_mode_picker(eid);
+                TuiAction::Redraw
+            } else if let Some(slash) = cmd.strip_prefix("open_picker:") {
+                state.open_slash_option_picker(slash);
                 TuiAction::Redraw
             } else {
                 TuiAction::SubmitInput(cmd)

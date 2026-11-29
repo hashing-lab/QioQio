@@ -130,6 +130,7 @@ impl EvalTrialExecutor for CliTrialExecutor {
             json: true,
             progress: false,
             no_progress: true,
+            untrusted_repo: false,
         };
 
         let trial_outcome = match exec_run(run_args).await {

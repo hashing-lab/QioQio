@@ -39,6 +39,8 @@ pub struct SwarmHudState {
     pub max_tokens: u64,
     pub context_window_override: Option<u64>,
     pub last_input_tokens: u64,
+    pub m13_saved_bytes: u64,
+    pub m13_compressed_calls: u64,
 }
 
 impl Default for SwarmHudState {
@@ -61,6 +63,8 @@ impl Default for SwarmHudState {
             max_tokens: 500_000,
             context_window_override: None,
             last_input_tokens: 0,
+            m13_saved_bytes: 0,
+            m13_compressed_calls: 0,
         }
     }
 }
@@ -286,10 +290,17 @@ pub fn format_ctx_cache_badge(
         0
     };
     let saved = format_compact_k(metrics.usage.cached_tokens);
-    match locale {
+    let mut base = match locale {
         Locale::EnUs => format!("[Ctx {ctx_pct}%] [Cache {cache_pct}% · saved ~{saved}]"),
         Locale::ZhCn => format!("[Ctx {ctx_pct}%] [Cache {cache_pct}% · 省 ~{saved}]"),
+    };
+    if hud.m13_saved_bytes > 0 {
+        let kb = format!("{:.1}", (hud.m13_saved_bytes as f64) / 1024.0);
+        let tag = tr(locale, TextKey::HudM13SavedFmt).replace("{kb}", &kb);
+        base.push(' ');
+        base.push_str(&tag);
     }
+    base
 }
 
 fn mini_bar(used: u64, max: u64, width: usize) -> String {

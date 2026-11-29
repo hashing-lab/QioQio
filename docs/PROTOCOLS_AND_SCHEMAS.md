@@ -1,10 +1,10 @@
 # 协议与 Schema 契约（PROTOCOLS_AND_SCHEMAS）
 
-本文档严格对应 `crates/cli/src/{main,commands}.rs`、`crates/cli/src/{wiring/,policy/,auth/,i18n/}`、`crates/cli/src/interactive/{mod,hitl,slash,history,controller,controller_runtime,controller_ux,interception,distill,tui,tui_state,tui_render,plain}.rs`、`crates/adapters/src/blackboard_mcp.rs` 与 `crates/core/src/event.rs`。
+本文档严格对应 `crates/cli/src/{main,commands}.rs`、`crates/cli/src/{wiring/,policy/,auth/,i18n/}`、`crates/cli/src/interactive/{mod,hitl,slash,history,controller,controller_runtime,controller_ux,interception,distill,tui,tui_state,tui_render,plain,mode_switch}.rs`、`crates/adapters/src/blackboard_mcp.rs`、`crates/daemon/src/protocol.rs`、`crates/plugins/src/m04_state_blackboard/` 与 `crates/core/src/event.rs`。
 
 ---
 
-## 一、CLI 输出流、退出码与 10 个子命令契约
+## 一、CLI 输出流、退出码与 12 个子命令契约
 
 ### 1.1 流分离与退出码约定（`crates/cli/src/main.rs`、`crates/cli/src/interactive/mod.rs`）
 
@@ -16,13 +16,15 @@
   - `0`（`ExitCode::SUCCESS`）：命令执行成功；其中 `run` 必须同时满足 `outcome.verified == true` 且 `RunTermination::Completed`；`chat` 在 `/exit`、`/quit`、`Ctrl+D`、空闲时 `1.5s` 内连按两次 `Ctrl+C` 或 `--ui plain` 遇到 `stdin` `EOF` 时执行沙箱清理后以 `0` 正常退出。
   - `1`（`ExitCode::FAILURE`）：任何初始化或运行期错误退出（如非 TTY 下强制 `--ui tui`），或 `run` 返回 `!outcome.verified` / 非 `Completed` 终止状态（同时向 `stderr` 打印 `run did not verify cleanly: ...`）。
 
-### 1.2 10 个子命令输入与输出结构
+### 1.2 12 个子命令输入与输出结构
 
 | 子命令 | `--json` 行为 | 核心 JSON 输出字段 / 协议输出 |
 |---|---|---|
-| `setup` | 不适用（5 步交互式初始化向导） | 支持 `--non-interactive` 跳过 TTY 提示；配置语言（`zh-CN`/`en-US`）、本机凭据扫描与 `$QIOQIO_HOME/{config.toml,credentials.toml}`（`0600`） |
-| `run` | 传入 `--json` 时输出 `AgentRunOutcome` JSON；否则仅打印 `final_output` 文本 | `task_id`, `agent_id`, `executor_kind`, `final_output`, `steps`, `usage` (`input_tokens`, `output_tokens`, `cached_tokens`, `cache_creation_tokens`, `reasoning_tokens`), `head_event_id`, `verified`, `termination` (`{"kind":"completed"\|"max_stop_retries_exceeded"\|"budget_exceeded"\|"cancelled"\|"blocked", ...}`) |
-| `chat` | 不适用（无 `--json`；交互式双前端会话） | `--ui auto\|tui\|plain`（仅当 `stdin` 与 `stdout` 同为 `IsTerminal` 时解析为 `tui`，否则为 `plain`）；共享事件流持久化到 `<session_dir>/events.jsonl` 与 `<log>.head`，TUI 日志重定向至 `<session_dir>/session.log` |
+| `setup` | 不适用（5 步交互式初始化向导） | 支持 `--ui auto\|tui\|plain`、`--workdir <d>`、`--profiles-dir <d>`；配置语言（`zh-CN`/`en-US`）、本机凭据扫描与 `$QIOQIO_HOME/{config.toml,credentials.toml}`（`0600`） |
+| `run` | 传入 `--json` 时输出 `AgentRunOutcome` JSON；否则仅打印 `final_output` 文本 | `task_id`, `agent_id`, `executor_kind`, `final_output`, `steps`, `usage` (`input_tokens`, `output_tokens`, `cached_tokens`, `cache_creation_tokens`, `reasoning_tokens`), `head_event_id`, `verified`, `termination`；支持 `--untrusted-repo` 隔离恶意仓库规则与 `.aiignore` 边界 |
+| `chat` | 不适用（无 `--json`；交互式双前端会话） | `--ui auto\|tui\|plain`、`--untrusted-repo`；默认注入 `LiveEngineBackendHook`，共享事件流持久化到 `<session_dir>/events.jsonl` 与 `<log>.head`，TUI 日志重定向至 `<session_dir>/session.log` |
+| `daemon` | 不适用（后台守护进程，由 `qioqio-daemon` 驱动） | 支持本地 IPC（`.sock`/Named Pipe，`--ipc-path`）、`--stdio`（`ssh://` 隧道）、`--ws <addr>` + `--token <bearer>` 鉴权 WebSocket、`--webhook <url>`、`--workdir`、`--untrusted-repo`；全量流经 `M10OutboundRedactor` 脱敏 |
+| `attach` | 不适用（连接到存活中的守护会话，支持 `--ui auto\|tui\|plain`） | `<target>` 自动识别本地 `<session_id>`/socket 路径、`ssh://user@host/session` 与 `ws://\|wss://host:port`；支持 `--from-seq <n>` 断线增量追平、`--prompt <t>`、`/approve`/`/deny`/`/rewind`/`@agent` 及 `/detach`（调用 `detach_session` 退出前端并保持后台运行） |
 | `recommend` | `--json` 输出完整结构；否则输出一行 `scenario=... topology=... sandbox=... safety=...` | `diagnostics` (`verifiability`, `breadth_parallelism`, `write_coupling`, `side_effect_risk`), `scenario_profile`, `topology`, `sandbox_kind`, `safety_level`, `recommended_plugins`, `source`, `rationale` |
 | `replay` | `--json` 输出 JSON；不传 `--stats` 时纯文本输出 `Replayed <count> event(s).`，传入 `--stats` 时输出多行统计摘要（`Replay stats (head=...):`） | `log`, `head`, `count`, `events` (`EventEnvelope[]`)；仅当传入 `--stats` 时额外包含 `stats` 对象（不传 `--stats` 时保持向后兼容，不输出 `stats`） |
 | `tree` | `--json` 输出 JSON；否则输出 `head=<event_id\|<none>>` | `log`, `head`, `total_events` |
@@ -34,17 +36,18 @@
 ### 1.3 `chat` 交互协议、Slash 命令与异步 `ChannelHitlApprover`
 
 - **CLI 参数契约（`ChatArgs`，`crates/cli/src/commands.rs`）**：
-  - 支持 `--profile <p>`（默认 `"software-dev"`）、`--model-profile <m>`、`--profile-overlay <f>`（可重复）、`--profiles-dir <d>`、`--workdir <d>`（默认 `"."`）、`--session-dir <d>`（默认 `<workdir>/.qioqio/sessions/<id>`）、`--resume <session_dir_or_log>`、`--ui auto|tui|plain`（默认 `auto`；非 TTY 下显式指定 `--ui tui` 直接报错退出）、`--prompt <initial_prompt>`、`--mock-script <j>`、`--disable-scaffolds`。
-  - **显式排除的 `RunArgs` 标志**：`chat` 不接受 `--json`、`--progress`/`--no-progress`，也不接受 `--model`、`--provider`、`--sandbox`、`--topology`、`--max-steps`、`--max-tokens`、`--max-wall-secs`、`--set`、`--unset`（需结构化覆盖时请通过 `--profile-overlay` 传入）。
+  - 支持 `--profile <p>`（默认 `"software-dev"`）、`--model-profile <m>`、`--profile-overlay <f>`（可重复）、`--profiles-dir <d>`、`--workdir <d>`（默认 `"."`）、`--session-dir <d>`（默认 `<workdir>/.qioqio/sessions/<id>`）、`--resume <session_dir_or_log>`、`--ui auto|tui|plain`（默认 `auto`；非 TTY 下显式指定 `--ui tui` 直接报错退出）、`--prompt <initial_prompt>`、`--mock-script <j>`、`--disable-scaffolds`、`--model <id>`、`--provider <p>`、`--sandbox <local|git_worktree|docker>`、`--untrusted-repo`。
+  - **显式排除的 `RunArgs` 标志**：`chat` 不接受 `--json`、`--progress`/`--no-progress`、`--topology`、`--max-steps`、`--max-tokens`、`--max-wall-secs`、`--set`、`--unset`、`--steering`、`--follow-up`（需其余结构化覆盖时通过 `--profile-overlay` 传入）。
 - **多轮延续与中途转向协议（`InteractiveSessionController` / `InteractiveHistoryPlugin`）**：
   - 第 2 轮起以 `FollowUpTask` 延续同一会话，复用同一个持久化 `SandboxHandle`、`BlackboardStore` 与 `JsonlTreeEventLog`；Native 模式下由 `InteractiveHistoryPlugin::before_model` 将 `active_history` 拼接在 `Role::System` 消息之后，保持 `static_system_prefix` 与 `static_prefix_hash` 严格不变（外部 `acp`/`generic_cli` 执行器则通过 `format_external_history_prompt` 注入序列化对话历史）。
   - 轮次运行期间提交的非 `/` 用户文本通过 `session.push_steering(SteeringMessage::new(raw, "user"))` 注入下一执行波次，并在日志中落盘 `EventPayload::SteeringInject { content, source: "user" }`（JSON `"type": "steering_inject"`，见 `3.2`）。单按 `Ctrl+C` 仅触发当前轮次 `CancellationToken`（`watch::Sender<bool>`）而不退出进程。
 - **共享 Slash 命令集（`SLASH_COMMANDS`，`crates/cli/src/interactive/slash.rs`）**：
-  - 共 **30 条规范命令**（所有 `/` 命令字面量在全部语言下保持 100% 英文，说明文案支持 `en-US` / `zh-CN`）：
+  - 共 **42 条规范命令**（所有 `/` 命令字面量在全部语言下保持 100% 英文，说明文案支持 `en-US` / `zh-CN`；空参 `/` 命令弹出 `↑`/`↓` 键盘实时过滤选择器）：
     - **引导与语言/凭据诊断**：`/setup`、`/lang [zh|en]`、`/login <provider> <api_key>`（含 `/login custom` 与 `/login rescan`）、`/logout <provider>`、`/provider`、`/status`、`/doctor`；
-    - **动态配置与模型热切换**：`/settings`（别名 `/config`，支持交互控制台、`/settings scope <session|user|project>`、`/settings set` 与自然语言 Diff 预览确认）、`/plugins`（M01–M12 热插拔）、`/model [name]`、`/effort <low|medium|high|max>`；
-    - **时间机器、自进化、多 Agent 与黑板**：`/rewind [<turn|id>] [--mode 1|2]`（Mode 1 仅回退记忆 / Mode 2 记忆+工作区快照）、`/distill [skill-name]`（预览并宿主写入 4 段式 `SKILL.md` + `M02::refresh_index`）、`/new`、`/resume [<id_or_path>]`、`/copy`（OSC 52 复制最后代码块或回复）、`/hud [on|off|toggle|status]`、`/stats`、`/tree`、`/tree rollback <event_id>`、`/bb`（别名 `/bb list`）、`/bb read <key>`、`/bb write <key> <value>`；
-    - **会话视图控制**：`/compact`、`/clear`（仅清空界面不改 `events.jsonl`）、`/mouse`（TUI 切换鼠标捕获）、`/help`（`/?`）、`/exit` / `/quit`。
+    - **动态配置与模型热切换**：`/settings`（别名 `/config`，支持交互控制台、`/settings scope <session|user|project>`、`/settings set` 与自然语言 Diff 预览确认）、`/plugins`（M01–M13 热插拔）、`/model [name]`（扫描外置 Agent 与 `/models` 端点并支持 `--provider` / `--import-agent` 一键导入）、`/effort <low|medium|high|max>`；
+    - **时间机器、自进化、多 Agent 与黑板**：`/rewind [<turn|id>] [--mode 1|2]`（Mode 1 仅回退记忆 / Mode 2 记忆+工作区快照）、`/distill [skill-name]`（预览并宿主写入 4 段式 `SKILL.md` + `M02::refresh_index`）、`/history [query]`（SQLite FTS5 跨会话检索）、`/seed <har_path | raw_curl>`（导入鉴权种子至 `core:auth_seeds` 与 `Redactor`）、`/plan [on|off|status]`、`/approve`、`/focus <agent_id|main>`、`/kill <agent_id>`、`/team <dev-squad|audit-wolfpack|ctf-strike>`、`/retest [id]`、`/graph`（导出 `.qioqio/dag-graph.html`）、`/detach`、`/mode [normal|plan|<scenario>|next]`、`/undo`、`/new`、`/resume`、`/copy`（OSC 52 复制最后代码块或回复）、`/hud [on|off|toggle|status]`、`/stats`、`/tree`、`/tree rollback <event_id>`、`/bb`（别名 `/bb list`）、`/bb read <key>`、`/bb write <key> <value>`；
+    - **会话视图控制**：`/compact`、`/clear`（仅清空界面不改 `events.jsonl`）、`/mouse`（TUI 切换鼠标捕获）、`/help`（`/?`）、`/exit` / `/quit`；
+    - **项目记忆与模式胶囊快捷键**：`# <项目记忆>` 将规则追加到 `<workdir>/.qioqio/MEMORY.md`（仅 `#` 列出最近记忆，不可信仓库下禁用）；`Shift+Tab` 循环切换 `Normal` / `Plan Mode` / 场景模式胶囊。
   - 变更类命令（`/tree rollback`、`/compact`、`/settings set`、`/rewind`、`/new`、`/resume`、`/distill`）在轮次运行中会被控制器拒绝，需先等待完成或按 `Ctrl+C` 取消当前轮次。
 - **TUI/Plain 统一协议扩展（`PaletteWidget`、终端控制序列与实时拦截）**：
   - **统一交互控件**：`Ctrl+K` 打开底部锚定 `PaletteWidget`（覆盖命令、设置、插件、模型、厂商、推理深度、`@` 文件选择、`/resume` 会话与 `/rewind` 时间线）；粘贴多行/超长文本折叠为 Paste Pill；`!<cmd>` / `!!<cmd>` 在受限沙箱内执行命令；
@@ -122,3 +125,53 @@
     - `stats.cache_hit_rate` (`f64`)：`cached_tokens / input_tokens`（`input_tokens == 0` 时为 `0.0`）。
     - 纯文本模式（`replay --stats` 不带 `--json`）输出 `Replay stats (head=<head|"<none>">):` 多行摘要（含 `total_events`、`event_types`、`tools`、`tokens`、`cache_hit_rate`）。
 - **无损回滚分叉（`tree --rollback <event_id>`）**：校验目标 `event_id` 存在后，**只原子修改 `<log>.head` 指针而不删除或篡改 `events.jsonl` 历史行**；随后从该状态继续追加的新事件将把该 `<event_id>` 作为 `parent_id`，形成新的树状分叉。
+
+---
+
+## 四、`qioqio-daemon` UTF-8 NDJSON / WebSocket 线缆协议（`crates/daemon/src/protocol.rs`）
+
+`qioqio-daemon` 通过本地 IPC（`.sock`/Named Pipe）、`--stdio` 与鉴权 WebSocket 统一传输带版本约束的线缆帧：**`PROTOCOL_VERSION = 1`**，单帧上限 **`MAX_FRAME_BYTES = 4 MiB`（`4 * 1024 * 1024`）**，所有帧均使用 `#[serde(tag = "type", rename_all = "snake_case")]` 编码。
+
+### 4.1 `ClientFrame`（客户端 → Daemon，共 9 个变体）
+
+| `type` | 核心字段 | 说明 |
+|---|---|---|
+| `hello` | `protocol_version`, `auth_token?`, `client_os`, `subscribe_from_seq` | 首帧握手；Bearer 令牌采用 SHA-256 `constant_time_eq` 常量时间校验，`subscribe_from_seq` 支持断线增量追平 |
+| `follow_up` | `prompt`, `attachments: AttachmentRef[]` | 排队下一轮 FollowUp Prompt（附件包含 `path`, `mime_type?`, `label?`） |
+| `steer` | `target_agent?`, `message` | 向主控或指定 `@<agent_id>` 注入运行期定向 `SteeringMessage` |
+| `hitl_decision` | `request_id`, `approved`, `user_input?` | 响应挂起的 `PendingHitl` 审批或 `ask_user` 请求 |
+| `cancel_current_turn` | `target_agent?` | 取消当前活跃轮次或指定子代理分支 |
+| `rewind` | `target_event_id`, `include_workspace` | 触发时间机器回退（`events.jsonl` 历史与可选工作区快照） |
+| `detach` | — | 客户端分离退出，`daemon` 保持后台会话继续运行 |
+| `shutdown_daemon` | — | 安全销毁沙箱并终止 Daemon 进程 |
+| `ping` | `ts_ms` | 心跳保活，服务端回传对应时间戳 `pong` |
+
+### 4.2 `ServerFrame`（Daemon → 客户端，共 6 个变体）与出站脱敏
+
+| `type` | 核心字段 | 说明 |
+|---|---|---|
+| `welcome` | `session_id`, `server_os`, `current_head_seq`, `status_snapshot` | 返回服务端快照 `SessionStatusSnapshot`（含 `status`, `head_event_id?`, `current_seq`, `pending_hitl_count`, `attached_clients`, `active_agent?`, `summary?`） |
+| `event_delta` | `seq`, `event: EventEnvelope` | 增量推送事件信封 |
+| `pending_hitl` | `request_id`, `prompt`, `high_risk_reason` | 投递高危操作 HITL 审批请求 |
+| `actionable_alert` | `kind`, `message`, `options` | 推送可操作拦截/`/distill` 等交互横幅提醒 |
+| `error` | `code`, `message` | 协议/权限/执行错误帧 |
+| `pong` | `ts_ms` | 心跳响应 |
+
+> **强出站脱敏铁律**：所有离开 Daemon 内存的 `ServerFrame` 与 Webhook 载荷在序列化前均强制经过 `OutboundRedactor`（`DefaultSecretRedactor` + CLI `M10OutboundRedactor`），对嵌套 JSON 全字段同步擦除 API Key、私密令牌、私钥段与 `.env*` 字面量。
+
+---
+
+## 五、`M04` 证据分级台账、`from_facts` DAG 与幂等交付物 Schema（`crates/plugins/src/m04_state_blackboard/`）
+
+### 5.1 三档证据确定度 `EvidenceGrade` 与 `AttemptRecord`（键前缀 `evidence/attempt/`）
+
+- `EvidenceGrade`（`#[serde(rename_all = "snake_case")]`）：
+  1. `hard_closed`：实证已穷举且无可利用/可行路径；自动写入活跃阻断门槛，后续重复相同 `(target, vector)` 的尝试将被 `AttemptGateDecision { allowed: false }` 拦截防死循环；
+  2. `scoped_tried`：仅针对当前 `InputScope`（`count`, `hash`, `summary`）做过验证；一旦通过 `FactWriteOutcome` 写入匹配的新前置 Fact，原记录自动切换为 `AttemptStatus::ReopenCandidate`（标记 `reopened_by_fact`）允许重测；
+  3. `env_error`：网络超时、环境缺失或 `verifier` 验证未过；当 `auto_downgrade_env_error = true` 时（依据绑定的 `evidence_event_id` 对照 `EventLog` 核查真实结果），伪造的 `hard_closed`/`scoped_tried` 会自动降级为 `env_error` 而不封堵后续重试。
+- `AttemptRecord` 字段：`id`, `target`, `vector`, `input_scope`, `grade`, `status`（`active` \| `reopen_candidate`）, `evidence_event_id`, `command_snapshot?`, `exit_code?`, `from_facts: Vec<String>`, `note?`, `reopened_by_fact?`, `author`, `created_at`, `updated_at`。
+
+### 5.2 `from_facts` 依赖 DAG 与幂等交付物台账 `DeliverableRecord`（键前缀 `evidence/deliverable/`）
+
+- **`from_facts` DAG 依赖边**：`AttemptRecord` 与 `DeliverableRecord` 通过 `from_facts: Vec<String>` 显式声明前置依据的黑板 Fact 键名；`BlackboardDagNode` / `BlackboardDagEdge` 据此构造有向无环验证谱系，运行 `/graph` 时调用 `export_dag_html` 渲染交互式 HTML 至 `.qioqio/dag-graph.html`。
+- **幂等交付物台账 `DeliverableRecord`**：写入 `Core` 层 `Finding` 条目，核心字段为 `id`, `name`, `kind`, `value`, `value_hash`（基于 `"{kind}\|{name}\|{value}"` 计算 FNV-1a 哈希实现写入去重，命中相同 `value_hash` 或 `id` 时幂等返回已有记录）、`evidence_event_id?`, `from_facts`, `status`（`DeliverableStatus`: `pending` \| `verified` \| `rejected`）、`verifier?`, `verification_detail?`, `author`, `recorded_at`, `verified_at?`（校验通过后触发 `CancelListeners` 通知并发子代理短路收口）。

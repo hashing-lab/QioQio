@@ -76,8 +76,9 @@ pub fn build_command_palette_items(
             "/effort" => PaletteAction::OpenMode(PaletteMode::EffortPicker),
             "/rewind" => PaletteAction::OpenMode(PaletteMode::RewindTimeline),
             "/history" => PaletteAction::OpenMode(PaletteMode::HistorySearch),
+            "/lang" | "/team" | "/mode" | "/hud" | "/plan" | "/focus" | "/kill" | "/login"
+            | "/logout" => PaletteAction::Custom(format!("open_picker:{}", spec.name)),
             "/resume" => PaletteAction::SubmitCommand("/resume".to_owned()),
-            "/hud" => PaletteAction::SubmitCommand("/hud".to_owned()),
             _ => {
                 let cmd = if spec.usage.contains('<') {
                     format!("{} ", spec.name)
@@ -237,6 +238,9 @@ pub fn build_command_palette_items(
             scope: Some(SettingScope::Session),
             action: PaletteAction::SelectModel {
                 model: model.to_owned(),
+                provider: None,
+                import_from_agent: false,
+                available: true,
             },
         });
     }
@@ -374,7 +378,12 @@ pub fn build_model_picker_items(
                 kv_impact: Some(KvCacheImpact::Live),
                 durability: None,
                 scope: None,
-                action: PaletteAction::SelectModel { model },
+                action: PaletteAction::SelectModel {
+                    model,
+                    provider: None,
+                    import_from_agent: false,
+                    available: true,
+                },
             }
         })
         .collect()

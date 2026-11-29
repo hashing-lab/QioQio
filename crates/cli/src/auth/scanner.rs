@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::{
     AcpAdapterStatus, AuthKind, CredSourceKind, ScanReport, ScannedCredential,
-    canonical_provider_name,
+    canonical_provider_name, is_known_genai_adapter, map_pi_api_to_adapter_kind,
 };
 
 /// Injectable filesystem/environment snapshot for host credential scanning (never touches real `~/` in unit tests).
@@ -121,12 +121,12 @@ pub(super) fn dedup_push_path(
 }
 
 pub(crate) use super::scanner_agents::{
-    parse_aider_conf_file, parse_claude_creds_file, parse_claude_settings_file,
-    parse_codex_auth_file, parse_gemini_env_file, parse_gemini_yaml_file,
-    parse_opencode_auth_file, parse_pi_auth_file,
+    parse_claude_creds_file, parse_claude_settings_file, parse_codex_auth_file,
+    parse_gemini_env_file, parse_gemini_yaml_file, parse_opencode_auth_file, parse_pi_auth_file,
+    parse_pi_models_file,
 };
 use super::scanner_agents::{
-    scan_aider, scan_claude, scan_codex, scan_gemini, scan_opencode, scan_pi,
+    scan_claude, scan_codex, scan_gemini, scan_opencode, scan_pi,
 };
 
 /// Scans all supported local AI agent configs, host `*_API_KEY` env vars, and ACP adapters on `PATH`.
@@ -182,7 +182,9 @@ fn scan_host_env(env: &ScannerEnv, report: &mut ScanReport) {
                 auth_kind: AuthKind::ApiKey,
                 secret: Some(secret.to_owned()),
                 base_url: base_var.and_then(|bv| env.get_var(bv)).map(str::to_owned),
+                adapter_kind: None,
                 model_hint: None,
+                models: Vec::new(),
                 source_path: None,
                 env_var: Some((*var).to_owned()),
                 subscription_label: None,
@@ -202,7 +204,9 @@ fn scan_host_env(env: &ScannerEnv, report: &mut ScanReport) {
                     auth_kind: AuthKind::ApiKey,
                     secret: Some(secret),
                     base_url: None,
+                    adapter_kind: None,
                     model_hint: None,
+                    models: Vec::new(),
                     source_path: None,
                     env_var: Some(var.clone()),
                     subscription_label: None,
@@ -290,4 +294,178 @@ pub fn scan_acp_adapters(
             }
         })
         .collect()
+}
+
+fn scan_aider(env: &ScannerEnv, report: &mut ScanReport) {
+    let mut paths = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(p) = &env.aider_conf {
+        dedup_push_path(&mut paths, &mut seen, p.clone());
+    } else {
+        for h in env.home_roots() {
+            dedup_push_path(&mut paths, &mut seen, h.join(".aider.conf.yml"));
+        }
+    }
+    for p in paths {
+        if p.is_file() {
+            parse_aider_conf_file(&p, &mut report.credentials, &mut report.warnings);
+        }
+    }
+}
+
+pub(crate) fn parse_aider_conf_file(
+    path: &Path,
+    out: &mut Vec<ScannedCredential>,
+    warnings: &mut Vec<String>,
+) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(val) = yaml_serde::from_str::<yaml_serde::Value>(&raw) else {
+        warnings.push(format!("malformed Aider YAML: {}", path.display()));
+        return;
+    };
+    let Some(map) = val.as_mapping() else { return };
+    let get_str = |k: &str| -> Option<String> {
+        map.get(yaml_serde::Value::String(k.to_owned()))
+            .and_then(yaml_serde::Value::as_str)
+            .and_then(|s| clean_secret(Some(s)))
+    };
+    let base_url = get_str("openai-api-base");
+    let model_hint = get_str("model");
+    let aider_models: Vec<String> = model_hint.iter().cloned().collect();
+
+    if let Some(secret) = get_str("openai-api-key") {
+        out.push(ScannedCredential {
+            provider: "openai".to_owned(),
+            source: CredSourceKind::Aider,
+            auth_kind: AuthKind::ApiKey,
+            secret: Some(secret),
+            base_url: base_url.clone(),
+            adapter_kind: None,
+            model_hint: model_hint.clone(),
+            models: aider_models.clone(),
+            source_path: Some(path.to_path_buf()),
+            env_var: None,
+            subscription_label: None,
+        });
+    }
+    if let Some(secret) = get_str("anthropic-api-key") {
+        out.push(ScannedCredential {
+            provider: "anthropic".to_owned(),
+            source: CredSourceKind::Aider,
+            auth_kind: AuthKind::ApiKey,
+            secret: Some(secret),
+            base_url: None,
+            adapter_kind: None,
+            model_hint: model_hint.clone(),
+            models: aider_models.clone(),
+            source_path: Some(path.to_path_buf()),
+            env_var: None,
+            subscription_label: None,
+        });
+    }
+    if let Some(api_key_val) = map.get(yaml_serde::Value::String("api-key".to_owned())) {
+        let items: Vec<&str> = match api_key_val {
+            yaml_serde::Value::String(s) => vec![s.as_str()],
+            yaml_serde::Value::Sequence(seq) => {
+                seq.iter().filter_map(yaml_serde::Value::as_str).collect()
+            }
+            _ => Vec::new(),
+        };
+        for item in items {
+            if let Some((prov, key)) = item.split_once('=')
+                && let Some(secret) = clean_secret(Some(key))
+            {
+                out.push(ScannedCredential {
+                    provider: canonical_provider_name(prov),
+                    source: CredSourceKind::Aider,
+                    auth_kind: AuthKind::ApiKey,
+                    secret: Some(secret),
+                    base_url: None,
+                    adapter_kind: None,
+                    model_hint: model_hint.clone(),
+                    models: aider_models.clone(),
+                    source_path: Some(path.to_path_buf()),
+                    env_var: None,
+                    subscription_label: None,
+                });
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_pi_models_store_file(
+    path: &Path,
+    out: &mut Vec<ScannedCredential>,
+    warnings: &mut Vec<String>,
+) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        warnings.push(format!("Pi models-store.json unreadable/malformed: {}", path.display()));
+        return;
+    };
+    let Some(root) = val.as_object() else { return };
+    for (prov, pval) in root {
+        let Some(pobj) = pval.as_object() else { continue };
+        let prov_id = canonical_provider_name(prov);
+        let Some(arr) = pobj.get("models").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut models = Vec::new();
+        let mut first_base_url: Option<String> = None;
+        let mut first_adapter: Option<String> = None;
+        let is_builtin = is_known_genai_adapter(&prov_id);
+        for m in arr {
+            let Some(mobj) = m.as_object() else { continue };
+            let Some(mid) = json_str(mobj, &["id", "name"]) else {
+                continue;
+            };
+            if mid.starts_with('~') {
+                continue;
+            }
+            if !is_builtin {
+                if first_base_url.is_none() {
+                    first_base_url = clean_secret(json_str(mobj, &["baseUrl", "base_url"]));
+                }
+                if first_adapter.is_none() {
+                    first_adapter = json_str(mobj, &["api", "adapter_kind", "adapterKind"])
+                        .and_then(map_pi_api_to_adapter_kind);
+                }
+            }
+            if models.len() < 64 && !models.iter().any(|e| e == mid) {
+                models.push(mid.to_owned());
+            }
+        }
+        if first_adapter.is_none() && first_base_url.is_some() && !is_builtin {
+            first_adapter = Some("openai".to_owned());
+        }
+        if !models.is_empty() || first_base_url.is_some() {
+            out.push(ScannedCredential {
+                provider: prov_id,
+                source: CredSourceKind::Pi,
+                auth_kind: AuthKind::ApiKey,
+                secret: None,
+                base_url: first_base_url,
+                adapter_kind: first_adapter,
+                model_hint: models.first().cloned(),
+                models,
+                source_path: Some(path.to_path_buf()),
+                env_var: None,
+                subscription_label: None,
+            });
+        }
+    }
+}
+
+pub(super) fn parse_pi_settings_default(dir: &Path) -> Option<(String, String)> {
+    let raw = std::fs::read_to_string(dir.join("settings.json")).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    let obj = val.as_object()?;
+    let prov = json_str(obj, &["defaultProvider", "default_provider"])
+        .map(canonical_provider_name)?;
+    let model = json_str(obj, &["defaultModel", "default_model"])?.to_owned();
+    Some((prov, model))
 }

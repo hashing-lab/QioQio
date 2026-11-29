@@ -5,10 +5,11 @@ use anyhow::{Result, anyhow, bail};
 use qioqio_core::LlmProvider;
 use qioqio_llm::{
     EndpointOverride, FailoverConfig, FailoverProviderPool, FailoverTarget, GenaiLlmProvider,
-    GenaiProviderConfig, PrefixStabilityGuard,
+    GenaiProviderConfig, PrefixStabilityGuard, RateLimitTracker,
 };
 use qioqio_profiles::{ProfileConfig, QioqioHome};
 
+use crate::auth::is_known_genai_adapter;
 use crate::auth::scanner::ScannerEnv;
 use crate::auth::store::resolve_provider_auth;
 use crate::mock_script::ScriptedMockLlm;
@@ -44,10 +45,14 @@ pub(crate) fn build_genai_provider_config_with_auth(
     } else {
         None
     };
+    let has_stored_key = stored_auth
+        .as_ref()
+        .and_then(|a| a.api_key.as_deref())
+        .is_some_and(|k| !k.trim().is_empty());
 
-    if !has_env_key && stored_auth.is_none() {
+    if !has_env_key && !has_stored_key && provider_lower != "ollama" {
         bail!(
-            "fail-closed: no API key environment variable found for provider '{}' (set ANTHROPIC_API_KEY / OPENAI_API_KEY / DEEPSEEK_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY, create ~/.qioqio/config.toml, or pass --mock-script <path>)",
+            "fail-closed: no API key found for provider '{}' (set env API key, import via /setup or /login, or pass --mock-script <path>)",
             profile.model.provider
         );
     }
@@ -90,7 +95,8 @@ pub(crate) fn build_genai_provider_config_with_auth(
         );
     } else if provider_lower == "anthropic"
         && (get_env("ANTHROPIC_BASE_URL").is_some_and(|v| !v.trim().is_empty())
-            || (!has_env_key && stored_auth.is_some()))
+            || (!has_env_key && has_stored_key)
+            || stored_auth.as_ref().is_some_and(|a| a.base_url.is_some()))
     {
         let raw_base_url = get_env("ANTHROPIC_BASE_URL")
             .filter(|v| !v.trim().is_empty())
@@ -114,7 +120,8 @@ pub(crate) fn build_genai_provider_config_with_auth(
         cfg = cfg.with_endpoint(ep);
     } else if matches!(provider_lower.as_str(), "openai" | "codex")
         && (get_env("OPENAI_BASE_URL").is_some_and(|v| !v.trim().is_empty())
-            || (!has_env_key && stored_auth.is_some()))
+            || (!has_env_key && has_stored_key)
+            || stored_auth.as_ref().is_some_and(|a| a.base_url.is_some()))
     {
         let raw_base_url = get_env("OPENAI_BASE_URL")
             .filter(|v| !v.trim().is_empty())
@@ -151,16 +158,23 @@ pub(crate) fn build_genai_provider_config_with_auth(
                         .unwrap_or_else(|| "ollama".to_owned()),
                 ),
         );
-    } else if (!has_env_key || provider_lower == "custom")
+    } else if (!has_env_key
+        || provider_lower == "custom"
+        || !is_known_genai_adapter(&provider_lower)
+        || stored_auth.as_ref().is_some_and(|a| a.base_url.is_some()))
         && let Some(auth) = stored_auth
     {
-        let mut ep = EndpointOverride::new().with_adapter_kind(
-            auth.adapter_kind
-                .unwrap_or_else(|| match provider_lower.as_str() {
-                    "custom" => "openai".to_owned(),
-                    other => other.to_owned(),
-                }),
-        );
+        let adapter = auth
+            .adapter_kind
+            .filter(|k| is_known_genai_adapter(k))
+            .unwrap_or_else(|| {
+                if is_known_genai_adapter(&provider_lower) {
+                    provider_lower.clone()
+                } else {
+                    "openai".to_owned()
+                }
+            });
+        let mut ep = EndpointOverride::new().with_adapter_kind(adapter);
         if let Some(burl) = auth.base_url {
             ep = ep.with_base_url(normalize_v1_base_url(&burl));
         }
@@ -179,9 +193,10 @@ fn wrap_with_failover(
     profile: &ProfileConfig,
     pool_name: String,
     guard: Arc<PrefixStabilityGuard>,
+    rate_limit_tracker: Option<Arc<RateLimitTracker>>,
 ) -> Result<RoleLlmWithGuard> {
     let primary: Arc<dyn LlmProvider> = Arc::clone(&guard) as Arc<dyn LlmProvider>;
-    if profile.model.fallback_models.is_empty() {
+    if profile.model.fallback_models.is_empty() && rate_limit_tracker.is_none() {
         return Ok((primary, Some(guard)));
     }
 
@@ -191,7 +206,7 @@ fn wrap_with_failover(
             FailoverTarget::new(Arc::clone(&primary)).with_model_override(fb_model.clone()),
         );
     }
-    let pool = FailoverProviderPool::new(
+    let mut pool = FailoverProviderPool::new(
         pool_name,
         targets,
         FailoverConfig {
@@ -199,10 +214,16 @@ fn wrap_with_failover(
             fail_over_on_all_model_errors: false,
         },
     )?;
+    if let Some(tracker) = rate_limit_tracker {
+        pool = pool.with_rate_limit_tracker(tracker);
+    }
     Ok((Arc::new(pool), Some(guard)))
 }
 
-fn build_live_llm_provider_with_guard(profile: &ProfileConfig) -> Result<RoleLlmWithGuard> {
+fn build_live_llm_provider_with_guard(
+    profile: &ProfileConfig,
+    rate_limit_tracker: Option<Arc<RateLimitTracker>>,
+) -> Result<RoleLlmWithGuard> {
     let cfg = if cfg!(test) {
         build_genai_provider_config_with(profile, is_offline_env(), |var| {
             std::env::var(var).ok()
@@ -219,7 +240,26 @@ fn build_live_llm_provider_with_guard(profile: &ProfileConfig) -> Result<RoleLlm
         )?
     };
     let guard = Arc::new(PrefixStabilityGuard::new(Arc::new(GenaiLlmProvider::new(cfg)?)));
-    wrap_with_failover(profile, format!("{}-pool", profile.model.provider), guard)
+    wrap_with_failover(
+        profile,
+        format!("{}-pool", profile.model.provider),
+        guard,
+        rate_limit_tracker,
+    )
+}
+
+pub(crate) fn build_llm_for_role_with_guard_and_tracker(
+    profile: &ProfileConfig,
+    role: &str,
+    mock_script: Option<&Arc<ScriptedMockLlm>>,
+    rate_limit_tracker: Option<Arc<RateLimitTracker>>,
+) -> Result<RoleLlmWithGuard> {
+    if let Some(script) = mock_script {
+        let base = script.provider_for_role(role);
+        let guard = Arc::new(PrefixStabilityGuard::new(base));
+        return wrap_with_failover(profile, format!("mock-{role}-pool"), guard, rate_limit_tracker);
+    }
+    build_live_llm_provider_with_guard(profile, rate_limit_tracker)
 }
 
 pub(crate) fn build_llm_for_role_with_guard(
@@ -227,12 +267,7 @@ pub(crate) fn build_llm_for_role_with_guard(
     role: &str,
     mock_script: Option<&Arc<ScriptedMockLlm>>,
 ) -> Result<RoleLlmWithGuard> {
-    if let Some(script) = mock_script {
-        let base = script.provider_for_role(role);
-        let guard = Arc::new(PrefixStabilityGuard::new(base));
-        return wrap_with_failover(profile, format!("mock-{role}-pool"), guard);
-    }
-    build_live_llm_provider_with_guard(profile)
+    build_llm_for_role_with_guard_and_tracker(profile, role, mock_script, None)
 }
 
 pub(crate) fn build_llm_for_role(

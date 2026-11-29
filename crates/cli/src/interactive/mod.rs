@@ -12,10 +12,12 @@ pub mod history;
 pub mod hitl;
 pub mod hud;
 pub mod interception;
+pub mod live_backend_hook;
 pub mod log_sink;
 pub mod memory_history;
 pub mod mode_switch;
 pub mod onboarding;
+pub mod onboarding_options;
 pub mod palette;
 pub mod palette_items;
 pub mod palette_render;
@@ -33,6 +35,7 @@ pub mod settings_catalog;
 pub mod settings_nl;
 pub mod settings_persist;
 pub mod slash;
+pub mod slash_pickers;
 pub mod swarm_control;
 pub mod tui;
 pub mod tui_modal;
@@ -70,6 +73,8 @@ mod tests_m4;
 mod tests_m4_micro;
 #[cfg(test)]
 mod tests_m5;
+#[cfg(test)]
+mod tests_pickers;
 #[cfg(test)]
 mod tests_m5_distill;
 #[cfg(test)]
@@ -301,6 +306,7 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
     let initial_prompt = cfg.initial_prompt.clone();
     let spawn_opts = controller::ControllerSpawnOptions {
         user_aux: Some(user_aux),
+        untrusted_repo: args.untrusted_repo,
         explicit_profile,
         ..controller::ControllerSpawnOptions::default()
     };

@@ -23,6 +23,7 @@ pub enum PaletteMode {
     SessionPicker,
     RewindTimeline,
     HistorySearch,
+    OptionPicker,
 }
 
 impl PaletteMode {
@@ -38,6 +39,10 @@ impl PaletteMode {
             Self::SessionPicker => tr(locale, TextKey::PaletteTitleSessions),
             Self::RewindTimeline => tr(locale, TextKey::PaletteTitleRewind),
             Self::HistorySearch => tr(locale, TextKey::PaletteTitleHistory),
+            Self::OptionPicker => match locale {
+                Locale::EnUs => "Select Option",
+                Locale::ZhCn => "选择操作",
+            },
         }
     }
 
@@ -59,6 +64,7 @@ pub enum PaletteSection {
     Sessions,
     Timeline,
     History,
+    Options,
 }
 
 impl PaletteSection {
@@ -99,6 +105,10 @@ impl PaletteSection {
                 Locale::EnUs => "History Search (FTS5)",
                 Locale::ZhCn => "历史对话检索 (FTS5)",
             },
+            Self::Options => match locale {
+                Locale::EnUs => "Options",
+                Locale::ZhCn => "可选项",
+            },
         }
     }
 }
@@ -108,7 +118,12 @@ pub enum PaletteAction {
     SubmitCommand(String),
     OpenMode(PaletteMode),
     ToggleSetting { key: String },
-    SelectModel { model: String },
+    SelectModel {
+        model: String,
+        provider: Option<String>,
+        import_from_agent: bool,
+        available: bool,
+    },
     SelectProvider { provider: String },
     SelectEffort { effort: ReasoningEffort },
     SwitchRoleExecutor { role: String, executor: String },
@@ -149,6 +164,22 @@ impl PaletteItem {
             Locale::ZhCn => &self.desc_zh,
         }
     }
+
+    pub fn provider_group(&self) -> Option<&str> {
+        match &self.action {
+            PaletteAction::SelectModel { provider, .. } => provider.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn is_unavailable(&self) -> bool {
+        if let PaletteAction::SelectModel { available, .. } = &self.action {
+            return !*available;
+        }
+        self.value_display
+            .as_deref()
+            .is_some_and(|v| v.contains('✗') || v.contains("no key") || v.contains("missing"))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -164,6 +195,7 @@ pub struct PaletteState {
     pub at_composer_linked: Option<usize>,
     pub scope: SettingScope,
     pub allow_custom_input: bool,
+    pub title_override: Option<(String, String)>,
 }
 
 impl PaletteState {
@@ -214,7 +246,8 @@ impl PaletteState {
             PaletteMode::FilePicker
             | PaletteMode::SessionPicker
             | PaletteMode::RewindTimeline
-            | PaletteMode::HistorySearch => Vec::new(),
+            | PaletteMode::HistorySearch
+            | PaletteMode::OptionPicker => Vec::new(),
         };
         let mut st = Self::with_items(mode, items);
         st.allow_custom_input = mode == PaletteMode::ModelPicker;
@@ -234,14 +267,44 @@ impl PaletteState {
             at_composer_linked: None,
             scope: SettingScope::Session,
             allow_custom_input: mode == PaletteMode::ModelPicker,
+            title_override: None,
         };
         state.refilter();
         state
     }
 
+    pub fn active_title(&self, locale: Locale) -> &str {
+        if let Some((en, zh)) = &self.title_override {
+            match locale {
+                Locale::EnUs => en.as_str(),
+                Locale::ZhCn => zh.as_str(),
+            }
+        } else {
+            self.mode.title(locale)
+        }
+    }
+
     pub fn set_items(&mut self, items: Vec<PaletteItem>) {
         self.items = items;
         self.refilter();
+    }
+
+    pub fn replace_items_preserving_query(&mut self, items: Vec<PaletteItem>) {
+        let prev_sel_id = self.selected_item().map(|i| i.id.clone());
+        let prev_idx = self.selected;
+        self.items = items;
+        self.refilter();
+        if let Some(id) = prev_sel_id
+            && let Some(pos) = self
+                .filtered_indices
+                .iter()
+                .position(|&idx| self.items.get(idx).is_some_and(|it| it.id == id))
+        {
+            self.selected = pos;
+        } else if !self.filtered_indices.is_empty() {
+            self.selected = prev_idx.min(self.filtered_indices.len().saturating_sub(1));
+        }
+        self.clamp_scroll(10);
     }
 
     pub fn mode(&self) -> PaletteMode {
@@ -350,8 +413,51 @@ impl PaletteState {
                     scored.push((score, idx));
                 }
             }
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            self.filtered_indices = scored.into_iter().map(|(_, idx)| idx).collect();
+            if self.mode == PaletteMode::ModelPicker {
+                struct ProviderMatchGroup {
+                    has_available: bool,
+                    best_score: i32,
+                    earliest_idx: usize,
+                    matches: Vec<(bool, i32, usize)>,
+                }
+                let mut groups: std::collections::BTreeMap<&str, ProviderMatchGroup> =
+                    std::collections::BTreeMap::new();
+                for (score, idx) in scored {
+                    let item = &self.items[idx];
+                    let prov = item.provider_group().unwrap_or("");
+                    let avail = !item.is_unavailable();
+                    let entry = groups.entry(prov).or_insert_with(|| ProviderMatchGroup {
+                        has_available: false,
+                        best_score: i32::MIN,
+                        earliest_idx: idx,
+                        matches: Vec::new(),
+                    });
+                    entry.has_available |= avail;
+                    entry.best_score = entry.best_score.max(score);
+                    entry.earliest_idx = entry.earliest_idx.min(idx);
+                    entry.matches.push((avail, score, idx));
+                }
+                let mut ordered_groups: Vec<ProviderMatchGroup> = groups.into_values().collect();
+                ordered_groups.sort_by(|a, b| {
+                    b.has_available
+                        .cmp(&a.has_available)
+                        .then_with(|| b.best_score.cmp(&a.best_score))
+                        .then_with(|| a.earliest_idx.cmp(&b.earliest_idx))
+                });
+                let mut out = Vec::new();
+                for mut grp in ordered_groups {
+                    grp.matches.sort_by(|a, b| {
+                        b.0.cmp(&a.0)
+                            .then_with(|| b.1.cmp(&a.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                    });
+                    out.extend(grp.matches.into_iter().map(|(_, _, idx)| idx));
+                }
+                self.filtered_indices = out;
+            } else {
+                scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                self.filtered_indices = scored.into_iter().map(|(_, idx)| idx).collect();
+            }
         }
 
         if self.filtered_indices.is_empty() || self.selected >= self.filtered_indices.len() {

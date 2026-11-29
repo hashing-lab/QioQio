@@ -399,6 +399,7 @@ pub enum TextKey {
     RetestUsage,
     SteerEmptyMessageErrFmt,
     SteerUnknownTargetErrFmt,
+    HudM13SavedFmt,
 }
 
 /// Resolves a `TextKey` for `locale`, falling back to `en_us` if missing.

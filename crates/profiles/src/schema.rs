@@ -26,6 +26,7 @@ pub const KNOWN_PLUGIN_IDS: &[&str] = &[
     "m10_safety_guard",
     "m11_multi_agent_orchestrator",
     "m12_temporary_scaffolds",
+    "m13_output_compressor",
 ];
 
 pub const SCAFFOLD_PLUGIN_IDS: &[&str] = &["m12_temporary_scaffolds"];
@@ -858,6 +859,8 @@ pub struct PluginConfigs {
     pub m10_safety_guard: M10SafetyGuardConfig,
     pub m11_multi_agent_orchestrator: M11MultiAgentOrchestratorConfig,
     pub m12_temporary_scaffolds: M12TemporaryScaffoldsConfig,
+    #[serde(default)]
+    pub m13_output_compressor: M13OutputCompressorConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1117,6 +1120,34 @@ impl Default for M12TemporaryScaffoldsConfig {
             expires_at: "2027-02-24".to_owned(),
             rationale: "90-day scaffold for loop detection, reflection, and pre-completion checklist"
                 .to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct M13OutputCompressorConfig {
+    pub enable_dehydrator: bool,
+    pub enable_rtk_bridge: bool,
+    pub enable_fingerprint_dedup: bool,
+    pub terse_worker_mode: bool,
+    pub slot_clock_enabled: bool,
+    pub min_compress_bytes: usize,
+    pub min_spill_bytes: usize,
+    pub spill_dir: String,
+}
+
+impl Default for M13OutputCompressorConfig {
+    fn default() -> Self {
+        Self {
+            enable_dehydrator: true,
+            enable_rtk_bridge: false,
+            enable_fingerprint_dedup: true,
+            terse_worker_mode: false,
+            slot_clock_enabled: true,
+            min_compress_bytes: 128,
+            min_spill_bytes: 256,
+            spill_dir: ".qioqio/spills".to_owned(),
         }
     }
 }

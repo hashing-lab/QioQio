@@ -3,11 +3,103 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::i18n::{TextKey, tr};
-use crate::interactive::palette::{PaletteMode, PaletteSection, PaletteState};
+use crate::i18n::{Locale, TextKey, tr};
+use crate::interactive::palette::{PaletteItem, PaletteMode, PaletteSection, PaletteState};
 use crate::interactive::settings::{PendingSettingsDiff, effort_label};
 use crate::interactive::tui_state::ChatAppState;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupKey<'a> {
+    Section(PaletteSection),
+    Provider(&'a str),
+}
+
+fn item_group_key(mode: PaletteMode, item: &PaletteItem) -> Option<GroupKey<'_>> {
+    match mode {
+        PaletteMode::SettingsConsole => Some(GroupKey::Section(item.section)),
+        PaletteMode::ModelPicker => item.provider_group().map(GroupKey::Provider),
+        _ => None,
+    }
+}
+
+fn count_distinct_groups(mode: PaletteMode, items: &[&PaletteItem]) -> usize {
+    let mut count = 0usize;
+    let mut last: Option<GroupKey<'_>> = None;
+    for it in items {
+        let g = item_group_key(mode, it);
+        if g.is_some() && g != last {
+            count += 1;
+            last = g;
+        }
+    }
+    count
+}
+
+fn compute_scroll_start(
+    mode: PaletteMode,
+    filtered: &[&PaletteItem],
+    selected: usize,
+    prev_scroll: usize,
+    scroll_window: usize,
+) -> usize {
+    if filtered.is_empty() {
+        return 0;
+    }
+    let sel = selected.min(filtered.len().saturating_sub(1));
+    let mut start = prev_scroll.min(sel);
+    let rows_needed = |s: usize| -> usize {
+        let mut rows = 0usize;
+        let mut last: Option<GroupKey<'_>> = None;
+        for it in &filtered[s..=sel] {
+            let g = item_group_key(mode, it);
+            if g.is_some() && g != last {
+                rows += 1;
+                last = g;
+            }
+            rows += 1;
+        }
+        rows
+    };
+    while start < sel && rows_needed(start) > scroll_window.max(1) {
+        start += 1;
+    }
+    start
+}
+
+fn display_pad_or_truncate(s: &str, target_w: usize) -> String {
+    if target_w == 0 {
+        return String::new();
+    }
+    let w = UnicodeWidthStr::width(s);
+    if w <= target_w {
+        let mut out = String::with_capacity(s.len() + target_w - w);
+        out.push_str(s);
+        for _ in 0..(target_w - w) {
+            out.push(' ');
+        }
+        return out;
+    }
+    let limit = target_w.saturating_sub(1);
+    let mut out = String::new();
+    let mut acc = 0usize;
+    for ch in s.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if acc + cw > limit {
+            break;
+        }
+        out.push(ch);
+        acc += cw;
+    }
+    out.push('…');
+    acc += 1;
+    while acc < target_w {
+        out.push(' ');
+        acc += 1;
+    }
+    out
+}
 
 /// Renders the unified bottom-anchored `PaletteWidget` overlay above `bottom_area`.
 pub fn render_palette(
@@ -32,10 +124,11 @@ pub fn render_palette(
     }
 
     let filtered = palette.filtered_items();
-    let desired_h = u16::try_from(filtered.len().max(1))
-        .unwrap_or(10)
+    let header_rows_total = count_distinct_groups(palette.mode, &filtered);
+    let desired_h = u16::try_from(filtered.len().saturating_add(header_rows_total).max(1))
+        .unwrap_or(12)
         .saturating_add(6)
-        .clamp(7, 16)
+        .clamp(7, 18)
         .min(avail_h);
 
     let w = area.width.saturating_sub(2).max(10);
@@ -49,7 +142,7 @@ pub fn render_palette(
     frame.render_widget(Clear, popup_rect);
 
     let mut header_spans = vec![Span::styled(
-        format!(" {} ", palette.mode.title(locale)),
+        format!(" {} ", palette.active_title(locale)),
         Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
     )];
     if palette.mode == PaletteMode::ModelPicker {
@@ -87,12 +180,13 @@ pub fn render_palette(
     } else {
         list_rows
     };
-    let mut start = palette.scroll_offset;
-    if palette.selected < start {
-        start = palette.selected;
-    } else if palette.selected >= start + scroll_window {
-        start = palette.selected + 1 - scroll_window;
-    }
+    let start = compute_scroll_start(
+        palette.mode,
+        &filtered,
+        palette.selected,
+        palette.scroll_offset,
+        scroll_window,
+    );
 
     if filtered.is_empty() {
         if palette.allow_custom_input && !palette.query.trim().is_empty() {
@@ -113,49 +207,192 @@ pub fn render_palette(
             )));
         }
     } else {
-        let mut last_section: Option<PaletteSection> = None;
+        let inner_w = usize::from(w.saturating_sub(2));
+        let vis_end = start.saturating_add(list_rows).min(filtered.len());
+        let visible_slice = &filtered[start..vis_end];
+        let alias_cap = if inner_w < 68 { 10 } else { 18 };
+        let alias_col_w = visible_slice
+            .iter()
+            .filter_map(|it| it.slash_alias.as_deref())
+            .map(UnicodeWidthStr::width)
+            .max()
+            .map_or(0, |m| m.clamp(8, alias_cap));
+        let val_cap = if inner_w < 68 { 14 } else { 26 };
+        let val_col_w = visible_slice
+            .iter()
+            .filter_map(|it| it.value_display.as_deref())
+            .map(|v| UnicodeWidthStr::width(v).saturating_add(2))
+            .max()
+            .map_or(0, |m| m.min(val_cap));
+        let dur_col_w = visible_slice
+            .iter()
+            .filter_map(|it| it.durability.map(|d| UnicodeWidthStr::width(d.label())))
+            .max()
+            .unwrap_or(0);
+        let kv_col_w = visible_slice
+            .iter()
+            .filter_map(|it| it.kv_impact.map(|k| UnicodeWidthStr::width(k.badge(locale))))
+            .max()
+            .unwrap_or(0);
+        let any_trailing = val_col_w > 0 || dur_col_w > 0 || kv_col_w > 0;
+        let kv_reserve = if kv_col_w > 0 {
+            if inner_w < 75 {
+                kv_col_w.min(12) + 2
+            } else {
+                kv_col_w + 2
+            }
+        } else {
+            0
+        };
+        let reserved = 2
+            + if alias_col_w > 0 { alias_col_w + 1 } else { 0 }
+            + if val_col_w > 0 { val_col_w + 2 } else { 0 }
+            + if dur_col_w > 0 { dur_col_w + 1 } else { 0 }
+            + kv_reserve;
+        let min_label_w = if inner_w < 68 { 10 } else { 14 };
+        let avail_label_w = inner_w.saturating_sub(reserved).max(min_label_w);
+        let label_col_w = if any_trailing {
+            visible_slice
+                .iter()
+                .map(|it| UnicodeWidthStr::width(it.label(locale)))
+                .max()
+                .unwrap_or(0)
+                .min(avail_label_w)
+                .min(42)
+        } else {
+            0
+        };
+
+        let mut last_group: Option<GroupKey<'_>> = None;
         let mut rendered_rows = 0usize;
         for (idx, item) in filtered.iter().enumerate().skip(start) {
             if rendered_rows >= list_rows {
                 break;
             }
-            if matches!(palette.mode, PaletteMode::SettingsConsole)
-                && last_section != Some(item.section)
-                && rendered_rows + 1 < list_rows
+            if let Some(gk) = item_group_key(palette.mode, item)
+                && last_group != Some(gk)
             {
-                last_section = Some(item.section);
-                lines.push(Line::from(Span::styled(
-                    format!("── {} ──", item.section.title(locale)),
-                    Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD),
-                )));
+                if rendered_rows + 1 >= list_rows && idx != palette.selected {
+                    break;
+                }
+                last_group = Some(gk);
+                let header_line = match gk {
+                    GroupKey::Section(sec) => Line::from(Span::styled(
+                        format!("── {} ──", sec.title(locale)),
+                        Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD),
+                    )),
+                    GroupKey::Provider(prov) => {
+                        let prov_ready = filtered.iter().any(|it| {
+                            it.provider_group() == Some(prov) && !it.is_unavailable()
+                        });
+                        if prov_ready {
+                            Line::from(Span::styled(
+                                format!(" [{prov}]"),
+                                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                            ))
+                        } else {
+                            let no_key = match locale {
+                                Locale::ZhCn => " (未配置 Key)",
+                                Locale::EnUs => " (no key)",
+                            };
+                            Line::from(vec![
+                                Span::styled(
+                                    format!(" [{prov}]"),
+                                    Style::default().fg(Color::DarkGray),
+                                ),
+                                Span::styled(no_key, Style::default().fg(Color::Red)),
+                            ])
+                        }
+                    }
+                };
+                lines.push(header_line);
                 rendered_rows += 1;
+                if rendered_rows >= list_rows {
+                    break;
+                }
             }
+
             let is_sel = idx == palette.selected;
-            let row_style = if is_sel {
-                Style::default().bg(Color::DarkGray).fg(Color::White).add_modifier(Modifier::BOLD)
+            let unavailable = item.is_unavailable();
+            let row_style = match (is_sel, unavailable) {
+                (true, false) => Style::default()
+                    .bg(Color::DarkGray)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+                (true, true) => Style::default().bg(Color::DarkGray).fg(Color::Gray),
+                (false, false) => Style::default(),
+                (false, true) => Style::default().fg(Color::DarkGray),
+            };
+            let gap_style = if is_sel {
+                Style::default().bg(Color::DarkGray)
             } else {
                 Style::default()
             };
+            let alias_style = if unavailable {
+                row_style.fg(Color::DarkGray)
+            } else {
+                row_style.fg(Color::Cyan)
+            };
+            let val_style = if unavailable {
+                if is_sel {
+                    Style::default().bg(Color::DarkGray).fg(Color::Red)
+                } else {
+                    Style::default().fg(Color::Red)
+                }
+            } else {
+                row_style.fg(Color::Green)
+            };
+            let dur_style = if unavailable {
+                row_style.fg(Color::DarkGray)
+            } else {
+                row_style.fg(Color::Magenta)
+            };
+            let kv_style = if unavailable {
+                row_style.fg(Color::DarkGray)
+            } else {
+                row_style.fg(Color::Yellow)
+            };
+
             let marker = if is_sel { "▸ " } else { "  " };
             let mut spans = vec![Span::styled(marker, row_style)];
-            if let Some(alias) = &item.slash_alias {
-                spans.push(Span::styled(
-                    format!("{alias:<16} "),
-                    row_style.fg(Color::Cyan),
-                ));
+            if alias_col_w > 0 {
+                let alias_cell = match item.slash_alias.as_deref() {
+                    Some(a) => display_pad_or_truncate(a, alias_col_w),
+                    None => " ".repeat(alias_col_w),
+                };
+                spans.push(Span::styled(alias_cell, alias_style));
+                spans.push(Span::styled(" ", gap_style));
             }
-            spans.push(Span::styled(item.label(locale).to_owned(), row_style));
-            if let Some(val) = &item.value_display {
-                spans.push(Span::styled(format!(" [{val}]"), row_style.fg(Color::Green)));
+
+            let raw_label = item.label(locale);
+            let label_cell = if label_col_w > 0 {
+                display_pad_or_truncate(raw_label, label_col_w)
+            } else {
+                raw_label.to_owned()
+            };
+            spans.push(Span::styled(label_cell, row_style));
+
+            if val_col_w > 0 {
+                spans.push(Span::styled("  ", gap_style));
+                let val_cell = match item.value_display.as_deref() {
+                    Some(v) => display_pad_or_truncate(&format!("[{v}]"), val_col_w),
+                    None => " ".repeat(val_col_w),
+                };
+                spans.push(Span::styled(val_cell, val_style));
             }
-            if let Some(dur) = item.durability {
-                spans.push(Span::styled(format!(" {}", dur.label()), row_style.fg(Color::Magenta)));
+            if dur_col_w > 0 {
+                spans.push(Span::styled(" ", gap_style));
+                let dur_cell = match item.durability {
+                    Some(d) => display_pad_or_truncate(d.label(), dur_col_w),
+                    None => " ".repeat(dur_col_w),
+                };
+                spans.push(Span::styled(dur_cell, dur_style));
             }
-            if let Some(kv) = item.kv_impact {
-                spans.push(Span::styled(
-                    format!(" {}", kv.badge(locale)),
-                    row_style.fg(Color::Yellow),
-                ));
+            if kv_col_w > 0
+                && let Some(kv) = item.kv_impact
+            {
+                spans.push(Span::styled("  ", gap_style));
+                spans.push(Span::styled(kv.badge(locale).to_owned(), kv_style));
             }
             lines.push(Line::from(spans));
             rendered_rows += 1;

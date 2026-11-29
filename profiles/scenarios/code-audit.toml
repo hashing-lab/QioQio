@@ -47,6 +47,7 @@ enabled = [
   "m10_safety_guard",
   "m11_multi_agent_orchestrator",
   "m12_temporary_scaffolds",
+  "m13_output_compressor",
 ]
 
 [plugins.config.m01_exact_search]

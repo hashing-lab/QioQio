@@ -16,7 +16,7 @@
    - 未设置 `QIOQIO_NO_CONFIG=1` 时，按优先级从低到高自动合并 `<workdir>/.qioqio/config.toml` → `<workdir>/.qioqio/profile.toml` → `QIOQIO_CONFIG`；
    - 再按参数顺序合并全部 `--profile-overlay <file.toml>`；
    - 在 `run` 子命令中应用结构化 CLI 参数（`--model`、`--provider`、`--sandbox`、`--topology`、`--max-steps`、`--max-tokens`、`--max-wall-secs`、`--disable-scaffolds`），最后按顺序执行 `--set key=value` 与 `--unset path`；
-   - 在 `chat`（及无子命令默认启动）中支持 `--model`、`--provider`、`--sandbox`、`--disable-scaffolds` 覆盖标志与环境变量自动推断（`QIOQIO_PROVIDER`、`QIOQIO_MODEL`、`QIOQIO_SANDBOX`、`*_MODEL` 与 `/login`/本机扫描到的首个可用 Provider 凭据）。
+   - 在 `chat`（及无子命令默认启动）中支持 `--model`、`--provider`、`--sandbox`、`--disable-scaffolds`、`--untrusted-repo` 覆盖标志与环境变量自动推断（`QIOQIO_PROVIDER`、`QIOQIO_MODEL`、`QIOQIO_SANDBOX`、`QIOQIO_UNTRUSTED_REPO`、`*_MODEL` 与 `/login`/本机扫描到的首个可用 Provider 凭据）。
 
 ### 深度合并与删除语法
 
@@ -60,7 +60,7 @@
 | `scenario` | Table | 见 `[scenario]` | 场景元数据与拓扑 |
 | `roles` | `Map<String, RoleBinding>` | `planner` / `worker` / `reviewer` | 按角色绑定执行器与模型 |
 | `acp_templates` | `Map<String, AcpTemplate>` | 内置 5 套模板 | 可被 `roles.<name>.acp_template` 引用 |
-| `plugins` | Table | 见 `[plugins]` | 插件启用列表、脚手架开关与 12 插件配置 |
+| `plugins` | Table | 见 `[plugins]` | 插件启用列表、脚手架开关与 13 个插件配置 |
 | `safety` | Table | 见 `[safety]` | Fail-Closed 安全围栏与预算 |
 | `sandbox` | Table | 见 `[sandbox]` | 3 层沙箱隔离配置 |
 
@@ -154,9 +154,9 @@
 | `safety.budget.max_tokens` | `u64` | `500000` | 必须 `> 0` |
 | `safety.budget.max_wall_secs` | `u64` | `600` | 必须 `> 0` |
 
-### 2.7 `[plugins]` 与 12 个插件配置（`[plugins.config.<id>]`）
+### 2.7 `[plugins]` 与 13 个插件配置（`[plugins.config.<id>]`）
 
-`[plugins]` 顶层键：`enabled`（默认包含 `m01_exact_search`–`m12_temporary_scaffolds` 共 12 个 ID）、`disable_scaffolds`（`false`）、`max_stop_retries`（`3`，启用 `m07_deterministic_verifier` 时需 `>= 1`，运行期取 `plugins.max_stop_retries.min(m07.max_stop_retries)`）。
+`[plugins]` 顶层键：`enabled`（默认包含 `m01_exact_search`–`m13_output_compressor` 共 13 个 ID）、`disable_scaffolds`（`false`）、`max_stop_retries`（`3`，启用 `m07_deterministic_verifier` 时需 `>= 1`，运行期取 `plugins.max_stop_retries.min(m07.max_stop_retries)`）。
 
 | 插件表 `[plugins.config.*]` | 字段 | 类型 / 枚举 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -214,6 +214,37 @@
 | | `introduced_at` | `String` | `"2026-11-26"` | 脚手架引入日期 |
 | | `expires_at` | `String` | `"2027-02-24"` | 90 天过期日期（过期后触发 `tracing::warn!`） |
 | | `rationale` | `String` | `"90-day scaffold for loop detection, reflection, and pre-completion checklist"` | 脚手架存在理由 |
+| `m13_output_compressor` | `enable_dehydrator` | `bool` | `true` | 结构化输出折叠脱水（支持 `/settings` 与 `Ctrl+K` 热插拔） |
+| | `enable_rtk_bridge` | `bool` | `false` | 可选 RTK CLI 重写桥接 |
+| | `enable_fingerprint_dedup` | `bool` | `true` | 重复输出 SHA-256 指纹去重 |
+| | `terse_worker_mode` | `bool` | `false` | 精简 Worker 中间叙述（`/settings` `m13.terse_worker_mode`） |
+| | `slot_clock_enabled` | `bool` | `true` | 模型上下文注入 `[Clock]` 预算余量条（`/settings` `m13.slot_clock_enabled`） |
+| | `min_compress_bytes` | `usize` | `128` | 触发脱水压缩的最小工具输出字节数 |
+| | `min_spill_bytes` | `usize` | `256` | L1 溢写触发阈值 |
+| | `spill_dir` | `String` | `".qioqio/spills"` | 溢写文件相对路径 |
+
+> 交互 `/settings` 与 `Ctrl+K` `PaletteWidget` 已集成 `m13_output_compressor`、`m13.enable_dehydrator`、`m13.terse_worker_mode` 与 `m13.slot_clock_enabled`，同时 HUD/底栏实时展示 M13 压缩省流字节（`[M13 -X.XKB]`）。
+
+> **运行期强化开关（与 TOML `deny_unknown_fields` 区分）**：以下选项在 Rust 插件/代理构造器中声明，由 CLI 装配层按场景与 `--untrusted-repo` 自动注入（**非 `[plugins.config.*]` / `[safety]` 下的 TOML 键**）：
+> - **`M10` `SafetyGuardOptions`**（`crates/plugins/src/m10_safety_guard/mod.rs`）：`protect_existing_tests`（默认 `true`）、`enforce_ai_ignore_files`（默认 `true`）、`require_hitl_on_test_tamper`（默认 `true`）。
+> - **`M07` `DeterministicVerifierOptions`**（`crates/plugins/src/m07_deterministic_verifier/types.rs`）：`anti_hallucination_audit`（默认 `true`，拦截无工具实证的口嗨通过）、`require_non_empty_verification_output`（默认 `true`）。
+> - **`ScopedNetProxyConfig`**（`crates/sandbox/src/net_proxy_guard.rs`）：`qps_limit`、`qps_burst`、`circuit_breaker_threshold`、`circuit_breaker_cooldown_ms`（`30000`）、`session_header_value`（`X-Harness-Session`）、`connect_timeout_ms`（`10000`）。
+
+### 2.8 交互附属块 `UserAuxConfig`（`[ui]` / `[ux]` / `[auth]`）
+
+`UserAuxConfig`（`crates/profiles/src/schema.rs`）在 `ProfileConfig` 反序列化前从 `$QIOQIO_HOME/config.toml` 与 `<workdir>/.qioqio/profile.toml` 中预先剥离并合并：
+
+| TOML 路径 | 类型 | 默认值 / 可选值 | 说明 |
+|---|---|---|---|
+| `ui.language` | `Option<String>` | `"zh-CN"` \| `"en-US"` | 界面显示语言（由 `/lang` 或 `/setup` 写入；优先级低于 `QIOQIO_LANG`） |
+| `ui.default_ui` | `Option<String>` | `"auto"` \| `"tui"` \| `"plain"` | 缺省交互前端模式 |
+| `ux.bell_on_idle` | `Option<bool>` | `true` | 长轮次结束 / HITL 时触发 Bell + OSC 9 |
+| `ux.hud_enabled` | `Option<bool>` | `true` | 默认是否展示多 Agent Swarm HUD |
+| `ux.recent_models` | `Vec<String>` | `[]` | 最近模型列表（供 `Ctrl+P` 与 `/model` 候选置顶） |
+| `ux.default_scenario` | `Option<String>` | `None` | 项目默认场景 ID（`/mode <scenario>` 时持久化到 `<workdir>/.qioqio/profile.toml`） |
+| `ux.untrusted_repo` | `Option<bool>` | `false` | 设为 `true` 时强制激活不可信仓库隔离（与 `--untrusted-repo`、`QIOQIO_UNTRUSTED_REPO=1` 取或） |
+| `auth.auto_scan_external_creds` | `Option<bool>` | `true` | 是否自动扫描本机外部 Agent 凭据 |
+| `auth.ollama_base_url` | `Option<String>` | `"http://127.0.0.1:11434/v1"` | 本地 Ollama 默认端点 |
 
 > **内置场景包与模型包默认差异**（`profiles/models/*.toml` & `profiles/scenarios/*.toml`）：
 > - `claude.toml`：`provider = "anthropic"`，`default_model = "claude-sonnet-4-5"`，预设 `claude_code` / `pi_agent` ACP 模板。
@@ -231,24 +262,26 @@
 | 环境变量 | 读取/注入位置 | 作用与默认值 | 生效时机 |
 |---|---|---|---|
 | `QIOQIO_LOG` | `crates/cli/src/main.rs` | 控制 `stderr` tracing 日志级别；未设时回退 `RUST_LOG`，默认 `"warn"` | CLI 启动 `init_tracing()` |
-| `QIOQIO_OFFLINE` | `crates/cli/src/wiring.rs` | 设为 `1`/`true`/`yes`（不区分大小写）时强制阻断联网 LLM 调用，必须提供 `--mock-script` | `run` / `recommend --mode llm` 构建 LLM Provider 时 |
-| `QIOQIO_BLACKBOARD_PATH` | `commands.rs` / `wiring.rs` / `acp.rs` / `generic_cli.rs` | 覆盖 `run` 的默认黑板文件路径；作为 `bb-mcp --blackboard` 默认来源；同时自动注入被拉起的 ACP / `GenericCli` / `bb-mcp` 子进程 | `run` 初始化、`bb-mcp` 启动、外部进程拉起时 |
+| `QIOQIO_OFFLINE` | `crates/cli/src/wiring/profile.rs` | 设为 `1`/`true`/`yes`（不区分大小写）时强制阻断联网 LLM 调用，必须提供 `--mock-script` | `run` / `recommend --mode llm` 构建 LLM Provider 时 |
+| `QIOQIO_BLACKBOARD_PATH` | `commands.rs` / `wiring/` / `acp.rs` / `generic_cli.rs` | 覆盖 `run` 的默认黑板文件路径；作为 `bb-mcp --blackboard` 默认来源；同时自动注入被拉起的 ACP / `GenericCli` / `bb-mcp` 子进程 | `run` 初始化、`bb-mcp` 启动、外部进程拉起时 |
 | `QIOQIO_SESSION_ID` | `acp.rs` / `generic_cli.rs` | 自动注入外部 ACP / `GenericCli` / `bb-mcp` 子进程的当前会话 ID | 拉起外部 Agent 与 `bb-mcp` 时 |
 | `QIOQIO_AGENT_ID` | `commands.rs` / `acp.rs` / `generic_cli.rs` | `bb-mcp --agent-id` 的环境默认值（缺省 `"bb-mcp"`）；自动注入外部子进程 | `bb-mcp` 启动及外部进程拉起时 |
 | `QIOQIO_DEFAULT_LEASE_SECS` | `commands.rs`（`BbMcpArgs`） | `bb-mcp --default-lease-secs` 的环境默认值（缺省 `120` 秒） | `bb-mcp` 启动时 |
-| `PI_CODING_AGENT_DIR` | `acp.rs` | 宿主 Pi Agent 配置目录；当 `mcp_injection_mode` 为 `pi_mcp_json` \| `both` 时只读镜像非 MCP 文件，并将子进程的 `PI_CODING_AGENT_DIR` 覆盖指向临时隔离目录 | 外部 `pi-acp` 启动时 |
-| `QIOQIO_HARNESS_BIN` | `crates/cli/src/wiring.rs` | 由 Harness 设为 `std::env::current_exe()` 并注入 `ExecutionContext.env` 与外部子进程，方便外部 Agent 降级调用 `$QIOQIO_HARNESS_BIN bb` | 构建 `ACP` / `GenericCli` 执行器与 `base_ctx.env` 时 |
+| `PI_CODING_AGENT_DIR` | `acp.rs` / `auth/scanner.rs` | 宿主 Pi Agent 配置目录；宿主侧只读扫描 `models.json`/`models-store.json`/`auth.json`，`pi-acp` 子进程下隔离非 MCP 文件并重定向目录 | `/setup`、`/model` 与外部 `pi-acp` 启动时 |
+| `QIOQIO_HARNESS_BIN` | `crates/cli/src/wiring/` | 由 Harness 设为 `std::env::current_exe()` 并注入 `ExecutionContext.env` 与外部子进程，方便外部 Agent 降级调用 `$QIOQIO_HARNESS_BIN bb` | 构建 `ACP` / `GenericCli` 执行器与 `base_ctx.env` 时 |
 | `QIOQIO_SANDBOX_ID` | `m06_sandbox_isolation.rs` | 沙箱创建后写入 `AgentStartContext.env` 的沙箱句柄 ID | `before_agent` 阶段 |
 | `QIOQIO_SANDBOX_KIND` | `m06_sandbox_isolation.rs` | 沙箱创建后写入 `AgentStartContext.env` 的沙箱类型（`local`/`gitworktree`/`docker`） | `before_agent` 阶段 |
 | `QIOQIO_MOCK_ACP_MODE` | `tests/fixtures/mock_acp_agent.py` | 仅用于离线测试夹具切换 Mock ACP 行为模式 | 运行 `tests/fixtures/` 测试时 |
-| `ANTHROPIC_API_KEY` | `wiring.rs` / `claude.toml` / `genai` | `provider = "anthropic"` 鉴权密钥（支持 `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL` 与 `ANTHROPIC_MODEL`） | 联网调用与外部 ACP 子进程启动 |
-| `OPENAI_API_KEY` | `wiring.rs` / `openai-codex.toml` / `genai` | `provider = "openai" \| "codex"` 鉴权密钥（支持 `OPENAI_BASE_URL` 与 `OPENAI_MODEL`） | 联网调用与外部 ACP 子进程启动 |
-| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | `wiring.rs` / `deepseek-gemini.toml` / `genai` | `provider = "gemini" \| "google"` 鉴权密钥（支持 `GEMINI_MODEL`） | 联网调用与外部 ACP 子进程启动 |
-| `DEEPSEEK_API_KEY` | `wiring.rs` / `genai` | `provider = "deepseek"` 鉴权密钥（支持 `DEEPSEEK_MODEL`） | 联网调用 |
-| `OPENROUTER_API_KEY` / `GROQ_API_KEY` | `wiring.rs` / `genai` | 对应 Provider 鉴权密钥（支持 `OPENROUTER_MODEL` / `GROQ_MODEL`） | 联网调用 |
-| `QIOQIO_PROVIDER` / `QIOQIO_MODEL` / `QIOQIO_SANDBOX` | `crates/cli/src/wiring.rs` | 在未传对应 CLI 标志且非离线/Mock 时覆盖默认 Provider、模型与沙箱类型 | `run` / `chat` / `agents` 装配时 |
+| `ANTHROPIC_API_KEY` | `wiring/` / `claude.toml` / `genai` | `provider = "anthropic"` 鉴权密钥（支持 `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL` 与 `ANTHROPIC_MODEL`） | 联网调用与外部 ACP 子进程启动 |
+| `OPENAI_API_KEY` | `wiring/` / `openai-codex.toml` / `genai` | `provider = "openai" \| "codex"` 鉴权密钥（支持 `OPENAI_BASE_URL` 与 `OPENAI_MODEL`） | 联网调用与外部 ACP 子进程启动 |
+| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | `wiring/` / `deepseek-gemini.toml` / `genai` | `provider = "gemini" \| "google"` 鉴权密钥（支持 `GEMINI_MODEL`） | 联网调用与外部 ACP 子进程启动 |
+| `DEEPSEEK_API_KEY` | `wiring/` / `genai` | `provider = "deepseek"` 鉴权密钥（支持 `DEEPSEEK_MODEL`） | 联网调用 |
+| `OPENROUTER_API_KEY` / `GROQ_API_KEY` | `wiring/` / `genai` | 对应 Provider 鉴权密钥（支持 `OPENROUTER_MODEL` / `GROQ_MODEL`） | 联网调用 |
+| `QIOQIO_PROVIDER` / `QIOQIO_MODEL` / `QIOQIO_SANDBOX` | `crates/cli/src/wiring/profile.rs` | 在未传对应 CLI 标志且非离线/Mock 时覆盖默认 Provider、模型与沙箱类型 | `run` / `chat` / `agents` 装配时 |
 | `QIOQIO_CONFIG` / `QIOQIO_NO_CONFIG` | `crates/cli/src/wiring/profile.rs` | 追加显式自动配置文件路径，或设为 `1`/`true`/`yes` 禁用自动发现 `$QIOQIO_HOME/config.toml` 等 | `run` / `chat` / `agents` 装配时 |
-| `QIOQIO_HOME` | `crates/profiles/src/loader.rs` | 覆盖用户全局配置目录（默认 `~/.qioqio`，存放 `config.toml` 与 `0600` `credentials.toml`） | 配置/凭据/引导向导读写时 |
+| `QIOQIO_HOME` | `crates/profiles/src/loader.rs` | 覆盖用户全局配置目录（默认 `~/.qioqio`，存放 `config.toml`、`0600` `credentials.toml` 与守护进程 `run/`） | 配置/凭据/引导向导读写时 |
+| `QIOQIO_UNTRUSTED_REPO` | `crates/cli/src/interactive/mode_switch.rs` | 设为 `1`/`true`/`yes` 时强制启用不可信仓库隔离（`M02`/`InteractiveHistoryPlugin`/`M10` `.aiignore` 与测试防篡改） | `chat` / `LiveEngineBackendHook` 运行时 |
+| `QIOQIO_SKILLS_DIR` | `crates/cli/src/wiring/profile.rs` | 显式覆盖内置/自定义技能包发现目录 | 装配 `M02` 技能路径时 |
 | `QIOQIO_LANG` | `crates/cli/src/i18n/mod.rs` | 强制界面语言（优先级 `QIOQIO_LANG > [ui].language > LC_ALL > LC_MESSAGES > LANG > en-US`） | 启动检测与 `/lang` 兜底 |
 | `QIOQIO_IDLE_NOTIFY_MS` | `crates/cli/src/interactive/clipboard_notify.rs` | 轮次完成后触发 Bell + OSC 9 提醒的最小耗时阈值（毫秒） | 回合结束通知判定 |
 | `OPENCODE_HOME` / `CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `GEMINI_CLI_HOME` / `AIDER_CONF` | `crates/cli/src/auth/scanner.rs` | 覆盖对应外部 Agent 的本机配置扫描路径（仅在宿主侧只读扫描） | `setup` / `/setup` / `/provider` / `/login rescan` |

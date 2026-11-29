@@ -5,11 +5,15 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use anyhow::{Result, bail};
 use qioqio_adapters::{NativeExecutor, NativeExecutorConfig};
 use qioqio_core::{
-    AgentExecutor, AgentId, AgentRunOutcome, AgentTask, ChatMessage, EngineConfig,
-    ExecutionContext, ExecutorKindTag, ExecutorRegistry, FollowUpTask, PluginManager, SessionId,
-    TokenUsage, ToolDispatcher, ToolRegistry, WorktreeMergeQueue,
+    AgentExecutor, AgentId, AgentRunOutcome, AgentTask, ChatMessage, EngineConfig, EventEnvelope,
+    EventPayload, ExecutionContext, ExecutorKind, ExecutorKindTag, ExecutorRegistry, FinishReason,
+    FollowUpTask, PluginManager, RunTermination, SessionId, SessionState, TaskId, TokenUsage,
+    ToolDispatcher, ToolRegistry, WorktreeMergeQueue,
 };
 use qioqio_plugins::m10_safety_guard::HitlApprover;
+use qioqio_plugins::m11_multi_agent_orchestrator::{
+    MultiAgentOrchestratorPlugin, RosterExecutionRequest, TeamRosterPreset,
+};
 use qioqio_profiles::{BlackboardBackend, ProfileConfig, TopologyKind};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
@@ -37,11 +41,19 @@ pub(crate) fn apply_profile_updates(
     let prev_provider = profile.model.provider.clone();
     if let Some(prov) = chosen_provider.filter(|s| !s.trim().is_empty()) {
         profile.model.provider = prov;
+        if profile.model.provider != prev_provider {
+            profile.model.fallback_models.clear();
+        }
     }
     if let Some(model) = chosen_model.filter(|s| !s.trim().is_empty()) {
         profile.model.default_model = model.clone();
         *default_model = model.clone();
-        metrics.model = model;
+        metrics.model = model.clone();
+        for rb in profile.roles.values_mut() {
+            if rb.model.is_some() {
+                rb.model = Some(model.clone());
+            }
+        }
     } else if profile.model.provider != prev_provider
         && (profile.model.default_model.trim().is_empty()
             || profile.model.default_model
@@ -52,7 +64,12 @@ pub(crate) fn apply_profile_updates(
             .to_owned();
         profile.model.default_model = m.clone();
         *default_model = m.clone();
-        metrics.model = m;
+        metrics.model = m.clone();
+        for rb in profile.roles.values_mut() {
+            if rb.model.is_some() {
+                rb.model = Some(m.clone());
+            }
+        }
     }
     if let Some(scen) = chosen_scenario.filter(|s| !s.trim().is_empty()) {
         profile.scenario.id = scen.clone();
@@ -208,6 +225,8 @@ pub(crate) struct TurnRuntime {
     pub mock_script: Option<Arc<ScriptedMockLlm>>,
     pub plan_mode_active: bool,
     pub untrusted_repo: bool,
+    pub orchestrator: Option<Arc<MultiAgentOrchestratorPlugin>>,
+    pub active_roster: Option<TeamRosterPreset>,
 }
 
 fn build_turn_task(
@@ -348,6 +367,86 @@ pub(crate) async fn execute_turn_once(
             history_snapshot,
         )
         .await;
+    }
+
+    if let (Some(preset), Some(m11)) = (rt.active_roster, &rt.orchestrator) {
+        let should_run_roster = preset == TeamRosterPreset::CtfStrike
+            || rt.mock_script.is_none()
+            || has_pw_mock;
+        if should_run_roster {
+            let req = RosterExecutionRequest {
+                preset,
+                goal: prompt.clone(),
+                target_files: Vec::new(),
+                subtasks: Vec::new(),
+                hypothesis_timeout_secs: None,
+                ctf_verifier_command: rt
+                    .profile
+                    .plugins
+                    .config
+                    .m07_deterministic_verifier
+                    .poc_replay_command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|cmd| qioqio_plugins::m07_deterministic_verifier::VerifierCommand::new(
+                        "ctf_poc",
+                        "sh",
+                        vec!["-c".to_owned(), cmd.to_owned()],
+                    )),
+            };
+            match m11.run_roster(req, &rt.base_ctx).await {
+                Ok(res) => {
+                    let steps = res
+                        .worker_outcomes
+                        .iter()
+                        .map(|w| w.outcome.steps)
+                        .sum::<usize>()
+                        .max(1);
+                    let verified = res.verified_deliverable.is_some()
+                        || res.worker_outcomes.iter().any(|w| w.outcome.verified);
+                    let agent_id = AgentId::from_string(rt.effective_default_role.clone());
+                    let model = rt.profile.model.default_model.clone();
+                    let ev_head = rt
+                        .enriching_session
+                        .append_event(EventEnvelope::new(
+                            None,
+                            agent_id.clone(),
+                            ExecutorKind::Native,
+                            EventPayload::ModelResponse {
+                                model,
+                                content: res.final_summary.clone(),
+                                tool_calls: Vec::new(),
+                                usage: res.total_usage,
+                                finish_reason: FinishReason::Stop,
+                            },
+                        ))
+                        .await
+                        .ok();
+                    return Ok(AgentRunOutcome {
+                        task_id: TaskId::new(),
+                        agent_id,
+                        executor_kind: ExecutorKind::Native,
+                        final_output: res.final_summary,
+                        steps,
+                        usage: res.total_usage,
+                        head_event_id: ev_head.or_else(|| {
+                            res.worker_outcomes
+                                .iter()
+                                .rev()
+                                .find_map(|w| w.outcome.head_event_id.clone())
+                        }),
+                        verified,
+                        termination: RunTermination::Completed,
+                    });
+                }
+                Err(err) => {
+                    if rt.mock_script.is_none() {
+                        return Err(err.into());
+                    }
+                }
+            }
+        }
     }
 
     match rt.profile.scenario.topology {

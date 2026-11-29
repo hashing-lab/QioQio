@@ -1,21 +1,23 @@
 # AGENTS.md — qioqio-harness Repository Navigation Map
 
-Rust Edition 2024 workspace (`qioqio-*`, binary `qioqio-harness`, env `QIOQIO_*`). Zero RAG/vector DBs; zero `cdylib`.
+Rust Edition 2024 10-crate workspace (`qioqio-*`, binary `qioqio-harness`, env `QIOQIO_*`). Zero RAG/vector DBs; zero `cdylib`.
 
 ## Workspace Crates (`crates/`)
 - `crates/core/` (`qioqio-core`): Frozen microkernel. `EventEnvelope`/`JsonlTreeEventLog`, `LlmProvider`, `ToolRegistry`, `BlackboardStore`, `SandboxProvider`, `HarnessPlugin`, `PluginManager`, `HarnessEngine`. Zero third-party SDK types.
 - `crates/llm/` (`qioqio-llm`): `GenaiLlmProvider` (`genai 0.7.5`), `PrefixStabilityGuard`, `ReasoningSandwichProvider`, `FailoverProviderPool`, `MockLlmProvider`.
 - `crates/sandbox/` (`qioqio-sandbox`): `LocalProcessProvider`, `GitWorktreeProvider` (+ serial `WorktreeMergeQueue`), `DockerProvider` (forbids `docker.sock`), `os_sandbox` (`rightkit-sandbox`), `net_proxy` (`ScopedNetProxy`), `SnapshotCapable`.
-- `crates/tools/` (`qioqio-tools`): `read`, `write`, `hashline_edit`, `apply_patch`, `bash_pty`, `audited_rg`, `ast_grep_wrapper`, `ToolScheduler`, `ToolSearchTool`, `CodeModeTool`.
+- `crates/tools/` (`qioqio-tools`): `read`, `write`, `hashline_edit`, `apply_patch`, `bash_pty`, `mux_session`, `spawn_subagent`, `audited_rg`, `ast_grep_wrapper`, `ToolScheduler`, `ToolSearchTool`, `CodeModeTool`.
 - `crates/adapters/` (`qioqio-adapters`): `NativeExecutor`, `AcpAgentAdapter` (ACP v1), `BlackboardMcpServer` & `McpToolAdapter` (`rmcp`), `GenericCliAdapter`.
-- `crates/plugins/` (`qioqio-plugins`): `m01_exact_search`..`m12_temporary_scaffolds` (incl. slim `m10_safety_guard/`), `JsonlGitStore`, `SqliteWalStore`.
+- `crates/plugins/` (`qioqio-plugins`): `m01_exact_search`..`m13_output_compressor` (incl. slim `m10_safety_guard/`), `JsonlGitStore`, `SqliteWalStore`.
+- `crates/daemon/` (`qioqio-daemon`): Background session daemon server, local IPC (`.sock`/Named Pipe), `--stdio`, WebSocket, outbound redactor, webhook notifier, incremental attach/detach client.
 - `crates/profiles/` (`qioqio-profiles`): 5-layer TOML loader (`$unset`/`$append`, `$QIOQIO_HOME`, `UserAuxConfig`), 4-D `TaskRecommender`.
 - `crates/evals/` (`qioqio-evals`): Offline ablation & Deletion Test runner (`Pass@1`, `pass^k`, comparison delta).
-- `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): 10 CLI subcommands, `src/{commands.rs,auth/,i18n/,policy/,wiring/}`, `src/interactive/` (`InteractiveSessionController`, `ChannelHitlApprover`, `ratatui` TUI, `rustyline` plain REPL, `SharedLogSink`, `interception`, `distill`), opaque-box `e2e_*` suites (`tests/`).
+- `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): 12 CLI subcommands, `src/{commands.rs,auth/,i18n/,policy/,wiring/}`, `src/interactive/` (`InteractiveSessionController`, `LiveEngineBackendHook`, `ChannelHitlApprover`, `ratatui` TUI, `rustyline` plain REPL, `SharedLogSink`, `interception`, `distill`), opaque-box `e2e_*` suites (`tests/`).
 
 ## Profiles, Evals & Fixtures
 - `profiles/models/`: `claude.toml`, `openai-codex.toml`, `deepseek-gemini.toml`.
 - `profiles/scenarios/`: `software-dev.toml`, `code-audit.toml`, `pentest-ctf.toml`, `general-collab-proposal.toml`.
+- `skills/`: built-in read-only `smart-contract-audit/SKILL.md`, `ctf-pentest/SKILL.md`.
 - `evals/`: `core_regression_suite.json` (7-task offline regression & Deletion Test suite), `overlays/`, `mocks/`.
 - `tests/fixtures/`: `mock_acp_agent.py` (offline ACP v1 + MCP client), `test_mock_acp_agent.py` (12 unit tests).
 - `docs/`: `ARCHITECTURE.md` (system design), `AGENTS.md` (this <=100-line map, symlinked at `/AGENTS.md`), `CONFIG_AND_PROFILES.md` (5-layer TOML & env vars), `EVALS_AND_DELETION_TEST.md` (eval & M12 ablation SOP), `EVAL_BASELINE_REPORT.md` (core suite Deletion Test report), `EXTENDING.md` (`SKILL.md` / `/distill` & plugins), `SECURITY_AND_SANDBOX.md` (M10/HITL/sandbox), `EXTERNAL_AGENTS.md` (ACP/CLI), `PROTOCOLS_AND_SCHEMAS.md` (CLI/MCP/events).
@@ -23,8 +25,10 @@ Rust Edition 2024 workspace (`qioqio-*`, binary `qioqio-harness`, env `QIOQIO_*`
 
 ## CLI Subcommands (`qioqio-harness`)
 - `setup` (5-step interactive onboarding, locale, cross-agent credential scan & `$QIOQIO_HOME/credentials.toml`)
-- `run --profile <p> [--model-profile <m>] [--profile-overlay <f>] --prompt <t> [--workdir <d>] [--mock-script <j>] [--disable-scaffolds] [--session-dir <d>] [--json]`
-- `chat [--profile <p>] [--model-profile <m>] [--profile-overlay <f>] [--profiles-dir <d>] [--workdir <d>] [--session-dir <d>] [--resume <p>] [--ui auto|tui|plain] [--prompt <t>] [--mock-script <j>] [--disable-scaffolds]`
+- `run --profile <p> [--model-profile <m>] [--profile-overlay <f>] --prompt <t> [--workdir <d>] [--mock-script <j>] [--disable-scaffolds] [--untrusted-repo] [--session-dir <d>] [--json]`
+- `chat [--profile <p>] [--model-profile <m>] [--profile-overlay <f>] [--profiles-dir <d>] [--workdir <d>] [--session-dir <d>] [--resume <p>] [--ui auto|tui|plain] [--prompt <t>] [--mock-script <j>] [--disable-scaffolds] [--model <id>] [--provider <p>] [--sandbox <k>] [--untrusted-repo]`
+- `daemon [--workdir <d>] [--session-id <id>] [--profile <p>] [--ipc-path <p>] [--stdio] [--ws <addr>] [--token <t>] [--webhook <url>]`
+- `attach <target> [--token <t>] [--from-seq <n>] [--ui auto|tui|plain] [--prompt <t>]`
 - `recommend --task <t> [--mode deterministic|llm] [--mock-script <j>] [--json]`
 - `replay --log <events.jsonl> [--head <event_id>] [--stats] [--json]`
 - `tree --log <events.jsonl> [--rollback <event_id>] [--json]`
@@ -42,5 +46,5 @@ python3 -m unittest discover -s tests/fixtures -p 'test_*.py' -v
 ```
 
 ## Review & Edge-Case Policy
-- Keep security/policy guards (`m10_safety_guard.rs`, `policy.rs`, `acp.rs`) practical and aligned with stated requirements.
+- Keep security/policy guards (`m10_safety_guard/`, `policy/`, `acp.rs`) practical and aligned with stated requirements.
 - Do NOT iterate on exotic adversarial lexing, URI-chaining, or micro-edge-case bypasses (e.g. multi-round Challenger loops) once core functional & safety tests pass; lock the current boundary and advance to remaining milestones.

@@ -15,6 +15,8 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
+use crate::auth::model_discovery::{DiscoveredModel, fetch_live_models_for_configured_providers};
+use crate::auth::scanner::ScannerEnv;
 use crate::i18n::{Locale, TextKey, tr};
 use crate::interactive::clipboard_notify::format_osc9_and_bell;
 use crate::interactive::controller::{
@@ -45,6 +47,7 @@ pub enum TuiAction {
     CancelTurn,
     Exit,
     ToggleMouse,
+    FetchLiveModels,
     EmitTerminalSeq(String),
     SubmitInput(String),
     SwitchMode(InteractionMode),
@@ -113,6 +116,7 @@ pub async fn run_tui_with_setup(
         state.open_onboarding();
     }
 
+    let (live_models_tx, mut live_models_rx) = mpsc::unbounded_channel::<Vec<DiscoveredModel>>();
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(33));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -124,6 +128,12 @@ pub async fn run_tui_with_setup(
         }
 
         tokio::select! {
+            maybe_live = live_models_rx.recv() => {
+                if let Some(live) = maybe_live {
+                    state.apply_live_discovered_models(live);
+                    dirty = true;
+                }
+            }
             maybe_ev = event_rx.recv() => {
                 match maybe_ev {
                     Some(ev) => {
@@ -194,6 +204,21 @@ pub async fn run_tui_with_setup(
                             }
                             TuiAction::ToggleMouse => {
                                 toggle_mouse_capture(&mut terminal, &mut state)?;
+                                dirty = true;
+                            }
+                            TuiAction::FetchLiveModels => {
+                                let profile = state.profile_snapshot.clone();
+                                let qhome = state.qioqio_home.clone();
+                                let tx = live_models_tx.clone();
+                                tokio::spawn(async move {
+                                    let live = fetch_live_models_for_configured_providers(
+                                        &profile,
+                                        &qhome,
+                                        &ScannerEnv::from_env(),
+                                    )
+                                    .await;
+                                    let _ = tx.send(live);
+                                });
                                 dirty = true;
                             }
                             TuiAction::CancelTurn => {

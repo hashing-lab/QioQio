@@ -71,6 +71,7 @@ pub(super) fn base_run_args(workdir: &Path, session_dir: &Path, mock_script: &Pa
         json: true,
         progress: false,
         no_progress: false,
+        untrusted_repo: false,
     }
 }
 

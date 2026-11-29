@@ -1,6 +1,6 @@
 # qioqio-harness
 
-> **“大一统、无 RAG、可热插拔、随模型自进化”的通用 Agent Harness**（Rust Edition 2024 · Tokio 异步运行时 · 9-Crate 零泄漏架构）
+> **“大一统、无 RAG、可热插拔、随模型自进化”的通用 Agent Harness**（Rust Edition 2024 · Tokio 异步运行时 · 10-Crate 零泄漏架构）
 
 `qioqio-harness` 同时作为两套核心能力底座：
 1. **原生自主执行内核**：不依赖外部 Agent 框架，独立完成软件开发（`software-dev`）、代码/安全审计（`code-audit`）、授权渗透/CTF（`pentest-ctf`）与多 Agent 协同出方案（`general-collab-proposal`）四类长程任务。
@@ -11,7 +11,8 @@
 ## 核心架构特性
 
 - **无重型 RAG / 无向量库**：不使用 Qdrant、pgvector、Neo4j 或常驻 Embedding 索引；坚持 `ripgrep` / `ast-grep` 实时精确检索、`SKILL.md` 三阶段渐进披露、共享黑板（`JSONL+Git` / `SQLite WAL`）与文件状态。
-- **零 `cdylib` 热插拔**：内置 `M01`–`M12` 插件全部为静态编译的异步 `HarnessPlugin` Trait 对象，支持 **5 层声明式 TOML 装配**（`CoreDefaults -> User ($QIOQIO_HOME/config.toml) -> Model -> Scenario -> Project (.qioqio/profile.toml) + Overlays`）与运行期交互式可逆启停（`🟢 Live` / `🟡 Reset Prefix`）。
+- **无 `cdylib` 热插拔**：内置 `M01`–`M13` 插件全部为静态编译的异步 `HarnessPlugin` Trait 对象，支持 **5 层声明式 TOML 装配**（`CoreDefaults -> User ($QIOQIO_HOME/config.toml) -> Model -> Scenario -> Project (.qioqio/profile.toml) + Overlays`）与运行期交互式可逆启停（`🟢 Live` / `🟡 Reset Prefix`），并集成 `M13` 输出压缩省流、`mux_session` 持久交互终端、`spawn_subagent` 与内置安全/CTF 技能包（`skills/`）。
+- **后台守护进程与随处接管（`daemon` / `attach`）**：内置 `qioqio-daemon` 支持本地 IPC、SSH `stdio`、鉴权 WebSocket 与断线增量 `--from-seq` 追平及 `/detach`。
 - **树状事件溯源**：全量事件以不可变 `EventEnvelope` 写入 `events.jsonl`（配合 `<log>.head` 原子 sidecar），支持 `replay` 与 `tree --rollback` 无损分叉回放。
 - **KV-Cache 优先纪律**：`static_system_prefix` 严格静态，工具 Schema 按 `BTreeMap` 递归规范化排序，角色/延迟工具可见性通过 `visible_tool_mask` 控制。
 - **Bitter Lesson 耐久分级**：插件显式声明 `Substrate` / `Capability` / `Scaffold`（含 90 天过期时间），支持 `--disable-scaffolds` 与 `--compare-deletion` 一键执行 Deletion Test。
@@ -32,6 +33,8 @@
 | `sg` (`ast-grep`) | `M01` (`ast_grep_wrapper`) 语法结构搜索 | 设置 `enable_ast_grep = false` 或跳过调用 |
 | `docker` | `sandbox.kind = "docker"`（`pentest-ctf` 默认） | 执行 Docker 沙箱时报错（可改用 `local`） |
 | `npx` / 各 ACP 二进制 | 外接 `claude-agent-acp`、`codex-acp`、`pi-acp`、`gemini-cli`、`opencode` | 仅使用 `native` 执行器时无需安装 |
+| `tmux` | `mux_session` 持久交互终端后端（可选） | 缺失时自动回退内置跨平台 `mux` 持久终端引擎，非阻塞 |
+| `heimdall`（`heimdall-rs`）/ `forge` / `slither` / `aderyn` | 智能合约反编译、Foundry 测试与静态安全审计（`code-audit` / `smart-contract-audit` 技能） | 非阻塞；`/doctor` 自动探测版本并在缺失时跳过 |
 
 ### 编译命令
 ```bash
@@ -164,11 +167,12 @@ QIOQIO_OFFLINE=1 $BIN chat \
   --prompt "总结当前目录状态"
 ```
 
-- **常用 Slash 命令**（共 30 条规范命令，TUI 与 Plain REPL 共享，全部 `/` 字面量保持英文，说明支持 `zh-CN` / `en-US` 双语）：
+- **常用 Slash 命令与模式交互**（共 42 条规范命令，TUI 与 Plain REPL 共享，全部 `/` 字面量保持英文，说明支持 `zh-CN` / `en-US` 双语；空参 `/` 指令弹出 `↑`/`↓` 键盘实时过滤选择器）：
   - **引导、语言与凭据诊断**：`/setup`（5 步向导与跨 Agent 凭据扫描）、`/lang [zh|en]`、`/login` / `/logout`、`/provider`、`/status`、`/doctor`；
-  - **动态设置与模型热切换**：`/settings`（`/config`，支持自然语言 Diff 确认与 `Session`/`User`/`Project` 三档 Scope）、`/plugins`（`M01`–`M12` 热插拔）、`/model [name]`、`/effort <low|medium|high|max>`；
-  - **时间机器、自进化、多 Agent 与黑板**：`/rewind`（仅记忆 vs 记忆+工作区快照双模式回退）、`/distill [skill-name]`（从验证通过的故障自愈谱系预览并写入 4 段式 `SKILL.md`，自动 `M02::refresh_index`）、`/new`、`/resume`、`/copy`（OSC 52 复制）、`/hud`、`/stats`、`/tree` / `/tree rollback <event_id>`、`/bb` / `/bb read <key>` / `/bb write <key> <value>`；
-  - **视图与会话控制**：`/compact`、`/clear`、`/mouse`、`/help`（`/?`）、`/exit` / `/quit`。
+  - **动态设置与模型热切换**：`/settings`（`/config`，支持自然语言 Diff 确认与 `Session`/`User`/`Project` 三档 Scope，含 `M13` 脱水/Worker 精简/`Slot-Clock` 开关）、`/plugins`（`M01`–`M13` 热插拔）、`/model [name]`（扫描外部 Agent 与 `/models` 端点并支持一键导入）、`/effort <low|medium|high|max>`；
+  - **时间机器、自进化、多 Agent 与黑板**：`/rewind`（仅记忆 vs 记忆+工作区快照双模式回退）、`/distill [skill-name]`（从验证通过的故障自愈谱系预览并写入 4 段式 `SKILL.md`，自动 `M02::refresh_index`）、`/team <dev-squad|audit-wolfpack|ctf-strike>`（联动 M11 编队与 CTF 短路）、`/graph`（导出 `.qioqio/dag-graph.html`）、`/retest [id]`、`@<agent_id> <msg>`、`/focus <agent_id|main>`、`/kill <agent_id>`、`/seed <har_path | raw_curl>`、`/plan [on|off|status]`、`/approve`、`/mode [normal|plan|<scenario>|next]`（及 `Shift+Tab` 模式胶囊切换）、`/undo`、`/history [query]`（FTS5 跨会话检索）、`/detach`、`/new`、`/resume`、`/copy`（OSC 52 复制）、`/hud`、`/stats`、`/tree` / `/tree rollback <event_id>`、`/bb` / `/bb read <key>` / `/bb write <key> <value>`；
+  - **项目记忆与视图控制**：`# <项目记忆>`（向 `.qioqio/MEMORY.md` 追加项目级常驻记忆，不可信仓库模式下禁用）、`/compact`、`/clear`、`/mouse`、`/help`（`/?`）、`/exit` / `/quit`。
+  - **不可信仓库与守护进程**：`run --untrusted-repo` / `chat --untrusted-repo` / `daemon --untrusted-repo`（及 `QIOQIO_UNTRUSTED_REPO=1`）屏蔽恶意仓库指令与 `.aiignore` 路径；`qioqio-harness daemon` + `qioqio-harness attach <target>` 支持后台运行、断线 `--from-seq` 追平与 `/detach`。
 - **TUI 快捷键与交互功能（`--ui tui`）**：
   - **统一调色盘与热切换**：`Ctrl+K` 打开全局命令/设置/插件/模型/文件调色盘；`Ctrl+P` 轮换近期模型；`Ctrl+S` 保存全局默认模型与推理深度；`Alt+H` 显隐多 Agent Swarm HUD（底部显示 `[Ctx XX%]` / `[Cache XX%]`）；
   - **输入、文件引用与 Shell 转义**：`Enter` 发送（运行中发送普通文本作为 `SteeringMessage` 注入）；`Shift+Enter` / `Alt+Enter` / `Ctrl+J` 换行；`Tab` 补全 `/` 命令；`@` 弹出工作区文件选择器；`!<cmd>`（注入下轮上下文）与 `!!<cmd>`（仅本地显示）在受限沙箱内运行；超长/多行粘贴自动折叠为 Paste Pill；
@@ -221,12 +225,12 @@ export ANTHROPIC_API_KEY="sk-..."
 
 | 文档 | 内容说明 |
 |---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 系统总览、9-Crate 零泄漏 DAG、双循环引擎与 6 阶段洋葱钩子 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 系统总览、10-Crate 零泄漏 DAG（含 `qioqio-daemon`）、双循环引擎与 6 阶段洋葱钩子 |
 | [docs/AGENTS.md](docs/AGENTS.md) | `<= 100` 行的仓库导航地图（根目录 [AGENTS.md](AGENTS.md) 软链接至该文件） |
 | [docs/CONFIG_AND_PROFILES.md](docs/CONFIG_AND_PROFILES.md) | 5 层 TOML 合并引擎（含 `$QIOQIO_HOME` / `UserAuxConfig`）、`$unset`/`$append` 语法、完整 Schema 与 `QIOQIO_*` 环境变量手册 |
 | [docs/EVALS_AND_DELETION_TEST.md](docs/EVALS_AND_DELETION_TEST.md) | `EvalSuiteManifest` / `MockScript` Schema、消融指标、回归用例提炼与 M12 删除测试 SOP |
 | [docs/EXTENDING.md](docs/EXTENDING.md) | `SKILL.md` 三阶段技能包、`/distill`（`ACE-Lite`）自进化与内置 `HarnessPlugin` 开发/注册规范 |
 | [docs/SECURITY_AND_SANDBOX.md](docs/SECURITY_AND_SANDBOX.md) | M10 Fail-Closed 安全围栏、3 层沙箱、`ScopedNetProxy` 拦截横幅、宿主机凭据隔离与渗透沙箱清单 |
 | [docs/EXTERNAL_AGENTS.md](docs/EXTERNAL_AGENTS.md) | Claude Code / Pi-Agent / Codex / Gemini CLI / OpenCode ACP 接入与排障手册 |
-| [docs/PROTOCOLS_AND_SCHEMAS.md](docs/PROTOCOLS_AND_SCHEMAS.md) | CLI 10 子命令（含 `setup` 与 `chat` 30 条 Slash 命令）、`bb-mcp` 工具 Schema 与树状事件日志规范 |
+| [docs/PROTOCOLS_AND_SCHEMAS.md](docs/PROTOCOLS_AND_SCHEMAS.md) | CLI 12 子命令（含 `setup`、`daemon`、`attach` 与交互 Slash 命令）、`bb-mcp` 工具 Schema 与树状事件日志规范 |
 | [DELIVERY_SUMMARY.md](DELIVERY_SUMMARY.md) | 首版交付里程碑归档记录（含各 Crate 文件清单与原始验收报告） |

@@ -7,6 +7,8 @@ pub mod acp_scan;
 pub mod assembly;
 pub mod blackboard;
 pub mod commands;
+pub mod daemon_attach;
+pub mod daemon_bridge;
 pub mod debate;
 pub mod eval_cmd;
 pub mod exec_run;
@@ -38,6 +40,8 @@ pub(crate) use commands::compute_replay_stats;
 pub use commands::{
     exec_agents, exec_recommend, exec_replay, exec_tree, format_replay_stats_text,
 };
+pub use daemon_attach::{exec_attach, parse_attach_target};
+pub use daemon_bridge::exec_daemon;
 pub(crate) use debate::run_coordinated_group_debate;
 pub use eval_cmd::exec_eval;
 pub use exec_run::exec_run;

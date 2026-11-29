@@ -23,7 +23,8 @@ pub use schema::{
     M04StateBlackboardConfig, M05ContextHygieneConfig, M06SandboxIsolationConfig,
     M07DeterministicVerifierConfig, M08CleanCriticConfig, M09ModelRouterConfig,
     M10SafetyGuardConfig, M11MultiAgentOrchestratorConfig, M12TemporaryScaffoldsConfig,
-    ModelDefaultsConfig, NetworkPolicy, PluginConfigs, PluginsConfig, ProfileConfig,
+    M13OutputCompressorConfig, ModelDefaultsConfig, NetworkPolicy, PluginConfigs, PluginsConfig,
+    ProfileConfig,
     ReasoningSandwichConfig, RoleBinding, SCAFFOLD_PLUGIN_IDS, SafetyConfig, SandboxConfig,
     ScenarioMetaConfig, TopologyKind, UserAuxConfig,
 };

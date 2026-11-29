@@ -369,6 +369,13 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
         bail!("no executor configured for role '{role}'")
     };
 
+    let untrusted_override = args.untrusted_repo || crate::interactive::mode_switch::is_untrusted_env();
+    let stamp_untrusted = |task: &mut AgentTask| {
+        if untrusted_override {
+            task.metadata.insert("untrusted_repo".to_owned(), json!(true));
+        }
+    };
+
     let outcome = match profile.scenario.topology {
         TopologyKind::Single => {
             let exec = ensure_role_executor(&effective_default_role)?;
@@ -380,7 +387,8 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
             );
             let role_id = AgentId::from_string(effective_default_role.clone());
             base_ctx.agent_id = role_id.clone();
-            let task = make_agent_task(&profile, &effective_default_role, args.prompt.clone(), None, false);
+            let mut task = make_agent_task(&profile, &effective_default_role, args.prompt.clone(), None, false);
+            stamp_untrusted(&mut task);
             if is_external_executor(exec.as_ref()) {
                 execute_external_with_guards(
                     &profile,
@@ -431,6 +439,7 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
                 p_task
                     .metadata
                     .insert("skip_stop_verify".to_owned(), json!(true));
+                stamp_untrusted(&mut p_task);
                 let p_out = planner.execute(p_task, &p_ctx).await?;
                 total_usage.accumulate(&p_out.usage);
                 total_steps = total_steps.saturating_add(p_out.steps);
@@ -453,7 +462,8 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
                 } else {
                     format!("{}\n\nPlan:\n{}", args.prompt, p_out.final_output)
                 };
-                let w_task = make_agent_task(&profile, "worker", w_prompt, Some("execute"), false);
+                let mut w_task = make_agent_task(&profile, "worker", w_prompt, Some("execute"), false);
+                stamp_untrusted(&mut w_task);
                 let mut w_out = worker.execute(w_task, &w_ctx).await?;
                 total_usage.accumulate(&w_out.usage);
                 w_out.steps = total_steps.saturating_add(w_out.steps);
@@ -468,8 +478,9 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
                     effective_model_for_role(&profile, &effective_default_role).as_deref(),
                 );
                 base_ctx.agent_id = AgentId::from_string(effective_default_role.clone());
-                let task =
+                let mut task =
                     make_agent_task(&profile, &effective_default_role, args.prompt.clone(), None, false);
+                stamp_untrusted(&mut task);
                 exec.execute(task, &base_ctx).await?
             }
         }
@@ -512,8 +523,9 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
                     effective_model_for_role(&profile, &effective_default_role).as_deref(),
                 );
                 base_ctx.agent_id = AgentId::from_string(effective_default_role.clone());
-                let task =
+                let mut task =
                     make_agent_task(&profile, &effective_default_role, args.prompt.clone(), None, false);
+                stamp_untrusted(&mut task);
                 exec.execute(task, &base_ctx).await?
             }
         }

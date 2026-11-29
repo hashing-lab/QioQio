@@ -538,6 +538,50 @@ pub const SETTINGS_CATALOG: &[SettingEntryMeta] = &[
         kv_impact: KvCacheImpact::Live,
         durability: Some(DurabilityBadge::Scaffold),
     },
+    SettingEntryMeta {
+        id: "m13_output_compressor",
+        aliases: &["m13", "output_compressor", "compressor"],
+        section: SettingsSection::Plugins,
+        title_en: "M13 Output Compressor",
+        title_zh: "M13 输出脱水与时钟",
+        desc_en: "Semantic tool output dehydrator, lossless spill, dedup & Slot-Clock",
+        desc_zh: "工具输出语义脱水、无损溢写、指纹去重与 KV 安全时钟",
+        kv_impact: KvCacheImpact::Live,
+        durability: Some(DurabilityBadge::Capability),
+    },
+    SettingEntryMeta {
+        id: "m13.enable_dehydrator",
+        aliases: &["dehydrator", "m13_dehydrator"],
+        section: SettingsSection::Plugins,
+        title_en: "M13 · Output Dehydrator",
+        title_zh: "M13 · 命令输出脱水器",
+        desc_en: "Compress verbose bash_pty & mux_session outputs losslessly",
+        desc_zh: "无损压缩 bash_pty 与 mux_session 的冗长输出",
+        kv_impact: KvCacheImpact::Live,
+        durability: Some(DurabilityBadge::Capability),
+    },
+    SettingEntryMeta {
+        id: "m13.terse_worker_mode",
+        aliases: &["terse_worker_mode", "terse_worker", "terse"],
+        section: SettingsSection::Plugins,
+        title_en: "M13 · Terse Worker Mode",
+        title_zh: "M13 · 精简 Worker 模式",
+        desc_en: "Keep intermediate worker narration terse & fact-dense",
+        desc_zh: "约束中间思考与输出仅保留简洁事实与工具调用",
+        kv_impact: KvCacheImpact::Live,
+        durability: Some(DurabilityBadge::Capability),
+    },
+    SettingEntryMeta {
+        id: "m13.slot_clock_enabled",
+        aliases: &["slot_clock", "slot_clock_enabled"],
+        section: SettingsSection::Plugins,
+        title_en: "M13 · Slot-Clock Budget",
+        title_zh: "M13 · Slot-Clock 时钟感知",
+        desc_en: "Inject KV-safe elapsed/remaining wall clock & salvage warning",
+        desc_zh: "注入 KV-Cache 安全的剩余耗时感知与止损抢收提醒",
+        kv_impact: KvCacheImpact::Live,
+        durability: Some(DurabilityBadge::Capability),
+    },
     // 3. Pluggable Infrastructure & Role Executors
     SettingEntryMeta {
         id: "sandbox_backend",
@@ -665,6 +709,7 @@ pub fn resolve_plugin_id(raw: &str) -> Option<&'static str> {
         "m10" | "m10_safety_guard" => Some("m10_safety_guard"),
         "m11" | "m11_multi_agent_orchestrator" => Some("m11_multi_agent_orchestrator"),
         "m12" | "m12_temporary_scaffolds" | "scaffolds" => Some("m12_temporary_scaffolds"),
+        "m13" | "m13_output_compressor" | "compressor" => Some("m13_output_compressor"),
         _ => None,
     }
 }
@@ -674,7 +719,8 @@ pub fn plugin_durability(plugin_id: &str) -> DurabilityBadge {
         "m05_context_hygiene"
         | "m07_deterministic_verifier"
         | "m08_clean_critic"
-        | "m11_multi_agent_orchestrator" => DurabilityBadge::Capability,
+        | "m11_multi_agent_orchestrator"
+        | "m13_output_compressor" => DurabilityBadge::Capability,
         "m12_temporary_scaffolds" => DurabilityBadge::Scaffold,
         _ => DurabilityBadge::Substrate,
     }

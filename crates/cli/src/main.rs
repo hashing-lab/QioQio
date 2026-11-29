@@ -138,6 +138,12 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 print!("{md}");
             }
         }
+        Some(Commands::Daemon(args)) => {
+            wiring::exec_daemon(*args).await?;
+        }
+        Some(Commands::Attach(args)) => {
+            wiring::exec_attach(*args, log_sink).await?;
+        }
     }
     Ok(true)
 }

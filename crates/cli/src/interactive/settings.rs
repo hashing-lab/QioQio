@@ -145,6 +145,9 @@ pub fn current_setting_value(
         "m11.default_topology" => topology_str(profile.scenario.topology).to_owned(),
         "m12.loop_detection_enabled" => profile.plugins.config.m12_temporary_scaffolds.loop_detection_enabled.to_string(),
         "m12.reflector_enabled" => profile.plugins.config.m12_temporary_scaffolds.reflector_enabled.to_string(),
+        "m13.enable_dehydrator" => profile.plugins.config.m13_output_compressor.enable_dehydrator.to_string(),
+        "m13.terse_worker_mode" => profile.plugins.config.m13_output_compressor.terse_worker_mode.to_string(),
+        "m13.slot_clock_enabled" => profile.plugins.config.m13_output_compressor.slot_clock_enabled.to_string(),
         "sandbox_backend" => sandbox_str(profile.sandbox.kind).to_owned(),
         "network_mode" => network_str(profile.safety.network_mode).to_owned(),
         "blackboard_backend" => bb_str(profile.plugins.config.m04_state_blackboard.backend).to_owned(),
@@ -518,6 +521,21 @@ pub fn apply_changes_to_candidate(
             }
             "m12.reflector_enabled" => {
                 profile.plugins.config.m12_temporary_scaffolds.reflector_enabled =
+                    parse_bool_value(val).ok_or_else(|| format!("invalid bool '{val}'"))?;
+                res.rebuild_plugins = true;
+            }
+            "m13.enable_dehydrator" => {
+                profile.plugins.config.m13_output_compressor.enable_dehydrator =
+                    parse_bool_value(val).ok_or_else(|| format!("invalid bool '{val}'"))?;
+                res.rebuild_plugins = true;
+            }
+            "m13.terse_worker_mode" => {
+                profile.plugins.config.m13_output_compressor.terse_worker_mode =
+                    parse_bool_value(val).ok_or_else(|| format!("invalid bool '{val}'"))?;
+                res.rebuild_plugins = true;
+            }
+            "m13.slot_clock_enabled" => {
+                profile.plugins.config.m13_output_compressor.slot_clock_enabled =
                     parse_bool_value(val).ok_or_else(|| format!("invalid bool '{val}'"))?;
                 res.rebuild_plugins = true;
             }

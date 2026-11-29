@@ -7,7 +7,7 @@
 ## 1. Architectural Hard Constraints (R1)
 
 1. **Zero Heavy RAG / Vector DBs**: No Qdrant, pgvector, Neo4j, embedding services, or resident vector indices. Retrieval relies on real-time exact search (`ripgrep` / `ast-grep` wrappers), 3-stage `SKILL.md` progressive disclosure, filesystem state, and lightweight local persistence (`JSONL+Git` and `SQLite WAL`).
-2. **Zero `cdylib` Hot-Plug**: Built-in plugins (`M01`–`M12`) are statically compiled `HarnessPlugin` async trait objects dynamically mounted/unmounted by `PluginManager`. External tools and third-party agents attach strictly across process-level seams (`Subprocess`, `ACP`, `MCP stdio`).
+2. **Zero `cdylib` Hot-Plug**: Built-in plugins (`M01`–`M13`) are statically compiled `HarnessPlugin` async trait objects dynamically mounted/unmounted by `PluginManager`. External tools and third-party agents attach strictly across process-level seams (`Subprocess`, `ACP`, `MCP stdio`).
 3. **Event Sourcing & Context Decoupling**: All inputs, steering injections, model requests/responses, tool calls/results, hook decisions, external agent outputs, blackboard mutations, compaction checkpoints, and verification results append as immutable `EventEnvelope` records into a tree-structured JSONL log (`id`, `parent_id`), enabling `/tree` rollback and branching without mutating history.
 4. **KV-Cache Priority Discipline**: `static_system_prefix` is strictly static (never embedding dynamic timestamps), tool parameter schemas are recursively canonicalized in `BTreeMap` key order, and capability changes use `visible_tool_mask` filtering rather than mid-session prefix rewrites.
 5. **Bitter Lesson Durability**: Every plugin declares `Durability::{Substrate, Capability, Scaffold { introduced_at, expires_at, rationale }}`. `Scaffold` plugins (`M12`) have explicit 90-day expiration metadata and are cleanly removable via `--disable-scaffolds` for Deletion Tests.
@@ -15,20 +15,21 @@
 
 ---
 
-## 2. 9-Crate Zero-Leakage Dependency DAG
+## 2. 10-Crate Zero-Leakage Dependency DAG
 
-Third-party SDK types (`genai`, `agent-client-protocol`, `rmcp`, `rusqlite`, `rightkit-sandbox`, `toml`, `clap`) never leak into `crates/core`:
+Third-party SDK types (`genai`, `agent-client-protocol`, `rmcp`, `rusqlite`, `rightkit-sandbox`, `toml`, `clap`, `tokio-tungstenite`) never leak into `crates/core`:
 
 ```
                       ┌─────────────────────────┐
                       │   qioqio-cli (binary)   │
                       │   `qioqio-harness`      │
-                      └────────────┬────────────┘
-                                   │
-                      ┌────────────▼────────────┐
-                      │      qioqio-evals       │
-                      └────────────┬────────────┘
-         ┌─────────┬──────────┬────┴─────┬──────────┬──────────┐
+                      └──────┬───────────┬──────┘
+                             │           │
+                ┌────────────▼───┐  ┌────▼──────────────┐
+                │  qioqio-evals  │  │  qioqio-daemon    │
+                └────────────┬───┘  │ (IPC / stdio / WS)│
+                             │      └────┬──────────────┘
+         ┌─────────┬─────────┴┬──────────┼──────────┬──────────┐
          ▼         ▼          ▼          ▼          ▼          ▼
    qioqio-llm  qioqio-    qioqio-    qioqio-    qioqio-    qioqio-
    (genai)     sandbox    tools      adapters   plugins    profiles
@@ -44,13 +45,14 @@ Third-party SDK types (`genai`, `agent-client-protocol`, `rmcp`, `rusqlite`, `ri
 
 - **`qioqio-core`**: `async-trait`, `chrono`, `serde`, `serde_json`, `thiserror`, `tokio`, `tracing`, `uuid` only.
 - **`qioqio-llm`**: Thin wrapper around `genai 0.7.5`, `PrefixStabilityGuard`, `ReasoningSandwichProvider`, `FailoverProviderPool`, `MockLlmProvider`.
-- **`qioqio-sandbox`**: `LocalProcessProvider`, `GitWorktreeProvider` (+ serial `WorktreeMergeQueue`), `DockerProvider`, `SnapshotCapable`, plus cross-platform OS confinement (`rightkit-sandbox` Seatbelt / Linux Landlock+seccomp+optional `bwrap` / Windows AppContainer) and `ScopedNetProxy` loopback whitelist proxy.
-- **`qioqio-tools`**: 7 atomic tools (`read`, `write`, `hashline_edit`, `apply_patch`, `bash_pty` routed through `qioqio-sandbox` OS confinement, `audited_rg`, `ast_grep_wrapper`), read-parallel/write-barrier `ToolScheduler`, `ToolSearchTool`, `CodeModeTool` (all substeps pass through `PluginManager::wrap_tool_call`).
+- **`qioqio-sandbox`**: `LocalProcessProvider`, `GitWorktreeProvider` (+ serial `WorktreeMergeQueue`), `DockerProvider`, `SnapshotCapable`, plus cross-platform OS confinement (`rightkit-sandbox` Seatbelt / Linux Landlock+seccomp+optional `bwrap` / Windows AppContainer) and `ScopedNetProxy` loopback whitelist proxy (with domain QPS limiter, target circuit breaker, and `X-Harness-Session`).
+- **`qioqio-tools`**: 9 built-in tools (`read`, `write`, `hashline_edit`, `apply_patch`, `bash_pty` routed through `qioqio-sandbox` OS confinement, `mux_session`, `spawn_subagent`, `audited_rg`, `ast_grep_wrapper`), read-parallel/write-barrier `ToolScheduler`, `ToolSearchTool`, `CodeModeTool` (all substeps pass through `PluginManager::wrap_tool_call`).
 - **`qioqio-adapters`**: `NativeExecutor`, `AcpAgentAdapter` (`agent-client-protocol 5.6.1`), `BlackboardMcpServer` & `McpToolAdapter` (`rmcp 3.12.0`), `GenericCliAdapter`.
-- **`qioqio-plugins`**: Hot-pluggable `M01`–`M12` + `JsonlGitStore` / `SqliteWalStore`.
-- **`qioqio-profiles`**: 4-layer TOML merge (`Core -> Model -> Scenario -> CLI` + `$unset`) & 4-D `TaskRecommender`.
+- **`qioqio-plugins`**: Hot-pluggable `M01`–`M13` (modularized subdirs `m02_progressive_skills/`, `m04_state_blackboard/`, `m07_deterministic_verifier/`, `m08_clean_critic/`, `m10_safety_guard/`, `m11_multi_agent_orchestrator/`, `m13_output_compressor/`) + `JsonlGitStore` / `SqliteWalStore`.
+- **`qioqio-daemon`**: Background session daemon host (`local IPC .sock/Named Pipe`, `--stdio` SSH tunnel, authenticated WebSocket), UTF-8 NDJSON wire framing, `OutboundRedactor`, webhook notifier, and incremental `--from-seq` attach/detach client.
+- **`qioqio-profiles`**: 5-layer TOML merge (`CoreDefaults -> User ($QIOQIO_HOME/config.toml) -> Model -> Scenario -> Project/CLI` + `$unset`/`$append` + `UserAuxConfig`) & 4-D `TaskRecommender`.
 - **`qioqio-evals`**: Offline ablation & Deletion Test runner (`Pass@1`, `pass^k`, tokens, latency, comparison delta).
-- **`qioqio-cli`**: Single-binary CLI (`run`, `recommend`, `replay`, `tree`, `agents`, `bb`, `bb-mcp`, `eval`) and cross-crate runtime bridges.
+- **`qioqio-cli`**: Single-binary CLI (`setup`, `run`, `chat`, `daemon`, `attach`, `recommend`, `replay`, `tree`, `agents`, `bb`, `bb-mcp`, `eval`) and cross-crate runtime bridges (`LiveEngineBackendHook`, `DaemonBridge`, TUI/Plain frontends).
 
 ---
 
@@ -106,14 +108,15 @@ External agents attach via `AcpAgentAdapter` (`ACP v1` stdio NDJSON-RPC) with au
 | `m07_deterministic_verifier` | `DeterministicVerifierPlugin` | `Substrate` | PostToolUse & bounded `on_stop` command verification |
 | `m08_clean_critic` | `CleanCriticPlugin` | `Capability` | Clean-context rubric grader, author anonymizer, `CitationVerifier` |
 | `m09_model_router` | `ModelRouterPlugin` | `Substrate` | Stage routing, Reasoning Sandwich, exponential cooldown pool |
-| `m10_safety_guard` | `SafetyGuardPlugin` | `Substrate` | Thin `<=600`-line guard: structured tool `path_guard`, anti-footgun HITL, budget breaker, `[REDACTED]` redaction |
-| `m11_multi_agent_orchestrator` | `MultiAgentOrchestratorPlugin` | `Capability` | Single / OrchestratorWorker / BlackboardSwarm / `<=2` GroupDebate |
+| `m10_safety_guard` | `SafetyGuardPlugin` | `Substrate` | Modular `m10_safety_guard/` (`path_guard`, `hitl`, `redaction`), `.aiignore` enforcement, test-tamper lock, budget breaker |
+| `m11_multi_agent_orchestrator` | `MultiAgentOrchestratorPlugin` | `Capability` | Single / OrchestratorWorker / BlackboardSwarm / `<=2` GroupDebate, `spawn_subagent`, task rosters |
 | `m12_temporary_scaffolds` | `TemporaryScaffoldsPlugin` | `Scaffold` | LoopDetection, Reflector, PreCompletionChecklist (90d expiry) |
+| `m13_output_compressor` | `OutputCompressorPlugin` | `Capability` | Structured output dehydrator, SHA-256 fingerprint dedup, Terse Worker Mode, `[Clock]` slot budget bar |
 
 ---
 
-## 7. 4-Layer Profiles, 4-D Recommender & Deletion Test
+## 7. 5-Layer Profiles, 4-D Recommender & Deletion Test
 
-- **4-Layer Merge**: `Core Defaults -> Model (profiles/models/*.toml) -> Scenario (profiles/scenarios/*.toml) -> CLI Overlay / --set / --unset`. Supports `"$unset"` at every table depth and strict `#[serde(deny_unknown_fields)]` validation.
+- **5-Layer Merge**: `Core Defaults -> User ($QIOQIO_HOME/config.toml) -> Model (profiles/models/*.toml) -> Scenario (profiles/scenarios/*.toml) -> Project (.qioqio/*.toml) / CLI Overlay / --set / --unset`. Supports `"$unset"` / `"$append"` at every table depth, pre-extracted `UserAuxConfig`, and strict `#[serde(deny_unknown_fields)]` validation.
 - **4-D Recommender (`recommend`)**: Scores `verifiability`, `breadth_parallelism`, `write_coupling`, and `side_effect_risk` via deterministic rules or low-cost classifier LLM mode.
 - **Ablation (`eval`)**: Runs isolated per-repeat trials in fresh temp workspaces, computes `Pass@1`, `pass^k`, `total_tokens`, and `latency_ms`, and under `--disable-scaffolds` / `--compare-deletion` compares baseline vs scaffold-free runs.

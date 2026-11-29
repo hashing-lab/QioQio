@@ -3,13 +3,128 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::scanner::{ScannerEnv, clean_secret, dedup_push_path, json_str};
-use super::{AuthKind, CredSourceKind, ScanReport, ScannedCredential, canonical_provider_name};
+use super::scanner::{
+    ScannerEnv, clean_secret, dedup_push_path, json_str, parse_pi_models_store_file,
+    parse_pi_settings_default,
+};
+use super::{
+    AuthKind, CredSourceKind, ScanReport, ScannedCredential, canonical_provider_name,
+    is_known_genai_adapter, map_pi_api_to_adapter_kind,
+};
 
 struct PiModelHint {
     base_url: Option<String>,
     api_key: Option<String>,
-    first_model: Option<String>,
+    adapter_kind: Option<String>,
+    models: Vec<String>,
+}
+
+fn looks_like_env_var_name(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && raw.contains('_')
+        && raw == raw.to_ascii_uppercase()
+}
+
+fn resolve_pi_api_key(raw: Option<&str>, env: &ScannerEnv) -> Option<String> {
+    let cleaned = clean_secret(raw)?;
+    if cleaned.starts_with('!') {
+        return None;
+    }
+    if looks_like_env_var_name(&cleaned) {
+        return env.get_var(&cleaned).map(str::to_owned);
+    }
+    Some(cleaned)
+}
+
+fn extract_pi_provider_models(pobj: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(arr) = pobj.get("models").and_then(Value::as_array) else {
+        return out;
+    };
+    for m in arr {
+        let cand = m
+            .as_str()
+            .or_else(|| m.get("id").and_then(Value::as_str))
+            .or_else(|| m.get("name").and_then(Value::as_str));
+        if let Some(s) = cand.map(str::trim).filter(|s| !s.is_empty())
+            && !out.iter().any(|existing| existing == s)
+        {
+            out.push(s.to_owned());
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_pi_models_file(
+    path: &Path,
+    env: &ScannerEnv,
+    out: &mut Vec<ScannedCredential>,
+    warnings: &mut Vec<String>,
+) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        warnings.push(format!("cannot read Pi models.json: {}", path.display()));
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        warnings.push(format!("Pi models.json unreadable/malformed: {}", path.display()));
+        return;
+    };
+    let Some(providers) = val.get("providers").and_then(Value::as_object) else {
+        return;
+    };
+    for (prov, pval) in providers {
+        let Some(pobj) = pval.as_object() else { continue };
+        let prov_id = canonical_provider_name(prov);
+        let base_url = clean_secret(json_str(pobj, &["baseUrl", "base_url"]));
+        let api_key = resolve_pi_api_key(json_str(pobj, &["apiKey", "api_key", "key"]), env);
+        let adapter_kind = json_str(pobj, &["api", "adapter_kind", "adapterKind"])
+            .and_then(map_pi_api_to_adapter_kind)
+            .or_else(|| {
+                (base_url.is_some() && !is_known_genai_adapter(&prov_id))
+                    .then(|| "openai".to_owned())
+            });
+        let models = extract_pi_provider_models(pobj);
+        if api_key.is_some() || base_url.is_some() || !models.is_empty() {
+            out.push(ScannedCredential {
+                provider: prov_id,
+                source: CredSourceKind::Pi,
+                auth_kind: AuthKind::ApiKey,
+                secret: api_key,
+                base_url,
+                adapter_kind,
+                model_hint: models.first().cloned(),
+                models,
+                source_path: Some(path.to_path_buf()),
+                env_var: None,
+                subscription_label: None,
+            });
+        }
+    }
+}
+
+fn merge_pi_hint(cred: &mut ScannedCredential, hint: &PiModelHint) {
+    if cred.secret.is_none() {
+        cred.secret = hint.api_key.clone();
+    }
+    if cred.base_url.is_none() {
+        cred.base_url = hint.base_url.clone();
+    }
+    if cred.adapter_kind.is_none() {
+        cred.adapter_kind = hint.adapter_kind.clone();
+    }
+    if cred.model_hint.is_none() {
+        cred.model_hint = hint.models.first().cloned();
+    }
+    for m in &hint.models {
+        if !cred.models.contains(m) {
+            cred.models.push(m.clone());
+        }
+    }
 }
 
 pub(super) fn scan_pi(env: &ScannerEnv, report: &mut ScanReport) {
@@ -27,47 +142,39 @@ pub(super) fn scan_pi(env: &ScannerEnv, report: &mut ScanReport) {
         let mut model_hints: BTreeMap<String, PiModelHint> = BTreeMap::new();
         let models_path = dir.join("models.json");
         if models_path.is_file() {
-            match std::fs::read_to_string(&models_path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            {
-                Some(val) => {
-                    if let Some(providers) = val.get("providers").and_then(Value::as_object) {
-                        for (prov, pval) in providers {
-                            let Some(pobj) = pval.as_object() else { continue };
-                            let prov_id = canonical_provider_name(prov);
-                            let base_url =
-                                clean_secret(json_str(pobj, &["baseUrl", "base_url"]));
-                            let api_key =
-                                clean_secret(json_str(pobj, &["apiKey", "api_key", "key"]));
-                            let first_model = pobj
-                                .get("models")
-                                .and_then(Value::as_array)
-                                .and_then(|arr| arr.first())
-                                .and_then(|m| {
-                                    m.as_str()
-                                        .or_else(|| m.get("id").and_then(Value::as_str))
-                                })
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned);
-                            model_hints.insert(
-                                prov_id,
-                                PiModelHint {
-                                    base_url,
-                                    api_key,
-                                    first_model,
-                                },
-                            );
-                        }
-                    }
-                }
-                None => report.warnings.push(format!(
-                    "Pi models.json unreadable/malformed: {}",
-                    models_path.display()
-                )),
+            let mut model_entries = Vec::new();
+            parse_pi_models_file(&models_path, env, &mut model_entries, &mut report.warnings);
+            for entry in model_entries {
+                model_hints.insert(
+                    entry.provider.clone(),
+                    PiModelHint {
+                        base_url: entry.base_url,
+                        api_key: entry.secret,
+                        adapter_kind: entry.adapter_kind,
+                        models: entry.models,
+                    },
+                );
             }
         }
+
+        let mut store_hints: BTreeMap<String, PiModelHint> = BTreeMap::new();
+        let store_path = dir.join("models-store.json");
+        if store_path.is_file() {
+            let mut store_entries = Vec::new();
+            parse_pi_models_store_file(&store_path, &mut store_entries, &mut report.warnings);
+            for entry in store_entries {
+                store_hints.insert(
+                    entry.provider.clone(),
+                    PiModelHint {
+                        base_url: entry.base_url,
+                        api_key: None,
+                        adapter_kind: entry.adapter_kind,
+                        models: entry.models,
+                    },
+                );
+            }
+        }
+        let default_pref = parse_pi_settings_default(&dir);
 
         let start_len = report.credentials.len();
         for fname in ["auth.json", "auth-profiles.json"] {
@@ -79,27 +186,54 @@ pub(super) fn scan_pi(env: &ScannerEnv, report: &mut ScanReport) {
 
         for cred in &mut report.credentials[start_len..] {
             if let Some(hint) = model_hints.get(&cred.provider) {
-                if cred.base_url.is_none() {
-                    cred.base_url = hint.base_url.clone();
-                }
-                if cred.model_hint.is_none() {
-                    cred.model_hint = hint.first_model.clone();
+                merge_pi_hint(cred, hint);
+            }
+            if let Some(store_hint) = store_hints.get(&cred.provider) {
+                merge_pi_hint(cred, store_hint);
+            }
+            if let Some((ref def_prov, ref def_model)) = default_pref
+                && cred.provider == *def_prov
+            {
+                cred.model_hint = Some(def_model.clone());
+                if let Some(pos) = cred.models.iter().position(|m| m == def_model) {
+                    if pos > 0 {
+                        let m = cred.models.remove(pos);
+                        cred.models.insert(0, m);
+                    }
+                } else {
+                    cred.models.insert(0, def_model.clone());
                 }
             }
         }
-        for (prov, hint) in model_hints {
+        for (prov, mut hint) in model_hints {
             if !report.credentials[start_len..]
                 .iter()
                 .any(|c| c.provider == prov)
-                && (hint.api_key.is_some() || hint.base_url.is_some())
+                && (hint.api_key.is_some() || (hint.base_url.is_some() && !hint.models.is_empty()))
             {
+                if let Some(sh) = store_hints.get(&prov) {
+                    if hint.base_url.is_none() {
+                        hint.base_url = sh.base_url.clone();
+                    }
+                    if hint.adapter_kind.is_none() {
+                        hint.adapter_kind = sh.adapter_kind.clone();
+                    }
+                    for m in &sh.models {
+                        if !hint.models.contains(m) {
+                            hint.models.push(m.clone());
+                        }
+                    }
+                }
+                let first_model = hint.models.first().cloned();
                 report.credentials.push(ScannedCredential {
                     provider: prov,
                     source: CredSourceKind::Pi,
                     auth_kind: AuthKind::ApiKey,
                     secret: hint.api_key,
                     base_url: hint.base_url,
-                    model_hint: hint.first_model,
+                    adapter_kind: hint.adapter_kind,
+                    model_hint: first_model,
+                    models: hint.models,
                     source_path: Some(models_path.clone()),
                     env_var: None,
                     subscription_label: None,
@@ -138,7 +272,9 @@ pub(crate) fn parse_pi_auth_file(
                             auth_kind: AuthKind::ApiKey,
                             secret: Some(sec),
                             base_url: None,
+                            adapter_kind: None,
                             model_hint: None,
+                            models: Vec::new(),
                             source_path: Some(path.to_path_buf()),
                             env_var: None,
                             subscription_label: None,
@@ -154,6 +290,8 @@ pub(crate) fn parse_pi_auth_file(
                         &["key", "apiKey", "api_key", "token", "access_token", "access"],
                     ));
                     let base_url = clean_secret(json_str(obj, &["baseUrl", "base_url"]));
+                    let adapter_kind = json_str(obj, &["api", "adapter_kind"])
+                        .and_then(map_pi_api_to_adapter_kind);
                     let typ = json_str(obj, &["type"]).unwrap_or("");
                     let auth_kind = if typ.eq_ignore_ascii_case("oauth") {
                         AuthKind::OAuthSubscription
@@ -167,7 +305,9 @@ pub(crate) fn parse_pi_auth_file(
                             auth_kind,
                             secret,
                             base_url,
+                            adapter_kind,
                             model_hint: None,
+                            models: Vec::new(),
                             source_path: Some(path.to_path_buf()),
                             env_var: None,
                             subscription_label: (auth_kind == AuthKind::OAuthSubscription)
@@ -241,7 +381,9 @@ pub(crate) fn parse_opencode_auth_file(
                 auth_kind,
                 secret,
                 base_url,
+                adapter_kind: None,
                 model_hint: None,
+                models: Vec::new(),
                 source_path: Some(path.to_path_buf()),
                 env_var: None,
                 subscription_label: (auth_kind == AuthKind::OAuthSubscription)
@@ -312,6 +454,11 @@ pub(super) fn scan_codex(env: &ScannerEnv, report: &mut ScanReport) {
                 if cred.model_hint.is_none() {
                     cred.model_hint = model_hint.clone();
                 }
+                if let Some(m) = &model_hint
+                    && !cred.models.contains(m)
+                {
+                    cred.models.push(m.clone());
+                }
             }
         }
     }
@@ -336,7 +483,9 @@ pub(crate) fn parse_codex_auth_file(
             auth_kind: AuthKind::ApiKey,
             secret: Some(api_key),
             base_url: None,
+            adapter_kind: None,
             model_hint: None,
+            models: Vec::new(),
             source_path: Some(path.to_path_buf()),
             env_var: None,
             subscription_label: None,
@@ -354,7 +503,9 @@ pub(crate) fn parse_codex_auth_file(
             auth_kind: AuthKind::OAuthSubscription,
             secret: oauth_tok,
             base_url: None,
+            adapter_kind: None,
             model_hint: None,
+            models: Vec::new(),
             source_path: Some(path.to_path_buf()),
             env_var: None,
             subscription_label: Some("ChatGPT OAuth".to_owned()),
@@ -411,7 +562,9 @@ pub(crate) fn parse_claude_creds_file(
             auth_kind: AuthKind::ApiKey,
             secret: Some(key),
             base_url: None,
+            adapter_kind: None,
             model_hint: None,
+            models: Vec::new(),
             source_path: Some(path.to_path_buf()),
             env_var: None,
             subscription_label: None,
@@ -429,7 +582,9 @@ pub(crate) fn parse_claude_creds_file(
                 auth_kind: AuthKind::OAuthSubscription,
                 secret: tok,
                 base_url: None,
+                adapter_kind: None,
                 model_hint: None,
+                models: Vec::new(),
                 source_path: Some(path.to_path_buf()),
                 env_var: None,
                 subscription_label: Some(sub_type),
@@ -457,9 +612,12 @@ pub(crate) fn parse_claude_settings_file(
     let base_url = env_obj
         .and_then(|e| json_str(e, &["ANTHROPIC_BASE_URL"]))
         .or_else(|| json_str(&root, &["ANTHROPIC_BASE_URL", "baseUrl"]));
-    let model_hint = env_obj
-        .and_then(|e| json_str(e, &["ANTHROPIC_MODEL"]))
-        .or_else(|| json_str(&root, &["model"]));
+    let model_hint = clean_secret(
+        env_obj
+            .and_then(|e| json_str(e, &["ANTHROPIC_MODEL"]))
+            .or_else(|| json_str(&root, &["model"])),
+    );
+    let models = model_hint.iter().cloned().collect();
 
     if let Some(secret) = clean_secret(key) {
         out.push(ScannedCredential {
@@ -468,7 +626,9 @@ pub(crate) fn parse_claude_settings_file(
             auth_kind: AuthKind::ApiKey,
             secret: Some(secret),
             base_url: clean_secret(base_url),
-            model_hint: clean_secret(model_hint),
+            adapter_kind: None,
+            model_hint,
+            models,
             source_path: Some(path.to_path_buf()),
             env_var: None,
             subscription_label: None,
@@ -553,7 +713,9 @@ pub(crate) fn parse_gemini_env_file(path: &Path, out: &mut Vec<ScannedCredential
             auth_kind: AuthKind::ApiKey,
             secret: Some(secret),
             base_url,
+            adapter_kind: None,
             model_hint: None,
+            models: Vec::new(),
             source_path: Some(path.to_path_buf()),
             env_var: None,
             subscription_label: None,
@@ -582,13 +744,17 @@ pub(crate) fn parse_gemini_yaml_file(
         })
     };
     if let Some(secret) = yaml_str(&["api_key", "apiKey", "gemini_api_key", "google_api_key"]) {
+        let model_hint = yaml_str(&["model"]);
+        let models = model_hint.iter().cloned().collect();
         out.push(ScannedCredential {
             provider: "gemini".to_owned(),
             source: CredSourceKind::Gemini,
             auth_kind: AuthKind::ApiKey,
             secret: Some(secret),
             base_url: yaml_str(&["base_url", "baseUrl"]),
-            model_hint: yaml_str(&["model"]),
+            adapter_kind: None,
+            model_hint,
+            models,
             source_path: Some(path.to_path_buf()),
             env_var: None,
             subscription_label: None,
@@ -596,94 +762,3 @@ pub(crate) fn parse_gemini_yaml_file(
     }
 }
 
-pub(super) fn scan_aider(env: &ScannerEnv, report: &mut ScanReport) {
-    let mut paths = Vec::new();
-    let mut seen = BTreeSet::new();
-    if let Some(p) = &env.aider_conf {
-        dedup_push_path(&mut paths, &mut seen, p.clone());
-    } else {
-        for h in env.home_roots() {
-            dedup_push_path(&mut paths, &mut seen, h.join(".aider.conf.yml"));
-        }
-    }
-    for p in paths {
-        if p.is_file() {
-            parse_aider_conf_file(&p, &mut report.credentials, &mut report.warnings);
-        }
-    }
-}
-
-pub(crate) fn parse_aider_conf_file(
-    path: &Path,
-    out: &mut Vec<ScannedCredential>,
-    warnings: &mut Vec<String>,
-) {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(val) = yaml_serde::from_str::<yaml_serde::Value>(&raw) else {
-        warnings.push(format!("malformed Aider YAML: {}", path.display()));
-        return;
-    };
-    let Some(map) = val.as_mapping() else { return };
-    let get_str = |k: &str| -> Option<String> {
-        map.get(yaml_serde::Value::String(k.to_owned()))
-            .and_then(yaml_serde::Value::as_str)
-            .and_then(|s| clean_secret(Some(s)))
-    };
-    let base_url = get_str("openai-api-base");
-    let model_hint = get_str("model");
-
-    if let Some(secret) = get_str("openai-api-key") {
-        out.push(ScannedCredential {
-            provider: "openai".to_owned(),
-            source: CredSourceKind::Aider,
-            auth_kind: AuthKind::ApiKey,
-            secret: Some(secret),
-            base_url: base_url.clone(),
-            model_hint: model_hint.clone(),
-            source_path: Some(path.to_path_buf()),
-            env_var: None,
-            subscription_label: None,
-        });
-    }
-    if let Some(secret) = get_str("anthropic-api-key") {
-        out.push(ScannedCredential {
-            provider: "anthropic".to_owned(),
-            source: CredSourceKind::Aider,
-            auth_kind: AuthKind::ApiKey,
-            secret: Some(secret),
-            base_url: None,
-            model_hint: model_hint.clone(),
-            source_path: Some(path.to_path_buf()),
-            env_var: None,
-            subscription_label: None,
-        });
-    }
-    if let Some(api_key_val) = map.get(yaml_serde::Value::String("api-key".to_owned())) {
-        let items: Vec<&str> = match api_key_val {
-            yaml_serde::Value::String(s) => vec![s.as_str()],
-            yaml_serde::Value::Sequence(seq) => {
-                seq.iter().filter_map(yaml_serde::Value::as_str).collect()
-            }
-            _ => Vec::new(),
-        };
-        for item in items {
-            if let Some((prov, key)) = item.split_once('=')
-                && let Some(secret) = clean_secret(Some(key))
-            {
-                out.push(ScannedCredential {
-                    provider: canonical_provider_name(prov),
-                    source: CredSourceKind::Aider,
-                    auth_kind: AuthKind::ApiKey,
-                    secret: Some(secret),
-                    base_url: None,
-                    model_hint: model_hint.clone(),
-                    source_path: Some(path.to_path_buf()),
-                    env_var: None,
-                    subscription_label: None,
-                });
-            }
-        }
-    }
-}

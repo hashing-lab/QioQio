@@ -301,6 +301,14 @@ fn parse_clause(
         Some("m12.loop_detection_enabled")
     } else if lower.contains("reflector") || clause.contains("反思") {
         Some("m12.reflector_enabled")
+    } else if lower.contains("dehydrator") || clause.contains("脱水") {
+        Some("m13.enable_dehydrator")
+    } else if lower.contains("terse") || clause.contains("精简") {
+        Some("m13.terse_worker_mode")
+    } else if lower.contains("slot_clock") || lower.contains("slot clock") || clause.contains("时钟") {
+        Some("m13.slot_clock_enabled")
+    } else if lower.contains("m13") || lower.contains("compressor") || clause.contains("压缩器") {
+        Some("m13_output_compressor")
     } else {
         extract_plugin_token(&lower, clause)
     };

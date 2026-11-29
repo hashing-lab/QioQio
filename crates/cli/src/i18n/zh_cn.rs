@@ -286,6 +286,7 @@ impl MessageCatalog for ZhCnCatalog {
             TextKey::RetestUsage => "用法: /retest [id]",
             TextKey::SteerEmptyMessageErrFmt => "发送给 @{target} 的定向纠偏指令不能为空（用法: @{target} <纠偏指令>）。",
             TextKey::SteerUnknownTargetErrFmt => "未知代理 '@{target}'（可用: {available}）。如需附加工作区文件请使用 @path/to/file。",
+            TextKey::HudM13SavedFmt => "[M13 省 {kb}KB]",
         })
     }
 }

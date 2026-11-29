@@ -4,13 +4,17 @@
 
 ## Part A · 编写 `SKILL.md` 技能包（面向使用者）
 
-`M02`（`m02_progressive_skills`）实现了**无向量库三阶段渐进披露**与 `AGENTS.md` 地图投影，源码位于 `crates/plugins/src/m02_progressive_skills.rs`。
+`M02`（`m02_progressive_skills`）实现了**无向量库三阶段渐进披露**与多生态项目规则投影，源码位于模块化目录 `crates/plugins/src/m02_progressive_skills/`（`mod.rs`、`rules.rs`、`tool.rs`）。
 
-### 1. 扫描路径与限制
+### 1. 扫描路径、多生态规则兼容与限制
 
-- **技能目录扫描顺序**：先扫描 `work_dir`（如当前 worktree），再扫描 `workspace_root`（去重），默认相对路径为 `skills` 与 `.agents/skills`（可通过 `[plugins.config.m02_progressive_skills].skills_dirs` 修改）。
+- **技能目录扫描顺序**：先扫描 `work_dir`（如当前 worktree），再扫描 `workspace_root`（去重），默认相对路径为 `skills` 与 `.agents/skills`（可通过 `[plugins.config.m02_progressive_skills].skills_dirs` 修改），`assembly.rs` 还会自动追加仓库内置只读技能包路径（`skills/smart-contract-audit/SKILL.md` 与 `skills/ctf-pentest/SKILL.md`）。
+- **交互终端规则与动态子代理原语**：工具链挂载 `mux_session` 持久复用终端时，`M02::before_agent` 会在静态前缀自动注入 `INTERACTIVE_TERMINAL_RULE`；`M11` 同步注册 `spawn_subagent`（连接 `FailoverProviderPool` 429 降级信号）供按需派生上下文隔离的 `static_search`/`compile_exec` 子代理。
 - **跳过目录**：递归扫描时跳过 `.git`、`target`、`node_modules`；默认最多索引 `64` 个 `SKILL.md`（`max_index_skills`）。
-- **`AGENTS.md` 地图**：按 `agents_md_paths`（默认 `["AGENTS.md", "docs/AGENTS.md"]`）找到第一个存在的文件，截断在 `max_agents_md_lines`（CLI 默认 `100` 行）与 `max_inline_skill_bytes`（默认 `16384` 字节）以内，在 `before_model` 注入系统消息。
+- **多生态项目规则与路径 Glob 懒注入（`rules.rs` / `crates/tools/src/rule_globs.rs`）**：
+  - **受信模式下主规则链**：按 `ECOSYSTEM_RULE_PRIORITY`（`AGENTS.md` → `AGENTS.override.md` → `CLAUDE.md` → `.claude/CLAUDE.md` → `GEMINI.md` → `CONVENTIONS.md` → `.qioqio/MEMORY.md`）在 `DEFAULT_ECOSYSTEM_RULES_BUDGET_BYTES`（`4096` 字节）及 `max_agents_md_lines` / `max_inline_skill_bytes` 预算内汇总注入上下文；
+  - **路径 Glob 懒注入**：自动读取 `.cursor/rules/*.mdc` 与 `.claude/rules/*.md`，解析 Frontmatter 的 `globs`/`paths` 与 `alwaysApply`/`always_apply`；`alwaysApply` 随主规则进入，其余按文件工具实际读写路径命中匹配后再动态懒注入；
+  - **不可信仓库隔离**：在 `--untrusted-repo`、`QIOQIO_UNTRUSTED_REPO=1`、`[ux].untrusted_repo = true` 及 `code-audit`/`pentest-ctf` 默认隔离态下，全面屏蔽工作区 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`CONVENTIONS.md`、`.cursor/rules`、`.claude/rules` 与 `.qioqio/MEMORY.md`，仅保留内置只读 `skills/`。
 
 ### 2. `SKILL.md` YAML Frontmatter 规范
 
@@ -122,11 +126,11 @@ Durability::Scaffold {
 
 ### 4. 新增内置插件注册清单
 
-若新增插件 `m13_example`：
-1. 在 `crates/plugins/src/m13_example.rs` 实现 `HarnessPlugin`，并在 `crates/plugins/src/lib.rs` 导出。
+若新增插件 `m14_example`：
+1. 在 `crates/plugins/src/m14_example.rs`（或子目录 `crates/plugins/src/m14_example/mod.rs`）实现 `HarnessPlugin`，并在 `crates/plugins/src/lib.rs` 导出。
 2. 在 `crates/profiles/src/schema.rs`：
-   - 将 `"m13_example"` 加入 `KNOWN_PLUGIN_IDS`（若为 `Scaffold`，同步加入 `SCAFFOLD_PLUGIN_IDS`）；
-   - 在 `PluginConfigs` 增加 `pub m13_example: M13ExampleConfig`（带 `#[serde(deny_unknown_fields)]`）。
-3. 在 `crates/profiles/src/loader.rs` 的 `CORE_DEFAULTS_TOML` 中添加 `[plugins.config.m13_example]` 默认块（及视需要加入 `plugins.enabled`）。
+   - 将 `"m14_example"` 加入 `KNOWN_PLUGIN_IDS`（若为 `Scaffold`，同步加入 `SCAFFOLD_PLUGIN_IDS`）；
+   - 在 `PluginConfigs` 增加 `pub m14_example: M14ExampleConfig`（带 `#[serde(deny_unknown_fields)]`）。
+3. 在 `crates/profiles/src/loader.rs` 的 `CORE_DEFAULTS_TOML` 中添加 `[plugins.config.m14_example]` 默认块（及视需要加入 `plugins.enabled`）。
 4. 在 `crates/cli/src/wiring/assembly.rs` 的 `assemble_plugins_and_tools_with_handles` `match plugin_id.as_str()` 分支中完成配置映射与 `pm.mount(...)`；如需支持交互式热插拔与双语文案，同步在 `crates/cli/src/interactive/settings_catalog.rs` 与 `crates/cli/src/i18n/{mod,en_us,zh_cn}.rs` 注册条目（`MessageCatalog` / `TextKey`）。
 5. 为插件编写单元测试及 `PluginManager::unmount` 可逆卸载测试。

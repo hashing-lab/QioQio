@@ -39,6 +39,10 @@ pub enum Commands {
     BbMcp(BbMcpArgs),
     /// Run an offline evaluation suite and optional Deletion Test ablation
     Eval(EvalArgs),
+    /// Start a persistent qioqio-daemon session host (local IPC, --stdio, or authenticated WebSocket)
+    Daemon(Box<DaemonArgs>),
+    /// Attach to a running daemon session (local session ID/socket, ssh://, or ws://|wss://)
+    Attach(Box<AttachArgs>),
 }
 
 #[derive(Debug, Args)]
@@ -134,6 +138,10 @@ pub struct RunArgs {
     /// Disable stderr progress output (even when stderr is an interactive TTY)
     #[arg(long = "no-progress", conflicts_with = "progress")]
     pub no_progress: bool,
+
+    /// Isolate untrusted repository files (AGENTS.md, CLAUDE.md, .qioqio/MEMORY.md, .mcp.json)
+    #[arg(long = "untrusted-repo")]
+    pub untrusted_repo: bool,
 }
 
 impl RunArgs {
@@ -227,6 +235,10 @@ pub struct ChatArgs {
     /// Override sandbox kind (local | git_worktree | docker)
     #[arg(long)]
     pub sandbox: Option<String>,
+
+    /// Isolate untrusted repository files (AGENTS.md, CLAUDE.md, .qioqio/MEMORY.md, .mcp.json)
+    #[arg(long = "untrusted-repo")]
+    pub untrusted_repo: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -516,4 +528,93 @@ impl EvalArgs {
         }
         EvalOutputFormat::Json
     }
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
+    /// Workspace directory
+    #[arg(long, default_value = ".")]
+    pub workdir: PathBuf,
+
+    /// Explicit session ID (auto-generated if omitted)
+    #[arg(long)]
+    pub session_id: Option<String>,
+
+    /// Scenario profile name or TOML path
+    #[arg(long, default_value = "software-dev")]
+    pub profile: String,
+
+    /// Optional model profile name or TOML path
+    #[arg(long)]
+    pub model_profile: Option<String>,
+
+    /// Optional Layer-4 TOML overlay file(s)
+    #[arg(long = "profile-overlay")]
+    pub profile_overlays: Vec<PathBuf>,
+
+    /// Explicit profiles directory override
+    #[arg(long)]
+    pub profiles_dir: Option<PathBuf>,
+
+    /// Explicit session artifact directory
+    #[arg(long)]
+    pub session_dir: Option<PathBuf>,
+
+    /// Optional offline MockLlmProvider script JSON path
+    #[arg(long)]
+    pub mock_script: Option<PathBuf>,
+
+    /// Disable all Durability::Scaffold plugins
+    #[arg(long)]
+    pub disable_scaffolds: bool,
+
+    /// Isolate untrusted repository files
+    #[arg(long = "untrusted-repo")]
+    pub untrusted_repo: bool,
+
+    /// Serve NDJSON-RPC framing over stdin/stdout (for `ssh://` stdio tunnels)
+    #[arg(long)]
+    pub stdio: bool,
+
+    /// Bind authenticated WebSocket server at `<ip:port>`
+    #[arg(long)]
+    pub ws: Option<String>,
+
+    /// Bearer auth token for WebSocket / client handshakes
+    #[arg(long)]
+    pub token: Option<String>,
+
+    /// Optional outbound webhook notification URL
+    #[arg(long)]
+    pub webhook: Option<String>,
+
+    /// Explicit local IPC Unix socket path or Windows pipe name
+    #[arg(long)]
+    pub ipc_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct AttachArgs {
+    /// Target session ID, local socket path, `ssh://user@host/session`, or `ws://|wss://host:port`
+    pub target: String,
+
+    /// Optional Bearer auth token for daemon handshake
+    #[arg(long)]
+    pub token: Option<String>,
+
+    /// Replay buffered events starting after sequence number
+    #[arg(long, default_value_t = 0)]
+    pub from_seq: u64,
+
+    /// Interactive UI mode (auto resolves to tui when stdin and stdout are TTYs, else plain)
+    #[arg(long, value_enum, default_value_t = ChatUiMode::Auto)]
+    pub ui: ChatUiMode,
+
+    /// Optional initial follow-up prompt sent immediately after attach
+    #[arg(long)]
+    pub prompt: Option<String>,
+
+    /// Optional remote command override for `ssh://` targets
+    #[arg(long)]
+    pub ssh_remote_cmd: Option<String>,
 }

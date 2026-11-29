@@ -21,6 +21,7 @@ qioqio-adapters = { workspace = true }
 qioqio-plugins = { workspace = true }
 qioqio-profiles = { workspace = true }
 qioqio-evals = { workspace = true }
+qioqio-daemon = { path = "../daemon" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true }
@@ -32,6 +33,7 @@ regex = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 toml = { workspace = true }

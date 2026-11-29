@@ -4,6 +4,7 @@ use std::time::Instant;
 use qioqio_core::{EventId, ReasoningEffort};
 use qioqio_profiles::{ProfileConfig, QioqioHome, UserAuxConfig};
 
+use crate::auth::model_discovery::{DiscoveredModel, collect_local_model_candidates};
 use crate::auth::scanner::ScannerEnv;
 use crate::i18n::{Locale, TextKey, tr};
 use crate::interactive::clipboard_notify::{encode_osc52, extract_last_code_or_reply};
@@ -20,6 +21,12 @@ use crate::interactive::palette::{
     build_file_picker_items, build_model_picker_items, build_plugins_palette_items,
     build_provider_picker_items, build_rewind_mode_items, build_rewind_timeline_items,
     build_session_picker_items, build_settings_palette_items,
+};
+use crate::interactive::slash_pickers::{
+    build_focus_picker_items, build_hud_picker_items, build_kill_picker_items,
+    build_lang_picker_items, build_login_picker_items, build_logout_picker_items,
+    build_mode_picker_items, build_plan_picker_items, build_rich_model_picker_items,
+    build_team_picker_items, make_option_picker_state,
 };
 use crate::interactive::paste_pill::{PastePill, insert_pasted_text, take_expanded_text};
 use crate::interactive::rewind::RewindTurnNode;
@@ -70,6 +77,8 @@ pub struct ChatAppState {
     pub interaction_mode: InteractionMode,
     pub plan_mode_active: bool,
     pub turn05_banner: Option<Turn05Banner>,
+    pub live_models_cache: Vec<DiscoveredModel>,
+    pub fetching_live_models: bool,
     pub(super) wrap_recompute_count: usize,
 }
 
@@ -123,6 +132,8 @@ impl ChatAppState {
             interaction_mode: InteractionMode::Normal,
             plan_mode_active: false,
             turn05_banner: None,
+            live_models_cache: Vec::new(),
+            fetching_live_models: false,
             wrap_recompute_count: 0,
         }
     }
@@ -262,8 +273,115 @@ impl ChatAppState {
         } else {
             self.metrics.model.clone()
         };
-        let items = build_model_picker_items(&self.user_aux.recent_models, &active_model, &[]);
+        let env = if cfg!(test) {
+            ScannerEnv::default()
+        } else {
+            ScannerEnv::from_env()
+        };
+        let candidates = collect_local_model_candidates(
+            &self.profile_snapshot,
+            &self.user_aux,
+            &self.qioqio_home,
+            &env,
+            &self.live_models_cache,
+        );
+        let items = build_rich_model_picker_items(
+            &candidates,
+            &active_model,
+            &self.profile_snapshot.model.provider,
+            self.fetching_live_models,
+        );
         self.palette = Some(PaletteState::with_items(PaletteMode::ModelPicker, items));
+    }
+
+    pub fn apply_live_discovered_models(&mut self, live: Vec<DiscoveredModel>) {
+        self.fetching_live_models = false;
+        self.live_models_cache = live;
+        if self.palette.as_ref().is_some_and(|p| p.mode == PaletteMode::ModelPicker) {
+            let active_model = if self.metrics.model.trim().is_empty() {
+                self.profile_snapshot.model.default_model.clone()
+            } else {
+                self.metrics.model.clone()
+            };
+            let env = if cfg!(test) {
+                ScannerEnv::default()
+            } else {
+                ScannerEnv::from_env()
+            };
+            let candidates = collect_local_model_candidates(
+                &self.profile_snapshot,
+                &self.user_aux,
+                &self.qioqio_home,
+                &env,
+                &self.live_models_cache,
+            );
+            let items = build_rich_model_picker_items(
+                &candidates,
+                &active_model,
+                &self.profile_snapshot.model.provider,
+                false,
+            );
+            if let Some(p) = self.palette.as_mut() {
+                p.replace_items_preserving_query(items);
+            }
+        }
+    }
+
+    pub fn open_slash_option_picker(&mut self, cmd_name: &str) {
+        let env = if cfg!(test) {
+            ScannerEnv::default()
+        } else {
+            ScannerEnv::from_env()
+        };
+        let state = match cmd_name {
+            "/lang" => make_option_picker_state(
+                "Language (/lang)",
+                "界面语言 (/lang)",
+                build_lang_picker_items(self.locale),
+            ),
+            "/team" => make_option_picker_state(
+                "Team Roster (/team)",
+                "多 Agent 编队预设 (/team)",
+                build_team_picker_items(&self.profile_snapshot.scenario.id),
+            ),
+            "/mode" => make_option_picker_state(
+                "Interaction Mode (/mode)",
+                "交互模式 (/mode)",
+                build_mode_picker_items(&self.interaction_mode, &self.profile_snapshot.scenario.id),
+            ),
+            "/hud" => make_option_picker_state(
+                "Swarm HUD (/hud)",
+                "多 Agent 态势 HUD (/hud)",
+                build_hud_picker_items(self.hud.enabled),
+            ),
+            "/plan" => make_option_picker_state(
+                "Plan Mode (/plan)",
+                "只读规划模式 (/plan)",
+                build_plan_picker_items(self.plan_mode_active),
+            ),
+            "/focus" => make_option_picker_state(
+                "Focus Swarm Lane (/focus)",
+                "聚焦 HUD 泳道 (/focus)",
+                build_focus_picker_items(&self.hud),
+            ),
+            "/kill" => make_option_picker_state(
+                "Kill Subagent Branch (/kill)",
+                "中止子代理分支 (/kill)",
+                build_kill_picker_items(&self.hud),
+            ),
+            "/login" => make_option_picker_state(
+                "Login / Import Credential (/login)",
+                "登录与导入本机凭据 (/login)",
+                build_login_picker_items(&self.qioqio_home, &env),
+            ),
+            "/logout" => make_option_picker_state(
+                "Remove Stored Credential (/logout)",
+                "移除已保存凭据 (/logout)",
+                build_logout_picker_items(&self.qioqio_home),
+            ),
+            _ => return,
+        };
+        self.palette = Some(state);
     }
 
     pub fn open_model_picker_with_models(&mut self, models: &[&str]) {

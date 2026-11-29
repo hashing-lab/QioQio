@@ -58,6 +58,7 @@ pub struct InterceptionBanner {
     pub target: String,
     pub host: String,
     pub reason: String,
+    pub selected_idx: usize,
 }
 
 impl InterceptionBanner {
@@ -68,6 +69,7 @@ impl InterceptionBanner {
             target: target.trim().to_owned(),
             host,
             reason: reason.trim().to_owned(),
+            selected_idx: 0,
         }
     }
 
@@ -77,6 +79,7 @@ impl InterceptionBanner {
             target: tool.trim().to_owned(),
             host: tool.trim().to_owned(),
             reason: reason.trim().to_owned(),
+            selected_idx: 0,
         }
     }
 }
@@ -308,13 +311,47 @@ pub fn render_interception_banner(
             Style::default().fg(accent).add_modifier(Modifier::BOLD),
         ),
     ]);
-    let line2 = Line::from(vec![
-        Span::raw("   "),
-        Span::styled(
-            opts,
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-        ),
-    ]);
+    let sel = banner.selected_idx % 3;
+    let labels = match (banner.kind, locale) {
+        (InterceptionKind::ScopedNetProxy, Locale::EnUs) => {
+            ["[1] Allow once", "[2] Allow session/config", "[3] Keep blocked"]
+        }
+        (InterceptionKind::ScopedNetProxy, Locale::ZhCn) => {
+            ["[1] 单次放行", "[2] 会话/配置加白", "[3] 保持拦截"]
+        }
+        (InterceptionKind::M10Policy, Locale::EnUs) => {
+            ["[1] Open /settings", "[2] Keep blocked", "[3] Dismiss"]
+        }
+        (InterceptionKind::M10Policy, Locale::ZhCn) => {
+            ["[1] 打开 /settings", "[2] 保持阻断", "[3] 关闭提示"]
+        }
+    };
+    let mut opt_spans = vec![Span::raw("   ")];
+    for (idx, lbl) in labels.iter().enumerate() {
+        if idx > 0 {
+            opt_spans.push(Span::raw("  "));
+        }
+        let st = if idx == sel {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        let txt = if idx == sel {
+            format!("▸ {lbl}")
+        } else {
+            (*lbl).to_owned()
+        };
+        opt_spans.push(Span::styled(txt, st));
+    }
+    opt_spans.push(Span::styled(
+        "  (◀/▶ + Enter)",
+        Style::default().fg(Color::DarkGray),
+    ));
+    let _ = opts;
+    let line2 = Line::from(opt_spans);
     let block = Block::default()
         .border_type(BorderType::Plain)
         .style(Style::default().bg(Color::Black));
@@ -345,6 +382,36 @@ pub fn handle_interception_key_event(
     if key.code == KeyCode::Esc {
         state.pending_interception = None;
         return Some(TuiAction::Redraw);
+    }
+
+    if state.input.is_empty() {
+        if matches!(key.code, KeyCode::Left | KeyCode::Up) {
+            if let Some(b) = state.pending_interception.as_mut() {
+                b.selected_idx = (b.selected_idx + 2) % 3;
+            }
+            return Some(TuiAction::Redraw);
+        }
+        if matches!(key.code, KeyCode::Right | KeyCode::Down) {
+            if let Some(b) = state.pending_interception.as_mut() {
+                b.selected_idx = (b.selected_idx + 1) % 3;
+            }
+            return Some(TuiAction::Redraw);
+        }
+        if key.code == KeyCode::Enter
+            && let Some(banner) = state.pending_interception.take()
+        {
+            let choice = match banner.selected_idx % 3 {
+                0 => InterceptionChoice::AllowOnce,
+                1 => InterceptionChoice::AllowSession,
+                _ => InterceptionChoice::KeepBlocked,
+            };
+            if banner.kind == InterceptionKind::M10Policy && choice == InterceptionChoice::AllowOnce
+            {
+                state.open_settings_console();
+                return Some(TuiAction::Redraw);
+            }
+            return Some(TuiAction::ResolveInterception { banner, choice });
+        }
     }
 
     if state.input.is_empty()

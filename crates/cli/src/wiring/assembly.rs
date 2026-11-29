@@ -7,6 +7,7 @@ use qioqio_core::{
     BlackboardStore, ExecutorRegistry, HarnessPlugin, LlmProvider, PluginManager,
     SandboxProvider, SessionState, Tool, ToolRegistry, WorktreeMergeQueue,
 };
+use qioqio_llm::RateLimitTracker;
 use qioqio_plugins::m01_exact_search::{ExactSearchConfig, ExactSearchPlugin};
 use qioqio_plugins::m02_progressive_skills::{ProgressiveSkillsConfig, ProgressiveSkillsPlugin};
 use qioqio_plugins::m03_deferred_tools::{DeferredToolsConfig, DeferredToolsPlugin};
@@ -19,7 +20,8 @@ use qioqio_plugins::m07_deterministic_verifier::{
 use qioqio_plugins::m08_clean_critic::{CleanCriticPlugin, CriticPanelMember};
 use qioqio_plugins::m09_model_router::ModelRouterPlugin;
 use qioqio_plugins::m10_safety_guard::{
-    HitlApprover, SafetyGuardConfig, SafetyGuardPlugin, default_sensitive_file_globs,
+    HitlApprover, SafetyGuardConfig, SafetyGuardOptions, SafetyGuardPlugin,
+    default_sensitive_file_globs,
 };
 use qioqio_plugins::m11_multi_agent_orchestrator::{
     MultiAgentOrchestratorConfig, MultiAgentOrchestratorPlugin,
@@ -27,10 +29,12 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 use qioqio_plugins::m12_temporary_scaffolds::{
     TemporaryScaffoldsConfig, TemporaryScaffoldsPlugin,
 };
+use qioqio_plugins::m13_output_compressor::OutputCompressorPlugin;
 use qioqio_profiles::ProfileConfig;
 use qioqio_tools::{
     ApplyPatchTool, AstGrepWrapperTool, BashPtyTool, CodeModeConfig, DeferredToolMask,
-    HashlineEditTool, ReadTool, ToolSearchTool, WriteTool,
+    HashlineEditTool, MuxConfig, MuxSessionManager, MuxSessionTool, ReadTool, ToolSearchTool,
+    WriteTool,
 };
 
 use crate::mock_script::ScriptedMockLlm;
@@ -43,8 +47,9 @@ use super::DEFAULT_STATIC_PREFIX;
 use super::blackboard::parse_bb_layer;
 use super::plugin_configs::{
     build_m06_sandbox_config, build_m07_stop_checklist, build_m08_config, build_m09_config,
-    regex_escape_pattern,
+    build_m11_runtime_options, build_m13_plugin, regex_escape_pattern,
 };
+use super::profile::resolve_builtin_skills_dir;
 
 fn wrap_tool_deferred(registry: &mut ToolRegistry, name: &str) -> Result<()> {
     let Some(existing) = registry.get_registered(name).cloned() else {
@@ -68,6 +73,9 @@ pub(crate) struct AssembledPlugins {
     pub safety_guard: Option<Arc<SafetyGuardPlugin>>,
     pub runtime_policy: Option<Arc<RuntimePolicyPlugin>>,
     pub progressive_skills: Option<Arc<ProgressiveSkillsPlugin>>,
+    pub output_compressor: Option<Arc<OutputCompressorPlugin>>,
+    pub orchestrator: Option<Arc<MultiAgentOrchestratorPlugin>>,
+    pub blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -143,12 +151,14 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     ));
     let mut reg = ToolRegistry::new();
 
-    // Register 5 core FS/PTY tools
+    // Register 5 core FS/PTY tools + mux_session persistent terminal tool
     reg.register_builtin(Arc::new(ReadTool::new()))?;
     reg.register_builtin(Arc::new(WriteTool::new()))?;
     reg.register_builtin(Arc::new(HashlineEditTool::new()))?;
     reg.register_builtin(Arc::new(ApplyPatchTool::new()))?;
     reg.register_builtin(Arc::new(BashPtyTool::new()))?;
+    let mux_manager = Arc::new(MuxSessionManager::new(MuxConfig::default(), workspace_root)?);
+    reg.register_builtin(Arc::new(MuxSessionTool::new(mux_manager)))?;
 
     let shared_reg = Arc::new(RwLock::new(ToolRegistry::new()));
     let active_contexts: ActivePluginContexts = Arc::new(RwLock::new(BTreeMap::new()));
@@ -167,6 +177,13 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     let mut deferred_plugin_opt: Option<Arc<DeferredToolsPlugin>> = None;
     let mut safety_guard_opt: Option<Arc<SafetyGuardPlugin>> = None;
     let mut progressive_skills_opt: Option<Arc<ProgressiveSkillsPlugin>> = None;
+    let mut blackboard_plugin_opt: Option<Arc<StateBlackboardPlugin>> = None;
+    let mut orchestrator_opt: Option<Arc<MultiAgentOrchestratorPlugin>> = None;
+    let mut output_compressor_opt: Option<Arc<OutputCompressorPlugin>> = None;
+    let rate_limit_tracker = Arc::new(RateLimitTracker::new());
+    let effective_untrusted = crate::interactive::mode_switch::is_untrusted_env()
+        || profile.sandbox.read_only_rootfs
+        || matches!(profile.scenario.id.as_str(), "code-audit" | "pentest-ctf");
 
     for plugin_id in &enabled_ids {
         match plugin_id.as_str() {
@@ -186,13 +203,23 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
             }
             "m02_progressive_skills" => {
                 let m02 = &profile.plugins.config.m02_progressive_skills;
-                let plugin = Arc::new(ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
-                    skill_roots: m02.skills_dirs.iter().map(PathBuf::from).collect(),
-                    agents_md_paths: m02.agents_md_paths.iter().map(PathBuf::from).collect(),
-                    max_agents_md_lines: 100,
-                    max_agents_md_bytes: m02.max_inline_skill_bytes,
-                    max_index_skills: 64,
-                }));
+                let mut skill_roots: Vec<PathBuf> =
+                    m02.skills_dirs.iter().map(PathBuf::from).collect();
+                if let Some(builtin_skills) = resolve_builtin_skills_dir()
+                    && !skill_roots.contains(&builtin_skills)
+                {
+                    skill_roots.push(builtin_skills);
+                }
+                let plugin = Arc::new(
+                    ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
+                        skill_roots,
+                        agents_md_paths: m02.agents_md_paths.iter().map(PathBuf::from).collect(),
+                        max_agents_md_lines: 100,
+                        max_agents_md_bytes: m02.max_inline_skill_bytes,
+                        max_index_skills: 64,
+                    })
+                    .with_untrusted_repo(effective_untrusted),
+                );
                 progressive_skills_opt = Some(Arc::clone(&plugin));
                 pm.mount(plugin, &mut reg)?;
             }
@@ -226,6 +253,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     },
                     Arc::clone(&blackboard),
                 ));
+                blackboard_plugin_opt = Some(Arc::clone(&plugin));
                 pm.mount(plugin, &mut reg)?;
             }
             "m05_context_hygiene" => {
@@ -439,12 +467,14 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     pin_safety_constraints: true,
                 };
                 let approver = Arc::clone(&hitl);
-                let sg = Arc::new(SafetyGuardPlugin::try_new(cfg, Some(approver))?);
+                let sg = Arc::new(
+                    SafetyGuardPlugin::try_new(cfg, Some(approver))?
+                        .with_options(SafetyGuardOptions::default()),
+                );
                 safety_guard_opt = Some(Arc::clone(&sg));
                 pm.mount(sg, &mut reg)?;
             }
             "m11_multi_agent_orchestrator" => {
-                let m11 = &profile.plugins.config.m11_multi_agent_orchestrator;
                 let cfg = MultiAgentOrchestratorConfig {
                     default_model: profile.model.default_model.clone(),
                     default_static_prefix: profile
@@ -457,15 +487,25 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     projection_top_k: 12,
                     default_lease_secs: profile.plugins.config.m04_state_blackboard.default_lease_secs,
                 };
-                let _ = m11;
-                pm.mount(
-                    Arc::new(MultiAgentOrchestratorPlugin::new(
+                let rt_opts = build_m11_runtime_options(
+                    profile,
+                    Arc::clone(&session),
+                    sandbox_provider.clone(),
+                    blackboard_plugin_opt.clone(),
+                    Arc::clone(&rate_limit_tracker),
+                    Arc::clone(&shared_reg),
+                    mock_script,
+                );
+                let plugin = Arc::new(
+                    MultiAgentOrchestratorPlugin::new(
                         cfg,
                         Arc::clone(&executor_registry),
                         Some(Arc::clone(&blackboard)),
-                    )),
-                    &mut reg,
-                )?;
+                    )
+                    .with_runtime_options(rt_opts),
+                );
+                orchestrator_opt = Some(Arc::clone(&plugin));
+                pm.mount(plugin, &mut reg)?;
             }
             "m12_temporary_scaffolds" => {
                 let m12 = &profile.plugins.config.m12_temporary_scaffolds;
@@ -481,6 +521,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     mock_script.is_some(),
                 ));
                 pm.mount(wrapper, &mut reg)?;
+            }
+            "m13_output_compressor" => {
+                let plugin = build_m13_plugin(profile);
+                output_compressor_opt = Some(Arc::clone(&plugin));
+                pm.mount(plugin, &mut reg)?;
             }
             _ => {}
         }
@@ -570,5 +615,8 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         safety_guard: safety_guard_opt,
         runtime_policy: Some(runtime_policy),
         progressive_skills: progressive_skills_opt,
+        output_compressor: output_compressor_opt,
+        orchestrator: orchestrator_opt,
+        blackboard_plugin: blackboard_plugin_opt,
     })
 }

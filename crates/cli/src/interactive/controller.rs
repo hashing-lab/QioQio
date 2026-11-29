@@ -14,6 +14,8 @@ use qioqio_core::{
 use qioqio_llm::PrefixStabilityGuard;
 use qioqio_plugins::m02_progressive_skills::ProgressiveSkillsPlugin;
 use qioqio_plugins::m10_safety_guard::{HitlApprover, SafetyGuardPlugin};
+use qioqio_plugins::m11_multi_agent_orchestrator::MultiAgentOrchestratorPlugin;
+use qioqio_plugins::m13_output_compressor::OutputCompressorPlugin;
 use qioqio_profiles::{BlackboardBackend, ProfileConfig, QioqioHome, UserAuxConfig};
 use qioqio_sandbox::{BlockedNetEvent, ScopedNetProxy};
 use qioqio_tools::ToolScheduler;
@@ -23,7 +25,8 @@ use crate::auth::scanner::ScannerEnv;
 use crate::auth::store::collect_active_secret_literals;
 use crate::commands::ChatArgs;
 use crate::i18n::Locale;
-use crate::interactive::backend_hook::{ControllerBackendHook, OfflineDefaultBackendHook};
+use crate::interactive::backend_hook::{ControllerBackendHook, LiveBackendBinding};
+use crate::interactive::live_backend_hook::LiveEngineBackendHook;
 use crate::interactive::distill::PendingDistillSkill;
 use crate::interactive::history::{
     InteractiveHistoryPlugin, PersistentSandboxPlugin, ProxyObserverTx, event_to_transcript_entry,
@@ -102,7 +105,7 @@ impl Default for ControllerSpawnOptions {
     fn default() -> Self {
         Self {
             user_aux: None,
-            backend_hook: Arc::new(OfflineDefaultBackendHook),
+            backend_hook: Arc::new(LiveEngineBackendHook::new()),
             untrusted_repo: false,
             explicit_profile: false,
         }
@@ -354,6 +357,9 @@ impl InteractiveSessionController {
         let safety_guard = assembled.safety_guard;
         let runtime_policy = assembled.runtime_policy;
         let progressive_skills = assembled.progressive_skills;
+        let orchestrator = assembled.orchestrator;
+        let output_compressor = assembled.output_compressor;
+        let blackboard_plugin = assembled.blackboard_plugin;
         let plan_plugin = Arc::new(PlanModePlugin::new());
         let lease_manager = Arc::new(TaskScopedLeaseManager::new());
         {
@@ -471,6 +477,8 @@ impl InteractiveSessionController {
             runtime_policy,
             safety_guard,
             progressive_skills,
+            orchestrator,
+            output_compressor,
             proxy_source,
             proxy_reg_tx,
             active_proxy: None,
@@ -494,6 +502,12 @@ impl InteractiveSessionController {
             untrusted_forced,
             shared_untrusted: Arc::clone(&shared_untrusted),
         };
+        actor_state.backend_hook.bind_live_runtime(LiveBackendBinding {
+            orchestrator: actor_state.orchestrator.clone(),
+            blackboard_plugin,
+            base_ctx: actor_state.base_ctx.clone(),
+            detach_tx: None,
+        });
         actor_state.sync_shared_guards();
         actor_state.refresh_hud_from_blackboard().await;
         actor_state.emit_hud_updated();
@@ -639,6 +653,8 @@ pub(super) struct ActorState {
     pub(super) runtime_policy: Option<Arc<RuntimePolicyPlugin>>,
     pub(super) safety_guard: Option<Arc<SafetyGuardPlugin>>,
     pub(super) progressive_skills: Option<Arc<ProgressiveSkillsPlugin>>,
+    pub(super) orchestrator: Option<Arc<MultiAgentOrchestratorPlugin>>,
+    pub(super) output_compressor: Option<Arc<OutputCompressorPlugin>>,
     pub(super) proxy_source: SandboxProxySource,
     pub(super) proxy_reg_tx: ProxyObserverTx,
     pub(super) active_proxy: Option<Arc<ScopedNetProxy>>,
@@ -746,6 +762,8 @@ impl ActorState {
             mock_script: self.mock_script.clone(),
             plan_mode_active: self.plan_plugin.is_active(),
             untrusted_repo: self.untrusted_repo,
+            orchestrator: self.orchestrator.clone(),
+            active_roster: self.backend_hook.active_roster(),
         };
         let history_handle = self.history_plugin.history_handle();
         tokio::spawn(async move {

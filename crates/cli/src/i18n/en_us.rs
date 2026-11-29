@@ -286,6 +286,7 @@ impl MessageCatalog for EnUsCatalog {
             TextKey::RetestUsage => "usage: /retest [id]",
             TextKey::SteerEmptyMessageErrFmt => "Steering message for @{target} cannot be empty (usage: @{target} <instruction>).",
             TextKey::SteerUnknownTargetErrFmt => "Unknown agent '@{target}' (available: {available}). Use @path/to/file to attach a workspace file.",
+            TextKey::HudM13SavedFmt => "[M13 -{kb}KB]",
         })
     }
 }

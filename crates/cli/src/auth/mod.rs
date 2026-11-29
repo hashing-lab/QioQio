@@ -1,3 +1,4 @@
+pub mod model_discovery;
 pub mod scanner;
 mod scanner_agents;
 pub mod store;
@@ -31,6 +32,56 @@ pub fn canonical_provider_name(raw: &str) -> String {
         "google" => "gemini".to_owned(),
         _ => lower,
     }
+}
+
+/// Returns `true` when `name` corresponds to a built-in `genai` adapter kind.
+pub fn is_known_genai_adapter(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "anthropic"
+            | "openai"
+            | "openai_resp"
+            | "gemini"
+            | "deepseek"
+            | "openrouter"
+            | "open_router"
+            | "groq"
+            | "xai"
+            | "cohere"
+            | "mistral"
+            | "ollama"
+    )
+}
+
+/// Maps Pi Agent `models.json` `"api"` identifiers to `genai` adapter kinds.
+pub fn map_pi_api_to_adapter_kind(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("anthropic") {
+        Some("anthropic".to_owned())
+    } else if lower.contains("google") || lower.contains("gemini") {
+        Some("gemini".to_owned())
+    } else if lower.contains("responses") || lower == "openai_resp" {
+        Some("openai_resp".to_owned())
+    } else if lower.contains("ollama") {
+        Some("ollama".to_owned())
+    } else if lower.contains("openai") {
+        Some("openai".to_owned())
+    } else if is_known_genai_adapter(&lower) {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `stripped` already ends with a versioned API path segment like `/v1`, `/v1beta`, or `/v4`.
+pub(crate) fn has_versioned_api_path(stripped: &str) -> bool {
+    let seg = stripped.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let mut chars = seg.chars();
+    matches!(chars.next(), Some('v' | 'V'))
+        && chars.next().is_some_and(|c| c.is_ascii_digit())
 }
 
 /// Masks a secret string without panicking on multi-byte UTF-8 or short keys.
@@ -142,7 +193,9 @@ pub struct ScannedCredential {
     pub auth_kind: AuthKind,
     pub secret: Option<String>,
     pub base_url: Option<String>,
+    pub adapter_kind: Option<String>,
     pub model_hint: Option<String>,
+    pub models: Vec<String>,
     pub source_path: Option<PathBuf>,
     pub env_var: Option<String>,
     pub subscription_label: Option<String>,
@@ -177,7 +230,9 @@ impl fmt::Debug for ScannedCredential {
             .field("auth_kind", &self.auth_kind)
             .field("secret", &self.secret.as_deref().map(mask_secret))
             .field("base_url", &self.base_url)
+            .field("adapter_kind", &self.adapter_kind)
             .field("model_hint", &self.model_hint)
+            .field("models_count", &self.models.len())
             .field("source_path", &self.source_path)
             .field("env_var", &self.env_var)
             .field("subscription_label", &self.subscription_label)

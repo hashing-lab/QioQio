@@ -406,7 +406,7 @@ fn render_onboarding_modal(frame: &mut Frame<'_>, area: Rect, onboarding: &Onboa
     let modal_w = ((u32::from(area.width) * 82) / 100)
         .max(48)
         .min(u32::from(area.width.saturating_sub(2).max(1)));
-    let modal_h = 18u16.min(area.height.saturating_sub(2).max(4));
+    let modal_h = 20u16.min(area.height.saturating_sub(2).max(4));
     let w = u16::try_from(modal_w).unwrap_or(area.width);
     let x = area.x.saturating_add(area.width.saturating_sub(w) / 2);
     let y = area.y.saturating_add(area.height.saturating_sub(modal_h) / 2);
@@ -418,8 +418,40 @@ fn render_onboarding_modal(frame: &mut Frame<'_>, area: Rect, onboarding: &Onboa
         Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
     ))];
     lines.push(Line::default());
-    for l in onboarding.current_prompt_lines() {
-        lines.push(Line::from(l));
+    let prompt_lines = onboarding.current_prompt_lines();
+    if let Some(title_line) = prompt_lines.first() {
+        lines.push(Line::from(Span::styled(
+            title_line.clone(),
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        )));
+    }
+    let opts = onboarding.filtered_options();
+    if onboarding.supports_list_selection() && !opts.is_empty() {
+        let visible_rows = usize::from(modal_h.saturating_sub(9).max(3));
+        let start = onboarding
+            .selected_idx
+            .saturating_add(1)
+            .saturating_sub(visible_rows);
+        for (idx, opt) in opts.iter().enumerate().skip(start).take(visible_rows) {
+            let is_sel = idx == onboarding.selected_idx;
+            let prefix = if is_sel { " ▸ " } else { "   " };
+            let style = if is_sel {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{prefix}{}", opt.label),
+                style,
+            )));
+        }
+    } else {
+        for l in prompt_lines.iter().skip(1) {
+            lines.push(Line::from(l.clone()));
+        }
     }
     if let Some(err) = &onboarding.error_message {
         lines.push(Line::from(Span::styled(
@@ -428,12 +460,17 @@ fn render_onboarding_modal(frame: &mut Frame<'_>, area: Rect, onboarding: &Onboa
         )));
     }
     lines.push(Line::default());
+    let filter_label = if onboarding.supports_list_selection() {
+        "Filter> "
+    } else {
+        "> "
+    };
     lines.push(Line::from(vec![
-        Span::styled("> ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(filter_label, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
         Span::raw(onboarding.input_buf.clone()),
     ]));
     lines.push(Line::from(Span::styled(
-        tr(onboarding.locale, TextKey::SetupEscSkip),
+        format!("↑/↓ Select · Enter Confirm · {}", tr(onboarding.locale, TextKey::SetupEscSkip)),
         Style::default().fg(Color::DarkGray),
     )));
 

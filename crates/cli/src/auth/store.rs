@@ -8,17 +8,18 @@ use qioqio_profiles::QioqioHome;
 use super::scanner::{
     ScannerEnv, parse_aider_conf_file, parse_claude_creds_file, parse_claude_settings_file,
     parse_codex_auth_file, parse_gemini_env_file, parse_gemini_yaml_file, parse_opencode_auth_file,
-    parse_pi_auth_file, scan_host_credentials,
+    parse_pi_auth_file, parse_pi_models_file, parse_pi_models_store_file, scan_host_credentials,
 };
 use super::{
     CredentialsFile, DEFAULT_OLLAMA_BASE_URL, ResolvedAuth, ScannedCredential, StoredProviderEntry,
-    canonical_provider_name,
+    canonical_provider_name, is_known_genai_adapter,
 };
 
 #[derive(Clone)]
 pub struct ResolvedSecret {
     pub api_key: String,
     pub base_url: Option<String>,
+    pub adapter_kind: Option<String>,
 }
 
 /// Ensures `$QIOQIO_HOME` exists (mode `0700` on Unix) and loads `credentials.toml` if present.
@@ -128,7 +129,32 @@ pub fn resolve_external_ref(
         let mut parsed: Vec<ScannedCredential> = Vec::new();
         let mut warnings = Vec::new();
         match agent.as_str() {
-            "pi" => parse_pi_auth_file(&target_path, &mut parsed, &mut warnings),
+            "pi" => {
+                let fname = target_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if fname.contains("models-store") {
+                    parse_pi_models_store_file(&target_path, &mut parsed, &mut warnings);
+                } else if fname.contains("models") {
+                    parse_pi_models_file(&target_path, env, &mut parsed, &mut warnings);
+                } else {
+                    parse_pi_auth_file(&target_path, &mut parsed, &mut warnings);
+                }
+                if let Some(dir) = target_path.parent() {
+                    let models_sib = dir.join("models.json");
+                    if models_sib.is_file() && models_sib != target_path {
+                        parse_pi_models_file(&models_sib, env, &mut parsed, &mut warnings);
+                    }
+                    let store_sib = dir.join("models-store.json");
+                    if store_sib.is_file() && store_sib != target_path {
+                        parse_pi_models_store_file(&store_sib, &mut parsed, &mut warnings);
+                    }
+                    for fname in ["auth.json", "auth-profiles.json"] {
+                        let sib = dir.join(fname);
+                        if sib.is_file() && sib != target_path {
+                            parse_pi_auth_file(&sib, &mut parsed, &mut warnings);
+                        }
+                    }
+                }
+            }
             "opencode" => parse_opencode_auth_file(&target_path, &mut parsed, &mut warnings),
             "codex" => parse_codex_auth_file(&target_path, &mut parsed, &mut warnings),
             "claude" => {
@@ -160,12 +186,21 @@ pub fn resolve_external_ref(
             .iter()
             .find(|c| c.provider == canon_prov && c.secret.is_some())
             .or_else(|| parsed.iter().find(|c| c.secret.is_some()));
+        let base_hint = parsed
+            .iter()
+            .find(|h| h.provider == canon_prov && h.base_url.is_some())
+            .and_then(|h| h.base_url.clone());
+        let adapter_hint = parsed
+            .iter()
+            .find(|h| h.provider == canon_prov && h.adapter_kind.is_some())
+            .and_then(|h| h.adapter_kind.clone());
         if let Some(cred) = matched
             && let Some(sec) = &cred.secret
         {
             return Ok(ResolvedSecret {
                 api_key: sec.clone(),
-                base_url: cred.base_url.clone(),
+                base_url: cred.base_url.clone().or(base_hint),
+                adapter_kind: cred.adapter_kind.clone().or(adapter_hint),
             });
         }
         bail!(
@@ -185,6 +220,7 @@ pub fn resolve_external_ref(
         return Ok(ResolvedSecret {
             api_key: sec,
             base_url: cred.base_url,
+            adapter_kind: cred.adapter_kind,
         });
     }
     bail!(
@@ -211,7 +247,7 @@ pub fn resolve_provider_auth(
                 provider: canon,
                 api_key: Some(resolved.api_key),
                 base_url: entry.base_url.clone().or(resolved.base_url),
-                adapter_kind: entry.adapter_kind.clone(),
+                adapter_kind: entry.adapter_kind.clone().or(resolved.adapter_kind),
                 source_label: format!("external_ref ({ext_ref})"),
             }));
         }
@@ -221,11 +257,31 @@ pub fn resolve_provider_auth(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            let mut base_url = entry.base_url.clone();
+            let mut adapter_kind = entry.adapter_kind.clone();
+            if !is_known_genai_adapter(&canon) && (base_url.is_none() || adapter_kind.is_none()) {
+                let scan = scan_host_credentials(env);
+                if let Some(matched) = scan.credentials.into_iter().find(|c| c.provider == canon) {
+                    if base_url.is_none() {
+                        base_url = matched.base_url;
+                    }
+                    if adapter_kind.is_none() {
+                        adapter_kind = matched.adapter_kind;
+                    }
+                }
+                if base_url.is_none() {
+                    base_url = super::model_discovery::default_base_url_for_provider(&canon)
+                        .map(str::to_owned);
+                }
+                if adapter_kind.is_none() && base_url.is_some() {
+                    adapter_kind = Some("openai".to_owned());
+                }
+            }
             return Ok(Some(ResolvedAuth {
                 provider: canon,
                 api_key: Some(key.to_owned()),
-                base_url: entry.base_url.clone(),
-                adapter_kind: entry.adapter_kind.clone(),
+                base_url,
+                adapter_kind,
                 source_label: entry
                     .source
                     .clone()
@@ -276,7 +332,7 @@ pub fn resolve_provider_auth(
             provider: canon,
             api_key: scanned.secret,
             base_url: scanned.base_url,
-            adapter_kind: None,
+            adapter_kind: scanned.adapter_kind,
             source_label: label,
         }));
     }
