@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use qioqio_core::{
     AgentId, EventEnvelope, EventId, EventLog, EventPayload, ExecutorKind, InMemoryEventLog,
-    SessionId, SessionStatus,
+    JsonlTreeEventLog, SessionId, SessionStatus,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -85,6 +86,23 @@ pub trait DaemonSessionBackend: Send + Sync {
 
     /// Gracefully shuts down the underlying session backend.
     async fn shutdown(&self) -> DaemonResult<()>;
+
+    /// Optional persisted `events.jsonl` path for cold catch-up when memory ring buffer overflows.
+    fn event_log_path(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Streams historical events `(after_seq, up_to_seq]` from disk when memory cache has evicted old seqs.
+    async fn replay_persisted_events(
+        &self,
+        after_seq: u64,
+        up_to_seq: Option<u64>,
+    ) -> DaemonResult<Vec<(u64, EventEnvelope)>> {
+        let Some(path) = self.event_log_path() else {
+            return Ok(Vec::new());
+        };
+        crate::cold_replay::read_events_jsonl_range(&path, after_seq, up_to_seq).await
+    }
 }
 
 /// Recorded follow-up submission in [`MockSessionBackend`].
@@ -122,7 +140,8 @@ struct MockState {
 /// standalone daemon smoke runs.
 pub struct MockSessionBackend {
     session_id: SessionId,
-    event_log: Arc<InMemoryEventLog>,
+    event_log: Arc<dyn EventLog>,
+    log_path: Option<PathBuf>,
     notify_tx: mpsc::UnboundedSender<BackendNotification>,
     state: Mutex<MockState>,
 }
@@ -132,10 +151,29 @@ impl MockSessionBackend {
     pub fn new(
         session_id: SessionId,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<BackendNotification>) {
+        Self::from_log(session_id, Arc::new(InMemoryEventLog::new()), None)
+    }
+
+    /// Creates a mock backend backed by a real disk `JsonlTreeEventLog` at `log_path`.
+    pub fn with_jsonl_log(
+        session_id: SessionId,
+        log_path: PathBuf,
+    ) -> DaemonResult<(Arc<Self>, mpsc::UnboundedReceiver<BackendNotification>)> {
+        let log = JsonlTreeEventLog::open(&log_path)
+            .map_err(|e| DaemonError::Backend(e.to_string()))?;
+        Ok(Self::from_log(session_id, Arc::new(log), Some(log_path)))
+    }
+
+    fn from_log(
+        session_id: SessionId,
+        event_log: Arc<dyn EventLog>,
+        log_path: Option<PathBuf>,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<BackendNotification>) {
         let (notify_tx, notify_rx) = mpsc::unbounded_channel();
         let backend = Arc::new(Self {
             session_id,
-            event_log: Arc::new(InMemoryEventLog::new()),
+            event_log,
+            log_path,
             notify_tx,
             state: Mutex::new(MockState {
                 status: SessionStatus::Active,
@@ -337,5 +375,9 @@ impl DaemonSessionBackend for MockSessionBackend {
         guard.shutdown_called = true;
         guard.status = SessionStatus::Cancelled;
         Ok(())
+    }
+
+    fn event_log_path(&self) -> Option<PathBuf> {
+        self.log_path.clone()
     }
 }

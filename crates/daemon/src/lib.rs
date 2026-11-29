@@ -3,10 +3,13 @@
 
 pub mod backend;
 pub mod client;
+pub mod cold_replay;
 pub mod error;
+pub mod framing;
 pub mod ipc;
 pub mod protocol;
 pub mod server;
+pub mod server_loop;
 pub mod ssh_tunnel;
 pub mod webhook;
 pub mod ws_transport;
@@ -22,18 +25,17 @@ pub use backend::{
     RecordedFollowUp, RecordedRewind, RecordedSteer,
 };
 pub use client::{AttachedSession, DaemonClient, DetachReceipt, WelcomeInfo};
+pub use cold_replay::{count_events_jsonl, count_events_jsonl_sync, read_events_jsonl_range};
 pub use error::{DaemonError, DaemonResult};
+pub use framing::{FrameReader, FrameWriter, NdjsonFrameReader, NdjsonFrameWriter};
 pub use ipc::{IpcEndpoint, IpcListener, connect_ipc, format_windows_pipe_name, resolve_unix_socket_path};
 pub use protocol::{
     AttachmentRef, ClientFrame, DefaultSecretRedactor, MAX_FRAME_BYTES, OutboundRedactor,
     PROTOCOL_VERSION, ServerFrame, SessionStatusSnapshot, constant_time_eq, decode_client_frame,
     decode_server_frame, encode_client_frame, encode_server_frame, encode_server_frame_inline,
-    read_ndjson_line,
+    is_valid_explicit_secret, read_ndjson_line,
 };
-pub use server::{
-    DaemonHostConfig, DaemonSessionHost, FrameReader, FrameWriter, LivePush, NdjsonFrameReader,
-    NdjsonFrameWriter, serve_connection, serve_frame_session,
-};
+pub use server::{DaemonHostConfig, DaemonSessionHost, LivePush, serve_connection, serve_frame_session};
 pub use ssh_tunnel::{
     SshTarget, SshTunnelConfig, SshTunnelProcess, build_ssh_args, posix_shell_quote,
     serve_process_stdio, serve_stdio,

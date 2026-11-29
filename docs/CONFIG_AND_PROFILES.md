@@ -220,7 +220,7 @@
 | | `terse_worker_mode` | `bool` | `false` | 精简 Worker 中间叙述（`/settings` `m13.terse_worker_mode`） |
 | | `slot_clock_enabled` | `bool` | `true` | 模型上下文注入 `[Clock]` 预算余量条（`/settings` `m13.slot_clock_enabled`） |
 | | `min_compress_bytes` | `usize` | `128` | 触发脱水压缩的最小工具输出字节数 |
-| | `min_spill_bytes` | `usize` | `256` | L1 溢写触发阈值 |
+| | `min_spill_bytes` | `usize` | `4096` | L1 溢写触发阈值（`4KB`，避免小命令频繁写碎片文件；单 spills 目录上限 `256MB`，总 `.qioqio/` 历史存储上限 `5GB` 超限淘汰最旧 `20%` 并保护当前活跃会话） |
 | | `spill_dir` | `String` | `".qioqio/spills"` | 溢写文件相对路径 |
 
 > 交互 `/settings` 与 `Ctrl+K` `PaletteWidget` 已集成 `m13_output_compressor`、`m13.enable_dehydrator`、`m13.terse_worker_mode` 与 `m13.slot_clock_enabled`，同时 HUD/底栏实时展示 M13 压缩省流字节（`[M13 -X.XKB]`）。
@@ -252,7 +252,7 @@
 > - `deepseek-gemini.toml`：`provider = "deepseek"`，`default_model = "deepseek-reasoner"`，预设 `gemini_cli` / `opencode` ACP 模板。
 > - `software-dev.toml`：`sandbox.kind = "git_worktree"`，`m07` `stop_verify_commands = ["cargo check --workspace", "cargo test --workspace"]`（未启用 `m08_clean_critic`）。
 > - `code-audit.toml`：`topology = "blackboard_swarm"`，`default_role = "reviewer"`，`sandbox.read_only_rootfs = true`，`sandbox.writable_paths = []`，`m04.backend = "sqlite_wal"`，启用 `m08_clean_critic`（`min_pass_score = 0.75`）。
-> - `pentest-ctf.toml`：`topology = "blackboard_swarm"`，`default_role = "planner"`，`sandbox.kind = "docker"`（`docker_image = "qioqio-pentest-sandbox:latest"`，`read_only_rootfs = true`），`safety.network_mode = "offline"`，`allowed_cidrs = ["127.0.0.1/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]`，`allowed_domains = ["localhost", "*.ctf.local"]`。
+> - `pentest-ctf.toml`：`topology = "blackboard_swarm"`，`default_role = "planner"`，`sandbox.kind = "docker"`（`docker_image = "qioqio-pentest-sandbox:latest"`，`network_allowed = true`，`read_only_rootfs = true`），`safety.network_mode = "scoped_whitelist"`，`allowed_cidrs = ["127.0.0.1/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]`，`allowed_domains = ["localhost", "*.ctf.local"]`。
 > - `general-collab-proposal.toml`：`topology = "group_debate"`，`default_role = "planner"`，`verification_required = false`，启用 `m08_clean_critic` 并配置四维 `rubric_weights`。
 
 ---

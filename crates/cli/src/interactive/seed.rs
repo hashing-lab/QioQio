@@ -164,7 +164,7 @@ where
     let registered_secret_count = parsed
         .raw_secrets
         .iter()
-        .filter(|s| s.trim().len() >= 8)
+        .filter(|s| crate::policy::is_valid_explicit_secret(s))
         .count();
     let masked_secret_count = parsed.total_secret_count;
     let summary = format_seed_summary(

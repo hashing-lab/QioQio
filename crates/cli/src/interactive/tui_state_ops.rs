@@ -132,6 +132,7 @@ impl ChatAppState {
                 profile,
                 user_aux,
                 scope,
+                explicit_untrusted,
             } => {
                 self.profile_snapshot = *profile;
                 if !self.recent_models_overridden || !user_aux.recent_models.is_empty() {
@@ -143,9 +144,10 @@ impl ChatAppState {
                 }
                 self.synced_scope = scope;
                 self.active_scope = scope;
-                if is_untrusted_profile(&self.profile_snapshot) || is_untrusted_user_aux(&self.user_aux) {
-                    self.untrusted_repo = true;
-                }
+                self.explicit_untrusted =
+                    explicit_untrusted || is_untrusted_user_aux(&self.user_aux);
+                self.profile_implied_untrusted = is_untrusted_profile(&self.profile_snapshot);
+                self.recompute_untrusted_repo();
                 if let Some(enabled) = self.user_aux.hud_enabled {
                     self.hud.enabled = enabled;
                 }

@@ -278,7 +278,7 @@ enable_fingerprint_dedup = true
 terse_worker_mode = false
 slot_clock_enabled = true
 min_compress_bytes = 128
-min_spill_bytes = 256
+min_spill_bytes = 4096
 spill_dir = ".qioqio/spills"
 "#;
 

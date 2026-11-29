@@ -7,6 +7,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use qioqio_core::{
@@ -129,12 +130,15 @@ pub struct ProgressiveSkillsPlugin {
     meta: PluginMetadata,
     config: ProgressiveSkillsConfig,
     policy_options: M02PolicyOptions,
+    untrusted_flag: AtomicBool,
     catalog: Arc<RwLock<SkillCatalog>>,
     runtime: Arc<RwLock<M02RuntimeState>>,
 }
 
 impl ProgressiveSkillsPlugin {
     pub fn new(config: ProgressiveSkillsConfig) -> Self {
+        let policy_options = M02PolicyOptions::default();
+        let untrusted = policy_options.untrusted_repo;
         Self {
             meta: PluginMetadata {
                 id: PLUGIN_ID.to_owned(),
@@ -144,20 +148,32 @@ impl ProgressiveSkillsPlugin {
                 description: "3-stage SKILL.md YAML frontmatter index, on-demand body/appendix loader, multi-ecosystem rules & untrusted isolation.".to_owned(),
             },
             config,
-            policy_options: M02PolicyOptions::default(),
+            policy_options,
+            untrusted_flag: AtomicBool::new(untrusted),
             catalog: Arc::new(RwLock::new(SkillCatalog::default())),
             runtime: Arc::new(RwLock::new(M02RuntimeState::default())),
         }
     }
 
     pub fn with_policy_options(mut self, options: M02PolicyOptions) -> Self {
+        self.untrusted_flag
+            .store(options.untrusted_repo, Ordering::Relaxed);
         self.policy_options = options;
         self
     }
 
     pub fn with_untrusted_repo(mut self, untrusted: bool) -> Self {
         self.policy_options.untrusted_repo = untrusted;
+        self.untrusted_flag.store(untrusted, Ordering::Relaxed);
         self
+    }
+
+    pub fn set_untrusted_repo(&self, untrusted: bool) {
+        self.untrusted_flag.store(untrusted, Ordering::Relaxed);
+    }
+
+    pub fn is_untrusted_repo(&self) -> bool {
+        self.untrusted_flag.load(Ordering::Relaxed)
     }
 
     pub fn with_ecosystem_rule_budget(mut self, max_bytes: usize) -> Self {
@@ -179,7 +195,7 @@ impl ProgressiveSkillsPlugin {
     }
 
     pub async fn refresh_index(&self, workspace_root: &Path, work_dir: &Path) {
-        let untrusted = self.policy_options.untrusted_repo;
+        let untrusted = self.is_untrusted_repo();
         self.refresh_index_with_trust(workspace_root, work_dir, untrusted)
             .await;
     }
@@ -227,7 +243,7 @@ impl ProgressiveSkillsPlugin {
 
     pub async fn load_mcp_config(&self, workspace_root: &Path) -> PluginResult<Option<Value>> {
         let rt = self.runtime.read().await;
-        let untrusted = self.policy_options.untrusted_repo || rt.effective_untrusted;
+        let untrusted = self.is_untrusted_repo() || rt.effective_untrusted;
         if !self.policy_options.enforce_trusted_mcp_gate && !untrusted {
             let mcp_path = workspace_root.join(".mcp.json");
             if !mcp_path.is_file() {
@@ -240,7 +256,7 @@ impl ProgressiveSkillsPlugin {
     }
 
     fn resolve_effective_untrusted(&self, ctx: &PluginContext, start: &AgentStartContext) -> bool {
-        if self.policy_options.untrusted_repo {
+        if self.is_untrusted_repo() {
             return true;
         }
         if metadata_bool(&ctx.metadata, "untrusted_repo") == Some(true)

@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentId, AgentTask, BudgetLimits, CoreResult, DefaultSessionState, ExecutionContext,
+    AgentId, AgentStartContext, AgentTask, BudgetLimits, CoreResult, DefaultSessionState,
+    ExecutionContext,
     ExecutorKind, FinishReason, HarnessEngine, HarnessPlugin, InMemoryBlackboardStore,
     InMemoryEventLog, LlmProvider, LlmRequest, LlmResponse, ModelHookContext, PluginContext,
     PluginManager, Role, SessionId, SessionState, TokenUsage, Tool, ToolCallId, ToolCallNext,
@@ -14,6 +15,9 @@ use qioqio_llm::PrefixStabilityGuard;
 use qioqio_plugins::m13_output_compressor::{
     HostRtkBridge, OutputCompressorConfig, OutputCompressorPlugin, RtkBridge, RtkRewriteRequest,
     SlotClockConfig,
+};
+use qioqio_plugins::{
+    DEFAULT_SESSION_SPILLS_QUOTA_BYTES, DEFAULT_TOTAL_QUOTA_BYTES, StorageQuotaConfig,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -435,4 +439,47 @@ async fn m13_slot_clock_salvage_mode_and_terse_worker_preserve_prefix_stability(
         .await
         .unwrap();
     assert_eq!(msgs.len(), 1);
+}
+
+#[tokio::test]
+async fn m13_default_min_spill_bytes_is_4096_and_enforces_storage_quota_on_before_agent() {
+    let def = OutputCompressorConfig::default();
+    assert_eq!(def.min_spill_bytes, 4096);
+    assert_eq!(def.storage_quota.total_quota_bytes, DEFAULT_TOTAL_QUOTA_BYTES);
+    assert_eq!(
+        def.storage_quota.session_spills_quota_bytes,
+        DEFAULT_SESSION_SPILLS_QUOTA_BYTES
+    );
+
+    let dir = TempDir::new().unwrap();
+    let qroot = dir.path().join(".qioqio");
+    std::fs::create_dir_all(qroot.join("sessions/sess-m13")).unwrap();
+    std::fs::write(qroot.join("sessions/sess-m13/events.jsonl"), vec![b'a'; 100]).unwrap();
+    for i in 1..=5u64 {
+        let p = qroot.join(format!("spills/old-{i}.raw.log"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, vec![b'z'; 100]).unwrap();
+        let ts = std::time::UNIX_EPOCH + std::time::Duration::from_secs(i * 10);
+        std::fs::File::open(&p).unwrap().set_modified(ts).unwrap();
+    }
+
+    let quota = StorageQuotaConfig {
+        total_quota_bytes: 450,
+        session_spills_quota_bytes: 10_000,
+        eviction_numerator: 1,
+        eviction_denominator: 5,
+    };
+    let plugin = OutputCompressorPlugin::new(def.with_storage_quota(quota));
+    let (pctx, _) = make_ctx(dir.path());
+    let mut start = AgentStartContext {
+        static_system_prefix: String::new(),
+        work_dir: dir.path().to_path_buf(),
+        sandbox_handle: None,
+        env: BTreeMap::new(),
+        metadata: BTreeMap::new(),
+    };
+    plugin.before_agent(&pctx, &mut start).await.unwrap();
+    assert!(qroot.join("sessions/sess-m13/events.jsonl").is_file());
+    assert!(!qroot.join("spills/old-1.raw.log").exists());
+    assert!(qroot.join("spills/old-5.raw.log").is_file());
 }

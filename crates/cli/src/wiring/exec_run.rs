@@ -23,7 +23,7 @@ use crate::policy::{
 use crate::progress::ProgressReporter;
 use super::DEFAULT_STATIC_PREFIX;
 use super::acp_exec::{build_acp_executor, build_generic_cli_executor};
-use super::assembly::assemble_plugins_and_tools;
+use super::assembly::assemble_plugins_and_tools_with_handles;
 use super::blackboard::{open_blackboard_store, resolve_blackboard_path};
 use super::debate::run_coordinated_group_debate;
 use super::external_exec::execute_external_with_guards;
@@ -141,24 +141,25 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
     ));
 
     let default_role = profile.scenario.default_role.clone();
-    let workspace_secrets = if profile
+    let redact_enabled = profile
         .plugins
         .effective_enabled()
         .iter()
         .any(|id| id == "m10_safety_guard")
-        && profile.plugins.config.m10_safety_guard.redact_secrets_in_output
-    {
-        let mut secrets = collect_workspace_env_secrets(&workspace_root);
-        if !cfg!(test) {
-            let home = qioqio_profiles::QioqioHome::resolve(None);
-            let scan_env = crate::auth::scanner::ScannerEnv::from_env();
-            for s in crate::auth::store::collect_active_secret_literals(Some(&home), &scan_env) {
-                if !secrets.contains(&s) {
-                    secrets.push(s);
-                }
-            }
-        }
-        secrets
+        && profile
+            .plugins
+            .config
+            .m10_safety_guard
+            .redact_secrets_in_output;
+    let workspace_secrets = if redact_enabled {
+        collect_workspace_env_secrets(&workspace_root)
+    } else {
+        Vec::new()
+    };
+    let explicit_cred_secrets = if redact_enabled && !cfg!(test) {
+        let home = qioqio_profiles::QioqioHome::resolve(None);
+        let scan_env = crate::auth::scanner::ScannerEnv::from_env();
+        crate::auth::store::collect_active_secret_literals(Some(&home), &scan_env)
     } else {
         Vec::new()
     };
@@ -175,6 +176,7 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
         )
         .with_progress(Arc::clone(&progress)),
     );
+    enriching_session.register_explicit_secrets(explicit_cred_secrets.clone());
     let session: Arc<dyn SessionState> = Arc::clone(&enriching_session) as Arc<dyn SessionState>;
 
     for steer in &args.steering {
@@ -217,7 +219,7 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
 
     let hitl: Arc<dyn HitlApprover> = Arc::new(StdinHitlApprover);
 
-    let (plugins, tool_registry) = assemble_plugins_and_tools(
+    let assembled = assemble_plugins_and_tools_with_handles(
         &profile,
         &workspace_root,
         Arc::clone(&session),
@@ -228,11 +230,19 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
         mock_script.as_ref(),
         reviewer_llm,
         workspace_secrets,
+        Some(enriching_session.redactor().clone()),
         Arc::clone(&hitl),
         true,
         true,
         None,
     )?;
+    if let Some(m10) = &assembled.safety_guard {
+        m10.redactor()
+            .register_explicit_secrets(explicit_cred_secrets)
+            .await;
+    }
+    let plugins = assembled.plugins;
+    let tool_registry = assembled.tool_registry;
 
     let engine_config = EngineConfig {
         compaction_message_threshold: profile

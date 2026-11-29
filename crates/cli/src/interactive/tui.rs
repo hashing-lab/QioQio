@@ -1,12 +1,11 @@
 use std::collections::VecDeque;
 use std::io::{self, Stdout};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseEventKind,
+    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyEventKind, MouseEventKind,
 };
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use futures::StreamExt;
@@ -20,25 +19,22 @@ use crate::auth::scanner::ScannerEnv;
 use crate::i18n::{Locale, TextKey, tr};
 use crate::interactive::clipboard_notify::format_osc9_and_bell;
 use crate::interactive::controller::{
-    ControllerCommand, ControllerEvent, InteractiveSessionController, RunUiState,
+    ControllerCommand, ControllerEvent, InteractiveSessionController,
 };
-use crate::interactive::distill::{self, PendingDistillSkill};
+use crate::interactive::distill::PendingDistillSkill;
 use crate::interactive::hitl::HitlUiRequest;
-use crate::interactive::interception::{self, InterceptionBanner, InterceptionChoice};
+use crate::interactive::interception::{InterceptionBanner, InterceptionChoice};
 use crate::interactive::mode_switch::InteractionMode;
-use crate::interactive::onboarding::TuiSetupEvent;
-use crate::interactive::settings::{
-    PendingSettingsDiff, effort_label, persist_global_model_defaults,
-};
+use crate::interactive::settings::PendingSettingsDiff;
 use crate::interactive::slash::{
     SlashCommand, SlashOutcome, execute_slash_command, parse_slash_command_localized,
 };
+pub use crate::interactive::tui_keys::handle_key_event;
 pub use crate::interactive::tui_modal::{
     TerminalGuard, attach_hitl_request, emit_terminal_sequence, restore_terminal_best_effort,
 };
-use crate::interactive::tui_modal::handle_modal_key_event;
+use crate::interactive::tui_render;
 use crate::interactive::tui_state::ChatAppState;
-use crate::interactive::{tui_palette, tui_render};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TuiAction {
@@ -106,7 +102,10 @@ pub async fn run_tui_with_setup(
     state.set_qioqio_home(controller.qioqio_home().to_path_buf());
     state.set_workdir(controller.workdir().to_path_buf());
     state.set_session_dir(controller.session_dir().to_path_buf());
-    state.set_untrusted_repo(controller.is_untrusted_repo());
+    let explicit_untrusted = controller.is_explicit_untrusted_repo();
+    state.set_explicit_untrusted_repo(explicit_untrusted);
+    state.profile_implied_untrusted = controller.is_untrusted_repo() && !explicit_untrusted;
+    state.recompute_untrusted_repo();
     state.interaction_mode = controller.interaction_mode();
     state.plan_mode_active = controller.is_plan_mode();
     while let Ok(ev) = event_rx.try_recv() {
@@ -442,277 +441,4 @@ fn draw_synchronized(
     draw_res?;
     sync_end_res?;
     Ok(())
-}
-
-/// Pure key event state machine shared between the live loop and headless unit tests.
-pub fn handle_key_event(state: &mut ChatAppState, key: KeyEvent) -> TuiAction {
-    if state.pending_hitl.is_some() {
-        return handle_modal_key_event(state, key);
-    }
-    if let Some(mut onboarding) = state.onboarding.take() {
-        match onboarding.handle_tui_key(key) {
-            Ok(TuiSetupEvent::Continue) => {
-                state.locale = onboarding.locale;
-                state.onboarding = Some(onboarding);
-                return TuiAction::Redraw;
-            }
-            Ok(TuiSetupEvent::Dismissed) => {
-                state.push_system_notice(tr(state.locale, TextKey::SetupCancelled));
-                return TuiAction::Redraw;
-            }
-            Ok(TuiSetupEvent::Completed(res)) => {
-                state.locale = res.locale;
-                for l in res.summary_lines {
-                    state.push_system_notice(l);
-                }
-                return TuiAction::ApplySetup {
-                    locale: res.locale,
-                    secrets: res.added_secrets,
-                    chosen_provider: res.chosen_provider,
-                    chosen_model: res.chosen_model,
-                    chosen_scenario: res.chosen_scenario,
-                };
-            }
-            Err(err) => {
-                state.push_error_notice(err.to_string());
-                return TuiAction::Redraw;
-            }
-        }
-    }
-
-    if state.pending_nl_diff.is_some() {
-        return tui_palette::handle_nl_diff_key(state, key);
-    }
-    if state.pending_distill.is_some() {
-        return distill::handle_distill_key(state, key);
-    }
-    if state.palette.is_some() {
-        return tui_palette::handle_palette_key(state, key);
-    }
-    if let Some(action) = interception::handle_interception_key_event(state, key) {
-        return action;
-    }
-
-    let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let is_alt = key.modifiers.contains(KeyModifiers::ALT);
-    let is_shift = key.modifiers.contains(KeyModifiers::SHIFT);
-
-    if is_ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
-        if state.run_state != RunUiState::Idle {
-            state.last_ctrl_c = None;
-            state.transient_notice = Some(tr(state.locale, TextKey::CancellingTurn).to_owned());
-            return TuiAction::CancelTurn;
-        }
-        let now = Instant::now();
-        if let Some(prev) = state.last_ctrl_c
-            && now.duration_since(prev) <= Duration::from_millis(1500)
-        {
-            return TuiAction::Exit;
-        }
-        state.last_ctrl_c = Some(now);
-        state.push_system_notice(tr(state.locale, TextKey::PressCtrlCAgain));
-        return TuiAction::Redraw;
-    }
-
-    if is_ctrl && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
-        return TuiAction::Exit;
-    }
-
-    state.last_ctrl_c = None;
-    state.transient_notice = None;
-
-    match key.code {
-        KeyCode::F(2) => TuiAction::ToggleMouse,
-        KeyCode::Char('h') | KeyCode::Char('H') if is_alt => {
-            state.set_hud_enabled(!state.hud.enabled);
-            TuiAction::Redraw
-        }
-        KeyCode::Char('y') | KeyCode::Char('Y') if is_ctrl => {
-            if let Some(seq) = state.copy_last_code_or_reply_osc52() {
-                TuiAction::EmitTerminalSeq(seq)
-            } else {
-                TuiAction::Redraw
-            }
-        }
-        KeyCode::Char('k') | KeyCode::Char('K') if is_ctrl => {
-            state.open_command_palette();
-            TuiAction::Redraw
-        }
-        KeyCode::Char('p') | KeyCode::Char('P') if is_ctrl => {
-            if let Some(next_model) = state.cycle_recent_model() {
-                state.push_system_notice(format!(
-                    "{} {next_model}",
-                    tr(state.locale, TextKey::ModelUpdatedSessionPrefix)
-                ));
-                TuiAction::SubmitInput(format!("/model {next_model}"))
-            } else {
-                TuiAction::Redraw
-            }
-        }
-        KeyCode::Char('s') | KeyCode::Char('S') if is_ctrl => {
-            let model = state.metrics.model.trim().to_owned();
-            if model.is_empty() {
-                return TuiAction::Redraw;
-            }
-            let eff = state.active_reasoning_effort();
-            if !cfg!(test) || state.qioqio_home_explicit {
-                let _ = persist_global_model_defaults(
-                    &state.qioqio_home,
-                    &model,
-                    eff,
-                    &state.user_aux.recent_models,
-                );
-            }
-            state.push_system_notice(format!(
-                "{} {model} ({})",
-                tr(state.locale, TextKey::ModelSavedGlobalPrefix),
-                effort_label(eff)
-            ));
-            TuiAction::SubmitInput(format!("/model --save {model} --effort {}", effort_label(eff)))
-        }
-        KeyCode::Char('o') | KeyCode::Char('O') if is_ctrl => {
-            if state.toggle_last_collapsible() {
-                TuiAction::Redraw
-            } else {
-                TuiAction::None
-            }
-        }
-        KeyCode::Char('j') | KeyCode::Char('J') if is_ctrl => {
-            state.insert_char('\n');
-            TuiAction::Redraw
-        }
-        KeyCode::Enter if is_shift || is_alt => {
-            state.insert_char('\n');
-            TuiAction::Redraw
-        }
-        KeyCode::Enter => {
-            let text = state.take_expanded_input();
-            tui_palette::execute_composer_submission(state, text)
-        }
-        KeyCode::Char('/') if state.input.is_empty() && !is_ctrl && !is_alt => {
-            state.insert_char('/');
-            state.open_slash_command_palette();
-            TuiAction::Redraw
-        }
-        KeyCode::Char('@') if !is_ctrl && !is_alt => {
-            let cur = state.cursor_byte.min(state.input.len());
-            let at_boundary = cur == 0 || state.input[..cur].ends_with(char::is_whitespace);
-            state.insert_char('@');
-            if at_boundary {
-                state.open_file_picker(Some(cur));
-            }
-            TuiAction::Redraw
-        }
-        KeyCode::BackTab => {
-            if state.run_state != RunUiState::Idle {
-                state.push_error_notice(tr(state.locale, TextKey::SettingsActiveTurnRejected));
-                return TuiAction::Redraw;
-            }
-            let next = state.interaction_mode.cycle_next();
-            state.interaction_mode = next.clone();
-            state.plan_mode_active = matches!(next, InteractionMode::PlanMode);
-            state.turn05_banner = None;
-            TuiAction::SwitchMode(next)
-        }
-        KeyCode::Tab if is_shift => {
-            if state.run_state != RunUiState::Idle {
-                state.push_error_notice(tr(state.locale, TextKey::SettingsActiveTurnRejected));
-                return TuiAction::Redraw;
-            }
-            let next = state.interaction_mode.cycle_next();
-            state.interaction_mode = next.clone();
-            state.plan_mode_active = matches!(next, InteractionMode::PlanMode);
-            state.turn05_banner = None;
-            TuiAction::SwitchMode(next)
-        }
-        KeyCode::Char('z') | KeyCode::Char('Z') if is_ctrl => {
-            if state.turn05_banner.is_none() {
-                return TuiAction::None;
-            }
-            if state.run_state != RunUiState::Idle {
-                state.push_system_notice(tr(state.locale, TextKey::Turn05UndoActiveTurnRejected));
-                return TuiAction::Redraw;
-            }
-            if let Some(banner) = state.turn05_banner.take() {
-                state.interaction_mode = banner.previous_mode;
-                state.plan_mode_active =
-                    matches!(state.interaction_mode, InteractionMode::PlanMode);
-            }
-            TuiAction::UndoTurn05
-        }
-        KeyCode::Tab => {
-            if state.autocomplete_slash() {
-                TuiAction::Redraw
-            } else {
-                let before = state.hud.focused_lane.clone();
-                let next = state.hud.cycle_focus();
-                if before != next {
-                    TuiAction::FocusHud(next)
-                } else {
-                    TuiAction::None
-                }
-            }
-        }
-        KeyCode::PageUp => {
-            state.scroll_up(10);
-            TuiAction::Redraw
-        }
-        KeyCode::PageDown => {
-            state.scroll_down(10);
-            TuiAction::Redraw
-        }
-        KeyCode::Up => {
-            state.scroll_up(1);
-            TuiAction::Redraw
-        }
-        KeyCode::Down => {
-            state.scroll_down(1);
-            TuiAction::Redraw
-        }
-        KeyCode::Home if is_ctrl => {
-            state.scroll_to_top();
-            TuiAction::Redraw
-        }
-        KeyCode::End if is_ctrl => {
-            state.scroll_to_bottom();
-            TuiAction::Redraw
-        }
-        KeyCode::Home => {
-            if state.input.is_empty() {
-                state.scroll_to_top();
-            } else {
-                state.move_home();
-            }
-            TuiAction::Redraw
-        }
-        KeyCode::End => {
-            if state.input.is_empty() {
-                state.scroll_to_bottom();
-            } else {
-                state.move_end();
-            }
-            TuiAction::Redraw
-        }
-        KeyCode::Left => {
-            state.move_left();
-            TuiAction::Redraw
-        }
-        KeyCode::Right => {
-            state.move_right();
-            TuiAction::Redraw
-        }
-        KeyCode::Backspace => {
-            state.backspace();
-            TuiAction::Redraw
-        }
-        KeyCode::Delete => {
-            state.delete();
-            TuiAction::Redraw
-        }
-        KeyCode::Char(ch) if !is_ctrl && !is_alt => {
-            state.insert_char(ch);
-            TuiAction::Redraw
-        }
-        _ => TuiAction::None,
-    }
 }

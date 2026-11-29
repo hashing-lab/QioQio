@@ -1,0 +1,526 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, RwLock as StdRwLock};
+
+use anyhow::{Result, anyhow, bail};
+use qioqio_core::{
+    AgentId, DefaultSessionState, EngineConfig, EventLog, ExecutionContext, ExecutorRegistry,
+    HarnessPlugin, JsonlTreeEventLog, LlmProvider, SessionId, SessionState, ToolDispatcher,
+};
+use qioqio_llm::PrefixStabilityGuard;
+use qioqio_profiles::{QioqioHome, UserAuxConfig};
+use tokio::sync::{mpsc, watch};
+
+use crate::interactive::backend_hook::LiveBackendBinding;
+use crate::interactive::controller::{
+    ActorMessage, ActorState, ControllerConfig, ControllerEvent, ControllerSpawnOptions,
+    InteractiveSessionController, ProxyObserverRx,
+};
+use crate::interactive::controller_runtime::{build_compact_engine, resolve_redaction_secrets};
+use crate::interactive::history::{
+    InteractiveHistoryPlugin, PersistentSandboxPlugin, SessionMetrics, resolve_session_paths,
+    restore_session_from_log, validate_event_log_integrity,
+};
+use crate::interactive::hitl::{ChannelHitlApprover, HitlUiRequest};
+use crate::interactive::hud::SwarmHudState;
+use crate::interactive::mode_switch::{
+    InteractionMode, apply_scenario_overlay_preserving_prefix, is_untrusted_env,
+    is_untrusted_profile, is_untrusted_user_aux, read_project_default_scenario,
+};
+use crate::interactive::plan_lease::{PlanModePlugin, TaskScopedLeaseManager};
+use crate::interactive::rewind::{
+    build_rewind_timeline, ensure_session_dir_git_excluded, init_snapshot_provider,
+    load_turn_snapshots,
+};
+use crate::interactive::settings::{SettingScope, load_user_aux_from_home};
+use crate::interactive::turn_exec::{
+    build_role_executors_with_guards, hitl_proxy_loop, resolve_effective_default_role,
+};
+use crate::mock_script::ScriptedMockLlm;
+use crate::policy::{
+    EventEnrichingSession, RubricNormalizingLlm, SafetyObservingDispatcher,
+    ensure_qioqio_git_excluded,
+};
+use crate::wiring::llm::RoleLlmWithGuard;
+use crate::wiring::{
+    assemble_plugins_and_tools_with_handles, build_llm_for_role_with_guard,
+    build_m06_sandbox_config, build_sandbox_provider_with_proxy, effective_model_for_role,
+    is_offline_env, open_blackboard_store,
+};
+use qioqio_plugins::m10_safety_guard::HitlApprover;
+use qioqio_tools::ToolScheduler;
+
+pub(super) async fn spawn_controller_with_options(
+    config: ControllerConfig,
+    options: ControllerSpawnOptions,
+) -> Result<(
+    InteractiveSessionController,
+    mpsc::UnboundedReceiver<ControllerEvent>,
+    mpsc::Receiver<HitlUiRequest>,
+)> {
+    let explicit_home = config.qioqio_home.is_some();
+    let user_aux = match options.user_aux {
+        Some(aux) => aux,
+        None => {
+            if !cfg!(test) || explicit_home {
+                let home = config
+                    .qioqio_home
+                    .clone()
+                    .unwrap_or_else(|| QioqioHome::resolve(None));
+                load_user_aux_from_home(&home)
+            } else {
+                UserAuxConfig::default()
+            }
+        }
+    };
+    let backend_hook = options.backend_hook;
+    let cli_or_env_untrusted = options.untrusted_repo || is_untrusted_env();
+    let explicit_untrusted = cli_or_env_untrusted || is_untrusted_user_aux(&user_aux);
+    if !config.workdir.exists() || !config.workdir.is_dir() {
+        bail!(
+            "chat workdir '{}' does not exist or is not a directory",
+            config.workdir.display()
+        );
+    }
+    let workspace_root =
+        std::fs::canonicalize(&config.workdir).unwrap_or_else(|_| config.workdir.clone());
+    ensure_qioqio_git_excluded(&workspace_root);
+
+    let mut profile = config.profile;
+    if !options.explicit_profile
+        && profile.scenario.id == "software-dev"
+        && let Some(saved_scenario) = read_project_default_scenario(&workspace_root)
+        && saved_scenario != "software-dev"
+    {
+        apply_scenario_overlay_preserving_prefix(&mut profile, &saved_scenario);
+    }
+    let bb_backend = profile.plugins.config.m04_state_blackboard.backend;
+    let session_id = SessionId::new();
+    let (session_dir, log_path, bb_path, is_resumed) = resolve_session_paths(
+        &workspace_root,
+        &session_id,
+        config.session_dir.as_deref(),
+        config.resume.as_deref(),
+        bb_backend,
+    )?;
+    ensure_session_dir_git_excluded(&workspace_root, &session_dir);
+    let (snapshot_provider, has_real_snapshot_provider) =
+        init_snapshot_provider(&workspace_root, profile.sandbox.kind);
+    let turn_snapshots = if is_resumed {
+        load_turn_snapshots(&session_dir)
+    } else {
+        BTreeMap::new()
+    };
+
+    let event_log: Arc<dyn EventLog> = Arc::new(JsonlTreeEventLog::open(&log_path)?);
+    if is_resumed {
+        validate_event_log_integrity(event_log.as_ref(), &log_path).await?;
+    }
+    let base_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        session_id.clone(),
+        Arc::clone(&event_log),
+        profile.safety.budget.to_budget_limits(),
+        profile.safety.pinned_constraints.clone(),
+    ));
+    let mock_script = config
+        .mock_script
+        .as_ref()
+        .map(|p| ScriptedMockLlm::from_file(p))
+        .transpose()?;
+    let default_role = profile.scenario.default_role.clone();
+    let effective_default_role = resolve_effective_default_role(&profile, mock_script.as_ref());
+    let default_model = effective_model_for_role(&profile, &effective_default_role)
+        .unwrap_or_else(|| profile.model.default_model.clone());
+
+    let (initial_history, initial_transcript, initial_metrics, initial_turn_index) = if is_resumed {
+        let r = restore_session_from_log(
+            event_log.as_ref(),
+            base_session.as_ref(),
+            &profile.scenario.id,
+            &effective_default_role,
+            &default_model,
+        )
+        .await?;
+        (
+            r.active_history,
+            r.transcript,
+            r.metrics,
+            usize::from(r.head_event_id.is_some()),
+        )
+    } else {
+        let m = SessionMetrics {
+            profile_id: profile.scenario.id.clone(),
+            role: effective_default_role.clone(),
+            model: default_model.clone(),
+            ..SessionMetrics::default()
+        };
+        (Vec::new(), Vec::new(), m, 0usize)
+    };
+
+    let qioqio_home = config
+        .qioqio_home
+        .unwrap_or_else(|| QioqioHome::resolve(None));
+    let (workspace_secrets, explicit_cred_secrets) = resolve_redaction_secrets(
+        &profile,
+        &workspace_root,
+        &qioqio_home,
+        !cfg!(test) || explicit_home,
+    );
+
+    let (obs_tx, obs_rx) = mpsc::unbounded_channel();
+    let enriching_session = Arc::new(
+        EventEnrichingSession::new(
+            base_session,
+            &profile,
+            &effective_default_role,
+            workspace_secrets.clone(),
+        )
+        .with_event_observer(obs_tx.clone()),
+    );
+    enriching_session.register_explicit_secrets(explicit_cred_secrets.clone());
+    let session_redactor = enriching_session.redactor().clone();
+    let session: Arc<dyn SessionState> = Arc::clone(&enriching_session) as Arc<dyn SessionState>;
+    let blackboard = open_blackboard_store(bb_backend, &bb_path)?;
+    let (sandbox_provider, merge_queue, proxy_source) = build_sandbox_provider_with_proxy(&profile);
+    let (proxy_reg_tx, proxy_reg_rx): (_, ProxyObserverRx) = mpsc::unbounded_channel();
+    let executor_registry = Arc::new(ExecutorRegistry::new());
+    let exe_path = std::env::current_exe().ok();
+
+    let (internal_hitl_tx, internal_hitl_rx) = mpsc::channel(16);
+    let (ui_hitl_tx, ui_hitl_rx) = mpsc::channel(16);
+    let hitl: Arc<dyn HitlApprover> = Arc::new(ChannelHitlApprover::new(internal_hitl_tx));
+    let persistent_sandbox = Arc::new(
+        PersistentSandboxPlugin::new(
+            build_m06_sandbox_config(&profile, &workspace_root, false),
+            sandbox_provider.clone(),
+            merge_queue.clone(),
+        )
+        .with_proxy_observer(proxy_source.clone(), proxy_reg_tx.clone()),
+    );
+    let profile_implied_untrusted = is_untrusted_profile(&profile);
+    let untrusted_repo = explicit_untrusted || profile_implied_untrusted;
+    let shared_untrusted = Arc::new(AtomicBool::new(untrusted_repo));
+    let shared_explicit_untrusted = Arc::new(AtomicBool::new(explicit_untrusted));
+    let history_plugin = Arc::new(
+        InteractiveHistoryPlugin::new(initial_history)
+            .with_project_memory(workspace_root.clone(), Arc::clone(&shared_untrusted)),
+    );
+    let mut role_llms: BTreeMap<String, RoleLlmWithGuard> = BTreeMap::new();
+    let mut extra_guards: Vec<Arc<PrefixStabilityGuard>> = Vec::new();
+    let reviewer_llm = if mock_script.is_some() || !is_offline_env() {
+        build_llm_for_role_with_guard(&profile, "reviewer", mock_script.as_ref())
+            .ok()
+            .map(|(p, g)| {
+                if let Some(guard) = g {
+                    extra_guards.push(guard);
+                }
+                Arc::new(RubricNormalizingLlm::new(p)) as Arc<dyn LlmProvider>
+            })
+    } else {
+        None
+    };
+
+    let assembled = assemble_plugins_and_tools_with_handles(
+        &profile,
+        &workspace_root,
+        Arc::clone(&session),
+        Arc::clone(&blackboard),
+        sandbox_provider.clone(),
+        merge_queue.clone(),
+        Arc::clone(&executor_registry),
+        mock_script.as_ref(),
+        reviewer_llm.clone(),
+        workspace_secrets,
+        Some(session_redactor.clone()),
+        Arc::clone(&hitl),
+        false,
+        config.run_stop_without_writes,
+        Some(Arc::clone(&persistent_sandbox) as Arc<dyn HarnessPlugin>),
+    )?;
+    let plugins = assembled.plugins;
+    let tool_registry = assembled.tool_registry;
+    let safety_guard = assembled.safety_guard;
+    let runtime_policy = assembled.runtime_policy;
+    let progressive_skills = assembled.progressive_skills;
+    if let Some(m02) = &progressive_skills {
+        m02.set_untrusted_repo(untrusted_repo);
+    }
+    if let Some(m10) = &safety_guard {
+        m10.set_untrusted_repo(untrusted_repo);
+        m10.redactor()
+            .register_explicit_secrets(explicit_cred_secrets)
+            .await;
+    }
+    let orchestrator = assembled.orchestrator;
+    let output_compressor = assembled.output_compressor;
+    let blackboard_plugin = assembled.blackboard_plugin;
+    let plan_plugin = Arc::new(PlanModePlugin::new());
+    let lease_manager = Arc::new(TaskScopedLeaseManager::new());
+    {
+        let mut reg_guard = tool_registry
+            .write()
+            .map_err(|_| anyhow!("tool registry lock poisoned"))?;
+        plugins.mount(
+            Arc::clone(&history_plugin) as Arc<dyn HarnessPlugin>,
+            &mut reg_guard,
+        )?;
+        plugins.mount(
+            Arc::clone(&plan_plugin) as Arc<dyn HarnessPlugin>,
+            &mut reg_guard,
+        )?;
+        plugins.mount(
+            Arc::clone(&lease_manager) as Arc<dyn HarnessPlugin>,
+            &mut reg_guard,
+        )?;
+    }
+
+    let m05 = &profile.plugins.config.m05_context_hygiene;
+    let engine_config = EngineConfig {
+        compaction_message_threshold: m05.compaction_message_threshold,
+        compaction_keep_recent: m05.compaction_keep_recent,
+        compaction_target_tokens: m05.compaction_target_tokens,
+    };
+    let dispatcher: Arc<dyn ToolDispatcher> = Arc::new(SafetyObservingDispatcher::new(
+        Arc::new(ToolScheduler::new()),
+        Arc::clone(&session),
+    ));
+    let role_executors = build_role_executors_with_guards(
+        &profile,
+        &default_role,
+        &effective_default_role,
+        &workspace_root,
+        &session_id,
+        &bb_path,
+        bb_backend,
+        exe_path.as_deref(),
+        &engine_config,
+        &plugins,
+        &tool_registry,
+        &dispatcher,
+        &executor_registry,
+        &hitl,
+        mock_script.as_ref(),
+        &mut role_llms,
+    )?;
+    let has_initial_prompt = config
+        .initial_prompt
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
+    if !role_executors.contains_key(&effective_default_role)
+        && (has_initial_prompt || mock_script.is_some())
+    {
+        let _ =
+            build_llm_for_role_with_guard(&profile, &effective_default_role, mock_script.as_ref())?;
+        bail!("no executor configured for role '{effective_default_role}'");
+    }
+    let compact_engine = build_compact_engine(
+        &profile,
+        &effective_default_role,
+        &role_llms,
+        &mut extra_guards,
+        &plugins,
+        &tool_registry,
+        &dispatcher,
+        mock_script.as_ref(),
+        engine_config,
+    );
+
+    let mut base_env = BTreeMap::new();
+    if let Some(exe) = &exe_path {
+        base_env.insert("QIOQIO_HARNESS_BIN".to_owned(), exe.display().to_string());
+    }
+    base_env.insert(
+        "QIOQIO_BLACKBOARD_PATH".to_owned(),
+        bb_path.display().to_string(),
+    );
+    let base_ctx = ExecutionContext {
+        session_id: session_id.clone(),
+        agent_id: AgentId::from_string(effective_default_role.clone()),
+        workspace_root: workspace_root.clone(),
+        work_dir: workspace_root.clone(),
+        session: Arc::clone(&session),
+        event_log: Arc::clone(&event_log),
+        blackboard: Arc::clone(&blackboard),
+        sandbox: sandbox_provider,
+        sandbox_handle: None,
+        plugin_manager: Some(plugins),
+        tool_registry: Some(tool_registry),
+        blackboard_path: Some(bb_path.clone()),
+        env: base_env,
+        cancel_rx: None,
+    };
+
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (actor_tx, actor_rx): (_, mpsc::UnboundedReceiver<ActorMessage>) =
+        mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (hitl_state_tx, hitl_state_rx) = mpsc::unbounded_channel();
+    let metrics_snapshot = Arc::new(StdRwLock::new(initial_metrics.clone()));
+    let shared_locale = Arc::new(StdRwLock::new(config.locale));
+    let interaction_mode = InteractionMode::from_scenario_id(&profile.scenario.id);
+    let shared_mode = Arc::new(StdRwLock::new(interaction_mode.clone()));
+    let shared_guards = Arc::new(StdRwLock::new(Vec::new()));
+    let hud = SwarmHudState {
+        enabled: user_aux.hud_enabled.unwrap_or(true),
+        ..SwarmHudState::default()
+    };
+    let _ = event_tx.send(ControllerEvent::LocaleChanged(config.locale));
+    let _ = event_tx.send(ControllerEvent::ModeChanged {
+        mode: interaction_mode.clone(),
+        scenario_id: profile.scenario.id.clone(),
+        plan_active: false,
+    });
+    let _ = event_tx.send(ControllerEvent::MetricsUpdated(initial_metrics.clone()));
+    let _ = event_tx.send(ControllerEvent::HudUpdated(hud.clone()));
+    let _ = event_tx.send(ControllerEvent::SettingsSynced {
+        profile: Box::new(profile.clone()),
+        user_aux: Box::new(user_aux.clone()),
+        scope: SettingScope::Session,
+        explicit_untrusted,
+    });
+    if is_resumed
+        && let Some(hid) = initial_metrics.head_event_id.as_deref()
+        && let Ok(lineage) = event_log
+            .lineage(&qioqio_core::EventId::from_string(hid))
+            .await
+    {
+        let _ = event_tx.send(ControllerEvent::RewindTimelineUpdated(
+            build_rewind_timeline(&lineage, &turn_snapshots),
+        ));
+    }
+    if !initial_transcript.is_empty() {
+        let _ = event_tx.send(ControllerEvent::HistoryReplaced(initial_transcript));
+    }
+
+    let mut actor_state = ActorState {
+        profile,
+        effective_default_role,
+        default_model,
+        base_ctx,
+        enriching_session,
+        history_plugin: Arc::clone(&history_plugin),
+        plan_plugin: Arc::clone(&plan_plugin),
+        lease_manager: Arc::clone(&lease_manager),
+        persistent_sandbox: Arc::clone(&persistent_sandbox),
+        compact_engine,
+        role_executors,
+        role_llms,
+        extra_guards,
+        shared_guards: Arc::clone(&shared_guards),
+        merge_queue,
+        mock_script,
+        metrics: initial_metrics,
+        metrics_snapshot: Arc::clone(&metrics_snapshot),
+        turn_index: initial_turn_index,
+        event_tx,
+        shutdown_tx,
+        obs_tx,
+        locale: config.locale,
+        shared_locale: Arc::clone(&shared_locale),
+        interaction_mode: interaction_mode.clone(),
+        pre_plan_mode: interaction_mode,
+        shared_mode: Arc::clone(&shared_mode),
+        explicit_profile: options.explicit_profile,
+        mode_manually_selected: false,
+        turn05_attempted: is_resumed,
+        turn05_snapshot: None,
+        qioqio_home: qioqio_home.clone(),
+        workdir: workspace_root.clone(),
+        session_dir: session_dir.clone(),
+        session_id: session_id.clone(),
+        bb_backend,
+        bb_path: bb_path.clone(),
+        exe_path,
+        executor_registry,
+        dispatcher,
+        hitl,
+        reviewer_llm,
+        runtime_policy,
+        safety_guard,
+        progressive_skills,
+        orchestrator,
+        output_compressor,
+        proxy_source,
+        proxy_reg_tx,
+        active_proxy: None,
+        active_proxy_rx: None,
+        last_m10_block: None,
+        last_turn_verified: None,
+        secret_redactor: session_redactor,
+        persist_user_config: !cfg!(test) || explicit_home,
+        user_aux,
+        active_scope: SettingScope::Session,
+        run_stop_without_writes: config.run_stop_without_writes,
+        snapshot_provider,
+        has_real_snapshot_provider,
+        turn_snapshots,
+        pending_bang_outputs: Vec::new(),
+        turn_started_at: None,
+        hud,
+        active_team_roles: Vec::new(),
+        backend_hook: Arc::clone(&backend_hook),
+        untrusted_repo,
+        cli_or_env_untrusted,
+        explicit_untrusted,
+        profile_implied_untrusted,
+        shared_untrusted: Arc::clone(&shared_untrusted),
+        shared_explicit_untrusted: Arc::clone(&shared_explicit_untrusted),
+    };
+    actor_state
+        .backend_hook
+        .bind_live_runtime(LiveBackendBinding {
+            orchestrator: actor_state.orchestrator.clone(),
+            blackboard_plugin,
+            base_ctx: actor_state.base_ctx.clone(),
+            detach_tx: None,
+        });
+    actor_state.sync_shared_guards();
+    actor_state.refresh_hud_from_blackboard().await;
+    actor_state.emit_hud_updated();
+
+    let shared_redactor = actor_state.secret_redactor.clone();
+    tokio::spawn(hitl_proxy_loop(
+        internal_hitl_rx,
+        ui_hitl_tx,
+        hitl_state_tx,
+    ));
+    tokio::spawn(crate::interactive::controller_actor::run_actor(
+        actor_state,
+        actor_rx,
+        obs_rx,
+        hitl_state_rx,
+        proxy_reg_rx,
+    ));
+
+    let handle = InteractiveSessionController {
+        actor_tx,
+        shutdown_rx,
+        session_id,
+        session_dir,
+        log_path,
+        bb_path,
+        event_log,
+        blackboard,
+        session,
+        history_plugin,
+        plan_plugin,
+        lease_manager,
+        persistent_sandbox,
+        metrics_snapshot,
+        shared_locale,
+        shared_mode,
+        shared_guards,
+        backend_hook,
+        shared_untrusted,
+        shared_explicit_untrusted,
+        shared_redactor,
+        qioqio_home,
+        workdir: workspace_root,
+    };
+    if let Some(prompt) = config.initial_prompt
+        && !prompt.trim().is_empty()
+    {
+        handle.submit_input(prompt).await?;
+    }
+    Ok((handle, event_rx, ui_hitl_rx))
+}

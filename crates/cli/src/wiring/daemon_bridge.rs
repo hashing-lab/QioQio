@@ -49,6 +49,14 @@ impl M10OutboundRedactor {
             default_redactor: DefaultSecretRedactor::new(),
         }
     }
+
+    pub fn register_explicit_secret(&self, secret: impl Into<String>) {
+        self.policy_redactor.register_explicit_secret(secret);
+    }
+
+    pub fn register_explicit_secrets(&self, secrets: impl IntoIterator<Item = String>) {
+        self.policy_redactor.register_explicit_secrets(secrets);
+    }
 }
 
 impl OutboundRedactor for M10OutboundRedactor {
@@ -292,6 +300,10 @@ impl DaemonSessionBackend for ControllerDaemonBackend {
             .await
             .map_err(|e| DaemonError::Backend(e.to_string()))
     }
+
+    fn event_log_path(&self) -> Option<PathBuf> {
+        Some(self.ctrl.log_path().to_path_buf())
+    }
 }
 
 fn resolve_ipc_endpoint(
@@ -353,19 +365,16 @@ pub async fn exec_daemon(args: DaemonArgs) -> anyhow::Result<()> {
             .map(|sid| args.workdir.join(".qioqio").join("sessions").join(sid))
     });
 
-    let mut secret_literals = collect_workspace_env_secrets(&args.workdir);
+    let env_secrets = collect_workspace_env_secrets(&args.workdir);
+    let mut explicit_cred_secrets = Vec::new();
     if !cfg!(test) {
         let env = ScannerEnv::from_env();
         for s in collect_active_secret_literals(Some(&qioqio_home), &env) {
-            if !secret_literals.contains(&s) {
-                secret_literals.push(s);
+            if !explicit_cred_secrets.contains(&s) {
+                explicit_cred_secrets.push(s);
             }
         }
     }
-    let outbound_redactor = Arc::new(M10OutboundRedactor::new(SecretRedactor::from_profile(
-        &profile,
-        secret_literals,
-    )));
 
     let hook: Arc<dyn ControllerBackendHook> = Arc::new(LiveEngineBackendHook::new());
     let cfg = ControllerConfig {
@@ -388,6 +397,10 @@ pub async fn exec_daemon(args: DaemonArgs) -> anyhow::Result<()> {
 
     let (ctrl, event_rx, hitl_rx) =
         InteractiveSessionController::spawn_with_options(cfg, spawn_opts).await?;
+    let live_policy_redactor = ctrl.secret_redactor();
+    live_policy_redactor.add_literals(env_secrets);
+    live_policy_redactor.register_explicit_secrets(explicit_cred_secrets);
+    let outbound_redactor = Arc::new(M10OutboundRedactor::new(live_policy_redactor));
     let session_key = args
         .session_id
         .clone()

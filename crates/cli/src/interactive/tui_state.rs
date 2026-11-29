@@ -71,6 +71,8 @@ pub struct ChatAppState {
     pub hud: SwarmHudState,
     pub workdir: Option<PathBuf>,
     pub session_dir: Option<PathBuf>,
+    pub explicit_untrusted: bool,
+    pub profile_implied_untrusted: bool,
     pub untrusted_repo: bool,
     pub paste_pills: Vec<PastePill>,
     pub rewind_nodes: Vec<RewindTurnNode>,
@@ -126,6 +128,8 @@ impl ChatAppState {
             hud: SwarmHudState::default(),
             workdir: None,
             session_dir: None,
+            explicit_untrusted: false,
+            profile_implied_untrusted: false,
             untrusted_repo: false,
             paste_pills: Vec::new(),
             rewind_nodes: Vec::new(),
@@ -478,8 +482,21 @@ impl ChatAppState {
         self.session_dir = Some(path.into());
     }
 
+    pub fn recompute_untrusted_repo(&mut self) {
+        self.untrusted_repo = self.explicit_untrusted || self.profile_implied_untrusted;
+    }
+
+    pub fn set_explicit_untrusted_repo(&mut self, explicit: bool) {
+        self.explicit_untrusted = explicit;
+        self.recompute_untrusted_repo();
+    }
+
     pub fn set_untrusted_repo(&mut self, untrusted: bool) {
-        self.untrusted_repo = untrusted;
+        self.explicit_untrusted = untrusted;
+        if !untrusted {
+            self.profile_implied_untrusted = false;
+        }
+        self.recompute_untrusted_repo();
     }
 
     pub fn file_picker_candidates(&self) -> Vec<String> {

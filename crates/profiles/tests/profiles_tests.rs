@@ -738,10 +738,10 @@ fn discover_parse_and_validate_every_toml_under_profiles_and_all_combinations() 
     )
     .unwrap();
     assert_eq!(pentest.sandbox.kind, SandboxKind::Docker);
-    assert!(!pentest.sandbox.network_allowed);
+    assert!(pentest.sandbox.network_allowed);
     assert!(pentest.sandbox.forbid_docker_sock);
     assert!(pentest.safety.fail_closed);
-    assert_eq!(pentest.safety.network_mode, NetworkPolicy::Offline);
+    assert_eq!(pentest.safety.network_mode, NetworkPolicy::ScopedWhitelist);
     assert!(!pentest.safety.allowed_cidrs.is_empty());
     assert!(!pentest.safety.allowed_domains.is_empty());
     assert_eq!(

@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
+pub use qioqio_plugins::m10_safety_guard::is_valid_explicit_secret;
 use qioqio_profiles::ProfileConfig;
 use regex::Regex;
 use serde_json::Value;
@@ -51,6 +52,30 @@ impl SecretRedactor {
         for raw in vals {
             let trimmed = raw.trim();
             if trimmed.len() >= 8 && !guard.iter().any(|existing| existing == trimmed) {
+                guard.push(trimmed.to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            guard.sort_by_key(|s| std::cmp::Reverse(s.len()));
+            guard.dedup();
+        }
+    }
+
+    pub fn register_explicit_secret(&self, secret: impl Into<String>) {
+        self.register_explicit_secrets(std::iter::once(secret.into()));
+    }
+
+    pub fn register_explicit_secrets(&self, vals: impl IntoIterator<Item = String>) {
+        let Ok(mut guard) = self.secret_literals.write() else {
+            return;
+        };
+        let mut changed = false;
+        for raw in vals {
+            let trimmed = raw.trim();
+            if is_valid_explicit_secret(trimmed)
+                && !guard.iter().any(|existing| existing == trimmed)
+            {
                 guard.push(trimmed.to_owned());
                 changed = true;
             }

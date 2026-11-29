@@ -322,7 +322,7 @@ async fn apply_auth_seed_registers_secrets_before_blackboard_write_and_masks_sum
     let reg = registered_capture.lock().expect("lock").clone();
     assert!(reg.contains(&short_tok.to_owned()));
     assert!(reg.contains(&long_tok.to_owned()));
-    assert_eq!(report.registered_secret_count, 1);
+    assert_eq!(report.registered_secret_count, 2);
     assert_eq!(report.masked_secret_count, 2);
     assert!(!report.summary.contains(short_tok));
     assert!(!report.summary.contains(long_tok));

@@ -27,6 +27,6 @@ pub use plugins::{
     AutoCommitWorktreeQueue, ConditionalCleanCriticPlugin, RubricNormalizingLlm,
     ScriptAwareScaffoldsPlugin,
 };
-pub use redactor::{SecretRedactor, collect_workspace_env_secrets};
+pub use redactor::{SecretRedactor, collect_workspace_env_secrets, is_valid_explicit_secret};
 pub use runtime_policy::{ActivePluginContexts, RuntimePolicyPlugin};
 pub use session_wrappers::{EventEnrichingSession, SafetyObservingDispatcher, StdinHitlApprover};

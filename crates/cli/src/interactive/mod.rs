@@ -2,8 +2,10 @@ pub mod backend_hook;
 pub mod bang_exec;
 pub mod clipboard_notify;
 pub mod controller;
+mod controller_actor;
 pub mod controller_runtime;
 pub mod controller_settings;
+mod controller_spawn;
 pub mod controller_ux;
 pub mod distill;
 pub mod doctor;
@@ -16,6 +18,7 @@ pub mod live_backend_hook;
 pub mod log_sink;
 pub mod memory_history;
 pub mod mode_switch;
+mod mode_switch_actor;
 pub mod onboarding;
 pub mod onboarding_options;
 pub mod palette;
@@ -38,6 +41,7 @@ pub mod slash;
 pub mod slash_pickers;
 pub mod swarm_control;
 pub mod tui;
+mod tui_keys;
 pub mod tui_modal;
 pub mod tui_palette;
 pub mod tui_render;
@@ -62,6 +66,8 @@ mod tests_delta_r5;
 #[cfg(test)]
 mod tests_delta_r6;
 #[cfg(test)]
+mod tests_delta_r6_swarm;
+#[cfg(test)]
 mod tests_history;
 #[cfg(test)]
 mod tests_m2;
@@ -81,6 +87,8 @@ mod tests_m5_distill;
 mod tests_plain;
 #[cfg(test)]
 mod tests_tui;
+#[cfg(test)]
+mod tests_v061_hardening;
 
 use std::io::{self, IsTerminal};
 use std::path::Path;

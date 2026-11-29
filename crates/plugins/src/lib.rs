@@ -14,6 +14,7 @@ pub mod m10_safety_guard;
 pub mod m11_multi_agent_orchestrator;
 pub mod m12_temporary_scaffolds;
 pub mod m13_output_compressor;
+pub mod storage_quota;
 
 pub use qioqio_core::{Durability, HarnessPlugin, PluginMetadata};
 
@@ -59,7 +60,7 @@ pub use m10_safety_guard::{
     AskUserResponse, AskUserTool, FailClosedHitlApprover, HitlApprover, Redactor,
     SafetyGuardConfig, SafetyGuardOptions, SafetyGuardPlugin, canonicalize_with_nonexistent_tail,
     collect_workspace_env_secrets, default_high_risk_command_patterns,
-    default_sensitive_file_globs, ensure_policy_block_prefix,
+    default_sensitive_file_globs, ensure_policy_block_prefix, is_valid_explicit_secret,
 };
 pub use m11_multi_agent_orchestrator::{
     AcpSubagentDelegate, CapabilityFilterSnapshot, CtfCandidateDeliverable, CtfDeliverableVerifier,
@@ -77,4 +78,9 @@ pub use m13_output_compressor::{
     CommandKind, FingerprintTracker, HostRtkBridge, OutputCompressorConfig,
     OutputCompressorPlugin, RtkBridge, RtkRewriteRequest, SlotClockConfig,
     dehydrate_command_output, detect_command_kind,
+};
+pub use storage_quota::{
+    DEFAULT_EVICTION_DENOMINATOR, DEFAULT_EVICTION_NUMERATOR, DEFAULT_SESSION_SPILLS_QUOTA_BYTES,
+    DEFAULT_TOTAL_QUOTA_BYTES, StorageEvictionReport, StorageQuotaConfig,
+    enforce_local_storage_quota, enforce_spills_dir_quota,
 };

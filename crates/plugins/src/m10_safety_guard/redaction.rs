@@ -1,9 +1,21 @@
-use std::collections::BTreeSet;
 use std::path::Path;
 
 use regex::Regex;
 use serde_json::Value;
 use tokio::sync::RwLock;
+
+/// Returns `true` when an explicitly supplied secret (`/seed`, `/login`, `credentials.toml`)
+/// meets the minimum `>= 4` char length and is not a common boolean/null placeholder literal.
+pub fn is_valid_explicit_secret(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 4 {
+        return false;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "true" | "false" | "null" | "none"
+    )
+}
 
 pub fn is_sensitive_env_key(key: &str) -> bool {
     let u = key.to_ascii_uppercase();
@@ -43,7 +55,14 @@ pub fn collect_workspace_env_secrets(workspace_root: &Path) -> Vec<String> {
 
 pub struct Redactor {
     secret_regexes: Vec<Regex>,
-    literals: RwLock<BTreeSet<String>>,
+    literals: RwLock<Vec<String>>,
+}
+
+fn push_sorted_desc(guard: &mut Vec<String>, val: String) {
+    if !guard.iter().any(|existing| existing == &val) {
+        guard.push(val);
+        guard.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    }
 }
 
 impl Redactor {
@@ -54,18 +73,45 @@ impl Redactor {
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
             r"(?i)(?:Authorization:\s*Bearer\s+|api_key=|password=|secret=)\S+",
         ].into_iter().filter_map(|p| Regex::new(p).ok()).collect();
-        Self { secret_regexes, literals: RwLock::new(extra_literals.iter().filter(|s| s.len() >= 8).cloned().collect()) }
+        let mut init = Vec::new();
+        for s in extra_literals {
+            let trimmed = s.trim();
+            if trimmed.len() >= 8 {
+                push_sorted_desc(&mut init, trimmed.to_owned());
+            }
+        }
+        Self { secret_regexes, literals: RwLock::new(init) }
     }
 
     pub async fn add_literals(&self, vals: impl IntoIterator<Item = String>) {
         let mut guard = self.literals.write().await;
-        for v in vals { if v.len() >= 8 { guard.insert(v); } }
+        for v in vals {
+            let trimmed = v.trim();
+            if trimmed.len() >= 8 {
+                push_sorted_desc(&mut guard, trimmed.to_owned());
+            }
+        }
+    }
+
+    pub async fn register_explicit_secret(&self, secret: impl Into<String>) {
+        self.register_explicit_secrets(std::iter::once(secret.into()))
+            .await;
+    }
+
+    pub async fn register_explicit_secrets(&self, vals: impl IntoIterator<Item = String>) {
+        let mut guard = self.literals.write().await;
+        for v in vals {
+            let trimmed = v.trim();
+            if is_valid_explicit_secret(trimmed) {
+                push_sorted_desc(&mut guard, trimmed.to_owned());
+            }
+        }
     }
 
     pub async fn redact_str(&self, raw: &str) -> String {
         let mut out = raw.to_owned();
         let guard = self.literals.read().await;
-        for lit in guard.iter() { if lit.len() >= 8 && out.contains(lit.as_str()) { out = out.replace(lit.as_str(), "[REDACTED]"); } }
+        for lit in guard.iter() { if !lit.is_empty() && out.contains(lit.as_str()) { out = out.replace(lit.as_str(), "[REDACTED]"); } }
         drop(guard);
         for re in &self.secret_regexes { out = re.replace_all(&out, "[REDACTED]").into_owned(); }
         out

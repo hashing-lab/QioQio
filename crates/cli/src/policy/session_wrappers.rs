@@ -177,6 +177,10 @@ impl EventEnrichingSession {
         self.redactor.add_literals(vals);
     }
 
+    pub fn register_explicit_secrets(&self, vals: impl IntoIterator<Item = String>) {
+        self.redactor.register_explicit_secrets(vals);
+    }
+
     async fn resolve_effort(&self, visible_tools: &[String], message_count: usize) -> ReasoningEffort {
         let role = self
             .current_role

@@ -1,3 +1,4 @@
+pub mod guards;
 pub mod hitl;
 pub mod path_guard;
 pub mod redaction;
@@ -5,31 +6,30 @@ pub mod redaction;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
-use chrono::Utc;
 use globset::GlobSet;
 use qioqio_core::{
-    AgentId, AgentRunOutcome, AgentStartContext, BlackboardEntry, BlackboardEntryKind,
-    BlackboardLayer, CoreError, CoreResult, Durability, EventEnvelope, EventPayload, HarnessPlugin,
+    AgentId, AgentRunOutcome, AgentStartContext, CoreError, CoreResult, Durability, HarnessPlugin,
     HookDecision, HookStage, LlmResponse, ModelHookContext, PluginContext, PluginMetadata,
-    SessionId, Tool, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput, ToolSpec,
+    SessionId, Tool, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
 };
 use qioqio_sandbox::net_proxy_guard::format_harness_policy_block;
-use qioqio_tools::test_guard::{TestTamperFinding, detect_tool_test_tampering};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::Mutex;
 
+pub use guards::AskUserTool;
 pub use hitl::{default_high_risk_command_patterns, ensure_policy_block_prefix};
 pub use path_guard::{
     AI_IGNORE_FILES, AiIgnoreRules, canonicalize_with_nonexistent_tail,
     default_sensitive_file_globs,
 };
-pub use redaction::{Redactor, collect_workspace_env_secrets};
+pub use redaction::{Redactor, collect_workspace_env_secrets, is_valid_explicit_secret};
 
 pub const PLUGIN_ID: &str = "m10_safety_guard";
 
@@ -184,17 +184,18 @@ impl SafetyGuardOptions {
 }
 
 pub struct SafetyGuardPlugin {
-    meta: PluginMetadata,
-    config: SafetyGuardConfig,
-    options: SafetyGuardOptions,
-    hitl: Arc<dyn HitlApprover>,
-    sensitive_globset: GlobSet,
-    high_risk_regexes: Vec<Regex>,
-    hitl_command_regexes: Vec<Regex>,
-    denied_command_regexes: Vec<Regex>,
-    redactor: redaction::Redactor,
-    tool_calls_by_session: Mutex<BTreeMap<SessionId, usize>>,
-    compile_error: Option<String>,
+    pub(super) meta: PluginMetadata,
+    pub(super) config: SafetyGuardConfig,
+    pub(super) options: SafetyGuardOptions,
+    pub(super) hitl: Arc<dyn HitlApprover>,
+    pub(super) sensitive_globset: GlobSet,
+    pub(super) high_risk_regexes: Vec<Regex>,
+    pub(super) hitl_command_regexes: Vec<Regex>,
+    pub(super) denied_command_regexes: Vec<Regex>,
+    pub(super) redactor: redaction::Redactor,
+    pub(super) tool_calls_by_session: Mutex<BTreeMap<SessionId, usize>>,
+    pub(super) compile_error: Option<String>,
+    pub(super) untrusted_flag: AtomicBool,
 }
 
 impl SafetyGuardPlugin {
@@ -243,6 +244,7 @@ impl SafetyGuardPlugin {
             sensitive_globset,
             tool_calls_by_session: Mutex::new(BTreeMap::new()),
             compile_error: compile_error.clone(),
+            untrusted_flag: AtomicBool::new(false),
         };
         (plugin, compile_error)
     }
@@ -294,206 +296,17 @@ impl SafetyGuardPlugin {
         &self.redactor
     }
 
-    async fn log_hook_decision(
-        &self,
-        ctx: &PluginContext,
-        stage: HookStage,
-        decision: &str,
-        reason: String,
-    ) {
-        let _ = ctx
-            .session
-            .append_event(EventEnvelope::new(
-                None,
-                ctx.agent_id.clone(),
-                ctx.executor_kind.clone(),
-                EventPayload::HookDecision {
-                    stage,
-                    plugin_id: PLUGIN_ID.to_owned(),
-                    decision: decision.to_owned(),
-                    reason: Some(reason),
-                },
-            ))
-            .await;
+    pub fn with_untrusted_repo(self, untrusted: bool) -> Self {
+        self.untrusted_flag.store(untrusted, Ordering::Relaxed);
+        self
     }
 
-    async fn check_budget_limits(&self, ctx: &PluginContext, stage: HookStage) -> CoreResult<()> {
-        let (limits, usage) = (
-            ctx.session.budget_limits().await,
-            ctx.session.budget_usage().await,
-        );
-        let max_steps = match (limits.max_steps, self.config.max_steps_override) {
-            (0, Some(o)) => o,
-            (l, Some(o)) => l.min(o),
-            (l, None) => l,
-        };
-        if max_steps > 0 && usage.steps >= max_steps {
-            let reason = format!("budget exceeded: steps {} >= limit {max_steps}", usage.steps);
-            self.log_hook_decision(ctx, stage, "budget_exceeded", reason.clone())
-                .await;
-            return Err(CoreError::BudgetExceeded(reason));
-        }
-        let max_tokens = match (limits.max_tokens, self.config.max_tokens_override) {
-            (0, Some(o)) => o,
-            (l, Some(o)) => l.min(o),
-            (l, None) => l,
-        };
-        if max_tokens > 0 && usage.total_tokens >= max_tokens {
-            let reason = format!(
-                "budget exceeded: tokens {} >= limit {max_tokens}",
-                usage.total_tokens
-            );
-            self.log_hook_decision(ctx, stage, "budget_exceeded", reason.clone())
-                .await;
-            return Err(CoreError::BudgetExceeded(reason));
-        }
-        Ok(())
+    pub fn set_untrusted_repo(&self, untrusted: bool) {
+        self.untrusted_flag.store(untrusted, Ordering::Relaxed);
     }
 
-    async fn check_test_tamper_protection(
-        &self,
-        ctx: &PluginContext,
-        tool_ctx: &ToolContext,
-        call: &ToolCallSpec,
-    ) -> CoreResult<()> {
-        let protect = ctx
-            .metadata
-            .get("protect_existing_tests")
-            .and_then(Value::as_bool)
-            .unwrap_or(self.options.protect_existing_tests);
-        if !protect || !path_guard::WRITE_FILE_TOOLS.contains(&call.name.as_str()) {
-            return Ok(());
-        }
-
-        let canon_wd = canonicalize_with_nonexistent_tail(&tool_ctx.work_dir).ok();
-        let canon_ws = canonicalize_with_nonexistent_tail(&ctx.workspace_root).ok();
-        let read_existing = |raw_path: &str| -> Option<String> {
-            let p = Path::new(raw_path);
-            for (base, canon_base) in [
-                (&tool_ctx.work_dir, canon_wd.as_deref()),
-                (&ctx.workspace_root, canon_ws.as_deref()),
-            ] {
-                let candidate = if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    base.join(p)
-                };
-                let Ok(canon) = canonicalize_with_nonexistent_tail(&candidate) else {
-                    continue;
-                };
-                if let Some(cb) = canon_base
-                    && canon.starts_with(cb)
-                    && canon.is_file()
-                    && let Ok(text) = std::fs::read_to_string(&canon)
-                {
-                    return Some(text);
-                }
-            }
-            None
-        };
-
-        let mut findings: Vec<TestTamperFinding> =
-            detect_tool_test_tampering(&call.name, &call.arguments, read_existing).map_err(
-                |e| {
-                    CoreError::SafetyViolation(format_harness_policy_block(&format!(
-                        "test tamper check failed: {e}"
-                    )))
-                },
-            )?;
-
-        if call.name == "apply_patch" {
-            findings.retain(|f| {
-                tool_ctx.work_dir.join(&f.path).exists()
-                    || ctx.workspace_root.join(&f.path).exists()
-            });
-        }
-
-        if findings.is_empty() {
-            return Ok(());
-        }
-
-        let summary = findings
-            .iter()
-            .map(|f| f.summary.as_str())
-            .collect::<Vec<_>>()
-            .join("; ");
-
-        let (approved, blocked, hitl_note) = if self.options.require_hitl_on_test_tamper {
-            let resp = self
-                .hitl
-                .request_approval(ApprovalRequest {
-                    session_id: ctx.session_id.clone(),
-                    agent_id: ctx.agent_id.clone(),
-                    tool_name: call.name.clone(),
-                    arguments: call.arguments.clone(),
-                    reason: format!(
-                        "protect_existing_tests: {} assertion tamper finding(s) on '{}': {}",
-                        findings.len(),
-                        call.name,
-                        summary
-                    ),
-                })
-                .await?;
-            (resp.approved, !resp.approved, resp.note)
-        } else {
-            (false, false, None)
-        };
-
-        let tamper_key = format!(
-            "safety/test_tamper/{}/{}",
-            ctx.session_id.as_str(),
-            call.call_id.as_str()
-        );
-        let payload = json!({
-            "session_id": ctx.session_id.as_str(),
-            "agent_id": ctx.agent_id.as_str(),
-            "tool_name": call.name,
-            "findings": findings,
-            "summary": summary,
-            "hitl_approved": approved,
-            "blocked": blocked,
-            "timestamp": Utc::now().to_rfc3339(),
-        });
-        ctx.blackboard
-            .write(BlackboardEntry::new(
-                tamper_key,
-                BlackboardLayer::Working,
-                BlackboardEntryKind::Finding,
-                payload,
-                ctx.agent_id.clone(),
-            ))
-            .await?;
-
-        let decision = if approved {
-            "hitl_approved"
-        } else if blocked {
-            "block"
-        } else {
-            "flag_test_tamper"
-        };
-        self.log_hook_decision(
-            ctx,
-            HookStage::WrapToolCall,
-            decision,
-            format!("protect_existing_tests ({call_name}): {summary}", call_name = call.name),
-        )
-        .await;
-
-        if blocked {
-            let detail = hitl_note.unwrap_or_else(|| {
-                format!(
-                    "existing test assertion tampering detected in '{}': {}",
-                    call.name, summary
-                )
-            });
-            return Err(CoreError::HookBlocked {
-                stage: HookStage::WrapToolCall,
-                plugin_id: PLUGIN_ID.to_owned(),
-                reason: ensure_policy_block_prefix(&detail),
-            });
-        }
-
-        Ok(())
+    pub fn is_untrusted_repo(&self) -> bool {
+        self.untrusted_flag.load(Ordering::Relaxed)
     }
 }
 
@@ -686,68 +499,5 @@ impl HarnessPlugin for SafetyGuardPlugin {
             .await
             .remove(&ctx.session_id);
         Ok(())
-    }
-}
-
-pub struct AskUserTool {
-    hitl: Arc<dyn HitlApprover>,
-}
-
-#[async_trait]
-impl Tool for AskUserTool {
-    fn spec(&self) -> ToolSpec {
-        let mut s = BTreeMap::new();
-        s.insert("type".to_owned(), json!("object"));
-        s.insert("properties".to_owned(), json!({
-            "question": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}, "default_option": {"type": "string"}
-        }));
-        s.insert("required".to_owned(), json!(["question"]));
-        ToolSpec::new(
-            "ask_user",
-            "Requests interactive clarification or confirmation from the human operator via HitlApprover.",
-            s,
-        )
-        .with_read_only(true)
-        .with_tags(vec!["hitl".to_owned(), "safety".to_owned()])
-    }
-
-    async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
-        let question = args
-            .get("question")
-            .and_then(Value::as_str)
-            .ok_or_else(|| CoreError::tool("ask_user", "missing required string 'question'"))?
-            .to_owned();
-        let options = args
-            .get("options")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let default_option = args
-            .get("default_option")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let resp = self
-            .hitl
-            .ask_user(AskUserRequest {
-                session_id: ctx.session_id.clone(),
-                agent_id: ctx.agent_id.clone(),
-                question,
-                options,
-                default_option,
-            })
-            .await?;
-        if !resp.answered {
-            return Err(CoreError::HookBlocked {
-                stage: HookStage::WrapToolCall,
-                plugin_id: PLUGIN_ID.to_owned(),
-                reason: ensure_policy_block_prefix(&resp.answer),
-            });
-        }
-        Ok(ToolOutput::ok(resp.answer))
     }
 }

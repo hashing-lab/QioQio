@@ -5,6 +5,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::storage_quota::StorageQuotaConfig;
+
 pub const PLUGIN_ID: &str = "m13_output_compressor";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -88,6 +90,8 @@ pub struct OutputCompressorConfig {
     pub enable_rtk_bridge: bool,
     pub enable_fingerprint_dedup: bool,
     pub terse_worker_mode: bool,
+    #[serde(default)]
+    pub storage_quota: StorageQuotaConfig,
 }
 
 impl Default for OutputCompressorConfig {
@@ -98,11 +102,12 @@ impl Default for OutputCompressorConfig {
                 .map(str::to_owned)
                 .collect(),
             min_compress_bytes: 128,
-            min_spill_bytes: 256,
+            min_spill_bytes: 4096,
             spill_dir_rel: ".qioqio/spills".to_owned(),
             enable_rtk_bridge: false,
             enable_fingerprint_dedup: true,
             terse_worker_mode: false,
+            storage_quota: StorageQuotaConfig::default(),
         }
     }
 }
@@ -125,6 +130,11 @@ impl OutputCompressorConfig {
 
     pub fn with_min_compress_bytes(mut self, bytes: usize) -> Self {
         self.min_compress_bytes = bytes;
+        self
+    }
+
+    pub fn with_storage_quota(mut self, quota: StorageQuotaConfig) -> Self {
+        self.storage_quota = quota;
         self
     }
 }

@@ -235,6 +235,41 @@ impl DefaultSecretRedactor {
             guard.sort_by_key(|item| std::cmp::Reverse(item.len()));
         }
     }
+
+    /// Registers an explicit high-confidence secret (`len >= 4`, excluding common boolean/null
+    /// literals `true`/`false`/`null`/`none`) so short cookies/tokens are always scrubbed.
+    pub fn register_explicit_secret(&self, literal: impl Into<String>) {
+        self.register_explicit_secrets(std::iter::once(literal.into()));
+    }
+
+    /// Batch-registers explicit high-confidence secrets (`len >= 4`, excluding boolean/null literals).
+    pub fn register_explicit_secrets(&self, literals: impl IntoIterator<Item = String>) {
+        if let Ok(mut guard) = self.literals.write() {
+            let mut changed = false;
+            for raw in literals {
+                let trimmed = raw.trim();
+                if is_valid_explicit_secret(trimmed) && !guard.iter().any(|x| x == trimmed) {
+                    guard.push(trimmed.to_owned());
+                    changed = true;
+                }
+            }
+            if changed {
+                guard.sort_by_key(|item| std::cmp::Reverse(item.len()));
+            }
+        }
+    }
+}
+
+/// Returns `true` when an explicitly supplied secret (`>= 4` chars) is valid for literal scrubbing.
+pub fn is_valid_explicit_secret(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 4 {
+        return false;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "true" | "false" | "null" | "none"
+    )
 }
 
 impl OutboundRedactor for DefaultSecretRedactor {

@@ -9,11 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentRunOutcome, ChatMessage, CoreResult, Durability, HarnessPlugin, HookDecision,
-    ModelHookContext, PluginContext, PluginMetadata, ToolCallNext, ToolCallSpec, ToolContext,
-    ToolOutput,
+    AgentRunOutcome, AgentStartContext, ChatMessage, CoreResult, Durability, HarnessPlugin,
+    HookDecision, ModelHookContext, PluginContext, PluginMetadata, ToolCallNext, ToolCallSpec,
+    ToolContext, ToolOutput,
 };
 use serde_json::{Value, json};
+
+use crate::storage_quota::{enforce_local_storage_quota, enforce_spills_dir_quota};
 
 pub use dehydrator::{dehydrate_command_output, detect_command_kind};
 pub use fingerprint::FingerprintTracker;
@@ -132,6 +134,20 @@ impl Default for OutputCompressorPlugin {
 impl HarnessPlugin for OutputCompressorPlugin {
     fn metadata(&self) -> &PluginMetadata {
         &self.meta
+    }
+
+    async fn before_agent(
+        &self,
+        ctx: &PluginContext,
+        _start: &mut AgentStartContext,
+    ) -> CoreResult<HookDecision> {
+        let qroot = ctx.workspace_root.join(".qioqio");
+        let _ = enforce_local_storage_quota(
+            &qroot,
+            Some(ctx.session_id.as_str()),
+            &self.config.storage_quota,
+        );
+        Ok(HookDecision::Continue)
     }
 
     async fn before_model(
@@ -266,6 +282,15 @@ impl HarnessPlugin for OutputCompressorPlugin {
             let spill_abs_path = spill_abs_dir.join(&filename);
             let spill_rel_path = spill_rel_dir.join(&filename);
             tokio::fs::write(&spill_abs_path, raw_content.as_bytes()).await?;
+            let _ = enforce_spills_dir_quota(
+                &spill_abs_dir,
+                self.config.storage_quota.session_spills_quota_bytes,
+            );
+            let _ = enforce_local_storage_quota(
+                &ctx.workspace_root.join(".qioqio"),
+                Some(ctx.session_id.as_str()),
+                &self.config.storage_quota,
+            );
 
             let rel_disp = spill_rel_path.to_string_lossy().replace('\\', "/");
             let pointer = format!(

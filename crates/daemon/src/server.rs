@@ -1,23 +1,20 @@
-use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use async_trait::async_trait;
 use chrono::Utc;
-use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader,
-};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
 
 use qioqio_core::{EventEnvelope, SessionId, SessionStatus};
 
 use crate::backend::{BackendNotification, DaemonSessionBackend, PendingHitlItem};
-use crate::error::{DaemonError, DaemonResult};
+use crate::cold_replay::count_events_jsonl_sync;
+pub use crate::framing::{FrameReader, FrameWriter, NdjsonFrameReader, NdjsonFrameWriter};
 use crate::protocol::{
-    ClientFrame, DefaultSecretRedactor, MAX_FRAME_BYTES, OutboundRedactor, PROTOCOL_VERSION,
-    ServerFrame, SessionStatusSnapshot, constant_time_eq, decode_client_frame,
-    encode_server_frame,
+    ClientFrame, DefaultSecretRedactor, MAX_FRAME_BYTES, OutboundRedactor, ServerFrame,
+    SessionStatusSnapshot, constant_time_eq,
 };
+pub use crate::server_loop::{serve_connection, serve_frame_session};
 use crate::webhook::{WebhookConfig, WebhookDispatcher, WebhookPayload};
 
 /// Configuration for [`DaemonSessionHost`].
@@ -28,6 +25,7 @@ pub struct DaemonHostConfig {
     pub webhook: Option<WebhookConfig>,
     pub broadcast_capacity: usize,
     pub max_frame_bytes: usize,
+    pub max_memory_events: usize,
 }
 
 impl Default for DaemonHostConfig {
@@ -38,6 +36,7 @@ impl Default for DaemonHostConfig {
             webhook: None,
             broadcast_capacity: 1024,
             max_frame_bytes: MAX_FRAME_BYTES,
+            max_memory_events: 4096,
         }
     }
 }
@@ -59,7 +58,8 @@ pub enum LivePush {
 
 struct EventHistory {
     next_seq: u64,
-    events: Vec<(u64, EventEnvelope)>,
+    max_memory_events: usize,
+    events: VecDeque<(u64, EventEnvelope)>,
 }
 
 /// Outcome of handling a single client control frame.
@@ -70,121 +70,6 @@ pub enum CommandOutcome {
     Shutdown,
 }
 
-/// Transport-agnostic frame reader used by [`serve_frame_session`].
-#[async_trait]
-pub trait FrameReader: Send {
-    /// Reads the next client frame, or `Ok(None)` on clean EOF.
-    async fn recv_frame(&mut self) -> DaemonResult<Option<ClientFrame>>;
-}
-
-/// Transport-agnostic frame writer used by [`serve_frame_session`].
-#[async_trait]
-pub trait FrameWriter: Send {
-    /// Redacts and transmits a server frame.
-    async fn send_frame(
-        &mut self,
-        frame: &ServerFrame,
-        redactor: &dyn OutboundRedactor,
-    ) -> DaemonResult<()>;
-}
-
-/// Cancel-safe UTF-8 NDJSON frame reader that tolerates `\r\n` and `\n`.
-pub struct NdjsonFrameReader<R> {
-    reader: BufReader<R>,
-    buf: Vec<u8>,
-    max_bytes: usize,
-}
-
-impl<R: AsyncRead + Unpin + Send> NdjsonFrameReader<R> {
-    /// Wraps an async byte stream for bounded NDJSON frame reading.
-    pub fn new(reader: R, max_bytes: usize) -> Self {
-        Self {
-            reader: BufReader::new(reader),
-            buf: Vec::new(),
-            max_bytes,
-        }
-    }
-}
-
-#[async_trait]
-impl<R: AsyncRead + Unpin + Send> FrameReader for NdjsonFrameReader<R> {
-    async fn recv_frame(&mut self) -> DaemonResult<Option<ClientFrame>> {
-        loop {
-            let line = loop {
-                let available = self.reader.fill_buf().await?;
-                if available.is_empty() {
-                    if self.buf.is_empty() {
-                        return Ok(None);
-                    }
-                    let taken = std::mem::take(&mut self.buf);
-                    break taken;
-                }
-                if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-                    let take = pos + 1;
-                    if self.buf.len().saturating_add(take) > self.max_bytes {
-                        self.buf.clear();
-                        return Err(DaemonError::Protocol(format!(
-                            "NDJSON frame exceeds max size of {} bytes",
-                            self.max_bytes
-                        )));
-                    }
-                    self.buf.extend_from_slice(&available[..take]);
-                    self.reader.consume(take);
-                    let taken = std::mem::take(&mut self.buf);
-                    break taken;
-                }
-                if self.buf.len().saturating_add(available.len()) > self.max_bytes {
-                    self.buf.clear();
-                    return Err(DaemonError::Protocol(format!(
-                        "NDJSON frame exceeds max size of {} bytes",
-                        self.max_bytes
-                    )));
-                }
-                let len = available.len();
-                self.buf.extend_from_slice(available);
-                self.reader.consume(len);
-            };
-
-            let mut bytes = line;
-            while matches!(bytes.last(), Some(b'\n' | b'\r')) {
-                bytes.pop();
-            }
-            if bytes.is_empty() {
-                continue;
-            }
-            let text = String::from_utf8(bytes)
-                .map_err(|e| DaemonError::Protocol(format!("invalid UTF-8 frame: {e}")))?;
-            return Ok(Some(decode_client_frame(&text)?));
-        }
-    }
-}
-
-/// UTF-8 NDJSON frame writer emitting compact `\n`-terminated frames through [`OutboundRedactor`].
-pub struct NdjsonFrameWriter<W> {
-    writer: W,
-}
-
-impl<W: AsyncWrite + Unpin + Send> NdjsonFrameWriter<W> {
-    /// Wraps an async byte sink for NDJSON frame writing.
-    pub fn new(writer: W) -> Self {
-        Self { writer }
-    }
-}
-
-#[async_trait]
-impl<W: AsyncWrite + Unpin + Send> FrameWriter for NdjsonFrameWriter<W> {
-    async fn send_frame(
-        &mut self,
-        frame: &ServerFrame,
-        redactor: &dyn OutboundRedactor,
-    ) -> DaemonResult<()> {
-        let encoded = encode_server_frame(frame, redactor)?;
-        self.writer.write_all(encoded.as_bytes()).await?;
-        self.writer.flush().await?;
-        Ok(())
-    }
-}
-
 /// Stateful host bridging a [`DaemonSessionBackend`] to multiple concurrently attached clients.
 pub struct DaemonSessionHost {
     backend: Arc<dyn DaemonSessionBackend>,
@@ -193,7 +78,7 @@ pub struct DaemonSessionHost {
     history: RwLock<EventHistory>,
     live_tx: broadcast::Sender<LivePush>,
     write_lock: Mutex<()>,
-    attached_clients: AtomicUsize,
+    pub(crate) attached_clients: AtomicUsize,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -205,6 +90,12 @@ impl DaemonSessionHost {
         config: DaemonHostConfig,
     ) -> Arc<Self> {
         let capacity = config.broadcast_capacity.max(16);
+        let max_memory_events = config.max_memory_events.max(1);
+        let initial_persisted = backend
+            .event_log_path()
+            .as_deref()
+            .map(count_events_jsonl_sync)
+            .unwrap_or(0);
         let (live_tx, _) = broadcast::channel(capacity);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let webhook = config
@@ -217,8 +108,9 @@ impl DaemonSessionHost {
             config,
             webhook,
             history: RwLock::new(EventHistory {
-                next_seq: 1,
-                events: Vec::new(),
+                next_seq: initial_persisted.saturating_add(1),
+                max_memory_events,
+                events: VecDeque::with_capacity(max_memory_events.min(4096)),
             }),
             live_tx,
             write_lock: Mutex::new(()),
@@ -256,7 +148,10 @@ impl DaemonSessionHost {
                 let mut guard = self.history.write().await;
                 let seq = guard.next_seq;
                 guard.next_seq = guard.next_seq.saturating_add(1);
-                guard.events.push((seq, event.clone()));
+                guard.events.push_back((seq, event.clone()));
+                while guard.events.len() > guard.max_memory_events {
+                    guard.events.pop_front();
+                }
                 let _ = self.live_tx.send(LivePush::Event { seq, event });
             }
             BackendNotification::PendingHitl(item) => {
@@ -334,15 +229,65 @@ impl DaemonSessionHost {
         self.history.read().await.next_seq.saturating_sub(1)
     }
 
-    /// Returns all events with sequence strictly greater than `after_seq`.
+    /// Returns all events with sequence strictly greater than `after_seq`, transparently falling
+    /// back to persisted `events.jsonl` if memory sliding window has evicted earlier sequences.
     pub async fn events_after(&self, after_seq: u64) -> Vec<(u64, EventEnvelope)> {
-        let guard = self.history.read().await;
-        guard
-            .events
-            .iter()
-            .filter(|(seq, _)| *seq > after_seq)
-            .cloned()
-            .collect()
+        let (head, oldest_mem_seq, mem_events) = {
+            let guard = self.history.read().await;
+            let head = guard.next_seq.saturating_sub(1);
+            let oldest = guard.events.front().map(|(seq, _)| *seq);
+            let mem: Vec<(u64, EventEnvelope)> = guard
+                .events
+                .iter()
+                .filter(|(seq, _)| *seq > after_seq)
+                .cloned()
+                .collect();
+            (head, oldest, mem)
+        };
+        self.collect_catchup_from_snapshot(after_seq, head, oldest_mem_seq, mem_events)
+            .await
+    }
+
+    async fn collect_catchup_from_snapshot(
+        &self,
+        after_seq: u64,
+        head: u64,
+        oldest_mem_seq: Option<u64>,
+        mem_events: Vec<(u64, EventEnvelope)>,
+    ) -> Vec<(u64, EventEnvelope)> {
+        let cold_up_to = match oldest_mem_seq {
+            Some(oldest) if after_seq.saturating_add(1) < oldest => Some(oldest.saturating_sub(1)),
+            None if after_seq < head => Some(head),
+            _ => None,
+        };
+        let Some(up_to) = cold_up_to else {
+            return mem_events;
+        };
+        let cold = match self
+            .backend
+            .replay_persisted_events(after_seq, Some(up_to))
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(
+                    after_seq,
+                    up_to,
+                    error = %err,
+                    "cold events.jsonl replay failed; serving memory buffer only"
+                );
+                Vec::new()
+            }
+        };
+        let mut combined = Vec::with_capacity(cold.len().saturating_add(mem_events.len()));
+        let mut last_seq = after_seq;
+        for (seq, ev) in cold.into_iter().chain(mem_events) {
+            if seq > last_seq {
+                last_seq = seq;
+                combined.push((seq, ev));
+            }
+        }
+        combined
     }
 
     /// Subscribes to daemon shutdown notifications.
@@ -355,7 +300,7 @@ impl DaemonSessionHost {
         let _ = self.shutdown_tx.send(true);
     }
 
-    fn verify_auth(&self, provided: Option<&str>) -> bool {
+    pub(crate) fn verify_auth(&self, provided: Option<&str>) -> bool {
         match &self.config.auth_token {
             None => true,
             Some(expected) => match provided {
@@ -365,7 +310,7 @@ impl DaemonSessionHost {
         }
     }
 
-    async fn attach_handshake(
+    pub(crate) async fn attach_handshake(
         &self,
         from_seq: u64,
     ) -> (
@@ -374,18 +319,22 @@ impl DaemonSessionHost {
         Vec<PendingHitlItem>,
         broadcast::Receiver<LivePush>,
     ) {
-        let (catchup, current_head_seq, live_rx) = {
+        let (mem_catchup, current_head_seq, oldest_mem_seq, live_rx) = {
             let guard = self.history.read().await;
             let live_rx = self.live_tx.subscribe();
             let head = guard.next_seq.saturating_sub(1);
+            let oldest = guard.events.front().map(|(seq, _)| *seq);
             let catchup: Vec<(u64, EventEnvelope)> = guard
                 .events
                 .iter()
                 .filter(|(seq, _)| *seq > from_seq)
                 .cloned()
                 .collect();
-            (catchup, head, live_rx)
+            (catchup, head, oldest, live_rx)
         };
+        let catchup = self
+            .collect_catchup_from_snapshot(from_seq, current_head_seq, oldest_mem_seq, mem_catchup)
+            .await;
 
         let pending = self.backend.pending_hitl().await;
         let status = self.backend.status().await;
@@ -409,7 +358,7 @@ impl DaemonSessionHost {
         (welcome, catchup, pending, live_rx)
     }
 
-    async fn handle_client_command(&self, frame: ClientFrame) -> CommandOutcome {
+    pub(crate) async fn handle_client_command(&self, frame: ClientFrame) -> CommandOutcome {
         match frame {
             ClientFrame::Hello { .. } => CommandOutcome::Reply(Box::new(ServerFrame::Error {
                 code: "unexpected_hello".to_owned(),
@@ -498,228 +447,4 @@ impl DaemonSessionHost {
             }
         }
     }
-}
-
-struct AttachedGuard<'a> {
-    counter: &'a AtomicUsize,
-}
-
-impl<'a> AttachedGuard<'a> {
-    fn acquire(counter: &'a AtomicUsize) -> Self {
-        counter.fetch_add(1, Ordering::SeqCst);
-        Self { counter }
-    }
-}
-
-impl Drop for AttachedGuard<'_> {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// Serves a single NDJSON stream client connection (IPC socket, named pipe, or stdio tunnel).
-pub async fn serve_connection<R, W>(
-    host: Arc<DaemonSessionHost>,
-    reader: R,
-    writer: W,
-) -> DaemonResult<()>
-where
-    R: AsyncRead + Unpin + Send,
-    W: AsyncWrite + Unpin + Send,
-{
-    let frame_reader = NdjsonFrameReader::new(reader, host.max_frame_bytes());
-    let frame_writer = NdjsonFrameWriter::new(writer);
-    serve_frame_session(host, frame_reader, frame_writer).await
-}
-
-/// Shared protocol loop for both NDJSON streams and WebSocket connections.
-pub async fn serve_frame_session<R, W>(
-    host: Arc<DaemonSessionHost>,
-    mut reader: R,
-    mut writer: W,
-) -> DaemonResult<()>
-where
-    R: FrameReader,
-    W: FrameWriter,
-{
-    let redactor = host.redactor();
-
-    let first = match reader.recv_frame().await {
-        Ok(Some(frame)) => frame,
-        Ok(None) => return Ok(()),
-        Err(err) => {
-            let _ = writer
-                .send_frame(
-                    &ServerFrame::Error {
-                        code: "invalid_hello".to_owned(),
-                        message: err.to_string(),
-                    },
-                    redactor,
-                )
-                .await;
-            return Err(err);
-        }
-    };
-
-    let (protocol_version, auth_token, subscribe_from_seq) = match first {
-        ClientFrame::Hello {
-            protocol_version,
-            auth_token,
-            subscribe_from_seq,
-            ..
-        } => (protocol_version, auth_token, subscribe_from_seq),
-        _ => {
-            let err_frame = ServerFrame::Error {
-                code: "expected_hello".to_owned(),
-                message: "first client frame must be hello".to_owned(),
-            };
-            let _ = writer.send_frame(&err_frame, redactor).await;
-            return Err(DaemonError::Protocol(
-                "first client frame must be hello".to_owned(),
-            ));
-        }
-    };
-
-    if protocol_version != PROTOCOL_VERSION {
-        let err_frame = ServerFrame::Error {
-            code: "unsupported_protocol_version".to_owned(),
-            message: format!(
-                "unsupported protocol version {protocol_version}; daemon speaks {PROTOCOL_VERSION}"
-            ),
-        };
-        let _ = writer.send_frame(&err_frame, redactor).await;
-        return Err(DaemonError::Protocol(format!(
-            "unsupported protocol version {protocol_version}"
-        )));
-    }
-
-    if !host.verify_auth(auth_token.as_deref()) {
-        let err_frame = ServerFrame::Error {
-            code: "unauthorized".to_owned(),
-            message: "invalid or missing auth token".to_owned(),
-        };
-        let _ = writer.send_frame(&err_frame, redactor).await;
-        return Err(DaemonError::Unauthorized(
-            "invalid or missing auth token".to_owned(),
-        ));
-    }
-
-    let _guard = AttachedGuard::acquire(&host.attached_clients);
-    let (welcome, catchup, pending_hitl, mut live_rx) =
-        host.attach_handshake(subscribe_from_seq).await;
-    writer.send_frame(&welcome, redactor).await?;
-
-    let mut last_sent_seq = subscribe_from_seq;
-    for (seq, event) in catchup {
-        if seq > last_sent_seq {
-            last_sent_seq = seq;
-            writer
-                .send_frame(&ServerFrame::EventDelta { seq, event }, redactor)
-                .await?;
-        }
-    }
-
-    let mut sent_hitl_ids = HashSet::new();
-    for item in pending_hitl {
-        if sent_hitl_ids.insert(item.request_id.clone()) {
-            writer
-                .send_frame(
-                    &ServerFrame::PendingHitl {
-                        request_id: item.request_id,
-                        prompt: item.prompt,
-                        high_risk_reason: item.high_risk_reason,
-                    },
-                    redactor,
-                )
-                .await?;
-        }
-    }
-
-    let mut shutdown_rx = host.subscribe_shutdown();
-    loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-
-        tokio::select! {
-            incoming = reader.recv_frame() => {
-                match incoming {
-                    Ok(Some(frame)) => {
-                        match host.handle_client_command(frame).await {
-                            CommandOutcome::None => {}
-                            CommandOutcome::Reply(reply) => {
-                                writer.send_frame(&reply, redactor).await?;
-                            }
-                            CommandOutcome::Detach | CommandOutcome::Shutdown => {
-                                break;
-                            }
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        let _ = writer.send_frame(
-                            &ServerFrame::Error {
-                                code: "protocol_error".to_owned(),
-                                message: err.to_string(),
-                            },
-                            redactor,
-                        ).await;
-                        return Err(err);
-                    }
-                }
-            }
-            pushed = live_rx.recv() => {
-                match pushed {
-                    Ok(LivePush::Event { seq, event }) => {
-                        if seq > last_sent_seq {
-                            last_sent_seq = seq;
-                            writer
-                                .send_frame(&ServerFrame::EventDelta { seq, event }, redactor)
-                                .await?;
-                        }
-                    }
-                    Ok(LivePush::PendingHitl(item)) => {
-                        if sent_hitl_ids.insert(item.request_id.clone()) {
-                            writer
-                                .send_frame(
-                                    &ServerFrame::PendingHitl {
-                                        request_id: item.request_id,
-                                        prompt: item.prompt,
-                                        high_risk_reason: item.high_risk_reason,
-                                    },
-                                    redactor,
-                                )
-                                .await?;
-                        }
-                    }
-                    Ok(LivePush::ActionableAlert { kind, message, options }) => {
-                        writer
-                            .send_frame(
-                                &ServerFrame::ActionableAlert { kind, message, options },
-                                redactor,
-                            )
-                            .await?;
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        for (seq, event) in host.events_after(last_sent_seq).await {
-                            if seq > last_sent_seq {
-                                last_sent_seq = seq;
-                                writer
-                                    .send_frame(&ServerFrame::EventDelta { seq, event }, redactor)
-                                    .await?;
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-            }
-        }
-    }
-
-    Ok(())
 }
