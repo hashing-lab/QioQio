@@ -91,8 +91,15 @@ pub fn expand_at_file_references(workdir: &Path, input: &str) -> String {
             continue;
         };
         let truncated = bytes.len() > DEFAULT_MAX_ATTACH_BYTES;
-        let slice = &bytes[..bytes.len().min(DEFAULT_MAX_ATTACH_BYTES)];
-        let Ok(text) = std::str::from_utf8(slice) else {
+        let max = bytes.len().min(DEFAULT_MAX_ATTACH_BYTES);
+        // The size cap must not cut through a multi-byte char: back the cut off to the last
+        // complete char instead of silently dropping the whole (CJK / emoji) attachment.
+        let cut = match std::str::from_utf8(&bytes[..max]) {
+            Ok(_) => max,
+            Err(e) if truncated && e.error_len().is_none() => e.valid_up_to(),
+            Err(_) => continue,
+        };
+        let Ok(text) = std::str::from_utf8(&bytes[..cut]) else {
             continue;
         };
         attached.push((cleaned.to_owned(), text.to_owned(), truncated));
@@ -125,7 +132,8 @@ pub fn complete_at_file_token(
     let slice = &line[..safe_pos];
     let token_start = slice
         .rfind(char::is_whitespace)
-        .map_or(0, |idx| idx + 1);
+        // NBSP / U+3000 / U+2028 are 2-3 bytes wide: step over the whole char, not one byte.
+        .map_or(0, |idx| idx + slice[idx..].chars().next().map_or(0, char::len_utf8));
     let token = &slice[token_start..];
     let needle = token.strip_prefix('@')?;
     let needle_lower = needle.to_ascii_lowercase();

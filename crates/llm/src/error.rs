@@ -1,5 +1,7 @@
 use qioqio_core::CoreError;
 
+use crate::output_ceiling::{RejectionFacts, truncated_tool_calls, usage_from_body};
+
 fn extract_http_status_code(err: &genai::Error) -> Option<u16> {
     if let Some(status) = err.status() {
         return Some(status.as_u16());
@@ -69,5 +71,26 @@ pub(crate) fn map_genai_error(err: genai::Error) -> CoreError {
             CoreError::Model(format!("[permanent:client] {err}"))
         }
         _ => CoreError::Model(err.to_string()),
+    }
+}
+
+/// Transport-neutral facts for the output-ceiling manager, read off the raw error before
+/// it is flattened into a `CoreError`.
+pub(crate) fn rejection_facts(err: &genai::Error) -> RejectionFacts {
+    let (truncated_tool_calls, usage) = match err {
+        // HTTP 200 whose body could not be turned into a response: the only way a tool
+        // call cut off by the output ceiling shows up in non-streaming mode.
+        genai::Error::ChatResponseGeneration { response_body, .. } => (
+            truncated_tool_calls(response_body),
+            usage_from_body(response_body),
+        ),
+        _ => (None, (0, 0)),
+    };
+    RejectionFacts {
+        http_status: extract_http_status_code(err),
+        text: err.to_string(),
+        truncated_tool_calls,
+        usage,
+        estimated_input_tokens: None,
     }
 }

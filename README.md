@@ -12,6 +12,7 @@
 
 - **无重型 RAG / 无向量库**：不使用 Qdrant、pgvector、Neo4j 或常驻 Embedding 索引；坚持 `ripgrep` / `ast-grep` 实时精确检索、`SKILL.md` 三阶段渐进披露、共享黑板（`JSONL+Git` / `SQLite WAL`）与文件状态。
 - **无 `cdylib` 热插拔**：内置 `M01`–`M13` 插件全部为静态编译的异步 `HarnessPlugin` Trait 对象，支持 **5 层声明式 TOML 装配**（`CoreDefaults -> User ($QIOQIO_HOME/config.toml) -> Model -> Scenario -> Project (.qioqio/profile.toml) + Overlays`）与运行期交互式可逆启停（`🟢 Live` / `🟡 Reset Prefix`），并集成 `M13` 输出压缩省流、`mux_session` 持久交互终端、`spawn_subagent` 与内置安全/CTF 技能包（`skills/`）。
+- **持久终端三后端自适应（`mux_session` v0.7.0）**：宿主机优先路由——Unix `tmux`（私有 `-S` socket）-> 宿主 `rmux`（`rmux-sdk` 原生异步客户端，Windows 下 ConPTY + Named Pipe 优先）-> 内置 `rightkit-pty` + `vt100` 屏幕仿真兜底；`send_keys` 以 `<= 512B` UTF-8 对齐分块 + `2ms` 微节流绕过内核 `ICANON` 4096B/1024B 单行截断，`> 3KiB` 大载荷自动经沙箱临时文件 `load-buffer`/`paste-buffer -d` 桥接（70 KiB+ 零丢失），内置兜底的 `capture_pane` 输出经 `vt100` 仿真净化（`` 进度条覆写、退格与光标移动后仍是干净文本），并新增 `wait_for`（子串/正则 + 超时）动作与 `/doctor` 后端探测。
 - **后台守护进程与随处接管（`daemon` / `attach`）**：内置 `qioqio-daemon` 支持本地 IPC、SSH `stdio`、鉴权 WebSocket 与断线增量 `--from-seq` 追平及 `/detach`。
 - **树状事件溯源**：全量事件以不可变 `EventEnvelope` 写入 `events.jsonl`（配合 `<log>.head` 原子 sidecar），支持 `replay` 与 `tree --rollback` 无损分叉回放。
 - **KV-Cache 优先纪律**：`static_system_prefix` 严格静态，工具 Schema 按 `BTreeMap` 递归规范化排序，角色/延迟工具可见性通过 `visible_tool_mask` 控制。
@@ -33,7 +34,8 @@
 | `sg` (`ast-grep`) | `M01` (`ast_grep_wrapper`) 语法结构搜索 | 设置 `enable_ast_grep = false` 或跳过调用 |
 | `docker` | `sandbox.kind = "docker"`（`pentest-ctf` 默认） | 执行 Docker 沙箱时报错（可改用 `local`） |
 | `npx` / 各 ACP 二进制 | 外接 `claude-agent-acp`、`codex-acp`、`pi-acp`、`gemini-cli`、`opencode` | 仅使用 `native` 执行器时无需安装 |
-| `tmux` | `mux_session` 持久交互终端后端（可选） | 缺失时自动回退内置跨平台 `mux` 持久终端引擎，非阻塞 |
+| `tmux` | `mux_session` 持久交互终端宿主后端（Unix `Auto` 路由首选，私有 `-S` socket 隔离） | 自动降级到 `rmux` 或内置 `vt100` 兜底引擎，非阻塞 |
+| `rmux` / `rmux-daemon` | `mux_session` 次选宿主后端（`rmux-sdk` 原生异步客户端 + 沙箱隔离 socket；Windows `Auto` 首选 ConPTY + Named Pipe） | 自动降级到 `tmux`（Unix）或内置 `vt100` 兜底引擎，非阻塞 |
 | `heimdall`（`heimdall-rs`）/ `forge` / `slither` / `aderyn` | 智能合约反编译、Foundry 测试与静态安全审计（`code-audit` / `smart-contract-audit` 技能） | 非阻塞；`/doctor` 自动探测版本并在缺失时跳过 |
 
 ### 编译命令
@@ -232,5 +234,6 @@ export ANTHROPIC_API_KEY="sk-..."
 | [docs/EXTENDING.md](docs/EXTENDING.md) | `SKILL.md` 三阶段技能包、`/distill`（`ACE-Lite`）自进化与内置 `HarnessPlugin` 开发/注册规范 |
 | [docs/SECURITY_AND_SANDBOX.md](docs/SECURITY_AND_SANDBOX.md) | M10 Fail-Closed 安全围栏、3 层沙箱、`ScopedNetProxy` 拦截横幅、宿主机凭据隔离与渗透沙箱清单 |
 | [docs/EXTERNAL_AGENTS.md](docs/EXTERNAL_AGENTS.md) | Claude Code / Pi-Agent / Codex / Gemini CLI / OpenCode ACP 接入与排障手册 |
-| [docs/PROTOCOLS_AND_SCHEMAS.md](docs/PROTOCOLS_AND_SCHEMAS.md) | CLI 12 子命令（含 `setup`、`daemon`、`attach` 与交互 Slash 命令）、`bb-mcp` 工具 Schema 与树状事件日志规范 |
+| [docs/PROTOCOLS_AND_SCHEMAS.md](docs/PROTOCOLS_AND_SCHEMAS.md) | CLI 13 子命令（含 `setup`、`daemon`、`attach`、`curate` 与交互 Slash 命令）、`bb-mcp` 工具 Schema 与树状事件日志规范 |
+| [docs/REDTEAM_AUDIT_REPORT.md](docs/REDTEAM_AUDIT_REPORT.md) | 红队审计总报告：23 个已确认漏洞的根因分析、修复补丁与 131 条无条件常驻回归门禁索引 |
 | [DELIVERY_SUMMARY.md](DELIVERY_SUMMARY.md) | 首版交付里程碑归档记录（含各 Crate 文件清单与原始验收报告） |

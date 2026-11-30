@@ -156,6 +156,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "async-channel"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -307,6 +313,15 @@ name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
+name = "bincode"
+version = "1.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "bit-set"
@@ -2466,7 +2481,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-adapters"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -2487,7 +2502,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-cli"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2519,13 +2534,13 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
- "unicode-width",
+ "unicode-width 0.2.3",
  "yaml_serde",
 ]
 
 [[package]]
 name = "qioqio-core"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2539,7 +2554,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-daemon"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2561,7 +2576,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-evals"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2581,14 +2596,16 @@ dependencies = [
 
 [[package]]
 name = "qioqio-llm"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "futures",
  "genai",
  "qioqio-core",
+ "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2596,7 +2613,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-plugins"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2619,7 +2636,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-profiles"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "qioqio-core",
@@ -2633,7 +2650,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-sandbox"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2652,7 +2669,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-tools"
-version = "0.4.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -2662,12 +2679,14 @@ dependencies = [
  "qioqio-sandbox",
  "regex",
  "rightkit-pty",
+ "rmux-sdk",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "vt100",
  "yaml_serde",
 ]
 
@@ -2864,7 +2883,7 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-segmentation",
  "unicode-truncate",
- "unicode-width",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -2927,7 +2946,7 @@ dependencies = [
  "strum",
  "time",
  "unicode-segmentation",
- "unicode-width",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -3127,6 +3146,74 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmux-ipc"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31f63795a405962308478f28ae2551d8e3f73ac8827c6f838f7b8083085ba2a6"
+dependencies = [
+ "getrandom 0.3.4",
+ "libc",
+ "rmux-os",
+ "rustix",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rmux-os"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d7017db3e6cfb59857df098ece53d22e31bdf8cd10c63dadb50ae1a140e1ce2"
+dependencies = [
+ "libc",
+ "rmux-types",
+ "rustix",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rmux-proto"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf07fafa60cc2b10f6630d400acb85b472dc1d981866c5396d21cc03f6176489"
+dependencies = [
+ "bincode",
+ "rmux-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rmux-sdk"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0684ac39de5e707a3dfe6e21ef14299e9540097ed27d5de33300ab8eca50df3"
+dependencies = [
+ "libc",
+ "rmux-ipc",
+ "rmux-os",
+ "rmux-proto",
+ "rustix",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rmux-types"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c591db0342827ab26e271262d3ecad75c72b6299e865ee45b2a15d9db85f3db"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3263,7 +3350,7 @@ dependencies = [
  "nix 0.31.4",
  "radix_trie",
  "unicode-segmentation",
- "unicode-width",
+ "unicode-width 0.2.3",
  "utf8parse",
  "windows-sys 0.61.2",
 ]
@@ -4219,8 +4306,14 @@ checksum = "16b380a1238663e5f8a691f9039c73e1cdae598a30e9855f541d29b08b53e9a5"
 dependencies = [
  "itertools",
  "unicode-segmentation",
- "unicode-width",
+ "unicode-width 0.2.3",
 ]
+
+[[package]]
+name = "unicode-width"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7dd6e30e90baa6f72411720665d41d89b9a3d039dc45b8faea1ddd07f617f6af"
 
 [[package]]
 name = "unicode-width"
@@ -4313,6 +4406,39 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vt100"
+version = "0.15.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84cd863bf0db7e392ba3bd04994be3473491b31e66340672af5d11943c6274de"
+dependencies = [
+ "itoa",
+ "log",
+ "unicode-width 0.1.14",
+ "vte",
+]
+
+[[package]]
+name = "vte"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5022b5fbf9407086c180e9557be968742d839e68346af7792b8592489732197"
+dependencies = [
+ "arrayvec",
+ "utf8parse",
+ "vte_generate_state_changes",
+]
+
+[[package]]
+name = "vte_generate_state_changes"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e369bee1b05d510a7b4ed645f5faa90619e05437111783ea5848f28d97d3c2e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+]
 
 [[package]]
 name = "vtparse"

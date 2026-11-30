@@ -37,6 +37,10 @@ pub struct RecoveryTrace {
     pub verification_steps: Vec<String>,
     pub final_summary: String,
     pub tools_involved: Vec<String>,
+    /// Tool errors + failed verifications + retry decisions inside the turn.
+    pub failed_attempts: usize,
+    /// Skills successfully activated with `skill_load` during the turn (in order, deduped).
+    pub activated_skills: Vec<String>,
 }
 
 /// Strictly validates `<skill-name>` as a single safe directory segment `[A-Za-z0-9_-]+`
@@ -115,28 +119,54 @@ fn analyze_turn_recovery(
 ) -> Option<RecoveryTrace> {
     let mut last_failure_pos: Option<usize> = None;
     let mut last_verif_passed: Option<bool> = None;
+    let mut failed_attempts = 0usize;
     let mut call_args: BTreeMap<String, String> = BTreeMap::new();
+    let mut skill_load_calls: Vec<(String, String)> = Vec::new();
+    let mut activated_skills: Vec<String> = Vec::new();
 
     for (pos, ev) in events.iter().enumerate() {
         match &ev.payload {
             EventPayload::ToolCall {
-                call_id, arguments, ..
+                call_id,
+                tool_name,
+                arguments,
             } => {
                 call_args.insert(call_id.as_str().to_owned(), format_args_preview(arguments));
+                if tool_name == "skill_load"
+                    && let Some(name) = arguments.get("name").and_then(|v| v.as_str())
+                    && !skill_load_calls.iter().any(|(cid, _)| cid == call_id.as_str())
+                {
+                    skill_load_calls.push((call_id.as_str().to_owned(), name.to_owned()));
+                }
             }
-            EventPayload::ToolResult { output, .. } if output.is_error => {
+            EventPayload::ToolResult {
+                call_id, output, ..
+            } if output.is_error => {
                 last_failure_pos = Some(pos);
+                failed_attempts += 1;
+            }
+            EventPayload::ToolResult { call_id, .. } => {
+                // Only successful loads activate a skill; a failed load leaves no trace.
+                if let Some((_, name)) = skill_load_calls
+                    .iter()
+                    .find(|(cid, _)| cid == call_id.as_str())
+                    && !activated_skills.contains(name)
+                {
+                    activated_skills.push(name.clone());
+                }
             }
             EventPayload::VerificationResult { passed, .. } => {
                 last_verif_passed = Some(*passed);
                 if !*passed {
                     last_failure_pos = Some(pos);
+                    failed_attempts += 1;
                 }
             }
             EventPayload::HookDecision { decision, .. }
                 if decision.eq_ignore_ascii_case("retry") =>
             {
                 last_failure_pos = Some(pos);
+                failed_attempts += 1;
             }
             _ => {}
         }
@@ -234,6 +264,8 @@ fn analyze_turn_recovery(
         verification_steps,
         final_summary,
         tools_involved: tools.into_iter().collect(),
+        failed_attempts,
+        activated_skills,
     })
 }
 
@@ -311,6 +343,7 @@ pub fn build_distilled_skill_md(
         tags,
         triggers,
         appendices: BTreeMap::new(),
+        pinned: false,
     };
     let yaml_raw = yaml_serde::to_string(&fm)?;
     let yaml_clean = yaml_raw

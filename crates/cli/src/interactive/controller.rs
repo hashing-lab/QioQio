@@ -21,7 +21,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use crate::commands::ChatArgs;
 use crate::i18n::Locale;
 use crate::interactive::backend_hook::ControllerBackendHook;
+use crate::interactive::curate::CuratorPlan;
 use crate::interactive::distill::PendingDistillSkill;
+use crate::interactive::distill_patch::PendingSkillPatch;
 pub use crate::interactive::history::{RunUiState, SessionMetrics, TranscriptEntry, TranscriptKind};
 use crate::interactive::history::{
     InteractiveHistoryPlugin, PersistentSandboxPlugin, ProxyObserverTx, event_to_transcript_entry,
@@ -122,6 +124,10 @@ pub enum ControllerEvent {
     },
     NlDiffConfirmRequested(crate::interactive::settings::PendingSettingsDiff),
     DistillConfirmRequested(PendingDistillSkill),
+    CurateConfirmRequested(CuratorPlan),
+    SkillPatchConfirmRequested(PendingSkillPatch),
+    /// Non-blocking idle suggestion to run `/curate` (`None` clears it).
+    CurateHint(Option<String>),
     InterceptionRequested(InterceptionBanner),
     HudUpdated(SwarmHudState),
     RewindTimelineUpdated(Vec<RewindTurnNode>),
@@ -315,6 +321,8 @@ pub(super) struct ActorState {
     pub(super) turn05_attempted: bool,
     pub(super) turn05_snapshot: Option<Turn05RollbackSnapshot>,
     pub(super) qioqio_home: PathBuf,
+    /// True when `$QIOQIO_HOME` was supplied explicitly (gates skill telemetry persistence).
+    pub(super) qioqio_home_explicit: bool,
     pub(super) workdir: PathBuf,
     pub(super) session_dir: PathBuf,
     pub(super) session_id: SessionId,

@@ -9,7 +9,9 @@ use crate::auth::scanner::ScannerEnv;
 use crate::i18n::{Locale, TextKey, tr};
 use crate::interactive::clipboard_notify::{encode_osc52, extract_last_code_or_reply};
 use crate::interactive::controller::{RunUiState, SessionMetrics};
+use crate::interactive::curate::CuratorPlan;
 use crate::interactive::distill::PendingDistillSkill;
+use crate::interactive::distill_patch::PendingSkillPatch;
 use crate::interactive::file_picker::list_workspace_files;
 pub use crate::interactive::hitl::PendingHitlModal;
 use crate::interactive::hud::SwarmHudState;
@@ -56,6 +58,10 @@ pub struct ChatAppState {
     pub palette: Option<PaletteState>,
     pub pending_nl_diff: Option<PendingSettingsDiff>,
     pub pending_distill: Option<PendingDistillSkill>,
+    pub pending_curate: Option<CuratorPlan>,
+    pub pending_skill_patch: Option<PendingSkillPatch>,
+    /// Non-blocking idle suggestion to run `/curate` (rendered above the composer).
+    pub curate_hint: Option<String>,
     pub pending_interception: Option<InterceptionBanner>,
     pub profile_snapshot: ProfileConfig,
     pub user_aux: UserAuxConfig,
@@ -113,6 +119,9 @@ impl ChatAppState {
             palette: None,
             pending_nl_diff: None,
             pending_distill: None,
+            pending_curate: None,
+            pending_skill_patch: None,
+            curate_hint: None,
             pending_interception: None,
             profile_snapshot,
             user_aux: UserAuxConfig::default(),
@@ -212,6 +221,20 @@ impl ChatAppState {
     pub fn preview_distill_skill(&mut self, pending: PendingDistillSkill) {
         self.palette = None;
         self.pending_distill = Some(pending);
+    }
+
+    pub fn preview_curate_plan(&mut self, plan: CuratorPlan) {
+        self.palette = None;
+        self.pending_curate = Some(plan);
+    }
+
+    pub fn preview_skill_patch(&mut self, pending: PendingSkillPatch) {
+        self.palette = None;
+        self.pending_skill_patch = Some(pending);
+    }
+
+    pub fn set_curate_hint(&mut self, hint: Option<String>) {
+        self.curate_hint = hint;
     }
 
     pub fn push_net_interception_banner(&mut self, target: &str, reason: &str) {

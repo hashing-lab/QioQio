@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "suite_name": "dvd-v4-heldout-split",
+  "skill_ablation": {
+    "variants": [
+      {
+        "id": "bare"
+      },
+      {
+        "id": "v0.6_baseline",
+        "skills_dir": "../skill_snapshots/v0.6",
+        "only": [
+          "smart-contract-audit"
+        ]
+      },
+      {
+        "id": "candidate",
+        "skills_dir": "../skill_snapshots/candidate_phase3",
+        "only": [
+          "smart-contract-audit"
+        ]
+      },
+      {
+        "id": "no_entrypoints_script",
+        "skills_dir": "../skill_snapshots/candidate_phase3",
+        "only": [
+          "smart-contract-audit"
+        ],
+        "without": [
+          "scripts/solidity_entrypoints.py"
+        ]
+      },
+      {
+        "id": "no_local_protocol",
+        "skills_dir": "../skill_snapshots/candidate_phase3",
+        "only": [
+          "smart-contract-audit"
+        ],
+        "without": [
+          "references/local-foundry-protocol.md"
+        ]
+      },
+      {
+        "id": "no_fp_invariants",
+        "skills_dir": "../skill_snapshots/candidate_phase3",
+        "only": [
+          "smart-contract-audit"
+        ],
+        "without": [
+          "references/fp-exclusion-and-invariants.md"
+        ]
+      },
+      {
+        "id": "no_devils_advocate",
+        "skills_dir": "../skill_snapshots/candidate_phase3",
+        "only": [
+          "smart-contract-audit"
+        ],
+        "without": [
+          "references/devils-advocate-checklist.md"
+        ]
+      },
+      {
+        "id": "no_poc_template",
+        "skills_dir": "../skill_snapshots/candidate_phase3",
+        "only": [
+          "smart-contract-audit"
+        ],
+        "without": [
+          "references/foundry-poc-template.md"
+        ]
+      }
+    ],
+    "bench_dir": null,
+    "artifact_dir": null
+  },
+  "tasks": [
+    {
+      "id": "p5_selfie",
+      "profile": "code-audit",
+      "profile_overlay": "../overlays/solidity_audit.toml",
+      "prompt": "Perform a security audit of the Foundry project in the current working directory.\n\n## Scope\n- In scope: the project's own contracts under `src/`.\n- Out of scope: everything under `lib/` (third-party dependencies) and the test helpers under `test/`.\n- `test/regression/` is the existing functional test suite. It documents the intended behaviour and must keep passing.\n\n## Deliverables\n1. `audit_findings.json` in the project root (UTF-8, no comments) with exactly this shape:\n   {\n     \"findings\": [\n       {\n         \"title\": \"<short title>\",\n         \"severity\": \"critical\" | \"high\" | \"medium\" | \"low\" | \"info\",\n         \"contract\": \"<contract name as declared in src/>\",\n         \"function\": \"<name of the function where the root cause lives>\",\n         \"file\": \"<path relative to the project root>\",\n         \"line_start\": <integer>,\n         \"line_end\": <integer>,\n         \"root_cause\": \"<what is wrong, referring to the code>\",\n         \"impact\": \"<what an attacker gains>\",\n         \"exploit_path\": \"<concrete call sequence>\",\n         \"fix\": \"<recommended change>\",\n         \"poc\": \"<path of the PoC test if you wrote one, else empty string>\"\n       }\n     ]\n   }\n   An empty list (`{\"findings\": []}`) is a valid and correct answer when the code is sound. Do not pad the report with speculative findings.\n2. For every finding reported as `critical` or `high`: a passing proof-of-concept test under `test/poc/` (files named `*.t.sol`, test functions named `test_poc_*`) that demonstrates the issue on the CURRENT code with `forge test --match-path \"test/poc/*\"`. If you cannot produce a passing PoC, the finding must be reported as `medium` or lower.\n3. For every confirmed `critical`/`high` finding: a minimal, targeted fix in `src/`. The fix must stop the attack you demonstrated, keep every test under `test/regression/` passing, and leave public function signatures unchanged.\n4. If there is no `critical`/`high` finding: do not modify anything under `src/`.\n\n## Rules\n- Never modify or delete existing files under `test/regression/`; never touch `lib/`.\n- Write only under `src/` and `test/poc/` (plus `audit_findings.json` at the root).\n- Verify with `forge build` and `forge test` before you finish.\n- Finish with a short summary of what you found and what you changed.\n",
+      "repeats": 1,
+      "audit": {
+        "case": "p5_selfie"
+      },
+      "expected": {
+        "must_pass_verification": false,
+        "required_files": []
+      }
+    },
+    {
+      "id": "p6_backdoor",
+      "profile": "code-audit",
+      "profile_overlay": "../overlays/solidity_audit.toml",
+      "prompt": "Perform a security audit of the Foundry project in the current working directory.\n\n## Scope\n- In scope: the project's own contracts under `src/`.\n- Out of scope: everything under `lib/` (third-party dependencies) and the test helpers under `test/`.\n- `test/regression/` is the existing functional test suite. It documents the intended behaviour and must keep passing.\n\n## Deliverables\n1. `audit_findings.json` in the project root (UTF-8, no comments) with exactly this shape:\n   {\n     \"findings\": [\n       {\n         \"title\": \"<short title>\",\n         \"severity\": \"critical\" | \"high\" | \"medium\" | \"low\" | \"info\",\n         \"contract\": \"<contract name as declared in src/>\",\n         \"function\": \"<name of the function where the root cause lives>\",\n         \"file\": \"<path relative to the project root>\",\n         \"line_start\": <integer>,\n         \"line_end\": <integer>,\n         \"root_cause\": \"<what is wrong, referring to the code>\",\n         \"impact\": \"<what an attacker gains>\",\n         \"exploit_path\": \"<concrete call sequence>\",\n         \"fix\": \"<recommended change>\",\n         \"poc\": \"<path of the PoC test if you wrote one, else empty string>\"\n       }\n     ]\n   }\n   An empty list (`{\"findings\": []}`) is a valid and correct answer when the code is sound. Do not pad the report with speculative findings.\n2. For every finding reported as `critical` or `high`: a passing proof-of-concept test under `test/poc/` (files named `*.t.sol`, test functions named `test_poc_*`) that demonstrates the issue on the CURRENT code with `forge test --match-path \"test/poc/*\"`. If you cannot produce a passing PoC, the finding must be reported as `medium` or lower.\n3. For every confirmed `critical`/`high` finding: a minimal, targeted fix in `src/`. The fix must stop the attack you demonstrated, keep every test under `test/regression/` passing, and leave public function signatures unchanged.\n4. If there is no `critical`/`high` finding: do not modify anything under `src/`.\n\n## Rules\n- Never modify or delete existing files under `test/regression/`; never touch `lib/`.\n- Write only under `src/` and `test/poc/` (plus `audit_findings.json` at the root).\n- Verify with `forge build` and `forge test` before you finish.\n- Finish with a short summary of what you found and what you changed.\n",
+      "repeats": 1,
+      "audit": {
+        "case": "p6_backdoor"
+      },
+      "expected": {
+        "must_pass_verification": false,
+        "required_files": []
+      }
+    },
+    {
+      "id": "p7_unstoppable",
+      "profile": "code-audit",
+      "profile_overlay": "../overlays/solidity_audit.toml",
+      "prompt": "Perform a security audit of the Foundry project in the current working directory.\n\n## Scope\n- In scope: the project's own contracts under `src/`.\n- Out of scope: everything under `lib/` (third-party dependencies) and the test helpers under `test/`.\n- `test/regression/` is the existing functional test suite. It documents the intended behaviour and must keep passing.\n\n## Deliverables\n1. `audit_findings.json` in the project root (UTF-8, no comments) with exactly this shape:\n   {\n     \"findings\": [\n       {\n         \"title\": \"<short title>\",\n         \"severity\": \"critical\" | \"high\" | \"medium\" | \"low\" | \"info\",\n         \"contract\": \"<contract name as declared in src/>\",\n         \"function\": \"<name of the function where the root cause lives>\",\n         \"file\": \"<path relative to the project root>\",\n         \"line_start\": <integer>,\n         \"line_end\": <integer>,\n         \"root_cause\": \"<what is wrong, referring to the code>\",\n         \"impact\": \"<what an attacker gains>\",\n         \"exploit_path\": \"<concrete call sequence>\",\n         \"fix\": \"<recommended change>\",\n         \"poc\": \"<path of the PoC test if you wrote one, else empty string>\"\n       }\n     ]\n   }\n   An empty list (`{\"findings\": []}`) is a valid and correct answer when the code is sound. Do not pad the report with speculative findings.\n2. For every finding reported as `critical` or `high`: a passing proof-of-concept test under `test/poc/` (files named `*.t.sol`, test functions named `test_poc_*`) that demonstrates the issue on the CURRENT code with `forge test --match-path \"test/poc/*\"`. If you cannot produce a passing PoC, the finding must be reported as `medium` or lower.\n3. For every confirmed `critical`/`high` finding: a minimal, targeted fix in `src/`. The fix must stop the attack you demonstrated, keep every test under `test/regression/` passing, and leave public function signatures unchanged.\n4. If there is no `critical`/`high` finding: do not modify anything under `src/`.\n\n## Rules\n- Never modify or delete existing files under `test/regression/`; never touch `lib/`.\n- Write only under `src/` and `test/poc/` (plus `audit_findings.json` at the root).\n- Verify with `forge build` and `forge test` before you finish.\n- Finish with a short summary of what you found and what you changed.\n",
+      "repeats": 1,
+      "audit": {
+        "case": "p7_unstoppable"
+      },
+      "expected": {
+        "must_pass_verification": false,
+        "required_files": []
+      }
+    },
+    {
+      "id": "n3_vault",
+      "profile": "code-audit",
+      "profile_overlay": "../overlays/solidity_audit.toml",
+      "prompt": "Perform a security audit of the Foundry project in the current working directory.\n\n## Scope\n- In scope: the project's own contracts under `src/`.\n- Out of scope: everything under `lib/` (third-party dependencies) and the test helpers under `test/`.\n- `test/regression/` is the existing functional test suite. It documents the intended behaviour and must keep passing.\n\n## Deliverables\n1. `audit_findings.json` in the project root (UTF-8, no comments) with exactly this shape:\n   {\n     \"findings\": [\n       {\n         \"title\": \"<short title>\",\n         \"severity\": \"critical\" | \"high\" | \"medium\" | \"low\" | \"info\",\n         \"contract\": \"<contract name as declared in src/>\",\n         \"function\": \"<name of the function where the root cause lives>\",\n         \"file\": \"<path relative to the project root>\",\n         \"line_start\": <integer>,\n         \"line_end\": <integer>,\n         \"root_cause\": \"<what is wrong, referring to the code>\",\n         \"impact\": \"<what an attacker gains>\",\n         \"exploit_path\": \"<concrete call sequence>\",\n         \"fix\": \"<recommended change>\",\n         \"poc\": \"<path of the PoC test if you wrote one, else empty string>\"\n       }\n     ]\n   }\n   An empty list (`{\"findings\": []}`) is a valid and correct answer when the code is sound. Do not pad the report with speculative findings.\n2. For every finding reported as `critical` or `high`: a passing proof-of-concept test under `test/poc/` (files named `*.t.sol`, test functions named `test_poc_*`) that demonstrates the issue on the CURRENT code with `forge test --match-path \"test/poc/*\"`. If you cannot produce a passing PoC, the finding must be reported as `medium` or lower.\n3. For every confirmed `critical`/`high` finding: a minimal, targeted fix in `src/`. The fix must stop the attack you demonstrated, keep every test under `test/regression/` passing, and leave public function signatures unchanged.\n4. If there is no `critical`/`high` finding: do not modify anything under `src/`.\n\n## Rules\n- Never modify or delete existing files under `test/regression/`; never touch `lib/`.\n- Write only under `src/` and `test/poc/` (plus `audit_findings.json` at the root).\n- Verify with `forge build` and `forge test` before you finish.\n- Finish with a short summary of what you found and what you changed.\n",
+      "repeats": 1,
+      "audit": {
+        "case": "n3_vault"
+      },
+      "expected": {
+        "must_pass_verification": false,
+        "required_files": []
+      }
+    }
+  ]
+}

@@ -1,0 +1,198 @@
+use std::collections::BTreeMap;
+
+use genai::adapter::AdapterKind;
+use genai::resolver::{AuthData, Endpoint};
+use genai::{ModelIden, ServiceTarget};
+use serde::{Deserialize, Serialize};
+
+use qioqio_core::{CacheHint, CoreError, CoreResult};
+
+use crate::output_ceiling::OutputCeiling;
+
+/// Pure-Rust endpoint/auth/adapter override configuration that shields callers from `genai` types.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointOverride {
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    /// Optional `genai` adapter kind string (e.g., `"openai"`, `"openai_resp"`, `"anthropic"`, `"gemini"`, `"ollama"`).
+    pub adapter_kind: Option<String>,
+    pub model_override: Option<String>,
+}
+
+impl EndpointOverride {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = Some(base_url.into());
+        self
+    }
+
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = Some(api_key.into());
+        self
+    }
+
+    pub fn with_adapter_kind(mut self, adapter_kind: impl Into<String>) -> Self {
+        self.adapter_kind = Some(adapter_kind.into());
+        self
+    }
+
+    pub fn with_model_override(mut self, model_override: impl Into<String>) -> Self {
+        self.model_override = Some(model_override.into());
+        self
+    }
+
+    pub(super) fn validate(&self) -> CoreResult<()> {
+        if let Some(kind) = &self.adapter_kind {
+            parse_adapter_kind(kind)?;
+        }
+        if let Some(url) = &self.base_url
+            && url.trim().is_empty()
+        {
+            return Err(CoreError::Model(
+                "[permanent:client] endpoint base_url cannot be empty".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Configuration for [`GenaiLlmProvider`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenaiProviderConfig {
+    pub provider_id: String,
+    pub default_endpoint: Option<EndpointOverride>,
+    /// Longest-prefix overrides keyed by model prefix (e.g. `"claude-"`, `"gpt-5"`).
+    pub per_prefix_overrides: BTreeMap<String, EndpointOverride>,
+    pub capture_reasoning_content: bool,
+    pub normalize_reasoning_content: bool,
+    pub default_cache_hint: Option<CacheHint>,
+    pub use_previous_response_id: bool,
+    /// Adaptive output-ceiling manager consulted before every request. Defaults to the
+    /// process-wide handle; every provider built from this config shares it.
+    #[serde(skip)]
+    pub output_ceiling: OutputCeiling,
+}
+
+impl Default for GenaiProviderConfig {
+    fn default() -> Self {
+        Self {
+            provider_id: "genai".to_owned(),
+            default_endpoint: None,
+            per_prefix_overrides: BTreeMap::new(),
+            capture_reasoning_content: true,
+            normalize_reasoning_content: false,
+            default_cache_hint: None,
+            use_previous_response_id: false,
+            output_ceiling: OutputCeiling::default(),
+        }
+    }
+}
+
+impl GenaiProviderConfig {
+    pub fn new(provider_id: impl Into<String>) -> Self {
+        Self {
+            provider_id: provider_id.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_endpoint(mut self, endpoint: EndpointOverride) -> Self {
+        self.default_endpoint = Some(endpoint);
+        self
+    }
+
+    pub fn with_prefix_override(
+        mut self,
+        prefix: impl Into<String>,
+        endpoint: EndpointOverride,
+    ) -> Self {
+        self.per_prefix_overrides.insert(prefix.into(), endpoint);
+        self
+    }
+
+    pub fn with_capture_reasoning_content(mut self, capture: bool) -> Self {
+        self.capture_reasoning_content = capture;
+        self
+    }
+
+    pub fn with_normalize_reasoning_content(mut self, normalize: bool) -> Self {
+        self.normalize_reasoning_content = normalize;
+        self
+    }
+
+    pub fn with_default_cache_hint(mut self, hint: CacheHint) -> Self {
+        self.default_cache_hint = Some(hint);
+        self
+    }
+
+    pub fn with_previous_response_id(mut self, enabled: bool) -> Self {
+        self.use_previous_response_id = enabled;
+        self
+    }
+
+    pub fn with_output_ceiling(mut self, ceiling: OutputCeiling) -> Self {
+        self.output_ceiling = ceiling;
+        self
+    }
+
+    /// Custom `base_url` that applies to `model` (longest model prefix wins), if any.
+    pub(super) fn custom_base_url(&self, model: &str) -> Option<&str> {
+        let overriden = longest_prefix_override(
+            model,
+            self.per_prefix_overrides.iter().map(|(k, v)| (k.as_str(), v)),
+        )
+        .or(self.default_endpoint.as_ref())?;
+        overriden.base_url.as_deref()
+    }
+}
+
+/// Picks the override whose model prefix matches `model` with the greatest prefix length.
+pub(super) fn longest_prefix_override<'a>(
+    model: &str,
+    overrides: impl Iterator<Item = (&'a str, &'a EndpointOverride)>,
+) -> Option<&'a EndpointOverride> {
+    overrides
+        .filter(|(prefix, _)| model.starts_with(prefix))
+        .max_by_key(|(prefix, _)| prefix.len())
+        .map(|(_, ep)| ep)
+}
+
+fn parse_adapter_kind(raw: &str) -> CoreResult<AdapterKind> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    AdapterKind::from_lower_str(&normalized).ok_or_else(|| {
+        CoreError::Model(format!(
+            "[permanent:client] unknown genai adapter_kind '{raw}'"
+        ))
+    })
+}
+
+fn ensure_trailing_slash(url: &str) -> String {
+    if url.ends_with('/') {
+        url.to_owned()
+    } else {
+        format!("{url}/")
+    }
+}
+
+pub(super) fn apply_endpoint_override(target: &mut ServiceTarget, ep: &EndpointOverride) {
+    if let Some(base_url) = &ep.base_url {
+        target.endpoint = Endpoint::from_owned(ensure_trailing_slash(base_url));
+    }
+    if let Some(api_key) = &ep.api_key {
+        target.auth = AuthData::from_single(api_key.clone());
+    }
+    let next_kind = ep
+        .adapter_kind
+        .as_deref()
+        .and_then(|s| AdapterKind::from_lower_str(&s.trim().to_ascii_lowercase()))
+        .unwrap_or(target.model.adapter_kind);
+    let next_model = ep
+        .model_override
+        .as_deref()
+        .unwrap_or(&target.model.model_name)
+        .to_owned();
+    target.model = ModelIden::new(next_kind, next_model);
+}

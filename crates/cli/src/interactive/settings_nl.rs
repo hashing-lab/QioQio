@@ -35,6 +35,7 @@ fn contains_secret_mutation_intent(lower: &str) -> bool {
     if lower.contains("token")
         && !lower.contains("max_tokens")
         && !lower.contains("max tokens")
+        && !lower.contains("output token")
         && !lower.contains("token limit")
         && !lower.contains("token budget")
     {
@@ -185,6 +186,31 @@ fn parse_clause(
         || lower.contains("en-us")
     {
         let ch = build_setting_change("language", "en-US", profile, user_aux, scope, locale)?;
+        return Ok((Some(ch), explicit_pol));
+    }
+
+    // 1b. Per-response output cap: checked before the session token budget because the
+    //     phrase "model max_tokens" also contains "max_tokens". `auto` / `0` restores the
+    //     adaptive mode.
+    if lower.contains("model.max_tokens")
+        || lower.contains("model max_tokens")
+        || lower.contains("model max tokens")
+        || lower.contains("max_output_tokens")
+        || lower.contains("max output tokens")
+        || lower.contains("output max tokens")
+        || clause.contains("输出上限")
+        || clause.contains("单次输出")
+    {
+        let auto = lower.contains("auto") || clause.contains("自动");
+        let value = match (auto, extract_signed_integer(clause)) {
+            (_, Some(n)) if n < 0 => return Err("model.max_tokens must be > 0".to_owned()),
+            (_, Some(0)) | (true, _) => "auto".to_owned(),
+            (false, Some(n)) => n.to_string(),
+            (false, None) => {
+                return Err("missing numeric value for model.max_tokens".to_owned());
+            }
+        };
+        let ch = build_setting_change("model.max_tokens", &value, profile, user_aux, scope, locale)?;
         return Ok((Some(ch), explicit_pol));
     }
 

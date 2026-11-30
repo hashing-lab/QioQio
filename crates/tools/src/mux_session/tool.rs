@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::error::{ToolError, ToolsResult};
 use crate::fs_tools::{build_object_schema, resolve_workspace_path};
 
-use super::{MAX_PANE_LINES, MAX_WAIT_MS, MuxSessionManager};
+use super::{MAX_PANE_LINES, MAX_WAIT_MS, MuxSendMode, MuxSessionManager};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,6 +20,15 @@ enum MuxAction {
     CapturePane,
     ListSessions,
     KillSession,
+    WaitFor,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MuxPatternKind {
+    #[default]
+    Substring,
+    Regex,
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,9 +47,17 @@ struct MuxToolArgs {
     #[serde(default = "default_true")]
     enter: bool,
     #[serde(default)]
+    send_mode: Option<MuxSendMode>,
+    #[serde(default)]
     tail_lines: Option<usize>,
     #[serde(default)]
     wait_ms: Option<u64>,
+    #[serde(default)]
+    pattern: Option<String>,
+    #[serde(default)]
+    pattern_kind: Option<MuxPatternKind>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -70,7 +87,10 @@ impl Tool for MuxSessionTool {
                     "action",
                     json!({
                         "type": "string",
-                        "enum": ["new_session", "send_keys", "capture_pane", "list_sessions", "kill_session"],
+                        "enum": [
+                            "new_session", "send_keys", "capture_pane",
+                            "wait_for", "list_sessions", "kill_session"
+                        ],
                         "description": "Multiplexer operation to perform."
                     }),
                 ),
@@ -112,6 +132,31 @@ impl Tool for MuxSessionTool {
                     }),
                 ),
                 (
+                    "pattern",
+                    json!({
+                        "type": "string",
+                        "description": "Substring or regex the pane text must contain for wait_for."
+                    }),
+                ),
+                (
+                    "pattern_kind",
+                    json!({
+                        "type": "string",
+                        "enum": ["substring", "regex"],
+                        "default": "substring",
+                        "description": "How the wait_for pattern is interpreted."
+                    }),
+                ),
+                (
+                    "send_mode",
+                    json!({
+                        "type": "string",
+                        "enum": ["auto", "paste_buffer"],
+                        "default": "auto",
+                        "description": "Input transport: auto chunking, or forced buffer bridge."
+                    }),
+                ),
+                (
                     "session_id",
                     json!({
                         "type": "string",
@@ -128,6 +173,15 @@ impl Tool for MuxSessionTool {
                     }),
                 ),
                 (
+                    "timeout_ms",
+                    json!({
+                        "type": "integer",
+                        "minimum": 50,
+                        "maximum": 60_000,
+                        "description": "Deadline for wait_for."
+                    }),
+                ),
+                (
                     "wait_ms",
                     json!({
                         "type": "integer",
@@ -141,7 +195,7 @@ impl Tool for MuxSessionTool {
         );
         ToolSpec::new(
             "mux_session",
-            "Manage persistent interactive terminal sessions via isolated tmux or built-in pure-Rust mux.",
+            "Manage persistent interactive terminal sessions via host tmux, host rmux (rmux-sdk), or the built-in vt100 mux.",
             schema,
         )
         .with_read_only(false)
@@ -215,7 +269,10 @@ impl Tool for MuxSessionTool {
             MuxAction::SendKeys => {
                 let id = require_id()?;
                 let keys = parsed.keys.as_deref().unwrap_or("");
-                self.manager.send_keys(&id, keys, parsed.enter).await?;
+                let mode = parsed.send_mode.unwrap_or_default();
+                self.manager
+                    .send_keys_with_mode(&id, keys, parsed.enter, mode)
+                    .await?;
                 if let Some(ms) = parsed.wait_ms
                     && ms > 0
                 {
@@ -236,6 +293,20 @@ impl Tool for MuxSessionTool {
                 Ok(ToolOutput::ok(text)
                     .with_metadata("session_id", json!(id))
                     .with_metadata("backend", json!(self.manager.backend_kind())))
+            }
+            MuxAction::WaitFor => {
+                let id = require_id()?;
+                let pattern = parsed.pattern.as_deref().unwrap_or("");
+                let is_regex = matches!(parsed.pattern_kind, Some(MuxPatternKind::Regex));
+                let timeout_ms = parsed.timeout_ms.unwrap_or(10_000);
+                let text = self
+                    .manager
+                    .wait_for(&id, pattern, is_regex, timeout_ms)
+                    .await?;
+                Ok(ToolOutput::ok(text)
+                    .with_metadata("session_id", json!(id))
+                    .with_metadata("backend", json!(self.manager.backend_kind()))
+                    .with_metadata("matched", json!(true)))
             }
             MuxAction::ListSessions => {
                 let list = self.manager.list_sessions().await?;

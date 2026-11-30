@@ -67,6 +67,7 @@ fn bilingual_catalog_non_empty_and_slash_literals_invariant_in_zh_cn() {
         TextKey::DoctorToolFoundLabel,
         TextKey::DoctorToolOptionalMissing,
         TextKey::DoctorTmuxMissingFallback,
+        TextKey::DoctorActiveMuxBackend,
         TextKey::MemorySavedToastFmt,
         TextKey::MemorySavedUntrustedToastFmt,
         TextKey::MemoryEmptyUsage,

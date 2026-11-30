@@ -144,6 +144,9 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
         Some(Commands::Attach(args)) => {
             wiring::exec_attach(*args, log_sink).await?;
         }
+        Some(Commands::Curate(args)) => {
+            wiring::curate_cmd::exec_curate(args)?;
+        }
     }
     Ok(true)
 }

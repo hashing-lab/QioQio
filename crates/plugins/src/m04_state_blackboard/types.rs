@@ -9,6 +9,18 @@ pub const ATTEMPT_KEY_PREFIX: &str = "evidence/attempt/";
 pub const DELIVERABLE_KEY_PREFIX: &str = "evidence/deliverable/";
 pub const LEDGER_QUERY_TOP_K: usize = 10_000;
 
+/// Upper bound for an intent-lock lease taken from tools, MCP arguments, the CLI or config.
+///
+/// `IntentClaim::is_expired_at` lives in the frozen `qioqio-core` crate and panics
+/// (`TimeDelta::seconds out of bounds`) for leases above ~9.2e15 s, which bricks the store
+/// (RT-CORE-01). Every entry point outside core therefore clamps first.
+pub const MAX_INTENT_LEASE_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// Clamps an externally supplied lease to [`MAX_INTENT_LEASE_SECS`].
+pub fn clamp_intent_lease_secs(secs: u64) -> u64 {
+    secs.min(MAX_INTENT_LEASE_SECS)
+}
+
 pub(crate) fn default_auto_project_layers() -> Vec<BlackboardLayer> {
     vec![BlackboardLayer::Core, BlackboardLayer::Working]
 }

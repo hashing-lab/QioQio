@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use qioqio_core::TokenUsage;
@@ -7,6 +8,42 @@ use serde_json::Value;
 use crate::error::{EvalError, EvalResult};
 
 pub const CURRENT_EVAL_SCHEMA_VERSION: u32 = 1;
+
+/// Environment overrides for the audit benchmark. They let the stock `eval` subcommand drive
+/// skill ablations and sharded (parallel) runs without any CLI change.
+/// Root of the built benchmark range (see `evals/scripts/import_dvd_v4.py`).
+pub const ENV_BENCH_DIR: &str = "QIOQIO_EVAL_BENCH_DIR";
+/// Directory receiving per-variant reports and per-trial trajectories.
+pub const ENV_ARTIFACT_DIR: &str = "QIOQIO_EVAL_ARTIFACT_DIR";
+/// Set by the orchestrator: run only this skill variant (child process mode).
+pub const ENV_SKILL_VARIANT: &str = "QIOQIO_EVAL_SKILL_VARIANT";
+/// Comma separated task ids to run (sharding); unset runs every task.
+pub const ENV_TASK_FILTER: &str = "QIOQIO_EVAL_TASKS";
+/// Instead of spawning children, merge the variant reports found under this directory.
+pub const ENV_MERGE_DIR: &str = "QIOQIO_EVAL_MERGE_DIR";
+/// Root the harness exposes as its builtin skills directory (`M02`).
+pub const ENV_SKILLS_DIR: &str = "QIOQIO_SKILLS_DIR";
+
+pub const DEFAULT_BENCH_DIR: &str = "/tmp/qioqio-bench-cache/bench";
+
+fn env_path(key: &str, fallback: PathBuf) -> PathBuf {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(fallback)
+}
+
+/// Task ids selected through [`ENV_TASK_FILTER`], if any.
+pub fn task_filter() -> Option<BTreeSet<String>> {
+    let raw = std::env::var(ENV_TASK_FILTER).ok()?;
+    let ids: BTreeSet<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MockScript {
@@ -111,6 +148,71 @@ pub enum MockErrorKind {
     Permanent,
 }
 
+/// A skill variant of the ablation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillVariant {
+    pub id: String,
+    /// Directory exposed as the harness skills root. `None` means no skill at all.
+    #[serde(default)]
+    pub skills_dir: Option<PathBuf>,
+    /// Only expose these skill sub-directories (those holding a `SKILL.md`). Empty = all.
+    #[serde(default)]
+    pub only: Vec<String>,
+    /// Components (paths relative to each skill directory) to leave out of the staged copy,
+    /// e.g. `references/x.md` or `scripts/y.py`. Used for component-wise ablation.
+    #[serde(default)]
+    pub without: Vec<PathBuf>,
+}
+
+/// Declares a skill ablation on a suite. When present, `eval` runs every variant in an
+/// isolated child process and reports a GEPA comparison (see [`crate::gepa`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillAblationSpec {
+    pub variants: Vec<SkillVariant>,
+    /// Root of the built benchmark range; relative paths resolve against the suite file.
+    #[serde(default)]
+    pub bench_dir: Option<PathBuf>,
+    /// Where reports and trajectories are written; relative to the suite file.
+    #[serde(default)]
+    pub artifact_dir: Option<PathBuf>,
+}
+
+impl SkillAblationSpec {
+    pub fn bench_dir(&self) -> PathBuf {
+        env_path(
+            ENV_BENCH_DIR,
+            self.bench_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_BENCH_DIR)),
+        )
+    }
+
+    pub fn artifact_dir(&self, suite_name: &str) -> PathBuf {
+        env_path(
+            ENV_ARTIFACT_DIR,
+            self.artifact_dir.clone().unwrap_or_else(|| {
+                let base = self
+                    .bench_dir()
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| PathBuf::from("/tmp"));
+                base.join("artifacts").join(suite_name)
+            }),
+        )
+    }
+
+    pub fn variant(&self, id: &str) -> Option<&SkillVariant> {
+        self.variants.iter().find(|v| v.id == id)
+    }
+
+    /// The variant selected by the orchestrator through the environment, if any.
+    pub fn selected_variant(&self) -> Option<&SkillVariant> {
+        let id = std::env::var(ENV_SKILL_VARIANT).ok()?;
+        self.variant(id.trim())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvalSuiteManifest {
     #[serde(default = "default_schema_version")]
@@ -118,6 +220,11 @@ pub struct EvalSuiteManifest {
     pub suite_name: String,
     #[serde(default)]
     pub tasks: Vec<EvalTaskManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_ablation: Option<SkillAblationSpec>,
+    /// File the manifest was loaded from; needed to re-invoke `eval` for each variant.
+    #[serde(skip)]
+    pub source: Option<PathBuf>,
 }
 
 impl EvalSuiteManifest {
@@ -130,6 +237,22 @@ impl EvalSuiteManifest {
     pub fn from_json_str(raw: &str, source: impl AsRef<Path>) -> EvalResult<Self> {
         let mut parsed: Self = serde_json::from_str(raw)?;
         let base_dir = source.as_ref().parent();
+        if let Some(dir) = base_dir
+            && let Some(spec) = &mut parsed.skill_ablation
+        {
+            for path in spec
+                .variants
+                .iter_mut()
+                .filter_map(|v| v.skills_dir.as_mut())
+                .chain(spec.bench_dir.iter_mut())
+                .chain(spec.artifact_dir.iter_mut())
+            {
+                if path.is_relative() {
+                    *path = dir.join(&*path);
+                }
+            }
+        }
+        parsed.source = Some(source.as_ref().to_path_buf());
         for task in &mut parsed.tasks {
             if let Some(script_path) = &task.mock_script
                 && script_path.is_relative()
@@ -186,6 +309,34 @@ impl EvalSuiteManifest {
                     format!("eval task '{}' repeats must be >= 1", task.id),
                 ));
             }
+            if let Some(audit) = &task.audit
+                && audit.case.trim().is_empty()
+            {
+                return Err(EvalError::invalid_manifest(
+                    source,
+                    format!("eval task '{}' references an empty audit case", task.id),
+                ));
+            }
+        }
+        if let Some(spec) = &self.skill_ablation {
+            if spec.variants.is_empty() {
+                return Err(EvalError::invalid_manifest(
+                    source,
+                    "skill ablation needs at least one variant",
+                ));
+            }
+            let mut seen = BTreeSet::new();
+            for variant in &spec.variants {
+                if variant.id.trim().is_empty() || !seen.insert(variant.id.as_str()) {
+                    return Err(EvalError::invalid_manifest(
+                        source,
+                        format!(
+                            "skill variant ids must be non-empty and unique, got '{}'",
+                            variant.id
+                        ),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -206,6 +357,15 @@ pub struct EvalTaskManifest {
     pub repeats: usize,
     #[serde(default)]
     pub expected: EvalExpected,
+    /// Links the task to a built audit case for Detect/Patch verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditCaseRef>,
+}
+
+/// Reference to a built benchmark case (directory name under the suite's benchmark range).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditCaseRef {
+    pub case: String,
 }
 
 fn default_repeats() -> usize {

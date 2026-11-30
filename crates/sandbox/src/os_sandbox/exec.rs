@@ -1,0 +1,333 @@
+use super::*;
+
+use super::policy::{PreparedPolicy, build_policy_and_pins, map_sandbox_error};
+use super::utf8::truncate_combined_utf8;
+#[cfg(target_os = "linux")]
+use super::linux_bwrap;
+
+const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 3600;
+
+pub(crate) fn prepare_command(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env_map: &BTreeMap<String, String>,
+) -> SandboxCommand {
+    let mut cmd = SandboxCommand::new(program).args(args.to_vec()).cwd(cwd);
+    for (k, v) in env_map {
+        cmd = cmd.env(k.clone(), v.clone());
+    }
+    cmd
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+async fn run_bwrap_exec(
+    bwrap_prog: &str,
+    bwrap_args: &[String],
+    cwd: &Path,
+    env_map: &BTreeMap<String, String>,
+    stdin_data: Option<&str>,
+    timeout_ms: Option<u64>,
+    max_output_bytes: Option<usize>,
+) -> CoreResult<ExecOutput> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let started = Instant::now();
+    let mut cmd = tokio::process::Command::new(bwrap_prog);
+    cmd.args(bwrap_args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env_map)
+        .stdin(if stdin_data.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(CoreError::Io)?;
+    if let Some(input) = stdin_data
+        && let Some(mut stdin_writer) = child.stdin.take()
+    {
+        let _ = stdin_writer.write_all(input.as_bytes()).await;
+    }
+
+    let cap = max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
+    let read_cap = if max_output_bytes.is_some() {
+        cap.saturating_add(8)
+    } else {
+        cap
+    };
+    let timeout = timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_EXEC_TIMEOUT_SECS));
+
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+
+    let wait_res = tokio::time::timeout(timeout, async {
+        let out_fut = async {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut trunc = false;
+            while let Ok(n) = stdout_pipe.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let room = read_cap.saturating_sub(buf.len());
+                if room > 0 {
+                    let take = room.min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        trunc = true;
+                    }
+                } else {
+                    trunc = true;
+                }
+            }
+            (buf, trunc)
+        };
+        let err_fut = async {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut trunc = false;
+            while let Ok(n) = stderr_pipe.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let room = read_cap.saturating_sub(buf.len());
+                if room > 0 {
+                    let take = room.min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        trunc = true;
+                    }
+                } else {
+                    trunc = true;
+                }
+            }
+            (buf, trunc)
+        };
+        tokio::join!(child.wait(), out_fut, err_fut)
+    })
+    .await;
+
+    match wait_res {
+        Ok((status_res, (raw_out, out_trunc), (raw_err, err_trunc))) => {
+            let status = status_res.map_err(CoreError::Io)?;
+            let (stdout, stderr, truncated) =
+                truncate_combined_utf8(raw_out, raw_err, out_trunc || err_trunc, max_output_bytes);
+            Ok(ExecOutput {
+                exit_code: status.code().unwrap_or(-1),
+                stdout,
+                stderr,
+                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                timed_out: false,
+                truncated,
+            })
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            Ok(ExecOutput {
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: "command timed out".to_owned(),
+                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                timed_out: true,
+                truncated: false,
+            })
+        }
+    }
+}
+
+pub(crate) fn prepare_env_with_tmp(
+    base_env: &BTreeMap<String, String>,
+    tmp_dir: &Path,
+    proxy: Option<&ScopedNetProxy>,
+) -> BTreeMap<String, String> {
+    let mut env = base_env.clone();
+    for key in ["PATH", "LANG", "LC_ALL", "TERM"] {
+        if !env.contains_key(key)
+            && let Ok(val) = std::env::var(key)
+        {
+            env.insert(key.to_owned(), val);
+        }
+    }
+    let tmp_str = tmp_dir.to_string_lossy().into_owned();
+    for k in ["TMPDIR", "TEMP", "TMP"] {
+        env.entry(k.to_owned()).or_insert_with(|| tmp_str.clone());
+    }
+    if let Some(p) = proxy {
+        env.extend(p.env_vars());
+    }
+    env
+}
+
+pub async fn maybe_start_scoped_proxy(
+    network_allowed: bool,
+    cfg: &LocalSandboxConfig,
+) -> CoreResult<Option<ScopedNetProxy>> {
+    if !network_allowed {
+        return Ok(None);
+    }
+    match &cfg.network_mode {
+        OsNetworkMode::ScopedWhitelist {
+            allowed_domains,
+            allowed_cidrs,
+        } => {
+            if cfg.fail_closed && allowed_domains.is_empty() && allowed_cidrs.is_empty() {
+                return Err(CoreError::SafetyViolation(
+                    "fail-closed requires allowed_domains or allowed_cidrs for scoped_whitelist"
+                        .to_owned(),
+                ));
+            }
+            let proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
+                allowed_domains: allowed_domains.clone(),
+                allowed_cidrs: allowed_cidrs.clone(),
+            })
+            .await?;
+            Ok(Some(proxy))
+        }
+        OsNetworkMode::Offline => Ok(None),
+        OsNetworkMode::Unrestricted => {
+            if cfg.fail_closed {
+                return Err(CoreError::SafetyViolation(
+                    "fail-closed forbids network_mode = 'unrestricted'".to_owned(),
+                ));
+            }
+            Ok(None)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_sandboxed_exec(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env_map: &BTreeMap<String, String>,
+    stdin_data: Option<&str>,
+    timeout_ms: Option<u64>,
+    max_output_bytes: Option<usize>,
+    inputs: &SandboxPolicyInputs<'_>,
+    existing_proxy: Option<&ScopedNetProxy>,
+) -> CoreResult<ExecOutput> {
+    let owned_tmp = if inputs.tmp_dir.is_none() {
+        Some(ScopedSandboxTempDir::create()?)
+    } else {
+        None
+    };
+    let tmp_path = inputs
+        .tmp_dir
+        .or_else(|| owned_tmp.as_ref().map(ScopedSandboxTempDir::path))
+        .expect("tmp_dir resolved");
+
+    let owned_proxy = if existing_proxy.is_none() {
+        maybe_start_scoped_proxy(inputs.network_allowed, inputs.cfg).await?
+    } else {
+        None
+    };
+    let active_proxy = existing_proxy.or(owned_proxy.as_ref());
+    let eff_env = prepare_env_with_tmp(env_map, tmp_path, active_proxy);
+
+    let sandbox = Sandbox::new(ResourceAuthority::new(ResourceProfile::Expanded));
+    let mut eff_inputs = inputs.clone();
+    eff_inputs.tmp_dir = Some(tmp_path);
+    let PreparedPolicy {
+        policy,
+        pins,
+        read_roots,
+        write_roots,
+    } = build_policy_and_pins(&sandbox, &eff_inputs, &eff_env)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut scan_roots = read_roots.clone();
+        for w in &write_roots {
+            if !scan_roots.contains(w) {
+                scan_roots.push(w.clone());
+            }
+        }
+        let denied_files = linux_bwrap::collect_denied_files(&scan_roots, inputs.denied_paths);
+        let offline = !inputs.network_allowed
+            || matches!(inputs.cfg.network_mode, OsNetworkMode::Offline);
+        if !denied_files.is_empty()
+            && let Some((bwrap_prog, bwrap_args)) = linux_bwrap::wrap_with_bwrap(
+                program,
+                args,
+                cwd,
+                &read_roots,
+                &write_roots,
+                &denied_files,
+                offline,
+            )
+        {
+            return run_bwrap_exec(
+                &bwrap_prog,
+                &bwrap_args,
+                cwd,
+                &eff_env,
+                stdin_data,
+                timeout_ms,
+                max_output_bytes,
+            )
+            .await;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (&read_roots, &write_roots);
+
+    let cmd = prepare_command(program, args, cwd, &eff_env);
+    let fail_closed = inputs.cfg.fail_closed;
+    let prog_owned = program.to_owned();
+    let stdin_owned = stdin_data.map(str::to_owned);
+    let cap = max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
+    let read_cap = if max_output_bytes.is_some() {
+        cap.saturating_add(8)
+    } else {
+        cap
+    };
+    let timeout = timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_EXEC_TIMEOUT_SECS));
+
+    let started = Instant::now();
+    let out = tokio::task::spawn_blocking(move || -> CoreResult<_> {
+        let _pins = pins;
+        let mut child = if stdin_owned.is_some() {
+            sandbox.spawn_piped(&policy, cmd)
+        } else {
+            sandbox.spawn(&policy, cmd)
+        }
+        .map_err(|e| map_sandbox_error(e, fail_closed, &prog_owned))?;
+
+        if let Some(input) = stdin_owned
+            && let Some(mut stdin_writer) = child.take_stdin()
+        {
+            let _ = stdin_writer.write_all(input.as_bytes());
+            drop(stdin_writer);
+        }
+
+        child
+            .wait_with_output_capped(timeout, read_cap)
+            .map_err(CoreError::Io)
+    })
+    .await
+    .map_err(|e| CoreError::Sandbox(format!("sandboxed exec task failed: {e}")))??;
+
+    let (stdout, stderr, truncated) =
+        truncate_combined_utf8(out.stdout, out.stderr, out.truncated, max_output_bytes);
+    let exit_code = out.status.and_then(|s| s.code()).unwrap_or(-1);
+
+    Ok(ExecOutput {
+        exit_code,
+        stdout,
+        stderr,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        timed_out: out.timed_out,
+        truncated,
+    })
+}

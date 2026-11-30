@@ -16,6 +16,12 @@
   - **路径 Glob 懒注入**：自动读取 `.cursor/rules/*.mdc` 与 `.claude/rules/*.md`，解析 Frontmatter 的 `globs`/`paths` 与 `alwaysApply`/`always_apply`；`alwaysApply` 随主规则进入，其余按文件工具实际读写路径命中匹配后再动态懒注入；
   - **不可信仓库隔离**：在 `--untrusted-repo`、`QIOQIO_UNTRUSTED_REPO=1`、`[ux].untrusted_repo = true` 及 `code-audit`/`pentest-ctf` 默认隔离态下，全面屏蔽工作区 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`CONVENTIONS.md`、`.cursor/rules`、`.claude/rules` 与 `.qioqio/MEMORY.md`，仅保留内置只读 `skills/`。
 
+### 1.5 技能防锈与只读锁（v0.7.0 馆长机制）
+
+- **`pinned: true`**：在 frontmatter 中声明即进入物理只读锁——`/distill` 永不修补、`/curate` 永不归档/合并该技能；仓库内置技能（`skills/`）同样天然只读。
+- **`/curate [--dry-run|--force]` 与 `qioqio-harness curate`**：基于胜率/僵尸/冗余三准则的可逆巡检；归档一律是原样搬移到 `.agents/skills/.archive/<YYYYMMDD-HHMMSS>/`，并在 `.agents/skills/CURATOR_REPORT.md` 留痕；`[evolution].auto_curate_mode = "daemon_idle"` 时空闲检查点自动闭环（详见 `docs/CONFIG_AND_PROFILES.md` §2.7.1）。
+- **遥测**：技能激活/验证写入 `$QIOQIO_HOME/skill_stats.json`，是双门限与冷却判定的唯一数据源。
+
 ### 2. `SKILL.md` YAML Frontmatter 规范
 
 文件必须以 `---` 开头和闭合的 YAML Frontmatter，字段对应 `SkillFrontmatter`：

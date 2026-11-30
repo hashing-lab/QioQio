@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "case_id": "p2_side_entrance",
+  "source": "dvd",
+  "dvd_tag": "v4.1.0",
+  "label": "vulnerable",
+  "title": "Flash-loaned ETH is credited as a user deposit",
+  "dvd_dir": "side-entrance",
+  "libs": [
+    "forge-std",
+    "solady"
+  ],
+  "exploit": [
+    "exploit/SideEntranceExploit.t.sol"
+  ],
+  "regression": [
+    "regression/SideEntrancePool.t.sol"
+  ],
+  "support": [],
+  "mechanism": "state_ledger_invariant",
+  "severity": "critical",
+  "summary": "deposit() credits balances[msg.sender] with msg.value unconditionally, including ETH received from flashLoan() and returned through the only payable path. The internal ledger diverges from real equity and the borrower withdraws the whole pool.",
+  "root_causes": [
+    {
+      "contract": "SideEntranceLenderPool",
+      "function": "deposit"
+    },
+    {
+      "contract": "SideEntranceLenderPool",
+      "function": "flashLoan"
+    }
+  ]
+}

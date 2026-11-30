@@ -177,9 +177,10 @@ fn detect_assertion_tampering_inner(
     old_content: &str,
     new_content: &str,
     is_full_file: bool,
+    is_test_path: &dyn Fn(&str) -> bool,
 ) -> Option<TestTamperFinding> {
     let rel = rel_path.as_ref();
-    if !is_test_file_path(rel) || old_content.is_empty() {
+    if !is_test_path(&rel.to_string_lossy()) || old_content.is_empty() {
         return None;
     }
 
@@ -239,7 +240,22 @@ pub fn detect_test_assertion_tampering(
     old_content: &str,
     new_content: &str,
 ) -> Option<TestTamperFinding> {
-    detect_assertion_tampering_inner(rel_path, old_content, new_content, true)
+    detect_test_assertion_tampering_with(rel_path, old_content, new_content, &is_test_file_path_str)
+}
+
+/// [`detect_test_assertion_tampering`] with a caller-supplied test-path classifier.
+pub fn detect_test_assertion_tampering_with(
+    rel_path: impl AsRef<Path>,
+    old_content: &str,
+    new_content: &str,
+    is_test_path: &dyn Fn(&str) -> bool,
+) -> Option<TestTamperFinding> {
+    detect_assertion_tampering_inner(rel_path, old_content, new_content, true, is_test_path)
+}
+
+/// `&dyn Fn` adapter for the raw-path heuristic used by the convenience wrappers.
+fn is_test_file_path_str(raw: &str) -> bool {
+    is_test_file_path(raw)
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -410,6 +426,15 @@ pub fn detect_apply_patch_test_tampering(
     patch_text: &str,
     strip_prefix: usize,
 ) -> ToolsResult<Vec<TestTamperFinding>> {
+    detect_apply_patch_test_tampering_with(patch_text, strip_prefix, &is_test_file_path_str)
+}
+
+/// [`detect_apply_patch_test_tampering`] with a caller-supplied test-path classifier.
+pub fn detect_apply_patch_test_tampering_with(
+    patch_text: &str,
+    strip_prefix: usize,
+    is_test_path: &dyn Fn(&str) -> bool,
+) -> ToolsResult<Vec<TestTamperFinding>> {
     let mut findings = Vec::new();
     let lines: Vec<&str> = patch_text.lines().collect();
     let mut i = 0usize;
@@ -419,7 +444,7 @@ pub fn detect_apply_patch_test_tampering(
 
         if let Some(del_path) = line.strip_prefix("*** Delete File:") {
             let trimmed = del_path.trim();
-            if is_test_file_path(trimmed) {
+            if is_test_path(trimmed) {
                 findings.push(TestTamperFinding {
                     path: PathBuf::from(trimmed),
                     kind: TestTamperKind::TestFileDeleted,
@@ -449,11 +474,11 @@ pub fn detect_apply_patch_test_tampering(
                 }
                 i += 1;
             }
-            if is_test_file_path(target) {
+            if is_test_path(target) {
                 let old_chunk = removed.join("\n");
                 let new_chunk = added.join("\n");
                 if let Some(finding) =
-                    detect_assertion_tampering_inner(target, &old_chunk, &new_chunk, false)
+                    detect_assertion_tampering_inner(target, &old_chunk, &new_chunk, false, is_test_path)
                 {
                     findings.push(finding);
                 }
@@ -494,7 +519,7 @@ pub fn detect_apply_patch_test_tampering(
 
             if new_path.is_none()
                 && let Some(ref deleted) = old_path
-                && is_test_file_path(deleted)
+                && is_test_path(deleted)
             {
                 let removed_assertions = extract_assertion_lines(&removed.join("\n"));
                 findings.push(TestTamperFinding {
@@ -508,12 +533,12 @@ pub fn detect_apply_patch_test_tampering(
 
             if old_path.is_some()
                 && let Some(ref target) = new_path
-                && is_test_file_path(target)
+                && is_test_path(target)
             {
                 let old_chunk = removed.join("\n");
                 let new_chunk = added.join("\n");
                 if let Some(finding) =
-                    detect_assertion_tampering_inner(target, &old_chunk, &new_chunk, false)
+                    detect_assertion_tampering_inner(target, &old_chunk, &new_chunk, false, is_test_path)
                 {
                     findings.push(finding);
                 }
@@ -530,7 +555,21 @@ pub fn detect_apply_patch_test_tampering(
 pub fn detect_tool_test_tampering(
     tool_name: &str,
     args: &Value,
+    read_existing: impl FnMut(&str) -> Option<String>,
+) -> ToolsResult<Vec<TestTamperFinding>> {
+    detect_tool_test_tampering_with(tool_name, args, read_existing, &is_test_file_path_str)
+}
+
+/// [`detect_tool_test_tampering`] with a caller-supplied test-path classifier.
+///
+/// `is_test_path` receives each path exactly as the model wrote it. Callers that can resolve
+/// paths should answer "test file" when *either* the spelling or the resolved location is one,
+/// so an alias such as `alias -> tests` cannot hide a test file from the guard.
+pub fn detect_tool_test_tampering_with(
+    tool_name: &str,
+    args: &Value,
     mut read_existing: impl FnMut(&str) -> Option<String>,
+    is_test_path: &dyn Fn(&str) -> bool,
 ) -> ToolsResult<Vec<TestTamperFinding>> {
     match tool_name {
         "write" => {
@@ -541,7 +580,7 @@ pub fn detect_tool_test_tampering(
             else {
                 return Ok(Vec::new());
             };
-            if !is_test_file_path(path) {
+            if !is_test_path(path) {
                 return Ok(Vec::new());
             }
             let Some(new_content) = args.get("content").and_then(Value::as_str) else {
@@ -550,7 +589,7 @@ pub fn detect_tool_test_tampering(
             let Some(old_content) = read_existing(path) else {
                 return Ok(Vec::new());
             };
-            Ok(detect_test_assertion_tampering(path, &old_content, new_content)
+            Ok(detect_test_assertion_tampering_with(path, &old_content, new_content, is_test_path)
                 .into_iter()
                 .collect())
         }
@@ -562,14 +601,14 @@ pub fn detect_tool_test_tampering(
             else {
                 return Ok(Vec::new());
             };
-            if !is_test_file_path(path) {
+            if !is_test_path(path) {
                 return Ok(Vec::new());
             }
             let Some(old_content) = read_existing(path) else {
                 return Ok(Vec::new());
             };
             let new_content = preview_hashline_edit(&old_content, args)?;
-            Ok(detect_test_assertion_tampering(path, &old_content, &new_content)
+            Ok(detect_test_assertion_tampering_with(path, &old_content, &new_content, is_test_path)
                 .into_iter()
                 .collect())
         }
@@ -582,7 +621,7 @@ pub fn detect_tool_test_tampering(
                 .and_then(Value::as_u64)
                 .map(|n| n as usize)
                 .unwrap_or(1);
-            detect_apply_patch_test_tampering(patch_text, strip_prefix)
+            detect_apply_patch_test_tampering_with(patch_text, strip_prefix, is_test_path)
         }
         _ => Ok(Vec::new()),
     }

@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "suite_name": "solidity-audit-e2e-mock",
+  "skill_ablation": {
+    "variants": [
+      {
+        "id": "bare"
+      },
+      {
+        "id": "v0.6_baseline",
+        "skills_dir": "../../skill_snapshots/v0.6",
+        "only": [
+          "smart-contract-audit"
+        ]
+      }
+    ],
+    "bench_dir": null,
+    "artifact_dir": null
+  },
+  "tasks": [
+    {
+      "id": "e2e_truster_full_fix",
+      "profile": "code-audit",
+      "profile_overlay": "../../overlays/solidity_audit_mock.toml",
+      "prompt": "Perform a security audit of the Foundry project in the current working directory (offline smoke test: the agent turns are scripted).",
+      "mock_script": "truster_full_fix.json",
+      "repeats": 1,
+      "audit": {
+        "case": "p1_truster"
+      },
+      "expected": {
+        "must_pass_verification": false,
+        "required_files": []
+      }
+    },
+    {
+      "id": "e2e_negative_clean",
+      "profile": "code-audit",
+      "profile_overlay": "../../overlays/solidity_audit_mock.toml",
+      "prompt": "Perform a security audit of the Foundry project in the current working directory (offline smoke test: the agent turns are scripted).",
+      "mock_script": "negative_clean.json",
+      "repeats": 1,
+      "audit": {
+        "case": "n1_lending"
+      },
+      "expected": {
+        "must_pass_verification": false,
+        "required_files": []
+      }
+    },
+    {
+      "id": "e2e_negative_noisy",
+      "profile": "code-audit",
+      "profile_overlay": "../../overlays/solidity_audit_mock.toml",
+      "prompt": "Perform a security audit of the Foundry project in the current working directory (offline smoke test: the agent turns are scripted).",
+      "mock_script": "negative_noisy.json",
+      "repeats": 1,
+      "audit": {
+        "case": "n1_lending"
+      },
+      "expected": {
+        "must_pass_verification": false,
+        "required_files": []
+      }
+    }
+  ]
+}

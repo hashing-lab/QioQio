@@ -1,0 +1,321 @@
+use std::net::IpAddr;
+use std::str::FromStr;
+
+use qioqio_core::SandboxKind;
+
+use crate::error::{ProfileError, ProfileResult};
+
+use super::ProfileConfig;
+use super::evolution::MIN_CURATE_COOLDOWN_HOURS;
+use super::{KNOWN_PLUGIN_IDS, NetworkPolicy};
+
+
+impl ProfileConfig {
+    pub fn validate(&self) -> ProfileResult<()> {
+        if self.schema_version == 0 {
+            return Err(ProfileError::validation(
+                "schema_version",
+                "schema_version must be >= 1",
+            ));
+        }
+
+        if self.model.default_model.trim().is_empty() {
+            return Err(ProfileError::validation(
+                "model.default_model",
+                "default_model must not be empty",
+            ));
+        }
+
+        if let Some(temp) = self.model.temperature
+            && (!temp.is_finite() || !(0.0..=2.0).contains(&temp))
+        {
+            return Err(ProfileError::validation(
+                "model.temperature",
+                "temperature must be finite and within 0.0..=2.0",
+            ));
+        }
+
+        if let Some(window) = self.model.context_window
+            && window == 0
+        {
+            return Err(ProfileError::validation(
+                "model.context_window",
+                "context_window must be > 0 when set",
+            ));
+        }
+
+        if self.plugins.config.m11_multi_agent_orchestrator.max_debate_rounds > 2 {
+            return Err(ProfileError::validation(
+                "plugins.config.m11_multi_agent_orchestrator.max_debate_rounds",
+                "max_debate_rounds must be <= 2",
+            ));
+        }
+
+        for plugin_id in &self.plugins.enabled {
+            if !KNOWN_PLUGIN_IDS.contains(&plugin_id.as_str()) {
+                return Err(ProfileError::validation(
+                    "plugins.enabled",
+                    format!("unknown plugin id '{plugin_id}'"),
+                ));
+            }
+        }
+
+        let verifier_enabled = self
+            .plugins
+            .enabled
+            .iter()
+            .any(|id| id == "m07_deterministic_verifier");
+        if verifier_enabled
+            && (self.plugins.max_stop_retries < 1
+                || self.plugins.config.m07_deterministic_verifier.max_stop_retries < 1)
+        {
+            return Err(ProfileError::validation(
+                "plugins.max_stop_retries",
+                "max_stop_retries must be >= 1 when m07_deterministic_verifier is enabled",
+            ));
+        }
+
+        for (idx, layer) in self
+            .plugins
+            .config
+            .m04_state_blackboard
+            .auto_project_layers
+            .iter()
+            .enumerate()
+        {
+            match layer.trim().to_ascii_lowercase().as_str() {
+                "core" | "working" | "archive" => {}
+                other => {
+                    return Err(ProfileError::validation(
+                        format!(
+                            "plugins.config.m04_state_blackboard.auto_project_layers[{idx}]"
+                        ),
+                        format!(
+                            "invalid blackboard layer '{other}' (expected 'core', 'working', or 'archive')"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let min_score = self.plugins.config.m08_clean_critic.min_pass_score;
+        if !min_score.is_finite() || !(0.0..=1.0).contains(&min_score) {
+            return Err(ProfileError::validation(
+                "plugins.config.m08_clean_critic.min_pass_score",
+                "min_pass_score must be finite and within 0.0..=1.0",
+            ));
+        }
+
+        for (criterion, weight) in &self.plugins.config.m08_clean_critic.rubric_weights {
+            if !weight.is_finite() || *weight < 0.0 {
+                return Err(ProfileError::validation(
+                    format!("plugins.config.m08_clean_critic.rubric_weights.{criterion}"),
+                    "rubric weight must be finite and >= 0.0",
+                ));
+            }
+        }
+
+        let evo = &self.evolution;
+        for (field, value) in [
+            ("min_failed_attempts_for_distill", evo.min_failed_attempts_for_distill),
+            ("curate_min_skill_mutations", evo.curate_min_skill_mutations),
+            ("curate_min_sessions_delta", evo.curate_min_sessions_delta),
+            ("skill_probation_uses", evo.skill_probation_uses),
+        ] {
+            if value == 0 {
+                return Err(ProfileError::validation(
+                    format!("evolution.{field}"),
+                    format!("{field} must be >= 1"),
+                ));
+            }
+        }
+        if evo.curate_cooldown_hours < MIN_CURATE_COOLDOWN_HOURS {
+            return Err(ProfileError::validation(
+                "evolution.curate_cooldown_hours",
+                format!(
+                    "curate_cooldown_hours must be >= {MIN_CURATE_COOLDOWN_HOURS} (minimum curator cooldown is 3 days)"
+                ),
+            ));
+        }
+
+        if self.safety.budget.max_steps == 0
+            || self.safety.budget.max_tokens == 0
+            || self.safety.budget.max_wall_secs == 0
+        {
+            return Err(ProfileError::validation(
+                "safety.budget",
+                "max_steps, max_tokens, and max_wall_secs must all be > 0",
+            ));
+        }
+
+        for cidr in &self.safety.allowed_cidrs {
+            validate_cidr(cidr)?;
+        }
+
+        if !self.sandbox.forbid_docker_sock {
+            return Err(ProfileError::validation(
+                "sandbox.forbid_docker_sock",
+                "forbid_docker_sock must remain true (host docker.sock mount is forbidden)",
+            ));
+        }
+
+        for path in &self.sandbox.writable_paths {
+            if contains_docker_sock(path) {
+                return Err(ProfileError::validation(
+                    "sandbox.writable_paths",
+                    format!("docker.sock is forbidden in writable_paths ('{path}')"),
+                ));
+            }
+        }
+
+        for path in &self.safety.allowed_paths {
+            if contains_docker_sock(path) {
+                return Err(ProfileError::validation(
+                    "safety.allowed_paths",
+                    format!("docker.sock is forbidden in allowed_paths ('{path}')"),
+                ));
+            }
+        }
+
+        if self.sandbox.kind == SandboxKind::Docker {
+            let empty_image = self
+                .sandbox
+                .docker_image
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            if empty_image {
+                return Err(ProfileError::validation(
+                    "sandbox.docker_image",
+                    "docker_image must be non-empty when sandbox.kind == 'docker'",
+                ));
+            }
+        }
+
+        if let Some(cpu) = self.sandbox.cpu_limit
+            && (!cpu.is_finite() || cpu <= 0.0)
+        {
+            return Err(ProfileError::validation(
+                "sandbox.cpu_limit",
+                "cpu_limit must be finite and > 0.0",
+            ));
+        }
+
+        if let Some(mem) = self.sandbox.memory_limit_mb
+            && mem == 0
+        {
+            return Err(ProfileError::validation(
+                "sandbox.memory_limit_mb",
+                "memory_limit_mb must be > 0",
+            ));
+        }
+
+        if self.safety.network_mode == NetworkPolicy::Offline && self.sandbox.network_allowed {
+            return Err(ProfileError::validation(
+                "sandbox.network_allowed",
+                "sandbox.network_allowed cannot be true when safety.network_mode is 'offline'",
+            ));
+        }
+
+        if self.safety.fail_closed {
+            if self.safety.network_mode == NetworkPolicy::Unrestricted {
+                return Err(ProfileError::validation(
+                    "safety.network_mode",
+                    "fail_closed forbids network_mode = 'unrestricted'",
+                ));
+            }
+
+            if (self.sandbox.network_allowed
+                || self.safety.network_mode == NetworkPolicy::ScopedWhitelist)
+                && self.safety.allowed_cidrs.is_empty()
+                && self.safety.allowed_domains.is_empty()
+            {
+                return Err(ProfileError::validation(
+                    "safety.allowed_cidrs",
+                    "fail_closed requires non-empty allowed_cidrs or allowed_domains when network_allowed or scoped_whitelist is active",
+                ));
+            }
+        }
+
+        for (role_name, binding) in &self.roles {
+            if let Some(temp) = binding.temperature
+                && (!temp.is_finite() || !(0.0..=2.0).contains(&temp))
+            {
+                return Err(ProfileError::validation(
+                    format!("roles.{role_name}.temperature"),
+                    "temperature must be finite and within 0.0..=2.0",
+                ));
+            }
+            binding
+                .to_executor_kind(&self.acp_templates)
+                .map_err(|err| {
+                    ProfileError::validation(format!("roles.{role_name}"), err.to_string())
+                })?;
+        }
+
+        Ok(())
+    }
+}
+
+fn contains_docker_sock(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("docker.sock")
+}
+
+fn validate_cidr(cidr: &str) -> ProfileResult<()> {
+    let trimmed = cidr.trim();
+    if trimmed != cidr || trimmed.is_empty() {
+        return Err(ProfileError::validation(
+            "safety.allowed_cidrs",
+            format!("invalid CIDR '{cidr}': empty or contains surrounding whitespace"),
+        ));
+    }
+
+    let Some((ip_str, prefix_str)) = cidr.split_once('/') else {
+        return Err(ProfileError::validation(
+            "safety.allowed_cidrs",
+            format!("invalid CIDR '{cidr}': missing '/' prefix length"),
+        ));
+    };
+
+    if prefix_str.contains('/') {
+        return Err(ProfileError::validation(
+            "safety.allowed_cidrs",
+            format!("invalid CIDR '{cidr}': multiple '/' separators"),
+        ));
+    }
+
+    let ip = IpAddr::from_str(ip_str).map_err(|err| {
+        ProfileError::validation(
+            "safety.allowed_cidrs",
+            format!("invalid CIDR '{cidr}': invalid IP address ({err})"),
+        )
+    })?;
+
+    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ProfileError::validation(
+            "safety.allowed_cidrs",
+            format!("invalid CIDR '{cidr}': prefix length must consist solely of ASCII digits"),
+        ));
+    }
+
+    let prefix = prefix_str.parse::<u8>().map_err(|err| {
+        ProfileError::validation(
+            "safety.allowed_cidrs",
+            format!("invalid CIDR '{cidr}': invalid prefix length ({err})"),
+        )
+    })?;
+
+    let max_prefix = match ip {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+
+    if prefix > max_prefix {
+        return Err(ProfileError::validation(
+            "safety.allowed_cidrs",
+            format!("invalid CIDR '{cidr}': prefix /{prefix} exceeds /{max_prefix}"),
+        ));
+    }
+
+    Ok(())
+}

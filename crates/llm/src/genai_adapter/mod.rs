@@ -1,0 +1,252 @@
+use std::time::Duration;
+
+use async_trait::async_trait;
+use genai::Client;
+use genai::resolver::ServiceTargetResolver;
+use genai::ServiceTarget;
+
+use qioqio_core::{CoreError, CoreResult, LlmProvider, LlmRequest, LlmResponse, LlmStream};
+
+use crate::error::{map_genai_error, rejection_facts};
+use crate::output_ceiling::{
+    CeilingPlan, EndpointInfo, OutputCeiling, ProbeBudget, RejectionAction,
+};
+
+mod config;
+mod request_map;
+mod response_map;
+mod stream;
+mod stream_exec;
+
+pub use config::{EndpointOverride, GenaiProviderConfig};
+use config::{apply_endpoint_override, longest_prefix_override};
+use request_map::{to_genai_options, to_genai_request};
+use response_map::from_genai_response;
+use stream_exec::hint_stream;
+
+const OPAQUE_STATE_VERSION: u64 = 1;
+
+/// Why one attempt at a model call failed, before the failure is flattened into a
+/// `CoreError`. The ceiling manager inspects the raw transport error to decide whether the
+/// same node can simply retry with a revised output cap.
+enum AttemptError {
+    Genai(genai::Error),
+    Timeout(String),
+    /// Already a `CoreError` with nothing left to learn from it.
+    Surface(CoreError),
+}
+
+/// The move chosen after a rejected attempt.
+enum Next {
+    Retry(CeilingPlan),
+    Respond(LlmResponse),
+}
+
+/// Thin `LlmProvider` adapter backed by `genai = "0.7.5"`.
+///
+/// All `genai` types remain strictly private to this module.
+pub struct GenaiLlmProvider {
+    config: GenaiProviderConfig,
+    client: Client,
+}
+
+impl std::fmt::Debug for GenaiLlmProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenaiLlmProvider")
+            .field("provider_id", &self.config.provider_id)
+            .field("capture_reasoning_content", &self.config.capture_reasoning_content)
+            .field("has_default_endpoint", &self.config.default_endpoint.is_some())
+            .field("prefix_override_count", &self.config.per_prefix_overrides.len())
+            .finish()
+    }
+}
+
+impl GenaiLlmProvider {
+    pub fn new(config: GenaiProviderConfig) -> CoreResult<Self> {
+        if let Some(ep) = &config.default_endpoint {
+            ep.validate()?;
+        }
+        for ep in config.per_prefix_overrides.values() {
+            ep.validate()?;
+        }
+
+        let mut builder = Client::builder();
+        if config.default_endpoint.is_some() || !config.per_prefix_overrides.is_empty() {
+            let default_ep = config.default_endpoint.clone();
+            let prefix_eps: Vec<(String, EndpointOverride)> = config
+                .per_prefix_overrides
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+
+            let resolver = ServiceTargetResolver::from_resolver_fn(
+                move |mut target: ServiceTarget| -> genai::resolver::Result<ServiceTarget> {
+                    let model_str = target.model.model_name.to_string();
+                    let matched = longest_prefix_override(
+                        &model_str,
+                        prefix_eps.iter().map(|(prefix, ep)| (prefix.as_str(), ep)),
+                    );
+
+                    if let Some(ep) = matched.or(default_ep.as_ref()) {
+                        apply_endpoint_override(&mut target, ep);
+                    }
+                    Ok(target)
+                },
+            );
+            builder = builder.with_service_target_resolver(resolver);
+        }
+
+        let client = builder.build().map_err(map_genai_error)?;
+        Ok(Self { config, client })
+    }
+
+    pub fn with_default_client() -> CoreResult<Self> {
+        Self::new(GenaiProviderConfig::default())
+    }
+
+    pub fn config(&self) -> &GenaiProviderConfig {
+        &self.config
+    }
+
+    /// Adaptive output-ceiling manager consulted before every request.
+    pub fn output_ceiling(&self) -> &OutputCeiling {
+        &self.config.output_ceiling
+    }
+
+    /// Endpoint identity (wire protocol + custom base URL) the request will actually hit,
+    /// resolved exactly the way `exec_chat` resolves it.
+    async fn resolve_endpoint(&self, model: &str) -> EndpointInfo {
+        let adapter_kind = self
+            .client
+            .resolve_service_target(model)
+            .await
+            .map(|target| target.model.adapter_kind.as_lower_str().to_owned())
+            .unwrap_or_default();
+        EndpointInfo::new(&adapter_kind, self.config.custom_base_url(model))
+    }
+
+    async fn plan_request(&self, request: &LlmRequest) -> CeilingPlan {
+        let endpoint = self.resolve_endpoint(&request.model).await;
+        self.config.output_ceiling.plan(request, &endpoint)
+    }
+
+    fn probe_budget(&self) -> ProbeBudget {
+        ProbeBudget::new(self.config.output_ceiling.policy().max_probe_retries)
+    }
+
+    fn deadline(request: &LlmRequest) -> Option<tokio::time::Instant> {
+        request
+            .timeout_ms
+            .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms))
+    }
+
+    /// Shared tail of `complete` and `stream`: maps a failed attempt onto the ceiling
+    /// manager's verdict. Probing retries never leave this node, so the failover pool
+    /// never sees them.
+    fn handle_rejection(
+        &self,
+        request: &LlmRequest,
+        attempt: &CeilingPlan,
+        err: genai::Error,
+        budget: &mut ProbeBudget,
+    ) -> CoreResult<Next> {
+        let mut facts = rejection_facts(&err);
+        // The headroom math needs an input estimate; only request-shape rejections can.
+        if facts
+            .http_status
+            .is_some_and(|status| crate::output_ceiling::REJECTION_STATUSES.contains(&status))
+        {
+            facts.estimated_input_tokens = Some(crate::output_ceiling::estimate_input_tokens(request));
+        }
+        match self
+            .config
+            .output_ceiling
+            .on_rejection(attempt, &facts, budget)
+        {
+            RejectionAction::Retry(next) => Ok(Next::Retry(next)),
+            RejectionAction::TruncatedToolCalls(resp) => Ok(Next::Respond(resp)),
+            RejectionAction::PassThrough => Err(map_genai_error(err)),
+            RejectionAction::Exhausted => {
+                Err(self.config.output_ceiling.exhausted_error(attempt, &facts))
+            }
+        }
+    }
+
+    async fn exec_complete(
+        &self,
+        request: &LlmRequest,
+        attempt: &CeilingPlan,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<LlmResponse, AttemptError> {
+        let model = request.model.clone();
+        let chat_req = to_genai_request(request, self.config.use_previous_response_id);
+        let options = to_genai_options(request, &self.config, false, attempt.max_tokens);
+
+        let fut = self.client.exec_chat(model.as_str(), chat_req, Some(&options));
+        let resp = match deadline {
+            Some(dl) => tokio::time::timeout_at(dl, fut)
+                .await
+                .map_err(|_| {
+                    AttemptError::Timeout(format!(
+                        "[transient:timeout] request timed out after {}ms",
+                        request.timeout_ms.unwrap_or(0)
+                    ))
+                })?,
+            None => fut.await,
+        }
+        .map_err(AttemptError::Genai)?;
+
+        Ok(from_genai_response(resp, &model))
+    }
+}
+
+#[async_trait]
+impl LlmProvider for GenaiLlmProvider {
+    fn provider_id(&self) -> &str {
+        &self.config.provider_id
+    }
+
+    async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
+        let mut attempt = self.plan_request(&request).await;
+        let deadline = Self::deadline(&request);
+        let mut budget = self.probe_budget();
+        loop {
+            match self.exec_complete(&request, &attempt, deadline).await {
+                Ok(mut resp) => {
+                    self.config
+                        .output_ceiling
+                        .observe_response(&attempt, &mut resp);
+                    return Ok(resp);
+                }
+                Err(AttemptError::Genai(err)) => {
+                    match self.handle_rejection(&request, &attempt, err, &mut budget)? {
+                        Next::Retry(next) => attempt = next,
+                        Next::Respond(resp) => return Ok(resp),
+                    }
+                }
+                Err(AttemptError::Timeout(msg)) => return Err(CoreError::Model(msg)),
+                Err(AttemptError::Surface(err)) => return Err(err),
+            }
+        }
+    }
+
+    async fn stream(&self, request: LlmRequest) -> CoreResult<LlmStream> {
+        let mut attempt = self.plan_request(&request).await;
+        let deadline = Self::deadline(&request);
+        let mut budget = self.probe_budget();
+        let handshake = loop {
+            match self.open_stream(&request, &attempt, deadline).await {
+                Ok(handshake) => break handshake,
+                Err(AttemptError::Genai(err)) => {
+                    match self.handle_rejection(&request, &attempt, err, &mut budget)? {
+                        Next::Retry(next) => attempt = next,
+                        Next::Respond(resp) => return Ok(hint_stream(resp)),
+                    }
+                }
+                Err(AttemptError::Timeout(msg)) => return Err(CoreError::Model(msg)),
+                Err(AttemptError::Surface(err)) => return Err(err),
+            }
+        };
+        Ok(self.forward_stream(handshake, attempt).await)
+    }
+}

@@ -125,7 +125,7 @@ async fn controller_slash_stats_tree_bb_clear_and_compact() {
 
     // 4. /compact preserves pinned_constraints and records CompactionCheckpoint
     let SlashOutcome::Output(compact_msg) =
-        execute_slash_command(SlashCommand::Compact, &ctrl).await.expect("/compact")
+        execute_slash_command(SlashCommand::Compact(None), &ctrl).await.expect("/compact")
     else {
         panic!("expected Output from /compact");
     };

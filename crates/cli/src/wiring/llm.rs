@@ -5,7 +5,8 @@ use anyhow::{Result, anyhow, bail};
 use qioqio_core::LlmProvider;
 use qioqio_llm::{
     EndpointOverride, FailoverConfig, FailoverProviderPool, FailoverTarget, GenaiLlmProvider,
-    GenaiProviderConfig, PrefixStabilityGuard, RateLimitTracker,
+    GenaiProviderConfig, OutputCeiling, OutputCeilingPolicy, PrefixStabilityGuard,
+    RateLimitTracker,
 };
 use qioqio_profiles::{ProfileConfig, QioqioHome};
 
@@ -184,7 +185,24 @@ pub(crate) fn build_genai_provider_config_with_auth(
         cfg = cfg.with_endpoint(ep);
     }
 
+    cfg.output_ceiling = output_ceiling_for(profile, !cfg!(test));
     Ok(cfg)
+}
+
+/// Adaptive output-ceiling policy derived from the profile, over the learned cache shared
+/// by every provider of the process.
+///
+/// The manual cap is deliberately *not* copied here: it travels on each `LlmRequest`
+/// (`RuntimePolicy` / M09 inject `model.max_tokens`), so `/settings` changes apply to live
+/// providers without rebuilding them. Outside unit tests the shared cache is mirrored to
+/// `$QIOQIO_HOME/cache/learned_model_limits.json`; unit tests keep it in memory so they can
+/// never write to the real home directory.
+pub(crate) fn output_ceiling_for(profile: &ProfileConfig, persist: bool) -> OutputCeiling {
+    OutputCeiling::with_policy(OutputCeilingPolicy {
+        context_window: profile.model.context_window,
+        cache_dir: persist.then(|| QioqioHome::resolve(None).join("cache")),
+        ..OutputCeilingPolicy::default()
+    })
 }
 
 pub(crate) type RoleLlmWithGuard = (Arc<dyn LlmProvider>, Option<Arc<PrefixStabilityGuard>>);

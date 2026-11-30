@@ -1,3 +1,9 @@
+//! Built-in pure-Rust fallback mux backed by `rightkit-pty` (piped stdio as a
+//! last resort). Besides the raw scrolling ring buffer every PTY session also
+//! feeds a `vt100::Parser` screen emulator, so `capture_pane` renders clean,
+//! readable plain-text terminal frames (carriage-return progress bars,
+//! backspaces, cursor movement) even without a host multiplexer.
+
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
@@ -11,7 +17,8 @@ use tokio::task::JoinHandle;
 
 use crate::error::{ToolError, ToolsResult};
 
-use super::{MuxBackendKind, MuxConfig, MuxSessionInfo, now_ms};
+use super::chunked_io::{CHUNK_TARGET_BYTES, CHUNK_YIELD_MS, write_chunked};
+use super::{MuxBackendKind, MuxConfig, MuxSendMode, MuxSessionInfo, now_ms};
 
 pub(super) struct RingOutputBuffer {
     bytes: VecDeque<u8>,
@@ -55,6 +62,59 @@ impl RingOutputBuffer {
     }
 }
 
+/// Combined output state fed by the reader task: the raw ring buffer for deep
+/// scrollback plus the `vt100` screen emulation for clean visible frames.
+pub(super) struct BuiltinOutput {
+    ring: RingOutputBuffer,
+    screen: Option<vt100::Parser>,
+    screen_rows: u16,
+}
+
+impl BuiltinOutput {
+    pub(super) fn new(max_bytes: usize, rows: u16, cols: u16) -> Self {
+        Self {
+            ring: RingOutputBuffer::new(max_bytes),
+            screen: Some(vt100::Parser::new(rows, cols, 0)),
+            screen_rows: rows.max(1),
+        }
+    }
+
+    pub(super) fn pipe(max_bytes: usize) -> Self {
+        // Piped-stdio sessions have no terminal emulation to honour.
+        Self {
+            ring: RingOutputBuffer::new(max_bytes),
+            screen: None,
+            screen_rows: 0,
+        }
+    }
+
+    pub(super) fn push_chunk(&mut self, chunk: &[u8]) {
+        self.ring.push_chunk(chunk);
+        if let Some(parser) = self.screen.as_mut() {
+            parser.process(chunk);
+        }
+    }
+
+    /// Clean terminal snapshot: within the visible screen the emulated grid
+    /// resolves `\r` overwrites, backspaces and cursor motion; deeper
+    /// histories fall back to the raw ring buffer.
+    pub(super) fn capture(&self, lines: usize) -> String {
+        if let Some(parser) = self.screen.as_ref()
+            && lines <= usize::from(self.screen_rows)
+        {
+            let text = parser.screen().contents();
+            let mut rows: Vec<&str> =
+                text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+            if rows.last().is_some_and(|l| l.is_empty()) {
+                rows.pop();
+            }
+            let start = rows.len().saturating_sub(lines);
+            return rows[start..].join("\n");
+        }
+        self.ring.tail_lines(lines)
+    }
+}
+
 pub(super) enum BuiltinWriter {
     Pty(Arc<AsyncMutex<PtyWriter>>),
     Pipe(Arc<AsyncMutex<ChildStdin>>),
@@ -67,7 +127,7 @@ pub(super) enum BuiltinProcess {
 
 pub(super) struct BuiltinSession {
     pub(super) info: MuxSessionInfo,
-    pub(super) buffer: Arc<StdMutex<RingOutputBuffer>>,
+    pub(super) output: Arc<StdMutex<BuiltinOutput>>,
     pub(super) writer: BuiltinWriter,
     pub(super) process: BuiltinProcess,
     pub(super) reader_tasks: Vec<JoinHandle<()>>,
@@ -129,7 +189,11 @@ pub(super) fn spawn_builtin_session(
     env: &BTreeMap<String, String>,
     config: &MuxConfig,
 ) -> ToolsResult<BuiltinSession> {
-    let buffer = Arc::new(StdMutex::new(RingOutputBuffer::new(config.max_buffer_bytes)));
+    let output = Arc::new(StdMutex::new(BuiltinOutput::new(
+        config.max_buffer_bytes,
+        config.default_rows,
+        config.default_cols,
+    )));
     let (shell_prog, shell_flag) = if cfg!(windows) {
         ("cmd", "/C")
     } else {
@@ -152,14 +216,14 @@ pub(super) fn spawn_builtin_session(
             let writer = child
                 .take_writer()?
                 .ok_or_else(|| ToolError::Sandbox("PTY writer already taken".to_owned()))?;
-            let buf_clone = Arc::clone(&buffer);
+            let out_clone = Arc::clone(&output);
             let reader_task = tokio::spawn(async move {
                 let mut tmp = [0u8; 4096];
                 loop {
                     match reader.read(&mut tmp).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            if let Ok(mut guard) = buf_clone.lock() {
+                            if let Ok(mut guard) = out_clone.lock() {
                                 guard.push_chunk(&tmp[..n]);
                             }
                         }
@@ -178,6 +242,8 @@ pub(super) fn spawn_builtin_session(
                 error = %pty_err,
                 "PTY allocation unavailable; falling back to piped stdio process"
             );
+            *output.lock().map_err(|_| ToolError::Sandbox("output lock poisoned".to_owned()))? =
+                BuiltinOutput::pipe(config.max_buffer_bytes);
             let mut cmd = TokioCommand::new(shell_prog);
             cmd.arg(shell_flag)
                 .arg(command)
@@ -194,28 +260,28 @@ pub(super) fn spawn_builtin_session(
                 .ok_or_else(|| ToolError::Sandbox("piped stdin unavailable".to_owned()))?;
             let mut tasks = Vec::new();
             if let Some(mut out) = child.stdout.take() {
-                let buf_clone = Arc::clone(&buffer);
+                let out_clone = Arc::clone(&output);
                 tasks.push(tokio::spawn(async move {
                     let mut tmp = [0u8; 4096];
                     while let Ok(n) = out.read(&mut tmp).await {
                         if n == 0 {
                             break;
                         }
-                        if let Ok(mut guard) = buf_clone.lock() {
+                        if let Ok(mut guard) = out_clone.lock() {
                             guard.push_chunk(&tmp[..n]);
                         }
                     }
                 }));
             }
-            if let Some(mut err) = child.stderr.take() {
-                let buf_clone = Arc::clone(&buffer);
+            if let Some(mut err_stream) = child.stderr.take() {
+                let out_clone = Arc::clone(&output);
                 tasks.push(tokio::spawn(async move {
                     let mut tmp = [0u8; 4096];
-                    while let Ok(n) = err.read(&mut tmp).await {
+                    while let Ok(n) = err_stream.read(&mut tmp).await {
                         if n == 0 {
                             break;
                         }
-                        if let Ok(mut guard) = buf_clone.lock() {
+                        if let Ok(mut guard) = out_clone.lock() {
                             guard.push_chunk(&tmp[..n]);
                         }
                     }
@@ -232,7 +298,7 @@ pub(super) fn spawn_builtin_session(
 
     let info = MuxSessionInfo {
         id: id.to_owned(),
-        backend: MuxBackendKind::BuiltinMux,
+        backend: MuxBackendKind::Builtin,
         command: command.to_owned(),
         cwd: cwd.to_path_buf(),
         alive: true,
@@ -242,7 +308,7 @@ pub(super) fn spawn_builtin_session(
 
     Ok(BuiltinSession {
         info,
-        buffer,
+        output,
         writer,
         process,
         reader_tasks,
@@ -250,11 +316,16 @@ pub(super) fn spawn_builtin_session(
     })
 }
 
+/// Writes `keys` through the PTY/pipe writer in UTF-8 aligned
+/// `<= CHUNK_TARGET_BYTES` slices with flushes and `2 ms` yields between
+/// them, defeating the kernel `ICANON` 4096 B / 1024 B line truncation for
+/// arbitrarily long single-line input.
 pub(super) async fn write_builtin_keys(
     writer: BuiltinWriter,
     is_pty: bool,
     keys: &str,
     enter: bool,
+    _mode: MuxSendMode,
 ) -> ToolsResult<()> {
     let mut payload = Vec::with_capacity(keys.len() + 2);
     match keys {
@@ -267,13 +338,29 @@ pub(super) async fn write_builtin_keys(
     }
     match writer {
         BuiltinWriter::Pty(w) => {
-            let mut guard = w.lock().await;
-            guard.write_input(&payload).await?;
+            write_chunked(&payload, CHUNK_TARGET_BYTES, CHUNK_YIELD_MS, |chunk| {
+                let w = Arc::clone(&w);
+                let chunk = chunk.to_vec();
+                async move {
+                    let mut guard = w.lock().await;
+                    guard.write_input(&chunk).await?;
+                    Ok(())
+                }
+            })
+            .await?;
         }
         BuiltinWriter::Pipe(w) => {
-            let mut guard = w.lock().await;
-            guard.write_all(&payload).await?;
-            guard.flush().await?;
+            write_chunked(&payload, CHUNK_TARGET_BYTES, CHUNK_YIELD_MS, |chunk| {
+                let w = Arc::clone(&w);
+                let chunk = chunk.to_vec();
+                async move {
+                    let mut guard = w.lock().await;
+                    guard.write_all(&chunk).await?;
+                    guard.flush().await?;
+                    Ok(())
+                }
+            })
+            .await?;
         }
     }
     Ok(())

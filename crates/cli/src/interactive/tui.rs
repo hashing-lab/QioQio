@@ -21,7 +21,9 @@ use crate::interactive::clipboard_notify::format_osc9_and_bell;
 use crate::interactive::controller::{
     ControllerCommand, ControllerEvent, InteractiveSessionController,
 };
+use crate::interactive::curate::CuratorPlan;
 use crate::interactive::distill::PendingDistillSkill;
+use crate::interactive::distill_patch::PendingSkillPatch;
 use crate::interactive::hitl::HitlUiRequest;
 use crate::interactive::interception::{InterceptionBanner, InterceptionChoice};
 use crate::interactive::mode_switch::InteractionMode;
@@ -51,6 +53,8 @@ pub enum TuiAction {
     UndoTurn05,
     ApplySettingsDiff(PendingSettingsDiff),
     ConfirmDistill(PendingDistillSkill),
+    ConfirmCurate(CuratorPlan),
+    ConfirmSkillPatch(PendingSkillPatch),
     ResolveInterception {
         banner: InterceptionBanner,
         choice: InterceptionChoice,
@@ -258,6 +262,12 @@ pub async fn run_tui_with_setup(
                                             Ok(SlashOutcome::ConfirmDistill(pending)) => {
                                                 state.preview_distill_skill(pending);
                                             }
+                                            Ok(SlashOutcome::ConfirmCurate(plan)) => {
+                                                state.preview_curate_plan(plan);
+                                            }
+                                            Ok(SlashOutcome::ConfirmSkillPatch(pending)) => {
+                                                state.preview_skill_patch(pending);
+                                            }
                                             Ok(SlashOutcome::ClearView) => {
                                                 state.replace_history(Vec::new());
                                                 state.push_system_notice(tr(state.locale, TextKey::ViewCleared));
@@ -342,6 +352,32 @@ pub async fn run_tui_with_setup(
                             TuiAction::ConfirmDistill(pending) => {
                                 match execute_slash_command(
                                     SlashCommand::ConfirmDistill(pending),
+                                    &controller,
+                                )
+                                .await
+                                {
+                                    Ok(SlashOutcome::Output(out)) => state.push_system_notice(out),
+                                    Err(err) => state.push_error_notice(err.to_string()),
+                                    _ => {}
+                                }
+                                dirty = true;
+                            }
+                            TuiAction::ConfirmCurate(plan) => {
+                                match execute_slash_command(
+                                    SlashCommand::ConfirmCurate(plan),
+                                    &controller,
+                                )
+                                .await
+                                {
+                                    Ok(SlashOutcome::Output(out)) => state.push_system_notice(out),
+                                    Err(err) => state.push_error_notice(err.to_string()),
+                                    _ => {}
+                                }
+                                dirty = true;
+                            }
+                            TuiAction::ConfirmSkillPatch(pending) => {
+                                match execute_slash_command(
+                                    SlashCommand::ConfirmSkillPatch(pending),
                                     &controller,
                                 )
                                 .await

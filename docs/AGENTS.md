@@ -6,21 +6,21 @@ Rust Edition 2024 10-crate workspace (`qioqio-*`, binary `qioqio-harness`, env `
 - `crates/core/` (`qioqio-core`): Frozen microkernel. `EventEnvelope`/`JsonlTreeEventLog`, `LlmProvider`, `ToolRegistry`, `BlackboardStore`, `SandboxProvider`, `HarnessPlugin`, `PluginManager`, `HarnessEngine`. Zero third-party SDK types.
 - `crates/llm/` (`qioqio-llm`): `GenaiLlmProvider` (`genai 0.7.5`), `PrefixStabilityGuard`, `ReasoningSandwichProvider`, `FailoverProviderPool`, `MockLlmProvider`.
 - `crates/sandbox/` (`qioqio-sandbox`): `LocalProcessProvider`, `GitWorktreeProvider` (+ serial `WorktreeMergeQueue`), `DockerProvider` (forbids `docker.sock`), `os_sandbox` (`rightkit-sandbox`), `net_proxy` (`ScopedNetProxy`), `SnapshotCapable`.
-- `crates/tools/` (`qioqio-tools`): `read`, `write`, `hashline_edit`, `apply_patch`, `bash_pty`, `mux_session`, `spawn_subagent`, `audited_rg`, `ast_grep_wrapper`, `ToolScheduler`, `ToolSearchTool`, `CodeModeTool`.
+- `crates/tools/` (`qioqio-tools`): `read`, `write`, `hashline_edit`, `apply_patch`, `bash_pty`, `mux_session` (tmux/rmux-sdk/vt100, chunked IO, `wait_for`), `spawn_subagent`, `audited_rg`, `ast_grep_wrapper`, `ToolScheduler`, `ToolSearchTool`, `CodeModeTool`.
 - `crates/adapters/` (`qioqio-adapters`): `NativeExecutor`, `AcpAgentAdapter` (ACP v1), `BlackboardMcpServer` & `McpToolAdapter` (`rmcp`), `GenericCliAdapter`.
 - `crates/plugins/` (`qioqio-plugins`): `m01_exact_search`..`m13_output_compressor` (incl. slim `m10_safety_guard/`), `JsonlGitStore`, `SqliteWalStore`.
 - `crates/daemon/` (`qioqio-daemon`): Background session daemon server, local IPC (`.sock`/Named Pipe), `--stdio`, WebSocket, outbound redactor, webhook notifier, incremental attach/detach client.
 - `crates/profiles/` (`qioqio-profiles`): 5-layer TOML loader (`$unset`/`$append`, `$QIOQIO_HOME`, `UserAuxConfig`), 4-D `TaskRecommender`.
 - `crates/evals/` (`qioqio-evals`): Offline ablation & Deletion Test runner (`Pass@1`, `pass^k`, comparison delta).
-- `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): 12 CLI subcommands, `src/{commands.rs,auth/,i18n/,policy/,wiring/}`, `src/interactive/` (`InteractiveSessionController`, `LiveEngineBackendHook`, `ChannelHitlApprover`, `ratatui` TUI, `rustyline` plain REPL, `SharedLogSink`, `interception`, `distill`), opaque-box `e2e_*` suites (`tests/`).
+- `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): 13 CLI subcommands (incl. headless `curate`), `src/{commands.rs,auth/,i18n/,policy/,wiring/}`, `src/interactive/` (`InteractiveSessionController`, `LiveEngineBackendHook`, `ChannelHitlApprover`, `ratatui` TUI, `rustyline` plain REPL, `SharedLogSink`, `interception`, `distill`), opaque-box `e2e_*` suites (`tests/`).
 
 ## Profiles, Evals & Fixtures
 - `profiles/models/`: `claude.toml`, `openai-codex.toml`, `deepseek-gemini.toml`.
 - `profiles/scenarios/`: `software-dev.toml`, `code-audit.toml`, `pentest-ctf.toml`, `general-collab-proposal.toml`.
-- `skills/`: built-in read-only `smart-contract-audit/SKILL.md`, `ctf-pentest/SKILL.md`.
-- `evals/`: `core_regression_suite.json` (7-task offline regression & Deletion Test suite), `overlays/`, `mocks/`.
+- `skills/`: built-in read-only `smart-contract-audit/SKILL.md` (DVD-v4 bench-driven), `ctf-pentest/SKILL.md`.
+- `evals/`: `core_regression_suite.json` (7-task offline regression & Deletion Test suite), DVD-v4 10-task bench + GEPA engine assets, `overlays/`, `mocks/`.
 - `tests/fixtures/`: `mock_acp_agent.py` (offline ACP v1 + MCP client), `test_mock_acp_agent.py` (12 unit tests).
-- `docs/`: `ARCHITECTURE.md` (system design), `AGENTS.md` (this <=100-line map, symlinked at `/AGENTS.md`), `CONFIG_AND_PROFILES.md` (5-layer TOML & env vars), `EVALS_AND_DELETION_TEST.md` (eval & M12 ablation SOP), `EVAL_BASELINE_REPORT.md` (core suite Deletion Test report), `EXTENDING.md` (`SKILL.md` / `/distill` & plugins), `SECURITY_AND_SANDBOX.md` (M10/HITL/sandbox), `EXTERNAL_AGENTS.md` (ACP/CLI), `PROTOCOLS_AND_SCHEMAS.md` (CLI/MCP/events).
+- `docs/`: `ARCHITECTURE.md` (system design), `REDTEAM_AUDIT_REPORT.md` (23 confirmed bugs + 131 ungated regression gates), `AGENTS.md` (this <=100-line map, symlinked at `/AGENTS.md`), `CONFIG_AND_PROFILES.md` (5-layer TOML & env vars), `EVALS_AND_DELETION_TEST.md` (eval & M12 ablation SOP), `EVAL_BASELINE_REPORT.md` (core suite Deletion Test report), `EXTENDING.md` (`SKILL.md` / `/distill` & plugins), `SECURITY_AND_SANDBOX.md` (M10/HITL/sandbox), `EXTERNAL_AGENTS.md` (ACP/CLI), `PROTOCOLS_AND_SCHEMAS.md` (CLI/MCP/events).
 - Root: `README.md` (5-min quickstart), `DELIVERY_SUMMARY.md` (initial milestone archive).
 
 ## CLI Subcommands (`qioqio-harness`)

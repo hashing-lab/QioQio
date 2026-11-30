@@ -179,13 +179,13 @@ async fn failover_pool_stream_tracks_429_and_resets_on_ok_or_empty() {
         Err(CoreError::Model("[transient:429] midstream 429".to_owned())),
     ]);
     let mut s = pool.stream(base_request("gpt-4o")).await.unwrap();
-    // Initial Ok chunk resets consecutive_429
-    assert_eq!(tracker.consecutive_429(), 0);
-    assert_eq!(tracker.total_429(), 2);
     assert_eq!(
         s.recv().await.unwrap().unwrap(),
         LlmStreamChunk::TextDelta("partial".to_owned())
     );
+    // The pool observes a forwarded 429 before handing it over, so the counters are only
+    // stable once the error has been received. The reset on the first Ok chunk is what
+    // keeps the consecutive counter at 1 rather than 3.
     let mid_err = s.recv().await.unwrap().unwrap_err();
     assert!(is_rate_limit_error(&mid_err));
     assert_eq!(tracker.consecutive_429(), 1);

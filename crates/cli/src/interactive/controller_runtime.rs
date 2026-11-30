@@ -178,7 +178,7 @@ impl ActorState {
         self.emit_settings_synced();
     }
 
-    pub(super) async fn run_compact(&mut self) -> Result<String> {
+    pub(super) async fn run_compact(&mut self, target_override: Option<usize>) -> Result<String> {
         let history_handle = self.history_plugin.history_handle();
         let mut msgs = history_handle.read().await.clone();
         if msgs.is_empty() {
@@ -207,7 +207,7 @@ impl ActorState {
             sandbox_handle,
             metadata: BTreeMap::new(),
         };
-        self.compact_engine
+        self.compact_engine_for(target_override)?
             .compact_messages(&plugin_ctx, self.base_ctx.session.as_ref(), &mut msgs)
             .await?;
         if self.base_ctx.event_log.head().await? == head_before {
@@ -218,9 +218,49 @@ impl ActorState {
         }
         *history_handle.write().await = msgs.clone();
         let pinned_count = self.base_ctx.session.pinned_constraints().await.len();
+        let target_note = target_override
+            .map(|target| format!("target_tokens={target}, "))
+            .unwrap_or_default();
         Ok(format!(
-            "Compacted history from {before_len} to {} message(s) (preserved {pinned_count} pinned constraint(s)).",
+            "Compacted history from {before_len} to {} message(s) ({target_note}preserved {pinned_count} pinned constraint(s)).",
             msgs.len()
+        ))
+    }
+
+    /// Engine for one manual compaction. `/compact [target_tokens]` swaps in a one-shot
+    /// engine whose target differs from the profile default; the session's own
+    /// `compact_engine`, and with it automatic compaction, is left untouched.
+    fn compact_engine_for(&self, target_override: Option<usize>) -> Result<Arc<HarnessEngine>> {
+        let Some(target) = target_override else {
+            return Ok(Arc::clone(&self.compact_engine));
+        };
+        let plugins = self
+            .base_ctx
+            .plugin_manager
+            .clone()
+            .ok_or_else(|| anyhow!("compact engine is not assembled yet"))?;
+        let registry = self
+            .base_ctx
+            .tool_registry
+            .clone()
+            .ok_or_else(|| anyhow!("compact engine is not assembled yet"))?;
+        let m05 = &self.profile.plugins.config.m05_context_hygiene;
+        let config = EngineConfig {
+            compaction_message_threshold: m05.compaction_message_threshold,
+            compaction_keep_recent: m05.compaction_keep_recent,
+            compaction_target_tokens: target,
+        };
+        let mut extra_guards = Vec::new();
+        Ok(build_compact_engine(
+            &self.profile,
+            &self.effective_default_role,
+            &self.role_llms,
+            &mut extra_guards,
+            &plugins,
+            &registry,
+            &self.dispatcher,
+            self.mock_script.as_ref(),
+            config,
         ))
     }
 
@@ -318,6 +358,7 @@ impl ActorState {
             self.safety_guard = assembled.safety_guard;
             self.runtime_policy = assembled.runtime_policy;
             self.progressive_skills = assembled.progressive_skills;
+            self.wire_m02_evolution();
             self.orchestrator = assembled.orchestrator;
             self.output_compressor = assembled.output_compressor;
             self.base_ctx.plugin_manager = Some(Arc::clone(&plugins));

@@ -1,4 +1,6 @@
 pub mod rules;
+pub mod sha256;
+pub mod telemetry;
 pub mod tool;
 
 #[cfg(test)]
@@ -27,6 +29,7 @@ pub use rules::{
     DEFAULT_ECOSYSTEM_RULES_BUDGET_BYTES, ECOSYSTEM_RULE_PRIORITY, discover_skills,
     load_trusted_mcp_config, parse_skill_md,
 };
+pub use telemetry::{SkillActivation, SkillActivationLedger, SkillProtection, fingerprint_skill_md};
 pub use tool::SkillLoadTool;
 
 pub const PLUGIN_ID: &str = "m02_progressive_skills";
@@ -104,6 +107,10 @@ pub struct SkillFrontmatter {
     pub triggers: Vec<String>,
     #[serde(default)]
     pub appendices: BTreeMap<String, PathBuf>,
+    /// Optional `pinned: true` frontmatter flag: the skill is physically read-only for the
+    /// curator and `/distill` patch mode (never modified, merged away, or archived).
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +140,12 @@ pub struct ProgressiveSkillsPlugin {
     untrusted_flag: AtomicBool,
     catalog: Arc<RwLock<SkillCatalog>>,
     runtime: Arc<RwLock<M02RuntimeState>>,
+    activations: Arc<SkillActivationLedger>,
+    /// When set, `before_agent` keeps this skills snapshot instead of re-scanning, so a
+    /// skill written mid-session (e.g. `/distill`) only enters the index at the next
+    /// session boundary and the KV-cache prefix stays byte-stable. Rule/trust evaluation
+    /// is never frozen.
+    frozen_skills: Arc<RwLock<Option<BTreeMap<String, SkillEntry>>>>,
 }
 
 impl ProgressiveSkillsPlugin {
@@ -152,7 +165,48 @@ impl ProgressiveSkillsPlugin {
             untrusted_flag: AtomicBool::new(untrusted),
             catalog: Arc::new(RwLock::new(SkillCatalog::default())),
             runtime: Arc::new(RwLock::new(M02RuntimeState::default())),
+            activations: Arc::new(SkillActivationLedger::default()),
+            frozen_skills: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Freezes the current Stage-1 skills index until the next session boundary.
+    pub async fn freeze_index(&self) {
+        let snapshot = self.catalog.read().await.skills.clone();
+        *self.frozen_skills.write().await = Some(snapshot);
+    }
+
+    /// Lifts the index freeze (new plugin instances always start unfrozen).
+    pub async fn unfreeze_index(&self) {
+        *self.frozen_skills.write().await = None;
+    }
+
+    pub async fn index_frozen(&self) -> bool {
+        self.frozen_skills.read().await.is_some()
+    }
+
+    /// Registers the read-only builtin skill roots (e.g. the harness `skills/` directory).
+    /// Skills under these roots are flagged `is_builtin` and become curator-exempt.
+    pub fn set_builtin_skill_roots(&self, roots: Vec<PathBuf>) {
+        self.activations.set_builtin_roots(roots);
+    }
+
+    /// Shared per-session `skill_load` activation ledger.
+    pub fn activations(&self) -> &Arc<SkillActivationLedger> {
+        &self.activations
+    }
+
+    /// Protection facts for a catalogued skill (`None` when not indexed).
+    pub async fn skill_protection(&self, name: &str) -> Option<SkillProtection> {
+        let entry = self.catalog.read().await.skills.get(name).cloned()?;
+        Some(SkillProtection {
+            skill_name: entry.frontmatter.name.clone(),
+            skill_md_path: entry.skill_md_path.clone(),
+            skill_dir: entry.skill_dir.clone(),
+            is_builtin: self.activations.is_builtin_path(&entry.skill_md_path),
+            pinned: entry.frontmatter.pinned,
+            content_sha256: fingerprint_skill_md(&entry.skill_md_path)?,
+        })
     }
 
     pub fn with_policy_options(mut self, options: M02PolicyOptions) -> Self {
@@ -206,12 +260,15 @@ impl ProgressiveSkillsPlugin {
         work_dir: &Path,
         effective_untrusted: bool,
     ) {
-        let discovered = rules::discover_skills_with_trust(
+        let mut discovered = rules::discover_skills_with_trust(
             workspace_root,
             work_dir,
             &self.config,
             effective_untrusted,
         );
+        if let Some(frozen) = self.frozen_skills.read().await.as_ref() {
+            discovered.skills = frozen.clone();
+        }
         {
             let mut guard = self.catalog.write().await;
             *guard = discovered;
@@ -303,6 +360,7 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         vec![Arc::new(SkillLoadTool {
             catalog: Arc::clone(&self.catalog),
+            activations: Arc::clone(&self.activations),
         })]
     }
 

@@ -19,8 +19,13 @@ pub fn is_valid_explicit_secret(raw: &str) -> bool {
 
 pub fn is_sensitive_env_key(key: &str) -> bool {
     let u = key.to_ascii_uppercase();
-    ["KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "AUTH"].iter().any(|s| u.ends_with(s))
-        || ["AWS_", "GCP_", "AZURE_", "ANTHROPIC_", "OPENAI_", "GEMINI_", "DEEPSEEK_", "GITHUB_"].iter().any(|p| u.starts_with(p))
+    ["KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "CREDENTIALS", "CREDENTIALS_FILE", "AUTH"]
+        .iter()
+        .any(|s| u.ends_with(s))
+        || u == "GOOGLE_APPLICATION_CREDENTIALS"
+        || ["AWS_", "GCP_", "AZURE_", "ANTHROPIC_", "OPENAI_", "GEMINI_", "DEEPSEEK_", "GITHUB_"]
+            .iter()
+            .any(|p| u.starts_with(p))
 }
 
 pub fn collect_workspace_env_secrets(workspace_root: &Path) -> Vec<String> {
@@ -71,7 +76,8 @@ impl Redactor {
             r"sk-[A-Za-z0-9_-]{16,}", r"sk-ant-[A-Za-z0-9_-]{16,}", r"ghp_[A-Za-z0-9]{20,}",
             r"AKIA[0-9A-Z]{16}", r"AIza[0-9A-Za-z_-]{30,}",
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-            r"(?i)(?:Authorization:\s*Bearer\s+|api_key=|password=|secret=)\S+",
+            r"(?i)(?:Authorization:\s*(?:Bearer|Basic|Token|Digest)\s+|api_key=|password=|secret=)\S+",
+            r#"(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@"']+:[^/\s@"']+@"#,
         ].into_iter().filter_map(|p| Regex::new(p).ok()).collect();
         let mut init = Vec::new();
         for s in extra_literals {

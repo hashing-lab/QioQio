@@ -43,6 +43,27 @@ pub enum Commands {
     Daemon(Box<DaemonArgs>),
     /// Attach to a running daemon session (local session ID/socket, ssh://, or ws://|wss://)
     Attach(Box<AttachArgs>),
+    /// Headless curator: scan .agents/skills/ and reversibly archive rotten skills
+    Curate(CurateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CurateArgs {
+    /// Working directory whose .agents/skills/ tree is curated (default: cwd)
+    #[arg(long)]
+    pub workdir: Option<PathBuf>,
+
+    /// Report only: print the curator plan without touching anything
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+
+    /// Apply immediately, bypassing the cooldown / threshold gate
+    #[arg(long)]
+    pub force: bool,
+
+    /// Emit a machine-readable JSON summary instead of the markdown report
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

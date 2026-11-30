@@ -579,7 +579,7 @@ fn slash_parser_and_specs_cover_all_commands() {
         parse_slash_command("/bb read planner/plan"),
         Ok(Some(SlashCommand::BbRead("planner/plan".to_owned())))
     );
-    assert_eq!(parse_slash_command("/compact"), Ok(Some(SlashCommand::Compact)));
+    assert_eq!(parse_slash_command("/compact"), Ok(Some(SlashCommand::Compact(None))));
     assert_eq!(parse_slash_command("/clear"), Ok(Some(SlashCommand::Clear)));
     assert_eq!(parse_slash_command("/mouse"), Ok(Some(SlashCommand::MouseToggle)));
     assert_eq!(parse_slash_command("/exit"), Ok(Some(SlashCommand::Quit)));

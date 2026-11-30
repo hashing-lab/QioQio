@@ -9,7 +9,9 @@ use qioqio_core::{
     EventPayload, HookStage, PluginContext, Tool, ToolCallSpec, ToolContext, ToolOutput, ToolSpec,
 };
 use qioqio_sandbox::net_proxy_guard::format_harness_policy_block;
-use qioqio_tools::test_guard::{TestTamperFinding, detect_tool_test_tampering};
+use qioqio_tools::test_guard::{
+    TestTamperFinding, detect_tool_test_tampering_with, is_test_file_path,
+};
 use serde_json::{Value, json};
 
 use super::{
@@ -121,8 +123,33 @@ impl SafetyGuardPlugin {
             None
         };
 
+        // Classify on the *resolved* location as well as the spelling: `alias -> tests` must not
+        // hide a test file from the guard.
+        let is_test_path = |raw: &str| -> bool {
+            if is_test_file_path(raw) {
+                return true;
+            }
+            let p = Path::new(raw);
+            [
+                (&tool_ctx.work_dir, canon_wd.as_deref()),
+                (&ctx.workspace_root, canon_ws.as_deref()),
+            ]
+            .into_iter()
+            .any(|(base, canon_base)| {
+                let candidate = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
+                canonicalize_with_nonexistent_tail(&candidate)
+                    .ok()
+                    .zip(canon_base)
+                    .is_some_and(|(canon, root)| {
+                        canon.starts_with(root)
+                            && canon.strip_prefix(root).is_ok_and(is_test_file_path)
+                    })
+            })
+        };
+
         let mut findings: Vec<TestTamperFinding> =
-            detect_tool_test_tampering(&call.name, &call.arguments, read_existing).map_err(
+            detect_tool_test_tampering_with(&call.name, &call.arguments, read_existing, &is_test_path)
+                .map_err(
                 |e| {
                     CoreError::SafetyViolation(format_harness_policy_block(&format!(
                         "test tamper check failed: {e}"

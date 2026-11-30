@@ -4,7 +4,7 @@
 
 ---
 
-## 一、CLI 输出流、退出码与 12 个子命令契约
+## 一、CLI 输出流、退出码与 13 个子命令契约
 
 ### 1.1 流分离与退出码约定（`crates/cli/src/main.rs`、`crates/cli/src/interactive/mod.rs`）
 
@@ -16,7 +16,7 @@
   - `0`（`ExitCode::SUCCESS`）：命令执行成功；其中 `run` 必须同时满足 `outcome.verified == true` 且 `RunTermination::Completed`；`chat` 在 `/exit`、`/quit`、`Ctrl+D`、空闲时 `1.5s` 内连按两次 `Ctrl+C` 或 `--ui plain` 遇到 `stdin` `EOF` 时执行沙箱清理后以 `0` 正常退出。
   - `1`（`ExitCode::FAILURE`）：任何初始化或运行期错误退出（如非 TTY 下强制 `--ui tui`），或 `run` 返回 `!outcome.verified` / 非 `Completed` 终止状态（同时向 `stderr` 打印 `run did not verify cleanly: ...`）。
 
-### 1.2 12 个子命令输入与输出结构
+### 1.2 13 个子命令输入与输出结构
 
 | 子命令 | `--json` 行为 | 核心 JSON 输出字段 / 协议输出 |
 |---|---|---|
@@ -31,6 +31,7 @@
 | `agents` | **始终输出 Pretty JSON** | `profile_name`, `scenario`, `sandbox`, `executors` (`role`, `id`, `kind`, `executor_kind`, `model`, `acp_command`, `acp_args`, `acp_permission_policy`, `mcp_injection_mode`, `cli_command`), `plugins` (`PluginMetadata[]`，已过滤内部 `cli_runtime_policy`), `tools` (`[{"name", "read_only", "deferred", "tags"}]`) |
 | `bb` | **始终输出 Pretty JSON**（支持 `read`/`write`/`claim`/`release`/`list`） | `read`: `{"found", "entry", ("key")}`<br>`write`: `{"key", "layer", "kind", "author", "version"}`<br>`claim`: `{"claimed", "key", "owner", "lease_secs"}`<br>`release`: `{"released", "key", "owner"}`<br>`list`: `{"entries": [...]}` |
 | `bb-mcp` | 不适用（运行 MCP stdio 服务） | 经由 `stdin` / `stdout` 传输 NDJSON-RPC 2.0 帧 |
+| `curate` | `--json` 输出 JSON 摘要；否则输出人类可读报告 | 无头馆长巡检：`--workdir <d>`（默认 `cwd`）、`--dry-run`（零写入预览）、`--force`（绕过冷却门限立即执行可逆归档）、`--json`；普通调用严格遵守脏标记 0 消耗短路、双门限、`72h` 冷却、内置与 `pinned: true` 只读锁及 5 次新手保护期；JSON 字段 `status` (`ok|skipped|dry_run|noop`)、`archived`、`merged`、`skipped_changed`、`report` |
 | `eval` | `--json` 或 `--format json` 输出 JSON；`--out *.md` 默认输出 Markdown；版本化离线回归集见 `evals/core_regression_suite.json` 与 `docs/EVAL_BASELINE_REPORT.md` | `EvalSuiteReport`: `schema_version`, `suite_name`, `scaffolds_disabled`, `pass_at_1`, `pass_k`, `total_tokens`, `latency_ms`, `tasks`, 可选 `comparison`（仅传入 `--compare-deletion` 进行两轮对比时填充；单独 `--disable-scaffolds` 只跑单轮禁用脚手架评测，不输出 `comparison`） |
 
 ### 1.3 `chat` 交互协议、Slash 命令与异步 `ChannelHitlApprover`
@@ -45,7 +46,7 @@
   - 共 **42 条规范命令**（所有 `/` 命令字面量在全部语言下保持 100% 英文，说明文案支持 `en-US` / `zh-CN`；空参 `/` 命令弹出 `↑`/`↓` 键盘实时过滤选择器）：
     - **引导与语言/凭据诊断**：`/setup`、`/lang [zh|en]`、`/login <provider> <api_key>`（含 `/login custom` 与 `/login rescan`）、`/logout <provider>`、`/provider`、`/status`、`/doctor`；
     - **动态配置与模型热切换**：`/settings`（别名 `/config`，支持交互控制台、`/settings scope <session|user|project>`、`/settings set` 与自然语言 Diff 预览确认）、`/plugins`（M01–M13 热插拔）、`/model [name]`（扫描外置 Agent 与 `/models` 端点并支持 `--provider` / `--import-agent` 一键导入）、`/effort <low|medium|high|max>`；
-    - **时间机器、自进化、多 Agent 与黑板**：`/rewind [<turn|id>] [--mode 1|2]`（Mode 1 仅回退记忆 / Mode 2 记忆+工作区快照）、`/distill [skill-name]`（预览并宿主写入 4 段式 `SKILL.md` + `M02::refresh_index`）、`/history [query]`（SQLite FTS5 跨会话检索）、`/seed <har_path | raw_curl>`（导入鉴权种子至 `core:auth_seeds` 与 `Redactor`）、`/plan [on|off|status]`、`/approve`、`/focus <agent_id|main>`、`/kill <agent_id>`、`/team <dev-squad|audit-wolfpack|ctf-strike>`、`/retest [id]`、`/graph`（导出 `.qioqio/dag-graph.html`）、`/detach`、`/mode [normal|plan|<scenario>|next]`、`/undo`、`/new`、`/resume`、`/copy`（OSC 52 复制最后代码块或回复）、`/hud [on|off|toggle|status]`、`/stats`、`/tree`、`/tree rollback <event_id>`、`/bb`（别名 `/bb list`）、`/bb read <key>`、`/bb write <key> <value>`；
+    - **时间机器、自进化、多 Agent 与黑板**：`/rewind [<turn|id>] [--mode 1|2]`（Mode 1 仅回退记忆 / Mode 2 记忆+工作区快照）、`/distill [skill-name]`（预览并宿主写入 4 段式 `SKILL.md` + `M02::refresh_index`）、`/curate [--dry-run|--force]`（馆长巡检：预览/干跑/强制可逆归档 `.agents/skills/`，`[evolution].auto_curate_mode = "daemon_idle"` 时空闲检查点自动执行可逆归档闭环）、`/goal [<text>]`（钉住/查看粘性目标，写入审计事件并供 `M05` `pre_compact` 跨压缩保持）、`/history [query]`（SQLite FTS5 跨会话检索）、`/seed <har_path | raw_curl>`（导入鉴权种子至 `core:auth_seeds` 与 `Redactor`）、`/plan [on|off|status]`、`/approve`、`/focus <agent_id|main>`、`/kill <agent_id>`、`/team <dev-squad|audit-wolfpack|ctf-strike>`、`/retest [id]`、`/graph`（导出 `.qioqio/dag-graph.html`）、`/detach`、`/mode [normal|plan|<scenario>|next]`、`/undo`、`/new`、`/resume`、`/copy`（OSC 52 复制最后代码块或回复）、`/hud [on|off|toggle|status]`、`/stats`、`/tree`、`/tree rollback <event_id>`、`/bb`（别名 `/bb list`）、`/bb read <key>`、`/bb write <key> <value>`；
     - **会话视图控制**：`/compact`、`/clear`（仅清空界面不改 `events.jsonl`）、`/mouse`（TUI 切换鼠标捕获）、`/help`（`/?`）、`/exit` / `/quit`；
     - **项目记忆与模式胶囊快捷键**：`# <项目记忆>` 将规则追加到 `<workdir>/.qioqio/MEMORY.md`（仅 `#` 列出最近记忆，不可信仓库下禁用）；`Shift+Tab` 循环切换 `Normal` / `Plan Mode` / 场景模式胶囊。
   - 变更类命令（`/tree rollback`、`/compact`、`/settings set`、`/rewind`、`/new`、`/resume`、`/distill`）在轮次运行中会被控制器拒绝，需先等待完成或按 `Ctrl+C` 取消当前轮次。
@@ -58,6 +59,15 @@
   - **严格 Fail-Closed**：当 UI 通道关闭（`SendError`）、前端丢弃 `oneshot` 应答（`RecvError`）、遇到 `EOF` 或 `Ctrl+C` 取消时，强制返回 `approved: false` / `answered: false`（显式忽略 `AskUserRequest::default_option`），**交互模式下绝不使用阻塞式 `StdinHitlApprover`**。
 
 ---
+
+### 1.4 `mux_session` 持久终端工具契约（v0.7.0）
+
+`mux_session` 动作集：`new_session` / `send_keys` / `capture_pane` / **`wait_for`** / `list_sessions` / `kill_session`。
+
+- **后端路由**：`MuxBackendKind::{Auto, Tmux, Rmux, Builtin}`；Unix `Auto`：宿主 `tmux`（私有 `-S` socket）-> 宿主 `rmux`（`rmux-sdk` 原生异步客户端优先，CLI + `RMUX_DISABLE_TMUX_FALLBACK=1` 次选）-> 内置 `rightkit-pty` + `vt100` 兜底；Windows `Auto`：`rmux`（ConPTY + Named Pipe）-> `tmux` -> 内置。
+- **输入传输**：`send_keys` 以 `<= 512B` UTF-8 字符边界分块 + 块间 `2ms` 异步让出，绕过内核 `ICANON` 4096B（Linux）/1024B（macOS）单行截断；载荷 `> 3072B` 或 `send_mode = "paste_buffer"` 时自动经沙箱私有临时文件 `load-buffer` / `paste-buffer -d` 桥接（用完即删）。注意：处于 canonical 模式的读者（如 `cat`）其单行上限是内核物理极限，任何复用器均无法越过；raw 模式读者（REPL/调试器/bracketed-paste 前端）可零丢失接收全部分块流。
+- **`wait_for`**：`pattern`（子串或 `pattern_kind = "regex"` 正则）+ `timeout_ms`（`50..=60000`）；`rmux-sdk` 后端的子串等待走守护进程原生 wait 流，`tmux`/内置后端走有界指数退避轮询（`25ms -> 200ms`）；命中返回命中时刻的 pane 快照，超时返回 `Timeout` 错误。
+- **内置 `vt100` 仿真**：内置后端同时维护原始滚动环形缓冲与 `vt100::Parser` 屏幕状态机；`capture_pane` 在请求行数 `<=` 可见行数时返回仿真净化后的干净画面（`` 覆写、退格、光标移动均已解析），更深历史回退原始缓冲。
 
 ## 二、`bb-mcp` MCP Server 工具契约
 

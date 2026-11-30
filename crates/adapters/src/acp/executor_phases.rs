@@ -1,0 +1,448 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use agent_client_protocol::v1::schema::{McpServer, StopReason};
+use qioqio_core::{
+    AgentExecutor, AgentRunOutcome, AgentTask, CoreError, CoreResult, EventEnvelope, EventPayload,
+    ExecutionContext, ExecutorKind, RunTermination, SessionStatus, TokenUsage,
+};
+use serde_json::json;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use super::adapter::{
+    AcpAgentAdapter, AcpCancelGuard, PiIsolatedAgentDir, RunResultSlot, StreamItem,
+    merge_usage_max, spec_to_acp_mcp, usage_delta,
+};
+use super::types::AcpMcpInjectionMode;
+
+/// Cross-phase shared state for one `AgentExecutor::execute` run. Field order matters:
+/// `_cancel_guard` is declared before `_pi_dir_guard` so their drop order matches the
+/// original single-function locals (declared later -> dropped earlier).
+pub(super) struct ExecPhaseState {
+    pub(super) _cancel_guard: AcpCancelGuard,
+    pub(super) _pi_dir_guard: Option<PiIsolatedAgentDir>,
+    pub(super) task_token: CancellationToken,
+    pub(super) stream_tx: mpsc::UnboundedSender<StreamItem>,
+    pub(super) drain_stop_tx: watch::Sender<bool>,
+    pub(super) budget_rx: watch::Receiver<Option<String>>,
+    pub(super) drainer_handle: JoinHandle<(String, TokenUsage, usize)>,
+    pub(super) result_slot: Arc<Mutex<RunResultSlot>>,
+    pub(super) executor_kind: ExecutorKind,
+    pub(super) executor_id: String,
+    pub(super) max_wall_secs: u64,
+}
+
+pub(super) enum OuterConnectOutcome {
+    Finished(Result<(), agent_client_protocol::Error>),
+    Cancelled,
+    WallTimedOut,
+    TokenBudgetExceeded,
+}
+
+impl AcpAgentAdapter {
+    /// Phase 1: env/MCP setup, cancel registration, stream channel + event drainer.
+    #[allow(clippy::too_many_lines)]
+    pub(super) async fn exec_phase_setup(
+        &self,
+        task: &AgentTask,
+        ctx: &ExecutionContext,
+    ) -> CoreResult<(ExecPhaseState, PathBuf, Vec<McpServer>, BTreeMap<String, String>)> {
+        if ctx.is_cancelled() {
+            let _ = ctx.session.set_status(SessionStatus::Cancelled).await;
+            return Err(CoreError::Cancelled);
+        }
+
+        ctx.session.set_status(SessionStatus::Active).await?;
+        ctx.session.set_budget_limits(task.budget).await?;
+
+        let abs_cwd = Self::resolve_abs_cwd(&ctx.work_dir)?;
+        let mut merged_env = self.build_env(ctx);
+        let mcp_specs = self.build_mcp_server_specs(ctx);
+        let mcp_servers: Vec<McpServer> = match self.config.mcp_injection_mode {
+            AcpMcpInjectionMode::AcpNative | AcpMcpInjectionMode::Both => {
+                mcp_specs.iter().map(spec_to_acp_mcp).collect()
+            }
+            AcpMcpInjectionMode::PiMcpJson => Vec::new(),
+        };
+        let _pi_dir_guard = if matches!(
+            self.config.mcp_injection_mode,
+            AcpMcpInjectionMode::PiMcpJson | AcpMcpInjectionMode::Both
+        ) && !mcp_specs.is_empty()
+        {
+            let pi_dir = PiIsolatedAgentDir::create(&mcp_specs, &merged_env)?;
+            merged_env.insert(
+                "PI_CODING_AGENT_DIR".to_owned(),
+                pi_dir.path().display().to_string(),
+            );
+            Some(pi_dir)
+        } else {
+            None
+        };
+        let executor_kind = self.kind();
+        let executor_id = self.config.id.clone();
+
+        let task_token = CancellationToken::new();
+        {
+            let mut guard = self
+                .active_cancels
+                .lock()
+                .map_err(|_| CoreError::InvalidState("cancel registry lock poisoned".to_owned()))?;
+            guard.insert(task.task_id.clone(), task_token.clone());
+        }
+
+        let bridge_handle = ctx.cancel_rx.clone().map(|mut caller_rx| {
+            let bridge_token = task_token.clone();
+            tokio::spawn(async move {
+                loop {
+                    if *caller_rx.borrow() {
+                        bridge_token.cancel();
+                        break;
+                    }
+                    tokio::select! {
+                        changed = caller_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            if *caller_rx.borrow() {
+                                bridge_token.cancel();
+                                break;
+                            }
+                        }
+                        _ = bridge_token.cancelled() => break,
+                    }
+                }
+            })
+        });
+
+        let _cancel_guard = AcpCancelGuard {
+            task_id: task.task_id.clone(),
+            active: Arc::clone(&self.active_cancels),
+            bridge_handle,
+        };
+
+        let (stream_tx, mut stream_rx) = mpsc::unbounded_channel::<StreamItem>();
+        let (drain_stop_tx, mut drain_stop_rx) = watch::channel(false);
+        let (budget_tx, budget_rx) = watch::channel::<Option<String>>(None);
+
+        let drain_session = Arc::clone(&ctx.session);
+        let drain_agent_id = ctx.agent_id.clone();
+        let drain_kind = executor_kind.clone();
+        let max_tokens = task.budget.max_tokens;
+
+        let drainer_handle: JoinHandle<(String, TokenUsage, usize)> = tokio::spawn(async move {
+            let mut accumulated = String::new();
+            let mut total_usage = TokenUsage::default();
+            let mut last_cumulative = TokenUsage::default();
+            let mut tool_steps: usize = 0;
+
+            let mut handle_item = async |item: StreamItem| match item {
+                StreamItem::Event(payload) => {
+                    if matches!(payload, EventPayload::ToolResult { .. }) {
+                        tool_steps = tool_steps.saturating_add(1);
+                    }
+                    if let Err(err) = drain_session
+                        .append_event(EventEnvelope::new(
+                            None,
+                            drain_agent_id.clone(),
+                            drain_kind.clone(),
+                            payload,
+                        ))
+                        .await
+                    {
+                        tracing::warn!(error = %err, "failed to append ACP event");
+                    }
+                }
+                StreamItem::TextChunk(text) => {
+                    accumulated.push_str(&text);
+                }
+                StreamItem::Usage { usage, cumulative } => {
+                    let delta = if cumulative {
+                        let d = usage_delta(&usage, &last_cumulative);
+                        merge_usage_max(&mut last_cumulative, &usage);
+                        d
+                    } else {
+                        usage
+                    };
+                    if delta != TokenUsage::default() {
+                        total_usage.accumulate(&delta);
+                        let _ = drain_session.record_usage(&delta).await;
+                    }
+                    let used = total_usage.total_tokens();
+                    if max_tokens > 0 && used >= max_tokens {
+                        let _ = budget_tx.send(Some(format!(
+                            "max_tokens ({max_tokens}) exceeded: {used} tokens used"
+                        )));
+                    }
+                }
+            };
+
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_item = stream_rx.recv() => {
+                        match maybe_item {
+                            Some(item) => handle_item(item).await,
+                            None => break,
+                        }
+                    }
+                    changed = drain_stop_rx.changed() => {
+                        if changed.is_err() || *drain_stop_rx.borrow() {
+                            while let Ok(item) = stream_rx.try_recv() {
+                                handle_item(item).await;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            (accumulated, total_usage, tool_steps)
+        });
+
+        Ok((
+            ExecPhaseState {
+                _cancel_guard,
+                _pi_dir_guard,
+                task_token,
+                stream_tx,
+                drain_stop_tx,
+                budget_rx,
+                drainer_handle,
+                executor_kind,
+                executor_id,
+                result_slot: Arc::new(Mutex::new(RunResultSlot::default())),
+                max_wall_secs: task.budget.max_wall_secs,
+            },
+            abs_cwd,
+            mcp_servers,
+            merged_env,
+        ))
+    }
+
+    /// Phase 4: stop drainer, collect results, map to the final `AgentRunOutcome`.
+    #[allow(clippy::too_many_lines)]
+    pub(super) async fn exec_phase_finalize(
+        &self,
+        task: &AgentTask,
+        ctx: &ExecutionContext,
+        st: ExecPhaseState,
+        outer_outcome: OuterConnectOutcome,
+    ) -> CoreResult<AgentRunOutcome> {
+        let executor_kind = st.executor_kind;
+        let executor_id = st.executor_id;
+        let budget_rx = st.budget_rx;
+        let max_wall_secs = st.max_wall_secs;
+        let max_tokens = task.budget.max_tokens;
+        let _ = st.drain_stop_tx.send(true);
+        drop(st.stream_tx);
+        let (final_output, mut used_tokens, tool_steps) = st.drainer_handle
+            .await
+            .map_err(|err| CoreError::InvalidState(format!("ACP event drainer failed: {err}")))?;
+
+        let slot = st.result_slot
+            .lock()
+            .map(|g| RunResultSlot {
+                stop_reason: g.stop_reason,
+                wall_timed_out: g.wall_timed_out,
+                token_budget_reason: g.token_budget_reason.clone(),
+                cancelled: g.cancelled,
+                error: g.error.clone(),
+                prompt_usage: g.prompt_usage,
+            })
+            .map_err(|_| CoreError::InvalidState("ACP result slot lock poisoned".to_owned()))?;
+
+        if let Some(pu) = slot.prompt_usage {
+            let delta = usage_delta(&pu, &used_tokens);
+            if delta != TokenUsage::default() {
+                used_tokens.accumulate(&delta);
+                let _ = ctx.session.record_usage(&delta).await;
+                let _ = ctx
+                    .session
+                    .append_event(EventEnvelope::new(
+                        None,
+                        ctx.agent_id.clone(),
+                        executor_kind.clone(),
+                        EventPayload::ExternalAgentOutput {
+                            executor_id: executor_id.clone(),
+                            stream: "usage".to_owned(),
+                            content: json!({
+                                "input_tokens": used_tokens.input_tokens,
+                                "output_tokens": used_tokens.output_tokens,
+                                "cached_tokens": used_tokens.cached_tokens,
+                                "reasoning_tokens": used_tokens.reasoning_tokens,
+                            })
+                            .to_string(),
+                            is_final: true,
+                        },
+                    ))
+                    .await;
+            }
+        }
+
+        if slot.cancelled
+            || matches!(outer_outcome, OuterConnectOutcome::Cancelled)
+            || st.task_token.is_cancelled()
+        {
+            let _ = ctx.session.set_status(SessionStatus::Cancelled).await;
+            return Err(CoreError::Cancelled);
+        }
+
+        if slot.wall_timed_out || matches!(outer_outcome, OuterConnectOutcome::WallTimedOut) {
+            let reason = format!("max_wall_secs ({max_wall_secs}) exceeded");
+            ctx.session
+                .append_event(EventEnvelope::new(
+                    None,
+                    ctx.agent_id.clone(),
+                    executor_kind.clone(),
+                    EventPayload::ExternalAgentOutput {
+                        executor_id,
+                        stream: "stdout".to_owned(),
+                        content: String::new(),
+                        is_final: true,
+                    },
+                ))
+                .await?;
+            ctx.session.set_status(SessionStatus::Failed).await?;
+            let steps = ctx.session.increment_step().await?.max(tool_steps);
+            let head_event_id = ctx.session.head_event().await?;
+            return Ok(AgentRunOutcome {
+                task_id: task.task_id.clone(),
+                agent_id: ctx.agent_id.clone(),
+                executor_kind,
+                final_output,
+                steps,
+                usage: used_tokens,
+                head_event_id,
+                verified: false,
+                termination: RunTermination::BudgetExceeded { reason },
+            });
+        }
+
+        let used_total = used_tokens.total_tokens();
+        let token_budget_reason = slot
+            .token_budget_reason
+            .or_else(|| budget_rx.borrow().clone())
+            .or_else(|| {
+                if max_tokens > 0 && used_total >= max_tokens {
+                    Some(format!(
+                        "max_tokens ({max_tokens}) exceeded: {used_total} tokens used"
+                    ))
+                } else {
+                    None
+                }
+            });
+
+        if let Some(reason) = token_budget_reason {
+            ctx.session
+                .append_event(EventEnvelope::new(
+                    None,
+                    ctx.agent_id.clone(),
+                    executor_kind.clone(),
+                    EventPayload::ExternalAgentOutput {
+                        executor_id,
+                        stream: "stdout".to_owned(),
+                        content: String::new(),
+                        is_final: true,
+                    },
+                ))
+                .await?;
+            ctx.session.set_status(SessionStatus::Failed).await?;
+            let steps = ctx.session.increment_step().await?.max(tool_steps);
+            let head_event_id = ctx.session.head_event().await?;
+            return Ok(AgentRunOutcome {
+                task_id: task.task_id.clone(),
+                agent_id: ctx.agent_id.clone(),
+                executor_kind,
+                final_output,
+                steps,
+                usage: used_tokens,
+                head_event_id,
+                verified: false,
+                termination: RunTermination::BudgetExceeded { reason },
+            });
+        }
+
+        if let OuterConnectOutcome::Finished(Err(err)) = outer_outcome {
+            let _ = ctx.session.set_status(SessionStatus::Failed).await;
+            return Err(CoreError::InvalidState(format!("ACP connection failed: {err}")));
+        }
+
+        if let Some(err_msg) = slot.error {
+            let _ = ctx.session.set_status(SessionStatus::Failed).await;
+            return Err(CoreError::InvalidState(format!("ACP prompt failed: {err_msg}")));
+        }
+
+        let stop_reason = slot.stop_reason.unwrap_or(StopReason::EndTurn);
+        if matches!(stop_reason, StopReason::Cancelled) {
+            let _ = ctx.session.set_status(SessionStatus::Cancelled).await;
+            return Err(CoreError::Cancelled);
+        }
+
+        let (verified, termination) = match stop_reason {
+            StopReason::EndTurn => (true, RunTermination::Completed),
+            StopReason::MaxTokens => (
+                false,
+                RunTermination::BudgetExceeded {
+                    reason: "ACP agent hit max_tokens".to_owned(),
+                },
+            ),
+            StopReason::MaxTurnRequests => (
+                false,
+                RunTermination::BudgetExceeded {
+                    reason: "ACP agent hit max_turn_requests".to_owned(),
+                },
+            ),
+            StopReason::Refusal => (
+                false,
+                RunTermination::Blocked {
+                    reason: "ACP agent refused task".to_owned(),
+                },
+            ),
+            StopReason::Cancelled => (false, RunTermination::Cancelled),
+            other => (
+                false,
+                RunTermination::Blocked {
+                    reason: format!("ACP agent stopped with reason: {other:?}"),
+                },
+            ),
+        };
+
+        ctx.session
+            .append_event(EventEnvelope::new(
+                None,
+                ctx.agent_id.clone(),
+                executor_kind.clone(),
+                EventPayload::ExternalAgentOutput {
+                    executor_id,
+                    stream: "stdout".to_owned(),
+                    content: String::new(),
+                    is_final: true,
+                },
+            ))
+            .await?;
+
+        ctx.session
+            .set_status(if verified {
+                SessionStatus::Completed
+            } else {
+                SessionStatus::Failed
+            })
+            .await?;
+        let steps = ctx.session.increment_step().await?.max(tool_steps);
+        let head_event_id = ctx.session.head_event().await?;
+
+        Ok(AgentRunOutcome {
+            task_id: task.task_id.clone(),
+            agent_id: ctx.agent_id.clone(),
+            executor_kind,
+            final_output,
+            steps,
+            usage: used_tokens,
+            head_event_id,
+            verified,
+            termination,
+        })
+    }
+}

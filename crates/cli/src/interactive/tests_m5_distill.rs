@@ -257,6 +257,9 @@ async fn controller_distill_toast_write_refresh_index_and_same_session_load() {
 
     let mut profile = load_local_test_profile(&[]);
     profile.plugins.config.m07_deterministic_verifier.stop_verify_commands.clear();
+    // v0.7.0: the default `apply_only_between_sessions = true` freezes the M02 index until the
+    // next session boundary; this legacy test exercises the immediate-refresh path instead.
+    profile.evolution.apply_only_between_sessions = false;
 
     let (ctrl, mut ev_rx, _hitl_rx) = InteractiveSessionController::spawn(ControllerConfig {
         profile,

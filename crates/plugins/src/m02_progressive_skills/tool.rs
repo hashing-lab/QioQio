@@ -8,10 +8,30 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
 use super::rules::parse_skill_md;
-use super::{PLUGIN_ID, SkillCatalog};
+use super::telemetry::{SkillActivation, SkillActivationLedger, fingerprint_skill_md};
+use super::{PLUGIN_ID, SkillCatalog, SkillEntry};
 
 pub struct SkillLoadTool {
     pub(super) catalog: Arc<RwLock<SkillCatalog>>,
+    pub(super) activations: Arc<SkillActivationLedger>,
+}
+
+impl SkillLoadTool {
+    /// Records a per-session activation with the `SKILL.md` content fingerprint. Failures
+    /// to read the fingerprint are non-fatal: the activation is still tracked.
+    fn record_activation(&self, ctx: &ToolContext, entry: &SkillEntry) {
+        self.activations.record(
+            &ctx.session_id,
+            SkillActivation {
+                skill_name: entry.frontmatter.name.clone(),
+                content_sha256: fingerprint_skill_md(&entry.skill_md_path).unwrap_or_default(),
+                is_builtin: self.activations.is_builtin_path(&entry.skill_md_path),
+                pinned: entry.frontmatter.pinned,
+                skill_md_path: entry.skill_md_path.clone(),
+                loads: 1,
+            },
+        );
+    }
 }
 
 fn skill_load_schema() -> BTreeMap<String, Value> {
@@ -60,7 +80,7 @@ impl Tool for SkillLoadTool {
         true
     }
 
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> CoreResult<ToolOutput> {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
         let name = args
             .get("name")
             .and_then(Value::as_str)
@@ -85,6 +105,7 @@ impl Tool for SkillLoadTool {
             "body" => {
                 let raw = std::fs::read_to_string(&entry.skill_md_path)?;
                 let (fm, body) = parse_skill_md(&raw).map_err(|e| e.into_core(PLUGIN_ID))?;
+                self.record_activation(ctx, &entry);
                 let mut appendix_keys: Vec<String> = entry
                     .frontmatter
                     .appendices
@@ -153,6 +174,7 @@ impl Tool for SkillLoadTool {
                 }
 
                 let content = std::fs::read_to_string(&canon_appendix)?;
+                self.record_activation(ctx, &entry);
                 Ok(ToolOutput::ok(content)
                     .with_metadata("skill", json!(entry.frontmatter.name))
                     .with_metadata("section", json!("appendix"))

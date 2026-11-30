@@ -1,0 +1,240 @@
+use std::time::Duration;
+
+use genai::chat::{
+    CacheControl, ChatMessage as GenaiMessage, ChatOptions, ChatRequest, ContentPart,
+    MessageContent, ReasoningEffort as GenaiReasoningEffort, Tool, ToolCall, ToolResponse,
+};
+use serde_json::{Value, json};
+
+use qioqio_core::{
+    CacheMode, ChatMessage, LlmRequest, ReasoningEffort, Role, ToolCallSpec, ToolSpec,
+    canonicalize_json_value,
+};
+
+use super::config::GenaiProviderConfig;
+use super::OPAQUE_STATE_VERSION;
+
+fn canonical_tool_schema(spec: &ToolSpec) -> Value {
+    if spec.parameters_schema.is_empty() {
+        json!({
+            "type": "object",
+            "properties": {}
+        })
+    } else {
+        let mut map = serde_json::Map::new();
+        for (k, v) in &spec.parameters_schema {
+            map.insert(k.clone(), canonicalize_json_value(v));
+        }
+        Value::Object(map)
+    }
+}
+
+fn to_genai_tool(spec: &ToolSpec) -> Tool {
+    Tool::new(spec.name.clone())
+        .with_description(spec.description.clone())
+        .with_schema(canonical_tool_schema(spec))
+}
+
+fn extract_thought_signatures(opaque_state: Option<&Value>) -> Vec<String> {
+    let Some(val) = opaque_state else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = val.get("thought_signatures").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str()
+                && !s.is_empty()
+            {
+                out.push(s.to_owned());
+            }
+        }
+    }
+    if let Some(single) = val.get("thoughtSignature").and_then(Value::as_str)
+        && !single.is_empty()
+    {
+        out.push(single.to_owned());
+    }
+    if let Some(single) = val.get("thought_signature").and_then(Value::as_str)
+        && !single.is_empty()
+    {
+        out.push(single.to_owned());
+    }
+    out
+}
+
+fn to_genai_tool_call(call: &ToolCallSpec) -> ToolCall {
+    let sigs = extract_thought_signatures(call.opaque_state.as_ref());
+    ToolCall {
+        call_id: call.call_id.as_str().to_owned(),
+        fn_name: call.name.clone(),
+        fn_arguments: canonicalize_json_value(&call.arguments),
+        thought_signatures: (!sigs.is_empty()).then_some(sigs),
+    }
+}
+
+fn to_genai_message(msg: &ChatMessage) -> GenaiMessage {
+    match msg.role {
+        Role::System => GenaiMessage::system(msg.content.clone()),
+        Role::User => GenaiMessage::user(msg.content.clone()),
+        Role::Tool => {
+            let call_id = msg
+                .tool_call_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned())
+                .unwrap_or_default();
+            let mut response = ToolResponse::new(call_id, msg.content.clone());
+            if let Some(tool_name) = &msg.tool_name {
+                response = response.with_fn_name(tool_name.clone());
+            }
+            GenaiMessage::from(response)
+        }
+        Role::Assistant => {
+            if let Some(opaque) = &msg.opaque_state
+                && opaque.get("genai_v").and_then(Value::as_u64) == Some(OPAQUE_STATE_VERSION)
+                && let Some(parts_val) = opaque.get("parts")
+                && let Ok(parts) = serde_json::from_value::<Vec<ContentPart>>(parts_val.clone())
+                && !parts.is_empty()
+            {
+                return GenaiMessage::assistant(MessageContent::from_parts(parts));
+            }
+
+            let turn_sigs = extract_thought_signatures(msg.opaque_state.as_ref());
+            let tool_calls: Vec<ToolCall> = msg.tool_calls.iter().map(to_genai_tool_call).collect();
+
+            if !turn_sigs.is_empty()
+                && msg.content.is_empty()
+                && msg.reasoning_content.is_none()
+                && !tool_calls.is_empty()
+            {
+                return GenaiMessage::assistant_tool_calls_with_thoughts(tool_calls, turn_sigs);
+            }
+
+            let mut parts: Vec<ContentPart> = turn_sigs
+                .into_iter()
+                .map(ContentPart::ThoughtSignature)
+                .collect();
+            if let Some(reasoning) = &msg.reasoning_content
+                && !reasoning.is_empty()
+            {
+                parts.push(ContentPart::ReasoningContent(reasoning.clone()));
+            }
+            if !msg.content.is_empty() {
+                parts.push(ContentPart::Text(msg.content.clone()));
+            }
+            for tc in tool_calls {
+                parts.push(ContentPart::ToolCall(tc));
+            }
+
+            if parts.is_empty() {
+                GenaiMessage::assistant("")
+            } else {
+                GenaiMessage::assistant(MessageContent::from_parts(parts))
+            }
+        }
+    }
+}
+
+pub(super) fn to_genai_request(req: &LlmRequest, use_previous_response_id: bool) -> ChatRequest {
+    let messages: Vec<GenaiMessage> = req.messages.iter().map(to_genai_message).collect();
+    let mut chat_req = ChatRequest::new(messages);
+
+    if !req.static_system_prefix.is_empty() {
+        chat_req = chat_req.with_system(req.static_system_prefix.clone());
+    }
+
+    let effective_tools = req.effective_tools();
+    if !effective_tools.is_empty() {
+        let tools: Vec<Tool> = effective_tools.into_iter().map(to_genai_tool).collect();
+        chat_req = chat_req.with_tools(tools);
+    }
+
+    if use_previous_response_id
+        && let Some(prev_id) = req
+            .messages
+            .iter()
+            .rev()
+            .filter(|m| m.role == Role::Assistant)
+            .find_map(|m| {
+                m.opaque_state
+                    .as_ref()
+                    .and_then(|v| v.get("response_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+    {
+        chat_req = chat_req.with_previous_response_id(prev_id).with_store(true);
+    }
+
+    chat_req
+}
+
+fn map_reasoning_effort(effort: ReasoningEffort) -> GenaiReasoningEffort {
+    match effort {
+        ReasoningEffort::Zero => GenaiReasoningEffort::Zero,
+        ReasoningEffort::Minimal => GenaiReasoningEffort::Minimal,
+        ReasoningEffort::Low => GenaiReasoningEffort::Low,
+        ReasoningEffort::Medium => GenaiReasoningEffort::Medium,
+        ReasoningEffort::High => GenaiReasoningEffort::High,
+        ReasoningEffort::Max => GenaiReasoningEffort::Max,
+    }
+}
+
+fn map_cache_mode(mode: CacheMode) -> Option<CacheControl> {
+    match mode {
+        CacheMode::Off => None,
+        CacheMode::Ephemeral => Some(CacheControl::Ephemeral),
+        CacheMode::Ephemeral5m => Some(CacheControl::Ephemeral5m),
+        CacheMode::Ephemeral1h => Some(CacheControl::Ephemeral1h),
+    }
+}
+
+/// `max_tokens` is the output ceiling decided by the caller ([`crate::output_ceiling`]):
+/// `None` omits the field so the server applies the model's own maximum.
+pub(super) fn to_genai_options(
+    req: &LlmRequest,
+    config: &GenaiProviderConfig,
+    streaming: bool,
+    max_tokens: Option<u32>,
+) -> ChatOptions {
+    let mut opts = ChatOptions::default()
+        .with_capture_reasoning_content(config.capture_reasoning_content)
+        .with_normalize_reasoning_content(config.normalize_reasoning_content);
+    // Keep the raw body on non-streaming responses: a tool call cut off by the output
+    // ceiling fails to parse, and the body is the only way to recognize that.
+    if !streaming {
+        opts = opts.with_capture_raw_body(true);
+    }
+
+    if streaming {
+        opts = opts
+            .with_capture_usage(true)
+            .with_capture_content(true)
+            .with_capture_tool_calls(true);
+        if let Some(timeout_ms) = req.timeout_ms {
+            let dur = Duration::from_millis(timeout_ms);
+            opts = opts
+                .with_stream_header_timeout(dur)
+                .with_stream_read_timeout(dur);
+        }
+    }
+
+    if let Some(temp) = req.temperature {
+        opts = opts.with_temperature(f64::from(temp));
+    }
+    if let Some(max_tokens) = max_tokens {
+        opts = opts.with_max_tokens(max_tokens);
+    }
+    if let Some(effort) = req.reasoning_effort {
+        opts = opts.with_reasoning_effort(map_reasoning_effort(effort));
+    }
+    if let Some(cache_hint) = req.cache_hint.as_ref().or(config.default_cache_hint.as_ref()) {
+        if let Some(cc) = map_cache_mode(cache_hint.mode) {
+            opts = opts.with_cache_control(cc);
+        }
+        if let Some(key) = &cache_hint.cache_key {
+            opts = opts.with_prompt_cache_key(key.clone());
+        }
+    }
+
+    opts
+}

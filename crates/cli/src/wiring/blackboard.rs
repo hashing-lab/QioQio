@@ -7,7 +7,9 @@ use qioqio_core::{
     AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardQuery,
     BlackboardStore, IntentClaim,
 };
-use qioqio_plugins::m04_state_blackboard::{JsonlGitConfig, JsonlGitStore, SqliteWalStore};
+use qioqio_plugins::m04_state_blackboard::{
+    JsonlGitConfig, JsonlGitStore, SqliteWalStore, clamp_intent_lease_secs,
+};
 use qioqio_profiles::BlackboardBackend;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -152,11 +154,12 @@ pub async fn exec_bb(args: BbArgs) -> Result<Value> {
             }
             let backend = parse_backend_alias(&c.backend)?;
             let store = open_blackboard_store(backend, &c.store)?;
+            let lease_secs = clamp_intent_lease_secs(c.lease_secs);
             let claimed = store
                 .claim_intent(IntentClaim::new(
                     c.key.clone(),
                     AgentId::from_string(c.owner.clone()),
-                    c.lease_secs,
+                    lease_secs,
                     c.note,
                 ))
                 .await?;
@@ -164,7 +167,7 @@ pub async fn exec_bb(args: BbArgs) -> Result<Value> {
                 "claimed": claimed,
                 "key": c.key,
                 "owner": c.owner,
-                "lease_secs": c.lease_secs,
+                "lease_secs": lease_secs,
             }))
         }
         BbSubcommand::Release(r) => {

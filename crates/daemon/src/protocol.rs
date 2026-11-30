@@ -140,8 +140,16 @@ pub trait OutboundRedactor: Send + Sync {
                 }
             }
             Value::Object(map) => {
-                for val in map.values_mut() {
-                    self.redact_value(val);
+                for (key, val) in map {
+                    // A secret filed under a sensitive key is scrubbed wholesale: the `key=value`
+                    // text patterns never see the key once it is JSON-quoted on the wire.
+                    if !matches!(val, Value::Null | Value::Bool(_) | Value::Number(_))
+                        && is_sensitive_json_key(key)
+                    {
+                        *val = Value::String("[REDACTED]".to_owned());
+                    } else {
+                        self.redact_value(val);
+                    }
                 }
             }
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
@@ -154,6 +162,24 @@ pub trait OutboundRedactor: Send + Sync {
         self.redact_value(&mut val);
         Ok(serde_json::from_value(val)?)
     }
+}
+
+/// `true` for object keys that name a credential (`password`, `api_key`, `auth_token`,
+/// `GITHUB_TOKEN`, `client_secret`, ...), compared on their alphanumeric lowercase form.
+fn is_sensitive_json_key(key: &str) -> bool {
+    const EXACT: [&str; 7] = [
+        "password", "passwd", "apikey", "token", "authorization", "secret", "credentials",
+    ];
+    const SUFFIX: [&str; 8] = [
+        "password", "passwd", "apikey", "token", "secret", "credential", "credentials",
+        "privatekey",
+    ];
+    let norm: String = key
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    EXACT.contains(&norm.as_str()) || SUFFIX.iter().any(|s| norm.ends_with(s))
 }
 
 /// Default pattern-and-literal outbound secret redactor.
@@ -189,7 +215,7 @@ impl DefaultSecretRedactor {
         sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
         sorted.dedup();
 
-        let raw_patterns: [(&str, &str); 7] = [
+        let raw_patterns: [(&str, &str); 9] = [
             (
                 r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
                 "[REDACTED_PRIVATE_KEY]",
@@ -205,10 +231,15 @@ impl DefaultSecretRedactor {
                 r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{16,}",
                 "${1}[REDACTED]",
             ),
+            // The key may be JSON-quoted on the wire (`"api_key": "..."`): tolerate the quote.
             (
-                r#"(?i)((?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|token)\s*[:=]\s*["']?)([A-Za-z0-9._~+/=-]{12,})"#,
+                r#"(?i)((?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|token)["']?\s*[:=]\s*["']?)([A-Za-z0-9._~+/=-]{12,})"#,
                 "${1}[REDACTED]",
             ),
+            // Credentials in a URL userinfo (`postgres://app:pass@db`, `https://admin:pw@host`).
+            (r#"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@"']+:[^/\s@"']+@"#, "${1}[REDACTED]@"),
+            // `curl -u user:pass` / `--user user:pass`.
+            (r#"(?i)(\s(?:-u|--user)\s+)[^\s"':]+:[^\s"']+"#, "${1}[REDACTED]"),
         ];
 
         let patterns = raw_patterns

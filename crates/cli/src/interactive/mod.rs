@@ -7,7 +7,11 @@ pub mod controller_runtime;
 pub mod controller_settings;
 mod controller_spawn;
 pub mod controller_ux;
+pub mod curate;
+pub mod curate_ui;
 pub mod distill;
+pub mod distill_patch;
+mod evolution_actor;
 pub mod doctor;
 pub mod file_picker;
 pub mod history;
@@ -36,7 +40,9 @@ pub mod session_ops;
 pub mod settings;
 pub mod settings_catalog;
 pub mod settings_nl;
+pub mod settings_output;
 pub mod settings_persist;
+pub mod skill_telemetry;
 pub mod slash;
 pub mod slash_pickers;
 pub mod swarm_control;
@@ -89,6 +95,8 @@ mod tests_plain;
 mod tests_tui;
 #[cfg(test)]
 mod tests_v061_hardening;
+#[cfg(test)]
+mod tests_v071_output_ceiling;
 
 use std::io::{self, IsTerminal};
 use std::path::Path;

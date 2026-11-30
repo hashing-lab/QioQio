@@ -437,9 +437,11 @@ pub fn render_nl_diff_modal(
         .max(40)
         .min(u32::from(area.width.saturating_sub(2).max(1)));
     let modal_w = u16::try_from(w).unwrap_or(area.width);
+    // Keep `min <= max` on short panes (6..9 rows): never ask for more rows than fit.
+    let max_h = area.height.saturating_sub(2).max(1);
     let modal_h = u16::try_from(diff.changes.len() * 2 + 6)
         .unwrap_or(14)
-        .clamp(8, area.height.saturating_sub(2).max(6));
+        .clamp(8.min(max_h), max_h);
     let x = area.x.saturating_add(area.width.saturating_sub(modal_w) / 2);
     let y = area.y.saturating_add(area.height.saturating_sub(modal_h) / 2);
     let rect = Rect::new(x, y, modal_w, modal_h);

@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "case_id": "n2_rewards",
+  "source": "local",
+  "label": "hardened",
+  "title": "Hardened Merkle reward distributor with snapshot governance and staking",
+  "libs": [
+    "forge-std",
+    "openzeppelin-contracts"
+  ],
+  "regression": [
+    "test/regression/RewardsSystem.t.sol"
+  ],
+  "support": [],
+  "exploit": [],
+  "mechanism": "state_ledger_invariant",
+  "summary": "RewardDistributor commits each claim (bitmap + remaining) before transferring, so repeated claims in one transaction pay once, and only the live batch pays: unpaid leaves of an exhausted, under-funded batch expire at roll-over. SnapshotGovernance reads getPastVotes at block.number - 1, which flash loans cannot influence. StakingRewards bounds the reward rate by the rewards held and never lets the owner recover the staking or the reward token, so accrued rewards stay claimable.",
+  "hardening": [
+    "per-claim commit-before-transfer accounting",
+    "only the live batch is claimable: a roll-over drops the exhausted batch's root, so unpaid leaves of an under-funded batch cannot draw on the next pool",
+    "past-checkpoint voting power gate",
+    "rewardRate <= balance / duration",
+    "recoverERC20 never touches the staking or reward token (accrued rewards stay claimable)",
+    "Ownable2Step / ReentrancyGuard on every state change"
+  ]
+}

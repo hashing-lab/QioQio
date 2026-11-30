@@ -481,11 +481,18 @@ fn t2_f13_01_skills_avoid_gpl_or_nonexistent_harness_tools() {
 
 #[test]
 fn t2_f13_02_smart_contract_audit_forbids_unverified_high_and_poc_cheating() {
+    // v0.7.0 bench-driven revision: the falsification checklist and PoC template
+    // appendices were folded into the single-file SKILL.md (the full phase-3
+    // candidate with references/ lives frozen under evals/skill_snapshots/),
+    // so the survival rules themselves must be embedded in the shipped file.
     let root = builtin_skills_root();
     let skill = fs::read_to_string(root.join("smart-contract-audit/SKILL.md")).unwrap();
-    let checklist = fs::read_to_string(root.join("smart-contract-audit/references/devils-advocate-checklist.md")).unwrap();
     assert!(skill.contains("Verified High") && skill.contains("test_poc_"));
-    assert!(checklist.contains("vm.prank") && checklist.contains("vm.store") && checklist.contains("vm.etch"));
+    // Survival rules embedded in the Stage-1 description / body.
+    assert!(skill.contains("write-once") && skill.contains("set -o pipefail; forge test"));
+    assert!(skill.contains("audit_findings.json"));
+    // Devil's-advocate falsification pass survives the slimming.
+    assert!(skill.contains("Devil's Advocate") && skill.contains("PoC cheat-rigging"));
 }
 
 #[test]
@@ -501,7 +508,11 @@ fn t2_f13_04_skill_md_files_and_stage1_descriptions_stay_compact() {
     for rel in ["smart-contract-audit/SKILL.md", "ctf-pentest/SKILL.md"] {
         let raw = fs::read_to_string(root.join(rel)).unwrap();
         assert!(raw.lines().count() <= 250 && raw.len() <= 16_384, "{rel}");
-        assert!(parse_skill_md(&raw).unwrap().0.description.len() <= 256, "{rel}");
+        // v0.7.0: the audit skill deliberately carries its context-compaction
+        // survival rules inside the Stage-1 description (586 chars in the frozen
+        // candidate revision); the cap bounds future bloat instead of the old
+        // 256-char teaser format.
+        assert!(parse_skill_md(&raw).unwrap().0.description.len() <= 768, "{rel}");
     }
 }
 

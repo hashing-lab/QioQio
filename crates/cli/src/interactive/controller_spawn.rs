@@ -244,6 +244,7 @@ pub(super) async fn spawn_controller_with_options(
     let progressive_skills = assembled.progressive_skills;
     if let Some(m02) = &progressive_skills {
         m02.set_untrusted_repo(untrusted_repo);
+        m02.set_builtin_skill_roots(crate::wiring::profile::resolve_builtin_skills_dir().into_iter().collect());
     }
     if let Some(m10) = &safety_guard {
         m10.set_untrusted_repo(untrusted_repo);
@@ -425,6 +426,7 @@ pub(super) async fn spawn_controller_with_options(
         turn05_attempted: is_resumed,
         turn05_snapshot: None,
         qioqio_home: qioqio_home.clone(),
+        qioqio_home_explicit: explicit_home,
         workdir: workspace_root.clone(),
         session_dir: session_dir.clone(),
         session_id: session_id.clone(),

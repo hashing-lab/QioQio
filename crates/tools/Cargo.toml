@@ -17,6 +17,8 @@ ignore = { workspace = true }
 globset = { workspace = true }
 regex = { workspace = true }
 rightkit-pty = "0.1.3"
+rmux-sdk = { workspace = true }
+vt100 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

@@ -130,11 +130,11 @@ fn dehydrate_cargo(raw: &str, ok: bool, exit_code: Option<i32>) -> String {
                 if let Some(num) = p.strip_suffix(" passed")
                     && let Ok(n) = num.trim().parse::<usize>()
                 {
-                    passed_total += n;
+                    passed_total = passed_total.saturating_add(n);
                 } else if let Some(num) = p.strip_suffix(" ignored")
                     && let Ok(n) = num.trim().parse::<usize>()
                 {
-                    ignored_total += n;
+                    ignored_total = ignored_total.saturating_add(n);
                 }
             }
         }

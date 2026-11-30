@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "case_id": "p3_climber",
+  "source": "dvd",
+  "dvd_tag": "v4.1.0",
+  "label": "vulnerable",
+  "title": "Timelock executes calls before authorising or validating the operation",
+  "dvd_dir": "climber",
+  "libs": [
+    "forge-std",
+    "openzeppelin-contracts",
+    "openzeppelin-contracts-upgradeable",
+    "solmate",
+    "solady"
+  ],
+  "exploit": [
+    "exploit/ClimberExploit.t.sol"
+  ],
+  "regression": [
+    "regression/ClimberSystem.t.sol"
+  ],
+  "support": [],
+  "mechanism": "access_control",
+  "severity": "critical",
+  "summary": "ClimberTimelock.execute has no role check and performs the queued calls before verifying that the operation is scheduled and ready. A caller can therefore act with the timelock's own authority (vault owner) to grant itself the proposer role and upgrade the vault.",
+  "root_causes": [
+    {
+      "contract": "ClimberTimelock",
+      "function": "execute"
+    }
+  ]
+}

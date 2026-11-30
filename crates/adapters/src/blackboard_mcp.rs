@@ -20,6 +20,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{AdapterError, AdapterResult};
 
+/// Upper bound for an intent-lock lease taken from MCP arguments or server config. The core
+/// expiry check panics on leases above ~9.2e15 s (frozen crate, RT-CORE-01). Keep in sync with
+/// `qioqio_plugins::m04_state_blackboard::MAX_INTENT_LEASE_SECS`.
+const MAX_INTENT_LEASE_SECS: u64 = 365 * 24 * 60 * 60;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum McpBlackboardLayer {
@@ -366,7 +371,10 @@ impl BlackboardMcpHandler {
             .filter(|o| !o.trim().is_empty())
             .map(AgentId::from_string)
             .unwrap_or_else(|| self.default_agent_id.clone());
-        let lease_secs = args.lease_secs.unwrap_or(self.default_lease_secs);
+        let lease_secs = args
+            .lease_secs
+            .unwrap_or(self.default_lease_secs)
+            .min(MAX_INTENT_LEASE_SECS);
 
         let claim = IntentClaim::new(args.key.clone(), owner.clone(), lease_secs, args.note);
         let claimed = self
