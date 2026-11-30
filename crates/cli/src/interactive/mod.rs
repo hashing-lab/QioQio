@@ -40,6 +40,7 @@ pub mod session_ops;
 pub mod settings;
 pub mod settings_catalog;
 pub mod settings_nl;
+pub mod settings_output;
 pub mod settings_persist;
 pub mod skill_telemetry;
 pub mod slash;
@@ -94,6 +95,8 @@ mod tests_plain;
 mod tests_tui;
 #[cfg(test)]
 mod tests_v061_hardening;
+#[cfg(test)]
+mod tests_v071_output_ceiling;
 
 use std::io::{self, IsTerminal};
 use std::path::Path;

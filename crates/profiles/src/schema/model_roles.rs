@@ -27,10 +27,16 @@ pub struct ModelDefaultsConfig {
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub temperature: Option<f32>,
+    /// Per-response output cap. `None` (or `0`) hands the decision to the transport's
+    /// adaptive output-ceiling manager; a positive integer pins it.
     #[serde(default)]
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Total input window in tokens; feeds the pre-send headroom clamp. `None` = unknown
+    /// until learned from a `context_length_exceeded` rejection.
+    #[serde(default)]
+    pub context_window: Option<u64>,
     pub cache_mode: CacheMode,
     pub reasoning_sandwich: ReasoningSandwichConfig,
     pub failover: FailoverConfig,
@@ -46,8 +52,9 @@ impl Default for ModelDefaultsConfig {
             static_system_prefix: None,
             reasoning_effort: Some(ReasoningEffort::Medium),
             temperature: Some(0.2),
-            max_tokens: Some(8192),
+            max_tokens: None,
             timeout_ms: Some(120_000),
+            context_window: None,
             cache_mode: CacheMode::Ephemeral,
             reasoning_sandwich: ReasoningSandwichConfig::default(),
             failover: FailoverConfig::default(),

@@ -188,10 +188,22 @@ fn map_cache_mode(mode: CacheMode) -> Option<CacheControl> {
     }
 }
 
-pub(super) fn to_genai_options(req: &LlmRequest, config: &GenaiProviderConfig, streaming: bool) -> ChatOptions {
+/// `max_tokens` is the output ceiling decided by the caller ([`crate::output_ceiling`]):
+/// `None` omits the field so the server applies the model's own maximum.
+pub(super) fn to_genai_options(
+    req: &LlmRequest,
+    config: &GenaiProviderConfig,
+    streaming: bool,
+    max_tokens: Option<u32>,
+) -> ChatOptions {
     let mut opts = ChatOptions::default()
         .with_capture_reasoning_content(config.capture_reasoning_content)
         .with_normalize_reasoning_content(config.normalize_reasoning_content);
+    // Keep the raw body on non-streaming responses: a tool call cut off by the output
+    // ceiling fails to parse, and the body is the only way to recognize that.
+    if !streaming {
+        opts = opts.with_capture_raw_body(true);
+    }
 
     if streaming {
         opts = opts
@@ -209,7 +221,7 @@ pub(super) fn to_genai_options(req: &LlmRequest, config: &GenaiProviderConfig, s
     if let Some(temp) = req.temperature {
         opts = opts.with_temperature(f64::from(temp));
     }
-    if let Some(max_tokens) = req.max_tokens {
+    if let Some(max_tokens) = max_tokens {
         opts = opts.with_max_tokens(max_tokens);
     }
     if let Some(effort) = req.reasoning_effort {

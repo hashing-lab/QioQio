@@ -1,28 +1,46 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use genai::Client;
-use genai::chat::ChatStreamEvent;
 use genai::resolver::ServiceTargetResolver;
 use genai::ServiceTarget;
 
 use qioqio_core::{CoreError, CoreResult, LlmProvider, LlmRequest, LlmResponse, LlmStream};
 
-use crate::error::map_genai_error;
+use crate::error::{map_genai_error, rejection_facts};
+use crate::output_ceiling::{
+    CeilingPlan, EndpointInfo, OutputCeiling, ProbeBudget, RejectionAction,
+};
 
 mod config;
 mod request_map;
 mod response_map;
 mod stream;
+mod stream_exec;
 
 pub use config::{EndpointOverride, GenaiProviderConfig};
-use config::apply_endpoint_override;
+use config::{apply_endpoint_override, longest_prefix_override};
 use request_map::{to_genai_options, to_genai_request};
 use response_map::from_genai_response;
-use stream::{EventAction, ToolCallTrack, process_stream_event};
+use stream_exec::hint_stream;
 
 const OPAQUE_STATE_VERSION: u64 = 1;
+
+/// Why one attempt at a model call failed, before the failure is flattened into a
+/// `CoreError`. The ceiling manager inspects the raw transport error to decide whether the
+/// same node can simply retry with a revised output cap.
+enum AttemptError {
+    Genai(genai::Error),
+    Timeout(String),
+    /// Already a `CoreError` with nothing left to learn from it.
+    Surface(CoreError),
+}
+
+/// The move chosen after a rejected attempt.
+enum Next {
+    Retry(CeilingPlan),
+    Respond(LlmResponse),
+}
 
 /// Thin `LlmProvider` adapter backed by `genai = "0.7.5"`.
 ///
@@ -64,13 +82,12 @@ impl GenaiLlmProvider {
             let resolver = ServiceTargetResolver::from_resolver_fn(
                 move |mut target: ServiceTarget| -> genai::resolver::Result<ServiceTarget> {
                     let model_str = target.model.model_name.to_string();
-                    let matched_prefix = prefix_eps
-                        .iter()
-                        .filter(|(prefix, _)| model_str.starts_with(prefix.as_str()))
-                        .max_by_key(|(prefix, _)| prefix.len())
-                        .map(|(_, ep)| ep);
+                    let matched = longest_prefix_override(
+                        &model_str,
+                        prefix_eps.iter().map(|(prefix, ep)| (prefix.as_str(), ep)),
+                    );
 
-                    if let Some(ep) = matched_prefix.or(default_ep.as_ref()) {
+                    if let Some(ep) = matched.or(default_ep.as_ref()) {
                         apply_endpoint_override(&mut target, ep);
                     }
                     Ok(target)
@@ -90,6 +107,97 @@ impl GenaiLlmProvider {
     pub fn config(&self) -> &GenaiProviderConfig {
         &self.config
     }
+
+    /// Adaptive output-ceiling manager consulted before every request.
+    pub fn output_ceiling(&self) -> &OutputCeiling {
+        &self.config.output_ceiling
+    }
+
+    /// Endpoint identity (wire protocol + custom base URL) the request will actually hit,
+    /// resolved exactly the way `exec_chat` resolves it.
+    async fn resolve_endpoint(&self, model: &str) -> EndpointInfo {
+        let adapter_kind = self
+            .client
+            .resolve_service_target(model)
+            .await
+            .map(|target| target.model.adapter_kind.as_lower_str().to_owned())
+            .unwrap_or_default();
+        EndpointInfo::new(&adapter_kind, self.config.custom_base_url(model))
+    }
+
+    async fn plan_request(&self, request: &LlmRequest) -> CeilingPlan {
+        let endpoint = self.resolve_endpoint(&request.model).await;
+        self.config.output_ceiling.plan(request, &endpoint)
+    }
+
+    fn probe_budget(&self) -> ProbeBudget {
+        ProbeBudget::new(self.config.output_ceiling.policy().max_probe_retries)
+    }
+
+    fn deadline(request: &LlmRequest) -> Option<tokio::time::Instant> {
+        request
+            .timeout_ms
+            .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms))
+    }
+
+    /// Shared tail of `complete` and `stream`: maps a failed attempt onto the ceiling
+    /// manager's verdict. Probing retries never leave this node, so the failover pool
+    /// never sees them.
+    fn handle_rejection(
+        &self,
+        request: &LlmRequest,
+        attempt: &CeilingPlan,
+        err: genai::Error,
+        budget: &mut ProbeBudget,
+    ) -> CoreResult<Next> {
+        let mut facts = rejection_facts(&err);
+        // The headroom math needs an input estimate; only request-shape rejections can.
+        if facts
+            .http_status
+            .is_some_and(|status| crate::output_ceiling::REJECTION_STATUSES.contains(&status))
+        {
+            facts.estimated_input_tokens = Some(crate::output_ceiling::estimate_input_tokens(request));
+        }
+        match self
+            .config
+            .output_ceiling
+            .on_rejection(attempt, &facts, budget)
+        {
+            RejectionAction::Retry(next) => Ok(Next::Retry(next)),
+            RejectionAction::TruncatedToolCalls(resp) => Ok(Next::Respond(resp)),
+            RejectionAction::PassThrough => Err(map_genai_error(err)),
+            RejectionAction::Exhausted => {
+                Err(self.config.output_ceiling.exhausted_error(attempt, &facts))
+            }
+        }
+    }
+
+    async fn exec_complete(
+        &self,
+        request: &LlmRequest,
+        attempt: &CeilingPlan,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<LlmResponse, AttemptError> {
+        let model = request.model.clone();
+        let chat_req = to_genai_request(request, self.config.use_previous_response_id);
+        let options = to_genai_options(request, &self.config, false, attempt.max_tokens);
+
+        let fut = self.client.exec_chat(model.as_str(), chat_req, Some(&options));
+        let resp = match deadline {
+            Some(dl) => tokio::time::timeout_at(dl, fut)
+                .await
+                .map_err(|_| {
+                    AttemptError::Timeout(format!(
+                        "[transient:timeout] request timed out after {}ms",
+                        request.timeout_ms.unwrap_or(0)
+                    ))
+                })?,
+            None => fut.await,
+        }
+        .map_err(AttemptError::Genai)?;
+
+        Ok(from_genai_response(resp, &model))
+    }
 }
 
 #[async_trait]
@@ -99,121 +207,46 @@ impl LlmProvider for GenaiLlmProvider {
     }
 
     async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
-        let model = request.model.clone();
-        let chat_req = to_genai_request(&request, self.config.use_previous_response_id);
-        let options = to_genai_options(&request, &self.config, false);
-
-        let fut = self.client.exec_chat(model.as_str(), chat_req, Some(&options));
-        let resp = match request.timeout_ms {
-            Some(ms) => tokio::time::timeout(Duration::from_millis(ms), fut)
-                .await
-                .map_err(|_| {
-                    CoreError::Model(format!(
-                        "[transient:timeout] request timed out after {ms}ms"
-                    ))
-                })?
-                .map_err(map_genai_error)?,
-            None => fut.await.map_err(map_genai_error)?,
-        };
-
-        Ok(from_genai_response(resp, &model))
+        let mut attempt = self.plan_request(&request).await;
+        let deadline = Self::deadline(&request);
+        let mut budget = self.probe_budget();
+        loop {
+            match self.exec_complete(&request, &attempt, deadline).await {
+                Ok(mut resp) => {
+                    self.config
+                        .output_ceiling
+                        .observe_response(&attempt, &mut resp);
+                    return Ok(resp);
+                }
+                Err(AttemptError::Genai(err)) => {
+                    match self.handle_rejection(&request, &attempt, err, &mut budget)? {
+                        Next::Retry(next) => attempt = next,
+                        Next::Respond(resp) => return Ok(resp),
+                    }
+                }
+                Err(AttemptError::Timeout(msg)) => return Err(CoreError::Model(msg)),
+                Err(AttemptError::Surface(err)) => return Err(err),
+            }
+        }
     }
 
     async fn stream(&self, request: LlmRequest) -> CoreResult<LlmStream> {
-        let model = request.model.clone();
-        let chat_req = to_genai_request(&request, self.config.use_previous_response_id);
-        let options = to_genai_options(&request, &self.config, true);
-
-        let deadline = request
-            .timeout_ms
-            .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
-
-        let fut = self
-            .client
-            .exec_chat_stream(model.as_str(), chat_req, Some(&options));
-        let stream_resp = match deadline {
-            Some(dl) => tokio::time::timeout_at(dl, fut)
-                .await
-                .map_err(|_| {
-                    CoreError::Model(format!(
-                        "[transient:timeout] stream handshake timed out after {}ms",
-                        request.timeout_ms.unwrap_or(0)
-                    ))
-                })?
-                .map_err(map_genai_error)?,
-            None => fut.await.map_err(map_genai_error)?,
-        };
-
-        let resolved_model = {
-            let name = stream_resp.model_iden.model_name.to_string();
-            if name.is_empty() { model } else { name }
-        };
-
-        let mut genai_stream = stream_resp.stream;
-
-        // `genai::EventSourceStream` emits a synthetic `ChatStreamEvent::Start` before
-        // executing the underlying HTTP request. Advance past `Start` / `Heartbeat` until
-        // the first real response event, error, timeout, or EOF arrives.
-        let first_event = loop {
-            let next_fut = genai_stream.next();
-            let item = match deadline {
-                Some(dl) => tokio::time::timeout_at(dl, next_fut)
-                    .await
-                    .map_err(|_| {
-                        CoreError::Model(format!(
-                            "[transient:timeout] stream handshake timed out after {}ms",
-                            request.timeout_ms.unwrap_or(0)
-                        ))
-                    })?,
-                None => next_fut.await,
-            };
-
-            match item {
-                Some(Ok(ChatStreamEvent::Start | ChatStreamEvent::Heartbeat)) => continue,
-                Some(Ok(event)) => break event,
-                Some(Err(err)) => return Err(map_genai_error(err)),
-                None => {
-                    return Err(CoreError::Model(
-                        "[transient:network] stream closed before StreamEnd event".to_owned(),
-                    ));
-                }
-            }
-        };
-
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let mut tracks: Vec<ToolCallTrack> = Vec::new();
-        if matches!(
-            process_stream_event(first_event, &mut tracks, &resolved_model, &tx).await,
-            EventAction::Finish
-        ) {
-            return Ok(rx);
-        }
-
-        tokio::spawn(async move {
-            while let Some(item) = genai_stream.next().await {
-                match item {
-                    Ok(event) => {
-                        if matches!(
-                            process_stream_event(event, &mut tracks, &resolved_model, &tx).await,
-                            EventAction::Finish
-                        ) {
-                            return;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = tx.send(Err(map_genai_error(err))).await;
-                        return;
+        let mut attempt = self.plan_request(&request).await;
+        let deadline = Self::deadline(&request);
+        let mut budget = self.probe_budget();
+        let handshake = loop {
+            match self.open_stream(&request, &attempt, deadline).await {
+                Ok(handshake) => break handshake,
+                Err(AttemptError::Genai(err)) => {
+                    match self.handle_rejection(&request, &attempt, err, &mut budget)? {
+                        Next::Retry(next) => attempt = next,
+                        Next::Respond(resp) => return Ok(hint_stream(resp)),
                     }
                 }
+                Err(AttemptError::Timeout(msg)) => return Err(CoreError::Model(msg)),
+                Err(AttemptError::Surface(err)) => return Err(err),
             }
-
-            let _ = tx
-                .send(Err(CoreError::Model(
-                    "[transient:network] stream closed before StreamEnd event".to_owned(),
-                )))
-                .await;
-        });
-
-        Ok(rx)
+        };
+        Ok(self.forward_stream(handshake, attempt).await)
     }
 }

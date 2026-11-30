@@ -53,7 +53,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/bb read", usage: "/bb read <key>", description: "Read a blackboard entry and any intent lease on <key>", desc_key: TextKey::CmdBbRead },
     SlashCommandSpec { name: "/bb write", usage: "/bb write <key> <value>", description: "Write a fact entry to the M04 blackboard", desc_key: TextKey::CmdBbWrite },
     SlashCommandSpec { name: "/hud", usage: "/hud [on|off|toggle]", description: "Toggle or inspect Swarm HUD (Alt+H, auto-collapses <85 cols)", desc_key: TextKey::CmdHud },
-    SlashCommandSpec { name: "/compact", usage: "/compact", description: "Run L2 context compaction while preserving pinned constraints", desc_key: TextKey::CmdCompact },
+    SlashCommandSpec { name: "/compact", usage: "/compact [target_tokens]", description: "Run L2 context compaction; optional one-shot target token budget (preserves pinned constraints)", desc_key: TextKey::CmdCompact },
     SlashCommandSpec { name: "/clear", usage: "/clear", description: "Clear the UI transcript view without modifying events.jsonl", desc_key: TextKey::CmdClear },
     SlashCommandSpec { name: "/mouse", usage: "/mouse", description: "Toggle terminal mouse capture in TUI mode", desc_key: TextKey::CmdMouse },
     SlashCommandSpec { name: "/exit", usage: "/exit", description: "Cleanly tear down sandbox and exit chat", desc_key: TextKey::CmdExit },
@@ -117,7 +117,9 @@ pub enum SlashCommand {
         key: String,
         value: String,
     },
-    Compact,
+    /// `/compact [target_tokens]`: the optional positive integer overrides the compaction
+    /// target for this one manual run only.
+    Compact(Option<usize>),
     Clear,
     MouseToggle,
     Quit,
@@ -369,10 +371,19 @@ pub fn parse_slash_command_localized(
             _ => Err("usage: /bb | /bb read <key> | /bb write <key> <value>".to_owned()),
         },
         "/compact" => {
-            if parts.len() > 1 {
-                return Err("usage: /compact".to_owned());
+            let target = match parts.get(1) {
+                None => None,
+                Some(raw) => Some(
+                    raw.parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| tr(locale, TextKey::CompactUsage).to_owned())?,
+                ),
+            };
+            if parts.len() > 2 {
+                return Err(tr(locale, TextKey::CompactUsage).to_owned());
             }
-            Ok(Some(SlashCommand::Compact))
+            Ok(Some(SlashCommand::Compact(target)))
         }
         "/clear" => {
             if parts.len() > 1 {

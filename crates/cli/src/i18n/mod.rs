@@ -162,6 +162,7 @@ pub enum TextKey {
     CmdBbWrite,
     CmdHud,
     CmdCompact,
+    CompactUsage,
     CmdClear,
     CmdMouse,
     CmdLang,

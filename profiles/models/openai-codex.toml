@@ -9,7 +9,6 @@ classifier_model = "gpt-4o-mini"
 fallback_models = ["o3", "gpt-4.1"]
 reasoning_effort = "medium"
 temperature = 0.1
-max_tokens = 8192
 timeout_ms = 120000
 cache_mode = "ephemeral"
 

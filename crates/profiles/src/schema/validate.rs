@@ -35,6 +35,15 @@ impl ProfileConfig {
             ));
         }
 
+        if let Some(window) = self.model.context_window
+            && window == 0
+        {
+            return Err(ProfileError::validation(
+                "model.context_window",
+                "context_window must be > 0 when set",
+            ));
+        }
+
         if self.plugins.config.m11_multi_agent_orchestrator.max_debate_rounds > 2 {
             return Err(ProfileError::validation(
                 "plugins.config.m11_multi_agent_orchestrator.max_debate_rounds",

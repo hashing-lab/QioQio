@@ -207,11 +207,11 @@ impl ActorState {
                     metrics: res.metrics,
                 })
             }
-            SlashCommand::Compact => {
+            SlashCommand::Compact(target) => {
                 if has_active_turn {
                     bail!("cannot run mutating slash command while a turn is running; cancel the active turn first");
                 }
-                Ok(SlashOutcome::Output(self.run_compact().await?))
+                Ok(SlashOutcome::Output(self.run_compact(target).await?))
             }
             SlashCommand::Hud(_)
             | SlashCommand::Rewind { .. }

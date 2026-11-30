@@ -52,6 +52,14 @@ fn write_change_to_toml(
                     .to_owned(),
             ),
         ),
+        "model.max_tokens" => {
+            // `auto` persists as the loader's `$unset` sentinel so no layer keeps a pinned cap.
+            let value = match profile.model.max_tokens.filter(|n| *n > 0) {
+                Some(n) => toml::Value::Integer(i64::from(n)),
+                None => toml::Value::String("$unset".to_owned()),
+            };
+            set_toml_subtable_value(tbl, "model", "max_tokens", value);
+        }
         "max_steps" | "max_tokens" | "max_wall_secs" => {
             if let Ok(sb) = toml::Value::try_from(profile.safety.budget) {
                 let entry = tbl

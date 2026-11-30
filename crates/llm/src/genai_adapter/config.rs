@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use qioqio_core::{CacheHint, CoreError, CoreResult};
 
+use crate::output_ceiling::OutputCeiling;
+
 /// Pure-Rust endpoint/auth/adapter override configuration that shields callers from `genai` types.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointOverride {
@@ -68,6 +70,10 @@ pub struct GenaiProviderConfig {
     pub normalize_reasoning_content: bool,
     pub default_cache_hint: Option<CacheHint>,
     pub use_previous_response_id: bool,
+    /// Adaptive output-ceiling manager consulted before every request. Defaults to the
+    /// process-wide handle; every provider built from this config shares it.
+    #[serde(skip)]
+    pub output_ceiling: OutputCeiling,
 }
 
 impl Default for GenaiProviderConfig {
@@ -80,6 +86,7 @@ impl Default for GenaiProviderConfig {
             normalize_reasoning_content: false,
             default_cache_hint: None,
             use_previous_response_id: false,
+            output_ceiling: OutputCeiling::default(),
         }
     }
 }
@@ -125,6 +132,32 @@ impl GenaiProviderConfig {
         self.use_previous_response_id = enabled;
         self
     }
+
+    pub fn with_output_ceiling(mut self, ceiling: OutputCeiling) -> Self {
+        self.output_ceiling = ceiling;
+        self
+    }
+
+    /// Custom `base_url` that applies to `model` (longest model prefix wins), if any.
+    pub(super) fn custom_base_url(&self, model: &str) -> Option<&str> {
+        let overriden = longest_prefix_override(
+            model,
+            self.per_prefix_overrides.iter().map(|(k, v)| (k.as_str(), v)),
+        )
+        .or(self.default_endpoint.as_ref())?;
+        overriden.base_url.as_deref()
+    }
+}
+
+/// Picks the override whose model prefix matches `model` with the greatest prefix length.
+pub(super) fn longest_prefix_override<'a>(
+    model: &str,
+    overrides: impl Iterator<Item = (&'a str, &'a EndpointOverride)>,
+) -> Option<&'a EndpointOverride> {
+    overrides
+        .filter(|(prefix, _)| model.starts_with(prefix))
+        .max_by_key(|(prefix, _)| prefix.len())
+        .map(|(_, ep)| ep)
 }
 
 fn parse_adapter_kind(raw: &str) -> CoreResult<AdapterKind> {

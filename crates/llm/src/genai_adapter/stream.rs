@@ -3,8 +3,6 @@ use serde_json::Value;
 
 use qioqio_core::{CoreResult, LlmStreamChunk};
 
-use super::response_map::from_stream_end;
-
 #[derive(Default)]
 pub(super) struct ToolCallTrack {
     call_id: String,
@@ -62,6 +60,11 @@ fn extract_incremental_delta(
     (slot_idx, call_id, name, arguments_delta)
 }
 
+/// Whether the forwarding loop should keep reading the provider stream.
+///
+/// `ChatStreamEvent::End` is deliberately not handled here: the final response has to pass
+/// through the output-ceiling observer before it is handed out, so the caller owns it.
+#[derive(PartialEq, Eq)]
 pub(super) enum EventAction {
     Continue,
     Finish,
@@ -70,7 +73,6 @@ pub(super) enum EventAction {
 pub(super) async fn process_stream_event(
     event: ChatStreamEvent,
     tracks: &mut Vec<ToolCallTrack>,
-    resolved_model: &str,
     tx: &tokio::sync::mpsc::Sender<CoreResult<LlmStreamChunk>>,
 ) -> EventAction {
     match event {
@@ -116,10 +118,7 @@ pub(super) async fn process_stream_event(
             }
             EventAction::Continue
         }
-        ChatStreamEvent::End(end) => {
-            let resp = from_stream_end(end, resolved_model);
-            let _ = tx.send(Ok(LlmStreamChunk::Done(resp))).await;
-            EventAction::Finish
-        }
+        // The caller resolves `End` itself so the final response can be observed first.
+        ChatStreamEvent::End(_) => EventAction::Finish,
     }
 }

@@ -75,7 +75,8 @@
 | `model.static_system_prefix` | `Option<String>` | `None` | 自定义静态系统提示词前缀（禁止动态时间戳） |
 | `model.reasoning_effort` | `Option<Enum>` | `"medium"` | `zero` \| `minimal` \| `low` \| `medium` \| `high` \| `max` |
 | `model.temperature` | `Option<f32>` | `0.2` | 有限浮点数且 `0.0..=2.0` |
-| `model.max_tokens` | `Option<u32>` | `8192` | 单次响应最大输出 Token |
+| `model.max_tokens` | `Option<u32>` | `None` | 单次响应输出上限。`None` / `0` = 自适应（传输底座按端点+模型探底，见[第七节](#七自适应输出上限与-learned_model_limitsjson-v071)）；正整数 = 手动接管（仍受上下文余量钳制） |
+| `model.context_window` | `Option<u64>` | `None` | 已知输入窗口 Token 数，用于发请求前的余量钳制；`None` = 未知，可由 `context_length_exceeded` 报错自动学习。设则必须 `> 0` |
 | `model.timeout_ms` | `Option<u64>` | `120000` | 单次 LLM 请求超时（毫秒） |
 | `model.cache_mode` | `Enum` | `"ephemeral"` | `off` \| `ephemeral` \| `ephemeral5m` \| `ephemeral1h` |
 | `model.reasoning_sandwich.enabled` | `bool` | `true` | 是否按规划/执行/验证阶段映射推理预算 |
@@ -376,6 +377,7 @@ max_wall_secs = 300
   - 黑板存储优先读取 `QIOQIO_BLACKBOARD_PATH`，否则基于 `<session_dir>` 与 `m04_state_blackboard.backend`（`jsonl_git` / `sqlite_wal` / `in_memory`）自动挂载。
 - **3. `M05` 上下文卫生与 `/compact`、`InteractiveHistoryPlugin`**：
   - 手动 `/compact` 与轮次内自动压缩均遵循 `[plugins.config.m05_context_hygiene]`（`compaction_keep_recent`、`compaction_target_tokens`、`pin_safety_rules`），强制保留 `[safety].pinned_constraints` 与会话内 `[PINNED]` 规则；
+  - `/compact [target_tokens]`（v0.7.1）：可选正整数仅覆盖**本次**手动压缩的目标 Token（M05 以 `max(128, target × 4)` 字符约束摘要体，输出含 `target_tokens=N`），省略时沿用 Profile 默认值；一次性引擎用完即弃，会话自身的 `compact_engine` 与轮次内自动压缩不受影响；
   - `InteractiveHistoryPlugin::before_model` 仅将已提交历史拼接到 `Role::System` 前缀之后，绝不修改 `model.static_system_prefix`，保证跨轮及 `--resume` 后的 KV-Cache 前缀命中。
 - **4. `M06` 持久沙箱生命周期（`PersistentSandboxPlugin`）**：
   - 在多轮 `chat` 中对内置 `SandboxIsolationPlugin` 强制以 `auto_merge_on_success = false`、`teardown_on_exit = false`、`teardown_on_drop = false` 包装；首轮 `before_agent` 创建 `SandboxHandle` 后，跨多轮对话及 `/tree rollback` 持续复用同一沙箱（含 `QIOQIO_SANDBOX_ID`、`QIOQIO_SANDBOX_KIND` 与 `work_dir`）；
@@ -386,3 +388,44 @@ max_wall_secs = 300
   - 当交互式 TTY 下缺少 `$QIOQIO_HOME/config.toml` 且非离线/非 `--mock-script`/非 `--prompt`/非 `--resume`/非 `QIOQIO_NO_CONFIG=1` 时，`should_auto_trigger_setup_with` 自动拉起 5 步 `/setup` 向导并写入 `UserAuxConfig`（`[ui].language`、`[ui].default_ui`、`[ux].bell_on_idle`、`[ux].hud_enabled`、`[ux].recent_models`、`[auth].auto_scan_external_creds`）与 `$QIOQIO_HOME/credentials.toml`；
   - `/settings`、`/plugins`、`/model`、`/effort` 与自然语言 Diff 支持三档 Scope（`Session` / `User` / `Project`），并为每项改动标注 `🟢 Live`（零前缀缓存损耗）或 `🟡 Reset Prefix`（触发 `PrefixStabilityGuard::reset()` epoch 递增并重建受影响运行时句柄）；
   - 当 `ScopedNetProxy` 拦截并选择 `[2]` 时，除实时写入代理策略、更新内存 `profile.safety.allowed_domains` 并调用 `RuntimePolicyPlugin::sync_profile` 外，还会按当前 Scope 通过 `"$append"` 持久化到 `<workdir>/.qioqio/profile.toml`（Project 层）或 `$QIOQIO_HOME/config.toml`（User 层）。
+
+## 七、自适应输出上限与 `learned_model_limits.json`（v0.7.1）
+
+实现位于传输底座 `crates/llm/src/output_ceiling/`，内聚于 `GenaiLlmProvider` 的 `complete()` / `stream()` 出口：**0 插件依赖**（`--bare` 极简模式、M11 子代理、`/distill`、`recommend --mode llm` 等所有经 `wiring` 构建 Provider 的路径自动生效），`crates/core` 零改动，且**不依赖任何模型名称表**（仅保留 `claude-3-*` / `claude-3-5-*` 几条固定上限的极简兜底条目，用于省掉一次握手）。
+
+### 7.1 四级优先级决策链（每次请求前）
+
+| 优先级 | 来源 | 行为 |
+|---|---|---|
+| **P1 显式** | `LlmRequest.max_tokens > 0`（`RuntimePolicy` / M09 注入的 `model.max_tokens`、角色绑定、`/distill` 等独立请求自带的值），或嵌入方的策略级 `manual_max_tokens` | 原样使用，仅受 7.3 的余量钳制 |
+| **P2 已学习** | `learned_model_limits.json` 命中 `(endpoint_hash, model_id)` | 直接发送已探明的真实上限 |
+| **P3 免传** | 官方原生端点 + 协议允许省略（OpenAI Chat/Responses、Gemini、DeepSeek 等非 Anthropic 适配器且未自定义 `base_url`） | 载荷省略 `max_tokens` / `max_completion_tokens`，由服务端释放模型原生上限（天然兼容未来 128k/256k 新模型） |
+| **P4 高起点** | Anthropic 等必填协议，或自定义 `base_url` 的第三方网关（防字段缺失时静默回退 4096） | 未知模型默认 **`32_768`**；`reasoning_effort` 为 `high`/`max` 时默认 **`64_000`**，且不低于 `thinking_budget + 16_384` |
+
+`0` 与 `None` 等价于「自动」：`/settings set model.max_tokens 0`（或 `auto`）会把 Profile 值清空并恢复自适应。
+
+### 7.2 双向自学习（0 推理 Token 消耗）
+
+- **向下探底**：P4 高起点撞上小上限模型或私有网关时，上游在推理前返回 HTTP `400/413/422`。管理器先判定报错类别（严格区分 `context_length_exceeded` 类总窗口超限与 `max_tokens` / `max_completion_tokens` / `max_output_tokens` 类单次输出超限），优先从报错文本提取服务端声明的精确上限（`<= 12288`、`at most 8192`、`A > B, which is the maximum`、`between 1 and N` 等），无数字则折半（保底 `4096`）；随后**在当前 Provider 节点当场透明重发**，每次请求最多探底 2 次。探底过程对 `FailoverProviderPool` 不可见，耗尽后的错误带 `[permanent:output_ceiling]` 标记，即使 `fail_over_on_all_model_errors = true` 也**不会**触发冷却或跨模型降级。
+- **向上解锁**：显式发送的请求以 `FinishReason::Length` 结束时，缓存上限自动升到下一档（`32_768 → 64_000 → 128_000`，封顶 `128_000`，且永不超过已确认的 400 硬顶），供后续轮次直接享用；若后续触发 400 则按上一条收敛到精确物理极值。P3 免传请求若被服务端默认上限截断，同样自动转为显式探底。
+- **窗口学习**：`context_length_exceeded` 报错中声明的窗口（如 `maximum context length is 200000`、`195000 + 64000 > 200000`）会写入缓存，并在余量足够时当场以钳制后的上限重发一次。
+- **截断的工具调用**：输出在工具调用 JSON 中途被截断时，**绝不执行**残缺调用，也不原样重发烧双倍 Token，而是把参数替换为拒绝占位符 `{"__qioqio_output_truncated": true}`，并以确定性结构化提示（`[output_ceiling:truncated]`，含 `output_limit_tokens` / `tools` / `raised_to`）引导 Agent 拆分为多次小粒度 `apply_patch` / 分段写入；已消耗的 Token 照常计入预算。
+
+### 7.3 动态上下文余量钳制
+
+对所有显式携带 `max_tokens` 的请求，发出前按 `headroom = context_window.saturating_sub(estimated_input_tokens + 1024).max(1024)` 与 `effective_max_tokens = desired.min(headroom)` 钳制，防止长会话末尾因 `input + max_tokens > context_window` 被拒收。`context_window` 来源：`[model] context_window` 配置 或 缓存中学到的值；两者皆无时不钳制。输入 Token 数为保守估算（ASCII 4 字符 ≈ 1 Token，非 ASCII 每字符计 1 Token，另计消息/工具 Schema 框架开销）。
+
+### 7.4 持久化缓存 `learned_model_limits.json`
+
+- **位置**：`$QIOQIO_HOME/cache/learned_model_limits.json`（默认 `~/.qioqio/cache/`）。`qioqio-llm` 库本身默认只在进程内学习；由 CLI `wiring` 显式开启落盘，单元测试（`cfg!(test)`）保持纯内存，**绝不写宿主机 HOME**。
+- **键**：`"{endpoint_hash}:{model_id}"`，其中 `endpoint_hash` 为 `(adapter_kind, base_url)` 的 128 位摘要，**不含任何凭据**；同一模型经不同网关服务时各自独立学习。
+- **写入**：学习事件发生时立即写入；先与磁盘现状合并（其他会话/进程的新写入按 `learned_at` 新者胜），再写临时文件 + `fsync` + `rename` 原子替换，崩溃不会留下半写文件。
+- **TTL**：30 天。过期记录读取时忽略、下次写入时清理，之后重新探一次即可（0 Token 成本）。
+- **格式**：`{"schema_version": 1, "entries": {"<hash>:<model>": {"max_output_tokens", "hard_cap", "context_window", "learned_at", "source", "endpoint"}}}`，`source ∈ http_400_declared | http_400_halve | length_raise | length_promoted | context_length_400`。文件损坏或 `schema_version` 不符时整体忽略并重建，不影响运行。
+
+### 7.5 交互层配套
+
+- `/settings set model.max_tokens <N>`：🟢 Live（零 KV-Cache 前缀损耗）热更新单次输出上限；`0` / `auto` 恢复自适应，正整数手动接管。`User` 作用域下 `auto` 以 `$unset` 哨兵落盘，保证任何配置层都不再钉死上限。自然语言（如「把单次输出上限设为 4096」「set model max tokens to auto」）同样路由到该项，而「set max_tokens to N」仍指向会话累计预算 `safety.budget.max_tokens`。
+- `/compact [target_tokens]`：见第六节第 3 条。
+- 手动值与 `--bare`/子代理：手动值通过标准 `LlmRequest.max_tokens` 契约传递，不依赖任何插件是否存在。
+

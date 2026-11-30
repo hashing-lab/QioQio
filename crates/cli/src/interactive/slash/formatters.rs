@@ -172,7 +172,7 @@ pub(crate) async fn execute_readonly_slash(
         SlashCommand::MouseToggle => Some(Ok(SlashOutcome::ToggleMouse)),
         SlashCommand::Quit => Some(Ok(SlashOutcome::Exit)),
         SlashCommand::TreeRollback(_)
-        | SlashCommand::Compact
+        | SlashCommand::Compact(_)
         | SlashCommand::Lang(_)
         | SlashCommand::Login(_)
         | SlashCommand::Logout(_)

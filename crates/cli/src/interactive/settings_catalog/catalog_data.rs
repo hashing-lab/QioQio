@@ -69,6 +69,17 @@ pub const SETTINGS_CATALOG: &[SettingEntryMeta] = &[
         durability: None,
     },
     SettingEntryMeta {
+        id: "model.max_tokens",
+        aliases: &["max_output_tokens", "output_max_tokens", "model_max_tokens"],
+        section: SettingsSection::General,
+        title_en: "Output: Max Tokens",
+        title_zh: "单次输出上限：最大 Token",
+        desc_en: "Per-response output cap (auto | 0 = adaptive probing, > 0 = manual override)",
+        desc_zh: "单次响应输出 Token 上限（auto | 0 自适应探底，正数手动接管）",
+        kv_impact: KvCacheImpact::Live,
+        durability: None,
+    },
+    SettingEntryMeta {
         id: "max_steps",
         aliases: &["safety.budget.max_steps", "budget.max_steps"],
         section: SettingsSection::General,

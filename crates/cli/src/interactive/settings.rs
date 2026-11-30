@@ -125,6 +125,7 @@ pub fn current_setting_value(
         "bell_on_idle" => user_aux.bell_on_idle.unwrap_or(true).to_string(),
         "hud_enabled" => user_aux.hud_enabled.unwrap_or(true).to_string(),
         "reasoning_effort" => effort_label(profile.model.reasoning_effort.unwrap_or(ReasoningEffort::Medium)).to_owned(),
+        "model.max_tokens" => output_max_tokens_label(profile.model.max_tokens),
         "max_steps" => profile.safety.budget.max_steps.to_string(),
         "max_tokens" => profile.safety.budget.max_tokens.to_string(),
         "max_wall_secs" => profile.safety.budget.max_wall_secs.to_string(),
@@ -210,6 +211,11 @@ pub(crate) fn bb_str(b: BlackboardBackend) -> &'static str {
     }
 }
 
+pub use crate::interactive::settings_output::{
+    OUTPUT_MAX_TOKENS_TOGGLE_DEFAULT, OUTPUT_MAX_TOKENS_AUTO, output_max_tokens_label,
+    parse_output_max_tokens,
+};
+
 pub fn build_setting_change(
     raw_key: &str,
     raw_val: &str,
@@ -245,6 +251,15 @@ pub fn build_setting_change(
             })?;
             (effort_label(eff).to_owned(), None)
         }
+        "model.max_tokens" => (
+            parse_output_max_tokens(trimmed).ok_or_else(|| {
+                format!(
+                    "{} model.max_tokens='{trimmed}' (expected a positive integer or auto)",
+                    tr(locale, TextKey::SettingsInvalidValuePrefix)
+                )
+            })?,
+            None,
+        ),
         "max_steps" | "max_tokens" | "max_wall_secs" | "m02.max_inline_skill_bytes" | "m04.top_k" => {
             let parsed = trimmed.parse::<u64>().map_err(|_| {
                 format!("{} {key}='{trimmed}' (expected > 0)", tr(locale, TextKey::SettingsInvalidValuePrefix))
@@ -343,6 +358,10 @@ pub fn toggle_setting_change(
             "high" => "max",
             _ => "low",
         },
+        "model.max_tokens" => match cur.as_str() {
+            OUTPUT_MAX_TOKENS_AUTO => OUTPUT_MAX_TOKENS_TOGGLE_DEFAULT,
+            _ => OUTPUT_MAX_TOKENS_AUTO,
+        },
         "m11.default_topology" => match cur.as_str() {
             "single" => "orchestrator_worker",
             "orchestrator_worker" => "blackboard_swarm",
@@ -421,6 +440,17 @@ pub fn apply_changes_to_candidate(
                 profile.model.reasoning_sandwich.execution = eff;
                 let def_role = profile.scenario.default_role.clone();
                 profile.roles.entry(def_role).or_default().reasoning_effort = Some(eff);
+                res.rebuild_plugins = true;
+            }
+            "model.max_tokens" => {
+                // `auto` clears the cap so the transport's adaptive manager decides. M09
+                // routes and the role bindings snapshot the value, hence the plugin rebuild
+                // (the KV-cache prefix is untouched).
+                profile.model.max_tokens = if val == OUTPUT_MAX_TOKENS_AUTO {
+                    None
+                } else {
+                    Some(val.parse().map_err(|_| format!("invalid model.max_tokens '{val}'"))?)
+                };
                 res.rebuild_plugins = true;
             }
             "max_steps" => {

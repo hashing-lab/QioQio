@@ -383,7 +383,7 @@ async fn v070_goal_updates_sticky_goal_and_compaction_keeps_it() {
             ctrl.submit_input("continue").await.unwrap();
             collect_until_idle(&mut rx).await;
         }
-        let SlashOutcome::Output(compact_msg) = execute_slash_command(SlashCommand::Compact, &ctrl).await.unwrap() else { panic!("expected compact output") };
+        let SlashOutcome::Output(compact_msg) = execute_slash_command(SlashCommand::Compact(None), &ctrl).await.unwrap() else { panic!("expected compact output") };
         assert!(compact_msg.starts_with("Compacted history"), "{compact_msg}");
         let history = ctrl.active_history_snapshot().await;
         let summary = history.iter().find(|m| m.content.starts_with("Compaction summary:\n")).expect("summary message");

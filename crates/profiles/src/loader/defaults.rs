@@ -23,7 +23,8 @@ classifier_model = "claude-3-5-haiku-latest"
 fallback_models = []
 reasoning_effort = "medium"
 temperature = 0.2
-max_tokens = 8192
+# max_tokens is intentionally unset: the transport's adaptive output-ceiling manager
+# decides per (endpoint, model) and learns the real limit at runtime.
 timeout_ms = 120000
 cache_mode = "ephemeral"
 

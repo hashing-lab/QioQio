@@ -1,0 +1,313 @@
+//! Unit tests of the output-ceiling manager: endpoint and rejection classification, the
+//! probe and raise arithmetic, and the P1-P4 funnel over an in-memory cache.
+
+use qioqio_core::{
+    ChatMessage, FinishReason, LlmRequest, LlmResponse, ReasoningEffort, TokenUsage,
+    ToolCallId, ToolCallSpec,
+};
+use serde_json::{Value, json};
+
+use super::{
+    CeilingSource, DEFAULT_TTL, EndpointClass, EndpointInfo, LearnedLimitCache, LearnSource,
+    OutputCeiling, OutputCeilingPolicy, REASONING_OUTPUT_RESERVE_TOKENS, Rejection,
+    TIER_DEFAULT_TOKENS, TIER_REASONING_TOKENS, TRUNCATED_TOOL_ARG_KEY, TruncatedCall,
+    clamp_to_headroom,
+    classify_rejection, estimate_input_tokens, headroom_tokens, next_probe_value,
+    next_raise_tier, probe_start_tier, truncated_tool_calls, usage_from_body,
+};
+
+
+
+fn rejection(status: u16, text: &str, rejected: Option<u32>) -> Option<Rejection> {
+    classify_rejection(status, text, rejected)
+}
+
+#[test]
+fn endpoint_class_follows_protocol_then_host() {
+    assert_eq!(
+        EndpointInfo::new("openai", None).classify(&[]),
+        EndpointClass::Omittable,
+        "built-in endpoint is the first-party one"
+    );
+    assert_eq!(
+        EndpointInfo::new("Anthropic", None).classify(&[]),
+        EndpointClass::MustSend,
+        "Anthropic mandates max_tokens"
+    );
+    assert_eq!(
+        EndpointInfo::new("openai", Some("https://API.OpenAI.com/v1/")).classify(&[]),
+        EndpointClass::Omittable
+    );
+    assert_eq!(
+        EndpointInfo::new("openai", Some("https://gw.example.com/v1")).classify(&[]),
+        EndpointClass::MustSend,
+        "third-party gateway starts high and probes"
+    );
+    assert_eq!(
+        EndpointInfo::new("openai", Some("http://127.0.0.1:8080"))
+            .classify(&["127.0.0.1:8080".to_owned()]),
+        EndpointClass::Omittable,
+        "explicitly trusted hosts may omit"
+    );
+    assert_eq!(
+        EndpointInfo::new("openai", Some("https://api.openai.com.evil.io/v1")).classify(&[]),
+        EndpointClass::MustSend,
+        "suffix match is anchored on a dot"
+    );
+}
+
+
+#[test]
+fn cache_key_is_stable_and_credential_free() {
+    let a = EndpointInfo::new("openai", Some("https://gw.example.com/v1/?key=sk-1#x"));
+    let b = EndpointInfo::new("OpenAI", Some("https://GW.example.com/v1/?key=sk-2"));
+    assert_eq!(a.cache_key("m-1"), b.cache_key("m-1"));
+    assert_ne!(a.cache_key("m-1"), a.cache_key("m-2"));
+    assert_ne!(a.cache_key("m-1"), EndpointInfo::new("openai", None).cache_key("m-1"));
+    assert_eq!(a.endpoint_hash().len(), 32);
+    assert!(!a.cache_key("m-1").contains("sk-"));
+}
+
+#[test]
+fn output_limit_bodies_yield_the_declared_bound() {
+    let declared = [
+        ("max_tokens must be <= 12288", 12288),
+        (
+            "max_tokens: 32768 > 8192, which is the maximum allowed number of output tokens",
+            8192,
+        ),
+        (
+            "This model supports at most 16384 completion tokens, whereas you provided 500000",
+            16384,
+        ),
+        ("Invalid max_tokens: must be no greater than 20,000 for this model", 20000),
+        ("max_tokens must be between 1 and 4096", 4096),
+        ("Invalid max_tokens value. Allowed range: [16, 24576]", 24576),
+        ("the maximum value for max_tokens is 16384", 16384),
+    ];
+    for (text, bound) in declared {
+        assert_eq!(
+            rejection(400, text, Some(32_768)),
+            Some(Rejection::OutputLimit { declared: Some(bound) }),
+            "text: {text}"
+        );
+    }
+
+    // An output-cap rejection that names no number falls back to halving.
+    for text in [
+        "Invalid max_tokens value, please refer to the model documentation for valid ranges",
+        "your max_tokens of 32768 is too large",
+    ] {
+        assert_eq!(
+            rejection(400, text, Some(32_768)),
+            Some(Rejection::OutputLimit { declared: None }),
+            "text: {text}"
+        );
+    }
+
+    // Unrelated client errors and other statuses are not ceiling business.
+    assert_eq!(
+        rejection(400, "Unsupported parameter: 'temperature' is not supported with this model.", Some(32_768)),
+        None
+    );
+    assert_eq!(
+        rejection(400, "max_tokens must be <= 12288", None),
+        Some(Rejection::OutputLimit { declared: Some(12288) }),
+        "a bound is readable even when the field was omitted"
+    );
+    assert_eq!(rejection(500, "max_tokens must be <= 12288", Some(32_768)), None);
+    assert_eq!(rejection(429, "max_tokens too large", Some(32_768)), None);
+}
+
+
+#[test]
+fn context_window_errors_are_told_apart_from_output_caps() {
+    assert_eq!(
+        rejection(
+            400,
+            "This model's maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens.",
+            Some(32_768)
+        ),
+        Some(Rejection::ContextLength { window: Some(128000), input_tokens: Some(130000) })
+    );
+    // Anthropic mentions max_tokens in its context error; it is still a window problem.
+    assert_eq!(
+        rejection(
+            400,
+            "input length and `max_tokens` exceed context limit: 195000 + 64000 > 200000",
+            Some(64_000)
+        ),
+        Some(Rejection::ContextLength { window: Some(200000), input_tokens: Some(195000) })
+    );
+    assert_eq!(
+        rejection(
+            400,
+            "This model's maximum context length is 32768 tokens. However, you requested 33792 tokens (1024 in the messages, 32768 in the completion).",
+            Some(32_768)
+        ),
+        Some(Rejection::ContextLength { window: Some(32768), input_tokens: Some(1024) })
+    );
+    assert_eq!(
+        rejection(400, r#"{"error":{"code":"context_length_exceeded"}}"#, Some(8)),
+        Some(Rejection::ContextLength { window: None, input_tokens: None })
+    );
+}
+
+
+#[test]
+fn truncated_tool_call_detection_covers_protocol_shapes() {
+    let openai = json!({"choices": [{"finish_reason": "length", "message": {"tool_calls": [
+        {"id": "call_1", "type": "function", "function": {"name": "write", "arguments": "{\"path\":"}}
+    ]}}]});
+    assert_eq!(
+        truncated_tool_calls(&openai),
+        Some(vec![TruncatedCall { call_id: "call_1".to_owned(), name: "write".to_owned() }])
+    );
+    let anthropic = json!({"stop_reason": "max_tokens", "content": [
+        {"type": "text", "text": "partial"},
+        {"type": "tool_use", "id": "toolu_9", "name": "apply_patch", "input": {}}
+    ]});
+    assert_eq!(
+        truncated_tool_calls(&anthropic),
+        Some(vec![TruncatedCall { call_id: "toolu_9".to_owned(), name: "apply_patch".to_owned() }])
+    );
+    let responses = json!({"incomplete_details": {"reason": "max_output_tokens"}, "output": [
+        {"type": "function_call", "call_id": "fc_1", "name": "hashline_edit"}
+    ]});
+    assert_eq!(truncated_tool_calls(&responses).map(|c| c[0].call_id.clone()), Some("fc_1".to_owned()));
+    let gemini = json!({"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [
+        {"functionCall": {"name": "read"}}
+    ]}}]});
+    assert_eq!(truncated_tool_calls(&gemini).map(|c| c[0].name.clone()), Some("read".to_owned()));
+
+    // A complete tool call, or plain text cut short, is not a truncated call.
+    assert!(truncated_tool_calls(&json!({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{"id": "c", "function": {"name": "read"}}]}}]})).is_none());
+    assert!(truncated_tool_calls(&json!({"choices": [{"finish_reason": "length", "message": {"content": "cut"}}]})).is_none());
+}
+
+
+#[test]
+fn usage_is_read_from_openai_and_anthropic_bodies() {
+    assert_eq!(usage_from_body(&json!({"usage": {"prompt_tokens": 120, "completion_tokens": 30}})), (120, 30));
+    assert_eq!(usage_from_body(&json!({"usage": {"input_tokens": 100, "output_tokens": 64000}})), (100, 64000));
+    assert_eq!(usage_from_body(&json!({})), (0, 0));
+}
+
+fn plain_request(model: &str, content: &str) -> LlmRequest {
+    LlmRequest {
+        model: model.to_owned(),
+        static_system_prefix: String::new(),
+        messages: vec![ChatMessage::user(content.to_owned())],
+        tools: Vec::new(),
+        visible_tool_mask: None,
+        reasoning_effort: None,
+        cache_hint: None,
+        temperature: None,
+        max_tokens: None,
+        timeout_ms: None,
+    }
+}
+
+fn isolated(policy: OutputCeilingPolicy) -> OutputCeiling {
+    OutputCeiling::isolated(policy, LearnedLimitCache::in_memory(DEFAULT_TTL))
+}
+
+#[test]
+fn funnel_prefers_explicit_then_learned_then_protocol_defaults() {
+    let gateway = EndpointInfo::new("openai", Some("https://gw.example.com/v1"));
+    let ceiling = isolated(OutputCeilingPolicy::default());
+    let req = plain_request("mystery-coder-v9", "hi");
+    let plan = ceiling.plan(&req, &gateway);
+    assert_eq!(plan.source, CeilingSource::Tier);
+    assert_eq!(plan.max_tokens, Some(TIER_DEFAULT_TOKENS));
+
+    // High reasoning effort starts one tier up; a thinking budget lifts the floor.
+    let mut high = req.clone();
+    high.reasoning_effort = Some(ReasoningEffort::Max);
+    assert_eq!(ceiling.plan(&high, &gateway).max_tokens, Some(TIER_REASONING_TOKENS));
+    let budgeted = probe_start_tier(Some(ReasoningEffort::High), Some(200_000));
+    assert_eq!(budgeted, 200_000 + REASONING_OUTPUT_RESERVE_TOKENS);
+
+    // P1 wins over everything, and `0` means auto.
+    let mut explicit = req.clone();
+    explicit.max_tokens = Some(7_000);
+    let p1 = ceiling.plan(&explicit, &gateway);
+    assert_eq!((p1.source, p1.max_tokens), (CeilingSource::Explicit, Some(7_000)));
+    explicit.max_tokens = Some(0);
+    assert_eq!(ceiling.plan(&explicit, &gateway).source, CeilingSource::Tier);
+
+    // P2: a learned record beats the tier.
+    ceiling.record(&plan, 12_288, Some(12_288), LearnSource::Http400Declared);
+    let p2 = ceiling.plan(&req, &gateway);
+    assert_eq!((p2.source, p2.max_tokens, p2.hard_cap), (CeilingSource::Learned, Some(12_288), Some(12_288)));
+
+    // P3: first-party endpoints omit the field.
+    let official = EndpointInfo::new("openai", None);
+    let p3 = ceiling.plan(&req, &official);
+    assert_eq!((p3.source, p3.max_tokens), (CeilingSource::Omitted, None));
+}
+
+#[test]
+fn probe_and_raise_math_is_monotonic_and_bounded() {
+    assert_eq!(next_probe_value(32_768, Some(12_288)), Some(12_288));
+    assert_eq!(next_probe_value(32_768, None), Some(16_384));
+    assert_eq!(next_probe_value(8_192, None), Some(4_096));
+    assert_eq!(next_probe_value(4_096, None), None, "floor reached");
+    assert_eq!(next_probe_value(8_192, Some(8_192)), Some(4_096), "a declared bound must be below the rejected value");
+
+    assert_eq!(next_raise_tier(32_768, None), Some(64_000));
+    assert_eq!(next_raise_tier(64_000, None), Some(128_000));
+    assert_eq!(next_raise_tier(128_000, None), None, "top tier");
+    assert_eq!(next_raise_tier(16_384, Some(24_575)), Some(24_575), "capped by the known wall");
+    assert_eq!(next_raise_tier(24_575, Some(24_575)), None, "already at the wall");
+}
+
+#[test]
+fn headroom_clamp_follows_the_reserved_window_formula() {
+    assert_eq!(headroom_tokens(200_000, 192_000), 6_976);
+    assert_eq!(clamp_to_headroom(32_768, Some(200_000), 192_000), (6_976, true));
+    assert_eq!(clamp_to_headroom(4_096, Some(200_000), 192_000), (4_096, false));
+    assert_eq!(clamp_to_headroom(32_768, None, 192_000), (32_768, false), "unknown window: no clamp");
+    assert_eq!(clamp_to_headroom(32_768, Some(2_000), 5_000), (1_024, true), "never below the minimum");
+}
+
+#[test]
+fn token_estimate_is_conservative_and_deterministic() {
+    let base = estimate_input_tokens(&plain_request("m", ""));
+    assert_eq!(base, 2, "framing only");
+    // One ASCII char is a quarter token; CJK characters weigh four times as much.
+    let ascii = estimate_input_tokens(&plain_request("m", &"a".repeat(768_000 - 8)));
+    assert_eq!(ascii, 192_000);
+    let cjk = estimate_input_tokens(&plain_request("m", &"中".repeat(100)));
+    assert_eq!(cjk, 102);
+}
+
+#[test]
+fn truncated_calls_are_replaced_by_the_structured_hint() {
+    let plan = isolated(OutputCeilingPolicy::default()).plan(
+        &plain_request("m", "hi"),
+        &EndpointInfo::new("openai", Some("https://gw.example.com/v1")),
+    );
+    let mut resp = LlmResponse {
+        model: "m".to_owned(),
+        content: "{\"path\":\"a.txt\",\"content\":\"abc".to_owned(),
+        reasoning_content: None,
+        tool_calls: vec![ToolCallSpec {
+            call_id: ToolCallId::from("call_1"),
+            name: "write".to_owned(),
+            arguments: Value::String("{\"path\":\"a.txt".to_owned()),
+            opaque_state: None,
+        }],
+        usage: TokenUsage::default(),
+        finish_reason: FinishReason::Length,
+        opaque_state: None,
+    };
+    isolated(OutputCeilingPolicy::default()).observe_response(&plan, &mut resp);
+    assert_eq!(resp.tool_calls[0].name, "write");
+    assert_eq!(resp.tool_calls[0].arguments, json!({ TRUNCATED_TOOL_ARG_KEY: true }));
+    assert!(resp.content.starts_with("[output_ceiling:truncated]\n"));
+    assert!(resp.content.contains("output_limit_tokens=32768"));
+    assert!(resp.content.contains("tools=write"));
+    assert!(resp.content.contains("raised_to=64000"));
+    assert_eq!(resp.finish_reason, FinishReason::Length);
+}
