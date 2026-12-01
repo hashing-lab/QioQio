@@ -19,10 +19,47 @@ use crate::interactive::rewind::{build_rewind_timeline, ensure_session_dir_git_e
 use crate::policy::EventEnrichingSession;
 use crate::wiring::{build_m06_sandbox_config, open_blackboard_store, resolve_blackboard_path};
 
+/// Optional sidecar metadata persisted at `<session_dir>/session.meta.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+const SESSION_META_FILE: &str = "session.meta.json";
+
+/// Reads `<session_dir>/session.meta.json` if present, defaulting on missing/corrupt files.
+pub fn read_session_metadata(session_dir: &Path) -> SessionMetadata {
+    let path = session_dir.join(SESSION_META_FILE);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<SessionMetadata>(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Persists `<session_dir>/session.meta.json` atomically.
+pub fn write_session_metadata(session_dir: &Path, meta: &SessionMetadata) -> Result<()> {
+    std::fs::create_dir_all(session_dir)?;
+    let path = session_dir.join(SESSION_META_FILE);
+    let tmp = session_dir.join(format!(".{SESSION_META_FILE}.tmp"));
+    let body = serde_json::to_string_pretty(meta)?;
+    std::fs::write(&tmp, format!("{body}\n"))?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
 /// Metadata summary for a discovered historical session on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSummary {
     pub id: String,
+    pub title: Option<String>,
+    pub archived: bool,
     pub dir: PathBuf,
     pub timestamp: String,
     pub first_prompt: String,
@@ -86,8 +123,11 @@ fn summarize_session_dir(dir: &Path, is_current: bool) -> Option<SessionSummary>
         .unwrap_or("session")
         .to_owned();
 
+    let meta = read_session_metadata(dir);
     Some(SessionSummary {
         id,
+        title: meta.title,
+        archived: meta.archived,
         dir: dir.to_path_buf(),
         timestamp,
         first_prompt,
@@ -187,11 +227,19 @@ pub fn format_session_picker_plain(sessions: &[SessionSummary], locale: Locale) 
     let _ = writeln!(out, "{header}");
     for (idx, sess) in sessions.iter().enumerate() {
         let cur_tag = if sess.is_current { " (current)" } else { "" };
+        let title_tag = sess
+            .title
+            .as_deref()
+            .map(|t| format!(" [{t}]"))
+            .unwrap_or_default();
+        let arch_tag = if sess.archived { " [archived]" } else { "" };
         let _ = writeln!(
             out,
-            "  [{}] {} | {} | {} steps{} | \"{}\"",
+            "  [{}] {}{}{} | {} | {} steps{} | \"{}\"",
             idx + 1,
             sess.id,
+            title_tag,
+            arch_tag,
             sess.timestamp,
             sess.step_count,
             cur_tag,
@@ -237,17 +285,150 @@ pub fn resolve_resume_target_with_home(
     }
 
     let sessions = discover_sessions_with_home(workdir, current_session_dir, qioqio_home);
-    if let Some(exact) = sessions.iter().find(|s| s.id == trimmed) {
+    if trimmed.eq_ignore_ascii_case("last") || trimmed.eq_ignore_ascii_case("--last") {
+        if let Some(latest) = sessions.iter().find(|s| !s.is_current && !s.archived)
+            .or_else(|| sessions.iter().find(|s| !s.archived))
+            .or_else(|| sessions.first())
+        {
+            return Ok(latest.dir.clone());
+        }
+        bail!("{}", tr(locale, TextKey::ResumeNoSessions));
+    }
+    if let Some(exact) = sessions.iter().find(|s| {
+        s.id == trimmed
+            || s.title
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(trimmed))
+    }) {
         return Ok(exact.dir.clone());
     }
     let prefix_matches: Vec<&SessionSummary> = sessions
         .iter()
-        .filter(|s| s.id.starts_with(trimmed))
+        .filter(|s| {
+            s.id.starts_with(trimmed)
+                || s.title
+                    .as_deref()
+                    .is_some_and(|t| t.to_ascii_lowercase().starts_with(&trimmed.to_ascii_lowercase()))
+        })
         .collect();
     match prefix_matches.len() {
         1 => Ok(prefix_matches[0].dir.clone()),
         _ => bail!("{} '{trimmed}'", tr(locale, TextKey::ResumeNotFoundPrefix)),
     }
+}
+
+/// Resolves the most recently modified non-archived session on disk for CLI `--last`.
+pub fn resolve_latest_session(
+    workdir: &Path,
+    qioqio_home: Option<&Path>,
+) -> Result<SessionSummary> {
+    let dummy_cur = workdir.join(".qioqio").join("sessions").join("__none__");
+    let sessions = discover_sessions_with_home(workdir, &dummy_cur, qioqio_home);
+    sessions
+        .into_iter()
+        .find(|s| !s.archived)
+        .ok_or_else(|| anyhow::anyhow!("no saved sessions found for {}", workdir.display()))
+}
+
+/// Result of forking an existing session directory into an independent sibling copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkedSession {
+    pub id: String,
+    pub parent_id: String,
+    pub dir: PathBuf,
+    pub title: Option<String>,
+}
+
+/// Clones `source_dir` (`events.jsonl`, `.head`, `turn_snapshots.json`) into a
+/// new independent sibling session directory under `<workdir>/.qioqio/sessions/<new_id>`,
+/// leaving the parent session completely untouched.
+pub fn fork_session_dir(
+    source_dir: &Path,
+    workdir: &Path,
+    label: Option<&str>,
+) -> Result<ForkedSession> {
+    let parent_id = source_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("parent")
+        .to_owned();
+    let new_id = SessionId::new();
+    let raw_dir = workdir
+        .join(".qioqio")
+        .join("sessions")
+        .join(new_id.as_str());
+    std::fs::create_dir_all(&raw_dir)?;
+    let dest_dir = std::fs::canonicalize(&raw_dir).unwrap_or(raw_dir);
+    ensure_session_dir_git_excluded(workdir, &dest_dir);
+
+    let src_log = source_dir.join("events.jsonl");
+    let dst_log = dest_dir.join("events.jsonl");
+    if src_log.is_file() {
+        std::fs::copy(&src_log, &dst_log)?;
+    } else {
+        std::fs::write(&dst_log, "")?;
+    }
+    for sidecar in [".head", "turn_snapshots.json"] {
+        let src = source_dir.join(sidecar);
+        if src.is_file() {
+            let _ = std::fs::copy(&src, dest_dir.join(sidecar));
+        }
+    }
+
+    let clean_label = label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let meta = SessionMetadata {
+        title: clean_label.clone(),
+        archived: false,
+        parent_session_id: Some(parent_id.clone()),
+        created_at: Some(now_secs.to_string()),
+    };
+    write_session_metadata(&dest_dir, &meta)?;
+
+    Ok(ForkedSession {
+        id: new_id.as_str().to_owned(),
+        parent_id,
+        dir: dest_dir,
+        title: clean_label,
+    })
+}
+
+/// Forks the active interactive session into a new sibling session and rebinds
+/// `ActorState` to the fork while keeping the parent session untouched on disk.
+pub(in crate::interactive) async fn switch_to_forked_session(
+    state: &mut crate::interactive::controller::ActorState,
+    label: Option<&str>,
+) -> Result<(String, Vec<crate::interactive::history::TranscriptEntry>, SessionMetrics)> {
+    let forked = fork_session_dir(&state.session_dir, &state.workdir, label)?;
+    let rp = resolve_resume_paths(&forked.dir, None, state.bb_backend)?;
+    let _ = state.persistent_sandbox.teardown_session(false).await;
+    let new_id = SessionId::from_string(forked.id.clone());
+    rebind_actor_session(state, new_id, rp.session_dir, rp.log_path, rp.bb_path, true).await?;
+
+    let head = state.base_ctx.event_log.head().await?;
+    let lineage = match &head {
+        Some(hid) => state.base_ctx.event_log.lineage(hid).await?,
+        None => Vec::new(),
+    };
+    let transcript = build_transcript_from_lineage(&lineage);
+    let title_suffix = forked
+        .title
+        .as_deref()
+        .map(|t| format!(" \"{t}\""))
+        .unwrap_or_default();
+    let notice = format!(
+        "⑂ Forked session '{}'{title_suffix} from '{}' (steps={}, head={}).",
+        forked.id,
+        forked.parent_id,
+        state.metrics.step_count,
+        state.metrics.head_event_id.as_deref().unwrap_or("<none>")
+    );
+    Ok((notice, transcript, state.metrics.clone()))
 }
 
 /// Switches `ActorState` to a brand new empty session (preserving prior sessions on disk).
@@ -431,4 +612,41 @@ async fn rebind_actor_session(
     state.emit_hud_updated();
     state.emit(crate::interactive::controller::ControllerEvent::RewindTimelineUpdated(timeline));
     Ok(())
+}
+
+#[cfg(test)]
+mod fork_tests {
+    use super::*;
+
+    #[test]
+    fn fork_session_clones_log_preserves_parent_and_resolves_by_title_and_last() {
+        let ws = std::env::temp_dir().join(format!("qioqio_fork_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let parent_dir = ws.join(".qioqio/sessions/sess-parent");
+        std::fs::create_dir_all(&parent_dir).unwrap();
+        std::fs::write(parent_dir.join("events.jsonl"), "{\"id\":\"e1\"}\n").unwrap();
+        std::fs::write(parent_dir.join(".head"), "e1").unwrap();
+
+        let forked = fork_session_dir(&parent_dir, &ws, Some("refactor-exp")).expect("fork");
+        assert_ne!(forked.dir, parent_dir);
+        assert_eq!(forked.parent_id, "sess-parent");
+        assert_eq!(forked.title.as_deref(), Some("refactor-exp"));
+        assert_eq!(
+            std::fs::read_to_string(forked.dir.join("events.jsonl")).unwrap(),
+            "{\"id\":\"e1\"}\n"
+        );
+        assert_eq!(std::fs::read_to_string(forked.dir.join(".head")).unwrap(), "e1");
+        let meta = read_session_metadata(&forked.dir);
+        assert_eq!(meta.parent_session_id.as_deref(), Some("sess-parent"));
+        assert_eq!(meta.title.as_deref(), Some("refactor-exp"));
+
+        // Resolving by title finds the forked session; `last` resolves to a valid session.
+        let by_title = resolve_resume_target_with_home(&ws, &parent_dir, None, "refactor-exp", Locale::EnUs)
+            .expect("resolve by title");
+        assert_eq!(by_title, forked.dir);
+        let latest = resolve_latest_session(&ws, None).expect("latest");
+        assert!(latest.dir == forked.dir || latest.dir == std::fs::canonicalize(&parent_dir).unwrap());
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

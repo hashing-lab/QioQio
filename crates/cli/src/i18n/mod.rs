@@ -428,6 +428,7 @@ pub enum TextKey {
     CmdGoal,
     CmdDiff,
     CmdReview,
+    CmdFork,
     CurateUsage,
     CurateActiveTurnRejected,
     CuratePreviewTitle,

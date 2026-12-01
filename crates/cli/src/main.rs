@@ -210,6 +210,93 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 return Ok(false);
             }
         }
+        Some(Commands::Resume(args)) => {
+            let workdir = std::fs::canonicalize(&args.workdir).unwrap_or(args.workdir);
+            let qioqio_home = Some(qioqio_profiles::QioqioHome::resolve(None));
+            let target_dir = if args.last || args.session.is_none() {
+                qioqio_cli::interactive::session_ops::resolve_latest_session(
+                    &workdir,
+                    qioqio_home.as_deref(),
+                )?
+                .dir
+            } else {
+                let dummy = workdir.join(".qioqio").join("sessions").join("__none__");
+                qioqio_cli::interactive::session_ops::resolve_resume_target_with_home(
+                    &workdir,
+                    &dummy,
+                    qioqio_home.as_deref(),
+                    args.session.as_deref().unwrap_or("last"),
+                    qioqio_cli::i18n::Locale::EnUs,
+                )?
+            };
+            let chat_args = commands::ChatArgs {
+                profile: args.profile.unwrap_or_else(|| "minimal".to_owned()),
+                model_profile: None,
+                profile_overlays: Vec::new(),
+                profiles_dir: None,
+                workdir,
+                session_dir: None,
+                resume: Some(target_dir),
+                ui: args.ui,
+                prompt: args.prompt,
+                mock_script: args.mock_script,
+                disable_scaffolds: false,
+                model: args.model,
+                provider: args.provider,
+                sandbox: None,
+                no_sandbox: false,
+                untrusted_repo: false,
+            };
+            qioqio_cli::interactive::run_chat(chat_args, log_sink).await?;
+        }
+        Some(Commands::Fork(args)) => {
+            let workdir = std::fs::canonicalize(&args.workdir).unwrap_or(args.workdir);
+            let qioqio_home = Some(qioqio_profiles::QioqioHome::resolve(None));
+            let src_dir = if args.last || args.session.is_none() {
+                qioqio_cli::interactive::session_ops::resolve_latest_session(
+                    &workdir,
+                    qioqio_home.as_deref(),
+                )?
+                .dir
+            } else {
+                let dummy = workdir.join(".qioqio").join("sessions").join("__none__");
+                qioqio_cli::interactive::session_ops::resolve_resume_target_with_home(
+                    &workdir,
+                    &dummy,
+                    qioqio_home.as_deref(),
+                    args.session.as_deref().unwrap_or("last"),
+                    qioqio_cli::i18n::Locale::EnUs,
+                )?
+            };
+            let forked = qioqio_cli::interactive::session_ops::fork_session_dir(
+                &src_dir,
+                &workdir,
+                args.name.as_deref(),
+            )?;
+            eprintln!(
+                "Forked session '{}' from '{}'.",
+                forked.id, forked.parent_id
+            );
+            let chat_args = commands::ChatArgs {
+                profile: args.profile.unwrap_or_else(|| "minimal".to_owned()),
+                model_profile: None,
+                profile_overlays: Vec::new(),
+                profiles_dir: None,
+                workdir,
+                session_dir: None,
+                resume: Some(forked.dir),
+                ui: args.ui,
+                prompt: args.prompt,
+                mock_script: args.mock_script,
+                disable_scaffolds: false,
+                model: args.model,
+                provider: args.provider,
+                sandbox: None,
+                no_sandbox: false,
+                untrusted_repo: false,
+            };
+            qioqio_cli::interactive::run_chat(chat_args, log_sink).await?;
+        }
     }
     Ok(true)
 }

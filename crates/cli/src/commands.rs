@@ -47,6 +47,10 @@ pub enum Commands {
     Curate(CurateArgs),
     /// Run a non-interactive prioritized code review against uncommitted changes, a base ref, or a commit
     Review(Box<ReviewArgs>),
+    /// Resume a previous interactive session by id/title or --last
+    Resume(Box<ResumeCliArgs>),
+    /// Fork a previous interactive session into an independent sibling session
+    Fork(Box<ForkCliArgs>),
 }
 
 #[derive(Debug, Args)]
@@ -706,4 +710,82 @@ pub struct ReviewArgs {
     /// Isolate untrusted repository files
     #[arg(long = "untrusted-repo")]
     pub untrusted_repo: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ResumeCliArgs {
+    /// Session id, title, prefix, or path (omit or pass --last for most recent)
+    pub session: Option<String>,
+
+    /// Optional follow-up prompt to execute immediately after resuming
+    pub prompt: Option<String>,
+
+    /// Resume the most recently modified non-archived session
+    #[arg(long)]
+    pub last: bool,
+
+    /// Workspace directory
+    #[arg(long, default_value = ".")]
+    pub workdir: PathBuf,
+
+    /// Interactive UI mode
+    #[arg(long, value_enum, default_value_t = ChatUiMode::Auto)]
+    pub ui: ChatUiMode,
+
+    /// Override scenario profile
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Override default model ID
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Override default model provider
+    #[arg(long)]
+    pub provider: Option<String>,
+
+    /// Optional offline MockLlmProvider script JSON path
+    #[arg(long)]
+    pub mock_script: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct ForkCliArgs {
+    /// Session id, title, prefix, or path to fork (omit or pass --last for most recent)
+    pub session: Option<String>,
+
+    /// Optional initial prompt to execute in the forked session
+    pub prompt: Option<String>,
+
+    /// Fork the most recently modified non-archived session
+    #[arg(long)]
+    pub last: bool,
+
+    /// Optional human-readable label/title for the new forked session
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Workspace directory
+    #[arg(long, default_value = ".")]
+    pub workdir: PathBuf,
+
+    /// Interactive UI mode
+    #[arg(long, value_enum, default_value_t = ChatUiMode::Auto)]
+    pub ui: ChatUiMode,
+
+    /// Override scenario profile
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Override default model ID
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Override default model provider
+    #[arg(long)]
+    pub provider: Option<String>,
+
+    /// Optional offline MockLlmProvider script JSON path
+    #[arg(long)]
+    pub mock_script: Option<PathBuf>,
 }

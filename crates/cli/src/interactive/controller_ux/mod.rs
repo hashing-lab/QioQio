@@ -561,6 +561,22 @@ impl ActorState {
                     metrics,
                 })
             }
+            SlashCommand::Fork(label) => {
+                if has_active_turn {
+                    bail!("{}", tr(self.locale, TextKey::ResumeActiveTurnRejected));
+                }
+                let (notice, entries, metrics) =
+                    crate::interactive::session_ops::switch_to_forked_session(
+                        self,
+                        label.as_deref(),
+                    )
+                    .await?;
+                Ok(SlashOutcome::HistorySynced {
+                    notice,
+                    entries,
+                    metrics,
+                })
+            }
             SlashCommand::Copy => {
                 let head = self.base_ctx.event_log.head().await?;
                 let lineage = match &head {
