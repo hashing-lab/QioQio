@@ -326,6 +326,7 @@ impl MessageCatalog for EnUsCatalog {
             TextKey::CmdTodos => "Manage the session task checklist and sync live progress to the HUD",
             TextKey::CmdSkills => "List discovered SKILL.md workflows or inspect one via /skills show <name>",
             TextKey::CmdHooks => "Inspect active harness lifecycle hooks, sandbox guards, and stop verifiers",
+            TextKey::CmdSecurityReview => "Run automated secret pre-scan and security vulnerability review on pending changes",
             TextKey::CurateUsage => "usage: /curate [--dry-run | --force]",
             TextKey::CurateActiveTurnRejected => "Cannot run /curate while a turn is running; cancel the active turn first.",
             TextKey::CuratePreviewTitle => "Curator Plan (/curate)",

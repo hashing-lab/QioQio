@@ -231,6 +231,7 @@ pub(crate) async fn execute_readonly_slash(
         | SlashCommand::Todos(_)
         | SlashCommand::Skills(_)
         | SlashCommand::Hooks
+        | SlashCommand::SecurityReview(_)
         | SlashCommand::Detach => None,
     }
 }

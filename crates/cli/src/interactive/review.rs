@@ -201,6 +201,108 @@ pub fn build_review_prompt(workdir: &Path, req: &ReviewRequest) -> Result<BuiltR
     })
 }
 
+/// Fast local heuristic scan over added (`+`) diff lines for obvious hardcoded
+/// secrets (API keys, private keys, tokens) surfaced upfront in `/security-review`.
+pub fn scan_diff_for_secrets(raw_diff: &str) -> Vec<String> {
+    let patterns: &[(&str, &str)] = &[
+        ("PRIVATE KEY-----", "PEM private key material"),
+        ("sk-ant-", "Anthropic API key prefix"),
+        ("AKIA", "AWS access key ID prefix"),
+        ("ghp_", "GitHub personal access token"),
+        ("github_pat_", "GitHub fine-grained PAT"),
+        ("xoxb-", "Slack bot token"),
+    ];
+    let mut findings = Vec::new();
+    let mut current_file = String::from("<diff>");
+    for line in raw_diff.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            current_file = rest.trim().to_owned();
+            continue;
+        }
+        if !line.starts_with('+') || line.starts_with("+++") {
+            continue;
+        }
+        for (needle, label) in patterns {
+            if line.contains(needle) {
+                findings.push(format!("{current_file}: possible {label} detected"));
+            }
+        }
+        if line.contains("sk-")
+            && !line.contains("sk-ant-")
+            && line
+                .split("sk-")
+                .skip(1)
+                .any(|tail| tail.chars().take_while(char::is_ascii_alphanumeric).count() >= 20)
+        {
+            findings.push(format!("{current_file}: possible API secret key (`sk-...`) detected"));
+        }
+    }
+    findings.sort();
+    findings.dedup();
+    findings
+}
+
+/// Collects diff material and builds a Claude Code-style `/security-review`
+/// prompt focused on vulnerabilities, secret leaks, and exploitability.
+pub fn build_security_review_prompt(workdir: &Path, req: &ReviewRequest) -> Result<BuiltReviewPrompt> {
+    let base = build_review_prompt(workdir, req)?;
+    let raw_diff = match &req.target {
+        ReviewTarget::Uncommitted => collect_workspace_diff(workdir, None)?.raw_diff,
+        ReviewTarget::BaseRef(b) => collect_workspace_diff(workdir, Some(b))?.raw_diff,
+        ReviewTarget::Commit(sha) => collect_commit_diff(workdir, sha)?.1,
+    };
+    let secret_hits = scan_diff_for_secrets(&raw_diff);
+    let mut prompt = String::new();
+    let _ = writeln!(
+        prompt,
+        "Perform a focused SECURITY REVIEW of pending changes ({}).",
+        base.scope_label
+    );
+    let _ = writeln!(prompt, "\n## Security Checklist");
+    let _ = writeln!(
+        prompt,
+        "- Injection (SQL, command/shell, template, XSS, LDAP), SSRF, path traversal, unsafe deserialization."
+    );
+    let _ = writeln!(
+        prompt,
+        "- Authentication / authorization bypasses, missing permission checks, privilege escalation, IDOR."
+    );
+    let _ = writeln!(
+        prompt,
+        "- Hardcoded secrets, credential/token leaks into logs/events, weak crypto or predictable randomness."
+    );
+    let _ = writeln!(
+        prompt,
+        "- Concurrency/TOCTOU races, resource exhaustion/DoS, unsafe memory/FFI or unchecked panic paths."
+    );
+    let _ = writeln!(
+        prompt,
+        "- Classify findings by `[CRITICAL]`, `[HIGH]`, `[MEDIUM]`, `[LOW]` with `file:line`, attack vector, and concrete remediation. Do NOT edit files."
+    );
+    if !secret_hits.is_empty() {
+        let _ = writeln!(prompt, "\n## Local Secret Pre-Scan Alerts ({})", secret_hits.len());
+        for hit in &secret_hits {
+            let _ = writeln!(prompt, "- ⚠ {hit}");
+        }
+    }
+    let _ = writeln!(prompt, "\n---\n{}", base.prompt);
+
+    let banner = if secret_hits.is_empty() {
+        format!("🛡 Starting security review ({}) — local secret pre-scan clean…", base.scope_label)
+    } else {
+        format!(
+            "🛡 Starting security review ({}) — ⚠ {} local secret pre-scan alert(s)!",
+            base.scope_label,
+            secret_hits.len()
+        )
+    };
+    Ok(BuiltReviewPrompt {
+        banner,
+        prompt,
+        scope_label: base.scope_label,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +374,16 @@ mod tests {
             .expect("uncommitted review");
         assert!(uncomm.prompt.contains("check arithmetic"));
         assert!(uncomm.prompt.contains("a - b"));
+
+        let hits = scan_diff_for_secrets(
+            "+++ b/src/auth.rs\n+const KEY: &str = \"ghp_1234567890abcdef1234567890\";\n+const PEM: &str = \"-----BEGIN RSA PRIVATE KEY-----\";\n",
+        );
+        assert_eq!(hits.len(), 2, "expected 2 secret alerts: {hits:?}");
+
+        let sec = build_security_review_prompt(&dir, &parse_interactive_review_args(None))
+            .expect("security review");
+        assert!(sec.prompt.contains("SECURITY REVIEW"));
+        assert!(sec.banner.contains("security review"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

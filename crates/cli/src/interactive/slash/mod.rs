@@ -90,6 +90,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/todos", usage: "/todos [add|start|done|toggle|remove|clear]", description: "Manage the session task checklist and sync live progress to the HUD", desc_key: TextKey::CmdTodos },
     SlashCommandSpec { name: "/skills", usage: "/skills [show <name>]", description: "List discovered SKILL.md workflows or inspect one via /skills show <name>", desc_key: TextKey::CmdSkills },
     SlashCommandSpec { name: "/hooks", usage: "/hooks", description: "Inspect active harness lifecycle hooks, sandbox guards, and stop verifiers", desc_key: TextKey::CmdHooks },
+    SlashCommandSpec { name: "/security-review", usage: "/security-review [base <ref> | commit <sha> | <focus>]", description: "Run automated secret pre-scan and security vulnerability review on pending changes", desc_key: TextKey::CmdSecurityReview },
 ];
 
 /// Parsed interactive slash command.
@@ -196,6 +197,8 @@ pub enum SlashCommand {
     Skills(Option<String>),
     /// `/hooks`: inspect active harness lifecycle hooks & plugins.
     Hooks,
+    /// `/security-review [base <ref> | commit <sha> | <focus>]`: security & secret audit.
+    SecurityReview(Option<String>),
     /// Apply a previously previewed `/distill` Patch.
     ConfirmSkillPatch(PendingSkillPatch),
 }
@@ -654,6 +657,13 @@ pub fn parse_slash_command_localized(
                 return Err("usage: /hooks".to_owned());
             }
             Ok(Some(SlashCommand::Hooks))
+        }
+        "/security-review" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Ok(Some(SlashCommand::SecurityReview(tail)))
         }
         _ => Err(format!(
             "{} '{cmd}'; {}",
