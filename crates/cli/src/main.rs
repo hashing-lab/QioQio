@@ -27,6 +27,21 @@ fn init_tracing() -> SharedLogSink {
     log_sink
 }
 
+fn read_piped_stdin_if_requested(prompt: &str, positional: Option<&str>) -> Option<String> {
+    let explicit_dash =
+        prompt.trim() == "-" || positional.map(str::trim) == Some("-");
+    let missing_prompt =
+        prompt.trim().is_empty() && positional.map(str::trim).unwrap_or("").is_empty();
+    if explicit_dash || (missing_prompt && !std::io::IsTerminal::is_terminal(&std::io::stdin())) {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        let _ = std::io::stdin().read_to_string(&mut buf);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
 async fn run_chat_or_print(
     args: commands::ChatArgs,
     log_sink: SharedLogSink,
@@ -74,17 +89,8 @@ async fn run_chat_or_print(
         untrusted_repo: args.untrusted_repo,
         add_dirs: args.add_dirs,
     };
-    let piped_stdin = if run_args.prompt.trim() == "-"
-        || run_args.positional_prompt.as_deref().map(str::trim) == Some("-")
-        || !std::io::IsTerminal::is_terminal(&std::io::stdin())
-    {
-        use std::io::Read as _;
-        let mut buf = String::new();
-        let _ = std::io::stdin().read_to_string(&mut buf);
-        Some(buf)
-    } else {
-        None
-    };
+    let piped_stdin =
+        read_piped_stdin_if_requested(&run_args.prompt, run_args.positional_prompt.as_deref());
     let mut resolved = run_args.resolve_effective_prompt(piped_stdin.as_deref())?;
     if let Some(extra) = args
         .append_system_prompt
@@ -113,17 +119,8 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
             qioqio_cli::interactive::onboarding::run_setup_cli(args).await?;
         }
         Some(Commands::Run(mut args)) => {
-            let piped_stdin = if args.prompt.trim() == "-"
-                || args.positional_prompt.as_deref().map(str::trim) == Some("-")
-                || !std::io::IsTerminal::is_terminal(&std::io::stdin())
-            {
-                use std::io::Read as _;
-                let mut buf = String::new();
-                let _ = std::io::stdin().read_to_string(&mut buf);
-                Some(buf)
-            } else {
-                None
-            };
+            let piped_stdin =
+                read_piped_stdin_if_requested(&args.prompt, args.positional_prompt.as_deref());
             args.prompt = args.resolve_effective_prompt(piped_stdin.as_deref())?;
             let as_json = args.json;
             let outcome = wiring::exec_run(*args).await?;
