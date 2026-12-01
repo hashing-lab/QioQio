@@ -602,6 +602,7 @@ fn handle_plain_event(
         ControllerEvent::DiffReportReady(report) => {
             println!("{}", crate::interactive::git_diff::format_diff_report_plain(&report));
         }
+        ControllerEvent::TodoProgressUpdated(_) => {}
         ControllerEvent::SystemNotice(msg) => println!("{msg}"),
         ControllerEvent::ErrorNotice(msg) => println!("[error] {msg}"),
         ControllerEvent::ShutdownComplete => return true,

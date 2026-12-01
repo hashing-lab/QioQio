@@ -52,6 +52,7 @@ pub mod skill_telemetry;
 pub mod slash;
 pub mod slash_pickers;
 pub mod swarm_control;
+pub mod todos;
 pub mod turn_exec;
 pub mod workspace_ops;
 #[cfg(test)]

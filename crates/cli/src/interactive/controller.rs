@@ -166,6 +166,7 @@ pub enum ControllerEvent {
     Osc52Sequence(String),
     ContextInspectorReady(Box<crate::ui_core::ContextInspectorData>),
     DiffReportReady(Box<crate::interactive::git_diff::WorkspaceDiffReport>),
+    TodoProgressUpdated(Option<(usize, usize)>),
     SystemNotice(String),
     ErrorNotice(String),
     ShutdownComplete,

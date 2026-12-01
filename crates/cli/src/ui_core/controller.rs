@@ -617,6 +617,10 @@ impl BridgeState {
                     self.emit(UiEvent::CommitBlock(block));
                 }
             }
+            ControllerEvent::TodoProgressUpdated(progress) => {
+                self.snapshot.todo_progress = progress;
+                self.push_snapshot();
+            }
             ControllerEvent::SystemNotice(msg) => self.emit_notice(NoticeLevel::Info, msg),
             ControllerEvent::ErrorNotice(msg) => {
                 // A rejected hot-switch (e.g. `/effort bogus`, or an effort

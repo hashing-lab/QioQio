@@ -673,6 +673,12 @@ impl ActorState {
                     granted.display()
                 )))
             }
+            SlashCommand::Todos(args) => {
+                let (text, progress) =
+                    crate::interactive::todos::execute_todos_slash(&self.session_dir, args.as_deref())?;
+                self.emit(ControllerEvent::TodoProgressUpdated(progress));
+                Ok(SlashOutcome::Output(text))
+            }
             SlashCommand::Copy => {
                 let head = self.base_ctx.event_log.head().await?;
                 let lineage = match &head {
