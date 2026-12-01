@@ -81,6 +81,9 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/rename", usage: "/rename [title]", description: "Show or set a human-friendly title for the current session", desc_key: TextKey::CmdRename },
     SlashCommandSpec { name: "/init", usage: "/init [--force]", description: "Generate a starter AGENTS.md guide from the workspace layout & build manifests", desc_key: TextKey::CmdInit },
     SlashCommandSpec { name: "/export", usage: "/export [path.md]", description: "Export the active session conversation transcript to a Markdown file", desc_key: TextKey::CmdExport },
+    SlashCommandSpec { name: "/ps", usage: "/ps", description: "List active background subagent lanes, turn status, and intent locks", desc_key: TextKey::CmdPs },
+    SlashCommandSpec { name: "/mcp", usage: "/mcp", description: "Inspect configured MCP servers, connection status, tools, and token footprint", desc_key: TextKey::CmdMcp },
+    SlashCommandSpec { name: "/permissions", usage: "/permissions [read-only|workspace-write|full-auto]", description: "Show or apply a unified permission preset (read-only | workspace-write | full-auto)", desc_key: TextKey::CmdPermissions },
 ];
 
 /// Parsed interactive slash command.
@@ -169,6 +172,12 @@ pub enum SlashCommand {
     Init { force: bool },
     /// `/export [path.md]`: export active session transcript to Markdown.
     Export(Option<String>),
+    /// `/ps`: list active subagents, turn state, and blackboard intent locks.
+    Ps,
+    /// `/mcp`: inspect configured MCP servers and their tools.
+    Mcp,
+    /// `/permissions [read-only|workspace-write|full-auto]`: inspect or apply permission preset.
+    Permissions(Option<String>),
     /// Apply a previously previewed `/distill` Patch.
     ConfirmSkillPatch(PendingSkillPatch),
 }
@@ -568,6 +577,25 @@ pub fn parse_slash_command_localized(
                 .map(|(_, rest)| rest.trim().to_owned())
                 .filter(|s| !s.is_empty());
             Ok(Some(SlashCommand::Export(tail)))
+        }
+        "/ps" => {
+            if parts.len() > 1 {
+                return Err("usage: /ps".to_owned());
+            }
+            Ok(Some(SlashCommand::Ps))
+        }
+        "/mcp" => {
+            if parts.len() > 1 {
+                return Err("usage: /mcp".to_owned());
+            }
+            Ok(Some(SlashCommand::Mcp))
+        }
+        "/permissions" | "/perms" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Ok(Some(SlashCommand::Permissions(tail)))
         }
         _ => Err(format!(
             "{} '{cmd}'; {}",

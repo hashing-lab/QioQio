@@ -399,6 +399,28 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 }
             }
         }
+        Some(Commands::Doctor(args)) => {
+            let qioqio_home = qioqio_profiles::QioqioHome::resolve(None);
+            let _ = &args.workdir;
+            let profiles_dir = wiring::profile::resolve_profiles_dir(None);
+            let profile = wiring::profile::load_effective_profile(
+                &profiles_dir,
+                None,
+                Some(&args.profile),
+                &[],
+                None,
+            )?;
+            let out = qioqio_cli::interactive::doctor::format_doctor_text(
+                qioqio_cli::i18n::Locale::EnUs,
+                &profile,
+                &qioqio_home,
+                &qioqio_cli::auth::scanner::ScannerEnv::from_env(),
+            );
+            println!("{out}");
+        }
+        Some(Commands::Completion(args)) => {
+            print!("{}", wiring::completion::generate_completion_script(args.shell));
+        }
     }
     Ok(true)
 }

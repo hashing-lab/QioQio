@@ -53,6 +53,10 @@ pub enum Commands {
     Fork(Box<ForkCliArgs>),
     /// Manage saved sessions (list, rename, archive, unarchive, delete)
     Sessions(SessionsArgs),
+    /// Diagnose local sandbox, network proxy, provider credentials, and adapters
+    Doctor(DoctorCliArgs),
+    /// Generate shell completion scripts for bash, zsh, or fish
+    Completion(CompletionArgs),
 }
 
 #[derive(Debug, Args)]
@@ -846,4 +850,29 @@ pub enum SessionsSubcommand {
         #[arg(long, default_value = ".")]
         workdir: PathBuf,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorCliArgs {
+    /// Scenario profile to diagnose (defaults to minimal)
+    #[arg(long, default_value = "minimal")]
+    pub profile: String,
+
+    /// Workspace directory
+    #[arg(long, default_value = ".")]
+    pub workdir: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+#[derive(Debug, Args)]
+pub struct CompletionArgs {
+    /// Target shell
+    #[arg(value_enum)]
+    pub shell: CompletionShell,
 }

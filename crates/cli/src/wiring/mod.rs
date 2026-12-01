@@ -7,6 +7,7 @@ pub mod acp_scan;
 pub mod assembly;
 pub mod blackboard;
 pub mod commands;
+pub mod completion;
 pub mod curate_cmd;
 pub mod daemon_attach;
 pub mod daemon_bridge;

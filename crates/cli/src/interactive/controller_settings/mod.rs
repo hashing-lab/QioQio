@@ -164,6 +164,122 @@ impl ActorState {
                 &self.qioqio_home,
                 &ScannerEnv::from_env(),
             ))),
+            SlashCommand::Ps => {
+                use std::fmt::Write as _;
+                let mut out = String::new();
+                let turn_state = if has_active_turn { "running" } else { "idle" };
+                let _ = writeln!(out, "Active turn: {turn_state} (session={})", self.session_id.as_str());
+                let _ = writeln!(out, "Subagent lanes ({}):", self.hud.lanes.len());
+                if self.hud.lanes.is_empty() {
+                    let _ = writeln!(out, "  (none)");
+                } else {
+                    for lane in &self.hud.lanes {
+                        let focused = if self.hud.focused_lane.as_deref() == Some(lane.role_label.as_str()) {
+                            " [focused]"
+                        } else {
+                            ""
+                        };
+                        let _ = writeln!(out, "  - {}{focused}: {}", lane.role_label, lane.status);
+                    }
+                }
+                if let Ok(intents) = self.base_ctx.blackboard.list_intents().await
+                    && !intents.is_empty()
+                {
+                    let _ = writeln!(out, "Intent locks ({}):", intents.len());
+                    for claim in intents {
+                        let _ = writeln!(out, "  - {} (owner={}, lease={}s)", claim.key, claim.owner, claim.lease_secs);
+                    }
+                }
+                Ok(SlashOutcome::Output(out.trim_end().to_owned()))
+            }
+            SlashCommand::Mcp => {
+                use std::fmt::Write as _;
+                let snap = self.telemetry.collect(None).await;
+                let servers = &snap.tools_and_mcp.mcp_servers;
+                if servers.is_empty() {
+                    return Ok(SlashOutcome::Output(
+                        "No MCP servers configured in the active profile or .mcp.json.".to_owned(),
+                    ));
+                }
+                let mut out = format!("MCP servers ({}):\n", servers.len());
+                for srv in servers {
+                    let tools_preview = if srv.tools.is_empty() {
+                        "(no tools)".to_owned()
+                    } else {
+                        let preview: Vec<&str> = srv.tools.iter().take(6).map(String::as_str).collect();
+                        let more = srv.tools.len().saturating_sub(preview.len());
+                        if more > 0 {
+                            format!("{} (+{more} more)", preview.join(", "))
+                        } else {
+                            preview.join(", ")
+                        }
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  - {} [{}] · {} tools · ~{} tok · {}",
+                        srv.name, srv.status, srv.tool_count, srv.estimated_tokens, tools_preview
+                    );
+                }
+                Ok(SlashOutcome::Output(out.trim_end().to_owned()))
+            }
+            SlashCommand::Permissions(arg) => {
+                let status = self.persistent_sandbox.sandbox_status();
+                let sb_name = match status.mode {
+                    qioqio_sandbox::SandboxMode::Guard => "guard",
+                    qioqio_sandbox::SandboxMode::StrictUntrusted => "strict",
+                    qioqio_sandbox::SandboxMode::Off => "off",
+                };
+                let Some(raw) = arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                    let mode_label = if self.plan_plugin.is_active() {
+                        "plan (read-only)"
+                    } else {
+                        match self.interaction_mode {
+                            crate::interactive::mode_switch::InteractionMode::Auto => "auto",
+                            crate::interactive::mode_switch::InteractionMode::PlanMode => "plan (read-only)",
+                            _ => "act",
+                        }
+                    };
+                    return Ok(SlashOutcome::Output(format!(
+                        "Permissions: mode={mode_label}, sandbox={sb_name} ({})\nPresets:\n  /permissions read-only          Plan mode (no edits) + guard sandbox\n  /permissions workspace-write    Act mode (confirm edits) + guard sandbox\n  /permissions full-auto          Auto mode (autonomous edits) + guard sandbox\n  /permissions danger-full-access Auto mode + sandbox off (high risk)",
+                        status.backend
+                    )));
+                };
+                let key = raw.to_ascii_lowercase();
+                let (target_mode, target_sb, label) = match key.as_str() {
+                    "read-only" | "readonly" | "ro" => (
+                        "plan",
+                        qioqio_sandbox::SandboxMode::Guard,
+                        "read-only (plan + guard sandbox)",
+                    ),
+                    "workspace-write" | "write" | "act" => (
+                        "act",
+                        qioqio_sandbox::SandboxMode::Guard,
+                        "workspace-write (act + guard sandbox)",
+                    ),
+                    "full-auto" | "auto" => (
+                        "auto",
+                        qioqio_sandbox::SandboxMode::Guard,
+                        "full-auto (auto + guard sandbox)",
+                    ),
+                    "danger-full-access" | "danger" => (
+                        "auto",
+                        qioqio_sandbox::SandboxMode::Off,
+                        "danger-full-access (auto + sandbox off)",
+                    ),
+                    _ => anyhow::bail!(
+                        "unknown permissions preset '{raw}'; expected read-only | workspace-write | full-auto | danger-full-access"
+                    ),
+                };
+                let sb_status = self.persistent_sandbox.set_sandbox_mode(target_sb);
+                self.telemetry.set_sandbox_mode(match target_sb {
+                    qioqio_sandbox::SandboxMode::Guard => "guard",
+                    qioqio_sandbox::SandboxMode::StrictUntrusted => "strict",
+                    qioqio_sandbox::SandboxMode::Off => "off",
+                });
+                self.emit(ControllerEvent::SandboxStatusChanged(sb_status));
+                let _ = self.execute_mode_slash(Some(target_mode), has_active_turn).await?;
+                Ok(SlashOutcome::Output(format!("Permissions preset applied: {label}.")))
+            }
             SlashCommand::Provider => Ok(SlashOutcome::Output(format_provider_text(
                 self.locale,
                 &self.profile,
