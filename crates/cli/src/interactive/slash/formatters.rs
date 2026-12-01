@@ -175,6 +175,9 @@ pub(crate) async fn execute_readonly_slash(
         SlashCommand::Setup => Some(Ok(SlashOutcome::OpenSetup)),
         SlashCommand::Clear => Some(Ok(SlashOutcome::ClearView)),
         SlashCommand::MouseToggle => Some(Ok(SlashOutcome::ToggleMouse)),
+        SlashCommand::Vim(_) => Some(Ok(SlashOutcome::Output(
+            "Vim composer mode is available in interactive TUI (`--ui tui`).".to_owned(),
+        ))),
         SlashCommand::Quit => Some(Ok(SlashOutcome::Exit)),
         SlashCommand::TreeRollback(_)
         | SlashCommand::Compact(_)

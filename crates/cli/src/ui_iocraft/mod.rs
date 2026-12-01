@@ -25,6 +25,7 @@ pub mod runtime_view;
 pub mod theme;
 pub mod transcript_pane;
 pub mod transcript_view;
+pub mod vim_keys;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -161,6 +162,7 @@ pub(super) struct InlineUiState {
     pub(super) last_assistant_markdown: Option<String>,
     pub(super) local_hint: Option<String>,
     pub(super) last_ctrl_c_idle: Option<Instant>,
+    pub(super) last_esc_idle: Option<Instant>,
     pub(super) hud_elapsed_secs: u64,
     pub(super) should_exit: bool,
 }
@@ -531,17 +533,36 @@ fn InlineChatApp(props: &InlineAppProps, mut hooks: Hooks) -> impl Into<AnyEleme
             // when idle with an empty composer and no popup/selection (Codex / Claude UX).
             if key.code == KeyCode::Esc
                 && key.kind == KeyEventKind::Press
-                && ui_state.read().transcript.is_expanded()
                 && matches!(ui_state.read().live.turn_phase, TurnPhase::Idle)
                 && composer_state.read().text().is_empty()
                 && composer_state.read().popup().is_none()
             {
-                let w = width_for_events.load(Ordering::Relaxed).max(24);
-                let mut st = ui_state.write();
-                st.transcript.set_expanded(false, w);
-                st.live.detailed_transcript = false;
-                st.local_hint = None;
-                return;
+                if ui_state.read().transcript.is_expanded() {
+                    let w = width_for_events.load(Ordering::Relaxed).max(24);
+                    let mut st = ui_state.write();
+                    st.transcript.set_expanded(false, w);
+                    st.live.detailed_transcript = false;
+                    st.last_esc_idle = None;
+                    st.local_hint = None;
+                    return;
+                }
+                if composer_state.read().vim_mode() != crate::ui_core::VimMode::Insert {
+                    let now = Instant::now();
+                    let double_esc = ui_state
+                        .read()
+                        .last_esc_idle
+                        .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(500));
+                    if double_esc {
+                        ui_state.write().last_esc_idle = None;
+                        if let Some(tx) = &action_tx_for_events {
+                            let _ = tx.send(UiAction::SubmitInput {
+                                raw_text: "/rewind".to_owned(),
+                            });
+                        }
+                        return;
+                    }
+                    ui_state.write().last_esc_idle = Some(now);
+                }
             }
 
             // Priority 3.7: keyboard scrolling for upper transcript pane.
@@ -588,9 +609,42 @@ fn InlineChatApp(props: &InlineAppProps, mut hooks: Hooks) -> impl Into<AnyEleme
                 }
             }
             ComposerKeyOutcome::Submit { display_raw } => {
+                let trimmed_cmd = display_raw.trim();
+                if trimmed_cmd.eq_ignore_ascii_case("/vim")
+                    || trimmed_cmd
+                        .to_ascii_lowercase()
+                        .starts_with("/vim ")
+                {
+                    let arg = trimmed_cmd
+                        .split_once(char::is_whitespace)
+                        .map(|(_, r)| r.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let enabled = {
+                        let mut c = composer_state.write();
+                        match arg.as_str() {
+                            "on" | "1" | "true" => {
+                                c.set_vim_enabled(true);
+                                true
+                            }
+                            "off" | "0" | "false" => {
+                                c.set_vim_enabled(false);
+                                false
+                            }
+                            _ => c.toggle_vim_mode(),
+                        }
+                    };
+                    ui_state.write().local_hint = Some(if enabled {
+                        "Vim mode enabled (Esc → NORMAL · i/a/I/A/o → INSERT · h/j/k/l/w/b/0/$/x)."
+                            .to_owned()
+                    } else {
+                        "Vim mode disabled.".to_owned()
+                    });
+                    return;
+                }
                 let mut st = ui_state.write();
                 st.local_hint = None;
                 st.last_ctrl_c_idle = None;
+                st.last_esc_idle = None;
                 st.transcript.scroll_to_bottom();
                 if let Some(tx) = &action_tx_for_events {
                     let _ = tx.send(UiAction::SubmitInput {

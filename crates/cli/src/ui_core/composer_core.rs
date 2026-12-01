@@ -125,6 +125,15 @@ struct ComposerPill {
     raw_text: String,
 }
 
+/// Vim keybinding mode inside [`ComposerCore`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VimMode {
+    #[default]
+    Disabled,
+    Insert,
+    Normal,
+}
+
 /// Pure composer state machine: buffer + cursor + pills + history + popup.
 ///
 /// Cursor is a byte offset guaranteed to sit on a char boundary; row/col is
@@ -140,6 +149,7 @@ pub struct ComposerCore {
     file_completer: Option<Arc<dyn FileCompleter>>,
     reverse_search: Option<ReverseSearchState>,
     queued_followups: VecDeque<String>,
+    vim_mode: VimMode,
 }
 
 impl ComposerCore {
@@ -265,6 +275,40 @@ impl ComposerCore {
         let n = self.queued_followups.len();
         self.queued_followups.clear();
         n
+    }
+
+    pub fn vim_mode(&self) -> VimMode { self.vim_mode }
+    pub fn is_vim_enabled(&self) -> bool { self.vim_mode != VimMode::Disabled }
+
+    pub fn set_vim_enabled(&mut self, enabled: bool) {
+        self.vim_mode = if enabled { VimMode::Insert } else { VimMode::Disabled };
+    }
+
+    pub fn toggle_vim_mode(&mut self) -> bool {
+        let next = !self.is_vim_enabled();
+        self.set_vim_enabled(next);
+        next
+    }
+
+    pub fn set_vim_normal(&mut self) {
+        if self.is_vim_enabled() { self.vim_mode = VimMode::Normal; }
+    }
+
+    pub fn set_vim_insert(&mut self) {
+        if self.is_vim_enabled() { self.vim_mode = VimMode::Insert; }
+    }
+
+    /// Deletes the character at the cursor (Vim `x` / Delete key).
+    pub fn delete_char_forward(&mut self) -> bool {
+        if self.cursor >= self.buffer.len() {
+            return false;
+        }
+        let Some(ch) = self.buffer[self.cursor..].chars().next() else {
+            return false;
+        };
+        self.buffer.drain(self.cursor..self.cursor + ch.len_utf8());
+        self.refresh_completions();
+        true
     }
 
     /// Byte offset of the cursor (always on a char boundary).

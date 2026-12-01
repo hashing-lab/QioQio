@@ -327,6 +327,7 @@ impl MessageCatalog for ZhCnCatalog {
             TextKey::CmdSkills => "列出工作区/全局/内置 SKILL.md 技能目录或查看指定技能详情",
             TextKey::CmdHooks => "查看当前生效的生命周期钩子、沙箱守卫与停止校验配置",
             TextKey::CmdSecurityReview => "对未提交/分支变更执行密钥泄露预扫描与安全漏洞专项审查",
+            TextKey::CmdVim => "开关输入框 Vim 编辑模式（Esc 进入 NORMAL，支持 h/j/k/l/w/b/0/$/x）",
             TextKey::CurateUsage => "用法: /curate [--dry-run | --force]",
             TextKey::CurateActiveTurnRejected => "当前轮次正在运行，无法执行 /curate；请先取消当前轮次。",
             TextKey::CuratePreviewTitle => "馆长巡检计划 (/curate)",

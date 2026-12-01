@@ -442,6 +442,7 @@ pub enum TextKey {
     CmdSkills,
     CmdHooks,
     CmdSecurityReview,
+    CmdVim,
     CurateUsage,
     CurateActiveTurnRejected,
     CuratePreviewTitle,

@@ -4,7 +4,9 @@
 
 use iocraft::prelude::*;
 
-use crate::ui_core::{ComposerCore, PasteExpandError, PopupKind, PopupMenuModel, wrap_visual_lines};
+use crate::ui_core::{
+    ComposerCore, PasteExpandError, PopupKind, PopupMenuModel, VimMode, wrap_visual_lines,
+};
 use crate::ui_iocraft::theme::{
     ACCENT_CODE, ACCENT_PILL, ACCENT_PRIMARY, COLOR_DIM, COLOR_MUTED, COLOR_TEXT, COLOR_WARN,
     POPUP_BG, POPUP_SELECTED_BG, PROMPT_GLYPH, hairline, sanitize_terminal_text,
@@ -169,6 +171,10 @@ fn handle_composer_key(
         };
     }
 
+    if !ctrl && composer.vim_mode() == VimMode::Normal {
+        return crate::ui_iocraft::vim_keys::handle_vim_normal_key(composer, key, is_busy);
+    }
+
     match key.code {
         KeyCode::Esc => {
             if composer.popup().is_some() {
@@ -176,6 +182,9 @@ fn handle_composer_key(
                 ComposerKeyOutcome::Handled
             } else if is_busy {
                 ComposerKeyOutcome::CancelTurn
+            } else if composer.vim_mode() == VimMode::Insert {
+                composer.set_vim_normal();
+                ComposerKeyOutcome::Handled
             } else if !composer.text().is_empty() {
                 clear_composer(composer);
                 ComposerKeyOutcome::Handled
@@ -476,6 +485,11 @@ pub fn render_composer_element(
         .into_any()
     });
 
+    let vim_badge = match composer.vim_mode() {
+        VimMode::Normal => Some("[NORMAL] "),
+        VimMode::Insert => Some("[INSERT] "),
+        VimMode::Disabled => None,
+    };
     let text = composer.text();
     let lines: Vec<&str> = if text.is_empty() {
         vec![""]
@@ -491,14 +505,25 @@ pub fn render_composer_element(
         } else {
             "Ask anything, / for commands, @ for files (Shift+Enter newline · ^R history)"
         };
-        let placeholder = truncate_chars(raw_placeholder, w.saturating_sub(4).max(8));
-        let spans = vec![
+        let placeholder = truncate_chars(raw_placeholder, w.saturating_sub(14).max(8));
+        let mut spans = vec![
             MixedTextContent::new(PROMPT_GLYPH)
                 .color(if is_busy { COLOR_MUTED } else { ACCENT_PRIMARY })
                 .weight(Weight::Bold),
-            MixedTextContent::new(" ").invert(),
-            MixedTextContent::new(placeholder).color(COLOR_DIM),
         ];
+        if let Some(badge) = vim_badge {
+            spans.push(
+                MixedTextContent::new(badge)
+                    .color(if composer.vim_mode() == VimMode::Normal {
+                        ACCENT_CODE
+                    } else {
+                        COLOR_DIM
+                    })
+                    .weight(Weight::Bold),
+            );
+        }
+        spans.push(MixedTextContent::new(" ").invert());
+        spans.push(MixedTextContent::new(placeholder).color(COLOR_DIM));
         input_rows.push(
             element! {
                 View(width: w as u32) {

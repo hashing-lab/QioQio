@@ -32,7 +32,7 @@ mod composer_core_tests;
 
 pub use composer_core::{
     ComposerCore, FileCompleter, HistoryRing, PasteExpandError, PopupItem, PopupKind,
-    PopupMenuModel, WorkspaceFileCompleter, default_slash_popup_items, PILL_FOLD_CHARS,
+    PopupMenuModel, VimMode, WorkspaceFileCompleter, default_slash_popup_items, PILL_FOLD_CHARS,
     PILL_FOLD_LINES,
 };
 pub use context_inspector::{
