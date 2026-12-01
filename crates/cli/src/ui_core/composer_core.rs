@@ -5,6 +5,7 @@
 //! A frontend owns a `ComposerCore`, feeds it key/paste events, and paints the
 //! returned plain data — no rendering logic lives here.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -181,6 +182,30 @@ impl HistoryRing {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// Returns unique history entries matching `query` (case-insensitive substring),
+    /// ordered newest-first for `Ctrl+R` reverse incremental search.
+    pub fn search_matches(&self, query: &str) -> Vec<&str> {
+        let needle = query.to_ascii_lowercase();
+        let mut out = Vec::new();
+        for entry in self.entries.iter().rev() {
+            if (needle.is_empty() || entry.to_ascii_lowercase().contains(&needle))
+                && !out.contains(&entry.as_str())
+            {
+                out.push(entry.as_str());
+            }
+        }
+        out
+    }
+}
+
+/// Active `Ctrl+R` reverse incremental history search state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ReverseSearchState {
+    query: String,
+    match_index: usize,
+    saved_draft: String,
+    saved_cursor: usize,
 }
 
 /// One folded paste capsule stored beside the editing buffer.
@@ -203,6 +228,8 @@ pub struct ComposerCore {
     popup: Option<PopupMenuModel>,
     slash_items: Vec<PopupItem>,
     file_completer: Option<Arc<dyn FileCompleter>>,
+    reverse_search: Option<ReverseSearchState>,
+    queued_followups: VecDeque<String>,
 }
 
 impl ComposerCore {
@@ -244,6 +271,90 @@ impl ComposerCore {
 
     pub fn text(&self) -> &str {
         &self.buffer
+    }
+
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        self.buffer = text.into();
+        self.cursor = self.buffer.len();
+        self.pills.clear();
+        self.popup = None;
+        self.reverse_search = None;
+    }
+
+    pub fn is_reverse_searching(&self) -> bool { self.reverse_search.is_some() }
+
+    pub fn reverse_search_view(&self) -> Option<(&str, Option<&str>, usize, usize)> {
+        let rs = self.reverse_search.as_ref()?;
+        let matches = self.history.search_matches(&rs.query);
+        if matches.is_empty() {
+            Some((&rs.query, None, 0, 0))
+        } else {
+            let idx = rs.match_index % matches.len();
+            Some((&rs.query, Some(matches[idx]), idx + 1, matches.len()))
+        }
+    }
+
+    pub fn start_or_next_reverse_search(&mut self) {
+        self.popup = None;
+        if let Some(rs) = self.reverse_search.as_mut() {
+            let total = self.history.search_matches(&rs.query).len();
+            if total > 0 { rs.match_index = (rs.match_index + 1) % total; }
+        } else {
+            self.reverse_search = Some(ReverseSearchState {
+                query: String::new(),
+                match_index: 0,
+                saved_draft: self.buffer.clone(),
+                saved_cursor: self.cursor,
+            });
+        }
+    }
+
+    pub fn reverse_search_push(&mut self, ch: char) {
+        if let Some(rs) = self.reverse_search.as_mut() { rs.query.push(ch); rs.match_index = 0; }
+    }
+
+    pub fn reverse_search_backspace(&mut self) {
+        if let Some(rs) = self.reverse_search.as_mut() { rs.query.pop(); rs.match_index = 0; }
+    }
+
+    pub fn reverse_search_accept(&mut self) -> bool {
+        let Some(rs) = self.reverse_search.take() else { return false };
+        let matched = self.history.search_matches(&rs.query).get(rs.match_index).map(|s| (*s).to_owned());
+        if let Some(hit) = matched {
+            self.buffer = hit;
+            self.cursor = self.buffer.len();
+            self.pills.clear();
+        } else {
+            self.buffer = rs.saved_draft;
+            self.cursor = rs.saved_cursor.min(self.buffer.len());
+        }
+        true
+    }
+
+    pub fn reverse_search_cancel(&mut self) -> bool {
+        let Some(rs) = self.reverse_search.take() else { return false };
+        self.buffer = rs.saved_draft;
+        self.cursor = rs.saved_cursor.min(self.buffer.len());
+        true
+    }
+
+    pub fn enqueue_followup(&mut self, prompt: String) {
+        if !prompt.trim().is_empty() { self.queued_followups.push_back(prompt); }
+    }
+
+    pub fn queued_followups(&self) -> &VecDeque<String> { &self.queued_followups }
+    pub fn pop_next_followup(&mut self) -> Option<String> { self.queued_followups.pop_front() }
+
+    pub fn recall_last_followup_to_draft(&mut self) -> bool {
+        let Some(last) = self.queued_followups.pop_back() else { return false };
+        self.set_text(last);
+        true
+    }
+
+    pub fn clear_followups(&mut self) -> usize {
+        let n = self.queued_followups.len();
+        self.queued_followups.clear();
+        n
     }
 
     /// Byte offset of the cursor (always on a char boundary).

@@ -72,8 +72,49 @@ fn handle_composer_key(
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
+    // Active Ctrl+R reverse incremental history search owns keystrokes until Enter/Esc.
+    if composer.is_reverse_searching() {
+        if ctrl && matches!(key.code, KeyCode::Char('r' | 'R')) {
+            if key.kind == KeyEventKind::Press {
+                composer.start_or_next_reverse_search();
+            }
+            return ComposerKeyOutcome::Handled;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            composer.reverse_search_cancel();
+            return ComposerKeyOutcome::Handled;
+        }
+        return match key.code {
+            KeyCode::Enter => {
+                composer.reverse_search_accept();
+                ComposerKeyOutcome::Handled
+            }
+            KeyCode::Esc => {
+                composer.reverse_search_cancel();
+                ComposerKeyOutcome::Handled
+            }
+            KeyCode::Backspace => {
+                composer.reverse_search_backspace();
+                ComposerKeyOutcome::Handled
+            }
+            KeyCode::Char(ch) if !ctrl && !alt => {
+                composer.reverse_search_push(ch);
+                ComposerKeyOutcome::Handled
+            }
+            _ => ComposerKeyOutcome::Handled,
+        };
+    }
+
     if ctrl {
         return match key.code {
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                if key.kind == KeyEventKind::Press {
+                    composer.start_or_next_reverse_search();
+                    ComposerKeyOutcome::Handled
+                } else {
+                    ComposerKeyOutcome::None
+                }
+            }
             KeyCode::Char('c') | KeyCode::Char('C') => {
                 if is_busy {
                     ComposerKeyOutcome::CancelTurn
@@ -149,6 +190,23 @@ fn handle_composer_key(
                 }
             } else if composer.popup_commit() {
                 ComposerKeyOutcome::Handled
+            } else if is_busy && !composer.text().trim().is_empty() {
+                let display_raw = composer.text().to_owned();
+                match composer.expand_for_submit() {
+                    Ok(_) => {
+                        composer.enqueue_followup(display_raw);
+                        ComposerKeyOutcome::Handled
+                    }
+                    Err(PasteExpandError::Blank) => ComposerKeyOutcome::None,
+                    Err(PasteExpandError::OrphanedLabel) => ComposerKeyOutcome::LocalHint(
+                        "Paste capsule label was edited; backspace the capsule and re-paste."
+                            .to_owned(),
+                    ),
+                    Err(PasteExpandError::AmbiguousLabel) => ComposerKeyOutcome::LocalHint(
+                        "Duplicate paste capsule label in prompt; keep each capsule unique."
+                            .to_owned(),
+                    ),
+                }
             } else {
                 ComposerKeyOutcome::None
             }
@@ -188,6 +246,9 @@ fn handle_composer_key(
             }
         }
         KeyCode::Up => {
+            if alt && composer.text().is_empty() && composer.recall_last_followup_to_draft() {
+                return ComposerKeyOutcome::Handled;
+            }
             if composer.popup().is_some() {
                 composer.popup_prev();
             } else if composer.cursor_row_col().0 == 0 {
@@ -354,6 +415,57 @@ pub fn render_composer_element(
     let popup_el = composer
         .popup()
         .map(|popup| render_popup_menu(popup, w));
+    let search_el = composer.reverse_search_view().map(|(q, hit, pos, total)| {
+        let status = if total == 0 {
+            "no match".to_owned()
+        } else {
+            format!("{pos}/{total}")
+        };
+        let preview = hit
+            .map(|s| s.replace('\n', " ↵ "))
+            .unwrap_or_else(|| "(no history match)".to_owned());
+        let prefix = format!(" (reverse-i-search {status}) '{q}': ");
+        let rem = w.saturating_sub(prefix.chars().count() + 18).max(8);
+        let clipped = truncate_chars(&sanitize_terminal_text(&preview), rem);
+        element! {
+            View(width: w as u32) {
+                MixedText(
+                    wrap: TextWrap::NoWrap,
+                    contents: vec![
+                        MixedTextContent::new(prefix).color(ACCENT_PRIMARY).weight(Weight::Bold),
+                        MixedTextContent::new(clipped).color(COLOR_TEXT),
+                        MixedTextContent::new("  [Enter/^R/Esc]").color(COLOR_DIM),
+                    ],
+                )
+            }
+        }
+        .into_any()
+    });
+    let queue_el = (!composer.queued_followups().is_empty()).then(|| {
+        let count = composer.queued_followups().len();
+        let first = composer
+            .queued_followups()
+            .front()
+            .map(|s| s.replace('\n', " ↵ "))
+            .unwrap_or_default();
+        let prefix = format!(" ⏳ Queued ({count}): ");
+        let suffix = " · Alt+↑ edit";
+        let budget = w.saturating_sub(prefix.chars().count() + suffix.chars().count()).max(8);
+        let clipped = truncate_chars(&sanitize_terminal_text(&first), budget);
+        element! {
+            View(width: w as u32) {
+                MixedText(
+                    wrap: TextWrap::NoWrap,
+                    contents: vec![
+                        MixedTextContent::new(prefix).color(ACCENT_CODE).weight(Weight::Bold),
+                        MixedTextContent::new(clipped).color(COLOR_TEXT),
+                        MixedTextContent::new(suffix).color(COLOR_DIM),
+                    ],
+                )
+            }
+        }
+        .into_any()
+    });
 
     let text = composer.text();
     let lines: Vec<&str> = if text.is_empty() {
@@ -366,9 +478,9 @@ pub fn render_composer_element(
     let mut input_rows: Vec<AnyElement<'static>> = Vec::with_capacity(lines.len());
     if text.is_empty() {
         let raw_placeholder = if is_busy {
-            "Working… (Esc / Ctrl+C to cancel)"
+            "Working… (Tab queue follow-up · Esc / Ctrl+C cancel)"
         } else {
-            "Ask anything, / for commands, @ for files (Shift+Enter newline)"
+            "Ask anything, / for commands, @ for files (Shift+Enter newline · ^R history)"
         };
         let placeholder = truncate_chars(raw_placeholder, w.saturating_sub(4).max(8));
         let spans = vec![
@@ -454,6 +566,8 @@ pub fn render_composer_element(
     element! {
         View(flex_direction: FlexDirection::Column, width: w as u32) {
             #(popup_el)
+            #(search_el)
+            #(queue_el)
             Text(content: rule.clone(), color: COLOR_DIM, wrap: TextWrap::NoWrap)
             #(input_rows)
             #(hint_rows)

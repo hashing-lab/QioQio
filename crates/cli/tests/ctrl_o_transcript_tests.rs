@@ -272,3 +272,78 @@ fn ctrl_o_live_thinking_expands_tail_and_alt_brackets_jump_expandable_blocks() {
     assert!(moved_down);
     assert!(buf.scroll_from_bottom() < after_up);
 }
+
+#[test]
+fn ctrl_r_reverse_history_search_and_tab_busy_followup_queue_work() {
+    use qioqio_cli::ui_iocraft::composer_view::{
+        ComposerKeyOutcome, handle_composer_terminal_event, render_composer_element,
+    };
+
+    let mut composer = ComposerCore::new();
+    composer.insert_str("cargo check --workspace");
+    let _ = composer.expand_for_submit().unwrap();
+    composer.insert_str("git diff main");
+    let _ = composer.expand_for_submit().unwrap();
+    composer.insert_str("cargo test -p qioqio-cli");
+    let _ = composer.expand_for_submit().unwrap();
+    composer.insert_str("draft in progress");
+
+    // Ctrl+R opens reverse search, typing "cargo" matches newest first, Ctrl+R cycles, Enter accepts.
+    assert_eq!(
+        handle_composer_terminal_event(
+            &mut composer,
+            &TerminalEvent::Key(key_press_mod(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            false,
+        ),
+        ComposerKeyOutcome::Handled
+    );
+    assert!(composer.is_reverse_searching());
+    for ch in "cargo".chars() {
+        handle_composer_terminal_event(
+            &mut composer,
+            &TerminalEvent::Key(key_press_mod(KeyCode::Char(ch), KeyModifiers::NONE)),
+            false,
+        );
+    }
+    let mut search_el = render_composer_element(&composer, 100, None, false);
+    let search_plain = render_element_to_plain(&mut search_el, 100);
+    assert!(search_plain.contains("reverse-i-search 1/2"), "{search_plain}");
+    assert!(search_plain.contains("cargo test -p qioqio-cli"), "{search_plain}");
+
+    // Second Ctrl+R cycles to older match ("cargo check --workspace"), Enter accepts it.
+    handle_composer_terminal_event(
+        &mut composer,
+        &TerminalEvent::Key(key_press_mod(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+        false,
+    );
+    handle_composer_terminal_event(
+        &mut composer,
+        &TerminalEvent::Key(key_press_mod(KeyCode::Enter, KeyModifiers::NONE)),
+        false,
+    );
+    assert!(!composer.is_reverse_searching());
+    assert_eq!(composer.text(), "cargo check --workspace");
+
+    // While busy, Tab queues the typed message cleanly instead of dropping it, and Alt+Up recalls it.
+    assert_eq!(
+        handle_composer_terminal_event(
+            &mut composer,
+            &TerminalEvent::Key(key_press_mod(KeyCode::Tab, KeyModifiers::NONE)),
+            true,
+        ),
+        ComposerKeyOutcome::Handled
+    );
+    assert!(composer.text().is_empty());
+    assert_eq!(composer.queued_followups().len(), 1);
+    let mut q_el = render_composer_element(&composer, 100, None, true);
+    let q_plain = render_element_to_plain(&mut q_el, 100);
+    assert!(q_plain.contains("Queued (1): cargo check --workspace"), "{q_plain}");
+
+    handle_composer_terminal_event(
+        &mut composer,
+        &TerminalEvent::Key(key_press_mod(KeyCode::Up, KeyModifiers::ALT)),
+        true,
+    );
+    assert_eq!(composer.text(), "cargo check --workspace");
+    assert!(composer.queued_followups().is_empty());
+}

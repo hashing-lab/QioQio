@@ -230,6 +230,7 @@ fn InlineChatApp(props: &InlineAppProps, mut hooks: Hooks) -> impl Into<AnyEleme
     let action_tx_for_future = action_tx.clone();
     let stdout_for_future = stdout.clone();
     let mut ui_state_for_future = ui_state;
+    let mut composer_for_future = composer_state;
     hooks.use_future(async move {
         let taken = channels_arc
             .as_ref()
@@ -282,6 +283,7 @@ fn InlineChatApp(props: &InlineAppProps, mut hooks: Hooks) -> impl Into<AnyEleme
                         break;
                     };
                     let is_reset = matches!(ev, UiEvent::HistoryReset);
+                    let became_idle = matches!(ev, UiEvent::TurnPhase(TurnPhase::Idle));
                     let should_stop = apply_ui_event(
                         ev,
                         &mut ui_state_for_future,
@@ -293,6 +295,12 @@ fn InlineChatApp(props: &InlineAppProps, mut hooks: Hooks) -> impl Into<AnyEleme
                     if is_reset {
                         session_started = Instant::now();
                         ui_state_for_future.write().hud_elapsed_secs = 0;
+                    }
+                    if became_idle
+                        && let Some(next_prompt) = composer_for_future.write().pop_next_followup()
+                        && let Some(tx) = &action_tx_for_future
+                    {
+                        let _ = tx.send(UiAction::SubmitInput { raw_text: next_prompt });
                     }
                     if should_stop {
                         break;
@@ -562,13 +570,22 @@ fn InlineChatApp(props: &InlineAppProps, mut hooks: Hooks) -> impl Into<AnyEleme
 
             // Priority 3.7: keyboard scrolling for upper transcript pane.
             let vh = transcript_rows_for_events.load(Ordering::Relaxed).max(1);
-            let comp_empty = composer_state.read().text().is_empty();
-            let scrolled = {
-                let mut st = ui_state.write();
-                handle_transcript_scroll_key(&mut st.transcript, key, vh, comp_empty)
+            let (comp_empty, searching, has_queued) = {
+                let c = composer_state.read();
+                (c.text().is_empty(), c.is_reverse_searching(), !c.queued_followups().is_empty())
             };
-            if scrolled {
-                return;
+            let is_queue_recall = comp_empty
+                && has_queued
+                && key.code == KeyCode::Up
+                && key.modifiers.contains(KeyModifiers::ALT);
+            if !searching && !is_queue_recall {
+                let scrolled = {
+                    let mut st = ui_state.write();
+                    handle_transcript_scroll_key(&mut st.transcript, key, vh, comp_empty)
+                };
+                if scrolled {
+                    return;
+                }
             }
         }
 
