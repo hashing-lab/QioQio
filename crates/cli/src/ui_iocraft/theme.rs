@@ -1,9 +1,118 @@
 //! Shared visual palette, zero-box glyphs, terminal sanitization, and offscreen
 //! rendering helpers for the `iocraft` inline streaming frontend.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use iocraft::prelude::*;
 
 use crate::interactive::log_sink::strip_ansi_csi;
+
+/// Selectable runtime TUI color themes (Claude Code `/theme` parity).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiThemeKind {
+    #[default]
+    Dark,
+    Light,
+    HighContrast,
+}
+
+impl UiThemeKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dark" | "default" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            "high-contrast" | "high_contrast" | "hc" | "contrast" => Some(Self::HighContrast),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::HighContrast => "high-contrast",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::HighContrast,
+            Self::HighContrast => Self::Dark,
+        }
+    }
+}
+
+/// Active theme color palette resolved at render time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub user_prompt_bg: Color,
+    pub code_block_bg: Color,
+    pub popup_bg: Color,
+    pub popup_selected_bg: Color,
+    pub accent_primary: Color,
+    pub accent_code: Color,
+    pub text: Color,
+    pub muted: Color,
+    pub dim: Color,
+}
+
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+
+pub fn active_theme() -> UiThemeKind {
+    match ACTIVE_THEME.load(Ordering::Relaxed) {
+        1 => UiThemeKind::Light,
+        2 => UiThemeKind::HighContrast,
+        _ => UiThemeKind::Dark,
+    }
+}
+
+pub fn set_active_theme(kind: UiThemeKind) {
+    let code = match kind {
+        UiThemeKind::Dark => 0,
+        UiThemeKind::Light => 1,
+        UiThemeKind::HighContrast => 2,
+    };
+    ACTIVE_THEME.store(code, Ordering::Relaxed);
+}
+
+pub fn active_palette() -> ThemePalette {
+    match active_theme() {
+        UiThemeKind::Dark => ThemePalette {
+            user_prompt_bg: USER_PROMPT_BG,
+            code_block_bg: CODE_BLOCK_BG,
+            popup_bg: POPUP_BG,
+            popup_selected_bg: POPUP_SELECTED_BG,
+            accent_primary: ACCENT_PRIMARY,
+            accent_code: ACCENT_CODE,
+            text: COLOR_TEXT,
+            muted: COLOR_MUTED,
+            dim: COLOR_DIM,
+        },
+        UiThemeKind::Light => ThemePalette {
+            user_prompt_bg: Color::Rgb { r: 236, g: 239, b: 244 },
+            code_block_bg: Color::Rgb { r: 242, g: 244, b: 248 },
+            popup_bg: Color::Rgb { r: 238, g: 241, b: 246 },
+            popup_selected_bg: Color::Rgb { r: 208, g: 222, b: 244 },
+            accent_primary: Color::Rgb { r: 176, g: 94, b: 18 },
+            accent_code: Color::Rgb { r: 24, g: 98, b: 168 },
+            text: Color::Rgb { r: 24, g: 28, b: 36 },
+            muted: Color::Rgb { r: 86, g: 94, b: 110 },
+            dim: Color::Rgb { r: 138, g: 146, b: 162 },
+        },
+        UiThemeKind::HighContrast => ThemePalette {
+            user_prompt_bg: Color::Rgb { r: 24, g: 24, b: 28 },
+            code_block_bg: Color::Rgb { r: 14, g: 14, b: 18 },
+            popup_bg: Color::Rgb { r: 16, g: 16, b: 20 },
+            popup_selected_bg: Color::Rgb { r: 0, g: 92, b: 168 },
+            accent_primary: Color::Rgb { r: 255, g: 196, b: 64 },
+            accent_code: Color::Rgb { r: 112, g: 224, b: 255 },
+            text: Color::Rgb { r: 255, g: 255, b: 255 },
+            muted: Color::Rgb { r: 196, g: 204, b: 218 },
+            dim: Color::Rgb { r: 128, g: 138, b: 156 },
+        },
+    }
+}
 
 /// Left vertical accent bar used instead of closed four-sided boxes.
 pub const LEFT_ACCENT_BAR: &str = "▎";
@@ -108,4 +217,27 @@ pub fn render_element_to_ansi(el: &mut AnyElement<'_>, width: usize) -> String {
 pub fn render_element_to_plain(el: &mut AnyElement<'_>, width: usize) -> String {
     let canvas = el.render(Some(width.max(1)));
     canvas.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_kind_parses_cycles_and_switches_palette() {
+        assert_eq!(UiThemeKind::parse("dark"), Some(UiThemeKind::Dark));
+        assert_eq!(UiThemeKind::parse("light"), Some(UiThemeKind::Light));
+        assert_eq!(UiThemeKind::parse("hc"), Some(UiThemeKind::HighContrast));
+        assert_eq!(UiThemeKind::parse("bogus"), None);
+
+        let saved = active_theme();
+        set_active_theme(UiThemeKind::Light);
+        assert_eq!(active_theme(), UiThemeKind::Light);
+        assert_ne!(active_palette().text, COLOR_TEXT);
+
+        set_active_theme(UiThemeKind::HighContrast);
+        assert_eq!(active_palette().text, Color::Rgb { r: 255, g: 255, b: 255 });
+
+        set_active_theme(saved);
+    }
 }

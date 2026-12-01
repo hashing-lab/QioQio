@@ -8,9 +8,7 @@ use std::path::Path;
 
 use iocraft::prelude::*;
 
-use crate::ui_iocraft::theme::{
-    ACCENT_CODE, ACCENT_PRIMARY, COLOR_DIM, COLOR_MUTED, COLOR_TEXT, sanitize_terminal_text,
-};
+use crate::ui_iocraft::theme::{active_palette, sanitize_terminal_text};
 
 /// User-facing CLI binary / application name.
 pub const APP_NAME: &str = "qioqio-harness";
@@ -166,6 +164,7 @@ pub fn render_startup_banner_element(
     let clean_dir = sanitize_terminal_text(workdir);
     let (model_label, scenario_label) = format_model_scenario_parts(model_id, scenario_id);
     let width = max_width.max(20);
+    let pal = active_palette();
 
     let mut rows: Vec<AnyElement<'static>> = Vec::new();
 
@@ -189,31 +188,31 @@ pub fn render_startup_banner_element(
 
         for (idx, logo_row) in LOGO_LINES.iter().enumerate() {
             let mut spans = vec![
-                MixedTextContent::new(format!("  {logo_row}")).color(ACCENT_PRIMARY),
+                MixedTextContent::new(format!("  {logo_row}")).color(pal.accent_primary),
             ];
             match idx {
                 2 => {
-                    spans.push(MixedTextContent::new("   ").color(COLOR_DIM));
+                    spans.push(MixedTextContent::new("   ").color(pal.dim));
                     spans.push(
                         MixedTextContent::new(name_text.clone())
-                            .color(COLOR_TEXT)
+                            .color(pal.text)
                             .weight(Weight::Bold),
                     );
-                    spans.push(MixedTextContent::new(title_ver.clone()).color(COLOR_MUTED));
+                    spans.push(MixedTextContent::new(title_ver.clone()).color(pal.muted));
                 }
                 3 => {
-                    spans.push(MixedTextContent::new("   ").color(COLOR_DIM));
-                    spans.push(MixedTextContent::new(model_text.clone()).color(ACCENT_PRIMARY));
-                    spans.push(MixedTextContent::new(sep).color(COLOR_DIM));
-                    spans.push(MixedTextContent::new(scen_text.clone()).color(ACCENT_CODE));
+                    spans.push(MixedTextContent::new("   ").color(pal.dim));
+                    spans.push(MixedTextContent::new(model_text.clone()).color(pal.accent_primary));
+                    spans.push(MixedTextContent::new(sep).color(pal.dim));
+                    spans.push(MixedTextContent::new(scen_text.clone()).color(pal.accent_code));
                 }
                 4 => {
-                    spans.push(MixedTextContent::new("   ").color(COLOR_DIM));
-                    spans.push(MixedTextContent::new(meta_line_dir.clone()).color(COLOR_MUTED));
+                    spans.push(MixedTextContent::new("   ").color(pal.dim));
+                    spans.push(MixedTextContent::new(meta_line_dir.clone()).color(pal.muted));
                 }
                 6 => {
-                    spans.push(MixedTextContent::new("   ").color(COLOR_DIM));
-                    spans.push(MixedTextContent::new(hint_line.clone()).color(COLOR_DIM));
+                    spans.push(MixedTextContent::new("   ").color(pal.dim));
+                    spans.push(MixedTextContent::new(hint_line.clone()).color(pal.dim));
                 }
                 _ => {}
             }
@@ -232,7 +231,7 @@ pub fn render_startup_banner_element(
                 element! {
                     Text(
                         content: format!("  {clipped}"),
-                        color: ACCENT_PRIMARY,
+                        color: pal.accent_primary,
                         wrap: TextWrap::NoWrap,
                     )
                 }
@@ -249,11 +248,11 @@ pub fn render_startup_banner_element(
             element! {
                 MixedText(
                     contents: vec![
-                        MixedTextContent::new("  ").color(COLOR_DIM),
+                        MixedTextContent::new("  ").color(pal.dim),
                         MixedTextContent::new(name_text)
-                            .color(COLOR_TEXT)
+                            .color(pal.text)
                             .weight(Weight::Bold),
-                        MixedTextContent::new(title_ver).color(COLOR_MUTED),
+                        MixedTextContent::new(title_ver).color(pal.muted),
                     ],
                     wrap: TextWrap::NoWrap,
                 )
@@ -265,7 +264,7 @@ pub fn render_startup_banner_element(
             element! {
                 Text(
                     content: format!("  {meta}"),
-                    color: ACCENT_CODE,
+                    color: pal.accent_code,
                     wrap: TextWrap::NoWrap,
                 )
             }
@@ -276,7 +275,7 @@ pub fn render_startup_banner_element(
             element! {
                 Text(
                     content: format!("  {dir_line}"),
-                    color: COLOR_MUTED,
+                    color: pal.muted,
                     wrap: TextWrap::NoWrap,
                 )
             }

@@ -178,6 +178,22 @@ pub(crate) async fn execute_readonly_slash(
         SlashCommand::Vim(_) => Some(Ok(SlashOutcome::Output(
             "Vim composer mode is available in interactive TUI (`--ui tui`).".to_owned(),
         ))),
+        SlashCommand::Theme(arg) => {
+            let msg = match arg.as_deref() {
+                None => format!(
+                    "Active theme: {} (options: dark | light | high-contrast).",
+                    crate::ui_iocraft::theme::active_theme().as_str()
+                ),
+                Some(raw) => match crate::ui_iocraft::theme::UiThemeKind::parse(raw) {
+                    Some(kind) => {
+                        crate::ui_iocraft::theme::set_active_theme(kind);
+                        format!("Theme switched to '{}'.", kind.as_str())
+                    }
+                    None => format!("Unknown theme '{raw}'; expected dark | light | high-contrast."),
+                },
+            };
+            Some(Ok(SlashOutcome::Output(msg)))
+        }
         SlashCommand::Quit => Some(Ok(SlashOutcome::Exit)),
         SlashCommand::TreeRollback(_)
         | SlashCommand::Compact(_)

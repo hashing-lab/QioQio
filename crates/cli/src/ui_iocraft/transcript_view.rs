@@ -299,6 +299,13 @@ impl TranscriptBuffer {
         }
     }
 
+    /// Forces a full re-render of all committed blocks at `total_width` (e.g. after `/theme`).
+    pub fn rerender_all(&mut self, total_width: usize) {
+        let cw = Self::content_width(total_width);
+        self.selection = None;
+        self.rewrap_for_width(cw);
+    }
+
     fn rewrap_for_width(&mut self, content_w: usize) {
         self.cached_width = content_w;
         self.canvases = self

@@ -443,6 +443,7 @@ pub enum TextKey {
     CmdHooks,
     CmdSecurityReview,
     CmdVim,
+    CmdTheme,
     CurateUsage,
     CurateActiveTurnRejected,
     CuratePreviewTitle,

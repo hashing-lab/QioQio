@@ -641,6 +641,30 @@ fn InlineChatApp(props: &InlineAppProps, mut hooks: Hooks) -> impl Into<AnyEleme
                     });
                     return;
                 }
+                if trimmed_cmd.eq_ignore_ascii_case("/theme")
+                    || trimmed_cmd.to_ascii_lowercase().starts_with("/theme ")
+                {
+                    let arg = trimmed_cmd
+                        .split_once(char::is_whitespace)
+                        .map(|(_, r)| r.trim())
+                        .unwrap_or("");
+                    let next = if arg.is_empty() || arg.eq_ignore_ascii_case("next") {
+                        theme::active_theme().next()
+                    } else if let Some(parsed) = theme::UiThemeKind::parse(arg) {
+                        parsed
+                    } else {
+                        ui_state.write().local_hint = Some(format!(
+                            "Unknown theme '{arg}'; expected dark | light | high-contrast."
+                        ));
+                        return;
+                    };
+                    theme::set_active_theme(next);
+                    let w = width_for_events.load(Ordering::Relaxed).max(24);
+                    let mut st = ui_state.write();
+                    st.transcript.rerender_all(w);
+                    st.local_hint = Some(format!("Theme switched to '{}'.", next.as_str()));
+                    return;
+                }
                 let mut st = ui_state.write();
                 st.local_hint = None;
                 st.last_ctrl_c_idle = None;

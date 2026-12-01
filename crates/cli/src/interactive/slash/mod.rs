@@ -92,6 +92,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/hooks", usage: "/hooks", description: "Inspect active harness lifecycle hooks, sandbox guards, and stop verifiers", desc_key: TextKey::CmdHooks },
     SlashCommandSpec { name: "/security-review", usage: "/security-review [base <ref> | commit <sha> | <focus>]", description: "Run automated secret pre-scan and security vulnerability review on pending changes", desc_key: TextKey::CmdSecurityReview },
     SlashCommandSpec { name: "/vim", usage: "/vim [on|off]", description: "Toggle Vim normal/insert keybindings in the interactive composer", desc_key: TextKey::CmdVim },
+    SlashCommandSpec { name: "/theme", usage: "/theme [dark|light|high-contrast]", description: "Switch TUI color theme (dark | light | high-contrast | next)", desc_key: TextKey::CmdTheme },
 ];
 
 /// Parsed interactive slash command.
@@ -202,6 +203,8 @@ pub enum SlashCommand {
     SecurityReview(Option<String>),
     /// `/vim [on|off]`: toggle Vim keybindings in TUI composer.
     Vim(Option<String>),
+    /// `/theme [dark|light|high-contrast]`: switch runtime TUI palette.
+    Theme(Option<String>),
     /// Apply a previously previewed `/distill` Patch.
     ConfirmSkillPatch(PendingSkillPatch),
 }
@@ -674,6 +677,13 @@ pub fn parse_slash_command_localized(
                 .map(|(_, rest)| rest.trim().to_owned())
                 .filter(|s| !s.is_empty());
             Ok(Some(SlashCommand::Vim(tail)))
+        }
+        "/theme" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Ok(Some(SlashCommand::Theme(tail)))
         }
         _ => Err(format!(
             "{} '{cmd}'; {}",
