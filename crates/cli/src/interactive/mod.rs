@@ -20,6 +20,7 @@ pub mod git_diff;
 pub mod history;
 pub mod hitl;
 pub mod hud;
+pub mod inspect_catalog;
 pub mod interception;
 pub mod live_backend_hook;
 pub mod log_sink;

@@ -324,6 +324,8 @@ impl MessageCatalog for ZhCnCatalog {
             TextKey::CmdMemory => "查看、追加或清空项目与全局记忆/规范文件（MEMORY.md / AGENTS.md）",
             TextKey::CmdAddDir => "查看或向当前会话添加额外可读写工作目录（跨仓库/monorepo）",
             TextKey::CmdTodos => "管理当前会话待办清单并实时同步进度到 HUD 状态栏",
+            TextKey::CmdSkills => "列出工作区/全局/内置 SKILL.md 技能目录或查看指定技能详情",
+            TextKey::CmdHooks => "查看当前生效的生命周期钩子、沙箱守卫与停止校验配置",
             TextKey::CurateUsage => "用法: /curate [--dry-run | --force]",
             TextKey::CurateActiveTurnRejected => "当前轮次正在运行，无法执行 /curate；请先取消当前轮次。",
             TextKey::CuratePreviewTitle => "馆长巡检计划 (/curate)",

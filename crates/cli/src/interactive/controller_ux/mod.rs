@@ -679,6 +679,30 @@ impl ActorState {
                 self.emit(ControllerEvent::TodoProgressUpdated(progress));
                 Ok(SlashOutcome::Output(text))
             }
+            SlashCommand::Skills(args) => {
+                let snap = self.telemetry.collect(None).await;
+                let loaded: Vec<String> = snap
+                    .skills
+                    .loaded
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect();
+                let out = crate::interactive::inspect_catalog::execute_skills_slash(
+                    &self.workdir,
+                    &self.qioqio_home,
+                    &loaded,
+                    args.as_deref(),
+                )?;
+                Ok(SlashOutcome::Output(out))
+            }
+            SlashCommand::Hooks => {
+                self.telemetry.sync_profile(self.profile.clone());
+                self.telemetry.set_plan_mode(self.plan_plugin.is_active());
+                let snap = self.telemetry.collect(None).await;
+                Ok(SlashOutcome::Output(
+                    crate::interactive::inspect_catalog::format_hooks_report(&self.profile, &snap),
+                ))
+            }
             SlashCommand::Copy => {
                 let head = self.base_ctx.event_log.head().await?;
                 let lineage = match &head {

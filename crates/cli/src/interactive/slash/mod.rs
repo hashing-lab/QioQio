@@ -88,6 +88,8 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/memory", usage: "/memory [show|add <note>|clear]", description: "Inspect, view, add, or clear project and global memory/instruction files", desc_key: TextKey::CmdMemory },
     SlashCommandSpec { name: "/add-dir", usage: "/add-dir [path]", description: "List or grant read/write access to an additional directory for this session", desc_key: TextKey::CmdAddDir },
     SlashCommandSpec { name: "/todos", usage: "/todos [add|start|done|toggle|remove|clear]", description: "Manage the session task checklist and sync live progress to the HUD", desc_key: TextKey::CmdTodos },
+    SlashCommandSpec { name: "/skills", usage: "/skills [show <name>]", description: "List discovered SKILL.md workflows or inspect one via /skills show <name>", desc_key: TextKey::CmdSkills },
+    SlashCommandSpec { name: "/hooks", usage: "/hooks", description: "Inspect active harness lifecycle hooks, sandbox guards, and stop verifiers", desc_key: TextKey::CmdHooks },
 ];
 
 /// Parsed interactive slash command.
@@ -190,6 +192,10 @@ pub enum SlashCommand {
     AddDir(Option<String>),
     /// `/todos [add|start|done|toggle|remove|clear]`: manage session checklist.
     Todos(Option<String>),
+    /// `/skills [show <name>]`: inspect discovered SKILL.md files.
+    Skills(Option<String>),
+    /// `/hooks`: inspect active harness lifecycle hooks & plugins.
+    Hooks,
     /// Apply a previously previewed `/distill` Patch.
     ConfirmSkillPatch(PendingSkillPatch),
 }
@@ -635,6 +641,19 @@ pub fn parse_slash_command_localized(
                 .map(|(_, rest)| rest.trim().to_owned())
                 .filter(|s| !s.is_empty());
             Ok(Some(SlashCommand::Todos(tail)))
+        }
+        "/skills" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Ok(Some(SlashCommand::Skills(tail)))
+        }
+        "/hooks" => {
+            if parts.len() > 1 {
+                return Err("usage: /hooks".to_owned());
+            }
+            Ok(Some(SlashCommand::Hooks))
         }
         _ => Err(format!(
             "{} '{cmd}'; {}",
