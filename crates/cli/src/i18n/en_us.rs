@@ -315,6 +315,8 @@ impl MessageCatalog for EnUsCatalog {
             TextKey::CmdReview => "Run prioritized [P0]-[P3] code review on uncommitted changes, base branch, or commit",
             TextKey::CmdFork => "Fork the current session lineage into an independent branch session",
             TextKey::CmdRename => "Show or set a human-friendly title for the current session",
+            TextKey::CmdInit => "Generate a starter AGENTS.md guide from the workspace layout & build manifests",
+            TextKey::CmdExport => "Export the active session conversation transcript to a Markdown file",
             TextKey::CurateUsage => "usage: /curate [--dry-run | --force]",
             TextKey::CurateActiveTurnRejected => "Cannot run /curate while a turn is running; cancel the active turn first.",
             TextKey::CuratePreviewTitle => "Curator Plan (/curate)",

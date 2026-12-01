@@ -315,6 +315,8 @@ impl MessageCatalog for ZhCnCatalog {
             TextKey::CmdReview => "对未提交变更、指定分支或提交执行分级代码审查（[P0]-[P3]）",
             TextKey::CmdFork => "分叉当前会话历史到独立的新会话分支（保留原会话不受影响）",
             TextKey::CmdRename => "查看或为当前会话设置易读标题（供 /resume 与 sessions 检索）",
+            TextKey::CmdInit => "扫描项目结构与构建配置并生成仓库 AGENTS.md 导航文档",
+            TextKey::CmdExport => "将当前会话对话记录导出为独立 Markdown 文档",
             TextKey::CurateUsage => "用法: /curate [--dry-run | --force]",
             TextKey::CurateActiveTurnRejected => "当前轮次正在运行，无法执行 /curate；请先取消当前轮次。",
             TextKey::CuratePreviewTitle => "馆长巡检计划 (/curate)",

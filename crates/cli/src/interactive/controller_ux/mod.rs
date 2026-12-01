@@ -604,6 +604,43 @@ impl ActorState {
                     meta.title.unwrap_or(title)
                 )))
             }
+            SlashCommand::Init { force } => {
+                let res =
+                    crate::interactive::workspace_ops::scaffold_agents_md(&self.workdir, force)?;
+                let verb = if res.overwritten { "Updated" } else { "Created" };
+                Ok(SlashOutcome::Output(format!(
+                    "{verb} {} (detected: {}).",
+                    res.path.display(),
+                    res.detected_stacks.join(", ")
+                )))
+            }
+            SlashCommand::Export(path) => {
+                let head = self.base_ctx.event_log.head().await?;
+                let lineage = match &head {
+                    Some(hid) => self.base_ctx.event_log.lineage(hid).await?,
+                    None => Vec::new(),
+                };
+                let entries = build_transcript_from_lineage(&lineage);
+                let meta =
+                    crate::interactive::session_ops::read_session_metadata(&self.session_dir);
+                let sid = self
+                    .session_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(self.session_id.as_str());
+                let out = crate::interactive::workspace_ops::export_transcript_markdown(
+                    &self.workdir,
+                    sid,
+                    meta.title.as_deref(),
+                    &entries,
+                    path.as_deref(),
+                )?;
+                Ok(SlashOutcome::Output(format!(
+                    "Exported {} transcript entry/entries to {}.",
+                    entries.len(),
+                    out.display()
+                )))
+            }
             SlashCommand::Copy => {
                 let head = self.base_ctx.event_log.head().await?;
                 let lineage = match &head {

@@ -79,6 +79,8 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/review", usage: "/review [base <ref> | commit <sha> | <focus>]", description: "Run prioritized [P0]-[P3] code review on uncommitted changes, base branch, or commit", desc_key: TextKey::CmdReview },
     SlashCommandSpec { name: "/fork", usage: "/fork [label]", description: "Fork the current session lineage into an independent branch session", desc_key: TextKey::CmdFork },
     SlashCommandSpec { name: "/rename", usage: "/rename [title]", description: "Show or set a human-friendly title for the current session", desc_key: TextKey::CmdRename },
+    SlashCommandSpec { name: "/init", usage: "/init [--force]", description: "Generate a starter AGENTS.md guide from the workspace layout & build manifests", desc_key: TextKey::CmdInit },
+    SlashCommandSpec { name: "/export", usage: "/export [path.md]", description: "Export the active session conversation transcript to a Markdown file", desc_key: TextKey::CmdExport },
 ];
 
 /// Parsed interactive slash command.
@@ -163,6 +165,10 @@ pub enum SlashCommand {
     Fork(Option<String>),
     /// `/rename [title]`: show or set a human-readable title for the active session.
     Rename(Option<String>),
+    /// `/init [--force]`: scaffold a starter `AGENTS.md` in the workspace.
+    Init { force: bool },
+    /// `/export [path.md]`: export active session transcript to Markdown.
+    Export(Option<String>),
     /// Apply a previously previewed `/distill` Patch.
     ConfirmSkillPatch(PendingSkillPatch),
 }
@@ -550,6 +556,18 @@ pub fn parse_slash_command_localized(
                 .map(|(_, rest)| rest.trim().to_owned())
                 .filter(|s| !s.is_empty());
             Ok(Some(SlashCommand::Rename(tail)))
+        }
+        "/init" => match parts.as_slice() {
+            [_] => Ok(Some(SlashCommand::Init { force: false })),
+            [_, "--force" | "-f"] => Ok(Some(SlashCommand::Init { force: true })),
+            _ => Err("usage: /init [--force]".to_owned()),
+        },
+        "/export" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Ok(Some(SlashCommand::Export(tail)))
         }
         _ => Err(format!(
             "{} '{cmd}'; {}",

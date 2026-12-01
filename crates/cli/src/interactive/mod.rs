@@ -50,6 +50,7 @@ pub mod slash;
 pub mod slash_pickers;
 pub mod swarm_control;
 pub mod turn_exec;
+pub mod workspace_ops;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
