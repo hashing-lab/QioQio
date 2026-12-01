@@ -37,6 +37,7 @@ pub mod rewind;
 pub mod seed;
 mod seed_parse;
 pub mod session_ops;
+pub mod session_repair;
 pub mod settings;
 pub mod settings_catalog;
 pub mod settings_nl;
@@ -93,6 +94,10 @@ mod tests_m5_distill;
 mod tests_plain;
 #[cfg(test)]
 mod tests_tui;
+#[cfg(test)]
+mod tests_selfheal;
+#[cfg(test)]
+mod tests_sandbox;
 #[cfg(test)]
 mod tests_v061_hardening;
 #[cfg(test)]

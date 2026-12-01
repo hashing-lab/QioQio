@@ -141,6 +141,14 @@ pub struct UserAuxConfig {
     pub bell_on_idle: Option<bool>,
     #[serde(default)]
     pub hud_enabled: Option<bool>,
+    /// Automatic session self-healing: when a turn fails on LLM quota exhaustion, the
+    /// pending prompt is re-driven on a fixed interval until it succeeds or the user
+    /// disables this. Defaults to enabled.
+    #[serde(default)]
+    pub self_heal: Option<bool>,
+    /// Self-heal retry interval in seconds (default 300 = 5 minutes).
+    #[serde(default)]
+    pub self_heal_interval_secs: Option<u64>,
     #[serde(default)]
     pub recent_models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

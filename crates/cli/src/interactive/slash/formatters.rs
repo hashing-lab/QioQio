@@ -182,6 +182,7 @@ pub(crate) async fn execute_readonly_slash(
         | SlashCommand::Effort(_)
         | SlashCommand::Settings(_)
         | SlashCommand::Plugins(_)
+        | SlashCommand::Sandbox(_)
         | SlashCommand::ApplySettingsDiff(_)
         | SlashCommand::Status
         | SlashCommand::Doctor

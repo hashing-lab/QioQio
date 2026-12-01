@@ -440,8 +440,21 @@ fn t1_f11_03_kv_cache_impact_badges_live_vs_reset_prefix() {
     state.open_settings_console();
     let frame = render_tui_screen(&mut state, 120, 40);
     assert!(
+        frame.contains("Live"),
+        "expected KV-Cache impact badge (Live) in /settings:\n{frame}"
+    );
+    // The catalog grew (self-heal settings), so the initial viewport shows the General
+    // section only; scroll the selection into the Plugins section to verify the
+    // Reset Prefix badge is still rendered and distinguishable from Live.
+    if let Some(palette) = state.palette.as_mut() {
+        for _ in 0..16 {
+            palette.move_down();
+        }
+    }
+    let frame = render_tui_screen(&mut state, 120, 40);
+    assert!(
         frame.contains("Live") && frame.contains("Reset Prefix"),
-        "expected KV-Cache impact badges (Live / Reset Prefix) in /settings:\n{frame}"
+        "expected KV-Cache impact badges (Live / Reset Prefix) in /settings after scroll:\n{frame}"
     );
 }
 

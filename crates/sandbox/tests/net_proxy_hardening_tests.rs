@@ -89,7 +89,8 @@ async fn policy_block_prefix_in_403_and_blocked_event() {
     let proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
         allowed_domains: vec!["allowed.local".to_owned()],
         allowed_cidrs: vec!["0.0.0.0/0".parse().unwrap()],
-    })
+        allow_all: false,
+        })
     .await
     .unwrap();
     let auth = b64(&format!("qioqio:{}", proxy.token()));
@@ -133,7 +134,8 @@ async fn policy_block_prefix_in_403_and_blocked_event() {
     let strict_proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
         allowed_domains: vec![],
         allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
-    })
+        allow_all: false,
+        })
     .await
     .unwrap();
     let strict_auth = b64(&format!("qioqio:{}", strict_proxy.token()));
@@ -163,6 +165,7 @@ async fn per_domain_qps_rate_shaping_http_and_connect_and_429_backlog_cap() {
         ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default()
             .with_qps_limit(5.0)
@@ -221,6 +224,7 @@ async fn per_domain_qps_rate_shaping_http_and_connect_and_429_backlog_cap() {
         ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default()
             .with_qps_limit(0.02)
@@ -251,6 +255,7 @@ async fn circuit_breaker_trips_on_connect_errors_and_502_fails_fast_503_and_rese
         ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default()
             .with_circuit_breaker(2, 500)
@@ -285,6 +290,7 @@ async fn circuit_breaker_trips_on_connect_errors_and_502_fails_fast_503_and_rese
         ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default().with_circuit_breaker(2, 120),
     )
@@ -329,6 +335,7 @@ async fn session_header_injection_and_crlf_sanitization() {
         ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default().with_session_header("sess-abc\r\nX-Injected: evil\0"),
     )
@@ -368,7 +375,8 @@ async fn session_header_injection_and_crlf_sanitization() {
     let plain_proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
         allowed_domains: vec![],
         allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
-    })
+        allow_all: false,
+        })
     .await
     .unwrap();
     let plain_auth = b64(&format!("qioqio:{}", plain_proxy.token()));
@@ -404,7 +412,8 @@ async fn no_auto_scope_creep_on_upstream_redirects_and_links() {
     let proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
         allowed_domains: vec![],
         allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
-    })
+        allow_all: false,
+        })
     .await
     .unwrap();
     let auth = b64(&format!("qioqio:{}", proxy.token()));

@@ -37,6 +37,23 @@ fn write_change_to_toml(
             "bell_on_idle",
             toml::Value::Boolean(user_aux.bell_on_idle.unwrap_or(true)),
         ),
+        "self_heal" => set_toml_subtable_value(
+            tbl,
+            "ux",
+            "self_heal",
+            toml::Value::Boolean(user_aux.self_heal.unwrap_or(true)),
+        ),
+        "self_heal_interval_secs" => set_toml_subtable_value(
+            tbl,
+            "ux",
+            "self_heal_interval_secs",
+            toml::Value::Integer(i64::try_from(
+                user_aux
+                    .self_heal_interval_secs
+                    .unwrap_or(crate::interactive::settings::DEFAULT_SELF_HEAL_INTERVAL_SECS),
+            )
+            .unwrap_or(300)),
+        ),
         "hud_enabled" => set_toml_subtable_value(
             tbl,
             "ux",
@@ -111,6 +128,14 @@ fn write_change_to_toml(
                 "sandbox",
                 "kind",
                 toml::Value::String(sandbox_str(profile.sandbox.kind).to_owned()),
+            );
+        }
+        "sandbox_mode" => {
+            set_toml_subtable_value(
+                tbl,
+                "sandbox",
+                "mode",
+                toml::Value::String(profile.sandbox.mode.clone()),
             );
         }
         "network_mode" => {

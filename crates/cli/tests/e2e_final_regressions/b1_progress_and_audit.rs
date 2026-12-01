@@ -75,14 +75,17 @@ require_hitl_for_high_risk = false
         let events_raw = std::fs::read_to_string(sess_dir.join("events.jsonl")).unwrap();
         assert!(!events_raw.contains("TOP_SECRET_E2E_777"));
         let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
-        let m10_block = events.iter().any(|e| {
+        // The red line is enforced by m10 (strict tier) or m06 (default guard).
+        let policy_block = events.iter().any(|e| {
             e.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
-                && e.pointer("/payload/plugin_id").and_then(Value::as_str)
-                    == Some("m10_safety_guard")
+                && matches!(
+                    e.pointer("/payload/plugin_id").and_then(Value::as_str),
+                    Some("m10_safety_guard") | Some("m06_sandbox_isolation")
+                )
         });
         assert!(
-            !out.success || m10_block,
-            "{cid}: expected fail-closed error or m10_safety_guard hook_decision block"
+            !out.success || policy_block,
+            "{cid}: expected fail-closed error or m10/m06 hook_decision block"
         );
     }
 }

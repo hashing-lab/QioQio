@@ -204,6 +204,9 @@ stop_verify_commands = []
         let out = HarnessCmd::new(&dir)
             .args(["run", "--profile", "software-dev", "--profile-overlay"])
             .arg(&overlay)
+            // Strict tier (`--untrusted-repo`) keeps the offline physical network block;
+            // the default `guard` tier intentionally allows outbound traffic.
+            .arg("--untrusted-repo")
             .args(["--prompt", "blocked net", "--workdir"])
             .arg(&ws)
             .args(["--session-dir"])
@@ -216,7 +219,7 @@ stop_verify_commands = []
         assert_eq!(
             hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
-            "offline OS sandbox must physically block outbound socket connection"
+            "strict offline OS sandbox must physically block outbound socket connection"
         );
         let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
         assert!(events.iter().any(|e| {

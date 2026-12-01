@@ -412,6 +412,7 @@ async fn persistent_sandbox_plugin_git_worktree_merges_only_on_shutdown() {
         fail_closed: true,
         network_mode: OsNetworkMode::Offline,
         force_unsupported_for_test: false,
+        deny_write_only: false,
     }));
     let mq: Arc<dyn qioqio_core::WorktreeMergeQueue> =
         Arc::new(AutoCommitWorktreeQueue::new(Arc::clone(&wt) as Arc<dyn qioqio_core::WorktreeMergeQueue>));

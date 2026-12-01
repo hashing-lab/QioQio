@@ -237,12 +237,32 @@ impl SandboxProvider for LocalProcessProvider {
             .max_output_bytes
             .or(Some(self.default_max_output_bytes));
 
+        // HITL "allow for session / allow once" grants extend the live policy: each root
+        // gains read + write without reprovisioning (see toolchain_caches).
+        let granted_roots = crate::toolchain_caches::lookup_session_roots(&handle.id);
+        let mut writable = handle.writable_paths.clone();
+        writable.extend(granted_roots.iter().cloned());
+
+        // In the denylist-only `guard` posture a session grant dynamically subtracts the
+        // granted roots from the OS deny-write blacklist ("Allow for this session" on an
+        // OS-denied target stops re-denying subsequent child processes).
+        let guard_denied: Vec<PathBuf> = if self.sandbox_config.deny_write_only {
+            handle
+                .denied_paths
+                .iter()
+                .filter(|d| !granted_roots.iter().any(|g| d.starts_with(g)))
+                .cloned()
+                .collect()
+        } else {
+            handle.denied_paths.clone()
+        };
+
         let inputs = SandboxPolicyInputs {
             workspace_root: &handle.workspace_root,
             work_dir: &handle.work_dir,
-            writable_paths: &handle.writable_paths,
-            denied_paths: &handle.denied_paths,
-            extra_read_paths: &[],
+            writable_paths: &writable,
+            denied_paths: &guard_denied,
+            extra_read_paths: &granted_roots,
             network_allowed: handle.network_allowed,
             read_only_rootfs,
             tmp_dir: tmp_dir.as_deref().map(ScopedSandboxTempDir::path),

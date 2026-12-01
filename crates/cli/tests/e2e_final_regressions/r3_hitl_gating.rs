@@ -88,15 +88,17 @@ allowed_cidrs = ["10.10.0.0/16"]
             "hard fence call {bad_id} must NOT succeed: {events_1:?}"
         );
     }
+    // Headless `guard` hard fences block deterministically from the m06 denylist
+    // (no approver = no hang), carrying the mandatory policy-block prefix.
     assert!(
         events_1.iter().any(|e| {
             e.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
                 && e.pointer("/payload/decision").and_then(Value::as_str) == Some("block")
                 && e.pointer("/payload/reason")
                     .and_then(Value::as_str)
-                    .is_some_and(|r| r.contains("safety violation"))
+                    .is_some_and(|r| r.contains("HARNESS_POLICY_BLOCK"))
         }),
-        "expected safety violation hook_decision for hard fences: {events_1:?}"
+        "expected policy-block hook_decision for hard fences: {events_1:?}"
     );
 
     // 2. Out-of-scope network remains physically blocked by proxy/OS sandbox when require_hitl_for_high_risk = false

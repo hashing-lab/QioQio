@@ -300,7 +300,8 @@ impl ActorState {
                 .await
                 .is_none()
         {
-            let (sb_provider, mq, proxy_source) = build_sandbox_provider_with_proxy(&self.profile);
+            let (sb_provider, mq, proxy_source) =
+            build_sandbox_provider_with_proxy(&self.profile, &self.workdir);
             self.merge_queue = mq.clone();
             self.proxy_source = proxy_source.clone();
             self.active_proxy = None;

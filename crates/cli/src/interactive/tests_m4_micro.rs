@@ -158,6 +158,55 @@ fn m4_paste_pill_thresholds_atomic_backspace_and_expand_on_submit() {
     assert_eq!(state.take_expanded_input(), c300);
 }
 
+#[test]
+fn m4_at_file_reference_backspace_deletes_whole_block() {
+    let mut state = ChatAppState::new(SessionMetrics::default());
+    state.set_locale(Locale::EnUs);
+
+    // Cursor at the end of the @token: Backspace removes the whole reference block.
+    state.input = "look @src/main.rs done".to_owned();
+    state.cursor_byte = "look @src/main.rs".len();
+    handle_key_event(&mut state, KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(state.cursor_byte, "look ".len());
+    assert_eq!(state.take_expanded_input(), "look  done");
+
+    // Cursor inside the block: same whole-block deletion.
+    state.input = "look @src/main.rs done".to_owned();
+    state.cursor_byte = "look @src/m".len();
+    handle_key_event(&mut state, KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(state.take_expanded_input(), "look  done");
+
+    // Cursor after the trailing whitespace only removes the space first; with the separator
+    // gone the following word merges into the token, so the next Backspace takes both.
+    state.input = "look @src/main.rs done".to_owned();
+    state.cursor_byte = "look @src/main.rs ".len();
+    handle_key_event(&mut state, KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(state.input, "look @src/main.rsdone");
+    assert_eq!(state.cursor_byte, "look @src/main.rs".len());
+    handle_key_event(&mut state, KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(state.input, "look ");
+    assert_eq!(state.cursor_byte, "look ".len());
+
+    // A bare '@' (cursor directly after it) still deletes one plain character.
+    state.input = "@".to_owned();
+    state.cursor_byte = 1;
+    handle_key_event(&mut state, KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(state.take_expanded_input(), "");
+
+    // 'foo@bar' is not a reference block (the '@' does not open a token).
+    state.input = "foo@bar".to_owned();
+    state.cursor_byte = "foo@bar".len();
+    handle_key_event(&mut state, KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(state.take_expanded_input(), "foo@ba");
+
+    // Multi-byte (CJK) token drains on char boundaries; '@' at line start is a block too.
+    state.input = "看看\n@路径/文件.md 后续".to_owned();
+    state.cursor_byte = "看看\n@路径/文件.md".len();
+    handle_key_event(&mut state, KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(state.cursor_byte, "看看\n".len());
+    assert_eq!(state.take_expanded_input(), "看看\n 后续");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m4_bang_vs_double_bang_sandbox_context_injection_and_zero_pollution() {
     let ws = TempDirGuard::new("m4_bang");
@@ -337,6 +386,61 @@ async fn m4_ctrl_o_collapses_nonempty_tool_result_and_ctrl_y_slash_copy_osc52() 
         .expect("/copy");
     assert!(matches!(out, SlashOutcome::Osc52Copy { ref seq, .. } if seq.starts_with("\x1b]52;c;")));
     ctrl.shutdown().await.expect("shutdown");
+}
+
+#[test]
+fn m4_mouse_drag_selection_osc52_copy_with_success_notice() {
+    use base64::Engine as _;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    let mut state = ChatAppState::new(SessionMetrics::default());
+
+    // A plain click that never dragged cancels silently.
+    state.begin_mouse_selection(3, 1);
+    assert_eq!(state.release_mouse_selection_osc52(), None);
+    assert!(state.transient_notice.is_none());
+    assert!(state.mouse_selection.is_none());
+
+    state.snapshot_screen(&Buffer::with_lines(["hello world", "rust ratatui", ""]));
+    state.begin_mouse_selection(0, 0);
+    state.drag_mouse_selection(4, 1);
+    assert_eq!(
+        state.mouse_selection_rect(),
+        Some(Rect::new(0, 0, 5, 2))
+    );
+
+    let seq = state.release_mouse_selection_osc52().expect("mouse copy");
+    assert!(seq.starts_with("\x1b]52;c;") && seq.ends_with('\x07'));
+    let b64 = seq
+        .trim_start_matches("\x1b]52;c;")
+        .trim_end_matches('\x07');
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .expect("base64");
+    assert_eq!(String::from_utf8(decoded).as_deref(), Ok("hello\nrust"));
+    assert!(state.transient_notice.is_some());
+    assert!(state.mouse_selection.is_none());
+
+    // Reversed drag direction normalizes to the same rect.
+    state.begin_mouse_selection(4, 1);
+    state.drag_mouse_selection(0, 0);
+    assert_eq!(
+        state.mouse_selection_rect(),
+        Some(Rect::new(0, 0, 5, 2))
+    );
+    let seq_rev = state.release_mouse_selection_osc52().expect("mouse copy rev");
+    assert_eq!(seq_rev, seq);
+
+    // Selecting only blank cells reports nothing-to-copy.
+    state.snapshot_screen(&Buffer::with_lines(["   ", "   "]));
+    state.begin_mouse_selection(0, 0);
+    state.drag_mouse_selection(2, 1);
+    assert_eq!(state.release_mouse_selection_osc52(), None);
+    assert_eq!(
+        state.transient_notice.as_deref(),
+        Some(tr(Locale::EnUs, TextKey::Osc52NothingToCopy))
+    );
 }
 
 #[test]

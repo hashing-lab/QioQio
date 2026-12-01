@@ -1,4 +1,24 @@
 use super::*;
+use rightkit_sandbox::ConfinementMode;
+
+/// Confinement mode for the permissive (non-strict) posture.
+///
+/// * macOS Seatbelt: `ConfinementMode::WriteOnly` — a default-allow profile that denies
+///   every write outside the granted roots (rightkit realpath-resolves them, so
+///   `/tmp` -> `/private/tmp` and TMPDIR under `/private/var/folders` keep working) and
+///   leaves Mach-lookup, sysctl-read and DNS untouched. A `(deny default)` Strict profile
+///   would NOT read `$HOME`: its `(allow file-read* (literal "/"))` does not recurse.
+/// * Linux Landlock: `Strict` (the default) plus a read grant on `/` — Landlock handles
+///   READ access, so without that grant every unlisted path is kernel-denied. rightkit
+///   refuses `WriteOnly` on Linux, hence the split.
+#[must_use]
+pub fn permissive_confinement_mode() -> ConfinementMode {
+    if cfg!(target_os = "macos") {
+        ConfinementMode::WriteOnly
+    } else {
+        ConfinementMode::Strict
+    }
+}
 
 fn sandbox_denial_err(fail_closed: bool, msg: String) -> CoreError {
     if fail_closed {
@@ -102,6 +122,16 @@ fn discover_toolchain_roots(env_map: &BTreeMap<String, String>) -> (Vec<PathBuf>
             candidate_dirs.push(p);
         }
     }
+    // rustup's own defaults when the env vars are unset (the Arch/Manjaro layout is
+    // exactly this: shim at /usr/bin/rustup, toolchain + settings under $HOME).
+    // Without this fallback a fail-closed read-confining tier would EACCES on
+    // `$HOME/.rustup/settings.toml` for every rustup user who never exports the vars.
+    if let Some(home) = user_profile_root() {
+        for rel in [".cargo", ".rustup"] {
+            candidate_dirs.push(home.join(rel));
+            candidate_dirs.push(home.join(rel).join("bin"));
+        }
+    }
 
     for dir in candidate_dirs {
         if !dir.is_dir() {
@@ -198,6 +228,29 @@ pub(crate) fn build_policy_and_pins(
         .allow_read(&canon_ws)
         .allow_exec(&canon_ws);
 
+    // Permissive posture (non fail-closed), Codex-style: reads and execution unrestricted,
+    // writes confined to the granted roots. The two kernels need different shapes — see
+    // `permissive_confinement_mode`.
+    if !inputs.cfg.fail_closed {
+        policy = policy.mode(permissive_confinement_mode());
+        #[cfg(not(target_os = "macos"))]
+        {
+            policy = policy.allow_read(Path::new("/"));
+        }
+        // Denylist-only `guard` posture: the whole host stays writable (and executable
+        // on Landlock, which would otherwise confine exec to the granted roots) so no
+        // toolchain can hit an allowlist miss. The deny-write blacklist itself is
+        // enforced by the bubblewrap read-only re-binds (see `wrap_guard_denywrite`);
+        // this wide grant is the no-bwrap fallback and the macOS WriteOnly shape.
+        if inputs.cfg.deny_write_only {
+            policy = policy.allow_write(Path::new("/"));
+            #[cfg(not(target_os = "macos"))]
+            {
+                policy = policy.allow_exec(Path::new("/"));
+            }
+        }
+    }
+
     if canon_wd != canon_ws {
         policy = policy.allow_read(&canon_wd).allow_exec(&canon_wd);
     }
@@ -271,7 +324,10 @@ pub(crate) fn build_policy_and_pins(
         pins.push(handle);
     }
 
-    if deny_read_enforced() {
+    // Guard mode keeps every read open (`~/.ssh` included) so `git push/fetch`, `ssh`,
+    // `scp` and package managers work untouched; its deny-write blacklist never reaches
+    // the seatbelt deny_read machinery (which denies reads too).
+    if deny_read_enforced() && !inputs.cfg.deny_write_only {
         for denied in inputs.denied_paths {
             let raw = denied.to_string_lossy();
             let trimmed = raw.trim();

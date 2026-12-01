@@ -99,6 +99,16 @@ pub fn is_output_ceiling_error(err: &CoreError) -> bool {
     }
 }
 
+/// Classifies whether an error is a content-policy / sensitive-word / moderation rejection.
+/// Like output-ceiling rejections, it is a prompt-payload problem, not a node failure: the
+/// pool must not cool the provider down or fail over because of it.
+pub fn is_content_policy_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Model(msg) => msg.contains(crate::error::POLICY_ERROR_TAG),
+        _ => false,
+    }
+}
+
 /// Classifies whether an error represents an HTTP 429 / rate-limit failure.
 pub fn is_rate_limit_error(err: &CoreError) -> bool {
     match err {
@@ -264,7 +274,10 @@ impl FailoverProviderPool {
     }
 
     fn should_failover(&self, err: &CoreError) -> bool {
-        if is_control_or_non_model_error(err) || is_output_ceiling_error(err) {
+        if is_control_or_non_model_error(err)
+            || is_output_ceiling_error(err)
+            || is_content_policy_error(err)
+        {
             return false;
         }
         if is_transient_error(err) {

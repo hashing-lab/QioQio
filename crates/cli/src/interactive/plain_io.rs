@@ -223,10 +223,14 @@ pub fn format_hitl_approval_prompt(req: &ApprovalRequest) -> String {
 }
 
 pub fn format_ask_user_prompt(req: &AskUserRequest) -> String {
-    let mut out = format!(
-        "\n[Agent Question]\n  agent:    {}\n  question: {}\n",
+    let mut out = String::new();
+    if req.high_risk {
+        out.push_str("\n⚠️  HIGH-RISK OPERATION — default: Deny (plain Enter is safe)\n");
+    }
+    out.push_str(&format!(
+        "[Agent Question]\n  agent:    {}\n  question: {}\n",
         req.agent_id, req.question
-    );
+    ));
     if !req.options.is_empty() {
         out.push_str(&format!("  options:  {}\n", req.options.join(", ")));
     }

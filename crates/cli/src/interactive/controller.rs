@@ -6,8 +6,9 @@ use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use qioqio_core::{
-    AgentExecutor, AgentRunOutcome, BlackboardStore, ChatMessage, EventEnvelope, EventLog, EventPayload, ExecutionContext, ExecutorRegistry, HarnessEngine, LlmProvider,
-    SessionId, SessionState, SnapshotCapable, SnapshotId, ToolDispatcher, WorktreeMergeQueue,
+    AgentExecutor, AgentRunOutcome, BlackboardStore, ChatMessage, EventEnvelope, EventId, EventLog,
+    EventPayload, ExecutionContext, ExecutorRegistry, HarnessEngine, LlmProvider, SessionId,
+    SessionState, SnapshotCapable, SnapshotId, ToolDispatcher, WorktreeMergeQueue,
 };
 use qioqio_llm::PrefixStabilityGuard;
 use qioqio_plugins::m02_progressive_skills::ProgressiveSkillsPlugin;
@@ -58,6 +59,14 @@ pub struct ControllerConfig {
 
 impl ControllerConfig {
     pub fn from_chat_args(args: &ChatArgs, profile: ProfileConfig) -> Self {
+        let mut profile = profile;
+        // Sandbox mode: CLI overrides win (`--no-sandbox` → off, `--untrusted-repo` →
+        // strict_untrusted), else the profile's `sandbox.mode` (denylist default guard).
+        crate::wiring::plugin_configs::apply_sandbox_mode_override(
+            &mut profile,
+            args.untrusted_repo,
+            args.no_sandbox,
+        );
         Self {
             profile, workdir: args.workdir.clone(), session_dir: args.session_dir.clone(),
             resume: args.resume.clone(), initial_prompt: args.prompt.clone(), mock_script: args.mock_script.clone(),
@@ -100,6 +109,9 @@ pub enum ControllerCommand {
     SwitchMode(InteractionMode),
     UndoTurn05,
     FocusHud(Option<String>),
+    /// User answer to the content-policy repair prompt: `accept` rolls the conversation
+    /// back to the pre-turn head (files untouched), `!accept` keeps the history as-is.
+    ResolveRepair { accept: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -129,6 +141,11 @@ pub enum ControllerEvent {
     /// Non-blocking idle suggestion to run `/curate` (`None` clears it).
     CurateHint(Option<String>),
     InterceptionRequested(InterceptionBanner),
+    /// Consecutive content-policy failures suggest a repair rollback; asks the user
+    /// whether to roll the conversation back to `target_event_id` (files untouched).
+    RepairConfirmRequested(crate::interactive::session_repair::PendingRepair),
+    /// Sandbox tier/backend snapshot for the HUD badge and `/sandbox` display.
+    SandboxStatusChanged(qioqio_plugins::m06_sandbox_isolation::SandboxStatus),
     HudUpdated(SwarmHudState),
     RewindTimelineUpdated(Vec<RewindTurnNode>),
     NotifyIdle(String),
@@ -230,6 +247,11 @@ impl InteractiveSessionController {
         let (reply, rx) = oneshot::channel();
         self.actor_tx.send(ActorMessage::ResolveInterception { banner, choice, reply }).map_err(|_| anyhow!("controller already shut down"))?;
         rx.await.map_err(|_| anyhow!("controller dropped interception reply"))?
+    }
+
+    /// Answers a [`ControllerEvent::RepairConfirmRequested`] prompt.
+    pub fn resolve_repair(&self, accept: bool) -> Result<()> {
+        self.send(ControllerCommand::ResolveRepair { accept })
     }
 
     pub fn session_id(&self) -> &SessionId { &self.session_id }
@@ -344,6 +366,18 @@ pub(super) struct ActorState {
     pub(super) active_proxy_rx: Option<broadcast::Receiver<BlockedNetEvent>>,
     pub(super) last_m10_block: Option<(String, String)>,
     pub(super) last_turn_verified: Option<bool>,
+    /// Expanded prompt of the most recently spawned turn (self-heal re-drive source).
+    pub(super) last_turn_prompt: Option<String>,
+    /// Event-log head captured before the most recently spawned turn; rolling back to it
+    /// drops that turn's dangling `UserInput`/`ModelRequest` without touching files.
+    pub(super) pre_turn_head: Option<EventId>,
+    /// Armed self-heal retry for a quota-failed turn (see `session_repair`).
+    pub(super) heal: Option<crate::interactive::session_repair::HealState>,
+    /// Consecutive content-policy turn failures (reset on any non-policy outcome).
+    pub(super) consecutive_policy_failures: u32,
+    /// Head before the FIRST turn of the current policy-failure streak: the repair rollback
+    /// target that guarantees none of the streak's poisoned inputs are re-sent.
+    pub(super) policy_streak_target: Option<EventId>,
     pub(super) secret_redactor: SecretRedactor,
     pub(super) persist_user_config: bool,
     pub(super) user_aux: UserAuxConfig,

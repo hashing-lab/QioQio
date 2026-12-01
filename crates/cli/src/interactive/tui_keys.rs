@@ -67,6 +67,9 @@ pub fn handle_key_event(state: &mut ChatAppState, key: KeyEvent) -> TuiAction {
     if let Some(action) = interception::handle_interception_key_event(state, key) {
         return action;
     }
+    if let Some(action) = crate::interactive::session_repair::handle_repair_key_event(state, key) {
+        return action;
+    }
 
     let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let is_alt = key.modifiers.contains(KeyModifiers::ALT);

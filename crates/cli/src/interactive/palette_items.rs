@@ -111,7 +111,8 @@ pub fn build_command_palette_items(
         let is_quick = meta.section == SettingsSection::Plugins
             || matches!(
                 meta.id,
-                "language" | "sandbox_backend" | "network_mode" | "bell_on_idle" | "hud_enabled" | "hitl_enabled"
+                "language" | "sandbox_backend" | "network_mode" | "bell_on_idle" | "hud_enabled"
+                    | "hitl_enabled" | "self_heal" | "self_heal_interval_secs"
             );
         if !is_quick {
             continue;
@@ -576,7 +577,26 @@ pub fn build_rewind_timeline_items(nodes: &[RewindTurnNode]) -> Vec<PaletteItem>
         .collect()
 }
 
-pub fn build_rewind_mode_items(target_event_id: &str, locale: Locale) -> Vec<PaletteItem> {
+pub fn build_rewind_mode_items(
+    target_event_id: &str,
+    locale: Locale,
+    shared_workspace_hazard: bool,
+) -> Vec<PaletteItem> {
+    // Mode 2 under a shared multi-session workdir discards other sessions' uncommitted
+    // file changes; the label warns and the command pre-arms --force for an explicit opt-in.
+    let (mode2_desc_en, mode2_desc_zh, mode2_action) = if shared_workspace_hazard {
+        (
+            format!("WARNING: shared workdir (>1 session); whole-tree restore discards other sessions' file changes. Rollback .head to {target_event_id}"),
+            format!("警告：共享工作区（多会话）；整树恢复会丢弃其他会话的文件改动。.head 回退至 {target_event_id}"),
+            format!("/rewind {target_event_id} --mode 2 --force"),
+        )
+    } else {
+        (
+            format!("Restore workspace snapshot & rollback .head to {target_event_id} ({})", locale.code()),
+            format!("恢复工作区快照并将 .head 回退至 {target_event_id}"),
+            format!("/rewind {target_event_id} --mode 2"),
+        )
+    };
     vec![
         PaletteItem {
             id: "mode_1".to_owned(),
@@ -599,14 +619,14 @@ pub fn build_rewind_mode_items(target_event_id: &str, locale: Locale) -> Vec<Pal
             slash_alias: Some("[2]".to_owned()),
             label_en: tr(Locale::EnUs, TextKey::RewindMode2Label).to_owned(),
             label_zh: tr(Locale::ZhCn, TextKey::RewindMode2Label).to_owned(),
-            desc_en: format!("Restore workspace snapshot & rollback .head to {target_event_id} ({})", locale.code()),
-            desc_zh: format!("恢复工作区快照并将 .head 回退至 {target_event_id}"),
+            desc_en: mode2_desc_en,
+            desc_zh: mode2_desc_zh,
             keywords: vec!["2".to_owned(), "workspace".to_owned(), "snapshot".to_owned()],
             value_display: Some("Mode 2".to_owned()),
             kv_impact: None,
             durability: None,
             scope: None,
-            action: PaletteAction::SubmitCommand(format!("/rewind {target_event_id} --mode 2")),
+            action: PaletteAction::SubmitCommand(mode2_action),
         },
     ]
 }

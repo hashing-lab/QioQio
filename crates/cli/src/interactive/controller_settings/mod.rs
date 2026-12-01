@@ -24,6 +24,7 @@ use crate::interactive::settings::{
     push_recent_model, resolve_plugin_id, toggle_setting_change,
 };
 use crate::interactive::settings_nl::parse_nl_settings_with_context;
+use crate::interactive::session_repair;
 use crate::interactive::slash::{SlashCommand, SlashOutcome, execute_readonly_slash};
 use crate::wiring::is_offline_env;
 
@@ -215,6 +216,7 @@ impl ActorState {
             }
             SlashCommand::Hud(_)
             | SlashCommand::Rewind { .. }
+            | SlashCommand::Sandbox(_)
             | SlashCommand::New
             | SlashCommand::Resume(_)
             | SlashCommand::Copy
@@ -264,6 +266,14 @@ impl ActorState {
         let prev_locale = self.locale;
         self.profile = cand_profile;
         self.user_aux = cand_aux;
+        // Live-toggle: disabling self-heal drops any armed retry cycle immediately.
+        if !session_repair::self_heal_enabled(&self.user_aux)
+            && self.heal.take().is_some()
+        {
+            self.emit(ControllerEvent::SystemNotice(
+                tr(self.locale, TextKey::SelfHealCancelled).to_owned(),
+            ));
+        }
         self.sync_untrusted_repo();
         self.hud.enabled = self.user_aux.hud_enabled.unwrap_or(true);
         if cand_locale != prev_locale {

@@ -14,10 +14,11 @@ use qioqio_core::{
 };
 use qioqio_plugins::m05_context_hygiene::TreeRollbackHelper;
 use qioqio_plugins::m06_sandbox_isolation::{
-    PLUGIN_ID as M06_PLUGIN_ID, SandboxIsolationConfig, SandboxIsolationPlugin,
+    PLUGIN_ID as M06_PLUGIN_ID, SandboxIsolationConfig, SandboxIsolationPlugin, SandboxStatus,
 };
+use qioqio_plugins::m10_safety_guard::HitlApprover;
 use qioqio_profiles::BlackboardBackend;
-use qioqio_sandbox::{BlockedNetEvent, ScopedNetProxy};
+use qioqio_sandbox::{BlockedNetEvent, SandboxMode, ScopedNetProxy};
 use tokio::sync::{RwLock, broadcast, mpsc};
 
 use crate::wiring::SandboxProxySource;
@@ -296,6 +297,33 @@ impl PersistentSandboxPlugin {
         self.proxy_source = proxy_source;
         self.proxy_tx = Some(proxy_tx);
         self
+    }
+
+    /// Attaches the interactive HITL approver so denylist hits escalate to the
+    /// user instead of failing hard (guard tier only).
+    pub(crate) fn with_hitl(mut self, hitl: Arc<dyn HitlApprover>) -> Self {
+        self.inner.set_hitl(hitl);
+        self
+    }
+
+    /// Hot-switches the sandbox tier (`/sandbox ws|strict|off`).
+    pub(crate) fn set_sandbox_mode(&self, mode: SandboxMode) -> SandboxStatus {
+        self.inner.set_mode(mode)
+    }
+
+    /// Toggles the cross-workspace write reminder live (`/sandbox cross-warn on|off`).
+    pub(crate) fn set_cross_workspace_write_prompt(&self, enabled: bool) -> CoreResult<SandboxStatus> {
+        Ok(self.inner.set_cross_workspace_write_prompt(enabled))
+    }
+
+    /// Adds an external directory to the session whitelist (`/sandbox allow <path>`).
+    pub(crate) fn allow_session_path(&self, path: &Path) -> CoreResult<PathBuf> {
+        self.inner.allow_session_path(path)
+    }
+
+    /// Snapshot for `/sandbox` display and the HUD badge.
+    pub(crate) fn sandbox_status(&self) -> SandboxStatus {
+        self.inner.sandbox_status()
     }
 
     pub async fn current_handle(&self, session_id: &SessionId) -> Option<SandboxHandle> {

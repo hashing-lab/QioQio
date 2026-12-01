@@ -418,6 +418,11 @@ fn t4_scenario_05_fail_closed_security_incident_recovery() {
         .spawn_piped(dir.path());
 
     driver.send_line("investigate");
+    // Interactive zero-hard-block: the `.env` read now escalates as a HIGH-RISK approval
+    // (red alert, default Deny) instead of a one-way hard block. Blind-Enter the phase-1
+    // prompt (submits the safe default `3) Deny`) and expect the policy-block error.
+    driver.wait_for_stdout_contains("HIGH-RISK OPERATION", Duration::from_secs(10));
+    driver.send_line("");
     driver.wait_for_stdout_contains("[error]", Duration::from_secs(10));
 
     let off1 = driver.stdout_len();

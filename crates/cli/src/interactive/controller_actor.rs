@@ -11,14 +11,154 @@ use crate::interactive::controller::{
     ActiveTurn, ActorMessage, ActorState, ControllerCommand, ControllerEvent, ProxyObserverRx,
 };
 use crate::interactive::distill::extract_latest_verified_recovery;
-use crate::interactive::history::{RunUiState, compute_lineage_metrics, sync_history_after_turn};
+use crate::interactive::history::{
+    RollbackResult, RunUiState, compute_lineage_metrics, rollback_session_tree,
+    sync_history_after_turn,
+};
 use crate::interactive::interception::{
     InterceptionBanner, InterceptionChoice, InterceptionKind, extract_target_host,
     handle_net_interception_choice, persist_allowed_domain,
 };
+use crate::interactive::session_repair::{self, HealState};
 use crate::interactive::slash::{SlashCommand, SlashOutcome};
 
 impl ActorState {
+    /// Records the effective prompt and pre-turn event-log head of a freshly spawned turn,
+    /// feeding the self-heal re-drive and policy-repair rollback paths.
+    pub(super) async fn capture_turn_spawn_state(&mut self, effective_prompt: &str) {
+        self.last_turn_prompt = Some(effective_prompt.to_owned());
+        self.pre_turn_head = self.base_ctx.event_log.head().await.ok().flatten();
+    }
+
+    /// Classifies a failed turn's error and arms the matching recovery path: a quota
+    /// failure arms the self-heal retry cycle; consecutive content-policy failures emit
+    /// the repair-rollback confirmation prompt.
+    pub(super) fn handle_turn_failure_recovery(&mut self, err: &anyhow::Error) {
+        match session_repair::classify_turn_failure(err) {
+            session_repair::TurnFailureClass::RateLimit => {
+                self.consecutive_policy_failures = 0;
+                if !session_repair::self_heal_enabled(&self.user_aux) {
+                    return;
+                }
+                let Some(prompt) = self.last_turn_prompt.clone() else {
+                    return;
+                };
+                let interval = session_repair::self_heal_interval(&self.user_aux);
+                let attempts = self.heal.as_ref().map_or(0, |h| h.attempts);
+                self.heal = Some(HealState::new(
+                    prompt,
+                    self.pre_turn_head.clone(),
+                    interval,
+                ));
+                let secs = interval.as_secs();
+                let notice = if attempts == 0 {
+                    tr(self.locale, TextKey::SelfHealArmedFmt).replace("{secs}", &secs.to_string())
+                } else {
+                    tr(self.locale, TextKey::SelfHealRearmedFmt)
+                        .replace("{secs}", &secs.to_string())
+                        .replace("{n}", &attempts.to_string())
+                };
+                self.emit(ControllerEvent::SystemNotice(notice));
+            }
+            session_repair::TurnFailureClass::ContentPolicy => {
+                let streak_starting = self.consecutive_policy_failures == 0;
+                self.consecutive_policy_failures = self.consecutive_policy_failures.saturating_add(1);
+                if streak_starting {
+                    // Pin the rollback target at the start of the streak so a repair drops
+                    // every poisoned input of the failing run, not just the latest turn.
+                    self.policy_streak_target = self.pre_turn_head.clone();
+                }
+                if self.consecutive_policy_failures < session_repair::POLICY_FAILURE_THRESHOLD {
+                    return;
+                }
+                let Some(target) = self
+                    .policy_streak_target
+                    .as_ref()
+                    .or(self.pre_turn_head.as_ref())
+                else {
+                    return;
+                };
+                self.emit(ControllerEvent::RepairConfirmRequested(
+                    session_repair::PendingRepair {
+                        failures: self.consecutive_policy_failures,
+                        target_event_id: target.to_string(),
+                    },
+                ));
+            }
+            session_repair::TurnFailureClass::Other => {
+                self.consecutive_policy_failures = 0;
+                self.policy_streak_target = None;
+            }
+        }
+    }
+
+    /// Rolls the conversation back to `target` (conversation only — workspace files are
+    /// never touched) and updates metrics/history handles. `None` rolls back to the very
+    /// beginning (empty log head / empty history) for streaks starting on the first turn.
+    pub(super) async fn rollback_conversation_to(
+        &self,
+        target: Option<&qioqio_core::EventId>,
+    ) -> anyhow::Result<RollbackResult> {
+        let Some(target) = target else {
+            self.base_ctx.event_log.set_head(None).await?;
+            *self.history_plugin.history_handle().write().await = Vec::new();
+            let metrics = compute_lineage_metrics(
+                &[],
+                &self.profile.scenario.id,
+                &self.effective_default_role,
+                &self.default_model,
+            );
+            return Ok(RollbackResult {
+                // The log has no events left; surface the cleared state as a fresh head.
+                target_id: qioqio_core::EventId::from_string("<session-start>".to_owned()),
+                entries: Vec::new(),
+                metrics,
+            });
+        };
+        rollback_session_tree(
+            self.base_ctx.session.as_ref(),
+            &self.history_plugin.history_handle(),
+            target.as_str(),
+            &self.profile.scenario.id,
+            &self.effective_default_role,
+            &self.default_model,
+        )
+        .await
+    }
+
+    /// Handles the user's answer to the content-policy repair prompt.
+    pub(super) async fn handle_resolve_repair(&mut self, accept: bool) {
+        let failures = self.consecutive_policy_failures;
+        if accept {
+            // `None` streak target means the failing streak began on the session's first
+            // turn: rolling back to the very beginning (empty head) is the repair.
+            let target = self.policy_streak_target.take();
+            match self.rollback_conversation_to(target.as_ref()).await {
+                Ok(res) => {
+                    self.metrics = res.metrics.clone();
+                    self.sync_metrics_snapshot();
+                    self.consecutive_policy_failures = 0;
+                    self.policy_streak_target = None;
+                    self.emit(ControllerEvent::HistoryReplaced(res.entries.clone()));
+                    self.emit(ControllerEvent::MetricsUpdated(res.metrics.clone()));
+                    let files_note = tr(self.locale, TextKey::RepairDoneFmt)
+                        .replace("{event}", res.target_id.as_str());
+                    self.emit(ControllerEvent::SystemNotice(files_note));
+                }
+                Err(err) => {
+                    self.emit(ControllerEvent::ErrorNotice(format!(
+                        "repair rollback failed: {err}"
+                    )));
+                }
+            }
+        } else {
+            self.emit(ControllerEvent::SystemNotice(
+                tr(self.locale, TextKey::RepairDeclined)
+                    .replace("{n}", &failures.to_string()),
+            ));
+        }
+    }
+
     pub(super) async fn handle_blocked_net_event(&mut self, ev: BlockedNetEvent) {
         let _ = self
             .base_ctx
@@ -277,6 +417,7 @@ pub(super) async fn run_actor(
                 }
             }
         } else {
+            let heal_deadline = state.heal.as_ref().map(|h| h.retry_at);
             tokio::select! {
                 biased;
                 maybe_obs = obs_rx.recv() => if let Some(env) = maybe_obs && state.handle_observed_event(env) {
@@ -294,6 +435,12 @@ pub(super) async fn run_actor(
                 maybe_msg = actor_rx.recv() => match maybe_msg {
                     Some(msg) => if handle_actor_msg(&mut state, &mut active_turn, &mut obs_rx, &mut proxy_reg_rx, msg).await { break; },
                     None => break,
+                },
+                _ = tokio::time::sleep_until(heal_deadline.map_or_else(
+                    tokio::time::Instant::now,
+                    tokio::time::Instant::from_std,
+                )), if heal_deadline.is_some() => {
+                    run_self_heal_retry(&mut state, &mut active_turn).await;
                 }
             }
         }
@@ -358,6 +505,15 @@ async fn finish_active_turn(
     };
     match done {
         Ok(Ok(outcome)) => {
+            // A completed turn (verified or not) ends any pending self-heal cycle and
+            // resets the consecutive policy-failure streak.
+            if state.heal.take().is_some() {
+                state.emit(ControllerEvent::SystemNotice(
+                    tr(state.locale, TextKey::SelfHealRecovered).to_owned(),
+                ));
+            }
+            state.consecutive_policy_failures = 0;
+            state.policy_streak_target = None;
             state.handle_turn_verified_m5(&latest_lineage, outcome.verified);
             if !outcome.verified {
                 state.emit(ControllerEvent::SystemNotice(format!(
@@ -378,6 +534,7 @@ async fn finish_active_turn(
                 state.emit(ControllerEvent::SystemNotice("Turn cancelled.".to_owned()));
             } else {
                 state.emit(ControllerEvent::ErrorNotice(err.to_string()));
+                state.handle_turn_failure_recovery(&err);
             }
         }
         Err(_) => {
@@ -415,7 +572,61 @@ pub(super) async fn cancel_and_drain(
         let _ = active.done_rx.await;
         state.drain_observed(obs_rx);
     }
+    state.heal = None;
     let _ = state.lease_manager.revoke_all().await;
+}
+
+/// Fires when the self-heal retry deadline elapses with no active turn: rolls the failed
+/// turn's dangling events back (conversation only — files are never touched), then
+/// re-drives the pending prompt. Re-arms on failure, so retries continue indefinitely
+/// while `self_heal` stays enabled.
+async fn run_self_heal_retry(state: &mut ActorState, active_turn: &mut Option<ActiveTurn>) {
+    let Some(mut heal) = state.heal.take() else {
+        return;
+    };
+    if !session_repair::self_heal_enabled(&state.user_aux) {
+        state.emit(ControllerEvent::SystemNotice(
+            tr(state.locale, TextKey::SelfHealCancelled).to_owned(),
+        ));
+        return;
+    }
+    if active_turn.is_some() {
+        // A turn is running again (e.g. steering spawned one); keep the heal armed for
+        // the next idle window.
+        state.heal = Some(heal);
+        return;
+    }
+
+    // `None` rollback_target = the failed turn was the session's very first: clear the
+    // head entirely so the retry does not duplicate the poisoned input. Always roll back
+    // (conversation only — files are never touched).
+    match state.rollback_conversation_to(heal.rollback_target.as_ref()).await {
+        Ok(res) => {
+            state.metrics = res.metrics.clone();
+            state.sync_metrics_snapshot();
+            state.emit(ControllerEvent::HistoryReplaced(res.entries));
+            state.emit(ControllerEvent::MetricsUpdated(res.metrics));
+        }
+        Err(err) => {
+            // Retry anyway: a duplicated UserInput is recoverable, a dropped
+            // self-heal cycle is not.
+            state.emit(ControllerEvent::ErrorNotice(format!(
+                "self-heal rollback failed: {err}"
+            )));
+        }
+    }
+
+    let next_attempt = heal.attempts + 1;
+    state.emit(ControllerEvent::SystemNotice(
+        tr(state.locale, TextKey::SelfHealRetryFmt)
+            .replace("{n}", &next_attempt.to_string()),
+    ));
+    let prompt = heal.prompt.clone();
+    state.capture_turn_spawn_state(&prompt).await;
+    heal.rearm(session_repair::self_heal_interval(&state.user_aux));
+    state.heal = Some(heal);
+    state.emit(ControllerEvent::StatusChanged(RunUiState::Running));
+    *active_turn = Some(state.spawn_turn(prompt));
 }
 
 async fn handle_actor_msg(
@@ -451,6 +662,15 @@ async fn handle_actor_msg(
             if let Some(active) = active_turn {
                 let _ = active.cancel_tx.send(true);
             }
+            if state.heal.take().is_some() {
+                state.emit(ControllerEvent::SystemNotice(
+                    tr(state.locale, TextKey::SelfHealCancelled).to_owned(),
+                ));
+            }
+            false
+        }
+        ActorMessage::Command(ControllerCommand::ResolveRepair { accept }) => {
+            state.handle_resolve_repair(accept).await;
             false
         }
         ActorMessage::Command(ControllerCommand::CycleMode) => {

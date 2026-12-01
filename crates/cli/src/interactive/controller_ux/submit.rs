@@ -130,6 +130,12 @@ impl ActorState {
                         self.emit(ControllerEvent::ErrorNotice(err.to_string()));
                     }
                 } else {
+                    // New user input supersedes any pending self-heal retry.
+                    if self.heal.take().is_some() {
+                        self.emit(ControllerEvent::SystemNotice(
+                            tr(self.locale, TextKey::SelfHealCancelled).to_owned(),
+                        ));
+                    }
                     self.prepare_turn05_before_spawn(&raw).await;
                     let with_files = expand_at_file_references(&self.workdir, &raw);
                     let effective_prompt = if self.pending_bang_outputs.is_empty() {
@@ -138,6 +144,7 @@ impl ActorState {
                         let prefix = std::mem::take(&mut self.pending_bang_outputs).join("\n\n");
                         format!("{prefix}\n\n{with_files}")
                     };
+                    self.capture_turn_spawn_state(&effective_prompt).await;
                     self.emit(ControllerEvent::StatusChanged(RunUiState::Running));
                     *active_turn = Some(self.spawn_turn(effective_prompt));
                 }

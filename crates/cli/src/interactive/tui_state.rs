@@ -3,6 +3,8 @@ use std::time::Instant;
 
 use qioqio_core::{EventId, ReasoningEffort};
 use qioqio_profiles::{ProfileConfig, QioqioHome, UserAuxConfig};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
 
 use crate::auth::model_discovery::{DiscoveredModel, collect_local_model_candidates};
 use crate::auth::scanner::ScannerEnv;
@@ -39,6 +41,41 @@ use crate::interactive::settings::{
 };
 pub use crate::interactive::tui_text::{TranscriptItem, VisibleSlice, wrap_transcript_item};
 
+/// In-progress mouse drag selection over the rendered screen, in terminal cell coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MouseSelection {
+    pub start: Position,
+    pub end: Position,
+}
+
+impl MouseSelection {
+    /// Normalized inclusive cell bounds as `(x0, y0, x1, y1)`.
+    fn bounds(self) -> (u16, u16, u16, u16) {
+        let (x0, x1) = if self.start.x <= self.end.x {
+            (self.start.x, self.end.x)
+        } else {
+            (self.end.x, self.start.x)
+        };
+        let (y0, y1) = if self.start.y <= self.end.y {
+            (self.start.y, self.end.y)
+        } else {
+            (self.end.y, self.start.y)
+        };
+        (x0, y0, x1, y1)
+    }
+
+    fn to_rect(self) -> Rect {
+        let (x0, y0, x1, y1) = self.bounds();
+        let width = (u32::from(x1) - u32::from(x0) + 1).min(u32::from(u16::MAX)) as u16;
+        let height = (u32::from(y1) - u32::from(y0) + 1).min(u32::from(u16::MAX)) as u16;
+        Rect::new(x0, y0, width, height)
+    }
+}
+
+/// Cell style applied to the in-progress mouse drag selection (reverses each cell's colors).
+pub const MOUSE_SELECTION_STYLE: ratatui::style::Style = ratatui::style::Style::new()
+    .add_modifier(ratatui::style::Modifier::REVERSED);
+
 /// Complete UI state for the `ratatui` interactive `chat` frontend.
 pub struct ChatAppState {
     pub metrics: SessionMetrics,
@@ -50,6 +87,9 @@ pub struct ChatAppState {
     pub scroll_from_bottom: usize,
     pub auto_follow: bool,
     pub mouse_captured: bool,
+    pub mouse_selection: Option<MouseSelection>,
+    /// Snapshot of the last fully rendered frame, so mouse copy can read screen text between draws.
+    screen: Buffer,
     pub should_quit: bool,
     pub input: String,
     pub cursor_byte: usize,
@@ -63,6 +103,8 @@ pub struct ChatAppState {
     /// Non-blocking idle suggestion to run `/curate` (rendered above the composer).
     pub curate_hint: Option<String>,
     pub pending_interception: Option<InterceptionBanner>,
+    pub pending_repair: Option<crate::interactive::session_repair::PendingRepair>,
+    pub sandbox_status: Option<qioqio_plugins::m06_sandbox_isolation::SandboxStatus>,
     pub profile_snapshot: ProfileConfig,
     pub user_aux: UserAuxConfig,
     pub active_scope: SettingScope,
@@ -111,6 +153,8 @@ impl ChatAppState {
             scroll_from_bottom: 0,
             auto_follow: true,
             mouse_captured: true,
+            mouse_selection: None,
+            screen: Buffer::default(),
             should_quit: false,
             input: String::new(),
             cursor_byte: 0,
@@ -123,6 +167,8 @@ impl ChatAppState {
             pending_skill_patch: None,
             curate_hint: None,
             pending_interception: None,
+            pending_repair: None,
+            sandbox_status: None,
             profile_snapshot,
             user_aux: UserAuxConfig::default(),
             active_scope: SettingScope::Session,
@@ -488,7 +534,11 @@ impl ChatAppState {
     }
 
     pub fn open_rewind_mode_picker(&mut self, target_event_id: &str) {
-        let items = build_rewind_mode_items(target_event_id, self.locale);
+        let hazard = self
+            .workdir
+            .as_deref()
+            .is_some_and(crate::interactive::rewind::detect_shared_workspace_hazard);
+        let items = build_rewind_mode_items(target_event_id, self.locale, hazard);
         self.palette = Some(PaletteState::with_items(PaletteMode::RewindTimeline, items));
     }
 
@@ -571,6 +621,53 @@ impl ChatAppState {
         Some(seq)
     }
 
+    pub fn begin_mouse_selection(&mut self, x: u16, y: u16) {
+        let pos = Position { x, y };
+        self.mouse_selection = Some(MouseSelection {
+            start: pos,
+            end: pos,
+        });
+    }
+
+    pub fn drag_mouse_selection(&mut self, x: u16, y: u16) {
+        if let Some(sel) = self.mouse_selection.as_mut() {
+            sel.end = Position { x, y };
+        }
+    }
+
+    pub fn mouse_selection_rect(&self) -> Option<Rect> {
+        self.mouse_selection.map(MouseSelection::to_rect)
+    }
+
+    /// Snapshots the fully rendered frame so mouse copy can read screen text between draws.
+    pub fn snapshot_screen(&mut self, buf: &Buffer) {
+        self.screen = buf.clone();
+    }
+
+    /// Copies the mouse drag-selected screen region via OSC 52 and shows a success notice.
+    ///
+    /// Returns the OSC 52 sequence for the caller to emit. A selection that collapsed back to a
+    /// single cell (a plain click) cancels silently.
+    pub fn release_mouse_selection_osc52(&mut self) -> Option<String> {
+        let sel = self.mouse_selection.take()?;
+        if sel.start == sel.end {
+            return None;
+        }
+        let text = extract_selection_text(&self.screen, sel);
+        if text.is_empty() {
+            let notice = tr(self.locale, TextKey::Osc52NothingToCopy).to_owned();
+            self.transient_notice = Some(notice.clone());
+            self.push_system_notice(notice);
+            return None;
+        }
+        let seq = encode_osc52(&text);
+        let notice = tr(self.locale, TextKey::Osc52CopiedFmt)
+            .replace("{chars}", &text.chars().count().to_string());
+        self.transient_notice = Some(notice.clone());
+        self.push_system_notice(notice);
+        Some(seq)
+    }
+
     pub fn cycle_recent_model(&mut self) -> Option<String> {
         if self.user_aux.recent_models.is_empty() {
             return None;
@@ -635,4 +732,27 @@ impl ChatAppState {
             &env,
         ));
     }
+}
+
+/// Joins the cell symbols inside the normalized selection bounds, trimming trailing blanks and
+/// empty edge rows so the copied text matches what the user sees.
+fn extract_selection_text(buf: &Buffer, sel: MouseSelection) -> String {
+    let (x0, y0, x1, y1) = sel.bounds();
+    let mut lines: Vec<String> = Vec::new();
+    for y in y0..=y1 {
+        let mut line = String::new();
+        for x in x0..=x1 {
+            if buf.area.contains(Position { x, y }) {
+                line.push_str(buf[(x, y)].symbol());
+            }
+        }
+        lines.push(line.trim_end().to_owned());
+    }
+    while lines.first().is_some_and(String::is_empty) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
 }

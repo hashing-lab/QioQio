@@ -120,7 +120,8 @@ fn plain_hitl_approval_and_ask_user_parsing_and_fail_closed() {
         question: "Proceed?".to_owned(),
         options: vec!["staging".to_owned(), "prod".to_owned()],
         default_option: Some("staging".to_owned()),
-    };
+                high_risk: false,
+        };
     let (custom, _) = parse_ask_user_response(Ok("prod\n".to_owned()), &req_with_default);
     assert!(custom.answered);
     assert_eq!(custom.answer, "prod");

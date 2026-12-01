@@ -6,7 +6,7 @@ use crate::interactive::memory_history::{
     HistoryHit, build_history_palette_items, query_history_hits_for_ui,
 };
 use crate::interactive::palette::{PaletteMode, PaletteState};
-use crate::interactive::paste_pill::try_backspace_pill;
+use crate::interactive::paste_pill::{try_backspace_at_block, try_backspace_pill};
 use crate::interactive::slash::{SLASH_COMMANDS, SlashCommandSpec};
 use crate::interactive::tui_state::ChatAppState;
 use crate::interactive::tui_text::{
@@ -174,6 +174,12 @@ impl ChatAppState {
             ControllerEvent::InterceptionRequested(banner) => {
                 self.pending_interception = Some(banner);
             }
+            ControllerEvent::RepairConfirmRequested(repair) => {
+                self.pending_repair = Some(repair);
+            }
+            ControllerEvent::SandboxStatusChanged(status) => {
+                self.sandbox_status = Some(status);
+            }
             ControllerEvent::HudUpdated(mut hud) => {
                 let win = self.hud.context_window_override;
                 let override_lanes = self.hud.raw_lanes_override.clone();
@@ -324,9 +330,22 @@ impl ChatAppState {
     }
 
     pub fn backspace(&mut self) {
-        if !try_backspace_pill(&mut self.input, &mut self.cursor_byte, &mut self.paste_pills) {
-            text_backspace(&mut self.input, &mut self.cursor_byte);
+        if try_backspace_pill(&mut self.input, &mut self.cursor_byte, &mut self.paste_pills) {
+            return;
         }
+        if try_backspace_at_block(&mut self.input, &mut self.cursor_byte) {
+            return;
+        }
+        text_backspace(&mut self.input, &mut self.cursor_byte);
+    }
+
+    /// Backspace without the `@`-block short-circuit, used by the composer-linked file picker
+    /// where Backspace must keep trimming the live query character-by-character.
+    pub fn backspace_single_char(&mut self) {
+        if try_backspace_pill(&mut self.input, &mut self.cursor_byte, &mut self.paste_pills) {
+            return;
+        }
+        text_backspace(&mut self.input, &mut self.cursor_byte);
     }
 
     pub fn delete(&mut self) {

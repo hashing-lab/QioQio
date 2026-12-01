@@ -286,6 +286,7 @@ impl DaemonSessionBackend for ControllerDaemonBackend {
                 } else {
                     RewindMode::MemoryOnly
                 }),
+                force: false,
             },
             &self.ctrl,
         )

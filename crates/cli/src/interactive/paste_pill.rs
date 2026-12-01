@@ -94,6 +94,49 @@ pub fn try_backspace_pill(
     false
 }
 
+/// Handles atomic Backspace deletion of a composer `@<token>` file-reference block.
+///
+/// A block is a whitespace-delimited token starting with `@` at a token boundary. Backspace
+/// removes the whole block when the cursor sits on or after its first path character; a bare
+/// `@` that was just typed (cursor directly after it) still deletes one plain character.
+/// Returns `true` if an `@` block was deleted.
+pub fn try_backspace_at_block(input: &mut String, cursor_byte: &mut usize) -> bool {
+    let Some((at, token_end)) = find_at_token_block(input, *cursor_byte) else {
+        return false;
+    };
+    input.drain(at..token_end);
+    *cursor_byte = at;
+    true
+}
+
+/// Locates the `@<token>` block around the cursor as an exclusive byte range `(at, token_end)`.
+///
+/// Mirrors `expand_at_file_references` tokenization: tokens are whitespace-delimited and the `@`
+/// must open a token (`foo@bar` is not a reference). Multi-byte whitespace (NBSP / U+3000)
+/// steps over the whole character.
+fn find_at_token_block(input: &str, cursor_byte: usize) -> Option<(usize, usize)> {
+    let cur = cursor_byte.min(input.len());
+    if !input.is_char_boundary(cur) {
+        return None;
+    }
+    let before = &input[..cur];
+    let at = before
+        .rfind(char::is_whitespace)
+        .map_or(0, |idx| idx + before[idx..].chars().next().map_or(0, char::len_utf8));
+    if !before[at..].starts_with('@') {
+        return None;
+    }
+    // Cursor directly after the '@' has no block content before it yet: delete one plain char
+    // (and, with the file picker open, let the palette handle closing as before).
+    if cur <= at + '@'.len_utf8() {
+        return None;
+    }
+    let rest = &input[at..];
+    let token_end = at + rest.find(char::is_whitespace).unwrap_or(rest.len());
+    debug_assert!(input.is_char_boundary(token_end));
+    Some((at, token_end))
+}
+
 /// Expands all paste pills in `input` back to their full `raw_text` payloads and resets state.
 pub fn take_expanded_text(
     input: &mut String,

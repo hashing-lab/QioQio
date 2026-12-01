@@ -1,5 +1,9 @@
 # Build outputs
 /target/
+/dist/
+
+# Agent tooling session state
+.zcode/
 
 # Runtime harness state & worktrees
 .qioqio/

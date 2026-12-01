@@ -8,7 +8,9 @@ pub mod local;
 pub mod net_proxy;
 pub mod net_proxy_guard;
 pub mod os_sandbox;
+pub mod sandbox_mode;
 pub mod snapshot;
+pub mod toolchain_caches;
 pub mod worktree;
 
 pub use qioqio_core::{SandboxKind, SandboxProvider, SnapshotCapable, WorktreeMergeQueue};
@@ -26,11 +28,19 @@ pub use net_proxy::{
 };
 pub use os_sandbox::{
     LocalSandboxConfig, OsNetworkMode, SandboxPolicyInputs, SandboxedPtyOutput,
-    StreamingExecOutcome, ensure_os_sandbox_supported, run_confined_streaming,
-    run_local_sandboxed_pty, run_sandboxed_exec,
+    StreamingExecOutcome, ensure_os_sandbox_supported, permissive_confinement_mode,
+    run_confined_streaming, run_local_sandboxed_pty, run_sandboxed_exec,
 };
+pub use rightkit_sandbox::ConfinementMode;
 pub use snapshot::{
     FirecrackerSnapshotConfig, FirecrackerSnapshotStub, NoopSnapshotProvider,
     OverlayFsSnapshotConfig, OverlayFsSnapshotStub, WorktreeSnapshotProvider,
+};
+pub use sandbox_mode::SandboxMode;
+pub use toolchain_caches::{
+    GUARD_READ_SHADOW_PATTERNS, GUARD_SYSTEM_DENY_WRITE_DIRS, clear_session_roots,
+    credential_deny_read_paths, guard_deny_write_paths, guard_read_shadow_patterns,
+    grant_session_root, lookup_session_roots, poisoning_protected_write_paths,
+    revoke_session_root,
 };
 pub use worktree::GitWorktreeProvider;

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use anyhow::{Result, bail};
 use qioqio_core::{
@@ -9,7 +10,8 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::auth::store::{set_toml_subtable_value, update_user_config};
-use crate::i18n::{TextKey, tr};
+use crate::i18n::{Locale, TextKey, tr};
+use qioqio_plugins::m06_sandbox_isolation::SandboxStatus;
 use crate::interactive::bang_exec::{BangCommand, parse_bang_command, run_bang_in_sandbox};
 use crate::interactive::clipboard_notify::{encode_osc52, extract_last_code_or_reply};
 use crate::interactive::controller::{ActiveTurn, ActorState, ControllerEvent, ProxyObserverRx};
@@ -17,7 +19,8 @@ use crate::interactive::file_picker::expand_at_file_references;
 use crate::interactive::history::{RunUiState, build_transcript_from_lineage};
 use crate::interactive::hud::format_hud_plain;
 use crate::interactive::rewind::{
-    build_rewind_timeline, execute_rewind, save_turn_snapshots,
+    build_rewind_timeline, collect_files_touched_from_lineage, execute_rewind,
+    load_files_touched, save_files_touched, save_turn_snapshots,
 };
 use crate::interactive::session_ops::{
     discover_sessions_with_home, switch_to_new_session, switch_to_resumed_session,
@@ -252,6 +255,18 @@ impl ActorState {
             Some(hid) => self.base_ctx.event_log.lineage(hid).await.unwrap_or_default(),
             None => Vec::new(),
         };
+        // Maintain the session-scoped file manifest (best-effort, structured tools only)
+        // so a later rewind can report what this session touched.
+        {
+            let mut files = load_files_touched(&self.session_dir);
+            let before = files.len();
+            collect_files_touched_from_lineage(&lineage, &mut files);
+            if files.len() != before
+                && let Err(err) = save_files_touched(&self.session_dir, &files)
+            {
+                tracing::warn!(error = %err, "failed to persist files_touched.json");
+            }
+        }
         let timeline = build_rewind_timeline(&lineage, &self.turn_snapshots);
         self.emit(ControllerEvent::RewindTimelineUpdated(timeline));
     }
@@ -371,7 +386,7 @@ impl ActorState {
                     self.locale,
                 )))
             }
-            SlashCommand::Rewind { target, mode } => {
+            SlashCommand::Rewind { target, mode, force } => {
                 if has_active_turn {
                     bail!("{}", tr(self.locale, TextKey::RewindActiveTurnRejected));
                 }
@@ -398,6 +413,9 @@ impl ActorState {
                             &self.turn_snapshots,
                             &tgt,
                             m,
+                            force,
+                            &self.workdir,
+                            &self.session_dir,
                             &self.profile.scenario.id,
                             &self.effective_default_role,
                             &self.default_model,
@@ -420,6 +438,88 @@ impl ActorState {
                         nodes: timeline,
                         preselected_target: None,
                     }),
+                }
+            }
+            SlashCommand::Sandbox(arg) => {
+                let tail = arg.as_deref().map(str::trim).unwrap_or("");
+                if tail.is_empty() {
+                    let status = self.persistent_sandbox.sandbox_status();
+                    self.emit(ControllerEvent::SandboxStatusChanged(status.clone()));
+                    return Ok(SlashOutcome::Output(format_sandbox_status_text(
+                        &status,
+                        self.locale,
+                    )));
+                }
+                let (cmd, rest) = tail.split_once(char::is_whitespace).unwrap_or((tail, ""));
+                match cmd.to_ascii_lowercase().as_str() {
+                    "guard" | "ws" | "workspace_write" | "workspace-write" => {
+                        let status = self
+                            .persistent_sandbox
+                            .set_sandbox_mode(qioqio_sandbox::SandboxMode::Guard);
+                        self.emit(ControllerEvent::SandboxStatusChanged(status.clone()));
+                        Ok(SlashOutcome::Output(format_sandbox_switched_text(
+                            &status,
+                            self.locale,
+                        )))
+                    }
+                    "strict" | "strict_untrusted" | "strict-untrusted" => {
+                        let status = self
+                            .persistent_sandbox
+                            .set_sandbox_mode(qioqio_sandbox::SandboxMode::StrictUntrusted);
+                        self.emit(ControllerEvent::SandboxStatusChanged(status.clone()));
+                        Ok(SlashOutcome::Output(format_sandbox_switched_text(
+                            &status,
+                            self.locale,
+                        )))
+                    }
+                    "off" => {
+                        let status = self
+                            .persistent_sandbox
+                            .set_sandbox_mode(qioqio_sandbox::SandboxMode::Off);
+                        self.emit(ControllerEvent::SandboxStatusChanged(status.clone()));
+                        Ok(SlashOutcome::Output(format_sandbox_switched_text(
+                            &status,
+                            self.locale,
+                        )))
+                    }
+                    "cross-warn" => {
+                        let arg = rest.trim().to_ascii_lowercase();
+                        let enabled = match arg.as_str() {
+                            "on" | "1" | "true" => Some(true),
+                            "off" | "0" | "false" => Some(false),
+                            _ => None,
+                        };
+                        let Some(enabled) = enabled else {
+                            bail!("{}", tr(self.locale, TextKey::SandboxInvalidArgErr));
+                        };
+                        let status = self
+                            .persistent_sandbox
+                            .set_cross_workspace_write_prompt(enabled)?;
+                        self.emit(ControllerEvent::SandboxStatusChanged(status.clone()));
+                        Ok(SlashOutcome::Output(
+                            tr(self.locale, TextKey::SandboxCrossWarnFmt)
+                                .replace("{state}", if enabled { "on" } else { "off" }),
+                        ))
+                    }
+                    "allow" => {
+                        let path = rest.trim();
+                        if path.is_empty() {
+                            bail!(
+                                "{}",
+                                tr(self.locale, TextKey::SandboxInvalidArgErr)
+                            );
+                        }
+                        let canon = self
+                            .persistent_sandbox
+                            .allow_session_path(Path::new(path))?;
+                        let status = self.persistent_sandbox.sandbox_status();
+                        self.emit(ControllerEvent::SandboxStatusChanged(status));
+                        Ok(SlashOutcome::Output(
+                            tr(self.locale, TextKey::SandboxAllowedFmt)
+                                .replace("{path}", &canon.display().to_string()),
+                        ))
+                    }
+                    _ => bail!("{}", tr(self.locale, TextKey::SandboxInvalidArgErr)),
                 }
             }
             SlashCommand::New => {
@@ -516,6 +616,29 @@ impl ActorState {
         }
     }
 
+}
+
+
+/// Renders `/sandbox` status: badge, tier, OS backend, and session write grants.
+fn format_sandbox_status_text(status: &SandboxStatus, locale: Locale) -> String {
+    let badge = status.mode.badge(status.backend == "os");
+    let grants = if status.session_allowed_paths.is_empty() {
+        tr(locale, TextKey::SandboxNoGrants).to_owned()
+    } else {
+        status.session_allowed_paths.join(", ")
+    };
+    tr(locale, TextKey::SandboxStatusFmt)
+        .replace("{badge}", &badge)
+        .replace("{mode}", &status.mode.to_string())
+        .replace("{backend}", &status.backend)
+        .replace("{grants}", &grants)
+}
+
+fn format_sandbox_switched_text(status: &SandboxStatus, locale: Locale) -> String {
+    let badge = status.mode.badge(status.backend == "os");
+    tr(locale, TextKey::SandboxSwitchedFmt)
+        .replace("{badge}", &badge)
+        .replace("{mode}", &status.mode.to_string())
 }
 
 mod submit;

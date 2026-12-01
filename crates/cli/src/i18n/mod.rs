@@ -150,6 +150,13 @@ pub enum TextKey {
     CmdStatus,
     CmdDoctor,
     CmdRewind,
+    CmdSandbox,
+    SandboxStatusFmt,
+    SandboxSwitchedFmt,
+    SandboxAllowedFmt,
+    SandboxInvalidArgErr,
+    SandboxCrossWarnFmt,
+    SandboxNoGrants,
     CmdDistill,
     CmdNew,
     CmdResume,
@@ -290,6 +297,18 @@ pub enum TextKey {
     BangLocalOnlyNote,
     NotifyTurnDone,
     NotifyHitlNeeded,
+
+    // Session self-heal (quota retry) & content-policy repair
+    SelfHealArmedFmt,
+    SelfHealRearmedFmt,
+    SelfHealRetryFmt,
+    SelfHealRecovered,
+    SelfHealCancelled,
+    RepairPromptFmt,
+    RepairHint,
+    RepairDoneFmt,
+    RepairDeclined,
+    RepairNoTarget,
 
     // M5: Actionable Interception Banner & /distill (ACE-Lite)
     InterceptionNetHeaderFmt,

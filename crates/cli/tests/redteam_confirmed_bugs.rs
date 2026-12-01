@@ -199,7 +199,8 @@ fn bug_cli_03_ask_user_default_option_overrides_highlighted_selection() {
                 question: "Deploy to production now?".to_owned(),
                 options: vec!["yes".to_owned(), "no".to_owned()],
                 default_option: Some("yes".to_owned()),
-            },
+                    high_risk: false,
+    },
             reply: tx,
         },
     );

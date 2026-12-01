@@ -24,6 +24,10 @@ pub fn extract_user_aux_config(table: &mut toml::Table) -> UserAuxConfig {
         .or_else(|| lookup_bool(ui.as_ref(), "bell_on_idle"));
     let hud_enabled = lookup_bool(ux.as_ref(), "hud_enabled")
         .or_else(|| lookup_bool(ui.as_ref(), "hud_enabled"));
+    let self_heal = lookup_bool(ux.as_ref(), "self_heal")
+        .or_else(|| lookup_bool(ui.as_ref(), "self_heal"));
+    let self_heal_interval_secs = lookup_u64(ux.as_ref(), "self_heal_interval_secs")
+        .or_else(|| lookup_u64(ui.as_ref(), "self_heal_interval_secs"));
     let recent_models = lookup_string_vec(ux.as_ref(), "recent_models")
         .or_else(|| lookup_string_vec(ui.as_ref(), "recent_models"))
         .unwrap_or_default();
@@ -33,6 +37,8 @@ pub fn extract_user_aux_config(table: &mut toml::Table) -> UserAuxConfig {
         default_ui,
         bell_on_idle,
         hud_enabled,
+        self_heal,
+        self_heal_interval_secs,
         recent_models,
         ui,
         ux,
@@ -60,6 +66,13 @@ fn lookup_str(table: Option<&toml::Table>, key: &str) -> Option<String> {
 
 fn lookup_bool(table: Option<&toml::Table>, key: &str) -> Option<bool> {
     table?.get(key)?.as_bool()
+}
+
+fn lookup_u64(table: Option<&toml::Table>, key: &str) -> Option<u64> {
+    let v = table?.get(key)?;
+    v.as_integer()
+        .and_then(|i| u64::try_from(i).ok())
+        .filter(|&secs| secs > 0)
 }
 
 fn lookup_string_vec(table: Option<&toml::Table>, key: &str) -> Option<Vec<String>> {

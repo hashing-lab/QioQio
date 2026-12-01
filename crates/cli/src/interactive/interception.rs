@@ -168,6 +168,16 @@ pub async fn handle_net_interception_choice(
         return Ok(target.trim().to_owned());
     }
     let host = extract_target_host(target)?;
+    // Cloud-metadata approvals live in dedicated bypass sets: `normalize_domain_entry`
+    // refuses metadata hosts on purpose, so the plain domain allowlist cannot unblock them.
+    if qioqio_sandbox::is_cloud_metadata_host(&host) {
+        match choice {
+            InterceptionChoice::AllowOnce => proxy.add_metadata_bypass_once(&host).await,
+            InterceptionChoice::AllowSession => proxy.add_metadata_bypass(&host).await,
+            InterceptionChoice::KeepBlocked => {}
+        }
+        return Ok(host);
+    }
     match choice {
         InterceptionChoice::AllowOnce => {
             proxy.add_allowed_domain_once(&host).await;

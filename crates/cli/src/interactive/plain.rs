@@ -67,6 +67,7 @@ struct PlainLoopState {
     active_locale: Locale,
     bell_on_idle: bool,
     pending_interception: Option<InterceptionBanner>,
+    pending_repair: Option<crate::interactive::session_repair::PendingRepair>,
     focused_lane: Option<String>,
 }
 
@@ -141,6 +142,7 @@ pub async fn run_plain_with_driver_and_setup(
         active_locale: controller.locale(),
         bell_on_idle: true,
         pending_interception: None,
+        pending_repair: None,
         focused_lane: None,
     };
     let mut initial_quit = false;
@@ -325,6 +327,29 @@ pub async fn run_plain_with_driver_and_setup(
                             let _ = io::stdout().flush();
                             continue;
                         }
+                        if loop_state.pending_repair.is_some() {
+                            let low = line.trim().to_ascii_lowercase();
+                            match low.as_str() {
+                                "y" | "yes" | "1" | "是" | "回滚" => {
+                                    loop_state.pending_repair = None;
+                                    if let Err(err) = controller.resolve_repair(true) {
+                                        println!("[error] {err}");
+                                    }
+                                }
+                                "" | "n" | "no" | "2" | "否" | "保留" => {
+                                    loop_state.pending_repair = None;
+                                    if let Err(err) = controller.resolve_repair(false) {
+                                        println!("[error] {err}");
+                                    }
+                                }
+                                _ => println!(
+                                    "  {}",
+                                    tr(loop_state.active_locale, TextKey::RepairHint)
+                                ),
+                            }
+                            let _ = io::stdout().flush();
+                            continue;
+                        }
                         if parse_bang_command(&line).is_some() {
                             driver.add_history(line.clone());
                             controller.submit_input(line).await?;
@@ -481,6 +506,35 @@ fn handle_plain_event(
                 format_interception_banner_plain(&banner, loop_state.active_locale)
             );
             loop_state.pending_interception = Some(banner);
+        }
+        ControllerEvent::RepairConfirmRequested(repair) => {
+            let locale = loop_state.active_locale;
+            println!(
+                "! {}",
+                tr(locale, TextKey::RepairPromptFmt).replace("{n}", &repair.failures.to_string())
+            );
+            println!("  {}", tr(locale, TextKey::RepairHint));
+            loop_state.pending_repair = Some(repair);
+        }
+        ControllerEvent::SandboxStatusChanged(status) => {
+            let badge = status.mode.badge(status.backend == "os");
+            println!(
+                "{} · {} · {}",
+                badge,
+                status.backend,
+                tr(loop_state.active_locale, TextKey::SandboxStatusFmt)
+                    .replace("{badge}", &badge)
+                    .replace("{mode}", &status.mode.to_string())
+                    .replace("{backend}", &status.backend)
+                    .replace(
+                        "{grants}",
+                        &if status.session_allowed_paths.is_empty() {
+                            tr(loop_state.active_locale, TextKey::SandboxNoGrants).to_owned()
+                        } else {
+                            status.session_allowed_paths.join(", ")
+                        }
+                    )
+            );
         }
         ControllerEvent::SettingsSynced { user_aux, .. } => {
             loop_state.bell_on_idle = user_aux.bell_on_idle.unwrap_or(true);

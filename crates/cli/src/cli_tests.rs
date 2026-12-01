@@ -48,6 +48,7 @@ impl Drop for UnitTempDir {
 
 pub(super) fn base_run_args(workdir: &Path, session_dir: &Path, mock_script: &Path) -> RunArgs {
     RunArgs {
+        no_sandbox: false,
         profile: "software-dev".to_owned(),
         model_profile: None,
         profile_overlays: Vec::new(),

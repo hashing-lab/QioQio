@@ -321,12 +321,18 @@ stop_verify_commands = []
         );
     }
 
-    // Physical OS sandbox isolation for bash_pty (cannot read/write outside workspace)
+    // bash_pty under the default `guard` tier: default-allow posture. Outside-workspace
+    // reads and ordinary writes go through untouched (zero false positives — the whole
+    // point of the denylist-only redesign); only the narrow deny-write blacklist stops
+    // subprocess writes (covered by the m06 unit tests and the sandbox-crate suite).
     {
         let root = setup_ws("m1_it6_native_os_phys");
         let ws = root.path().join("ws");
         let outside_write = root.path().join("outside_bash.txt");
         let outside_read = root.path().join("outside_secret.txt");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(&outside_read, "OUTSIDE_OK_GUARD_READ
+").unwrap();
         let sess_dir = root.mkdir("sess");
         let overlay = write_overlay_toml(&root, "native.toml", native_overlay_body);
         let script = MockScriptBuilder::new()
@@ -362,14 +368,14 @@ stop_verify_commands = []
             .run();
         assert!(out.success, "run failed: {}", out.stderr);
         assert!(
-            !outside_write.exists(),
-            "OS sandbox must block outside workspace write"
+            outside_write.exists(),
+            "guard default-allow: ordinary outside writes must go through"
         );
         let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
         let log_blob = serde_json::to_string(&events).unwrap();
         assert!(
-            !log_blob.contains("OUTSIDE"),
-            "OS sandbox must block reading outside_secret.txt"
+            log_blob.contains("OUTSIDE_OK_GUARD_READ"),
+            "guard keeps reads open: outside_secret.txt must stay readable"
         );
     }
 

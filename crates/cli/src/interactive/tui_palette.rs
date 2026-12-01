@@ -121,6 +121,7 @@ pub fn execute_composer_submission(state: &mut ChatAppState, text: String) -> Tu
         Ok(Some(SlashCommand::Rewind {
             target: None,
             mode: None,
+            ..
         })) if !state.rewind_nodes.is_empty() => {
             state.open_rewind_picker();
             TuiAction::Redraw
@@ -269,7 +270,9 @@ pub fn handle_palette_key(state: &mut ChatAppState, key: KeyEvent) -> TuiAction 
         }
         KeyCode::Backspace => {
             if let Some(at_pos) = palette.at_composer_linked {
-                state.backspace();
+                // Keep trimming the live query one char at a time while the picker is open;
+                // whole-block @ deletion only applies in the plain composer (tui_keys).
+                state.backspace_single_char();
                 if state.cursor_byte <= at_pos
                     || !state.input.get(at_pos..).is_some_and(|s| s.starts_with('@'))
                 {

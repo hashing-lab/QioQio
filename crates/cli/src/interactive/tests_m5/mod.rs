@@ -147,7 +147,8 @@ async fn interception_proxy_allow_once_session_wildcard_and_metadata() {
     let proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
         allowed_domains: vec!["only.allowed.local".to_owned()],
         allowed_cidrs: Vec::new(),
-    })
+        allow_all: false,
+        })
     .await
     .expect("start proxy");
     let mut blocked_rx = proxy.subscribe_blocked();

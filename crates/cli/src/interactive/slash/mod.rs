@@ -43,6 +43,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/model", usage: "/model [name]", description: "Select model ID or adjust reasoning effort", desc_key: TextKey::CmdModel },
     SlashCommandSpec { name: "/effort", usage: "/effort <low|medium|high|max>", description: "Set reasoning effort (low | medium | high | max)", desc_key: TextKey::CmdEffort },
     SlashCommandSpec { name: "/rewind", usage: "/rewind", description: "Rewind conversation memory and/or workspace snapshot", desc_key: TextKey::CmdRewind },
+    SlashCommandSpec { name: "/sandbox", usage: "/sandbox [guard|strict|off|allow <path>|cross-warn on|off]", description: "Show or hot-switch the sandbox tier; grant session paths", desc_key: TextKey::CmdSandbox },
     SlashCommandSpec { name: "/distill", usage: "/distill [skill-name]", description: "Distill verified troubleshooting into a reusable SKILL.md", desc_key: TextKey::CmdDistill },
     SlashCommandSpec { name: "/new", usage: "/new", description: "Start a fresh interactive session", desc_key: TextKey::CmdNew },
     SlashCommandSpec { name: "/resume", usage: "/resume", description: "Resume an existing session from history", desc_key: TextKey::CmdResume },
@@ -95,7 +96,12 @@ pub enum SlashCommand {
     Rewind {
         target: Option<String>,
         mode: Option<RewindMode>,
+        force: bool,
     },
+    /// `/sandbox [guard|strict|off|allow <path>|cross-warn on|off]` — show or hot-switch
+    /// the sandbox tier (`guard` is the denylist-only default; `ws` stays as a legacy
+    /// alias), grant a session path, or toggle the cross-workspace write reminder.
+    Sandbox(Option<String>),
     New,
     Resume(Option<String>),
     Copy,
@@ -277,8 +283,15 @@ pub fn parse_slash_command_localized(
             _ => Err("usage: /effort [low|medium|high|max]".to_owned()),
         },
         "/rewind" => {
-            let (target, mode) = parse_rewind_args(&parts[1..], locale)?;
-            Ok(Some(SlashCommand::Rewind { target, mode }))
+            let (target, mode, force) = parse_rewind_args(&parts[1..], locale)?;
+            Ok(Some(SlashCommand::Rewind { target, mode, force }))
+        }
+        "/sandbox" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim())
+                .filter(|s| !s.is_empty());
+            Ok(Some(SlashCommand::Sandbox(tail.map(str::to_owned))))
         }
         "/distill" => match parts.as_slice() {
             [_] => Ok(Some(SlashCommand::Distill(None))),

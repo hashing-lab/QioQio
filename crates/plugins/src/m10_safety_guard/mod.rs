@@ -53,6 +53,10 @@ pub struct AskUserRequest {
     pub question: String,
     pub options: Vec<String>,
     pub default_option: Option<String>,
+    /// High-risk escalation: the UI renders a red alert banner, the default stays on the
+    /// safe option, and the caller runs a second confirmation before granting.
+    #[serde(default)]
+    pub high_risk: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskUserResponse {

@@ -43,7 +43,8 @@ async fn t1_f04_02_scoped_net_proxy_live_allowlist_and_blocked_event_stream() {
     let policy = ScopedNetworkPolicy {
         allowed_domains: vec!["already.allowed".to_owned()],
         allowed_cidrs: vec![],
-    };
+        allow_all: false,
+        };
     let proxy = ScopedNetProxy::start(policy).await.expect("start proxy");
     let mut rx = proxy.subscribe_blocked();
 

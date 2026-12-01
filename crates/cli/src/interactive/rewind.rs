@@ -179,7 +179,7 @@ fn extract_changed_paths(tool_name: &str, args: &serde_json::Value, changed: &mu
         }
     }
     if tool_name == "apply_patch"
-        && let Some(patch) = args.get("patch").and_then(|v| v.as_str())
+        && let Some(patch) = args.get("patch").and_then(|v: &serde_json::Value| v.as_str())
     {
         for line in patch.lines() {
             let trimmed = line.trim_start();
@@ -191,6 +191,18 @@ fn extract_changed_paths(tool_name: &str, args: &serde_json::Value, changed: &mu
                 let p = rest.trim();
                 if !p.is_empty() {
                     changed.insert(p.to_owned());
+                }
+            }
+        }
+        // The real `apply_patch` tool consumes unified diffs: harvest `+++ b/<path>`
+        // headers (skipping `/dev/null`) the same way `parse_unified_diff` does.
+        for line in patch.lines() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("+++ ") {
+                let target = rest.split_whitespace().next().unwrap_or("").trim();
+                let clean = target.strip_prefix("b/").unwrap_or(target);
+                if !clean.is_empty() && clean != "/dev/null" && !clean.starts_with('/') {
+                    changed.insert(clean.to_owned());
                 }
             }
         }
@@ -257,15 +269,16 @@ pub fn build_rewind_timeline(
 pub fn parse_rewind_args(
     args: &[&str],
     locale: Locale,
-) -> std::result::Result<(Option<String>, Option<RewindMode>), String> {
+) -> std::result::Result<(Option<String>, Option<RewindMode>, bool), String> {
     let mut positional: Vec<&str> = Vec::new();
     let mut mode: Option<RewindMode> = None;
+    let mut force = false;
     let mut i = 0usize;
     while i < args.len() {
         let tok = args[i];
         if tok == "--mode" {
             let Some(val) = args.get(i + 1) else {
-                return Err("usage: /rewind [<turn_or_event_id>] [--mode 1|2]".to_owned());
+                return Err("usage: /rewind [<turn_or_event_id>] [--mode 1|2] [--force]".to_owned());
             };
             let parsed = RewindMode::parse(val)
                 .ok_or_else(|| tr(locale, TextKey::RewindInvalidModeErr).to_owned())?;
@@ -276,8 +289,11 @@ pub fn parse_rewind_args(
                 .ok_or_else(|| tr(locale, TextKey::RewindInvalidModeErr).to_owned())?;
             mode = Some(parsed);
             i += 1;
+        } else if tok == "--force" {
+            force = true;
+            i += 1;
         } else if tok.starts_with('-') {
-            return Err("usage: /rewind [<turn_or_event_id>] [--mode 1|2]".to_owned());
+            return Err("usage: /rewind [<turn_or_event_id>] [--mode 1|2] [--force]".to_owned());
         } else {
             positional.push(tok);
             i += 1;
@@ -285,14 +301,66 @@ pub fn parse_rewind_args(
     }
 
     match positional.as_slice() {
-        [] => Ok((None, mode)),
-        [target] => Ok((Some((*target).to_owned()), mode)),
+        [] => Ok((None, mode, force)),
+        [target] => Ok((Some((*target).to_owned()), mode, force)),
         [target, raw_mode] if mode.is_none() => {
             let parsed = RewindMode::parse(raw_mode)
                 .ok_or_else(|| tr(locale, TextKey::RewindInvalidModeErr).to_owned())?;
-            Ok((Some((*target).to_owned()), Some(parsed)))
+            Ok((Some((*target).to_owned()), Some(parsed), force))
         }
-        _ => Err("usage: /rewind [<turn_or_event_id>] [--mode 1|2]".to_owned()),
+        _ => Err("usage: /rewind [<turn_or_event_id>] [--mode 1|2] [--force]".to_owned()),
+    }
+}
+
+/// Returns `true` when more than one session has run in this shared workdir: a whole-tree
+/// workspace restore (`/rewind --mode 2`) would then discard other sessions' uncommitted
+/// file changes, so it needs explicit `--force`.
+pub fn detect_shared_workspace_hazard(workdir: &Path) -> bool {
+    let sessions = workdir.join(".qioqio").join("sessions");
+    let Ok(rd) = std::fs::read_dir(&sessions) else {
+        return false;
+    };
+    rd.flatten().filter(|e| e.path().is_dir()).count() > 1
+}
+
+/// Loads this session's cumulative `files_touched.json` manifest (session-scoped by
+/// construction: derived only from this session's own event log).
+pub fn load_files_touched(session_dir: &Path) -> BTreeSet<String> {
+    let Ok(raw) = std::fs::read_to_string(session_dir.join("files_touched.json")) else {
+        return BTreeSet::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// Persists the session file manifest atomically to `<session_dir>/files_touched.json`.
+pub fn save_files_touched(session_dir: &Path, files: &BTreeSet<String>) -> Result<()> {
+    let path = session_dir.join("files_touched.json");
+    let tmp = session_dir.join("files_touched.json.tmp");
+    let json = serde_json::to_string_pretty(files)?;
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Extends `files` with every workspace path this session's lineage shows as changed by
+/// the structured write tools. Best-effort by design: shell-mediated writes are invisible.
+pub fn collect_files_touched_from_lineage(lineage: &[EventEnvelope], files: &mut BTreeSet<String>) {
+    for ev in lineage {
+        match &ev.payload {
+            EventPayload::ToolCall { tool_name, arguments, .. } => {
+                extract_changed_paths(tool_name, arguments, files);
+            }
+            // Resolved absolute paths recorded by the tools themselves (write / hashline_edit)
+            // take precedence over the relative argument form.
+            EventPayload::ToolResult { output, .. } => {
+                if let Some(p) = output.metadata.get("path").and_then(|v| v.as_str())
+                    && !p.trim().is_empty()
+                {
+                    files.insert(p.trim().to_owned());
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -338,6 +406,9 @@ pub(crate) async fn execute_rewind(
     turn_snapshots: &BTreeMap<String, SnapshotId>,
     raw_target: &str,
     mode: RewindMode,
+    force: bool,
+    workdir: &Path,
+    session_dir: &Path,
     profile_id: &str,
     role: &str,
     default_model: &str,
@@ -375,7 +446,20 @@ pub(crate) async fn execute_rewind(
         (node_opt.map(|n| n.turn_index), eid, snap)
     };
 
+    // Session-scoped file manifest, derived from this session's own lineage only.
+    let mut files_touched = load_files_touched(session_dir);
+    collect_files_touched_from_lineage(&lineage, &mut files_touched);
+    let _ = save_files_touched(session_dir, &files_touched);
+
     if mode == RewindMode::MemoryAndWorkspace {
+        if detect_shared_workspace_hazard(workdir) && !force {
+            bail!(
+                "shared-workspace hazard: >1 session has run in this workdir; \
+                 --mode 2 restores a whole-tree snapshot that discards other sessions' \
+                 file changes. Re-run with --force to proceed, or use --mode 1 \
+                 (conversation only, files untouched)."
+            );
+        }
         if !has_real_snapshot_provider {
             bail!("{}", tr(locale, TextKey::RewindNoSnapshotProviderWarn));
         }
@@ -410,8 +494,24 @@ pub(crate) async fn execute_rewind(
         RewindMode::MemoryOnly => "memory only",
         RewindMode::MemoryAndWorkspace => "memory + workspace snapshot",
     };
+    let files_note = if files_touched.is_empty() {
+        String::new()
+    } else {
+        let preview: Vec<&str> = files_touched.iter().take(5).map(String::as_str).collect();
+        let more = files_touched.len() - preview.len();
+        let more_tag = if more > 0 {
+            format!(" (+{more} more)")
+        } else {
+            String::new()
+        };
+        format!(
+            " Session touched {} file(s) (all left untouched): {}{more_tag}.",
+            files_touched.len(),
+            preview.join(", ")
+        )
+    };
     let notice = format!(
-        "Rewound {turn_desc}({mode_desc}) to event '{}'.",
+        "Rewound {turn_desc}({mode_desc}) to event '{}'.{files_note}",
         res.target_id
     );
     Ok((

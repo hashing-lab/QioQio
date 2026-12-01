@@ -88,7 +88,8 @@ async fn t2_f1_03_proxy_metadata_get_returns_403_with_prefix_at_byte_0() {
     let proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
         allowed_domains: vec![],
         allowed_cidrs: vec!["0.0.0.0/0".parse().unwrap()],
-    })
+        allow_all: false,
+        })
     .await
     .unwrap();
     let auth = b64(&format!("qioqio:{}", proxy.token()));
@@ -217,6 +218,7 @@ async fn t2_f2_01_qps_burst_1_rejects_second_immediate_while_distinct_bucket_suc
                 "127.0.0.0/8".parse().unwrap(),
                 "::1/128".parse().unwrap(),
             ],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default()
             .with_qps_limit(0.02)
@@ -253,6 +255,7 @@ async fn t2_f2_02_circuit_breaker_stays_closed_at_threshold_minus_1_then_opens_a
         ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default().with_circuit_breaker(3, 150),
     )
@@ -283,6 +286,7 @@ async fn t2_f2_03_half_open_probe_retrips_on_502_and_resets_on_200() {
         ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default().with_circuit_breaker(2, 100),
     )
@@ -318,6 +322,7 @@ async fn t2_f2_04_empty_session_header_omitted_and_crlf_stripped_overwrites_spoo
         ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default().with_session_header("  \r\n\0 "),
     )
@@ -339,6 +344,7 @@ async fn t2_f2_04_empty_session_header_omitted_and_crlf_stripped_overwrites_spoo
         ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default().with_session_header("abc\r\nX-Evil: 1\0"),
     )
@@ -377,7 +383,8 @@ async fn t2_f2_05_redirect_to_metadata_never_added_to_allowlist() {
     let proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
         allowed_domains: vec![],
         allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
-    })
+        allow_all: false,
+        })
     .await
     .unwrap();
     let auth = b64(&format!("qioqio:{}", proxy.token()));

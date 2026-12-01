@@ -311,6 +311,7 @@ impl Tool for AskUserTool {
                 question,
                 options,
                 default_option,
+                            high_risk: false,
             })
             .await?;
         if !resp.answered {

@@ -67,7 +67,8 @@ async fn t2_f16_02_allow_once_expires_after_single_use() {
     let proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
         allowed_domains: vec![],
         allowed_cidrs: vec![],
-    })
+        allow_all: false,
+        })
     .await
     .expect("start proxy");
     proxy.add_allowed_domain_once("127.0.0.1").await;
@@ -141,6 +142,7 @@ async fn t2_f16_05_allowlist_persist_rejects_wildcard_star_domain() {
         ScopedNetProxy::start(ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec![],
+            allow_all: false,
         })
         .await
         .expect("start proxy"),

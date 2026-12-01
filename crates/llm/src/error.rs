@@ -22,10 +22,41 @@ fn extract_http_status_code(err: &genai::Error) -> Option<u16> {
     None
 }
 
+/// Marker prefix for content-policy / sensitive-word / moderation rejections. Unlike
+/// `[permanent:...]`, this class is a prompt-payload problem: the provider node itself is
+/// healthy, so the failover pool must not cool it down.
+pub const POLICY_ERROR_TAG: &str = "[policy:content_filter]";
+
+/// Returns `true` when a client-error (400/403/422) response body looks like a content
+/// policy / sensitive-word / moderation rejection rather than a malformed request.
+fn looks_like_policy_rejection(status: u16, body: &str) -> bool {
+    if !matches!(status, 400 | 403 | 422) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("content_filter")
+        || lower.contains("content filter")
+        || lower.contains("content policy")
+        || lower.contains("moderation")
+        || lower.contains("prohibited")
+        || lower.contains("sensitive word")
+        || lower.contains("sensitive content")
+        || lower.contains("prompt blocked")
+        || body.contains("敏感")
+        || body.contains("违规")
+        // GLM/Zhipu content-violation error code
+        || lower.contains("\"code\": \"1301\"")
+        || lower.contains("\"code\":\"1301\"")
+        || lower.contains("code=1301")
+}
+
 /// Classifies and converts a `genai::Error` into `CoreError::Model` without leaking
 /// any `genai` types across the `qioqio-llm` crate boundary.
 pub(crate) fn map_genai_error(err: genai::Error) -> CoreError {
     if let Some(code) = extract_http_status_code(&err) {
+        if looks_like_policy_rejection(code, &err.to_string()) {
+            return CoreError::Model(format!("{POLICY_ERROR_TAG} content rejected ({code}): {err}"));
+        }
         return match code {
             429 => CoreError::Model(format!("[transient:429] rate limited: {err}")),
             408 => CoreError::Model(format!("[transient:timeout] request timeout (408): {err}")),

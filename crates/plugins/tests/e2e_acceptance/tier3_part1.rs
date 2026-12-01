@@ -109,6 +109,7 @@ async fn t3_01_f1_f2_proxy_denial_and_circuit_breaker_with_m10_sandbox_run() {
         ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default().with_circuit_breaker(2, 250),
     )
@@ -226,6 +227,7 @@ async fn t3_03_f2_f4_mux_session_inherits_proxy_env_injects_header_and_blocks_ou
         ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default().with_session_header("mux-sess-99"),
     )

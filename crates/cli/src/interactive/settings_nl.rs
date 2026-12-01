@@ -311,8 +311,25 @@ fn parse_clause(
     }
 
     // 6. Boolean / Toggle switches
-    let target_key = if lower.contains("bell") || clause.contains("响铃") || clause.contains("铃声") {
+    let target_key = if lower.contains("sandbox mode")
+        || lower.contains("sandbox_tier")
+        || clause.contains("沙箱档位")
+        || clause.contains("沙箱模式")
+    {
+        Some("sandbox_mode")
+    } else if lower.contains("bell") || clause.contains("响铃") || clause.contains("铃声") {
         Some("bell_on_idle")
+    } else if lower.contains("self_heal")
+        || lower.contains("self-heal")
+        || lower.contains("selfheal")
+        || clause.contains("自愈")
+    {
+        Some("self_heal")
+    } else if lower.contains("heal_interval")
+        || clause.contains("自愈间隔")
+        || clause.contains("重试间隔")
+    {
+        Some("self_heal_interval_secs")
     } else if lower.contains("hud") || clause.contains("泳道") {
         Some("hud_enabled")
     } else if lower.contains("hitl") || lower.contains("approval") || clause.contains("审批") || clause.contains("人工确认") {

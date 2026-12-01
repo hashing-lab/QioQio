@@ -53,8 +53,9 @@ pub(crate) use llm::{build_llm_for_role, build_llm_for_role_with_guard};
 pub(crate) use orchestration::run_hybrid_orchestration;
 #[allow(unused_imports)]
 pub(crate) use plugin_configs::{
-    SandboxProxySource, build_local_sandbox_config, build_m06_sandbox_config,
-    build_sandbox_provider, build_sandbox_provider_with_proxy,
+    SandboxProxySource, apply_sandbox_mode_override, build_local_sandbox_config,
+    build_m06_sandbox_config, build_sandbox_provider, build_sandbox_provider_with_proxy,
+    resolve_sandbox_mode,
 };
 pub use profile::{load_effective_profile, load_effective_profile_5layer, resolve_profiles_dir};
 #[cfg(test)]

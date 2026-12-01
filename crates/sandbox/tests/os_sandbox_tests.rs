@@ -107,6 +107,7 @@ async fn os_sandbox_offline_blocks_socket_and_scoped_whitelist_enforces_proxy() 
             allowed_cidrs: vec![cidr],
         },
         force_unsupported_for_test: false,
+        deny_write_only: false,
     });
     let mut spec = SandboxSpec::local(ws.path());
     spec.network_allowed = true;
@@ -140,6 +141,7 @@ async fn os_sandbox_fail_closed_refuses_when_unsupported() {
         fail_closed: true,
         network_mode: OsNetworkMode::Offline,
         force_unsupported_for_test: true,
+        deny_write_only: false,
     });
     let err = provider.provision(&SandboxSpec::local(ws.path())).await.unwrap_err();
     assert!(matches!(err, CoreError::SafetyViolation(_)), "expected SafetyViolation, got {err:?}");
@@ -160,5 +162,80 @@ async fn os_sandbox_linux_bwrap_masks_workspace_dotenv_with_dev_null() {
         .await
         .unwrap();
     assert!(!out.stdout.contains("SUPER_SECRET_BWRAP_1234"));
+    provider.teardown(&handle).await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn guard_mode_keeps_toolchain_home_readable() {
+    // Regression lock for the field report: cargo (rustup shim) must be able to read
+    // `$HOME/.rustup/settings.toml` under the denylist-only `guard` posture, even when
+    // RUSTUP_HOME is unset (Arch-style shim layout at /usr/lib/rustup/bin). Reads stay
+    // open everywhere; only the narrow deny-write blacklist is re-bound read-only.
+    let ws = TempDir::new().unwrap();
+    let provider = LocalProcessProvider::new().with_sandbox_config(LocalSandboxConfig {
+        fail_closed: false,
+        network_mode: OsNetworkMode::Unrestricted,
+        force_unsupported_for_test: false,
+        deny_write_only: true,
+    });
+    let mut spec = SandboxSpec::local(ws.path());
+    // Mirror the m06 wiring: the profile env_allowlist transparently passes HOME, and
+    // the OS deny list is the guard write-only blacklist.
+    spec.env_allowlist = vec!["PATH".to_owned(), "HOME".to_owned()];
+    spec.denied_paths = qioqio_sandbox::guard_deny_write_paths(
+        &std::path::PathBuf::from(
+            std::env::var("HOME").unwrap_or_else(|_| "/root".to_owned()),
+        ),
+        ws.path(),
+    );
+    let handle = provider.provision(&spec).await.unwrap();
+
+    let out = provider
+        .exec(
+            &handle,
+            ExecRequest::new(
+                "sh",
+                vec!["-c".to_owned(), "cat $HOME/.rustup/settings.toml".to_owned()],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.exit_code, 0,
+        "guard must keep $HOME/.rustup/settings.toml readable: {}",
+        out.stderr
+    );
+
+    // ...and an ordinary write outside the deny-write list goes through (zero false
+    // positives), while a deny-write target stays blocked.
+    let ok = provider
+        .exec(
+            &handle,
+            ExecRequest::new(
+                "sh",
+                vec!["-c".to_owned(), "echo hi > $HOME/.bun-custom-cache-probe".to_owned()],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.exit_code, 0, "undeclared cache writes stay allowed: {}", ok.stderr);
+    let _ = std::fs::remove_file(std::env::var("HOME").unwrap().to_owned() + "/.bun-custom-cache-probe");
+
+    let blocked = provider
+        .exec(
+            &handle,
+            ExecRequest::new(
+                "sh",
+                vec!["-c".to_owned(), "echo pwn >> $HOME/.bashrc && tail -1 $HOME/.bashrc".to_owned()],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        blocked.exit_code, 0,
+        "deny-write blacklist (.bashrc) must stay OS-enforced"
+    );
+
     provider.teardown(&handle).await.unwrap();
 }

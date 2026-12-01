@@ -117,6 +117,14 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
         args.sandbox.is_some(),
         args.mock_script.is_some() || is_offline_env(),
     )?;
+    // Sandbox mode: CLI overrides win (`--no-sandbox` → off, `--untrusted-repo` → strict),
+    // otherwise the profile's `sandbox.mode` (denylist-only default `guard`) applies. Headless
+    // `run` stays deterministic: HITL escalation is disabled (no approver attached).
+    crate::wiring::plugin_configs::apply_sandbox_mode_override(
+        &mut profile,
+        args.untrusted_repo,
+        args.no_sandbox,
+    );
 
     let workspace_root = std::fs::canonicalize(&args.workdir).unwrap_or_else(|_| args.workdir.clone());
     ensure_qioqio_git_excluded(&workspace_root);
@@ -205,7 +213,7 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
     };
     let blackboard = open_blackboard_store(bb_backend, &bb_path)?;
 
-    let (sandbox_provider, merge_queue) = build_sandbox_provider(&profile);
+    let (sandbox_provider, merge_queue) = build_sandbox_provider(&profile, &workspace_root);
     let executor_registry = Arc::new(ExecutorRegistry::new());
     let exe_path = std::env::current_exe().ok();
 

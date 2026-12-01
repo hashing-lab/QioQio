@@ -473,6 +473,7 @@ async fn t1_f16_02_banner_option_1_allows_blocked_domain_once_without_restart() 
         ScopedNetProxy::start(ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec![],
+            allow_all: false,
         })
         .await
         .expect("start proxy"),

@@ -62,19 +62,31 @@ pub(super) fn render_hitl_modal(
             selected_option,
             ..
         } => {
-            let mut lines = vec![
-                Line::from(vec![
-                    Span::styled("Agent: ", Style::default().fg(Color::DarkGray)),
-                    Span::raw(request.agent_id.as_str().to_owned()),
-                ]),
-                Line::from(vec![
-                    Span::styled("Question: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        request.question.clone(),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ),
-                ]),
-            ];
+            let mut lines = Vec::new();
+            let border_color = if request.high_risk {
+                // High-risk escalation: red alert banner over a red border.
+                lines.push(Line::from(Span::styled(
+                    "⚠️  HIGH-RISK OPERATION — default: Deny (Enter is safe)",
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Red)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                Color::Red
+            } else {
+                Color::Cyan
+            };
+            lines.push(Line::from(vec![
+                Span::styled("Agent: ", Style::default().fg(Color::DarkGray)),
+                Span::raw(request.agent_id.as_str().to_owned()),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("Question: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    request.question.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+            ]));
             if !request.options.is_empty() {
                 let mut opt_spans = vec![Span::styled(
                     "Options: ",
@@ -113,7 +125,7 @@ pub(super) fn render_hitl_modal(
 
             let block = Block::bordered()
                 .border_type(BorderType::Double)
-                .border_style(Style::default().fg(Color::Cyan))
+                .border_style(Style::default().fg(border_color))
                 .title(tr(state.locale, TextKey::AgentQuestionTitle));
             let inner = block.inner(modal_rect);
             frame.render_widget(
@@ -139,15 +151,50 @@ pub(super) fn render_hitl_modal(
     }
 }
 
+/// Style applied to composer `@<path>` file-reference blocks so the atomic Backspace
+/// deletion range is visible as a block.
+fn at_block_style() -> Style {
+    Style::default()
+        .fg(Color::Cyan)
+        .bg(Color::DarkGray)
+        .add_modifier(Modifier::BOLD)
+}
+
 pub(super) fn wrap_composer(text: &str, cursor_byte: usize, width: u16) -> (Vec<Line<'static>>, u16, u16) {
     let max_w = usize::from(width.max(1));
     let target_cursor = cursor_byte.min(text.len());
     let mut lines = Vec::new();
-    let mut current = String::new();
+    // Pending spans for the current line as (text, is_at_block) runs; adjacent same-style
+    // runs are merged so each line holds at most one span per contiguous style.
+    let mut pending: Vec<(String, bool)> = Vec::new();
+
+    fn push_ch(pending: &mut Vec<(String, bool)>, ch: char, styled: bool) {
+        match pending.last_mut() {
+            Some((buf, s)) if *s == styled => buf.push(ch),
+            _ => pending.push((ch.to_string(), styled)),
+        }
+    }
+
+    fn flush_line(lines: &mut Vec<Line<'static>>, pending: &mut Vec<(String, bool)>) {
+        let spans: Vec<Span<'static>> = pending
+            .drain(..)
+            .map(|(buf, styled)| {
+                if styled {
+                    Span::styled(buf, at_block_style())
+                } else {
+                    Span::raw(buf)
+                }
+            })
+            .collect();
+        lines.push(Line::from(spans));
+    }
+
     let mut col = 0usize;
     let mut cursor_col = 0usize;
     let mut cursor_row = 0usize;
     let mut cursor_recorded = false;
+    let mut in_at_block = false;
+    let mut prev_ch: Option<char> = None;
 
     for (byte_idx, ch) in text.char_indices() {
         if !cursor_recorded && byte_idx >= target_cursor {
@@ -156,24 +203,37 @@ pub(super) fn wrap_composer(text: &str, cursor_byte: usize, width: u16) -> (Vec<
             cursor_recorded = true;
         }
         if ch == '\n' {
-            lines.push(Line::from(std::mem::take(&mut current)));
+            flush_line(&mut lines, &mut pending);
             col = 0;
+            in_at_block = false;
+            prev_ch = Some(ch);
             continue;
+        }
+        // `@` opens a file-reference block at a whitespace-delimited token start, mirroring
+        // `expand_at_file_references` tokenization and the Backspace block range.
+        if !in_at_block && ch == '@' && prev_ch.is_none_or(char::is_whitespace) {
+            in_at_block = true;
         }
         let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
         if col > 0 && col + cw > max_w {
-            lines.push(Line::from(std::mem::take(&mut current)));
+            flush_line(&mut lines, &mut pending);
             col = 0;
         }
-        current.push(ch);
+        let styled = in_at_block && !ch.is_whitespace();
+        if in_at_block && ch.is_whitespace() {
+            // The block ends before the terminator so the delimiting whitespace stays plain.
+            in_at_block = false;
+        }
+        push_ch(&mut pending, ch, styled);
         col = col.saturating_add(cw);
+        prev_ch = Some(ch);
     }
 
     if !cursor_recorded {
         cursor_col = col;
         cursor_row = lines.len();
     }
-    lines.push(Line::from(current));
+    flush_line(&mut lines, &mut pending);
     if lines.is_empty() {
         lines.push(Line::default());
     }

@@ -451,6 +451,7 @@ fn control_chars_never_reach_the_buffer_on_model_controlled_surfaces() {
                 question: format!("Proceed?{INJECT}"),
                 options: vec![format!("yes{INJECT}")],
                 default_option: Some(format!("no{INJECT}")),
+                high_risk: false,
             },
             reply: tx,
         },

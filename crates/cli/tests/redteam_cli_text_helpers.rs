@@ -437,6 +437,7 @@ fn ask_req(default: Option<&str>) -> AskUserRequest {
         question: format!("继续{CJK}？"),
         options: vec![format!("是{FAMILY}"), "否".to_owned()],
         default_option: default.map(str::to_owned),
+        high_risk: false,
     }
 }
 

@@ -149,6 +149,23 @@ pub struct SandboxConfig {
     #[serde(default)]
     pub env_allowlist: Vec<String>,
     pub worktree_auto_merge: bool,
+    /// Sandbox enforcement tier for `m06_sandbox_isolation`:
+    /// `guard` (denylist-only default; legacy `workspace_write` still parses) |
+    /// `strict_untrusted` | `off`.
+    #[serde(default = "default_sandbox_mode")]
+    pub mode: String,
+    /// `guard` mode: prompt once (default `Allow once`) when a structured write tool
+    /// touches an ordinary file outside the workspace. `false` silences the reminder.
+    #[serde(default = "default_true")]
+    pub cross_workspace_write_prompt: bool,
+}
+
+fn default_sandbox_mode() -> String {
+    "guard".to_owned()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for SandboxConfig {
@@ -166,6 +183,8 @@ impl Default for SandboxConfig {
             env: BTreeMap::new(),
             env_allowlist: default_env_allowlist(),
             worktree_auto_merge: true,
+            mode: default_sandbox_mode(),
+            cross_workspace_write_prompt: true,
         }
     }
 }

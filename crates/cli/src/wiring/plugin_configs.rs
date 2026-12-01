@@ -18,7 +18,7 @@ use qioqio_plugins::m13_output_compressor::{
 use qioqio_profiles::{M07DeterministicVerifierConfig, NetworkPolicy, ProfileConfig};
 use qioqio_sandbox::{
     DockerConfig, DockerProvider, GitWorktreeProvider, LocalProcessProvider, LocalSandboxConfig,
-    OsNetworkMode, ScopedNetProxy,
+    OsNetworkMode, SandboxMode, ScopedNetProxy,
 };
 
 use crate::policy::{AutoCommitWorktreeQueue, resolve_git_target_branch};
@@ -48,6 +48,29 @@ impl SandboxProxySource {
     }
 }
 
+/// Resolves the effective sandbox mode: CLI overrides win, then the profile's
+/// `sandbox.mode`, falling back to the denylist-only `guard` default (legacy
+/// `workspace_write` strings keep parsing to guard).
+pub(crate) fn resolve_sandbox_mode(profile: &ProfileConfig) -> SandboxMode {
+    SandboxMode::parse(&profile.sandbox.mode).unwrap_or(SandboxMode::Guard)
+}
+
+/// Applies CLI flags onto the profile's sandbox mode (single source of truth for all
+/// downstream `build_*` functions): `--no-sandbox` → off, `--untrusted-repo` → strict.
+pub(crate) fn apply_sandbox_mode_override(
+    profile: &mut ProfileConfig,
+    untrusted_repo: bool,
+    no_sandbox: bool,
+) {
+    if no_sandbox {
+        profile.sandbox.mode = "off".to_owned();
+    } else if untrusted_repo {
+        profile.sandbox.mode = "strict_untrusted".to_owned();
+    } else if profile.sandbox.mode.trim().is_empty() {
+        profile.sandbox.mode = "guard".to_owned();
+    }
+}
+
 pub(crate) fn build_local_sandbox_config(profile: &ProfileConfig) -> LocalSandboxConfig {
     let allowed_cidrs = profile
         .safety
@@ -55,30 +78,64 @@ pub(crate) fn build_local_sandbox_config(profile: &ProfileConfig) -> LocalSandbo
         .iter()
         .filter_map(|c| c.parse::<IpNet>().ok())
         .collect();
-    let network_mode = match profile.safety.network_mode {
-        NetworkPolicy::Offline => OsNetworkMode::Offline,
-        NetworkPolicy::ScopedWhitelist => OsNetworkMode::ScopedWhitelist {
-            allowed_domains: profile.safety.allowed_domains.clone(),
-            allowed_cidrs,
-        },
-        NetworkPolicy::Unrestricted => OsNetworkMode::Unrestricted,
+    let mode = resolve_sandbox_mode(profile);
+    let network_mode = if matches!(mode, SandboxMode::Guard)
+        && matches!(profile.safety.network_mode, NetworkPolicy::Offline)
+    {
+        // Guard tier: a non-configured offline default opens outbound traffic, while
+        // the scoped proxy still hard-blocks cloud metadata endpoints (with HITL
+        // bypass approval). Explicitly scoped/whitelisted profiles keep their policy.
+        OsNetworkMode::Unrestricted
+    } else {
+        match profile.safety.network_mode {
+            NetworkPolicy::Offline => OsNetworkMode::Offline,
+            NetworkPolicy::ScopedWhitelist => OsNetworkMode::ScopedWhitelist {
+                allowed_domains: profile.safety.allowed_domains.clone(),
+                allowed_cidrs,
+            },
+            NetworkPolicy::Unrestricted => OsNetworkMode::Unrestricted,
+        }
     };
     LocalSandboxConfig {
-        fail_closed: profile.safety.fail_closed,
+        // guard degrades gracefully when the OS backend is unavailable.
+        fail_closed: if matches!(mode, SandboxMode::Guard) {
+            false
+        } else {
+            profile.safety.fail_closed
+        },
         network_mode,
         force_unsupported_for_test: false,
+        // Denylist-only posture: the OS layer re-binds the guard blacklist read-only
+        // on top of a writable host root instead of enumerating any allowlist.
+        deny_write_only: matches!(mode, SandboxMode::Guard),
     }
 }
 
-pub(crate) fn build_sandbox_provider(profile: &ProfileConfig) -> SandboxComponents {
-    let (provider, mq, _) = build_sandbox_provider_with_proxy(profile);
+pub(crate) fn build_sandbox_provider(profile: &ProfileConfig, workspace_root: &Path) -> SandboxComponents {
+    let (provider, mq, _) = build_sandbox_provider_with_proxy(profile, workspace_root);
     (provider, mq)
+}
+
+/// Resolves the backend kind with a zero-friction fallback: a `git_worktree` kind under
+/// the permissive `guard` tier transparently degrades to `Local` when the
+/// workspace is not (yet) a git repository, instead of failing provisioning and leaving
+/// the session with a provider but no usable sandbox handle.
+pub(crate) fn effective_sandbox_kind(profile: &ProfileConfig, workspace_root: &Path) -> SandboxKind {
+    if matches!(profile.sandbox.kind, SandboxKind::GitWorktree)
+        && matches!(resolve_sandbox_mode(profile), SandboxMode::Guard)
+        && !workspace_root.join(".git").exists()
+    {
+        SandboxKind::Local
+    } else {
+        profile.sandbox.kind
+    }
 }
 
 pub(crate) fn build_sandbox_provider_with_proxy(
     profile: &ProfileConfig,
+    workspace_root: &Path,
 ) -> SandboxWithProxyComponents {
-    match profile.sandbox.kind {
+    match effective_sandbox_kind(profile, workspace_root) {
         SandboxKind::Local => {
             let local = Arc::new(
                 LocalProcessProvider::new().with_sandbox_config(build_local_sandbox_config(profile)),
@@ -253,10 +310,16 @@ pub(crate) fn build_m06_sandbox_config(
     workspace_root: &Path,
     teardown_on_exit: bool,
 ) -> SandboxIsolationConfig {
+    use qioqio_plugins::m06_sandbox_isolation::{SandboxFallbackPolicy, home_dir};
+
     let m06 = &profile.plugins.config.m06_sandbox_isolation;
+    let mode = resolve_sandbox_mode(profile);
     let target_branch =
         resolve_git_target_branch(workspace_root, &m06.worktree_base_branch);
-    let writable_paths = profile
+    let guard = matches!(mode, SandboxMode::Guard);
+    let off = matches!(mode, SandboxMode::Off);
+    let home = home_dir();
+    let profile_writable: Vec<PathBuf> = profile
         .sandbox
         .writable_paths
         .iter()
@@ -268,29 +331,65 @@ pub(crate) fn build_m06_sandbox_config(
             }
         })
         .collect();
-    let denied_paths = profile
-        .sandbox
+    // Denylist-only guard posture: writable stays the workspace (handle bookkeeping);
+    // the OS layer re-binds the guard blacklist read-only over a writable host root,
+    // so NO toolchain-cache allowlist is enumerated anywhere.
+    let writable_paths = if guard {
+        vec![workspace_root.to_path_buf()]
+    } else {
+        profile_writable
+    };
+    let denied_paths = if guard {
+        // Write-only blacklist for the OS layer; credential READS stay guarded at the
+        // app layer (guard_write_check HITL) instead of being blocked for subprocesses.
+        qioqio_sandbox::guard_deny_write_paths(&home, workspace_root)
+    } else {
+        profile
+            .sandbox
+            .denied_paths
+            .iter()
+            .map(PathBuf::from)
+            .collect()
+    };
+    let sensitive_read_paths: Vec<PathBuf> = profile
+        .safety
         .denied_paths
         .iter()
         .map(PathBuf::from)
         .collect();
+    let protected_write_paths = if guard {
+        qioqio_sandbox::poisoning_protected_write_paths(&home, workspace_root)
+    } else {
+        Vec::new()
+    };
 
     SandboxIsolationConfig {
         kind: profile.sandbox.kind,
-        require_sandbox: true,
-        strict_kind_match: true,
+        // The guard tier degrades to app-layer guards instead of aborting the run.
+        require_sandbox: !guard,
+        strict_kind_match: !guard,
         writable_paths,
         denied_paths,
-        network_allowed: profile.sandbox.network_allowed,
+        sensitive_read_paths,
+        protected_write_paths,
+        network_allowed: guard || profile.sandbox.network_allowed,
         docker_image: profile.sandbox.docker_image.clone(),
         env_allowlist: profile.sandbox.env_allowlist.clone(),
         read_only_rootfs: profile.sandbox.read_only_rootfs,
         cpu_limit: profile.sandbox.cpu_limit,
         memory_limit_mb: profile.sandbox.memory_limit_mb,
         target_branch,
-        auto_merge_on_success: profile.sandbox.worktree_auto_merge,
+        auto_merge_on_success: profile.sandbox.worktree_auto_merge && !off,
         teardown_on_exit,
         teardown_on_drop: true,
+        mode,
+        fallback_policy: if guard {
+            SandboxFallbackPolicy::Warn
+        } else {
+            SandboxFallbackPolicy::FailClosed
+        },
+        escalation_enabled: false,
+        cross_workspace_write_prompt: profile.sandbox.cross_workspace_write_prompt,
     }
 }
 

@@ -107,6 +107,7 @@ impl EvalTrialExecutor for CliTrialExecutor {
         }
 
         let run_args = RunArgs {
+            no_sandbox: false,
             profile: req.profile,
             model_profile: req.model_profile,
             profile_overlays: overlays,

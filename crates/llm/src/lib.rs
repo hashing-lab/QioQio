@@ -8,6 +8,7 @@ mod genai_adapter;
 pub mod failover;
 pub mod mock;
 pub mod output_ceiling;
+pub mod policy_filter;
 pub mod prefix_guard;
 pub mod reasoning;
 
@@ -15,10 +16,12 @@ pub use qioqio_core::LlmProvider;
 
 pub use failover::{
     FailoverConfig, FailoverProviderPool, FailoverTarget, RateLimitTracker,
-    is_output_ceiling_error, is_rate_limit_error, is_transient_error,
+    is_content_policy_error, is_output_ceiling_error, is_rate_limit_error, is_transient_error,
 };
+pub use error::POLICY_ERROR_TAG;
 pub use genai_adapter::{EndpointOverride, GenaiLlmProvider, GenaiProviderConfig};
 pub use mock::MockLlmProvider;
+pub use policy_filter::ContentPolicyFilterProvider;
 pub use output_ceiling::{
     CeilingPlan, CeilingSource, DEFAULT_TTL, EndpointClass, EndpointInfo, LEARNED_LIMITS_FILE,
     LearnSource, LearnedEntry, LearnedLimitCache, OUTPUT_CEILING_ERROR_TAG,

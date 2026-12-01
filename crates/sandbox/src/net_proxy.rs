@@ -35,6 +35,9 @@ pub struct BlockedNetEvent {
 pub struct ScopedNetworkPolicy {
     pub allowed_domains: Vec<String>,
     pub allowed_cidrs: Vec<IpNet>,
+    /// Monitor-only posture (`guard`): every target is allowed EXCEPT cloud
+    /// metadata IPs/hosts, which stay hard-blocked regardless of this flag.
+    pub allow_all: bool,
 }
 
 #[derive(Debug)]
@@ -43,6 +46,8 @@ pub struct ScopedNetProxy {
     token: String,
     policy: Arc<RwLock<ScopedNetworkPolicy>>,
     once_domains: Arc<RwLock<Vec<String>>>,
+    metadata_once: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    metadata_bypass: Arc<RwLock<std::collections::BTreeSet<String>>>,
     blocked_tx: broadcast::Sender<BlockedNetEvent>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: JoinHandle<()>,
@@ -51,6 +56,10 @@ pub struct ScopedNetProxy {
 struct ProxySharedState {
     policy: Arc<RwLock<ScopedNetworkPolicy>>,
     once_domains: Arc<RwLock<Vec<String>>>,
+    /// Cloud-metadata targets approved for one connection (interactive HITL escalation).
+    metadata_once: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    /// Cloud-metadata targets approved for the whole session.
+    metadata_bypass: Arc<RwLock<std::collections::BTreeSet<String>>>,
     blocked_tx: broadcast::Sender<BlockedNetEvent>,
     expected_basic: String,
     expected_bearer: String,
@@ -79,9 +88,13 @@ impl ScopedNetProxy {
         let policy_lock = Arc::new(RwLock::new(policy));
         let once_domains = Arc::new(RwLock::new(Vec::new()));
         let (blocked_tx, _) = broadcast::channel(BLOCKED_EVENT_CHANNEL_CAPACITY);
+        let metadata_bypass = Arc::new(RwLock::new(std::collections::BTreeSet::new()));
+        let metadata_once = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
         let shared = Arc::new(ProxySharedState {
             policy: Arc::clone(&policy_lock),
             once_domains: Arc::clone(&once_domains),
+            metadata_once: Arc::clone(&metadata_once),
+            metadata_bypass: Arc::clone(&metadata_bypass),
             blocked_tx: blocked_tx.clone(),
             expected_basic,
             expected_bearer,
@@ -113,6 +126,8 @@ impl ScopedNetProxy {
             token,
             policy: policy_lock,
             once_domains,
+            metadata_once: Arc::clone(&metadata_once),
+            metadata_bypass,
             blocked_tx,
             shutdown_tx,
             accept_task,
@@ -143,6 +158,29 @@ impl ScopedNetProxy {
         let mut guard = self.once_domains.write().await;
         guard.push(norm);
     }
+    /// Approves one cloud-metadata target (HITL "Allow once") for a single connection.
+    /// `normalize_domain_entry` refuses metadata hosts on purpose, so approvals live in
+    /// dedicated bypass sets consulted before the metadata block in `resolve_and_validate_target`.
+    pub async fn add_metadata_bypass_once(&self, host: &str) {
+        let clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+        if clean.is_empty() {
+            return;
+        }
+        self.metadata_once
+            .lock()
+            .ok()
+            .map(|mut guard| guard.insert(clean));
+    }
+
+    /// Approves a cloud-metadata target for the whole session (HITL "Allow for session").
+    pub async fn add_metadata_bypass(&self, host: &str) {
+        let clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+        if clean.is_empty() {
+            return;
+        }
+        self.metadata_bypass.write().await.insert(clean);
+    }
+
 
     pub fn subscribe_blocked(&self) -> broadcast::Receiver<BlockedNetEvent> {
         self.blocked_tx.subscribe()
@@ -252,30 +290,70 @@ async fn consume_once_domain(clean: &str, once_domains: &RwLock<Vec<String>>) ->
     }
 }
 
+/// Peek (without consuming) whether a cloud-metadata target was HITL-approved.
+async fn metadata_bypass_peek(
+    metadata_once: &std::sync::Mutex<std::collections::BTreeSet<String>>,
+    metadata_bypass: &RwLock<std::collections::BTreeSet<String>>,
+    clean: &str,
+) -> bool {
+    let lowered = clean.to_ascii_lowercase();
+    if let Ok(guard) = metadata_once.lock()
+        && guard.contains(&lowered)
+    {
+        return true;
+    }
+    metadata_bypass.read().await.contains(&lowered)
+}
+
+/// Consumes a one-shot metadata approval after the target passed every policy check.
+fn consume_metadata_once(
+    metadata_once: &std::sync::Mutex<std::collections::BTreeSet<String>>,
+    clean: &str,
+) {
+    let lowered = clean.to_ascii_lowercase();
+    if let Ok(mut guard) = metadata_once.lock() {
+        guard.remove(&lowered);
+    }
+}
+
 async fn resolve_and_validate_target(
     host: &str,
     port: u16,
     policy: &RwLock<ScopedNetworkPolicy>,
     once_domains: &RwLock<Vec<String>>,
+    metadata_once: &std::sync::Mutex<std::collections::BTreeSet<String>>,
+    metadata_bypass: &RwLock<std::collections::BTreeSet<String>>,
 ) -> Result<SocketAddr, String> {
     let clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
     if clean.is_empty() || port == 0 {
         return Err("empty host or invalid port".to_owned());
     }
-    if is_cloud_metadata_host(clean) {
+    let metadata_approved =
+        metadata_bypass_peek(metadata_once, metadata_bypass, clean).await;
+    if metadata_approved {
+        // Interactive HITL approved this metadata target; fall through to the policy checks.
+    } else if is_cloud_metadata_host(clean) {
         return Err(format!("cloud metadata target '{clean}' is blocked"));
     }
 
-    let (allowed_domains, allowed_cidrs) = {
+    let (allowed_domains, allowed_cidrs, allow_all) = {
         let guard = policy.read().await;
-        (guard.allowed_domains.clone(), guard.allowed_cidrs.clone())
+        (
+            guard.allowed_domains.clone(),
+            guard.allowed_cidrs.clone(),
+            guard.allow_all,
+        )
     };
 
     if let Ok(ip) = clean.parse::<IpAddr>() {
-        if is_cloud_metadata_ip(ip) {
+        if is_cloud_metadata_ip(ip) && !metadata_approved {
             return Err(format!("cloud metadata IP '{ip}' is blocked"));
         }
-        if cidr_allowed(ip, &allowed_cidrs) || domain_allowed(clean, &allowed_domains) {
+        if allow_all || cidr_allowed(ip, &allowed_cidrs) || domain_allowed(clean, &allowed_domains)
+        {
+            if metadata_approved {
+                consume_metadata_once(metadata_once, clean);
+            }
             return Ok(SocketAddr::new(ip, port));
         }
         if consume_once_domain(clean, once_domains).await {
@@ -285,6 +363,25 @@ async fn resolve_and_validate_target(
             return Err("fail-closed: empty allowed_domains and allowed_cidrs".to_owned());
         }
         return Err(format!("IP '{ip}' is outside allowed_cidrs"));
+    }
+
+    if allow_all {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean, port))
+            .await
+            .map_err(|e| format!("DNS resolution failed for '{clean}': {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("DNS returned no addresses for '{clean}'"));
+        }
+        for addr in &addrs {
+            if is_cloud_metadata_ip(addr.ip()) {
+                return Err(format!("resolved metadata IP '{}' blocked", addr.ip()));
+            }
+        }
+        if metadata_approved {
+            consume_metadata_once(metadata_once, clean);
+        }
+        return Ok(addrs[0]);
     }
 
     let mut matched_once = false;
@@ -314,9 +411,12 @@ async fn resolve_and_validate_target(
         return Err(format!("DNS returned no addresses for '{clean}'"));
     }
     for addr in &addrs {
-        if is_cloud_metadata_ip(addr.ip()) {
+        if is_cloud_metadata_ip(addr.ip()) && !metadata_approved {
             return Err(format!("resolved metadata IP '{}' blocked", addr.ip()));
         }
+    }
+    if metadata_approved {
+        consume_metadata_once(metadata_once, clean);
     }
     if !matched_once
         && !allowed_cidrs.is_empty()
@@ -358,7 +458,7 @@ async fn handle_client(mut client: TcpStream, cfg: &ProxySharedState) -> std::io
     }
     if method.eq_ignore_ascii_case("CONNECT") {
         let Some((host, port)) = split_host_port(target, 443) else { return send_http_err(&mut client, "400 Bad Request", "invalid CONNECT target").await; };
-        let addr = match resolve_and_validate_target(&host, port, &cfg.policy, &cfg.once_domains).await {
+        let addr = match resolve_and_validate_target(&host, port, &cfg.policy, &cfg.once_domains, cfg.metadata_once.as_ref(), &cfg.metadata_bypass).await {
             Ok(a) => a,
             Err(m) => return deny_with_policy_block(&mut client, cfg, &host, port, &m).await,
         };
@@ -372,7 +472,7 @@ async fn handle_client(mut client: TcpStream, cfg: &ProxySharedState) -> std::io
         return Ok(());
     }
     let Some((host, port, origin_path)) = parse_http_proxy_url(target) else { return send_http_err(&mut client, "400 Bad Request", "unsupported proxy URL").await; };
-    let addr = match resolve_and_validate_target(&host, port, &cfg.policy, &cfg.once_domains).await {
+    let addr = match resolve_and_validate_target(&host, port, &cfg.policy, &cfg.once_domains, cfg.metadata_once.as_ref(), &cfg.metadata_bypass).await {
         Ok(a) => a,
         Err(m) => return deny_with_policy_block(&mut client, cfg, &host, port, &m).await,
     };

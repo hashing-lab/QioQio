@@ -197,6 +197,7 @@ fn char_key(ch: char) -> KeyEvent {
 
 fn ask_user_request(options: &[&str], default: Option<&str>) -> AskUserRequest {
     AskUserRequest {
+        high_risk: false,
         session_id: SessionId::new(),
         agent_id: AgentId::from_string("worker"),
         question: format!("继续 {FAMILY}{CJK}?"),

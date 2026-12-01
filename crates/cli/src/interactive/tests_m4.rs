@@ -252,26 +252,30 @@ async fn m4_controller_live_hud_telemetry_bb_write_and_slash_hud() {
 
 #[test]
 fn m4_rewind_arg_parser_supports_all_syntaxes_and_rejects_invalid() {
-    assert_eq!(parse_rewind_args(&[], Locale::EnUs), Ok((None, None)));
+    assert_eq!(parse_rewind_args(&[], Locale::EnUs), Ok((None, None, false)));
     assert_eq!(
         parse_rewind_args(&["1"], Locale::EnUs),
-        Ok((Some("1".to_owned()), None))
+        Ok((Some("1".to_owned()), None, false))
     );
     assert_eq!(
         parse_rewind_args(&["1", "1"], Locale::EnUs),
-        Ok((Some("1".to_owned()), Some(RewindMode::MemoryOnly)))
+        Ok((Some("1".to_owned()), Some(RewindMode::MemoryOnly), false))
     );
     assert_eq!(
         parse_rewind_args(&["1", "2"], Locale::EnUs),
-        Ok((Some("1".to_owned()), Some(RewindMode::MemoryAndWorkspace)))
+        Ok((Some("1".to_owned()), Some(RewindMode::MemoryAndWorkspace), false))
     );
     assert_eq!(
         parse_rewind_args(&["ev_abc", "--mode", "2"], Locale::EnUs),
-        Ok((Some("ev_abc".to_owned()), Some(RewindMode::MemoryAndWorkspace)))
+        Ok((Some("ev_abc".to_owned()), Some(RewindMode::MemoryAndWorkspace), false))
     );
     assert_eq!(
         parse_rewind_args(&["2", "--mode=1"], Locale::EnUs),
-        Ok((Some("2".to_owned()), Some(RewindMode::MemoryOnly)))
+        Ok((Some("2".to_owned()), Some(RewindMode::MemoryOnly), false))
+    );
+    assert_eq!(
+        parse_rewind_args(&["ev_abc", "--mode", "2", "--force"], Locale::EnUs),
+        Ok((Some("ev_abc".to_owned()), Some(RewindMode::MemoryAndWorkspace), true))
     );
     assert!(parse_rewind_args(&["1", "3"], Locale::EnUs).is_err());
     assert!(parse_rewind_args(&["--mode"], Locale::EnUs).is_err());

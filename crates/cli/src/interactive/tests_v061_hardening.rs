@@ -299,7 +299,8 @@ async fn pentest_ctf_profile_uses_scoped_whitelist_and_proxy_enforces_scope() {
     let policy = ScopedNetworkPolicy {
         allowed_domains: pentest.safety.allowed_domains.clone(),
         allowed_cidrs: cidrs,
-    };
+        allow_all: false,
+        };
 
     let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
     let target_port = target_listener.local_addr().unwrap().port();

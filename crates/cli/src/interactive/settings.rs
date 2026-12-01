@@ -27,6 +27,10 @@ pub fn parse_bool_value(raw: &str) -> Option<bool> {
     }
 }
 
+/// Default self-heal retry interval: 5 minutes between automatic re-drives of a
+/// quota-failed turn's pending prompt.
+pub const DEFAULT_SELF_HEAL_INTERVAL_SECS: u64 = 300;
+
 pub fn parse_effort(raw: &str) -> Option<ReasoningEffort> {
     let norm = raw.trim().to_ascii_lowercase();
     match norm.as_str() {
@@ -124,6 +128,11 @@ pub fn current_setting_value(
         "hitl_enabled" => profile.plugins.config.m10_safety_guard.require_hitl_for_high_risk.to_string(),
         "bell_on_idle" => user_aux.bell_on_idle.unwrap_or(true).to_string(),
         "hud_enabled" => user_aux.hud_enabled.unwrap_or(true).to_string(),
+        "self_heal" => user_aux.self_heal.unwrap_or(true).to_string(),
+        "self_heal_interval_secs" => user_aux
+            .self_heal_interval_secs
+            .unwrap_or(DEFAULT_SELF_HEAL_INTERVAL_SECS)
+            .to_string(),
         "reasoning_effort" => effort_label(profile.model.reasoning_effort.unwrap_or(ReasoningEffort::Medium)).to_owned(),
         "model.max_tokens" => output_max_tokens_label(profile.model.max_tokens),
         "max_steps" => profile.safety.budget.max_steps.to_string(),
@@ -150,6 +159,7 @@ pub fn current_setting_value(
         "m13.terse_worker_mode" => profile.plugins.config.m13_output_compressor.terse_worker_mode.to_string(),
         "m13.slot_clock_enabled" => profile.plugins.config.m13_output_compressor.slot_clock_enabled.to_string(),
         "sandbox_backend" => sandbox_str(profile.sandbox.kind).to_owned(),
+        "sandbox_mode" => profile.sandbox.mode.clone(),
         "network_mode" => network_str(profile.safety.network_mode).to_owned(),
         "blackboard_backend" => bb_str(profile.plugins.config.m04_state_blackboard.backend).to_owned(),
         "worker_executor" => role_executor_display(profile, "worker"),
@@ -281,6 +291,15 @@ pub fn build_setting_change(
             })?;
             (sandbox_str(sb).to_owned(), None)
         }
+        "sandbox_mode" => {
+            let m = qioqio_sandbox::SandboxMode::parse(trimmed).ok_or_else(|| {
+                format!(
+                    "{} sandbox_mode='{trimmed}'",
+                    tr(locale, TextKey::SettingsInvalidValuePrefix)
+                )
+            })?;
+            (m.to_string(), None)
+        }
         "network_mode" => match lower.as_str() {
             "offline" | "离线" => ("offline".to_owned(), None),
             "scoped_whitelist" | "whitelist" | "白名单" => ("scoped_whitelist".to_owned(), None),
@@ -373,6 +392,11 @@ pub fn toggle_setting_change(
             "git_worktree" => "docker",
             _ => "local",
         },
+        "sandbox_mode" => match cur.as_str() {
+            "guard" | "workspace_write" => "strict_untrusted",
+            "strict_untrusted" => "off",
+            _ => "guard",
+        },
         "network_mode" => if cur == "offline" { "scoped_whitelist" } else { "offline" },
         "blackboard_backend" => match cur.as_str() {
             "jsonl_git" => "sqlite_wal",
@@ -429,6 +453,19 @@ pub fn apply_changes_to_candidate(
             "bell_on_idle" => {
                 user_aux.bell_on_idle =
                     Some(parse_bool_value(val).ok_or_else(|| format!("invalid bool '{val}'"))?);
+            }
+            "self_heal" => {
+                user_aux.self_heal =
+                    Some(parse_bool_value(val).ok_or_else(|| format!("invalid bool '{val}'"))?);
+            }
+            "self_heal_interval_secs" => {
+                let secs: u64 = val
+                    .parse()
+                    .map_err(|_| format!("invalid self_heal_interval_secs '{val}'"))?;
+                if secs == 0 {
+                    return Err("self_heal_interval_secs must be > 0".to_owned());
+                }
+                user_aux.self_heal_interval_secs = Some(secs);
             }
             "hud_enabled" => {
                 user_aux.hud_enabled =
@@ -567,6 +604,12 @@ pub fn apply_changes_to_candidate(
             "m13.slot_clock_enabled" => {
                 profile.plugins.config.m13_output_compressor.slot_clock_enabled =
                     parse_bool_value(val).ok_or_else(|| format!("invalid bool '{val}'"))?;
+                res.rebuild_plugins = true;
+            }
+            "sandbox_mode" => {
+                let m = qioqio_sandbox::SandboxMode::parse(val)
+                    .ok_or_else(|| format!("invalid sandbox mode '{val}'"))?;
+                profile.sandbox.mode = m.to_string();
                 res.rebuild_plugins = true;
             }
             "sandbox_backend" => {

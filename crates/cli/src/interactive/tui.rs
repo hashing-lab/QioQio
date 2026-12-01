@@ -5,12 +5,16 @@ use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyEventKind, MouseEventKind,
+    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyEventKind, MouseButton,
+    MouseEventKind,
 };
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use futures::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::widgets::Widget;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
@@ -36,7 +40,7 @@ pub use crate::interactive::tui_modal::{
     TerminalGuard, attach_hitl_request, emit_terminal_sequence, restore_terminal_best_effort,
 };
 use crate::interactive::tui_render;
-use crate::interactive::tui_state::ChatAppState;
+use crate::interactive::tui_state::{ChatAppState, MOUSE_SELECTION_STYLE};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TuiAction {
@@ -58,6 +62,9 @@ pub enum TuiAction {
     ResolveInterception {
         banner: InterceptionBanner,
         choice: InterceptionChoice,
+    },
+    ResolveRepair {
+        accept: bool,
     },
     ApplySetup {
         locale: Locale,
@@ -184,6 +191,20 @@ pub async fn run_tui_with_setup(
                             }
                             MouseEventKind::ScrollDown => {
                                 state.scroll_down(3);
+                                dirty = true;
+                            }
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                state.begin_mouse_selection(mouse.column, mouse.row);
+                                dirty = true;
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                state.drag_mouse_selection(mouse.column, mouse.row);
+                                dirty = true;
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                if let Some(seq) = state.release_mouse_selection_osc52() {
+                                    emit_terminal_sequence(&seq);
+                                }
                                 dirty = true;
                             }
                             _ => {}
@@ -395,6 +416,12 @@ pub async fn run_tui_with_setup(
                                 }
                                 dirty = true;
                             }
+                            TuiAction::ResolveRepair { accept } => {
+                                if let Err(err) = controller.resolve_repair(accept) {
+                                    state.push_error_notice(err.to_string());
+                                }
+                                dirty = true;
+                            }
                             TuiAction::ApplySetup {
                                 locale,
                                 secrets,
@@ -472,9 +499,24 @@ fn draw_synchronized(
     state: &mut ChatAppState,
 ) -> Result<()> {
     crossterm::queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
-    let draw_res = terminal.draw(|f| tui_render::render(f, state)).map(|_| ());
+    let completed = terminal.draw(|f| {
+        tui_render::render(f, state);
+        if let Some(rect) = state.mouse_selection_rect() {
+            f.render_widget(SelectionHighlight, rect);
+        }
+    });
+    let draw_res = completed.map(|frame| state.snapshot_screen(frame.buffer));
     let sync_end_res = crossterm::execute!(terminal.backend_mut(), EndSynchronizedUpdate);
     draw_res?;
     sync_end_res?;
     Ok(())
+}
+
+/// Reverses each cell's colors inside its area to highlight the in-progress mouse drag selection.
+struct SelectionHighlight;
+
+impl Widget for SelectionHighlight {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        buf.set_style(area, MOUSE_SELECTION_STYLE);
+    }
 }

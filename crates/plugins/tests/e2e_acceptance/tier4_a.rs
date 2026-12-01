@@ -512,6 +512,7 @@ async fn t4_03_untrusted_pentest_ctf_proxy_mux_salvage_and_short_circuit() {
         ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default()
             .with_qps_limit(20.0)

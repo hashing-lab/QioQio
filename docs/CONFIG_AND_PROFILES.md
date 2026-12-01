@@ -136,6 +136,38 @@
 | `env` | `Map<String, String>` | `{}` | 显式注入沙箱环境变量 |
 | `env_allowlist` | `Vec<String>` | `["PATH", "HOME", "TERM", "LANG"]` | 宿主机允许透传给子进程的环境变量名 |
 | `worktree_auto_merge` | `bool` | `true` | 验证成功后是否自动经串行合并队列 Rebase/合并回目标分支 |
+| `mode` | `Enum` | `"guard"` | `m06` 沙箱档位：`guard`（默认，零误伤黑名单守卫；旧字符串 `workspace_write` 仍兼容解析为 `guard`）\| `strict_untrusted`（fail-closed）\| `off`（仅应用层守卫）；CLI `--no-sandbox` → `off`、`--untrusted-repo` → `strict_untrusted` |
+| `cross_workspace_write_prompt` | `bool` | `true` | `guard` 档：结构化写工具（`write`/`apply_patch`/`hashline_edit`）触及工作区外普通文件时是否弹轻量提醒（默认焦点 `Allow once`，单次回车放行；`false` 一键静默）；HighRisk 黑名单不受此开关影响 |
+
+**`guard` 默认策略（v0.7.3 起：零误伤「黑名单守卫 Denylist-Only」，安全不添堵）**：
+
+- **默认放行一切常规操作**：不再维护任何工具链可写白名单（`.cargo`/`.npm`/`.svm` 等枚举全部废除）——工作区、临时目录与任意已知/未来编译工具链、包管理器的常规读写与公网访问 100% 开箱即用，彻底杜绝漏配白名单导致的 `EPERM`/`EACCES` 误触发（如 `~/.rustup/settings.toml` 读取失败类问题）；
+- **OS 层黑名单化**：Linux `bwrap` 以 `--bind / /`（整盘可写）起手，仅对高危写黑名单以 `--ro-bind` 只读覆盖（语义等同 Seatbelt `(deny file-write* …)`，路径先经 `canonicalize`）；macOS 使用 rightkit `WriteOnly` default-allow profile + 可写宽授权；无 bwrap 时回退 Landlock `allow_read("/")+allow_write("/")+allow_exec("/")`；
+- **OS 层只禁写、不禁读**：`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、`~/Library/Keychains`（macOS）、`~/.oh/credentials*`、`~/.bashrc`、`~/.zshrc`、`~/.profile`、`<workspace>/.git/hooks`、`.envrc`、`.aiignore`、`/etc`、`/usr`、`/bin`、`/sbin`（macOS 另加 `/System`）——仅 **写入** 被 OS 拒绝；**读取全部放行**（子进程 `git push/fetch`、`ssh`、`scp` 与各类编译器/包管理器零阻碍）；
+- **工作区凭据读影子（防外泄红线）**：`GUARD_READ_SHADOW_PATTERNS`（`.env*`、`*.pem`、`*.key`、`id_rsa*`、`id_ed25519*`、`id_ecdsa*`）在工作区扫描命中后以 `/dev/null` 遮蔽，`bash` 管道（`base64 .env`）无法把密钥泄入事件流；文件工具读取仍走应用层 HighRisk 审批；
+- **零硬拦截双档审批（Block-to-HITL，交互会话 0 一刀切死拦）**：
+  - 🟡 **普通越界（Standard）**：结构化写工具触及工作区外普通目录 → 单阶段三选一（`Allow once` / `Allow <dir> for this session` / `Deny`），**默认焦点 `Allow once`，盲敲 Enter 立即放行**；可经 `cross_workspace_write_prompt = false` 或 `/sandbox cross-warn off` 一键关闭；`strict` 模式下公网域名同样走此通道（现有拦截横幅）；
+  - 🔴 **高危敏感（HighRisk）**：读/写凭据（`~/.ssh`、`.env*`、`~/Library/Keychains` 等）、写持久化注入点（`.git/hooks`、`.git/config`、`~/.cargo/bin`、shell rc、`.envrc`、`.aiignore`、系统目录）、**云元数据地址**（`169.254.169.254`、`100.100.100.200`、`fd00:ec2::254`、`fd20:ce::254`，任意工具参数文本预扫描）→ 红色告警横幅（`⚠️ HIGH-RISK OPERATION`）+ **默认焦点 `Deny`（盲敲 Enter/Esc 安全拒绝，回给模型 `[HARNESS_POLICY_BLOCK: DO_NOT_BYPASS]`）** + **二次确认**（二阶段默认 `Cancel`，显式 `Confirm`/`y` 才放行）；
+  - 放行后无需模型重发立即执行；`Allow for this session` 同目标/同目录会话内免再问，OS 层禁写项动态从后续子进程 deny 列表豁免，元数据目标写入插件级 bypass 集合；
+  - 无头批处理（`run`，无人工通道）保持确定性 `Deny` 不挂起；
+
+- **网络默认通畅**：未显式配置网络策略时外网全放行，仅 `ScopedNetProxy` 云元数据 IP（AWS/Aliyun/GCP IPv4+IPv6）硬拦截并支持拦截横幅 HITL 豁免；显式 `scoped_whitelist` 场景（如 pentest-ctf）的白名单与审批流完整保留；
+- **无感平滑降级**：`guard` 下 OS 沙箱不可用（如容器环境）自动回退应用层守卫并在 HUD 标记 `🛡 app-only`，绝不阻断启动；`strict_untrusted` 保持 fail-closed（白名单隔离、全盘读受限、硬拒绝）。
+
+**macOS（Seatbelt）实现细节**：
+
+- `guard` 在 macOS 使用 rightkit 的 `ConfinementMode::WriteOnly` profile：`(allow default)` 起手（读、执行、Mach-lookup、`sysctl-read`、DNS/trustd 全部不受限），写入按宿主宽授权放行，系统目录写入由授权范围外天然拒绝；
+- 所有授权/禁用路径在生成 SBPL 前统一 `realpath`（`/tmp` → `/private/tmp`、`/var` → `/private/var`）；`guard` 档不注入 seatbelt `deny_read` 规则（读保持全放行），凭据与应用层 `.env` 守卫由 m06 HITL 与读影子承担；
+- 凭据红线在通用列表外额外覆盖 `~/Library/Keychains` 与 `~/Library/Application Support/Google/Chrome`（应用层审批）；`~/Library/Caches`、`/Library/Developer`、`/Applications/Xcode.app`、`/opt/homebrew`、`/usr/local` 由 default-allow 天然满足；
+- Linux 侧 `guard` 由 `wrap_guard_denywrite` 承担：`--bind / /` 整盘可写 + 黑名单 `--ro-bind` 只读覆盖 + 工作区凭据读影子；`strict_untrusted` 仍走白名单命名空间与 Landlock 读受限。
+
+**`/sandbox` 快捷热切换（会话内实时生效，`🟢 Live`，零 KV-Cache 损耗，不改 `static_system_prefix`）**：
+
+- `/sandbox`：一行展示当前档位、OS 后端状态（`os` / `app-only` / `off` / `pending`）与会话临时放行目录；
+- `/sandbox guard`（默认黑名单守卫；`ws` 保留为旧别名）\| `/sandbox strict` \| `/sandbox off`：实时切换档位（底部 HUD 徽章 `🛡 guard` / `🛡 app-only` / `🔒 strict` / `⚠ sandbox:off` 同步刷新）；
+- `/sandbox allow <path>`：手动将外部目录加入当前会话豁免（guard 下同时从 OS deny-write 列表动态扣除）；
+- `/sandbox cross-warn on\|off`：一键开关跨目录写提醒；
+- 亦可通过 `/settings`（`sandbox_mode` 条目，`Live`）或自然语言（"沙箱档位切到 strict"）持久化切换。
 
 ### 2.6 `[safety]` 与 `[safety.budget]`
 

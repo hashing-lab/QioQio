@@ -17,11 +17,24 @@ use tempfile::TempDir;
 use super::super::{SandboxIsolationConfig, SandboxIsolationPlugin};
 use super::support::{CallInspectOnceLlm, InspectTool, MockMergeQueue, MockSandbox, base_exec_ctx};
 
+
+/// Legacy fail-closed tier tests build an explicit strict config: the crate default is now
+/// the permissive `workspace_write` posture.
+fn strict_cfg() -> SandboxIsolationConfig {
+    SandboxIsolationConfig {
+        mode: qioqio_sandbox::SandboxMode::StrictUntrusted,
+        network_allowed: false,
+        require_sandbox: true,
+        strict_kind_match: true,
+        ..SandboxIsolationConfig::default()
+    }
+}
+
 #[tokio::test]
 async fn m06_fail_closed_when_missing_or_docker_sock_mounted() {
     let dir = TempDir::new().unwrap();
     let plugin = Arc::new(SandboxIsolationPlugin::new(
-        SandboxIsolationConfig::default(),
+        strict_cfg(),
         None,
         None,
     ));
@@ -250,7 +263,7 @@ async fn m06_cleanup_session_and_all_active_on_mid_run_error() {
         teardown_calls: AtomicUsize::new(0),
     });
     let plugin = Arc::new(SandboxIsolationPlugin::new(
-        SandboxIsolationConfig::default(),
+        strict_cfg(),
         Some(sb.clone()),
         None,
     ));
@@ -450,6 +463,8 @@ async fn m06_read_only_rootfs_with_empty_writable_paths_preserves_empty_and_bloc
         kind: SandboxKind::Local,
         read_only_rootfs: true,
         writable_paths: Vec::new(),
+        mode: qioqio_sandbox::SandboxMode::StrictUntrusted,
+        network_allowed: false,
         ..Default::default()
     };
     let plugin = Arc::new(SandboxIsolationPlugin::new(cfg, Some(sb), None));

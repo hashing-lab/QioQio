@@ -56,7 +56,8 @@ async fn scoped_net_proxy_auth_cidr_domain_metadata_and_connect_tunnel() {
     let proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
         allowed_domains: vec!["target.local".to_owned()],
         allowed_cidrs: vec![cidr],
-    })
+        allow_all: false,
+        })
     .await
     .unwrap();
     let auth = b64(&format!("qioqio:{}", proxy.token()));
@@ -101,7 +102,8 @@ async fn scoped_net_proxy_auth_cidr_domain_metadata_and_connect_tunnel() {
     let wide_proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
         allowed_domains: vec!["metadata.google.internal".to_owned()],
         allowed_cidrs: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
-    })
+        allow_all: false,
+        })
     .await
     .unwrap();
     let wide_auth = b64(&format!("qioqio:{}", wide_proxy.token()));
@@ -148,7 +150,8 @@ async fn scoped_net_proxy_dynamic_allowlist_once_and_blocked_events() {
     let proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
         allowed_domains: vec!["only.allowed.local".to_owned()],
         allowed_cidrs: vec![],
-    })
+        allow_all: false,
+        })
     .await
     .unwrap();
     let auth = b64(&format!("qioqio:{}", proxy.token()));
@@ -197,4 +200,50 @@ async fn scoped_net_proxy_dynamic_allowlist_once_and_blocked_events() {
         let meta_ev = blocked_rx.recv().await.expect("expected metadata BlockedNetEvent");
         assert_eq!(meta_ev.target, target);
     }
+}
+
+#[tokio::test]
+async fn metadata_bypass_sets_gate_resolve_once_and_session() {
+    use qioqio_sandbox::ScopedNetworkPolicy;
+    let proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
+        allowed_domains: vec![],
+        allowed_cidrs: vec![],
+        allow_all: true,
+    })
+    .await
+    .unwrap();
+    let auth = b64(&format!("qioqio:{}", proxy.token()));
+    async fn connect(host: &str, auth: String, port: u16) -> String {
+        send_proxy_request(
+            port,
+            &format!("CONNECT {host}:80 HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n"),
+        )
+        .await
+    }
+
+    // Without approval: metadata target denied even in the allow_all (monitor) posture.
+    let denied = connect("169.254.169.254", auth.clone(), proxy.port()).await;
+    assert!(denied.starts_with("HTTP/1.1 403"), "metadata blocked pre-approval: {denied}");
+
+    // Allow once: the policy layer passes (the link-local address itself is unreachable on
+    // this host, so the proxy answers 502 upstream-failed instead of the policy 403), and
+    // the approval is consumed after exactly one connection.
+    proxy.add_metadata_bypass_once("169.254.169.254").await;
+    let ok = connect("169.254.169.254", auth.clone(), proxy.port()).await;
+    assert!(
+        !ok.starts_with("HTTP/1.1 403"),
+        "once-approved must pass the policy layer: {ok}"
+    );
+    let denied = connect("169.254.169.254", auth.clone(), proxy.port()).await;
+    assert!(denied.starts_with("HTTP/1.1 403"), "once-approval must be consumed");
+
+    // Allow session: policy layer keeps passing repeatedly.
+    proxy.add_metadata_bypass("100.100.100.200").await;
+    for _ in 0..3 {
+        let ok = connect("100.100.100.200", auth.clone(), proxy.port()).await;
+        assert!(!ok.starts_with("HTTP/1.1 403"), "session bypass persists: {ok}");
+    }
+    // Unapproved metadata host stays blocked.
+    let denied = connect("[fd00:ec2::254]", auth.clone(), proxy.port()).await;
+    assert!(denied.starts_with("HTTP/1.1 403"), "got: {denied}");
 }

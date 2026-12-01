@@ -263,7 +263,8 @@ fn tui_hitl_modals_render_and_handle_approve_reject_ask_and_ctrl_c() {
                 question: "Which target environment?".to_owned(),
                 options: vec!["staging".to_owned(), "prod".to_owned()],
                 default_option: Some("staging".to_owned()),
-            },
+                        high_risk: false,
+        },
             reply: tx3,
         },
     );

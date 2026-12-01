@@ -14,6 +14,7 @@ use crate::interactive::interception;
 use crate::interactive::mode_switch;
 use crate::interactive::onboarding::OnboardingSession;
 use crate::interactive::palette_render;
+use crate::interactive::session_repair;
 use crate::interactive::tui_state::{ChatAppState, PendingHitlModal};
 
 /// Pure 3-pane `ratatui` renderer for interactive TUI mode (`TestBackend`-compatible).
@@ -321,11 +322,17 @@ fn render_bottom_area(
     } else {
         0u16
     };
+    let repair_rows = if state.pending_repair.is_some() && area.height >= 5 + gauge_rows {
+        2u16
+    } else {
+        0u16
+    };
     let hint_rows = u16::try_from(hints.len().min(4))
         .unwrap_or(4)
-        .min(area.height.saturating_sub(3 + gauge_rows + interception_rows));
-    let [interception_area, hint_area, composer_area, gauge_area] = Layout::vertical([
+        .min(area.height.saturating_sub(3 + gauge_rows + interception_rows + repair_rows));
+    let [interception_area, repair_area, hint_area, composer_area, gauge_area] = Layout::vertical([
         Constraint::Length(interception_rows),
+        Constraint::Length(repair_rows),
         Constraint::Length(hint_rows),
         Constraint::Min(1),
         Constraint::Length(gauge_rows),
@@ -336,6 +343,12 @@ fn render_bottom_area(
         && let Some(banner) = state.pending_interception.as_ref()
     {
         interception::render_interception_banner(frame, interception_area, banner, state.locale);
+    }
+
+    if repair_rows > 0
+        && let Some(repair) = state.pending_repair.as_ref()
+    {
+        session_repair::render_repair_banner(frame, repair_area, repair, state.locale);
     }
 
     if hint_rows > 0 {
@@ -392,6 +405,25 @@ fn render_bottom_area(
             state.locale,
             gauge_area.width,
         );
+        // Minimal sandbox protection badge: 🛡 guard / 🛡 app-only / 🔒 strict / ⚠ off.
+        if let Some(sb) = state.sandbox_status.as_ref() {
+            gauge_spans.push(Span::raw(" "));
+            let (sandbox_badge, sandbox_color) = match sb.mode {
+                qioqio_sandbox::SandboxMode::Guard => {
+                    if sb.backend == "os" {
+                        ("🛡 guard", Color::Green)
+                    } else {
+                        ("🛡 app-only", Color::Yellow)
+                    }
+                }
+                qioqio_sandbox::SandboxMode::StrictUntrusted => ("🔒 strict", Color::Green),
+                qioqio_sandbox::SandboxMode::Off => ("⚠ sandbox:off", Color::Red),
+            };
+            gauge_spans.push(Span::styled(
+                sandbox_badge,
+                Style::default().fg(sandbox_color),
+            ));
+        }
         gauge_spans.push(Span::raw(" "));
         gauge_spans.push(Span::styled(badge, Style::default().fg(Color::Cyan)));
         let gauge_line = Line::from(gauge_spans);

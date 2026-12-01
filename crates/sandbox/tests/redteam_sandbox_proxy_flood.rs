@@ -143,6 +143,7 @@ async fn qps_token_bucket_shapes_a_concurrent_burst_without_deadlock_or_429_stor
         ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec![cidr("127.0.0.0/8")],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default()
             .with_qps_limit(20.0)
@@ -187,6 +188,7 @@ async fn qps_token_bucket_shapes_a_concurrent_burst_without_deadlock_or_429_stor
         ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec![cidr("127.0.0.0/8")],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default().with_qps_limit(0.5).with_qps_burst(1),
     )
@@ -227,6 +229,7 @@ async fn circuit_breaker_trips_fails_fast_and_half_open_recovers_under_concurren
         ScopedNetworkPolicy {
             allowed_domains: vec![],
             allowed_cidrs: vec![cidr("127.0.0.0/8")],
+            allow_all: false,
         },
         ScopedNetProxyConfig::default()
             .with_circuit_breaker(3, 400)
@@ -288,7 +291,8 @@ async fn degenerate_rate_limit_and_breaker_config_never_panics_the_proxy() {
     let policy = ScopedNetworkPolicy {
         allowed_domains: vec![],
         allowed_cidrs: vec![cidr("127.0.0.0/8")],
-    };
+        allow_all: false,
+        };
     let echo = spawn_echo().await;
     let target = format!("127.0.0.1:{}", echo.port());
     let configs = [

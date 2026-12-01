@@ -7,8 +7,9 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use ipnet::IpNet;
 use qioqio_core::{CoreError, CoreResult, ExecOutput};
 use rightkit_sandbox::{
-    EnvPolicy, LoopbackPolicy, NetworkPolicy, PinHandle, PtyError, PtySize, ResourceAuthority,
-    ResourceProfile, Sandbox, SandboxCommand, SandboxError, SandboxPolicy, SeccompMode,
+    EnvPolicy, LoopbackPolicy, NetworkPolicy, PinHandle, PtyError, PtySize,
+    ResourceAuthority, ResourceProfile, Sandbox, SandboxCommand, SandboxError, SandboxPolicy,
+    SeccompMode,
     default_user_dirs, deny_read_enforced, is_interpreter_dir, is_landlock_available,
     read_root_is_too_broad, user_profile_root,
 };
@@ -19,6 +20,7 @@ use crate::net_proxy::{ScopedNetProxy, ScopedNetworkPolicy};
 
 mod exec;
 mod policy;
+pub use policy::permissive_confinement_mode;
 mod pty;
 mod streaming;
 mod utf8;
@@ -46,6 +48,13 @@ pub struct LocalSandboxConfig {
     pub fail_closed: bool,
     pub network_mode: OsNetworkMode,
     pub force_unsupported_for_test: bool,
+    /// Denylist-only `guard` posture: reads, ordinary writes and exec stay open at the
+    /// OS layer (no allowlist), and `denied_paths` is interpreted as a **write-only**
+    /// blacklist (bubblewrap re-binds those paths read-only on top of a writable host
+    /// root). Session write grants subtract entries from that blacklist dynamically.
+    /// `false` keeps the historical semantics (fail-closed strict, or the permissive
+    /// read-open/write-confined legacy `ws` shape).
+    pub deny_write_only: bool,
 }
 
 impl Default for LocalSandboxConfig {
@@ -54,6 +63,7 @@ impl Default for LocalSandboxConfig {
             fail_closed: true,
             network_mode: OsNetworkMode::Offline,
             force_unsupported_for_test: false,
+            deny_write_only: false,
         }
     }
 }

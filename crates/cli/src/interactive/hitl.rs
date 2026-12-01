@@ -291,6 +291,7 @@ mod tests {
             question: "Proceed with migration?".to_owned(),
             options: vec!["yes".to_owned(), "no".to_owned()],
             default_option: default_option.map(str::to_owned),
+                    high_risk: false,
         }
     }
 

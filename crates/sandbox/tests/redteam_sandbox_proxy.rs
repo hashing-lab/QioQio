@@ -52,7 +52,8 @@ fn wide_open() -> ScopedNetworkPolicy {
     ScopedNetworkPolicy {
         allowed_domains: vec![],
         allowed_cidrs: vec![cidr("0.0.0.0/0"), cidr("::/0")],
-    }
+        allow_all: false,
+        }
 }
 
 async fn start(policy: ScopedNetworkPolicy) -> ScopedNetProxy {
@@ -579,7 +580,8 @@ async fn tunnel_and_plain_forwarding_preserve_payload_and_strip_proxy_credential
     let proxy = start(ScopedNetworkPolicy {
         allowed_domains: vec![],
         allowed_cidrs: vec![cidr("127.0.0.0/8")],
-    })
+        allow_all: false,
+        })
     .await;
     let port = proxy.port();
     let echo = spawn_echo_on("127.0.0.2").await;

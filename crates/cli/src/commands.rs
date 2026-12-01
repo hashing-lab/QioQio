@@ -124,6 +124,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub sandbox: Option<String>,
 
+    /// Disable m06 sandbox enforcement entirely (app-layer guards only)
+    #[arg(long = "no-sandbox")]
+    pub no_sandbox: bool,
+
     /// Override orchestration topology (single | orchestrator_worker | blackboard_swarm | group_debate)
     #[arg(long)]
     pub topology: Option<String>,
@@ -256,6 +260,10 @@ pub struct ChatArgs {
     /// Override sandbox kind (local | git_worktree | docker)
     #[arg(long)]
     pub sandbox: Option<String>,
+
+    /// Disable m06 sandbox enforcement entirely (app-layer guards only)
+    #[arg(long = "no-sandbox")]
+    pub no_sandbox: bool,
 
     /// Isolate untrusted repository files (AGENTS.md, CLAUDE.md, .qioqio/MEMORY.md, .mcp.json)
     #[arg(long = "untrusted-repo")]

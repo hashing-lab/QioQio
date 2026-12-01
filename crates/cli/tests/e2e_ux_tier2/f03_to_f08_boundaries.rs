@@ -175,7 +175,8 @@ async fn t2_f04_03_scoped_net_proxy_rejects_wildcard_or_empty_domain_safely() {
     let proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
         allowed_domains: vec![],
         allowed_cidrs: vec![],
-    })
+        allow_all: false,
+        })
     .await
     .expect("start proxy");
     proxy.add_allowed_domain("").await;

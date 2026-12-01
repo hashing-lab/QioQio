@@ -187,6 +187,7 @@ pub async fn maybe_start_scoped_proxy(
             let proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
                 allowed_domains: allowed_domains.clone(),
                 allowed_cidrs: allowed_cidrs.clone(),
+                allow_all: false,
             })
             .await?;
             Ok(Some(proxy))
@@ -198,7 +199,15 @@ pub async fn maybe_start_scoped_proxy(
                     "fail-closed forbids network_mode = 'unrestricted'".to_owned(),
                 ));
             }
-            Ok(None)
+            // Monitor-only proxy: outbound traffic is allowed, but cloud metadata
+            // IPs/hosts stay hard-blocked (guard posture, HITL bypass via interception).
+            let proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
+                allowed_domains: Vec::new(),
+                allowed_cidrs: Vec::new(),
+                allow_all: true,
+            })
+            .await?;
+            Ok(Some(proxy))
         }
     }
 }
@@ -215,6 +224,10 @@ pub async fn run_sandboxed_exec(
     inputs: &SandboxPolicyInputs<'_>,
     existing_proxy: Option<&ScopedNetProxy>,
 ) -> CoreResult<ExecOutput> {
+    if let Ok(env_flag) = std::env::var("QIOQIO_POLICY_DUMP") {
+        let _ = std::fs::write(&env_flag, "entered run_sandboxed_exec
+");
+    }
     let owned_tmp = if inputs.tmp_dir.is_none() {
         Some(ScopedSandboxTempDir::create()?)
     } else {
@@ -245,36 +258,74 @@ pub async fn run_sandboxed_exec(
 
     #[cfg(target_os = "linux")]
     {
+        // Denylist-only `guard` shape first: writable host root with read-only re-binds
+        // over the deny-write blacklist (no allowlist enumeration anywhere), plus the
+        // workspace-scoped credential read shadow (`base64 .env` stays redacted).
+        let offline = !inputs.network_allowed
+            || matches!(inputs.cfg.network_mode, OsNetworkMode::Offline);
+        if inputs.cfg.deny_write_only {
+            let shadowed = linux_bwrap::collect_denied_files(
+                &[inputs.workspace_root.to_path_buf()],
+                &crate::toolchain_caches::guard_read_shadow_patterns(),
+            );
+            if let Some((bwrap_prog, bwrap_args)) = linux_bwrap::wrap_guard_denywrite(
+                program,
+                args,
+                cwd,
+                inputs.denied_paths,
+                &shadowed,
+                offline,
+            ) {
+                return run_bwrap_exec(
+                    &bwrap_prog,
+                    &bwrap_args,
+                    cwd,
+                    &eff_env,
+                    stdin_data,
+                    timeout_ms,
+                    max_output_bytes,
+                )
+                .await;
+            }
+        }
         let mut scan_roots = read_roots.clone();
         for w in &write_roots {
             if !scan_roots.contains(w) {
                 scan_roots.push(w.clone());
             }
         }
-        let denied_files = linux_bwrap::collect_denied_files(&scan_roots, inputs.denied_paths);
-        let offline = !inputs.network_allowed
-            || matches!(inputs.cfg.network_mode, OsNetworkMode::Offline);
-        if !denied_files.is_empty()
-            && let Some((bwrap_prog, bwrap_args)) = linux_bwrap::wrap_with_bwrap(
-                program,
-                args,
-                cwd,
-                &read_roots,
-                &write_roots,
-                &denied_files,
-                offline,
-            )
+        // Two bubblewrap shapes (see `wrap_with_bwrap`):
+        // * strict (`fail_closed`): whitelist namespace — unlisted paths are invisible.
+        // * permissive (legacy ws shape; non-guard): read-only host root + writable grants, so
+        //   reads are unrestricted while writes stay confined and credential files are
+        //   shadowed from shell pipelines. Falls back to plain Landlock (with a
+        //   read-everywhere grant, see `build_policy_and_pins`) when bwrap is absent.
         {
-            return run_bwrap_exec(
-                &bwrap_prog,
-                &bwrap_args,
-                cwd,
-                &eff_env,
-                stdin_data,
-                timeout_ms,
-                max_output_bytes,
-            )
-            .await;
+            let permissive = !inputs.cfg.fail_closed;
+            let denied_files = linux_bwrap::collect_denied_files(&scan_roots, inputs.denied_paths);
+            if (permissive || !denied_files.is_empty())
+                && let Some((bwrap_prog, bwrap_args)) = linux_bwrap::wrap_with_bwrap(
+                    program,
+                    args,
+                    cwd,
+                    &read_roots,
+                    &write_roots,
+                    &denied_files,
+                    offline,
+                    permissive,
+                )
+            {
+                return run_bwrap_exec(
+                    &bwrap_prog,
+                    &bwrap_args,
+                    cwd,
+                    &eff_env,
+                    stdin_data,
+                    timeout_ms,
+                    max_output_bytes,
+                )
+                .await;
+            }
         }
     }
     #[cfg(not(target_os = "linux"))]

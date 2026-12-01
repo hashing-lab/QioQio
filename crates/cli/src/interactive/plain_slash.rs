@@ -199,6 +199,7 @@ pub(super) async fn handle_plain_slash(
                 SlashCommand::Rewind {
                     target: Some(chosen_target),
                     mode: Some(chosen_mode),
+                    force: false,
                 },
                 controller,
                 driver,

@@ -181,7 +181,8 @@ pub(super) async fn spawn_controller_with_options(
     let session_redactor = enriching_session.redactor().clone();
     let session: Arc<dyn SessionState> = Arc::clone(&enriching_session) as Arc<dyn SessionState>;
     let blackboard = open_blackboard_store(bb_backend, &bb_path)?;
-    let (sandbox_provider, merge_queue, proxy_source) = build_sandbox_provider_with_proxy(&profile);
+    let (sandbox_provider, merge_queue, proxy_source) =
+        build_sandbox_provider_with_proxy(&profile, &workspace_root);
     let (proxy_reg_tx, proxy_reg_rx): (_, ProxyObserverRx) = mpsc::unbounded_channel();
     let executor_registry = Arc::new(ExecutorRegistry::new());
     let exe_path = std::env::current_exe().ok();
@@ -195,7 +196,9 @@ pub(super) async fn spawn_controller_with_options(
             sandbox_provider.clone(),
             merge_queue.clone(),
         )
-        .with_proxy_observer(proxy_source.clone(), proxy_reg_tx.clone()),
+        .with_proxy_observer(proxy_source.clone(), proxy_reg_tx.clone())
+        // Interactive chat: denylist hits escalate to the user (guard tier).
+        .with_hitl(Arc::clone(&hitl)),
     );
     let profile_implied_untrusted = is_untrusted_profile(&profile);
     let untrusted_repo = explicit_untrusted || profile_implied_untrusted;
@@ -373,6 +376,9 @@ pub(super) async fn spawn_controller_with_options(
     });
     let _ = event_tx.send(ControllerEvent::MetricsUpdated(initial_metrics.clone()));
     let _ = event_tx.send(ControllerEvent::HudUpdated(hud.clone()));
+    let _ = event_tx.send(ControllerEvent::SandboxStatusChanged(
+        persistent_sandbox.sandbox_status(),
+    ));
     let _ = event_tx.send(ControllerEvent::SettingsSynced {
         profile: Box::new(profile.clone()),
         user_aux: Box::new(user_aux.clone()),
@@ -448,6 +454,11 @@ pub(super) async fn spawn_controller_with_options(
         active_proxy_rx: None,
         last_m10_block: None,
         last_turn_verified: None,
+        last_turn_prompt: None,
+        pre_turn_head: None,
+        heal: None,
+        consecutive_policy_failures: 0,
+        policy_streak_target: None,
         secret_redactor: session_redactor,
         persist_user_config: !cfg!(test) || explicit_home,
         user_aux,

@@ -4,9 +4,9 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow, bail};
 use qioqio_core::LlmProvider;
 use qioqio_llm::{
-    EndpointOverride, FailoverConfig, FailoverProviderPool, FailoverTarget, GenaiLlmProvider,
-    GenaiProviderConfig, OutputCeiling, OutputCeilingPolicy, PrefixStabilityGuard,
-    RateLimitTracker,
+    ContentPolicyFilterProvider, EndpointOverride, FailoverConfig, FailoverProviderPool,
+    FailoverTarget, GenaiLlmProvider, GenaiProviderConfig, OutputCeiling, OutputCeilingPolicy,
+    PrefixStabilityGuard, RateLimitTracker,
 };
 use qioqio_profiles::{ProfileConfig, QioqioHome};
 
@@ -257,7 +257,12 @@ fn build_live_llm_provider_with_guard(
             Some(&env),
         )?
     };
-    let guard = Arc::new(PrefixStabilityGuard::new(Arc::new(GenaiLlmProvider::new(cfg)?)));
+    // Content-filter refusals surface as `[policy:content_filter]` errors so the session
+    // repair path can react without cooling down the (healthy) provider node.
+    let base: Arc<dyn LlmProvider> = Arc::new(ContentPolicyFilterProvider::new(Arc::new(
+        GenaiLlmProvider::new(cfg)?,
+    )));
+    let guard = Arc::new(PrefixStabilityGuard::new(base));
     wrap_with_failover(
         profile,
         format!("{}-pool", profile.model.provider),
