@@ -147,6 +147,17 @@ impl ActorState {
                     crate::interactive::git_diff::collect_workspace_diff(&self.workdir, args.as_deref())?;
                 Ok(SlashOutcome::DiffReport(Box::new(report)))
             }
+            SlashCommand::Review(args) => {
+                if has_active_turn {
+                    anyhow::bail!("cannot start /review while a turn is running; wait or cancel first");
+                }
+                let req = crate::interactive::review::parse_interactive_review_args(args.as_deref());
+                let built = crate::interactive::review::build_review_prompt(&self.workdir, &req)?;
+                Ok(SlashOutcome::SubmitPrompt {
+                    banner: built.banner,
+                    prompt: built.prompt,
+                })
+            }
             SlashCommand::Doctor => Ok(SlashOutcome::Output(format_doctor_text(
                 self.locale,
                 &self.profile,

@@ -76,6 +76,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/curate", usage: "/curate [--dry-run | --force]", description: "Curator: preview and reversibly archive rotten skills / merge redundant ones", desc_key: TextKey::CmdCurate },
     SlashCommandSpec { name: "/goal", usage: "/goal [text]", description: "Show or update the sticky top-level goal kept across compactions", desc_key: TextKey::CmdGoal },
     SlashCommandSpec { name: "/diff", usage: "/diff [--staged | <git-ref>]", description: "Show uncommitted, staged, or branch git diff with line-level highlighting", desc_key: TextKey::CmdDiff },
+    SlashCommandSpec { name: "/review", usage: "/review [base <ref> | commit <sha> | <focus>]", description: "Run prioritized [P0]-[P3] code review on uncommitted changes, base branch, or commit", desc_key: TextKey::CmdReview },
 ];
 
 /// Parsed interactive slash command.
@@ -154,6 +155,8 @@ pub enum SlashCommand {
     Goal(Option<String>),
     /// `/diff [--staged | <git-ref>]`: show workspace git diff as structured FileDiffBlocks.
     Diff(Option<String>),
+    /// `/review [base <ref> | commit <sha> | <focus>]`: run prioritized code review.
+    Review(Option<String>),
     /// Apply a previously previewed `/distill` Patch.
     ConfirmSkillPatch(PendingSkillPatch),
 }
@@ -183,6 +186,11 @@ pub enum SlashOutcome {
     Output(String),
     ContextInspector(Box<crate::ui_core::ContextInspectorData>),
     DiffReport(Box<crate::interactive::git_diff::WorkspaceDiffReport>),
+    /// Emits `banner` notice and immediately dispatches `prompt` as an agent turn.
+    SubmitPrompt {
+        banner: String,
+        prompt: String,
+    },
     ConfirmNlDiff(PendingSettingsDiff),
     ConfirmDistill(PendingDistillSkill),
     ConfirmCurate(CuratorPlan),
@@ -515,6 +523,13 @@ pub fn parse_slash_command_localized(
                 .map(|(_, rest)| rest.trim().to_owned())
                 .filter(|s| !s.is_empty());
             Ok(Some(SlashCommand::Diff(tail)))
+        }
+        "/review" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Ok(Some(SlashCommand::Review(tail)))
         }
         _ => Err(format!(
             "{} '{cmd}'; {}",

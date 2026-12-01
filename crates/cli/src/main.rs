@@ -147,6 +147,69 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
         Some(Commands::Curate(args)) => {
             wiring::curate_cmd::exec_curate(args)?;
         }
+        Some(Commands::Review(args)) => {
+            let as_json = args.json;
+            let custom = match args.prompt.as_deref() {
+                Some("-") => {
+                    use std::io::Read as _;
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    let trimmed = buf.trim().to_owned();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                }
+                other => other.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+            };
+            let target = if let Some(sha) = args.commit {
+                qioqio_cli::interactive::review::ReviewTarget::Commit(sha)
+            } else if let Some(base) = args.base {
+                qioqio_cli::interactive::review::ReviewTarget::BaseRef(base)
+            } else {
+                qioqio_cli::interactive::review::ReviewTarget::Uncommitted
+            };
+            let built = qioqio_cli::interactive::review::build_review_prompt(
+                &args.workdir,
+                &qioqio_cli::interactive::review::ReviewRequest {
+                    target,
+                    custom_instructions: custom,
+                },
+            )?;
+            let run_args = commands::RunArgs {
+                profile: args.profile,
+                model_profile: args.model_profile,
+                profile_overlays: args.profile_overlays,
+                profiles_dir: args.profiles_dir,
+                prompt: built.prompt,
+                steering: Vec::new(),
+                follow_ups: Vec::new(),
+                workdir: args.workdir,
+                mock_script: args.mock_script,
+                disable_scaffolds: false,
+                session_dir: None,
+                model: args.model,
+                provider: args.provider,
+                sandbox: None,
+                no_sandbox: false,
+                topology: None,
+                max_steps: None,
+                max_tokens: None,
+                max_wall_secs: None,
+                set_overrides: Vec::new(),
+                unset_overrides: Vec::new(),
+                json: as_json,
+                progress: false,
+                no_progress: as_json,
+                untrusted_repo: args.untrusted_repo,
+            };
+            let outcome = wiring::exec_run(run_args).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                println!("{}", outcome.final_output);
+            }
+            if !outcome.verified || !matches!(outcome.termination, RunTermination::Completed) {
+                return Ok(false);
+            }
+        }
     }
     Ok(true)
 }

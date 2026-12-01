@@ -90,6 +90,13 @@ pub(super) async fn handle_plain_slash(
         Ok(SlashOutcome::DiffReport(report)) => {
             println!("{}", crate::interactive::git_diff::format_diff_report_plain(&report));
         }
+        Ok(SlashOutcome::SubmitPrompt { banner, prompt }) => {
+            println!("{banner}");
+            let _ = io::stdout().flush();
+            if let Err(err) = controller.submit_input(prompt).await {
+                println!("[error] {err}");
+            }
+        }
         Ok(SlashOutcome::Osc52Copy { seq, notice }) => {
             print!("{seq}");
             let _ = io::stdout().flush();

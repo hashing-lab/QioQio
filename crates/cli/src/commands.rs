@@ -45,6 +45,8 @@ pub enum Commands {
     Attach(Box<AttachArgs>),
     /// Headless curator: scan .agents/skills/ and reversibly archive rotten skills
     Curate(CurateArgs),
+    /// Run a non-interactive prioritized code review against uncommitted changes, a base ref, or a commit
+    Review(Box<ReviewArgs>),
 }
 
 #[derive(Debug, Args)]
@@ -646,4 +648,62 @@ pub struct AttachArgs {
     /// Optional remote command override for `ssh://` targets
     #[arg(long)]
     pub ssh_remote_cmd: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ReviewArgs {
+    /// Review uncommitted working tree changes vs HEAD (default when neither --base nor --commit is given)
+    #[arg(long, conflicts_with_all = ["base", "commit"])]
+    pub uncommitted: bool,
+
+    /// Review changes against the given base branch or git ref (e.g. main, HEAD~1)
+    #[arg(long, conflicts_with = "commit")]
+    pub base: Option<String>,
+
+    /// Review the changes introduced by a specific commit SHA
+    #[arg(long)]
+    pub commit: Option<String>,
+
+    /// Custom review focus instructions (use `-` to read from stdin)
+    pub prompt: Option<String>,
+
+    /// Workspace directory
+    #[arg(long, default_value = ".")]
+    pub workdir: PathBuf,
+
+    /// Scenario profile name or TOML path (defaults to read-only `code-audit`)
+    #[arg(long, default_value = "code-audit")]
+    pub profile: String,
+
+    /// Optional model profile name or TOML path
+    #[arg(long)]
+    pub model_profile: Option<String>,
+
+    /// Optional Layer-4 TOML overlay file(s)
+    #[arg(long = "profile-overlay")]
+    pub profile_overlays: Vec<PathBuf>,
+
+    /// Explicit profiles directory override
+    #[arg(long)]
+    pub profiles_dir: Option<PathBuf>,
+
+    /// Override default model ID
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Override default model provider
+    #[arg(long)]
+    pub provider: Option<String>,
+
+    /// Optional offline MockLlmProvider script JSON path
+    #[arg(long)]
+    pub mock_script: Option<PathBuf>,
+
+    /// Emit structured JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+
+    /// Isolate untrusted repository files
+    #[arg(long = "untrusted-repo")]
+    pub untrusted_repo: bool,
 }

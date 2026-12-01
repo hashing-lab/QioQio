@@ -64,6 +64,21 @@ impl ActorState {
                     self.emit(ControllerEvent::DiffReportReady(report));
                     false
                 }
+                Ok(SlashOutcome::SubmitPrompt { banner, prompt }) => {
+                    self.drain_observed(obs_rx);
+                    if active_turn.is_some() {
+                        self.emit(ControllerEvent::ErrorNotice(
+                            "A turn is already running; wait or cancel before dispatching prompt."
+                                .to_owned(),
+                        ));
+                    } else {
+                        self.emit(ControllerEvent::SystemNotice(banner));
+                        self.capture_turn_spawn_state(&prompt).await;
+                        self.emit(ControllerEvent::StatusChanged(RunUiState::Running));
+                        *active_turn = Some(self.spawn_turn(prompt));
+                    }
+                    false
+                }
                 Ok(SlashOutcome::Osc52Copy { seq, notice }) => {
                     self.emit(ControllerEvent::Osc52Sequence(seq));
                     self.emit(ControllerEvent::SystemNotice(notice));
