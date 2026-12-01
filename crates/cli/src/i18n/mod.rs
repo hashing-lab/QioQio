@@ -454,6 +454,15 @@ pub enum TextKey {
     DistillIndexDeferredNote,
     DistillUntrustedSanitizedFmt,
     DistillPatchChangedErr,
+
+    // Headless UI core (ui_core) operator notices
+    UiApprovalUnknownId,
+    UiAskUserMissingAnswer,
+    UiAutoApprovedSessionScopeFmt,
+    UiModeChangedFmt,
+    UiConfirmRejected,
+    UiConfirmUnknownId,
+    UiPasteLabelAmbiguousFmt,
 }
 
 /// Resolves a `TextKey` for `locale`, falling back to `en_us` if missing.

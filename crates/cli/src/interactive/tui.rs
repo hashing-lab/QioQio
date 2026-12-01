@@ -520,3 +520,60 @@ impl Widget for SelectionHighlight {
         buf.set_style(area, MOUSE_SELECTION_STYLE);
     }
 }
+
+/// Thin [`crate::ui_core::UiFrontend`] adapter for the legacy `--ui tui`
+/// ratatui frontend. It owns the log-sink guard for the session's lifetime and
+/// delegates to the battle-tested TUI loop; the headless protocol channels are
+/// intentionally unused here.
+pub struct TuiUiFrontend {
+    controller: InteractiveSessionController,
+    event_rx: mpsc::UnboundedReceiver<ControllerEvent>,
+    hitl_rx: mpsc::Receiver<HitlUiRequest>,
+    log_ring: Arc<Mutex<VecDeque<String>>>,
+    initial_prompt: Option<String>,
+    auto_setup: bool,
+    _log_guard: crate::interactive::log_sink::LogSinkGuard,
+}
+
+impl TuiUiFrontend {
+    pub fn new(
+        controller: InteractiveSessionController,
+        event_rx: mpsc::UnboundedReceiver<ControllerEvent>,
+        hitl_rx: mpsc::Receiver<HitlUiRequest>,
+        log_ring: Arc<Mutex<VecDeque<String>>>,
+        initial_prompt: Option<String>,
+        auto_setup: bool,
+        log_guard: crate::interactive::log_sink::LogSinkGuard,
+    ) -> Self {
+        Self {
+            controller,
+            event_rx,
+            hitl_rx,
+            log_ring,
+            initial_prompt,
+            auto_setup,
+            _log_guard: log_guard,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::ui_core::UiFrontend for TuiUiFrontend {
+    async fn run(
+        self: Box<Self>,
+        _action_tx: tokio::sync::mpsc::UnboundedSender<crate::ui_core::UiAction>,
+        _event_rx: tokio::sync::mpsc::UnboundedReceiver<crate::ui_core::UiEvent>,
+        _snapshot_rx: tokio::sync::watch::Receiver<crate::ui_core::UiViewSnapshot>,
+    ) -> Result<()> {
+        let inner = *self;
+        run_tui_with_setup(
+            inner.controller,
+            inner.event_rx,
+            inner.hitl_rx,
+            inner.log_ring,
+            inner.initial_prompt,
+            inner.auto_setup,
+        )
+        .await
+    }
+}

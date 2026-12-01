@@ -126,7 +126,7 @@ fn t4_ux_s07_verification_self_healing_distill_skill_and_m02_next_session_reuse(
 kind = "local"
 
 [plugins.config.m07_deterministic_verifier]
-stop_verify_commands = ["python3 test_calc.py"]
+stop_verify_commands = ["python3 -B test_calc.py"]
 poc_replay_command = "$unset"
 "#,
     );
@@ -139,7 +139,11 @@ poc_replay_command = "$unset"
             vec![tool_call(
                 "s7_fail",
                 "bash_pty",
-                json!({ "command": "python3 test_calc.py" }),
+                // `-B`: the failing run must not leave a `__pycache__` entry —
+                // the later `a - b` -> `a + b` fix keeps source size and same-
+                // second mtime, which would otherwise let a stale .pyc fool
+                // the m07 verifier into re-running the broken bytecode.
+                json!({ "command": "python3 -B test_calc.py" }),
             )],
         )
         .push_tool_calls(

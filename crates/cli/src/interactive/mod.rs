@@ -334,7 +334,10 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
     let (controller, event_rx, hitl_rx) =
         InteractiveSessionController::spawn_with_options(cfg, spawn_opts).await?;
 
-    match resolved_ui {
+    // Unified dispatch: both frontends attach through the thin `UiFrontend`
+    // adapter layer. Protocol-native frontends (headless tests, the upcoming
+    // iocraft inline UI) attach through `ui_core::UiController` instead.
+    let frontend: Box<dyn crate::ui_core::UiFrontend> = match resolved_ui {
         ResolvedUiMode::Tui => {
             let log_path = controller.session_dir().join("session.log");
             let log_guard = log_sink.redirect_to_file(&log_path, 512)?;
@@ -343,22 +346,15 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
                 profile = %profile.scenario.id,
                 "starting interactive TUI session"
             );
-            let res = tui::run_tui_with_setup(
+            Box::new(tui::TuiUiFrontend::new(
                 controller.clone(),
                 event_rx,
                 hitl_rx,
                 Arc::clone(log_guard.ring()),
                 initial_prompt,
                 should_auto_setup,
-            )
-            .await;
-            let _ = controller.shutdown().await;
-            tracing::info!(
-                session_id = %controller.session_id(),
-                "ended interactive TUI session"
-            );
-            drop(log_guard);
-            res
+                log_guard,
+            ))
         }
         ResolvedUiMode::Plain => {
             tracing::info!(
@@ -366,22 +362,34 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
                 profile = %profile.scenario.id,
                 "starting interactive plain REPL session"
             );
-            let res = plain::run_plain_with_setup(
+            Box::new(plain::PlainUiFrontend::new(
                 controller.clone(),
                 event_rx,
                 hitl_rx,
                 initial_prompt,
                 should_auto_setup,
-            )
-            .await;
-            let _ = controller.shutdown().await;
+            ))
+        }
+    };
+    let (action_tx, protocol_event_rx, snapshot_rx) =
+        crate::ui_core::frontend::detached_protocol_channels();
+    let res = frontend.run(action_tx, protocol_event_rx, snapshot_rx).await;
+    let _ = controller.shutdown().await;
+    match resolved_ui {
+        ResolvedUiMode::Tui => {
+            tracing::info!(
+                session_id = %controller.session_id(),
+                "ended interactive TUI session"
+            );
+        }
+        ResolvedUiMode::Plain => {
             tracing::info!(
                 session_id = %controller.session_id(),
                 "ended interactive plain REPL session"
             );
-            res
         }
     }
+    res
 }
 
 #[cfg(test)]

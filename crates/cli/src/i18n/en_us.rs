@@ -339,6 +339,13 @@ impl MessageCatalog for EnUsCatalog {
             TextKey::DistillIndexDeferredNote => " M02 index refresh is frozen until the next session boundary (/new).",
             TextKey::DistillUntrustedSanitizedFmt => " [untrusted repo: stripped {count} repo path(s)/script call(s)]",
             TextKey::DistillPatchChangedErr => "SKILL.md changed since the preview; run /distill again.",
+            TextKey::UiApprovalUnknownId => "no approval with that id is pending here (it may belong to a legacy frontend)",
+            TextKey::UiAskUserMissingAnswer => "enter an answer, or pick the prompt's default option",
+            TextKey::UiAutoApprovedSessionScopeFmt => "auto-approved '{target}' (session scope)",
+            TextKey::UiModeChangedFmt => "mode → {scenario}{suffix}",
+            TextKey::UiConfirmRejected => "confirmation rejected; nothing was applied",
+            TextKey::UiConfirmUnknownId => "no pending confirmation with that id",
+            TextKey::UiPasteLabelAmbiguousFmt => "paste capsule '{label}' appears more than once; edit the message before submitting",
         })
     }
 }

@@ -339,6 +339,13 @@ impl MessageCatalog for ZhCnCatalog {
             TextKey::DistillIndexDeferredNote => " M02 索引已冻结，将在下一会话边界（/new）刷新。",
             TextKey::DistillUntrustedSanitizedFmt => " [不可信仓库：已剥离 {count} 处仓库路径/脚本调用]",
             TextKey::DistillPatchChangedErr => "SKILL.md 在预览后已变更，请重新执行 /distill。",
+            TextKey::UiApprovalUnknownId => "没有挂起的审批使用该 id（它可能属于旧前端）",
+            TextKey::UiAskUserMissingAnswer => "请输入回答，或选择提示的默认选项",
+            TextKey::UiAutoApprovedSessionScopeFmt => "已自动放行 “{target}”（会话级授权）",
+            TextKey::UiModeChangedFmt => "模式 → {scenario}{suffix}",
+            TextKey::UiConfirmRejected => "已拒绝确认，未应用任何变更",
+            TextKey::UiConfirmUnknownId => "没有挂起的确认使用该 id",
+            TextKey::UiPasteLabelAmbiguousFmt => "粘贴胶囊 “{label}” 出现了多次；请修改消息后再提交",
         })
     }
 }

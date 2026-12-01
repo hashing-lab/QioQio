@@ -2,10 +2,12 @@ use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use async_trait::async_trait;
 use rustyline::error::ReadlineError;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::i18n::{Locale, TextKey, tr};
+use crate::ui_core::frontend::UiFrontend;
 use crate::interactive::bang_exec::parse_bang_command;
 use crate::interactive::clipboard_notify::format_osc9_and_bell;
 use crate::interactive::controller::{
@@ -679,4 +681,49 @@ async fn collect_seed_continuation(
         }
     }
     Some(combined)
+}
+
+/// Thin [`UiFrontend`] adapter for the legacy `--ui plain` rustyline REPL.
+///
+/// The REPL keeps rendering from the full-fidelity controller streams it was
+/// built on; the headless protocol channels handed to [`UiFrontend::run`] are
+/// intentionally unused here (see `ui_core::detached_protocol_channels`).
+/// Protocol-native frontends attach through `ui_core::UiController` instead.
+pub struct PlainUiFrontend {
+    controller: InteractiveSessionController,
+    event_rx: mpsc::UnboundedReceiver<ControllerEvent>,
+    hitl_rx: mpsc::Receiver<HitlUiRequest>,
+    initial_prompt: Option<String>,
+    auto_setup: bool,
+}
+
+impl PlainUiFrontend {
+    pub fn new(
+        controller: InteractiveSessionController,
+        event_rx: mpsc::UnboundedReceiver<ControllerEvent>,
+        hitl_rx: mpsc::Receiver<HitlUiRequest>,
+        initial_prompt: Option<String>,
+        auto_setup: bool,
+    ) -> Self {
+        Self { controller, event_rx, hitl_rx, initial_prompt, auto_setup }
+    }
+}
+
+#[async_trait]
+impl UiFrontend for PlainUiFrontend {
+    async fn run(
+        self: Box<Self>,
+        _action_tx: tokio::sync::mpsc::UnboundedSender<crate::ui_core::UiAction>,
+        _event_rx: tokio::sync::mpsc::UnboundedReceiver<crate::ui_core::UiEvent>,
+        _snapshot_rx: tokio::sync::watch::Receiver<crate::ui_core::UiViewSnapshot>,
+    ) -> Result<()> {
+        run_plain_with_setup(
+            self.controller,
+            self.event_rx,
+            self.hitl_rx,
+            self.initial_prompt,
+            self.auto_setup,
+        )
+        .await
+    }
 }

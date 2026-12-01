@@ -7,6 +7,7 @@ pub mod interactive;
 pub mod mock_script;
 pub mod policy;
 pub mod progress;
+pub mod ui_core;
 pub mod wiring;
 
 
