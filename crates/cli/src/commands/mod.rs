@@ -324,6 +324,38 @@ pub struct ChatArgs {
     /// Additional directories granted read/write access for this session (repeatable)
     #[arg(long = "add-dir")]
     pub add_dirs: Vec<PathBuf>,
+
+    /// Continue the most recent saved session in the current workspace (Claude Code `-c`)
+    #[arg(short = 'c', long = "continue")]
+    pub continue_last: bool,
+
+    /// Fork into a new independent session when resuming with --resume or --continue
+    #[arg(long = "fork-session")]
+    pub fork_session: bool,
+
+    /// Non-interactive print mode: run the prompt, print the response, and exit (Claude Code `-p`)
+    #[arg(short = 'p', long = "print")]
+    pub print: bool,
+
+    /// Output format when running with `-p/--print` (text | json)
+    #[arg(long = "output-format", value_enum, default_value_t = PrintOutputFormat::Text)]
+    pub output_format: PrintOutputFormat,
+
+    /// Set a human-friendly display name for this session (Claude Code `-n/--name`)
+    #[arg(short = 'n', long = "name")]
+    pub name: Option<String>,
+
+    /// Initial reasoning effort level (low | medium | high | max)
+    #[arg(long)]
+    pub effort: Option<String>,
+
+    /// Run this session inside an isolated git worktree (`--sandbox git_worktree`)
+    #[arg(short = 'w', long = "worktree")]
+    pub worktree: bool,
+
+    /// Append custom baseline instructions for this session (pinned across compactions)
+    #[arg(long = "append-system-prompt")]
+    pub append_system_prompt: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

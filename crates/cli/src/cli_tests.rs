@@ -121,6 +121,44 @@ fn cli_exposes_all_expected_subcommands() {
         run_args.resolve_effective_prompt(Some("diff payload")).unwrap(),
         "fix bug\n\n<stdin>\ndiff payload\n</stdin>"
     );
+
+    // Claude Code ergonomic CLI flags (-c, -p, --output-format, -n, --effort, -w, --fork-session, --append-system-prompt)
+    let claude_flags = Cli::try_parse_from([
+        "qioqio-harness",
+        "-c",
+        "--fork-session",
+        "-p",
+        "--output-format",
+        "json",
+        "-n",
+        "auth-audit",
+        "--effort",
+        "high",
+        "-w",
+        "--append-system-prompt",
+        "Be concise",
+        "summarize auth",
+    ])
+    .expect("parse claude-style CLI flags");
+    assert!(claude_flags.command.is_none());
+    assert!(claude_flags.chat.continue_last);
+    assert!(claude_flags.chat.fork_session);
+    assert!(claude_flags.chat.print);
+    assert_eq!(
+        claude_flags.chat.output_format,
+        crate::commands::PrintOutputFormat::Json
+    );
+    assert_eq!(claude_flags.chat.name.as_deref(), Some("auth-audit"));
+    assert_eq!(claude_flags.chat.effort.as_deref(), Some("high"));
+    assert!(claude_flags.chat.worktree);
+    assert_eq!(
+        claude_flags.chat.append_system_prompt.as_deref(),
+        Some("Be concise")
+    );
+    assert_eq!(
+        claude_flags.chat.positional_prompt.as_deref(),
+        Some("summarize auth")
+    );
 }
 
 #[test]

@@ -240,6 +240,13 @@ pub enum CompletionShell {
     Fish,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum PrintOutputFormat {
+    #[default]
+    Text,
+    Json,
+}
+
 #[derive(Debug, Args)]
 pub struct CompletionArgs {
     /// Target shell

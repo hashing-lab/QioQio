@@ -27,10 +27,87 @@ fn init_tracing() -> SharedLogSink {
     log_sink
 }
 
+async fn run_chat_or_print(
+    args: commands::ChatArgs,
+    log_sink: SharedLogSink,
+) -> anyhow::Result<bool> {
+    if !args.print {
+        qioqio_cli::interactive::run_chat(args, log_sink).await?;
+        return Ok(true);
+    }
+    let as_json = matches!(args.output_format, commands::PrintOutputFormat::Json);
+    let mut set_overrides = Vec::new();
+    if let Some(eff) = args.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        set_overrides.push(format!("model.reasoning_effort=\"{eff}\""));
+    }
+    let sandbox = if args.worktree && args.sandbox.is_none() {
+        Some("git_worktree".to_owned())
+    } else {
+        args.sandbox
+    };
+    let mut run_args = commands::RunArgs {
+        profile: args.profile,
+        model_profile: args.model_profile,
+        profile_overlays: args.profile_overlays,
+        profiles_dir: args.profiles_dir,
+        prompt: args.prompt.unwrap_or_default(),
+        positional_prompt: args.positional_prompt,
+        steering: Vec::new(),
+        follow_ups: Vec::new(),
+        workdir: args.workdir,
+        mock_script: args.mock_script,
+        disable_scaffolds: args.disable_scaffolds,
+        session_dir: args.session_dir,
+        model: args.model,
+        provider: args.provider,
+        sandbox,
+        no_sandbox: args.no_sandbox,
+        topology: None,
+        max_steps: None,
+        max_tokens: None,
+        max_wall_secs: None,
+        set_overrides,
+        unset_overrides: Vec::new(),
+        json: as_json,
+        progress: false,
+        no_progress: true,
+        untrusted_repo: args.untrusted_repo,
+        add_dirs: args.add_dirs,
+    };
+    let piped_stdin = if run_args.prompt.trim() == "-"
+        || run_args.positional_prompt.as_deref().map(str::trim) == Some("-")
+        || !std::io::IsTerminal::is_terminal(&std::io::stdin())
+    {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        let _ = std::io::stdin().read_to_string(&mut buf);
+        Some(buf)
+    } else {
+        None
+    };
+    let mut resolved = run_args.resolve_effective_prompt(piped_stdin.as_deref())?;
+    if let Some(extra) = args
+        .append_system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        resolved = format!("{extra}\n\n{resolved}");
+    }
+    run_args.prompt = resolved;
+    let outcome = wiring::exec_run(run_args).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+    } else {
+        println!("{}", outcome.final_output);
+    }
+    Ok(outcome.verified && matches!(outcome.termination, RunTermination::Completed))
+}
+
 async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
     match cli.command {
         None => {
-            qioqio_cli::interactive::run_chat(cli.chat, log_sink).await?;
+            return run_chat_or_print(cli.chat, log_sink).await;
         }
         Some(Commands::Setup(args)) => {
             qioqio_cli::interactive::onboarding::run_setup_cli(args).await?;
@@ -64,7 +141,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
             }
         }
         Some(Commands::Chat(args)) => {
-            qioqio_cli::interactive::run_chat(*args, log_sink).await?;
+            return run_chat_or_print(*args, log_sink).await;
         }
         Some(Commands::Recommend(args)) => {
             let as_json = args.json;
@@ -262,6 +339,14 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 no_sandbox: false,
                 untrusted_repo: false,
                 add_dirs: Vec::new(),
+                continue_last: false,
+                fork_session: false,
+                print: false,
+                output_format: commands::PrintOutputFormat::Text,
+                name: None,
+                effort: None,
+                worktree: false,
+                append_system_prompt: None,
             };
             qioqio_cli::interactive::run_chat(chat_args, log_sink).await?;
         }
@@ -312,6 +397,14 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 no_sandbox: false,
                 untrusted_repo: false,
                 add_dirs: Vec::new(),
+                continue_last: false,
+                fork_session: false,
+                print: false,
+                output_format: commands::PrintOutputFormat::Text,
+                name: None,
+                effort: None,
+                worktree: false,
+                append_system_prompt: None,
             };
             qioqio_cli::interactive::run_chat(chat_args, log_sink).await?;
         }

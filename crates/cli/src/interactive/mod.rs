@@ -187,12 +187,28 @@ fn has_explicit_cli_profile_arg() -> bool {
 }
 
 /// Interactive `qioqio-harness chat` entrypoint dispatching to the `iocraft` inline streaming UI or `rustyline` REPL.
-pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result<()> {
+pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result<()> {
     if !args.workdir.exists() || !args.workdir.is_dir() {
         anyhow::bail!(
             "chat workdir '{}' does not exist or is not a directory",
             args.workdir.display()
         );
+    }
+    let qioqio_home_early = qioqio_profiles::QioqioHome::resolve(None);
+    if args.worktree && args.sandbox.is_none() {
+        args.sandbox = Some("git_worktree".to_owned());
+    }
+    if args.continue_last && args.resume.is_none() {
+        let wd = std::fs::canonicalize(&args.workdir).unwrap_or_else(|_| args.workdir.clone());
+        let latest = session_ops::resolve_latest_session(&wd, Some(&qioqio_home_early))?;
+        args.resume = Some(latest.dir);
+    }
+    if args.fork_session
+        && let Some(src) = args.resume.clone()
+    {
+        let wd = std::fs::canonicalize(&args.workdir).unwrap_or_else(|_| args.workdir.clone());
+        let forked = session_ops::fork_session_dir(&src, &wd, args.name.as_deref())?;
+        args.resume = Some(forked.dir);
     }
 
     let profiles_dir = crate::wiring::resolve_profiles_dir(args.profiles_dir.as_deref());
@@ -243,6 +259,24 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
         Err(err) => return Err(err),
     };
     let mut profile = loaded_profile;
+    if let Some(raw_effort) = args.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let norm = match raw_effort.to_ascii_lowercase().as_str() {
+            "low" => qioqio_core::ReasoningEffort::Low,
+            "medium" | "med" => qioqio_core::ReasoningEffort::Medium,
+            "high" => qioqio_core::ReasoningEffort::High,
+            "xhigh" | "max" => qioqio_core::ReasoningEffort::Max,
+            other => anyhow::bail!("invalid --effort '{other}'; expected low | medium | high | max"),
+        };
+        profile.model.reasoning_effort = Some(norm);
+    }
+    if let Some(extra_sys) = args
+        .append_system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        profile.safety.pinned_constraints.push(extra_sys.to_owned());
+    }
 
     let effective_ui_arg = match (args.ui, user_aux.default_ui.as_deref()) {
         (ChatUiMode::Auto, Some(s)) if s.trim().eq_ignore_ascii_case("plain") => ChatUiMode::Plain,
@@ -327,6 +361,9 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
     };
     let (controller, event_rx, hitl_rx) =
         InteractiveSessionController::spawn_with_options(cfg, spawn_opts).await?;
+    if let Some(title) = args.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = session_manage::rename_session(controller.session_dir(), title);
+    }
 
     // Unified dispatch: interactive TTY mode runs the protocol-native `iocraft`
     // inline streaming frontend over `ui_core::UiController`; `--ui plain` and
