@@ -611,6 +611,13 @@ impl BridgeState {
             ControllerEvent::ContextInspectorReady(data) => {
                 self.emit(UiEvent::CommitBlock(SemanticBlock::ContextInspectorBlock(data)));
             }
+            ControllerEvent::DiffReportReady(report) => {
+                let summary = crate::interactive::git_diff::format_diff_summary_notice(&report);
+                self.emit_notice(NoticeLevel::Info, summary);
+                for block in crate::ui_core::semantic_blocks::parse_unified_diff_blocks(&report.raw_diff) {
+                    self.emit(UiEvent::CommitBlock(block));
+                }
+            }
             ControllerEvent::SystemNotice(msg) => self.emit_notice(NoticeLevel::Info, msg),
             ControllerEvent::ErrorNotice(msg) => {
                 // A rejected hot-switch (e.g. `/effort bogus`, or an effort

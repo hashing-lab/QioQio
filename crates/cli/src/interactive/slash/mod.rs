@@ -75,6 +75,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/undo", usage: "/undo", description: "Undo Turn-0.5 auto-configured scenario preset and restore previous mode", desc_key: TextKey::CmdUndo },
     SlashCommandSpec { name: "/curate", usage: "/curate [--dry-run | --force]", description: "Curator: preview and reversibly archive rotten skills / merge redundant ones", desc_key: TextKey::CmdCurate },
     SlashCommandSpec { name: "/goal", usage: "/goal [text]", description: "Show or update the sticky top-level goal kept across compactions", desc_key: TextKey::CmdGoal },
+    SlashCommandSpec { name: "/diff", usage: "/diff [--staged | <git-ref>]", description: "Show uncommitted, staged, or branch git diff with line-level highlighting", desc_key: TextKey::CmdDiff },
 ];
 
 /// Parsed interactive slash command.
@@ -151,6 +152,8 @@ pub enum SlashCommand {
     ConfirmCurate(CuratorPlan),
     /// `/goal [text]`: show (no text) or update the sticky top-level goal.
     Goal(Option<String>),
+    /// `/diff [--staged | <git-ref>]`: show workspace git diff as structured FileDiffBlocks.
+    Diff(Option<String>),
     /// Apply a previously previewed `/distill` Patch.
     ConfirmSkillPatch(PendingSkillPatch),
 }
@@ -179,6 +182,7 @@ pub fn parse_curate_request(raw: Option<&str>, locale: Locale) -> std::result::R
 pub enum SlashOutcome {
     Output(String),
     ContextInspector(Box<crate::ui_core::ContextInspectorData>),
+    DiffReport(Box<crate::interactive::git_diff::WorkspaceDiffReport>),
     ConfirmNlDiff(PendingSettingsDiff),
     ConfirmDistill(PendingDistillSkill),
     ConfirmCurate(CuratorPlan),
@@ -504,6 +508,13 @@ pub fn parse_slash_command_localized(
                 return Err("usage: /detach".to_owned());
             }
             Ok(Some(SlashCommand::Detach))
+        }
+        "/diff" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Ok(Some(SlashCommand::Diff(tail)))
         }
         _ => Err(format!(
             "{} '{cmd}'; {}",

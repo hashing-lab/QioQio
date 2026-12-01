@@ -426,6 +426,7 @@ pub enum TextKey {
     // v0.7.0: /curate curator, /goal sticky goal, /distill patch mode
     CmdCurate,
     CmdGoal,
+    CmdDiff,
     CurateUsage,
     CurateActiveTurnRejected,
     CuratePreviewTitle,

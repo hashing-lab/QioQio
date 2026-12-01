@@ -161,6 +161,7 @@ pub enum ControllerEvent {
     NotifyIdle(String),
     Osc52Sequence(String),
     ContextInspectorReady(Box<crate::ui_core::ContextInspectorData>),
+    DiffReportReady(Box<crate::interactive::git_diff::WorkspaceDiffReport>),
     SystemNotice(String),
     ErrorNotice(String),
     ShutdownComplete,

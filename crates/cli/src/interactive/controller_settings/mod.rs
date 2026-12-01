@@ -142,6 +142,11 @@ impl ActorState {
                 let data = crate::ui_core::ContextInspectorData::from_telemetry(&snap);
                 Ok(SlashOutcome::ContextInspector(Box::new(data)))
             }
+            SlashCommand::Diff(args) => {
+                let report =
+                    crate::interactive::git_diff::collect_workspace_diff(&self.workdir, args.as_deref())?;
+                Ok(SlashOutcome::DiffReport(Box::new(report)))
+            }
             SlashCommand::Doctor => Ok(SlashOutcome::Output(format_doctor_text(
                 self.locale,
                 &self.profile,

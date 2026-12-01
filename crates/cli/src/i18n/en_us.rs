@@ -311,6 +311,7 @@ impl MessageCatalog for EnUsCatalog {
 
             TextKey::CmdCurate => "Curator: preview and reversibly archive rotten skills / merge redundant ones",
             TextKey::CmdGoal => "Show or update the sticky top-level goal kept across compactions",
+            TextKey::CmdDiff => "Show uncommitted, staged, or branch git diff with line-level highlighting",
             TextKey::CurateUsage => "usage: /curate [--dry-run | --force]",
             TextKey::CurateActiveTurnRejected => "Cannot run /curate while a turn is running; cancel the active turn first.",
             TextKey::CuratePreviewTitle => "Curator Plan (/curate)",

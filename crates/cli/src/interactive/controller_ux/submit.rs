@@ -59,6 +59,11 @@ impl ActorState {
                     self.emit(ControllerEvent::ContextInspectorReady(data));
                     false
                 }
+                Ok(SlashOutcome::DiffReport(report)) => {
+                    self.drain_observed(obs_rx);
+                    self.emit(ControllerEvent::DiffReportReady(report));
+                    false
+                }
                 Ok(SlashOutcome::Osc52Copy { seq, notice }) => {
                     self.emit(ControllerEvent::Osc52Sequence(seq));
                     self.emit(ControllerEvent::SystemNotice(notice));

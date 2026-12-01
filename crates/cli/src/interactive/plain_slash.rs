@@ -87,6 +87,9 @@ pub(super) async fn handle_plain_slash(
         Ok(SlashOutcome::ContextInspector(data)) => {
             println!("{}", crate::ui_core::format_context_inspector_plain(&data));
         }
+        Ok(SlashOutcome::DiffReport(report)) => {
+            println!("{}", crate::interactive::git_diff::format_diff_report_plain(&report));
+        }
         Ok(SlashOutcome::Osc52Copy { seq, notice }) => {
             print!("{seq}");
             let _ = io::stdout().flush();

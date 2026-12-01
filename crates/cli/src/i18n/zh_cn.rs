@@ -311,6 +311,7 @@ impl MessageCatalog for ZhCnCatalog {
 
             TextKey::CmdCurate => "馆长巡检：预览并可逆归档失效技能 / 合并冗余技能",
             TextKey::CmdGoal => "查看或更新跨压缩保留的粘性主目标",
+            TextKey::CmdDiff => "查看工作区未提交、暂存区或指定分支的 git diff（支持红绿高亮）",
             TextKey::CurateUsage => "用法: /curate [--dry-run | --force]",
             TextKey::CurateActiveTurnRejected => "当前轮次正在运行，无法执行 /curate；请先取消当前轮次。",
             TextKey::CuratePreviewTitle => "馆长巡检计划 (/curate)",

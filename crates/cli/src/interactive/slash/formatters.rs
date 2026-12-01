@@ -212,6 +212,7 @@ pub(crate) async fn execute_readonly_slash(
         | SlashCommand::Retest(_)
         | SlashCommand::Graph
         | SlashCommand::Context
+        | SlashCommand::Diff(_)
         | SlashCommand::Detach => None,
     }
 }

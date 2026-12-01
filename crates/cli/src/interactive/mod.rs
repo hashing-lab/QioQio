@@ -14,6 +14,7 @@ pub mod distill_patch;
 mod evolution_actor;
 pub mod doctor;
 pub mod file_picker;
+pub mod git_diff;
 pub mod history;
 pub mod hitl;
 pub mod hud;
