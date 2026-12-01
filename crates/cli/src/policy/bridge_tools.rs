@@ -218,8 +218,18 @@ impl Tool for AuditedRgBridgeTool {
         {
             obj.insert("mode".to_owned(), Value::String("content".to_owned()));
         }
+        let is_read_granted = |raw_path: &str| -> bool {
+            let expanded = qioqio_tools::explicit_read_grants::expand_tilde_path(raw_path);
+            let candidate = if expanded.is_absolute() {
+                expanded
+            } else {
+                ctx.work_dir.join(expanded)
+            };
+            qioqio_tools::explicit_read_grants::is_session_read_granted(&ctx.session_id, &candidate)
+        };
         if let Some(path_arg) = args.get("path").and_then(Value::as_str)
             && self.is_denied_path_str(path_arg)
+            && !is_read_granted(path_arg)
         {
             return Ok(ToolOutput::err(format!(
                 "audited_rg denied access to protected path '{path_arg}'"
@@ -250,7 +260,7 @@ impl Tool for AuditedRgBridgeTool {
                 .lines()
                 .filter(|line| {
                     let path_part = line.split(':').next().unwrap_or(line);
-                    !self.is_denied_path_str(path_part)
+                    !self.is_denied_path_str(path_part) || is_read_granted(path_part)
                 })
                 .collect();
             if filtered.len() != out.content.lines().count() {

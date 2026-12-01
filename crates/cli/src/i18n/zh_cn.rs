@@ -60,6 +60,7 @@ impl MessageCatalog for ZhCnCatalog {
             TextKey::CmdResume => "从历史会话记录恢复对话",
             TextKey::CmdCopy => "通过 OSC 52 一键复制最后一段代码块或回复",
             TextKey::CmdStats => "显示当前分支事件、工具调用、Token 与缓存统计",
+            TextKey::CmdContext => "可视化透视上下文窗口 Token 分布、工具/MCP、技能与压缩余量",
             TextKey::CmdTree => "显示会话事件树谱系与 [HEAD] 指针",
             TextKey::CmdTreeRollback => "无损将 .head 指针与上下文回退到指定事件 ID",
             TextKey::CmdBb => "列出黑板条目与活跃意图锁",

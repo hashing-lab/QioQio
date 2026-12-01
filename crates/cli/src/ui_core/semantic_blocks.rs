@@ -83,6 +83,16 @@ pub enum SemanticBlock {
     },
     /// Completed assistant answer as raw markdown.
     AssistantMarkdownBlock { markdown_raw: String },
+    /// Structured `/context` prompt budget distribution & breakdown inspector.
+    ContextInspectorBlock(Box<crate::ui_core::context_inspector::ContextInspectorData>),
+    /// Startup welcome banner (logo, app name, version, active model/scenario, workdir).
+    WelcomeBannerBlock {
+        app_name: String,
+        version: String,
+        workdir: String,
+        model_id: String,
+        scenario_id: String,
+    },
     /// System / error / warning notice.
     SystemNoticeBlock { level: NoticeLevel, message: String },
 }
@@ -180,7 +190,12 @@ pub fn concise_tool_title(tool_name: &str, args: &serde_json::Value) -> String {
 pub fn summarize_tool_target(tool_name: &str, args: &serde_json::Value) -> String {
     let arg_str = |key: &str| args.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
     match tool_name {
-        "bash_pty" => arg_str("command").to_owned(),
+        "bash_pty" | "sandbox_bypass" => arg_str("command").to_owned(),
+        "switch_scenario" => {
+            let from = arg_str("from");
+            let to = arg_str("scenario");
+            if from.is_empty() { to.to_owned() } else { format!("{from} -> {to}") }
+        }
         // The patch header itself (`--- /dev/null` for creations) carries no
         // readable target; surface the affected file instead.
         "apply_patch" => first_patch_file(arg_str("patch"))
@@ -192,7 +207,11 @@ pub fn summarize_tool_target(tool_name: &str, args: &serde_json::Value) -> Strin
 
 /// Session-scope label shown for `ApprovalDecision::AllowSession`.
 pub fn session_scope_label(tool_name: &str) -> String {
-    format!("{tool_name} for the rest of this session")
+    match tool_name {
+        "sandbox_bypass" => "unsandboxed host retry for the rest of this session".to_owned(),
+        "switch_scenario" => "scenario switches for the rest of this session".to_owned(),
+        _ => format!("{tool_name} for the rest of this session"),
+    }
 }
 
 /// Heuristically classifies an approval request into a UI risk tier.
@@ -203,7 +222,7 @@ pub fn session_scope_label(tool_name: &str) -> String {
 /// second-confirm); everything else is `Standard`.
 pub fn classify_approval_tier(tool_name: &str, args: &serde_json::Value) -> ApprovalTier {
     let arg_str = |key: &str| args.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
-    if tool_name == "bash_pty" {
+    if matches!(tool_name, "bash_pty" | "sandbox_bypass") {
         let cmd = arg_str("command");
         const HIGH_RISK_PATTERNS: &[&str] = &[
             "rm -rf", "rm -fr", "sudo ", "mkfs", "dd if=", "shutdown", "reboot",

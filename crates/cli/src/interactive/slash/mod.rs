@@ -35,6 +35,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/logout", usage: "/logout <provider>", description: "Remove a stored provider credential from credentials.toml", desc_key: TextKey::CmdLogout },
     SlashCommandSpec { name: "/provider", usage: "/provider", description: "Show configured/scanned providers, sources, and readiness", desc_key: TextKey::CmdProvider },
     SlashCommandSpec { name: "/stats", usage: "/stats", description: "Show active branch event, tool, token, and KV-cache statistics", desc_key: TextKey::CmdStats },
+    SlashCommandSpec { name: "/context", usage: "/context", description: "Visualize context window token distribution, tools/MCP, skills, and compaction headroom", desc_key: TextKey::CmdContext },
     SlashCommandSpec { name: "/status", usage: "/status", description: "Show 5-layer effective config, locale, and credential sources", desc_key: TextKey::CmdStatus },
     SlashCommandSpec { name: "/doctor", usage: "/doctor", description: "Run sandbox, network proxy, tools, and ACP adapter diagnostics", desc_key: TextKey::CmdDoctor },
     SlashCommandSpec { name: "/settings", usage: "/settings", description: "Open interactive settings & hot-plug console", desc_key: TextKey::CmdSettings },
@@ -69,7 +70,8 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/retest", usage: "/retest [id]", description: "Re-run verification or targeted retest [id]", desc_key: TextKey::CmdRetest },
     SlashCommandSpec { name: "/graph", usage: "/graph", description: "Render active multi-agent execution topology graph", desc_key: TextKey::CmdGraph },
     SlashCommandSpec { name: "/detach", usage: "/detach", description: "Detach current session into background mux runner", desc_key: TextKey::CmdDetach },
-    SlashCommandSpec { name: "/mode", usage: "/mode [normal|plan|<scenario>|next]", description: "Cycle or select interaction mode (Normal, Plan Mode, or scenario preset)", desc_key: TextKey::CmdMode },
+    SlashCommandSpec { name: "/mode", usage: "/mode [act|plan|auto|next]", description: "Cycle or select work mode (act | plan | auto)", desc_key: TextKey::CmdMode },
+    SlashCommandSpec { name: "/scenario", usage: "/scenario [minimal|software-dev|code-audit|pentest-ctf|general-collab-proposal]", description: "Show or switch active scenario preset (locks against auto-override)", desc_key: TextKey::CmdMode },
     SlashCommandSpec { name: "/undo", usage: "/undo", description: "Undo Turn-0.5 auto-configured scenario preset and restore previous mode", desc_key: TextKey::CmdUndo },
     SlashCommandSpec { name: "/curate", usage: "/curate [--dry-run | --force]", description: "Curator: preview and reversibly archive rotten skills / merge redundant ones", desc_key: TextKey::CmdCurate },
     SlashCommandSpec { name: "/goal", usage: "/goal [text]", description: "Show or update the sticky top-level goal kept across compactions", desc_key: TextKey::CmdGoal },
@@ -115,6 +117,7 @@ pub enum SlashCommand {
         chosen_scenario: Option<String>,
     },
     Stats,
+    Context,
     Tree,
     TreeRollback(String),
     BbList,
@@ -134,6 +137,7 @@ pub enum SlashCommand {
     Plan(Option<String>),
     Approve,
     Mode(Option<String>),
+    Scenario(Option<String>),
     Undo,
     Focus(Option<String>),
     Kill(String),
@@ -174,6 +178,7 @@ pub fn parse_curate_request(raw: Option<&str>, locale: Locale) -> std::result::R
 #[derive(Clone, Debug, PartialEq)]
 pub enum SlashOutcome {
     Output(String),
+    ContextInspector(Box<crate::ui_core::ContextInspectorData>),
     ConfirmNlDiff(PendingSettingsDiff),
     ConfirmDistill(PendingDistillSkill),
     ConfirmCurate(CuratorPlan),
@@ -353,6 +358,12 @@ pub fn parse_slash_command_localized(
             }
             Ok(Some(SlashCommand::Stats))
         }
+        "/context" => {
+            if parts.len() > 1 {
+                return Err("usage: /context".to_owned());
+            }
+            Ok(Some(SlashCommand::Context))
+        }
         "/tree" => match parts.as_slice() {
             [_] => Ok(Some(SlashCommand::Tree)),
             [_, sub] if sub.eq_ignore_ascii_case("rollback") => {
@@ -449,6 +460,13 @@ pub fn parse_slash_command_localized(
                 .map(|(_, rest)| rest.trim().to_owned())
                 .filter(|s| !s.is_empty());
             Ok(Some(SlashCommand::Mode(tail)))
+        }
+        "/scenario" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Ok(Some(SlashCommand::Scenario(tail)))
         }
         "/undo" => {
             if parts.len() > 1 {

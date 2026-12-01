@@ -200,7 +200,7 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
         ..CliOverrides::default()
     };
     let explicit_profile = has_explicit_cli_profile_arg()
-        || args.profile != "software-dev"
+        || args.profile != "minimal"
         || !args.profile_overlays.is_empty();
     let preferred_scenario = if !explicit_profile {
         mode_switch::read_project_default_scenario(&args.workdir)
@@ -272,7 +272,7 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
     )?;
 
     let zero_config_default = preferred_scenario.is_none()
-        && args.profile == "software-dev"
+        && args.profile == "minimal"
         && args.profile_overlays.is_empty()
         && args.sandbox.is_none();
     if zero_config_default {
@@ -305,9 +305,9 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
     let mut cfg = ControllerConfig::from_chat_args(&args, profile.clone());
     cfg.locale = locale;
     cfg.qioqio_home = Some(qioqio_home);
-    if zero_config_default {
-        cfg.run_stop_without_writes = false;
-    }
+    // Interactive `chat` runs M07 stop verification only on turns that actually
+    // modified files, never on pure Q&A / read-only turns.
+    cfg.run_stop_without_writes = false;
     let initial_prompt = cfg.initial_prompt.clone();
     let spawn_opts = controller::ControllerSpawnOptions {
         user_aux: Some(user_aux),

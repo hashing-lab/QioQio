@@ -242,7 +242,7 @@ fn sandbox_hud_badge_renders_in_iocraft_hud() {
     let mut el_off = render_hud_bar(&snap, 100);
     let frame_off = render_element_to_plain(&mut el_off, 100);
     assert!(
-        frame_off.contains("🛡 off"),
+        frame_off.contains("⚠ off"),
         "off badge missing from the inline HUD:\n{frame_off}"
     );
 }

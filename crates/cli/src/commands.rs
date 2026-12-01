@@ -68,8 +68,8 @@ pub struct CurateArgs {
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// Scenario profile name or TOML path (e.g. software-dev, code-audit, pentest-ctf, general-collab-proposal)
-    #[arg(long, default_value = "software-dev")]
+    /// Scenario profile name or TOML path (e.g. minimal, software-dev, code-audit, pentest-ctf, general-collab-proposal)
+    #[arg(long, default_value = "minimal")]
     pub profile: String,
 
     /// Optional model profile name or TOML path (e.g. claude, openai-codex, deepseek-gemini)
@@ -205,8 +205,8 @@ pub struct SetupArgs {
 
 #[derive(Debug, Args)]
 pub struct ChatArgs {
-    /// Scenario profile name or TOML path (e.g. software-dev, code-audit, pentest-ctf, general-collab-proposal)
-    #[arg(long, default_value = "software-dev")]
+    /// Scenario profile name or TOML path (e.g. minimal, software-dev, code-audit, pentest-ctf, general-collab-proposal)
+    #[arg(long, default_value = "minimal")]
     pub profile: String,
 
     /// Optional model profile name or TOML path (e.g. claude, openai-codex, deepseek-gemini)
@@ -340,7 +340,7 @@ pub struct TreeArgs {
 #[derive(Debug, Args)]
 pub struct AgentsArgs {
     /// Scenario profile name or TOML path
-    #[arg(long, default_value = "software-dev")]
+    #[arg(long, default_value = "minimal")]
     pub profile: String,
 
     /// Optional model profile name or TOML path
@@ -570,7 +570,7 @@ pub struct DaemonArgs {
     pub session_id: Option<String>,
 
     /// Scenario profile name or TOML path
-    #[arg(long, default_value = "software-dev")]
+    #[arg(long, default_value = "minimal")]
     pub profile: String,
 
     /// Optional model profile name or TOML path

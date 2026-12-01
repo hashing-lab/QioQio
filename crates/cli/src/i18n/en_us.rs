@@ -60,6 +60,7 @@ impl MessageCatalog for EnUsCatalog {
             TextKey::CmdResume => "Resume an existing session from history",
             TextKey::CmdCopy => "Copy the latest code block or reply via OSC 52",
             TextKey::CmdStats => "Show active branch event, tool, token, and KV-cache statistics",
+            TextKey::CmdContext => "Visualize context window token distribution, tools/MCP, skills, and compaction headroom",
             TextKey::CmdTree => "Display the session event tree with active lineage and [HEAD]",
             TextKey::CmdTreeRollback => "Losslessly roll back .head and context to an event ID or unique prefix",
             TextKey::CmdBb => "List blackboard entries and active intent locks",

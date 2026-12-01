@@ -84,6 +84,9 @@ pub(super) async fn handle_plain_slash(
     let is_resume_or_rewind = matches!(cmd, SlashCommand::Resume(_) | SlashCommand::Rewind { .. });
     match execute_slash_command(cmd, controller).await {
         Ok(SlashOutcome::Output(text)) => println!("{text}"),
+        Ok(SlashOutcome::ContextInspector(data)) => {
+            println!("{}", crate::ui_core::format_context_inspector_plain(&data));
+        }
         Ok(SlashOutcome::Osc52Copy { seq, notice }) => {
             print!("{seq}");
             let _ = io::stdout().flush();

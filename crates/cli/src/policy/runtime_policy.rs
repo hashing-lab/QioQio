@@ -20,7 +20,7 @@ use super::guards::{
 use super::redactor::SecretRedactor;
 
 pub type ActivePluginContexts = Arc<RwLock<BTreeMap<(SessionId, String), PluginContext>>>;
-type ActiveMasksMap = RwLock<BTreeMap<(SessionId, String), Option<BTreeSet<String>>>>;
+pub type ActiveMasksMap = Arc<RwLock<BTreeMap<(SessionId, String), Option<BTreeSet<String>>>>>;
 
 /// Runtime policy plugin mounted in `crates/cli` to bridge profile policies into `HarnessEngine`:
 /// - Enforces per-role `visible_tools` restriction in `before_model`
@@ -68,10 +68,14 @@ impl RuntimePolicyPlugin {
                 description: "Enforces profile visible_tool_mask gating, deferred tool invocation blocking, and model defaults.".to_owned(),
             },
             profile: RwLock::new(profile),
-            active_masks: RwLock::new(BTreeMap::new()),
+            active_masks: Arc::new(RwLock::new(BTreeMap::new())),
             active_contexts,
             redactor,
         }
+    }
+
+    pub fn active_masks(&self) -> ActiveMasksMap {
+        Arc::clone(&self.active_masks)
     }
 
     pub fn sync_profile(&self, profile: ProfileConfig) {
@@ -80,7 +84,7 @@ impl RuntimePolicyPlugin {
         }
     }
 
-    fn profile_snapshot(&self) -> ProfileConfig {
+    pub fn profile_snapshot(&self) -> ProfileConfig {
         self.profile
             .read()
             .map(|g| g.clone())

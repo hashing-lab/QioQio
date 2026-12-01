@@ -179,8 +179,8 @@ fn t1_f08_02_tui_auto_selects_tui_in_pty_and_writes_session_log() {
 
     assert_eq!(outcome.status_code, 0);
     let raw = outcome.text_lossy();
-    // Inline streaming iron law: never enter AlternateScreen or MouseCapture.
-    assert!(!raw.contains("\x1b[?1049h"));
+    // Fullscreen split-pane mode clears screen on start (?1049h) and restores on exit (?1049l).
+    assert!(raw.contains("\x1b[?1049h") && raw.contains("\x1b[?1049l"));
     assert_pty_restored(&outcome.raw_bytes, outcome.cooked_restored);
     assert_session_log_clean(&sess, true, &[]);
     assert_stdout_free_of_tracing(&outcome.stripped_text());

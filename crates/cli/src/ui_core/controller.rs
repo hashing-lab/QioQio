@@ -30,10 +30,11 @@ use crate::interactive::history::TranscriptKind;
 use crate::interactive::interception::format_interception_banner_plain;
 use crate::interactive::settings_persist::format_nl_diff_text;
 use crate::interactive::slash::{SlashCommand, SlashOutcome};
+use crate::ui_core::output_drawer::{ExpandableOutputEntry, ExpandableOutputKind};
 use crate::ui_core::protocol::{
-    ApprovalDecision, ApprovalPrompt, AskUserPrompt, ConfirmKind, ConfirmPrompt, NoticeLevel,
-    SandboxBadge, StreamingDelta, TurnPhase, UiAction, UiEvent, UiViewSnapshot,
-    DEFAULT_CONTEXT_WINDOW_TOKENS,
+    ApprovalDecision, ApprovalPrompt, ApprovalTier, AskUserPrompt, ConfirmKind, ConfirmPrompt,
+    HudSubagentActivity, HudToolActivity, NoticeLevel, SandboxBadge, StreamingDelta, TurnPhase,
+    UiAction, UiEvent, UiViewSnapshot, WorkMode, DEFAULT_CONTEXT_WINDOW_TOKENS,
 };
 use crate::ui_core::semantic_blocks::{
     SemanticBlock, ToolCallAggregator, classify_approval_tier, concise_tool_title,
@@ -102,6 +103,8 @@ struct BridgeState {
     thinking_start: Option<Instant>,
     /// Accumulated reasoning time across the active turn's model exchanges.
     turn_thinking_ms: u64,
+    /// Wall-clock start of the active session for the HUD stopwatch (`⏱`).
+    session_started: Instant,
     /// Last `reasoning_effort` value confirmed by the settings pipeline;
     /// optimistic hot-switch writes roll back to it on error notices.
     last_confirmed_effort: Option<String>,
@@ -164,6 +167,22 @@ impl BridgeState {
             return;
         }
         let expanded = self.paste_pool.expand(&raw);
+        // Grant explicit read access for any real `@<path>` referenced by the operator
+        // immediately on submit, while keeping the UI bubble clean (`display_text: raw`).
+        let at_exp = crate::interactive::file_picker::extract_and_expand_at_references(
+            self.controller.workdir(),
+            &expanded,
+        );
+        if !at_exp.references.is_empty() {
+            let grants = at_exp
+                .references
+                .iter()
+                .flat_map(|r| [r.canonical_path.clone(), r.resolved_path.clone()]);
+            qioqio_tools::explicit_read_grants::grant_session_read_paths(
+                self.controller.session_id(),
+                grants,
+            );
+        }
         let used_labels: Vec<String> = summaries.clone();
         self.emit(UiEvent::CommitBlock(SemanticBlock::UserPromptBlock {
             display_text: raw,
@@ -215,6 +234,11 @@ impl BridgeState {
             UiAction::RegisterPaste { label, raw_text } => {
                 self.paste_pool.register(label, raw_text);
             }
+            UiAction::CycleWorkMode => {
+                let next = self.snapshot.work_mode.next();
+                self.apply_work_mode(next).await;
+            }
+            UiAction::SetWorkMode(mode) => self.apply_work_mode(mode).await,
             UiAction::Quit => {
                 // Dropping pending reply senders fails HITL closed upstream;
                 // pending confirmations resolve through their reject leg.
@@ -226,6 +250,29 @@ impl BridgeState {
             }
         }
         false
+    }
+
+    async fn apply_work_mode(&mut self, mode: WorkMode) {
+        self.snapshot.work_mode = mode;
+        self.push_snapshot();
+        if let Err(err) = self
+            .controller
+            .execute_slash(SlashCommand::Mode(Some(mode.as_str().to_owned())))
+            .await
+        {
+            self.emit_notice(NoticeLevel::Warn, err.to_string());
+        }
+    }
+
+    async fn sync_telemetry_counts(&mut self) {
+        let snap = self.controller.collect_telemetry().await;
+        self.snapshot.mcp_server_count = snap.tools_and_mcp.mcp_servers.len();
+        self.snapshot.loaded_skills_count = snap.skills.loaded_count;
+        self.snapshot.active_modules_count = snap.modules.enabled.len();
+        self.snapshot.rules_count =
+            count_project_rule_files(self.controller.workdir(), snap.context.project_rules_tokens);
+        self.snapshot.session_elapsed_secs = self.session_started.elapsed().as_secs();
+        self.push_snapshot();
     }
 
     /// Fail-closes every turn-scoped pending interaction (approvals /
@@ -397,9 +444,26 @@ impl BridgeState {
                     );
                     return;
                 }
+                let tier = classify_approval_tier(&request.tool_name, &request.arguments);
+                if self.snapshot.work_mode == WorkMode::Auto
+                    && tier == ApprovalTier::Standard
+                    && !matches!(request.tool_name.as_str(), "sandbox_bypass" | "switch_scenario")
+                {
+                    let _ = reply.send(ApprovalResponse {
+                        approved: true,
+                        note: Some("auto-mode-standard".to_owned()),
+                    });
+                    self.emit_notice(
+                        NoticeLevel::Info,
+                        format!(
+                            "Auto-approved (Standard): {}",
+                            summarize_tool_target(&request.tool_name, &request.arguments)
+                        ),
+                    );
+                    return;
+                }
                 let id = self.next_hitl_id;
                 self.next_hitl_id += 1;
-                let tier = classify_approval_tier(&request.tool_name, &request.arguments);
                 let prompt = ApprovalPrompt {
                     id,
                     tier,
@@ -449,7 +513,7 @@ impl BridgeState {
                     // the phase back or grant a stale session scope.
                     self.fail_close_turn_interactions("turn ended");
                     self.set_phase(TurnPhase::Idle);
-                    self.push_snapshot();
+                    self.sync_telemetry_counts().await;
                 }
                 RunUiState::Running => {
                     if self.snapshot.turn_phase == TurnPhase::Idle {
@@ -479,11 +543,22 @@ impl BridgeState {
                     // Measure-then-commit: the finalized thinking block picks
                     // up the reasoning time accumulated across the turn's
                     // model exchanges.
-                    if let SemanticBlock::ThinkingBlock { elapsed_ms, .. } = &mut block
-                        && elapsed_ms.is_none()
-                        && self.turn_thinking_ms > 0
-                    {
-                        *elapsed_ms = Some(self.turn_thinking_ms);
+                    if let SemanticBlock::ThinkingBlock { content, elapsed_ms, .. } = &mut block {
+                        if elapsed_ms.is_none() && self.turn_thinking_ms > 0 {
+                            *elapsed_ms = Some(self.turn_thinking_ms);
+                        }
+                        if !content.trim().is_empty() {
+                            self.snapshot.has_foldable_output = true;
+                            self.emit(UiEvent::OutputExpandable(ExpandableOutputEntry::new(
+                                format!("thinking-{}", self.next_hitl_id),
+                                ExpandableOutputKind::Thinking,
+                                "Thinking",
+                                content.clone(),
+                                *elapsed_ms,
+                                false,
+                            )));
+                            self.push_snapshot();
+                        }
                     }
                     self.emit(UiEvent::CommitBlock(block));
                 }
@@ -512,6 +587,13 @@ impl BridgeState {
                 self.push_snapshot();
             }
             ControllerEvent::HistoryReplaced(entries) => {
+                self.snapshot.tool_activity.clear();
+                self.snapshot.subagent_activity.clear();
+                self.snapshot.todo_progress = None;
+                self.snapshot.has_foldable_output = false;
+                self.session_started = Instant::now();
+                self.snapshot.session_elapsed_secs = 0;
+                self.push_snapshot();
                 self.emit(UiEvent::HistoryReset);
                 for entry in &entries {
                     if let TranscriptKind::User = entry.kind {
@@ -526,6 +608,9 @@ impl BridgeState {
                     }
                 }
             }
+            ControllerEvent::ContextInspectorReady(data) => {
+                self.emit(UiEvent::CommitBlock(SemanticBlock::ContextInspectorBlock(data)));
+            }
             ControllerEvent::SystemNotice(msg) => self.emit_notice(NoticeLevel::Info, msg),
             ControllerEvent::ErrorNotice(msg) => {
                 // A rejected hot-switch (e.g. `/effort bogus`, or an effort
@@ -537,10 +622,14 @@ impl BridgeState {
                 }
                 self.emit_notice(NoticeLevel::Error, msg);
             }
-            ControllerEvent::SettingsSynced { .. } => {
-                // The settings pipeline confirmed a sync: whatever effort the
-                // snapshot shows now counts as confirmed.
+            ControllerEvent::SettingsSynced { profile, .. } => {
+                self.snapshot.scenario_id = profile.scenario.id.clone();
                 self.last_confirmed_effort = self.snapshot.reasoning_effort.clone();
+                self.snapshot.default_reasoning_effort = profile
+                    .model
+                    .reasoning_effort
+                    .map(|e| format!("{e:?}").to_ascii_lowercase());
+                self.sync_telemetry_counts().await;
             }
             ControllerEvent::InterceptionRequested(banner) => {
                 let text = format_interception_banner_plain(&banner, self.locale());
@@ -589,7 +678,10 @@ impl BridgeState {
                     .replace("{preset}", &banner.to_scenario);
                 self.emit_notice(NoticeLevel::Info, text);
             }
-            ControllerEvent::ModeChanged { scenario_id, plan_active, .. } => {
+            ControllerEvent::ModeChanged { mode, scenario_id, plan_active } => {
+                self.snapshot.scenario_id = scenario_id.clone();
+                self.snapshot.work_mode = if plan_active { WorkMode::Plan } else { mode.to_work_mode() };
+                self.push_snapshot();
                 let suffix = if plan_active { " (plan mode)" } else { "" };
                 self.emit_notice(
                     NoticeLevel::Info,
@@ -597,6 +689,18 @@ impl BridgeState {
                         .replace("{scenario}", &scenario_id)
                         .replace("{suffix}", suffix),
                 );
+            }
+            ControllerEvent::ScenarioSwitched { to, reason, by_user, plan_active, .. } => {
+                self.snapshot.scenario_id = to.clone();
+                if plan_active {
+                    self.snapshot.work_mode = WorkMode::Plan;
+                } else if self.snapshot.work_mode == WorkMode::Plan {
+                    self.snapshot.work_mode = WorkMode::Act;
+                }
+                self.sync_telemetry_counts().await;
+                if !by_user {
+                    self.emit_notice(NoticeLevel::Info, format!("⚡ Scenario → {to} ({reason})"));
+                }
             }
             ControllerEvent::ShutdownComplete => {
                 // Mirror Quit's teardown: fail-close every pending
@@ -619,6 +723,7 @@ impl BridgeState {
     }
 
     fn handle_observed_event(&mut self, env: &EventEnvelope) {
+        self.snapshot.session_elapsed_secs = self.session_started.elapsed().as_secs();
         match &env.payload {
             qioqio_core::EventPayload::ModelRequest { model, reasoning_effort, .. } => {
                 self.snapshot.note_model(model);
@@ -649,20 +754,54 @@ impl BridgeState {
                     .aggregator
                     .observe_tool_call(env)
                     .unwrap_or_else(|| concise_tool_title(tool_name, arguments));
+                record_hud_tool_start(&mut self.snapshot, call_id.as_str(), tool_name, arguments);
                 // The ToolCall envelope can arrive interleaved with the HITL
                 // request it triggers (select order is unspecified): never
                 // stomp a pending approval back to a running phase.
                 if self.snapshot.turn_phase != TurnPhase::WaitingApproval {
                     self.set_phase(TurnPhase::RunningTool);
                 }
+                self.push_snapshot();
                 self.emit(UiEvent::StreamingDelta(StreamingDelta::ToolCallProgress {
                     call_id: call_id.as_str().to_owned(),
                     tool_name: tool_name.clone(),
                     concise_title: title,
                 }));
             }
-            qioqio_core::EventPayload::ToolResult { .. } => {
-                for block in self.aggregator.observe_tool_result(env) {
+            qioqio_core::EventPayload::ToolResult {
+                call_id,
+                tool_name,
+                output,
+                ..
+            } => {
+                let blocks = self.aggregator.observe_tool_result(env);
+                let (title, elapsed_ms) = blocks
+                    .iter()
+                    .find_map(|b| match b {
+                        SemanticBlock::ToolCallBlock { concise_title, elapsed_ms, .. } => {
+                            Some((concise_title.clone(), *elapsed_ms))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| (tool_name.clone(), None));
+                record_hud_tool_finish(
+                    &mut self.snapshot,
+                    call_id.as_str(),
+                    tool_name,
+                    output.is_error,
+                    elapsed_ms,
+                );
+                self.snapshot.has_foldable_output = true;
+                self.emit(UiEvent::OutputExpandable(ExpandableOutputEntry::new(
+                    call_id.as_str().to_owned(),
+                    ExpandableOutputKind::ToolCall,
+                    title,
+                    output.content.clone(),
+                    elapsed_ms,
+                    output.is_error,
+                )));
+                self.push_snapshot();
+                for block in blocks {
                     self.emit(UiEvent::CommitBlock(block));
                 }
             }
@@ -706,6 +845,7 @@ impl UiController {
             context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
             thinking_start: None,
             turn_thinking_ms: 0,
+            session_started: Instant::now(),
             last_confirmed_effort: None,
         };
         tokio::spawn(bridge_loop(state, event_rx, hitl_rx, action_rx));
@@ -763,5 +903,89 @@ async fn bridge_loop(
         if state.event_tx.is_closed() {
             break;
         }
+    }
+}
+
+fn count_project_rule_files(workdir: &std::path::Path, project_rules_tokens: u64) -> usize {
+    const CANDIDATES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".qioqio/rules.md", ".cursorrules"];
+    let found = CANDIDATES.iter().filter(|rel| workdir.join(rel).is_file()).count();
+    if found == 0 && project_rules_tokens > 0 { 1 } else { found }
+}
+
+fn record_hud_tool_start(
+    snap: &mut UiViewSnapshot,
+    call_id: &str,
+    tool_name: &str,
+    arguments: &serde_json::Value,
+) {
+    if let Some(entry) = snap.tool_activity.iter_mut().find(|t| t.name == tool_name) {
+        entry.running = entry.running.saturating_add(1);
+    } else {
+        snap.tool_activity.push(HudToolActivity {
+            name: tool_name.to_owned(),
+            count: 0,
+            running: 1,
+            failed: 0,
+        });
+    }
+    if tool_name == "spawn_subagent" {
+        let name = arguments
+            .get("role")
+            .or_else(|| arguments.get("agent"))
+            .or_else(|| arguments.get("name"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Subagent")
+            .to_owned();
+        let summary = arguments
+            .get("task")
+            .or_else(|| arguments.get("prompt"))
+            .or_else(|| arguments.get("description"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+            .unwrap_or("running subagent task")
+            .trim()
+            .to_owned();
+        if snap.subagent_activity.len() >= 4 {
+            snap.subagent_activity.remove(0);
+        }
+        snap.subagent_activity.push(HudSubagentActivity {
+            call_id: call_id.to_owned(),
+            name,
+            summary,
+            running: true,
+            failed: false,
+            elapsed_ms: None,
+        });
+    }
+}
+
+fn record_hud_tool_finish(
+    snap: &mut UiViewSnapshot,
+    call_id: &str,
+    tool_name: &str,
+    is_error: bool,
+    elapsed_ms: Option<u64>,
+) {
+    if let Some(entry) = snap.tool_activity.iter_mut().find(|t| t.name == tool_name) {
+        entry.running = entry.running.saturating_sub(1);
+        entry.count = entry.count.saturating_add(1);
+        if is_error {
+            entry.failed = entry.failed.saturating_add(1);
+        }
+    } else {
+        snap.tool_activity.push(HudToolActivity {
+            name: tool_name.to_owned(),
+            count: 1,
+            running: 0,
+            failed: usize::from(is_error),
+        });
+    }
+    if tool_name == "spawn_subagent"
+        && let Some(sub) = snap.subagent_activity.iter_mut().find(|s| s.call_id == call_id)
+    {
+        sub.running = false;
+        sub.failed = is_error;
+        sub.elapsed_ms = elapsed_ms;
     }
 }

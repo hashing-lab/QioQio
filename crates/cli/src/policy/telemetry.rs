@@ -1,0 +1,278 @@
+//! Shared runtime telemetry & context-distribution data models and pure
+//! estimation / `<harness_hud ... />` formatting helpers.
+//!
+//! Provides a single source of truth (`HarnessTelemetrySnapshot`) consumed by:
+//! - `/context` interactive inspector (`ui_core` + `ui_iocraft` + `plain`)
+//! - Passive `<harness_hud ... />` dynamic tail note in `wrap_model_call`
+//! - Read-only `harness_status` tool for active LLM self-introspection
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, RwLock};
+
+use qioqio_core::{SessionId, ToolSpec};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub use super::telemetry_collector::HarnessTelemetryCollector;
+
+/// Default context window fallback when the profile sets no explicit override.
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 200_000;
+/// Default autocompact trigger percentage of context window.
+pub const DEFAULT_AUTOCOMPACT_TRIGGER_PCT: u8 = 80;
+/// Context occupancy percentage above which `<harness_hud>` appends a warning.
+pub const HUD_HIGH_WATERMARK_PCT: f64 = 75.0;
+
+/// Canonical list of all M01-M13 harness plugin IDs in order.
+pub const KNOWN_MODULE_IDS: &[&str] = &[
+    "m01_exact_search",
+    "m02_progressive_skills",
+    "m03_deferred_tools",
+    "m04_state_blackboard",
+    "m05_context_hygiene",
+    "m06_sandbox_isolation",
+    "m07_deterministic_verifier",
+    "m08_clean_critic",
+    "m09_model_router",
+    "m10_safety_guard",
+    "m11_multi_agent_orchestrator",
+    "m12_temporary_scaffolds",
+    "m13_output_compressor",
+];
+
+/// Shared active-tool-mask map written by `RuntimePolicyPlugin` and read by telemetry.
+pub type SharedActiveMasks = Arc<RwLock<BTreeMap<(SessionId, String), Option<BTreeSet<String>>>>>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolTokenEntry {
+    pub name: String,
+    pub server: Option<String>,
+    pub tokens: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextBreakdown {
+    pub model_id: String,
+    pub window_tokens: u64,
+    pub used_tokens: u64,
+    pub used_pct: f64,
+    pub free_headroom_tokens: u64,
+    pub output_ceiling_tokens: u32,
+    pub output_ceiling_source: String,
+    pub autocompact_trigger_pct: u8,
+    pub autocompact_trigger_tokens: u64,
+    pub headroom_to_autocompact_tokens: u64,
+    pub compaction_message_count: usize,
+    pub compaction_message_threshold: Option<usize>,
+    pub compaction_target_tokens: usize,
+    pub system_rules_tokens: u64,
+    pub static_system_prefix_tokens: u64,
+    pub project_rules_tokens: u64,
+    pub prefix_cache_stable: bool,
+    pub prefix_guard_epochs: Vec<u64>,
+    pub tools_mcp_tokens: u64,
+    pub builtin_tools_tokens: u64,
+    pub mcp_tools_tokens: u64,
+    pub top_tools: Vec<ToolTokenEntry>,
+    pub skills_blackboard_tokens: u64,
+    pub skill_index_tokens: u64,
+    pub loaded_skills_tokens: u64,
+    pub blackboard_projection_tokens: u64,
+    pub messages_io_tokens: u64,
+    pub user_assistant_tokens: u64,
+    pub tool_io_tokens: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModulesStatus {
+    pub scenario: String,
+    pub available_scenarios: Vec<String>,
+    pub enabled: Vec<String>,
+    pub disabled: Vec<String>,
+    pub active_short_ids: Vec<String>,
+    pub sandbox_mode: String,
+    pub sandbox_backend: String,
+    pub blackboard_facts_count: usize,
+    pub blackboard_findings_count: usize,
+    pub topology: String,
+    pub plan_mode: bool,
+    pub work_mode: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolTelemetryEntry {
+    pub name: String,
+    pub read_only: bool,
+    pub deferred: bool,
+    pub visible: bool,
+    pub estimated_tokens: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerTelemetry {
+    pub name: String,
+    pub status: String,
+    pub tool_count: usize,
+    pub estimated_tokens: u64,
+    pub tools: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolsMcpStatus {
+    pub visible_tool_count: usize,
+    pub total_registered_count: usize,
+    pub builtin_tools: Vec<ToolTelemetryEntry>,
+    pub mcp_servers: Vec<McpServerTelemetry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillTelemetryEntry {
+    pub name: String,
+    pub description: String,
+    pub estimated_tokens: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillsStatus {
+    pub loaded_count: usize,
+    pub available_count: usize,
+    pub loaded: Vec<SkillTelemetryEntry>,
+    pub available: Vec<SkillTelemetryEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HarnessTelemetrySnapshot {
+    pub context: ContextBreakdown,
+    pub modules: ModulesStatus,
+    pub tools_and_mcp: ToolsMcpStatus,
+    pub skills: SkillsStatus,
+}
+
+/// Conservative UTF-8-aware token estimator matching `qioqio_llm::output_ceiling`.
+pub fn estimate_text_tokens(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let units: u64 = text.chars().map(|c| if c.is_ascii() { 1 } else { 4 }).sum();
+    units.div_ceil(4)
+}
+
+/// Estimates token occupancy of one JSON tool specification sent to the model.
+pub fn estimate_tool_spec_tokens(spec: &ToolSpec) -> u64 {
+    let mut units: u64 = 8;
+    units += spec.name.chars().map(|c| if c.is_ascii() { 1 } else { 4 }).sum::<u64>();
+    units += spec.description.chars().map(|c| if c.is_ascii() { 1 } else { 4 }).sum::<u64>();
+    let schema = Value::Object(
+        spec.parameters_schema
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    );
+    if let Ok(s) = serde_json::to_string(&schema) {
+        units += s.chars().map(|c| if c.is_ascii() { 1 } else { 4 }).sum::<u64>();
+    }
+    units.div_ceil(4)
+}
+
+/// Detects the MCP server name for a tool spec if it comes from an external MCP server.
+pub fn detect_mcp_server_name(spec: &ToolSpec) -> Option<String> {
+    for tag in &spec.tags {
+        if let Some(srv) = tag.strip_prefix("mcp:")
+            && !srv.trim().is_empty()
+        {
+            return Some(srv.trim().to_owned());
+        }
+    }
+    if let Some(rest) = spec.name.strip_prefix("mcp__")
+        && let Some((srv, _tool)) = rest.split_once("__")
+        && !srv.trim().is_empty()
+    {
+        return Some(srv.trim().to_owned());
+    }
+    None
+}
+
+/// Maps a full plugin ID (`m02_progressive_skills`) to its compact HUD tag (`m02`).
+pub fn short_module_id(plugin_id: &str) -> String {
+    plugin_id
+        .split('_')
+        .next()
+        .unwrap_or(plugin_id)
+        .to_ascii_lowercase()
+}
+
+/// Formats a token count compactly for `<harness_hud>` (`42810` -> `"42.8k"`, `200000` -> `"200k"`).
+pub fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let m = tokens as f64 / 1_000_000.0;
+        if (m.fract()).abs() < 0.05 {
+            format!("{}M", m.round() as u64)
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if tokens >= 100_000 {
+        format!("{}k", (tokens + 500) / 1_000)
+    } else if tokens >= 1_000 {
+        let k = tokens as f64 / 1_000.0;
+        if (k - k.round()).abs() < 0.05 {
+            format!("{}k", k.round() as u64)
+        } else {
+            format!("{k:.1}k")
+        }
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Formats the compact single-line passive `<harness_hud ... />` tail note,
+/// appending a short headroom warning whenever context usage exceeds 75%.
+pub fn format_harness_hud_tag(snap: &HarnessTelemetrySnapshot) -> String {
+    let ctx = &snap.context;
+    let mods = &snap.modules;
+    let used_str = format_compact_tokens(ctx.used_tokens);
+    let win_str = format_compact_tokens(ctx.window_tokens);
+    let pct_round = ctx.used_pct.round() as u64;
+    let out_str = format_compact_tokens(u64::from(ctx.output_ceiling_tokens));
+    let active_mods = mods.active_short_ids.join(",");
+    let mode_str = if mods.plan_mode {
+        "plan"
+    } else if mods.work_mode.trim().is_empty() {
+        "act"
+    } else {
+        mods.work_mode.as_str()
+    };
+    let scenario_str = if mods.scenario.trim().is_empty() {
+        "minimal"
+    } else {
+        mods.scenario.as_str()
+    };
+    let avail_attr = if scenario_str == "minimal" && !mods.available_scenarios.is_empty() {
+        format!(
+            " available_scenarios=\"{}\"",
+            mods.available_scenarios.join(",")
+        )
+    } else {
+        String::new()
+    };
+    let mut out = format!(
+        "<harness_hud scenario=\"{scenario_str}\"{avail_attr} mode=\"{mode_str}\" ctx=\"{used_str}/{win_str}({pct_round}%)\" autocompact_at=\"{}%\" out_ceiling=\"{out_str}\" sandbox=\"{}\" active_modules=\"{active_mods}\" tools=\"{}\" mcp_servers=\"{}\" skills=\"{}_loaded/{}_available\" />",
+        ctx.autocompact_trigger_pct,
+        mods.sandbox_mode,
+        snap.tools_and_mcp.visible_tool_count,
+        snap.tools_and_mcp.mcp_servers.len(),
+        snap.skills.loaded_count,
+        snap.skills.available_count,
+    );
+    if scenario_str == "minimal" {
+        out.push_str("\n[Minimal triage mode: answer simple questions directly without switching; once the user clearly starts coding/bugfixing (software-dev), code security auditing (code-audit), pentest/CTF (pentest-ctf), or multi-party design/proposal (general-collab-proposal), call switch_scenario immediately.]");
+    }
+    if mode_str == "plan" {
+        out.push_str("\n[Plan mode: read-only planning active — file edits and side-effect execution tools are blocked; inspect/search and outline a plan.]");
+    }
+    if ctx.used_pct > HUD_HIGH_WATERMARK_PCT {
+        out.push_str(&format!(
+            "\n[Context warning: {:.1}% of window used (autocompact at {}%). Prefer targeted searches/line slices, keep tool outputs concise, and commit progress incrementally.]",
+            ctx.used_pct, ctx.autocompact_trigger_pct
+        ));
+    }
+    out
+}

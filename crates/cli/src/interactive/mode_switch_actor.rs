@@ -3,7 +3,7 @@ use qioqio_profiles::CANONICAL_SCENARIOS;
 
 use crate::i18n::{TextKey, tr};
 use crate::interactive::controller::{ActiveTurn, ActorState, ControllerEvent, RunUiState};
-use crate::interactive::file_picker::expand_at_file_references;
+use crate::interactive::file_picker::extract_and_expand_at_references;
 use crate::interactive::mode_switch::{
     InteractionMode, Turn05Banner, Turn05RollbackSnapshot,
     apply_scenario_overlay_preserving_prefix, evaluate_turn05, persist_project_default_scenario,
@@ -56,15 +56,20 @@ impl ActorState {
         }
         self.interaction_mode = InteractionMode::PlanMode;
         self.plan_plugin.set_active(true);
+        self.telemetry.set_plan_mode(true);
+        self.telemetry.set_work_mode("plan");
         self.sync_shared_mode();
         self.emit_mode_changed();
     }
 
     pub(super) fn exit_plan_mode_to_previous(&mut self) {
         self.plan_plugin.set_active(false);
+        self.telemetry.set_plan_mode(false);
         if self.interaction_mode == InteractionMode::PlanMode {
             self.interaction_mode = self.pre_plan_mode.clone();
         }
+        self.telemetry
+            .set_work_mode(self.interaction_mode.to_work_mode().as_str());
         self.sync_shared_mode();
         self.emit_mode_changed();
     }
@@ -87,20 +92,25 @@ impl ActorState {
                 self.enter_plan_mode();
                 Ok(tr(self.locale, TextKey::PlanModeEnabled).to_owned())
             }
+            InteractionMode::Auto => {
+                self.plan_plugin.set_active(false);
+                self.telemetry.set_plan_mode(false);
+                self.telemetry.set_work_mode("auto");
+                self.interaction_mode = InteractionMode::Auto;
+                self.pre_plan_mode = InteractionMode::Auto;
+                self.sync_shared_mode();
+                self.emit_mode_changed();
+                Ok(tr(self.locale, TextKey::ModeSwitchedFmt)
+                    .replace("{mode}", &self.interaction_mode.display_label(self.locale))
+                    .replace("{scenario}", &self.profile.scenario.id))
+            }
             InteractionMode::Normal => {
                 self.plan_plugin.set_active(false);
-                self.apply_scenario_without_prefix_reset("software-dev")
-                    .await?;
+                self.telemetry.set_plan_mode(false);
+                self.telemetry.set_work_mode("act");
                 self.interaction_mode = InteractionMode::Normal;
                 self.pre_plan_mode = InteractionMode::Normal;
                 self.sync_shared_mode();
-                if persist_project
-                    && let Err(err) = persist_project_default_scenario(&self.workdir, "software-dev")
-                {
-                    tracing::warn!(error = %err, "failed to persist default_scenario to .qioqio/profile.toml");
-                }
-                self.emit(ControllerEvent::MetricsUpdated(self.metrics.clone()));
-                self.emit_settings_synced();
                 self.emit_mode_changed();
                 Ok(tr(self.locale, TextKey::ModeSwitchedFmt)
                     .replace("{mode}", &self.interaction_mode.display_label(self.locale))
@@ -115,6 +125,8 @@ impl ActorState {
                     );
                 }
                 self.plan_plugin.set_active(false);
+                self.telemetry.set_plan_mode(false);
+                self.telemetry.set_work_mode("act");
                 self.apply_scenario_without_prefix_reset(target_id).await?;
                 self.interaction_mode = InteractionMode::Scenario(target_id.clone());
                 self.pre_plan_mode = self.interaction_mode.clone();
@@ -134,12 +146,89 @@ impl ActorState {
         }
     }
 
+    pub(super) fn handle_scenario_switch_event(
+        &mut self,
+        ev: crate::policy::ScenarioSwitchEvent,
+    ) {
+        self.profile = self.scenario_switch.current_profile();
+        self.metrics.profile_id = self.profile.scenario.id.clone();
+        self.sync_untrusted_repo();
+        self.sync_metrics_snapshot();
+        if ev.plan_mode_active && self.interaction_mode != InteractionMode::PlanMode {
+            self.pre_plan_mode = self.interaction_mode.clone();
+            self.interaction_mode = InteractionMode::PlanMode;
+            self.sync_shared_mode();
+        } else if !ev.plan_mode_active && self.interaction_mode == InteractionMode::PlanMode {
+            self.interaction_mode = self.pre_plan_mode.clone();
+            self.sync_shared_mode();
+        }
+        self.emit(ControllerEvent::MetricsUpdated(self.metrics.clone()));
+        self.emit(ControllerEvent::ScenarioSwitched {
+            from: ev.from,
+            to: ev.to,
+            reason: ev.reason,
+            by_user: ev.by_user,
+            plan_active: ev.plan_mode_active,
+        });
+    }
+
+    pub(super) async fn execute_scenario_slash(
+        &mut self,
+        raw_arg: Option<&str>,
+    ) -> Result<SlashOutcome> {
+        let Some(arg) = raw_arg.map(str::trim).filter(|s| !s.is_empty()) else {
+            let current = self.scenario_switch.current_scenario();
+            let lock_lbl = if self.scenario_switch.is_user_locked() {
+                "locked"
+            } else {
+                "auto"
+            };
+            return Ok(SlashOutcome::Output(format!(
+                "Scenario: {current} ({lock_lbl}) · available: {}",
+                CANONICAL_SCENARIOS.join(", ")
+            )));
+        };
+        let target = arg.to_ascii_lowercase();
+        if !CANONICAL_SCENARIOS.contains(&target.as_str()) {
+            bail!(
+                "Unknown scenario '{arg}'. Available: {}",
+                CANONICAL_SCENARIOS.join(", ")
+            );
+        }
+        let outcome = self
+            .scenario_switch
+            .apply_hot_switch(&target, "user /scenario", true)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        self.mode_manually_selected = true;
+        self.profile = self.scenario_switch.current_profile();
+        self.metrics.profile_id = self.profile.scenario.id.clone();
+        self.sync_untrusted_repo();
+        self.sync_metrics_snapshot();
+        if let Err(err) = persist_project_default_scenario(&self.workdir, &outcome.to) {
+            tracing::warn!(error = %err, "failed to persist default_scenario to .qioqio/profile.toml");
+        }
+        self.emit_settings_synced();
+        if outcome.switched {
+            Ok(SlashOutcome::Output(format!(
+                "⚡ Scenario → {} (locked by user; modules: {})",
+                outcome.to,
+                outcome.active_modules.join(",")
+            )))
+        } else {
+            Ok(SlashOutcome::Output(format!(
+                "Scenario already set to {} (locked by user).",
+                outcome.to
+            )))
+        }
+    }
+
     pub(super) async fn prepare_turn05_before_spawn(&mut self, raw_prompt: &str) {
         if self.turn_index != 0
             || self.explicit_profile
             || self.turn05_attempted
             || self.mode_manually_selected
             || self.interaction_mode == InteractionMode::PlanMode
+            || self.profile.scenario.id == "minimal"
         {
             return;
         }
@@ -322,7 +411,18 @@ impl ActorState {
                 }
                 let raw_prompt = trimmed.unwrap_or_default();
                 self.enter_plan_mode();
-                let with_files = expand_at_file_references(&self.workdir, raw_prompt);
+                let at_exp = extract_and_expand_at_references(&self.workdir, raw_prompt);
+                if !at_exp.references.is_empty() {
+                    let grants = at_exp
+                        .references
+                        .iter()
+                        .flat_map(|r| [r.canonical_path.clone(), r.resolved_path.clone()]);
+                    qioqio_tools::explicit_read_grants::grant_session_read_paths(
+                        &self.session_id,
+                        grants,
+                    );
+                }
+                let with_files = at_exp.expanded_prompt;
                 let effective_prompt = if self.pending_bang_outputs.is_empty() {
                     with_files
                 } else {

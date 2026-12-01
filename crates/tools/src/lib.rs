@@ -4,6 +4,7 @@ pub mod bash_pty;
 pub mod codemode;
 pub mod deferred;
 pub mod error;
+pub mod explicit_read_grants;
 pub mod fs_tools;
 pub mod mux_session;
 pub mod rule_globs;

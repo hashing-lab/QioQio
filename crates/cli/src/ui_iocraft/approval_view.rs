@@ -6,6 +6,7 @@ use iocraft::prelude::*;
 
 use crate::ui_core::{
     ApprovalDecision, ApprovalPrompt, ApprovalTier, AskUserPrompt, ConfirmKind, ConfirmPrompt,
+    wrap_visual_lines,
 };
 use crate::ui_iocraft::theme::{
     ACCENT_CODE, ACCENT_PRIMARY, COLOR_DIM, COLOR_ERROR, COLOR_MUTED, COLOR_SUCCESS, COLOR_TEXT,
@@ -165,7 +166,60 @@ impl ApprovalCardState {
     }
 }
 
+fn wrap_capped(text: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
+    let mut lines = wrap_visual_lines(text, max_cols.max(8));
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            let mut chars: Vec<char> = last.chars().collect();
+            if chars.len() > 1 {
+                chars.pop();
+            }
+            *last = format!("{}…", chars.into_iter().collect::<String>());
+        }
+    }
+    lines
+}
+
+fn render_accent_labeled_rows(
+    bar_color: Color,
+    label: &str,
+    value: &str,
+    value_color: Color,
+    value_bold: bool,
+    width: usize,
+    max_lines: usize,
+) -> Vec<AnyElement<'static>> {
+    let body_w = width.saturating_sub(2).max(12);
+    let combined = format!("{label}{value}");
+    let lines = wrap_capped(&combined, body_w, max_lines);
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(idx, line)| {
+            let mut spans = vec![MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(bar_color)];
+            if idx == 0 && let Some(rest) = line.strip_prefix(label) {
+                spans.push(MixedTextContent::new(label).color(COLOR_MUTED));
+                let seg = MixedTextContent::new(rest.to_owned()).color(value_color);
+                spans.push(if value_bold { seg.weight(Weight::Bold) } else { seg });
+            } else {
+                let seg = MixedTextContent::new(line).color(value_color);
+                spans.push(if value_bold { seg.weight(Weight::Bold) } else { seg });
+            }
+            element! {
+                View(width: width as u32) {
+                    MixedText(contents: spans, wrap: TextWrap::NoWrap)
+                }
+            }
+            .into_any()
+        })
+        .collect()
+}
+
 /// Renders an inline tiered HITL approval card.
+/// Every row uses pre-wrapped `TextWrap::NoWrap` and strict line caps so `taffy`
+/// `MinContent` layout passes can never explode vertical height or trigger
+/// `iocraft` scrollback purge.
 pub fn render_approval_card(state: &ApprovalCardState, width: usize) -> AnyElement<'static> {
     let w = width.max(20);
     let rule = hairline(w);
@@ -176,31 +230,47 @@ pub fn render_approval_card(state: &ApprovalCardState, width: usize) -> AnyEleme
     let bar_color = if is_high { COLOR_ERROR } else { COLOR_WARN };
 
     let header_el: AnyElement<'static> = if is_high {
+        let title = wrap_capped(
+            &format!("⚠ HIGH-RISK OPERATION · Approval Required · {tool}"),
+            w.saturating_sub(2).max(12),
+            1,
+        )
+        .pop()
+        .unwrap_or_default();
         element! {
-            View(background_color: HIGH_RISK_BG, padding_left: 1, padding_right: 1) {
+            View(background_color: HIGH_RISK_BG, padding_left: 1, padding_right: 1, width: w as u32) {
                 Text(
-                    content: format!("⚠ HIGH-RISK OPERATION · Approval Required · {tool}"),
+                    content: title,
                     color: Color::White,
                     weight: Weight::Bold,
+                    wrap: TextWrap::NoWrap,
                 )
             }
         }
         .into_any()
     } else {
+        let title = wrap_capped(
+            &format!("Approval Required · {tool}"),
+            w.saturating_sub(2).max(12),
+            1,
+        )
+        .pop()
+        .unwrap_or_default();
         element! {
-            View(flex_direction: FlexDirection::Row) {
-                Text(content: format!("{LEFT_ACCENT_BAR} "), color: bar_color)
-                Text(
-                    content: format!("Approval Required · {tool}"),
-                    color: COLOR_WARN,
-                    weight: Weight::Bold,
+            View(width: w as u32) {
+                MixedText(
+                    wrap: TextWrap::NoWrap,
+                    contents: vec![
+                        MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(bar_color),
+                        MixedTextContent::new(title).color(COLOR_WARN).weight(Weight::Bold),
+                    ],
                 )
             }
         }
         .into_any()
     };
 
-    let options_el: AnyElement<'static> = match state.stage {
+    let options_rows: Vec<AnyElement<'static>> = match state.stage {
         ApprovalStage::Initial { focused } => {
             let pill = |label: &str, active: bool, active_color: Color| {
                 let mut seg = MixedTextContent::new(format!(" [{label}] "));
@@ -228,13 +298,20 @@ pub fn render_approval_card(state: &ApprovalCardState, width: usize) -> AnyEleme
             } else {
                 "  ←/→ select · Enter confirms (default: Allow once) · Esc deny"
             };
-            element! {
-                View(flex_direction: FlexDirection::Column) {
-                    MixedText(contents: spans)
-                    Text(content: hint, color: COLOR_DIM)
+            vec![
+                element! {
+                    View(width: w as u32) {
+                        MixedText(contents: spans, wrap: TextWrap::NoWrap)
+                    }
                 }
-            }
-            .into_any()
+                .into_any(),
+                element! {
+                    View(width: w as u32) {
+                        Text(content: hint, color: COLOR_DIM, wrap: TextWrap::NoWrap)
+                    }
+                }
+                .into_any(),
+            ]
         }
         ApprovalStage::HighRiskConfirm {
             pending,
@@ -261,55 +338,62 @@ pub fn render_approval_card(state: &ApprovalCardState, width: usize) -> AnyEleme
             } else {
                 MixedTextContent::new(format!(" [Confirm {scope}] ")).color(COLOR_ERROR)
             };
-            element! {
-                View(flex_direction: FlexDirection::Column) {
-                    View(flex_direction: FlexDirection::Row) {
-                        Text(content: format!("{LEFT_ACCENT_BAR} "), color: COLOR_ERROR)
-                        Text(
-                            content: "Confirm high-risk allow? (default: Cancel)",
-                            color: COLOR_ERROR,
-                            weight: Weight::Bold,
+            vec![
+                element! {
+                    View(width: w as u32) {
+                        MixedText(
+                            wrap: TextWrap::NoWrap,
+                            contents: vec![
+                                MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(COLOR_ERROR),
+                                MixedTextContent::new("Confirm high-risk allow? (default: Cancel)")
+                                    .color(COLOR_ERROR)
+                                    .weight(Weight::Bold),
+                            ],
                         )
                     }
-                    MixedText(contents: vec![
-                        MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(COLOR_ERROR),
-                        cancel_seg,
-                        MixedTextContent::new("  "),
-                        confirm_seg,
-                    ])
-                    Text(content: "  ←/→ toggle · Enter confirm · Esc cancel", color: COLOR_DIM)
                 }
-            }
-            .into_any()
+                .into_any(),
+                element! {
+                    View(width: w as u32) {
+                        MixedText(
+                            wrap: TextWrap::NoWrap,
+                            contents: vec![
+                                MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(COLOR_ERROR),
+                                cancel_seg,
+                                MixedTextContent::new("  "),
+                                confirm_seg,
+                            ],
+                        )
+                    }
+                }
+                .into_any(),
+                element! {
+                    View(width: w as u32) {
+                        Text(
+                            content: "  ←/→ toggle · Enter confirm · Esc cancel",
+                            color: COLOR_DIM,
+                            wrap: TextWrap::NoWrap,
+                        )
+                    }
+                }
+                .into_any(),
+            ]
         }
     };
 
+    let target_rows =
+        render_accent_labeled_rows(bar_color, "Target: ", &target, COLOR_TEXT, true, w, 3);
+    let reason_rows =
+        render_accent_labeled_rows(bar_color, "Reason: ", &reason, COLOR_TEXT, false, w, 2);
+
     element! {
         View(flex_direction: FlexDirection::Column, width: w as u32) {
-            Text(content: rule.clone(), color: bar_color)
+            Text(content: rule.clone(), color: bar_color, wrap: TextWrap::NoWrap)
             #(header_el)
-            View(flex_direction: FlexDirection::Row) {
-                Text(content: format!("{LEFT_ACCENT_BAR} "), color: bar_color)
-                MixedText(
-                    wrap: TextWrap::Wrap,
-                    contents: vec![
-                        MixedTextContent::new("Target: ").color(COLOR_MUTED),
-                        MixedTextContent::new(target).color(COLOR_TEXT).weight(Weight::Bold),
-                    ]
-                )
-            }
-            View(flex_direction: FlexDirection::Row) {
-                Text(content: format!("{LEFT_ACCENT_BAR} "), color: bar_color)
-                MixedText(
-                    wrap: TextWrap::Wrap,
-                    contents: vec![
-                        MixedTextContent::new("Reason: ").color(COLOR_MUTED),
-                        MixedTextContent::new(reason).color(COLOR_TEXT),
-                    ]
-                )
-            }
-            #(options_el)
-            Text(content: rule, color: bar_color)
+            #(target_rows)
+            #(reason_rows)
+            #(options_rows)
+            Text(content: rule, color: bar_color, wrap: TextWrap::NoWrap)
         }
     }
     .into_any()
@@ -380,45 +464,63 @@ impl AskUserCardState {
     }
 }
 
-/// Renders an inline `AskUserPrompt` card.
+/// Renders an inline `AskUserPrompt` card (100% `NoWrap`, bounded height).
 pub fn render_ask_user_card(state: &AskUserCardState, width: usize) -> AnyElement<'static> {
     let w = width.max(20);
     let rule = hairline(w);
     let question = sanitize_terminal_text(&state.prompt.question);
+    let question_rows =
+        render_accent_labeled_rows(ACCENT_CODE, "Agent Question: ", &question, COLOR_TEXT, true, w, 3);
 
     let option_rows: Vec<AnyElement<'static>> = state
         .prompt
         .options
         .iter()
+        .take(5)
         .enumerate()
         .map(|(i, opt)| {
             let selected = state.selected_option == Some(i) && state.answer.is_empty();
             let prefix = if selected { "▸ " } else { "  " };
-            let seg = MixedTextContent::new(format!("{prefix}{}. {}", i + 1, sanitize_terminal_text(opt)))
+            let label = wrap_capped(
+                &format!("{prefix}{}. {}", i + 1, sanitize_terminal_text(opt)),
+                w.saturating_sub(2).max(12),
+                1,
+            )
+            .pop()
+            .unwrap_or_default();
+            let seg = MixedTextContent::new(label)
                 .color(if selected { ACCENT_PRIMARY } else { COLOR_TEXT });
             element! {
-                View(flex_direction: FlexDirection::Row) {
-                    Text(content: format!("{LEFT_ACCENT_BAR} "), color: ACCENT_CODE)
-                    MixedText(contents: vec![if selected { seg.weight(Weight::Bold) } else { seg }])
+                View(width: w as u32) {
+                    MixedText(
+                        wrap: TextWrap::NoWrap,
+                        contents: vec![
+                            MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(ACCENT_CODE),
+                            if selected { seg.weight(Weight::Bold) } else { seg },
+                        ],
+                    )
                 }
             }
             .into_any()
         })
         .collect();
 
+    let answer_txt = format!("{}█", sanitize_terminal_text(&state.answer));
     element! {
         View(flex_direction: FlexDirection::Column, width: w as u32) {
-            Text(content: rule.clone(), color: ACCENT_CODE)
-            View(flex_direction: FlexDirection::Row) {
-                Text(content: format!("{LEFT_ACCENT_BAR} "), color: ACCENT_CODE)
-                Text(content: format!("Agent Question: {question}"), color: COLOR_TEXT, weight: Weight::Bold, wrap: TextWrap::Wrap)
-            }
+            Text(content: rule.clone(), color: ACCENT_CODE, wrap: TextWrap::NoWrap)
+            #(question_rows)
             #(option_rows)
-            View(flex_direction: FlexDirection::Row) {
-                Text(content: format!("{LEFT_ACCENT_BAR} ❯ "), color: ACCENT_PRIMARY)
-                Text(content: format!("{}█", sanitize_terminal_text(&state.answer)), color: COLOR_TEXT)
+            View(width: w as u32) {
+                MixedText(
+                    wrap: TextWrap::NoWrap,
+                    contents: vec![
+                        MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ❯ ")).color(ACCENT_PRIMARY),
+                        MixedTextContent::new(answer_txt).color(COLOR_TEXT),
+                    ],
+                )
             }
-            Text(content: rule, color: ACCENT_CODE)
+            Text(content: rule, color: ACCENT_CODE, wrap: TextWrap::NoWrap)
         }
     }
     .into_any()
@@ -456,7 +558,7 @@ impl ConfirmCardState {
     }
 }
 
-/// Renders an inline `ConfirmPrompt` card.
+/// Renders an inline `ConfirmPrompt` card (100% `NoWrap`, bounded height).
 pub fn render_confirm_card(state: &ConfirmCardState, width: usize) -> AnyElement<'static> {
     let w = width.max(20);
     let rule = hairline(w);
@@ -467,19 +569,24 @@ pub fn render_confirm_card(state: &ConfirmCardState, width: usize) -> AnyElement
         ConfirmKind::SkillPatch => "Install skill patch?",
         ConfirmKind::Repair => "Repair corrupt session?",
     };
-    let preview_rows: Vec<AnyElement<'static>> = sanitize_terminal_text(&state.prompt.preview)
-        .lines()
-        .take(8)
-        .map(|line| {
-            element! {
-                View(flex_direction: FlexDirection::Row) {
-                    Text(content: format!("{LEFT_ACCENT_BAR} "), color: COLOR_DIM)
-                    Text(content: line.to_owned(), color: COLOR_MUTED, wrap: TextWrap::Wrap)
+    let preview_rows: Vec<AnyElement<'static>> =
+        wrap_capped(&state.prompt.preview, w.saturating_sub(2).max(12), 6)
+            .into_iter()
+            .map(|line| {
+                element! {
+                    View(width: w as u32) {
+                        MixedText(
+                            wrap: TextWrap::NoWrap,
+                            contents: vec![
+                                MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(COLOR_DIM),
+                                MixedTextContent::new(line).color(COLOR_MUTED),
+                            ],
+                        )
+                    }
                 }
-            }
-            .into_any()
-        })
-        .collect();
+                .into_any()
+            })
+            .collect();
 
     let reject_seg = if !state.accept_focused {
         MixedTextContent::new(" [Cancel] ")
@@ -500,19 +607,29 @@ pub fn render_confirm_card(state: &ConfirmCardState, width: usize) -> AnyElement
 
     element! {
         View(flex_direction: FlexDirection::Column, width: w as u32) {
-            Text(content: rule.clone(), color: COLOR_WARN)
-            View(flex_direction: FlexDirection::Row) {
-                Text(content: format!("{LEFT_ACCENT_BAR} "), color: COLOR_WARN)
-                Text(content: title, color: COLOR_WARN, weight: Weight::Bold)
+            Text(content: rule.clone(), color: COLOR_WARN, wrap: TextWrap::NoWrap)
+            View(width: w as u32) {
+                MixedText(
+                    wrap: TextWrap::NoWrap,
+                    contents: vec![
+                        MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(COLOR_WARN),
+                        MixedTextContent::new(title).color(COLOR_WARN).weight(Weight::Bold),
+                    ],
+                )
             }
             #(preview_rows)
-            MixedText(contents: vec![
-                MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(COLOR_WARN),
-                reject_seg,
-                MixedTextContent::new("  "),
-                accept_seg,
-            ])
-            Text(content: rule, color: COLOR_WARN)
+            View(width: w as u32) {
+                MixedText(
+                    wrap: TextWrap::NoWrap,
+                    contents: vec![
+                        MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(COLOR_WARN),
+                        reject_seg,
+                        MixedTextContent::new("  "),
+                        accept_seg,
+                    ],
+                )
+            }
+            Text(content: rule, color: COLOR_WARN, wrap: TextWrap::NoWrap)
         }
     }
     .into_any()

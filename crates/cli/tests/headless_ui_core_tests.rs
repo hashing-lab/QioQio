@@ -810,3 +810,182 @@ fn ui_core_sources_have_zero_render_dependencies() {
     assert!(root.join("controller.rs").is_file());
     assert!(root.join("frontend.rs").is_file());
 }
+
+// ----------------------------------------------------------------------
+// Test 6: `/context` slash command emits structured ContextInspectorBlock
+// ----------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slash_context_emits_five_segment_context_inspector_block_with_accurate_totals() {
+    use qioqio_cli::ui_core::{ContextSegmentKind, format_context_inspector_plain};
+
+    // `/context` must appear in the default `/` popup completion list.
+    let slash_items = default_slash_popup_items(qioqio_cli::i18n::Locale::EnUs);
+    assert!(
+        slash_items.iter().any(|item| item.title == "/context"),
+        "expected /context in slash completion list"
+    );
+
+    let ws = TempDir::new("context_inspector");
+    std::fs::write(ws.path().join("AGENTS.md"), "# Project Rules\nKeep edits focused.\n")
+        .expect("write AGENTS.md");
+    let mock = write_mock_script(
+        ws.path(),
+        "ctx.json",
+        json!({
+            "schema_version": 1,
+            "turns": [
+                {
+                    "role": "worker",
+                    "action": "response",
+                    "response": {
+                        "model": "mock-model",
+                        "content": "Initial reply to populate message history.",
+                        "tool_calls": [],
+                        "usage": { "input_tokens": 120, "output_tokens": 30 },
+                        "finish_reason": "stop"
+                    }
+                }
+            ]
+        }),
+    );
+
+    let (ctrl, event_rx, hitl_rx) = spawn_session(&ws, &mock).await;
+    let mut ui = UiController::spawn(ctrl.clone(), event_rx, hitl_rx)
+        .await
+        .expect("spawn UiController");
+
+    ui.action_tx
+        .send(UiAction::SubmitInput {
+            raw_text: "Hello world, inspect my workspace".to_owned(),
+        })
+        .expect("submit turn 1");
+    let _ = collect_until_idle(&mut ui.event_rx).await;
+
+    ui.action_tx
+        .send(UiAction::SubmitInput {
+            raw_text: "/context".to_owned(),
+        })
+        .expect("submit /context");
+
+    let ctx_data = loop {
+        let ev = tokio::time::timeout(TIMEOUT, ui.event_rx.recv())
+            .await
+            .expect("timed out waiting for ContextInspectorBlock")
+            .expect("ui event channel closed");
+        if let UiEvent::CommitBlock(SemanticBlock::ContextInspectorBlock(data)) = ev {
+            break data;
+        }
+    };
+
+    ui.action_tx.send(UiAction::Quit).expect("send quit");
+    let _ = ctrl.shutdown().await;
+
+    assert_eq!(ctx_data.segments.len(), 5, "must emit exactly 5 segments");
+    let kinds: Vec<ContextSegmentKind> = ctx_data.segments.iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ContextSegmentKind::SystemRules,
+            ContextSegmentKind::ToolsMcp,
+            ContextSegmentKind::SkillsBlackboard,
+            ContextSegmentKind::MessagesIo,
+            ContextSegmentKind::FreeHeadroom,
+        ]
+    );
+
+    // Non-zero core categories & exact arithmetic invariants.
+    assert!(ctx_data.static_system_prefix_tokens > 0, "static prefix must be non-zero");
+    assert!(ctx_data.builtin_tools_tokens > 0, "built-in tool schemas must be non-zero");
+    assert!(ctx_data.user_assistant_tokens > 0, "message history must be non-zero after turn 1");
+    assert!(ctx_data.visible_tool_count >= 5, "expected core tools visible");
+    assert!(ctx_data.prefix_cache_stable, "KV-cache prefix must remain stable");
+
+    let occupied_sum: u64 = ctx_data.segments[0..4].iter().map(|s| s.tokens).sum();
+    assert_eq!(occupied_sum, ctx_data.used_tokens, "occupied segments must sum to used_tokens");
+    assert_eq!(
+        ctx_data.used_tokens + ctx_data.free_headroom_tokens,
+        ctx_data.window_tokens,
+        "used + free_headroom must equal window_tokens"
+    );
+    let expected_pct = (ctx_data.used_tokens as f64 / ctx_data.window_tokens as f64) * 100.0;
+    assert!(
+        (ctx_data.used_pct - expected_pct).abs() < 0.01,
+        "used_pct {} must match expected {}",
+        ctx_data.used_pct,
+        expected_pct
+    );
+
+    // PlainFrontend formatter emits clean breakdown table.
+    let plain = format_context_inspector_plain(&ctx_data);
+    assert!(plain.contains("System & Rules"), "{plain}");
+    assert!(plain.contains("Tools & MCP"), "{plain}");
+    assert!(plain.contains("Skills & Blackboard"), "{plain}");
+    assert!(plain.contains("Messages & Tool IO"), "{plain}");
+    assert!(plain.contains("Free Headroom"), "{plain}");
+    assert!(plain.contains("/compact"), "{plain}");
+}
+
+// ----------------------------------------------------------------------
+// Test 7: Shift+Tab 3-tier WorkMode (Act <-> Plan <-> Auto) + permissions
+// ----------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_mode_cycling_enforces_plan_readonly_and_auto_preserves_high_risk() {
+    use qioqio_cli::interactive::plan_lease::is_plan_excluded_tool;
+    use qioqio_cli::policy::format_harness_hud_tag;
+    use qioqio_cli::ui_core::WorkMode;
+    use qioqio_core::AgentId;
+    use qioqio_plugins::m10_safety_guard::ApprovalRequest;
+    use tokio::sync::oneshot;
+
+    let ws = TempDir::new("work_mode_cycle");
+    let mock = write_mock_script(ws.path(), "idle.json", json!({ "schema_version": 1, "turns": [] }));
+    let (ctrl, event_rx, _orig_hitl_rx) = spawn_session(&ws, &mock).await;
+    let (hitl_tx, hitl_rx) = mpsc::channel(8);
+    let mut ui = UiController::spawn(ctrl.clone(), event_rx, hitl_rx).await.expect("spawn ui");
+
+    assert_eq!(ui.snapshot_rx.borrow().work_mode, WorkMode::Act);
+    ui.action_tx.send(UiAction::CycleWorkMode).expect("-> Plan");
+    tokio::time::timeout(TIMEOUT, ui.snapshot_rx.wait_for(|s| s.work_mode == WorkMode::Plan)).await.expect("plan").expect("open");
+    for _ in 0..50 {
+        if ctrl.is_plan_mode() { break; }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ctrl.is_plan_mode(), "PlanModePlugin must activate in Plan mode");
+    assert!(is_plan_excluded_tool("write") && is_plan_excluded_tool("bash_pty") && is_plan_excluded_tool("mux_session"));
+    assert!(!is_plan_excluded_tool("read") && !is_plan_excluded_tool("harness_status"));
+    let hud_plan = format_harness_hud_tag(&ctrl.collect_telemetry().await);
+    assert!(hud_plan.contains("mode=\"plan\"") && hud_plan.contains("[Plan mode:"), "{hud_plan}");
+    assert!(ctrl.prefix_guard_epochs().iter().all(|&e| e == 0));
+
+    ui.action_tx.send(UiAction::CycleWorkMode).expect("-> Auto");
+    tokio::time::timeout(TIMEOUT, ui.snapshot_rx.wait_for(|s| s.work_mode == WorkMode::Auto)).await.expect("auto").expect("open");
+
+    let mk_req = |tool: &str, args: serde_json::Value, reason: &str| ApprovalRequest {
+        session_id: ctrl.session_id().clone(),
+        agent_id: AgentId::from_string("worker"),
+        tool_name: tool.to_owned(),
+        arguments: args,
+        reason: reason.to_owned(),
+    };
+    let (std_tx, std_rx) = oneshot::channel();
+    hitl_tx.send(HitlUiRequest::Approve { request: mk_req("write", json!({ "path": "src/lib.rs" }), "write"), reply: std_tx }).await.expect("std");
+    assert!(tokio::time::timeout(TIMEOUT, std_rx).await.expect("std").expect("rx").approved);
+
+    let (hr_tx, hr_rx) = oneshot::channel();
+    hitl_tx.send(HitlUiRequest::Approve { request: mk_req("bash_pty", json!({ "command": "rm -rf /tmp/danger" }), "rm"), reply: hr_tx }).await.expect("hr");
+    let hr_prompt = loop {
+        let ev = tokio::time::timeout(TIMEOUT, ui.event_rx.recv()).await.expect("ev").expect("open");
+        if let UiEvent::ApprovalRequested(p) = ev { break p; }
+    };
+    assert_eq!(hr_prompt.tier, ApprovalTier::HighRisk);
+    ui.action_tx.send(UiAction::ResolveApproval { id: hr_prompt.id, decision: ApprovalDecision::Deny }).expect("deny");
+    assert!(!hr_rx.await.expect("hr").approved);
+
+    ui.action_tx.send(UiAction::CycleWorkMode).expect("-> Act");
+    tokio::time::timeout(TIMEOUT, ui.snapshot_rx.wait_for(|s| s.work_mode == WorkMode::Act)).await.expect("act").expect("open");
+    assert!(ctrl.prefix_guard_epochs().iter().all(|&e| e == 0));
+    ui.action_tx.send(UiAction::Quit).expect("quit");
+    let _ = ctrl.shutdown().await;
+}

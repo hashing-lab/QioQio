@@ -21,6 +21,7 @@ pub const PLAN_MODE_EXCLUDED_TOOLS: &[&str] = &[
     "hashline_edit",
     "apply_patch",
     "bash_pty",
+    "mux_session",
     "code_mode",
     "bb_delete",
 ];

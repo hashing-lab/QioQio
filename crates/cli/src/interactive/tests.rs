@@ -476,3 +476,85 @@ async fn controller_single_cancel_turn_cancels_active_turn_without_exiting() {
     )));
     ctrl.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn controller_resets_wall_clock_per_turn_so_idle_time_does_not_exhaust_budget() {
+    let ws = TempDirGuard::new("wall_clock_per_turn");
+    let mock = write_mock_script(
+        ws.path(),
+        "two_turns.json",
+        json!({
+            "schema_version": 1,
+            "turns": [
+                {
+                    "role": "worker",
+                    "action": "response",
+                    "response": {
+                        "model": "mock-model",
+                        "content": "Turn 1 reply.",
+                        "tool_calls": [],
+                        "usage": { "input_tokens": 10, "output_tokens": 5 },
+                        "finish_reason": "stop"
+                    }
+                },
+                {
+                    "role": "worker",
+                    "action": "response",
+                    "response": {
+                        "model": "mock-model",
+                        "content": "Turn 2 reply after idle.",
+                        "tool_calls": [],
+                        "usage": { "input_tokens": 10, "output_tokens": 5 },
+                        "finish_reason": "stop"
+                    }
+                }
+            ]
+        }),
+    );
+
+    let mut profile = load_local_test_profile(&[]);
+    profile.safety.budget.max_wall_secs = 1;
+
+    let (ctrl, mut event_rx, _) = InteractiveSessionController::spawn(ControllerConfig {
+        profile,
+        workdir: ws.path().to_path_buf(),
+        session_dir: Some(ws.path().join("sess")),
+        resume: None,
+        initial_prompt: Some("First turn".to_owned()),
+        mock_script: Some(mock),
+        run_stop_without_writes: true,
+        locale: crate::i18n::Locale::EnUs,
+        qioqio_home: None,
+    })
+    .await
+    .expect("spawn wall clock test");
+
+    let ev1 = collect_until_idle(&mut event_rx, 10).await;
+    assert!(ev1.iter().any(|e| matches!(
+        e,
+        ControllerEvent::TranscriptAdded(t) if t.content == "Turn 1 reply."
+    )));
+
+    // Wait longer than max_wall_secs (1s) while idle between turns.
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+
+    ctrl.submit_input("Second turn after idle")
+        .await
+        .expect("submit turn 2");
+    let ev2 = collect_until_idle(&mut event_rx, 10).await;
+    assert!(
+        !ev2.iter().any(|e| matches!(
+            e,
+            ControllerEvent::SystemNotice(msg) if msg.contains("BudgetExceeded")
+        )),
+        "idle time between turns must not trigger BudgetExceeded: {ev2:?}"
+    );
+    assert!(
+        ev2.iter().any(|e| matches!(
+            e,
+            ControllerEvent::TranscriptAdded(t) if t.content == "Turn 2 reply after idle."
+        )),
+        "expected Turn 2 reply after idle: {ev2:?}"
+    );
+    ctrl.shutdown().await.expect("shutdown");
+}

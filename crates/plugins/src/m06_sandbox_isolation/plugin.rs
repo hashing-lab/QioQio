@@ -391,7 +391,14 @@ impl SandboxIsolationPlugin {
 
             // 1. Session grants (HITL choice 2 / `/sandbox allow`) pass everything first,
             //    including credential paths — zero hard blocks in interactive sessions.
-            if session_allowed.iter().any(|p| path_is_under(&candidate, p)) {
+            //    Explicit `@<path>` user references grant read-only access (never writes).
+            if session_allowed.iter().any(|p| path_is_under(&candidate, p))
+                || (!is_write
+                    && qioqio_tools::explicit_read_grants::is_session_read_granted(
+                        &ctx.session_id,
+                        &candidate,
+                    ))
+            {
                 continue;
             }
 

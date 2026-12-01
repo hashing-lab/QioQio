@@ -388,6 +388,7 @@ fn test_5_live_stream_floating_popups_and_elastic_hud() {
         }],
         last_tool_block: None,
         expand_last_tool: false,
+        ..LiveStreamView::default()
     };
     let mut live_el = render_live_stream_element(&live, 100);
     let live_plain = render_element_to_plain(&mut live_el, 100);
@@ -428,15 +429,565 @@ fn test_5_live_stream_floating_popups_and_elastic_hud() {
     };
     let mut wide_hud = render_hud_bar(&snap, 110);
     let wide_txt = render_element_to_plain(&mut wide_hud, 110);
-    assert!(wide_txt.contains("claude-sonnet-4"));
-    assert!(wide_txt.contains("effort:high"));
-    assert!(wide_txt.contains("ctx 42%"));
-    assert!(wide_txt.contains("🛡 guard(os)"));
-    assert!(wide_txt.contains("[?/help]"));
+    assert!(wide_txt.contains("[claude-sonnet-4 (high)]"), "{wide_txt}");
+    assert!(wide_txt.contains('█') && wide_txt.contains('░'), "{wide_txt}");
+    assert!(wide_txt.contains("42%"), "{wide_txt}");
+    assert!(wide_txt.contains("⏵ act"), "{wide_txt}");
+    assert!(wide_txt.contains("🛡 guard(os)"), "{wide_txt}");
     assert_eq!(wide_txt.lines().count(), 1);
 
     let mut narrow_hud = render_hud_bar(&snap, 36);
     let narrow_txt = render_element_to_plain(&mut narrow_hud, 36);
     assert_eq!(narrow_txt.lines().count(), 1, "narrow HUD must not wrap:\n{narrow_txt}");
     assert!(narrow_txt.contains("🛡 guard"), "{narrow_txt}");
+}
+
+// ============================================================================
+// Test 6: Bottom-anchored composer + upward `/` popup (max 6 rows) + /context
+// ============================================================================
+
+#[test]
+fn test_6_composer_slash_popup_expands_upward_bottom_anchored_and_max_6_rows() {
+    use qioqio_cli::ui_core::{
+        ContextInspectorData, ContextMcpGroup, ContextSegment, ContextSegmentKind, ContextToolRank,
+    };
+    use qioqio_cli::ui_iocraft::composer_view::MAX_POPUP_VISIBLE;
+    use qioqio_cli::ui_iocraft::render_bottom_viewport;
+
+    let find_line = |text: &str, needle: &str| -> usize {
+        text.lines()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("expected {needle:?} in:\n{text}"))
+    };
+
+    // Compare empty, plain char 'a', and '/' (which triggers the slash completion popup).
+    let empty_composer = ComposerCore::new();
+    let mut char_composer = ComposerCore::new();
+    char_composer.insert_char('a');
+    assert!(char_composer.popup().is_none());
+
+    let mut slash_composer = ComposerCore::new();
+    slash_composer.insert_char('/');
+    let popup = slash_composer.popup().expect("typing '/' must open slash popup");
+    assert!(
+        popup.items.len() > MAX_POPUP_VISIBLE,
+        "slash command list should exceed MAX_POPUP_VISIBLE ({MAX_POPUP_VISIBLE}) to exercise scrolling"
+    );
+
+    let mut el_empty = render_composer_element(&empty_composer, 90, None, false);
+    let mut el_char = render_composer_element(&char_composer, 90, None, false);
+    let mut el_slash = render_composer_element(&slash_composer, 90, None, false);
+
+    let plain_empty = render_element_to_plain(&mut el_empty, 90);
+    let plain_char = render_element_to_plain(&mut el_char, 90);
+    let plain_slash = render_element_to_plain(&mut el_slash, 90);
+
+    let row_empty = find_line(&plain_empty, "❯ ");
+    let row_char = find_line(&plain_char, "❯ ");
+    let row_slash = find_line(&plain_slash, "❯ ");
+
+    // Distance from composer bottom edge stays constant so input line stays anchored at terminal bottom.
+    let bottom_offset = |text: &str, row: usize| text.lines().count() - 1 - row;
+    assert_eq!(
+        bottom_offset(&plain_empty, row_empty),
+        bottom_offset(&plain_char, row_char),
+        "empty -> single-char composer input row must keep constant bottom anchor:\n{plain_empty}\n{plain_char}"
+    );
+    assert_eq!(
+        bottom_offset(&plain_char, row_char),
+        bottom_offset(&plain_slash, row_slash),
+        "typing '/' must keep composer input line permanently anchored at bottom:\n{plain_char}\n{plain_slash}"
+    );
+
+    // Popup header + candidates must open STRICTLY ABOVE the composer's top hairline.
+    let hairline_rows: Vec<usize> = plain_slash
+        .lines()
+        .enumerate()
+        .filter_map(|(idx, line)| line.contains("────").then_some(idx))
+        .collect();
+    assert!(hairline_rows.len() >= 2, "expected top and bottom hairlines:\n{plain_slash}");
+    let top_rule_row = hairline_rows[0];
+    let bottom_rule_row = hairline_rows[1];
+    let drawer_header_row = find_line(&plain_slash, "Commands");
+    assert!(
+        drawer_header_row < top_rule_row,
+        "completion popup must expand strictly above the composer top hairline:\n{plain_slash}"
+    );
+    assert!(
+        row_slash > top_rule_row && row_slash < bottom_rule_row,
+        "input line must stay between top and bottom hairlines:\n{plain_slash}"
+    );
+
+    // At most MAX_POPUP_VISIBLE (6) candidate items rendered between popup header and top hairline.
+    let popup_body_lines: Vec<&str> = plain_slash
+        .lines()
+        .take(top_rule_row)
+        .skip(drawer_header_row + 1)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert_eq!(
+        popup_body_lines.len(),
+        MAX_POPUP_VISIBLE,
+        "popup drawer must cap visible candidates at {MAX_POPUP_VISIBLE}:\n{plain_slash}"
+    );
+
+    // Full bottom viewport order: [live] -> [approval] -> [popup above] -> [composer] -> [HUD].
+    let live = LiveStreamView {
+        turn_phase: TurnPhase::Thinking,
+        thinking_text: "inspecting context".to_owned(),
+        ..LiveStreamView::default()
+    };
+    let approval = ApprovalCardState::new(ApprovalPrompt {
+        id: 7,
+        tier: ApprovalTier::Standard,
+        tool_name: "write".to_owned(),
+        target: "src/main.rs".to_owned(),
+        reason: "confirm write".to_owned(),
+        session_scope_label: "write for session".to_owned(),
+    });
+    let snap = UiViewSnapshot {
+        model_id: "claude-sonnet-4".to_owned(),
+        sandbox_badge: SandboxBadge::Guard,
+        ..UiViewSnapshot::default()
+    };
+    let mut vp = render_bottom_viewport(
+        &live,
+        Some(&approval),
+        None,
+        None,
+        &slash_composer,
+        &snap,
+        None,
+        100,
+    );
+    let vp_plain = render_element_to_plain(&mut vp, 100);
+    let live_row = find_line(&vp_plain, "Thinking...");
+    let approval_row = find_line(&vp_plain, "src/main.rs");
+    let popup_row = find_line(&vp_plain, "Commands");
+    let comp_row = find_line(&vp_plain, "❯ ");
+    let hud_row = find_line(&vp_plain, "[claude-sonnet-4]");
+    assert!(
+        live_row < approval_row
+            && approval_row < popup_row
+            && popup_row < comp_row
+            && comp_row < hud_row,
+        "viewport vertical order violated:\n{vp_plain}"
+    );
+
+    // ContextInspectorBlock renders 5-color ANSI bar and breakdown sections cleanly.
+    let ctx_data = ContextInspectorData {
+        model_id: "claude-sonnet-4-5".to_owned(),
+        used_tokens: 42_810,
+        window_tokens: 200_000,
+        used_pct: 21.405,
+        output_ceiling_tokens: 64_000,
+        output_ceiling_source: "adaptive".to_owned(),
+        free_headroom_tokens: 157_190,
+        segments: vec![
+            ContextSegment { kind: ContextSegmentKind::SystemRules, label: "System & Rules".to_owned(), tokens: 4_200, pct: 2.1 },
+            ContextSegment { kind: ContextSegmentKind::ToolsMcp, label: "Tools & MCP".to_owned(), tokens: 8_610, pct: 4.305 },
+            ContextSegment { kind: ContextSegmentKind::SkillsBlackboard, label: "Skills & Blackboard".to_owned(), tokens: 3_000, pct: 1.5 },
+            ContextSegment { kind: ContextSegmentKind::MessagesIo, label: "Messages & Tool IO".to_owned(), tokens: 27_000, pct: 13.5 },
+            ContextSegment { kind: ContextSegmentKind::FreeHeadroom, label: "Free Headroom".to_owned(), tokens: 157_190, pct: 78.595 },
+        ],
+        static_system_prefix_tokens: 3_100,
+        project_rules_tokens: 1_100,
+        prefix_cache_stable: true,
+        visible_tool_count: 14,
+        builtin_tools_tokens: 5_400,
+        mcp_tools_tokens: 3_210,
+        mcp_groups: vec![ContextMcpGroup {
+            server: "github".to_owned(),
+            status: "connected".to_owned(),
+            tool_count: 4,
+            tokens: 3_210,
+        }],
+        top_tools: vec![ContextToolRank {
+            name: "bash_pty".to_owned(),
+            server: None,
+            tokens: 1_200,
+        }],
+        skill_index_tokens: 800,
+        loaded_skills_tokens: 1_400,
+        loaded_skills_count: 1,
+        available_skills_count: 6,
+        blackboard_projection_tokens: 800,
+        blackboard_facts_count: 5,
+        user_assistant_tokens: 15_000,
+        tool_io_tokens: 12_000,
+        compaction_message_count: 12,
+        compaction_message_threshold: Some(40),
+        autocompact_trigger_pct: 80,
+        autocompact_trigger_tokens: 160_000,
+        headroom_to_autocompact_tokens: 117_190,
+        compaction_target_tokens: 4_000,
+    };
+    let ctx_block = SemanticBlock::ContextInspectorBlock(Box::new(ctx_data));
+    let mut ctx_el_plain = render_semantic_block(&ctx_block, 100, false);
+    let ctx_plain = render_element_to_plain(&mut ctx_el_plain, 100);
+    assert!(ctx_plain.contains("42,810 / 200,000 tokens"), "{ctx_plain}");
+    assert!(ctx_plain.contains("21.4%"), "{ctx_plain}");
+    assert!(ctx_plain.contains("System & Rules"), "{ctx_plain}");
+    assert!(ctx_plain.contains("Tools & MCP"), "{ctx_plain}");
+    assert!(ctx_plain.contains("Skills & Blackboard"), "{ctx_plain}");
+    assert!(ctx_plain.contains("Messages & Tool IO"), "{ctx_plain}");
+    assert!(ctx_plain.contains("Free Headroom"), "{ctx_plain}");
+    assert!(ctx_plain.contains("MCP github"), "{ctx_plain}");
+    assert!(ctx_plain.contains("/compact [4000]"), "{ctx_plain}");
+    assert!(ctx_plain.contains('█') && ctx_plain.contains('░'), "{ctx_plain}");
+
+    let mut ctx_el_ansi = render_semantic_block(&ctx_block, 100, false);
+    let ctx_ansi = render_element_to_ansi(&mut ctx_el_ansi, 100);
+    assert!(ctx_ansi.contains("\x1b[38;2;"), "expected RGB ANSI colors:\n{ctx_ansi:?}");
+}
+
+// ============================================================================
+// Test 7: Customized single-line HUD, Ctrl+O inline drawer, Shift+Tab draft keep
+// ============================================================================
+
+#[test]
+fn test_7_hud_layout_ctrl_o_drawer_and_shift_tab_preserves_draft() {
+    use qioqio_cli::ui_core::{
+        ExpandableOutputEntry, ExpandableOutputKind, HudSubagentActivity, HudToolActivity,
+        OutputDrawerState, WorkMode,
+    };
+    use qioqio_cli::ui_iocraft::drawer_view::{
+        DrawerKeyOutcome, drawer_max_body_lines, handle_drawer_key,
+    };
+    use qioqio_cli::ui_iocraft::hud::render_hud_bar_with_drawer;
+    use qioqio_cli::ui_iocraft::render_bottom_viewport_with_drawer;
+
+    // 7a. claude-hud primary bar: [model] bar % | sandbox | mode | counts | timer.
+    let default_snap = UiViewSnapshot {
+        work_mode: WorkMode::Plan,
+        model_id: "claude-sonnet-4".to_owned(),
+        reasoning_effort: Some("medium".to_owned()),
+        default_reasoning_effort: Some("medium".to_owned()),
+        context_usage_pct: Some(72.0),
+        sandbox_badge: SandboxBadge::Strict,
+        mcp_server_count: 0,
+        loaded_skills_count: 0,
+        has_foldable_output: false,
+        ..UiViewSnapshot::default()
+    };
+    let mut hud_plan = render_hud_bar(&default_snap, 110);
+    let plain_plan = render_element_to_plain(&mut hud_plan, 110);
+    assert_eq!(plain_plan.lines().count(), 1);
+    assert!(plain_plan.contains("[claude-sonnet-4]"), "{plain_plan}");
+    assert!(!plain_plan.contains("(medium)"), "default effort must be omitted:\n{plain_plan}");
+    assert!(plain_plan.contains("███████░░░ 72%"), "{plain_plan}");
+    assert!(plain_plan.contains("🔒 strict"), "{plain_plan}");
+    assert!(plain_plan.contains("⏸ plan"), "{plain_plan}");
+    assert!(!plain_plan.contains("MCP"), "zero MCP servers must be hidden:\n{plain_plan}");
+    assert!(!plain_plan.contains("skill"), "zero skills must be hidden:\n{plain_plan}");
+    assert!(!plain_plan.contains("^O "), "no foldable content hides ^O hint:\n{plain_plan}");
+
+    // Multi-line claude-hud with counts, tool ribbon, subagent row, and todo completion.
+    let rich_snap = UiViewSnapshot {
+        work_mode: WorkMode::Auto,
+        model_id: "claude-sonnet-4".to_owned(),
+        reasoning_effort: Some("max".to_owned()),
+        default_reasoning_effort: Some("medium".to_owned()),
+        context_usage_pct: Some(85.0),
+        sandbox_badge: SandboxBadge::Off,
+        rules_count: 2,
+        active_modules_count: 6,
+        mcp_server_count: 2,
+        loaded_skills_count: 3,
+        session_elapsed_secs: 75,
+        tool_activity: vec![
+            HudToolActivity { name: "read".to_owned(), count: 2, running: 0, failed: 0 },
+            HudToolActivity { name: "bash_pty".to_owned(), count: 1, running: 0, failed: 0 },
+        ],
+        subagent_activity: vec![HudSubagentActivity {
+            call_id: "sub-1".to_owned(),
+            name: "Explore".to_owned(),
+            summary: "Inspect workspace structure".to_owned(),
+            running: false,
+            failed: false,
+            elapsed_ms: Some(5_000),
+        }],
+        todo_progress: Some((5, 5)),
+        has_foldable_output: true,
+        ..UiViewSnapshot::default()
+    };
+    let mut hud_auto = render_hud_bar_with_drawer(&rich_snap, false, 130);
+    let plain_auto = render_element_to_plain(&mut hud_auto, 130);
+    assert_eq!(plain_auto.lines().count(), 4, "expected 4 claude-hud rows:\n{plain_auto}");
+    assert!(plain_auto.contains("[claude-sonnet-4 (max)]"), "{plain_auto}");
+    assert!(plain_auto.contains("85%"), "{plain_auto}");
+    assert!(plain_auto.contains("⚠ off"), "{plain_auto}");
+    assert!(plain_auto.contains("⏵⏵ auto"), "{plain_auto}");
+    assert!(plain_auto.contains("2 rules"), "{plain_auto}");
+    assert!(plain_auto.contains("2 MCPs"), "{plain_auto}");
+    assert!(plain_auto.contains("3 skills"), "{plain_auto}");
+    assert!(plain_auto.contains("6 mods"), "{plain_auto}");
+    assert!(plain_auto.contains("⏱ 1m"), "{plain_auto}");
+    assert!(plain_auto.contains("^O expand"), "{plain_auto}");
+    assert!(plain_auto.contains("✓ read ×2 | ✓ bash_pty ×1"), "{plain_auto}");
+    assert!(plain_auto.contains("✓ Explore: Inspect workspace structure (5.0s)"), "{plain_auto}");
+    assert!(plain_auto.contains("✓ All todos complete (5/5)"), "{plain_auto}");
+
+    let mut hud_open = render_hud_bar_with_drawer(&rich_snap, true, 130);
+    let plain_open = render_element_to_plain(&mut hud_open, 130);
+    assert!(plain_open.contains("^O close"), "{plain_open}");
+
+    // 7b. Ctrl+O inline output drawer: open above composer, zero right borders,
+    // PgUp/PgDn scroll, [ / ] entry switch, Ctrl+O / Esc close.
+    let mut drawer = OutputDrawerState::new();
+    let long_tool = (1..=30).map(|i| format!("output line {i:02}")).collect::<Vec<_>>().join("\n");
+    drawer.push(ExpandableOutputEntry::new(
+        "c1",
+        ExpandableOutputKind::ToolCall,
+        "Read crates/cli/src/lib.rs",
+        long_tool,
+        Some(42),
+        false,
+    ));
+    drawer.push(ExpandableOutputEntry::new(
+        "t1",
+        ExpandableOutputKind::Thinking,
+        "Thinking",
+        "step 1: inspect hud\nstep 2: verify drawer",
+        Some(120),
+        false,
+    ));
+
+    let mut composer = ComposerCore::new();
+    composer.insert_str("refactor auth module");
+    for _ in 0..6 {
+        composer.move_left();
+    }
+    let saved_cursor = composer.cursor();
+
+    // Ctrl+O toggles drawer open without disturbing composer.
+    assert_eq!(
+        handle_composer_terminal_event(
+            &mut composer,
+            &TerminalEvent::Key(press_mod(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+            false,
+        ),
+        ComposerKeyOutcome::ToggleExpandTool
+    );
+    assert!(drawer.toggle());
+    assert_eq!(drawer.selected_index(), 1);
+
+    let body_cap = drawer_max_body_lines(40);
+    assert!((6..=20).contains(&body_cap));
+
+    // `[` switches to entry 1/2 (30-line tool output), PgDn scrolls, PgUp returns.
+    assert_eq!(handle_drawer_key(&mut drawer, &press(KeyCode::Char('[')), body_cap), DrawerKeyOutcome::Handled);
+    assert_eq!(drawer.selected_index(), 0);
+    assert_eq!(handle_drawer_key(&mut drawer, &press(KeyCode::PageDown), body_cap), DrawerKeyOutcome::Handled);
+    assert!(drawer.scroll_line() > 0);
+    assert_eq!(handle_drawer_key(&mut drawer, &press(KeyCode::PageUp), body_cap), DrawerKeyOutcome::Handled);
+    assert_eq!(drawer.scroll_line(), 0);
+
+    // Render full bottom viewport with drawer open: drawer strictly above composer, zero right borders.
+    let live = LiveStreamView::default();
+    let mut vp = render_bottom_viewport_with_drawer(
+        &live,
+        Some(&drawer),
+        None,
+        None,
+        None,
+        &composer,
+        &rich_snap,
+        None,
+        110,
+        40,
+    );
+    let vp_plain = render_element_to_plain(&mut vp, 110);
+    let drawer_row = vp_plain.lines().position(|l| l.contains("output line 01")).expect("drawer body");
+    let comp_row = vp_plain.lines().position(|l| l.contains("❯ ")).expect("composer row");
+    assert!(drawer_row < comp_row, "drawer must render above composer:\n{vp_plain}");
+    assert!(vp_plain.contains("^O close"), "{vp_plain}");
+    for line in vp_plain.lines().filter(|l| l.contains("output line")) {
+        for wall in ['│', '┐', '┘', '╮', '╯'] {
+            assert!(!line.contains(wall), "drawer body must have zero box borders: {line:?}");
+        }
+    }
+
+    // `]` switches back to entry 2/2; `Esc` closes drawer.
+    assert_eq!(handle_drawer_key(&mut drawer, &press(KeyCode::Char(']')), body_cap), DrawerKeyOutcome::Handled);
+    assert_eq!(drawer.selected_index(), 1);
+    assert_eq!(handle_drawer_key(&mut drawer, &press(KeyCode::Esc), body_cap), DrawerKeyOutcome::Closed);
+    assert!(!drawer.is_open());
+
+    // 7c. Shift+Tab (`BackTab` AND `Tab + SHIFT`) cycles mode without touching draft/cursor.
+    assert_eq!(
+        handle_composer_terminal_event(&mut composer, &TerminalEvent::Key(press(KeyCode::BackTab)), false),
+        ComposerKeyOutcome::CycleMode
+    );
+    assert_eq!(composer.text(), "refactor auth module");
+    assert_eq!(composer.cursor(), saved_cursor);
+
+    assert_eq!(
+        handle_composer_terminal_event(
+            &mut composer,
+            &TerminalEvent::Key(press_mod(KeyCode::Tab, KeyModifiers::SHIFT)),
+            false,
+        ),
+        ComposerKeyOutcome::CycleMode
+    );
+    assert_eq!(composer.text(), "refactor auth module");
+    assert_eq!(composer.cursor(), saved_cursor);
+}
+
+// ============================================================================
+// Test 8: Ctrl+O drawer regression — Release/Repeat immunity, strict height,
+//         and wrapped visual-line scrolling
+// ============================================================================
+
+#[test]
+fn test_8_ctrl_o_drawer_no_release_flash_strict_height_and_wrapped_scroll() {
+    use qioqio_cli::ui_core::{ExpandableOutputEntry, ExpandableOutputKind, OutputDrawerState};
+    use qioqio_cli::ui_iocraft::drawer_view::{
+        DrawerKeyOutcome, drawer_content_width, drawer_max_body_lines, handle_drawer_key_with_width,
+    };
+    use qioqio_cli::ui_iocraft::render_bottom_viewport_with_drawer;
+
+    let key_with_kind = |code, modifiers, kind| {
+        let mut ev = KeyEvent::new(kind, code);
+        ev.modifiers = modifiers;
+        ev
+    };
+
+    // Single logical line (zero newlines) of 1200 chars with ANSI escapes:
+    // previously exploded TextWrap::Wrap past term_rows and had total_lines=1 (unscrollable).
+    let long_single_line = (0..60)
+        .map(|i| format!("\x1b[32mSEG{i:02}\x1b[0m_abcdefghijklmno "))
+        .collect::<String>();
+    let mut drawer = OutputDrawerState::new();
+    drawer.push(ExpandableOutputEntry::new(
+        "long-1",
+        ExpandableOutputKind::ToolCall,
+        "Bash very long command title ".repeat(5),
+        long_single_line,
+        Some(88),
+        false,
+    ));
+
+    let live = LiveStreamView::default();
+    let mut composer = ComposerCore::new();
+    let snap = UiViewSnapshot {
+        has_foldable_output: true,
+        ..UiViewSnapshot::default()
+    };
+    let width = 80usize;
+    let term_rows = 24usize;
+    let body_cap = drawer_max_body_lines(term_rows);
+    let content_w = drawer_content_width(width);
+
+    let render_vp = |d: &OutputDrawerState, c: &ComposerCore| {
+        let mut el = render_bottom_viewport_with_drawer(
+            &live, Some(d), None, None, None, c, &snap, None, width, term_rows,
+        );
+        render_element_to_plain(&mut el, width)
+    };
+
+    let closed_before_rows = render_vp(&drawer, &composer).lines().count();
+
+    // 1) Open on Press; Repeat & Release must NOT close or flash the drawer.
+    assert_eq!(
+        handle_composer_terminal_event(
+            &mut composer,
+            &TerminalEvent::Key(key_with_kind(KeyCode::Char('o'), KeyModifiers::CONTROL, KeyEventKind::Press)),
+            false,
+        ),
+        ComposerKeyOutcome::ToggleExpandTool
+    );
+    assert!(drawer.toggle() && drawer.is_open());
+
+    let repeat_ctrl_o = key_with_kind(KeyCode::Char('o'), KeyModifiers::CONTROL, KeyEventKind::Repeat);
+    let release_ctrl_o = key_with_kind(KeyCode::Char('o'), KeyModifiers::CONTROL, KeyEventKind::Release);
+    assert_eq!(
+        handle_drawer_key_with_width(&mut drawer, &repeat_ctrl_o, body_cap, content_w),
+        DrawerKeyOutcome::Handled
+    );
+    assert!(drawer.is_open(), "Repeat Ctrl+O must not close/flash drawer");
+    assert_eq!(
+        handle_drawer_key_with_width(&mut drawer, &release_ctrl_o, body_cap, content_w),
+        DrawerKeyOutcome::PassThrough
+    );
+    assert!(drawer.is_open(), "Release Ctrl+O must not close/flash drawer");
+
+    // 2) Rendered height stays strictly below term_rows even for 1200-char single-line output.
+    let open_top_plain = render_vp(&drawer, &composer);
+    let open_rows = open_top_plain.lines().count();
+    assert!(
+        open_rows < term_rows,
+        "drawer viewport ({open_rows} rows) must stay strictly < term_rows ({term_rows}):\n{open_top_plain}"
+    );
+    assert!(open_top_plain.contains("SEG00"), "{open_top_plain}");
+
+    // 3) Wrapped visual-line scrolling works via Down, PageDown, End, Home.
+    assert_eq!(
+        handle_drawer_key_with_width(&mut drawer, &press(KeyCode::Down), body_cap, content_w),
+        DrawerKeyOutcome::Handled
+    );
+    assert_eq!(drawer.scroll_line(), 1);
+    assert_eq!(
+        handle_drawer_key_with_width(&mut drawer, &press(KeyCode::PageDown), body_cap, content_w),
+        DrawerKeyOutcome::Handled
+    );
+    assert!(drawer.scroll_line() > 1);
+    let scrolled_plain = render_vp(&drawer, &composer);
+    assert_ne!(scrolled_plain, open_top_plain, "scrolling must update visible rows");
+    assert!(scrolled_plain.lines().count() < term_rows);
+
+    assert_eq!(
+        handle_drawer_key_with_width(&mut drawer, &press(KeyCode::End), body_cap, content_w),
+        DrawerKeyOutcome::Handled
+    );
+    assert!(render_vp(&drawer, &composer).contains("SEG59"));
+    assert_eq!(
+        handle_drawer_key_with_width(&mut drawer, &press(KeyCode::Home), body_cap, content_w),
+        DrawerKeyOutcome::Handled
+    );
+    assert_eq!(drawer.scroll_line(), 0);
+
+    // 4) Press Ctrl+O closes cleanly; subsequent Repeat/Release do NOT reopen; exact height restored.
+    assert_eq!(
+        handle_drawer_key_with_width(
+            &mut drawer,
+            &key_with_kind(KeyCode::Char('o'), KeyModifiers::CONTROL, KeyEventKind::Press),
+            body_cap,
+            content_w,
+        ),
+        DrawerKeyOutcome::Closed
+    );
+    assert!(!drawer.is_open());
+    assert_eq!(
+        handle_composer_terminal_event(&mut composer, &TerminalEvent::Key(repeat_ctrl_o), false),
+        ComposerKeyOutcome::None
+    );
+    assert_eq!(
+        handle_composer_terminal_event(&mut composer, &TerminalEvent::Key(release_ctrl_o), false),
+        ComposerKeyOutcome::None
+    );
+    assert_eq!(render_vp(&drawer, &composer).lines().count(), closed_before_rows);
+
+    // 5) Approval card with huge target/reason + multi-line HUD must NEVER explode
+    //    height (which previously triggered iocraft ClearType::Purge + blank void).
+    let huge_approval = ApprovalCardState::new(ApprovalPrompt {
+        id: 99,
+        tier: ApprovalTier::Standard,
+        tool_name: "bash_pty".to_owned(),
+        target: "cargo test --workspace --all-targets && ".repeat(12),
+        reason: "Command requires operator confirmation. ".repeat(6),
+        session_scope_label: "bash_pty for session".to_owned(),
+    });
+    let mut busy_snap = snap.clone();
+    busy_snap.model_id = "glm-5.3-flash".to_owned();
+    busy_snap.context_usage_pct = Some(32.0);
+    busy_snap.tool_activity = vec![qioqio_cli::ui_core::HudToolActivity {
+        name: "bash_pty".to_owned(), count: 6, running: 1, failed: 0,
+    }];
+    let mut vp_approval = render_bottom_viewport_with_drawer(
+        &live, Some(&drawer), Some(&huge_approval), None, None, &composer, &busy_snap, None, 75, 20,
+    );
+    let app_plain = render_element_to_plain(&mut vp_approval, 75);
+    assert!(app_plain.lines().count() < 20, "approval viewport overflowed 20 rows:\n{app_plain}");
+    assert!(app_plain.lines().last().is_some_and(|l| l.contains("bash_pty")), "trailing blank:\n{app_plain}");
 }

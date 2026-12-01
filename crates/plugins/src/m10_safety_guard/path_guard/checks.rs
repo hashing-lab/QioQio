@@ -219,7 +219,12 @@ pub fn check_structured_tool_paths_with_options(
                 &format!("docker.sock access forbidden: '{raw}'"),
             )));
         }
-        let p = Path::new(raw);
+        let raw_expanded = if !is_write && (raw == "~" || raw.starts_with("~/")) {
+            qioqio_tools::explicit_read_grants::expand_tilde_path(raw)
+        } else {
+            PathBuf::from(raw)
+        };
+        let p = raw_expanded.as_path();
         let norm = if p.is_absolute() {
             p.to_path_buf()
         } else {
@@ -230,6 +235,19 @@ pub fn check_structured_tool_paths_with_options(
                 "path resolution failed for '{raw}': {e}"
             )))
         })?;
+        // Explicit `@<path>` references grant read-only access for this session
+        // (including cross-workspace or sensitive files) while NEVER exempting writes.
+        if !is_write
+            && (qioqio_tools::explicit_read_grants::is_session_read_granted(
+                &ctx.session_id,
+                &canon,
+            ) || qioqio_tools::explicit_read_grants::is_session_read_granted(
+                &ctx.session_id,
+                &norm,
+            ))
+        {
+            continue;
+        }
         let rel = canon.strip_prefix(&tool_ctx.work_dir).ok();
         if sensitive_globset.is_match(p)
             || sensitive_globset.is_match(&norm)

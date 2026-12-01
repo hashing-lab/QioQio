@@ -126,6 +126,22 @@ impl ActorState {
                 &self.qioqio_home,
                 &ScannerEnv::from_env(),
             ))),
+            SlashCommand::Context => {
+                self.telemetry.sync_profile(self.profile.clone());
+                self.telemetry.set_plan_mode(self.plan_plugin.is_active());
+                self.telemetry
+                    .set_active_role(self.effective_default_role.clone());
+                self.telemetry.set_sandbox_mode(
+                    match self.persistent_sandbox.sandbox_status().mode {
+                        qioqio_sandbox::SandboxMode::Guard => "guard",
+                        qioqio_sandbox::SandboxMode::StrictUntrusted => "strict",
+                        qioqio_sandbox::SandboxMode::Off => "off",
+                    },
+                );
+                let snap = self.telemetry.collect(None).await;
+                let data = crate::ui_core::ContextInspectorData::from_telemetry(&snap);
+                Ok(SlashOutcome::ContextInspector(Box::new(data)))
+            }
             SlashCommand::Doctor => Ok(SlashOutcome::Output(format_doctor_text(
                 self.locale,
                 &self.profile,
@@ -228,6 +244,7 @@ impl ActorState {
             | SlashCommand::Plan(_)
             | SlashCommand::Approve
             | SlashCommand::Mode(_)
+            | SlashCommand::Scenario(_)
             | SlashCommand::Undo
             | SlashCommand::Focus(_)
             | SlashCommand::Kill(_)

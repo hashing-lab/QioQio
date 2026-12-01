@@ -115,6 +115,7 @@ fn live_stream_composer_approval_and_hud_survive_hostile_unicode_and_narrow_widt
         }],
         last_tool_block: None,
         expand_last_tool: false,
+        ..LiveStreamView::default()
     };
     let mut composer = ComposerCore::new();
     composer.insert_str(&h);

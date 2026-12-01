@@ -105,7 +105,7 @@ fn chat_args_defaults_and_flags_parse_correctly() {
     let bare_cli = Cli::try_parse_from(["qioqio-harness"])
         .expect("parse bare binary with zero args");
     assert!(bare_cli.command.is_none());
-    assert_eq!(bare_cli.chat.profile, "software-dev");
+    assert_eq!(bare_cli.chat.profile, "minimal");
     assert_eq!(bare_cli.chat.workdir, PathBuf::from("."));
     assert_eq!(bare_cli.chat.ui, ChatUiMode::Auto);
     assert!(bare_cli.chat.model.is_none());
@@ -134,7 +134,7 @@ fn chat_args_defaults_and_flags_parse_correctly() {
         .expect("parse bare chat command");
     match default_cli.command {
         Some(Commands::Chat(args)) => {
-            assert_eq!(args.profile, "software-dev");
+            assert_eq!(args.profile, "minimal");
             assert_eq!(args.workdir, PathBuf::from("."));
             assert_eq!(args.ui, ChatUiMode::Auto);
             assert!(args.model_profile.is_none());

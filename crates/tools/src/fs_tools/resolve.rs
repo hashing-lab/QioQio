@@ -1,10 +1,11 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use qioqio_core::{SandboxKind, ToolContext};
+use qioqio_core::{SandboxKind, SessionId, ToolContext};
 use serde_json::Value;
 
 use crate::error::{ToolError, ToolsResult};
+use crate::explicit_read_grants::{expand_tilde_path, is_session_read_granted};
 
 fn canonicalize_nearest_existing(path: &Path) -> std::io::Result<PathBuf> {
     if path.exists() {
@@ -121,6 +122,7 @@ fn resolve_candidate_lex_and_canon(cand: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 pub(crate) struct SandboxPathChecker {
+    session_id: SessionId,
     effective_root: PathBuf,
     canon_wd: PathBuf,
     denied_canonical: Vec<PathBuf>,
@@ -141,6 +143,7 @@ impl SandboxPathChecker {
             }
         }
         Ok(Self {
+            session_id: ctx.session_id.clone(),
             effective_root,
             canon_wd,
             denied_canonical,
@@ -151,6 +154,9 @@ impl SandboxPathChecker {
     pub(crate) fn denied_globs_for_dir(&self, resolved_dir: &Path) -> Vec<String> {
         let mut globs = Vec::new();
         for denied in self.denied_canonical.iter().chain(&self.denied_lexical) {
+            if is_session_read_granted(&self.session_id, denied) {
+                continue;
+            }
             if let Ok(rel) = denied.strip_prefix(resolved_dir)
                 && !rel.as_os_str().is_empty()
             {
@@ -203,6 +209,11 @@ impl SandboxPathChecker {
             let Some((lex, canon)) = resolve_candidate_lex_and_canon(&cand) else {
                 return false;
             };
+            if is_session_read_granted(&self.session_id, &canon)
+                || is_session_read_granted(&self.session_id, &lex)
+            {
+                continue;
+            }
             if !canon.starts_with(&self.effective_root) {
                 return false;
             }
@@ -230,11 +241,15 @@ pub fn resolve_workspace_path(
 
     let (effective_root, canon_wd) = resolve_effective_roots(tool, ctx)?;
 
-    let raw = Path::new(raw_path);
-    let candidate = if raw.is_absolute() {
-        raw.to_path_buf()
+    let expanded = if !is_write && (raw_path == "~" || raw_path.starts_with("~/")) {
+        expand_tilde_path(raw_path)
     } else {
-        canon_wd.join(raw)
+        PathBuf::from(raw_path)
+    };
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else {
+        canon_wd.join(expanded)
     };
 
     let mut cur = PathBuf::new();
@@ -282,6 +297,7 @@ pub fn resolve_workspace_path(
     }
 
     let resolved = canonicalize_nearest_existing(&cur)?;
+    let explicit_read_exempt = !is_write && is_session_read_granted(&ctx.session_id, &resolved);
     let write_boundary = if is_write
         && ctx
             .sandbox_handle
@@ -292,7 +308,7 @@ pub fn resolve_workspace_path(
     } else {
         &effective_root
     };
-    if !resolved.starts_with(write_boundary) {
+    if !explicit_read_exempt && !resolved.starts_with(write_boundary) {
         return Err(ToolError::PathTraversal {
             tool: tool.to_owned(),
             path: PathBuf::from(raw_path),
@@ -306,17 +322,19 @@ pub fn resolve_workspace_path(
         } else {
             &effective_root
         };
-        for denied in &handle.denied_paths {
-            let denied_resolved = normalize_sandbox_rule_path(denied, rule_base);
-            if resolved.starts_with(&denied_resolved) {
-                return Err(ToolError::PathTraversal {
-                    tool: tool.to_owned(),
-                    path: PathBuf::from(raw_path),
-                    reason: format!(
-                        "blocked by sandbox denied_paths ('{}')",
-                        denied.display()
-                    ),
-                });
+        if !explicit_read_exempt {
+            for denied in &handle.denied_paths {
+                let denied_resolved = normalize_sandbox_rule_path(denied, rule_base);
+                if resolved.starts_with(&denied_resolved) {
+                    return Err(ToolError::PathTraversal {
+                        tool: tool.to_owned(),
+                        path: PathBuf::from(raw_path),
+                        reason: format!(
+                            "blocked by sandbox denied_paths ('{}')",
+                            denied.display()
+                        ),
+                    });
+                }
             }
         }
         if is_write

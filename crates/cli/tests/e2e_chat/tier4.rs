@@ -79,7 +79,7 @@ fn t4_scenario_01_software_dev_worktree_multi_turn_debug_patch_verify() {
         .arg("inspect app.py")
         .arg("--mock-script")
         .arg(&mock_path)
-        .run_with_stdin(b"confirm fix in worktree\n/stats\n/quit\n");
+        .run_with_stdin(b"fix the bug in app.py\nconfirm fix in worktree\n/stats\n/quit\n");
 
     assert!(out.success, "expected exit 0: {}", out.stderr);
     assert!(out.stdout.contains("Found subtraction bug"));
@@ -516,7 +516,7 @@ fn t4_scenario_06_tui_pty_end_to_end_session_with_resize_and_log_audit() {
 
     assert_eq!(outcome.status_code, 0);
     assert_pty_restored(&outcome.raw_bytes, outcome.cooked_restored);
-    assert!(!outcome.text_lossy().contains("\x1b[?1049h"));
+    assert!(outcome.text_lossy().contains("\x1b[?1049h"));
     assert_session_log_clean(&sess, true, &[]);
     assert_stdout_free_of_tracing(&outcome.stripped_text());
 

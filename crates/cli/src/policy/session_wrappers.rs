@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use qioqio_core::{
@@ -106,6 +107,7 @@ pub struct EventEnrichingSession {
     inner: Arc<dyn SessionState>,
     effort_cfg: RwLock<EffortRoutingConfig>,
     current_role: RwLock<String>,
+    turn_started_at: RwLock<Option<Instant>>,
     redactor: SecretRedactor,
     progress: Option<Arc<ProgressReporter>>,
     event_observer: Option<mpsc::UnboundedSender<EventEnvelope>>,
@@ -133,6 +135,7 @@ impl EventEnrichingSession {
                 default_effort: profile.model.reasoning_effort,
             }),
             current_role: RwLock::new(initial_role.to_owned()),
+            turn_started_at: RwLock::new(None),
             redactor,
             progress: None,
             event_observer: None,
@@ -166,6 +169,15 @@ impl EventEnrichingSession {
     pub fn set_current_role(&self, role: &str) {
         if let Ok(mut guard) = self.current_role.write() {
             *guard = role.to_owned();
+        }
+    }
+
+    /// Sets (or clears) the per-turn wall-clock anchor used by `budget_usage().elapsed_secs`.
+    /// Interactive sessions reset this at the start of each turn so idle time between turns
+    /// does not exhaust `safety.budget.max_wall_secs`.
+    pub fn set_turn_clock(&self, started_at: Option<Instant>) {
+        if let Ok(mut guard) = self.turn_started_at.write() {
+            *guard = started_at;
         }
     }
 
@@ -364,7 +376,13 @@ impl SessionState for EventEnrichingSession {
     }
 
     async fn budget_usage(&self) -> BudgetUsage {
-        self.inner.budget_usage().await
+        let mut usage = self.inner.budget_usage().await;
+        if let Ok(guard) = self.turn_started_at.read()
+            && let Some(started_at) = *guard
+        {
+            usage.elapsed_secs = started_at.elapsed().as_secs();
+        }
+        usage
     }
 
     async fn record_usage(&self, usage: &TokenUsage) -> CoreResult<()> {

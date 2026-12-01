@@ -387,12 +387,16 @@ pub(super) async fn run_actor(
     mut obs_rx: mpsc::UnboundedReceiver<EventEnvelope>,
     mut hitl_state_rx: mpsc::UnboundedReceiver<bool>,
     mut proxy_reg_rx: ProxyObserverRx,
+    mut scenario_rx: mpsc::UnboundedReceiver<crate::policy::ScenarioSwitchEvent>,
 ) {
     let mut active_turn: Option<ActiveTurn> = None;
     loop {
         if let Some(active) = active_turn.as_mut() {
             tokio::select! {
                 biased;
+                maybe_sc = scenario_rx.recv() => if let Some(ev) = maybe_sc {
+                    state.handle_scenario_switch_event(ev);
+                },
                 maybe_obs = obs_rx.recv() => if let Some(env) = maybe_obs && state.handle_observed_event(env) {
                     state.refresh_hud_from_blackboard().await;
                     state.emit_hud_updated();
@@ -409,6 +413,9 @@ pub(super) async fn run_actor(
                 },
                 done = &mut active.done_rx => {
                     active_turn = None;
+                    while let Ok(ev) = scenario_rx.try_recv() {
+                        state.handle_scenario_switch_event(ev);
+                    }
                     finish_active_turn(&mut state, &mut obs_rx, &mut proxy_reg_rx, done).await;
                 },
                 maybe_msg = actor_rx.recv() => match maybe_msg {
@@ -420,6 +427,9 @@ pub(super) async fn run_actor(
             let heal_deadline = state.heal.as_ref().map(|h| h.retry_at);
             tokio::select! {
                 biased;
+                maybe_sc = scenario_rx.recv() => if let Some(ev) = maybe_sc {
+                    state.handle_scenario_switch_event(ev);
+                },
                 maybe_obs = obs_rx.recv() => if let Some(env) = maybe_obs && state.handle_observed_event(env) {
                     state.refresh_hud_from_blackboard().await;
                     state.emit_hud_updated();

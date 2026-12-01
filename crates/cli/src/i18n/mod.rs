@@ -162,6 +162,7 @@ pub enum TextKey {
     CmdResume,
     CmdCopy,
     CmdStats,
+    CmdContext,
     CmdTree,
     CmdTreeRollback,
     CmdBb,

@@ -15,7 +15,7 @@ use qioqio_plugins::m06_sandbox_isolation::SandboxStatus;
 use crate::interactive::bang_exec::{BangCommand, parse_bang_command, run_bang_in_sandbox};
 use crate::interactive::clipboard_notify::{encode_osc52, extract_last_code_or_reply};
 use crate::interactive::controller::{ActiveTurn, ActorState, ControllerEvent, ProxyObserverRx};
-use crate::interactive::file_picker::expand_at_file_references;
+use crate::interactive::file_picker::extract_and_expand_at_references;
 use crate::interactive::history::{RunUiState, build_transcript_from_lineage};
 use crate::interactive::hud::format_hud_plain;
 use crate::interactive::rewind::{
@@ -456,6 +456,7 @@ impl ActorState {
                         let status = self
                             .persistent_sandbox
                             .set_sandbox_mode(qioqio_sandbox::SandboxMode::Guard);
+                        self.telemetry.set_sandbox_mode("guard");
                         self.emit(ControllerEvent::SandboxStatusChanged(status.clone()));
                         Ok(SlashOutcome::Output(format_sandbox_switched_text(
                             &status,
@@ -466,6 +467,7 @@ impl ActorState {
                         let status = self
                             .persistent_sandbox
                             .set_sandbox_mode(qioqio_sandbox::SandboxMode::StrictUntrusted);
+                        self.telemetry.set_sandbox_mode("strict");
                         self.emit(ControllerEvent::SandboxStatusChanged(status.clone()));
                         Ok(SlashOutcome::Output(format_sandbox_switched_text(
                             &status,
@@ -476,6 +478,7 @@ impl ActorState {
                         let status = self
                             .persistent_sandbox
                             .set_sandbox_mode(qioqio_sandbox::SandboxMode::Off);
+                        self.telemetry.set_sandbox_mode("off");
                         self.emit(ControllerEvent::SandboxStatusChanged(status.clone()));
                         Ok(SlashOutcome::Output(format_sandbox_switched_text(
                             &status,
@@ -605,6 +608,7 @@ impl ActorState {
             }
             SlashCommand::Approve => self.execute_approve_slash(has_active_turn).await,
             SlashCommand::Mode(arg) => self.execute_mode_slash(arg.as_deref(), has_active_turn).await,
+            SlashCommand::Scenario(arg) => self.execute_scenario_slash(arg.as_deref()).await,
             SlashCommand::Undo => self.execute_turn05_undo(has_active_turn).await,
             SlashCommand::Focus(target) => self.execute_focus_slash(target.as_deref()).await,
             SlashCommand::Kill(agent_id) => self.execute_kill_slash(&agent_id).await,

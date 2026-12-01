@@ -4,7 +4,9 @@
 
 use iocraft::prelude::*;
 
-use crate::ui_core::{NoticeLevel, SemanticBlock, ToolCallStatus, TurnPhase};
+use crate::ui_core::{NoticeLevel, SemanticBlock, ToolCallStatus, TurnPhase, wrap_visual_lines};
+use crate::ui_iocraft::banner::render_startup_banner_element;
+use crate::ui_iocraft::context_view::render_context_inspector_block;
 use crate::ui_iocraft::diff::render_file_diff_element;
 use crate::ui_iocraft::markdown::render_markdown_element;
 use crate::ui_iocraft::theme::{
@@ -16,6 +18,9 @@ use crate::ui_iocraft::theme::{
 /// Maximum preview lines shown inline under a finalized tool-call card before
 /// folding behind `… +N lines`.
 pub const TOOL_PREVIEW_VISIBLE_LINES: usize = 6;
+/// Safety ceiling on visual lines rendered per expanded tool/thinking block in
+/// `Ctrl+O` detailed transcript mode so multi-megabyte outputs never stall layout.
+pub const MAX_EXPANDED_DETAIL_LINES: usize = 400;
 
 /// Formats a tool title like `"Read crates/llm/src/lib.rs"` into the concise
 /// Claude-Code style `"Read(crates/llm/src/lib.rs)"`.
@@ -78,11 +83,23 @@ pub fn highlight_paste_capsules(
 }
 
 /// Renders any committed [`SemanticBlock`] into a zero-box `iocraft` element
-/// ready to be pushed into native terminal scrollback.
+/// ready to be pushed into the transcript pane.
 pub fn render_semantic_block(
     block: &SemanticBlock,
     max_width: usize,
     expand_details: bool,
+) -> AnyElement<'static> {
+    render_semantic_block_with_full_output(block, max_width, expand_details, None)
+}
+
+/// Renders a committed [`SemanticBlock`], optionally substituting full
+/// untruncated tool output when `expand_details` (`Ctrl+O` detailed transcript
+/// mode) is active.
+pub fn render_semantic_block_with_full_output(
+    block: &SemanticBlock,
+    max_width: usize,
+    expand_details: bool,
+    full_tool_output: Option<&str>,
 ) -> AnyElement<'static> {
     match block {
         SemanticBlock::UserPromptBlock {
@@ -93,7 +110,12 @@ pub fn render_semantic_block(
             content,
             elapsed_ms,
             collapsed_by_default,
-        } => render_thinking_block(content, *elapsed_ms, *collapsed_by_default && !expand_details),
+        } => render_thinking_block(
+            content,
+            *elapsed_ms,
+            *collapsed_by_default && !expand_details,
+            max_width,
+        ),
         SemanticBlock::ToolCallBlock {
             tool_name,
             concise_title,
@@ -112,6 +134,8 @@ pub fn render_semantic_block(
             *hidden_line_count,
             *is_error,
             expand_details,
+            full_tool_output,
+            max_width,
         ),
         SemanticBlock::FileDiffBlock {
             file_path,
@@ -127,6 +151,23 @@ pub fn render_semantic_block(
             }
             .into_any()
         }
+        SemanticBlock::ContextInspectorBlock(data) => {
+            render_context_inspector_block(data, max_width)
+        }
+        SemanticBlock::WelcomeBannerBlock {
+            app_name,
+            version,
+            workdir,
+            model_id,
+            scenario_id,
+        } => render_startup_banner_element(
+            app_name,
+            version,
+            workdir,
+            model_id,
+            scenario_id,
+            max_width,
+        ),
         SemanticBlock::SystemNoticeBlock { level, message } => {
             render_system_notice_block(*level, message)
         }
@@ -200,6 +241,7 @@ fn render_thinking_block(
     content: &str,
     elapsed_ms: Option<u64>,
     collapsed: bool,
+    max_width: usize,
 ) -> AnyElement<'static> {
     let summary = match elapsed_ms {
         Some(ms) => format!("{THINKING_GLYPH} Thought for {}", format_elapsed_ms(ms)),
@@ -207,31 +249,77 @@ fn render_thinking_block(
     };
 
     if collapsed {
+        let has_body = !content.trim().is_empty();
+        let mut spans = vec![MixedTextContent::new(summary).color(COLOR_MUTED).italic()];
+        if has_body {
+            spans.push(
+                MixedTextContent::new(" (ctrl+o to expand)")
+                    .color(COLOR_DIM)
+                    .italic(),
+            );
+        }
         return element! {
             View(margin_bottom: 1) {
-                Text(content: summary, color: COLOR_MUTED, italic: true)
+                MixedText(contents: spans, wrap: TextWrap::Wrap)
             }
         }
         .into_any();
     }
 
-    let clean = sanitize_terminal_text(content);
-    let body_rows: Vec<AnyElement<'static>> = clean
-        .lines()
+    let body_width = max_width.saturating_sub(4).max(16);
+    let wrapped = wrap_visual_lines(content, body_width);
+    let shown = wrapped.len().min(MAX_EXPANDED_DETAIL_LINES);
+    let omitted = wrapped.len().saturating_sub(shown);
+    let mut body_rows: Vec<AnyElement<'static>> = wrapped
+        .into_iter()
+        .take(shown)
         .map(|line| {
+            let text = if line.is_empty() { " ".to_owned() } else { line };
             element! {
-                View(flex_direction: FlexDirection::Row, padding_left: 1) {
-                    Text(content: format!("{LEFT_ACCENT_BAR} "), color: COLOR_DIM)
-                    Text(content: line.to_owned(), color: COLOR_MUTED, italic: true)
+                View(padding_left: 1) {
+                    MixedText(
+                        wrap: TextWrap::NoWrap,
+                        contents: vec![
+                            MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(ACCENT_CODE),
+                            MixedTextContent::new(text).color(COLOR_MUTED).italic(),
+                        ],
+                    )
                 }
             }
             .into_any()
         })
         .collect();
+    if omitted > 0 {
+        body_rows.push(
+            element! {
+                View(padding_left: 1) {
+                    MixedText(
+                        wrap: TextWrap::NoWrap,
+                        contents: vec![
+                            MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(COLOR_DIM),
+                            MixedTextContent::new(format!("… +{omitted} more lines truncated for display"))
+                                .color(COLOR_DIM)
+                                .italic(),
+                        ],
+                    )
+                }
+            }
+            .into_any(),
+        );
+    }
 
     element! {
         View(flex_direction: FlexDirection::Column, margin_bottom: 1) {
-            Text(content: summary, color: COLOR_MUTED, italic: true)
+            MixedText(
+                contents: vec![
+                    MixedTextContent::new(summary)
+                        .color(ACCENT_CODE)
+                        .italic()
+                        .weight(Weight::Bold),
+                    MixedTextContent::new(" · expanded").color(COLOR_DIM).italic(),
+                ],
+                wrap: TextWrap::Wrap,
+            )
             #(body_rows)
         }
     }
@@ -248,6 +336,8 @@ fn render_tool_call_block(
     hidden_line_count: usize,
     is_error: bool,
     expanded: bool,
+    full_tool_output: Option<&str>,
+    max_width: usize,
 ) -> AnyElement<'static> {
     let dot_color = match status {
         ToolCallStatus::Success if !is_error => COLOR_SUCCESS,
@@ -266,12 +356,82 @@ fn render_tool_call_block(
         );
     }
 
-    let visible_cap = if expanded {
-        preview_lines.len()
-    } else {
-        TOOL_PREVIEW_VISIBLE_LINES
-    };
-    let shown = preview_lines.len().min(visible_cap);
+    if expanded {
+        let body_width = max_width.saturating_sub(5).max(16);
+        let (visual_lines, logical_total, upstream_hidden) = match full_tool_output {
+            Some(raw) if !raw.is_empty() => {
+                let logical = raw.lines().count().max(1);
+                (wrap_visual_lines(raw, body_width), logical, 0usize)
+            }
+            _ => {
+                let joined = preview_lines.join("\n");
+                let visual = if preview_lines.is_empty() {
+                    Vec::new()
+                } else {
+                    wrap_visual_lines(&joined, body_width)
+                };
+                (visual, preview_lines.len().saturating_add(hidden_line_count), hidden_line_count)
+            }
+        };
+        if logical_total > TOOL_PREVIEW_VISIBLE_LINES {
+            header_spans.push(
+                MixedTextContent::new(format!(" · {logical_total} lines")).color(COLOR_DIM),
+            );
+        }
+        let shown = visual_lines.len().min(MAX_EXPANDED_DETAIL_LINES);
+        let display_omitted = visual_lines.len().saturating_sub(shown);
+        let bar_color = if is_error { COLOR_ERROR } else { ACCENT_CODE };
+        let line_color = if is_error { COLOR_ERROR } else { COLOR_TEXT };
+        let mut body_rows: Vec<AnyElement<'static>> = Vec::with_capacity(shown + 1);
+        for line in visual_lines.into_iter().take(shown) {
+            let text = if line.is_empty() { " ".to_owned() } else { line };
+            body_rows.push(
+                element! {
+                    View(padding_left: 2) {
+                        MixedText(
+                            wrap: TextWrap::NoWrap,
+                            contents: vec![
+                                MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(bar_color),
+                                MixedTextContent::new(text).color(line_color),
+                            ],
+                        )
+                    }
+                }
+                .into_any(),
+            );
+        }
+        let extra_hidden = display_omitted.saturating_add(upstream_hidden);
+        if extra_hidden > 0 {
+            let hint = if display_omitted > 0 {
+                format!("… +{extra_hidden} more lines truncated for display")
+            } else {
+                format!("… +{extra_hidden} lines truncated upstream")
+            };
+            body_rows.push(
+                element! {
+                    View(padding_left: 2) {
+                        MixedText(
+                            wrap: TextWrap::NoWrap,
+                            contents: vec![
+                                MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(COLOR_DIM),
+                                MixedTextContent::new(hint).color(COLOR_DIM).italic(),
+                            ],
+                        )
+                    }
+                }
+                .into_any(),
+            );
+        }
+        return element! {
+            View(flex_direction: FlexDirection::Column, margin_bottom: 1) {
+                MixedText(contents: header_spans)
+                #(body_rows)
+            }
+        }
+        .into_any();
+    }
+
+    let shown = preview_lines.len().min(TOOL_PREVIEW_VISIBLE_LINES);
     let folded_total = hidden_line_count.saturating_add(preview_lines.len().saturating_sub(shown));
 
     let mut body_rows: Vec<AnyElement<'static>> = Vec::with_capacity(shown + 1);
@@ -292,11 +452,7 @@ fn render_tool_call_block(
     }
 
     if folded_total > 0 {
-        let hint = if expanded {
-            format!("… +{folded_total} lines truncated upstream")
-        } else {
-            format!("… +{folded_total} lines (Ctrl+O to expand)")
-        };
+        let hint = format!("… +{folded_total} lines (Ctrl+O to expand)");
         body_rows.push(
             element! {
                 View(flex_direction: FlexDirection::Row, padding_left: 2) {
@@ -366,28 +522,65 @@ pub struct LiveStreamView {
     pub active_tools: Vec<ActiveToolEntry>,
     pub last_tool_block: Option<SemanticBlock>,
     pub expand_last_tool: bool,
+    /// True while `Ctrl+O` Detailed Transcript Mode is active (expands all
+    /// thinking & tool blocks in-place and shows deeper live thinking lines).
+    pub detailed_transcript: bool,
+    /// Count of expandable thinking/tool blocks currently in the transcript.
+    pub expandable_count: usize,
+}
+
+/// Renders the compact 1-line Claude Code / Codex-style mode indicator shown
+/// right above the composer while `Ctrl+O` Detailed Transcript Mode is active.
+pub fn render_detailed_transcript_bar(
+    expandable_count: usize,
+    max_width: usize,
+) -> AnyElement<'static> {
+    let w = max_width.max(24);
+    let count_part = if expandable_count > 0 {
+        format!(" ({expandable_count} expanded)")
+    } else {
+        String::new()
+    };
+    let tail = " · PgUp/PgDn scroll · Alt+[/] jump · ^O/Esc collapse";
+    let prefix = " ▸ Detailed transcript";
+    let used = prefix.chars().count() + count_part.chars().count();
+    let rem = w.saturating_sub(used);
+    let tail_clipped: String = if tail.chars().count() <= rem {
+        tail.to_owned()
+    } else if rem >= 16 {
+        " · ^O/Esc collapse".to_owned()
+    } else {
+        String::new()
+    };
+
+    let mut spans = vec![
+        MixedTextContent::new(prefix)
+            .color(ACCENT_PRIMARY)
+            .weight(Weight::Bold),
+    ];
+    if !count_part.is_empty() {
+        spans.push(MixedTextContent::new(count_part).color(ACCENT_CODE));
+    }
+    if !tail_clipped.is_empty() {
+        spans.push(MixedTextContent::new(tail_clipped).color(COLOR_DIM));
+    }
+    element! {
+        View(width: w as u32) {
+            MixedText(contents: spans, wrap: TextWrap::NoWrap)
+        }
+    }
+    .into_any()
 }
 
 /// Renders the transient live streaming section (breathing thinking status,
-/// live Markdown delta, spinning active tool calls, and optional `Ctrl+O`
-/// expanded recent tool drawer).
+/// capped tail of live streaming output, and spinning active tool calls).
+///
+/// Every row uses pre-wrapped `TextWrap::NoWrap` and strict line caps so the
+/// bottom live viewport NEVER exceeds terminal height or triggers `iocraft`'s
+/// full-screen `ClearType::Purge` scrollback wipe.
 pub fn render_live_stream_element(live: &LiveStreamView, max_width: usize) -> AnyElement<'static> {
+    let w = max_width.max(20);
     let mut sections: Vec<AnyElement<'static>> = Vec::new();
-
-    if live.expand_last_tool
-        && let Some(block) = &live.last_tool_block
-    {
-        sections.push(
-            element! {
-                View(flex_direction: FlexDirection::Column) {
-                    Text(content: "Recent tool detail (Ctrl+O to fold)", color: COLOR_DIM, italic: true)
-                    #(render_semantic_block(block, max_width, true))
-                }
-            }
-            .into_any(),
-        );
-    }
-
     let spinner = SPINNER_FRAMES[live.spinner_tick % SPINNER_FRAMES.len()];
 
     if matches!(live.turn_phase, TurnPhase::Thinking) || !live.thinking_text.is_empty() {
@@ -397,52 +590,100 @@ pub fn render_live_stream_element(live: &LiveStreamView, max_width: usize) -> An
         } else {
             COLOR_MUTED
         };
-        let header = format!("{THINKING_GLYPH} Thinking... ({elapsed_str})");
-        let preview_lines: Vec<String> = sanitize_terminal_text(&live.thinking_text)
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .rev()
-            .take(2)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(str::to_owned)
-            .collect();
-        let preview_rows: Vec<AnyElement<'static>> = preview_lines
-            .into_iter()
-            .map(|line| {
-                element! {
-                    View(flex_direction: FlexDirection::Row, padding_left: 2) {
-                        Text(content: format!("{LEFT_ACCENT_BAR} "), color: COLOR_DIM)
-                        Text(content: line, color: COLOR_MUTED, italic: true, wrap: TextWrap::Wrap)
-                    }
-                }
-                .into_any()
-            })
-            .collect();
+        let header = if live.detailed_transcript {
+            format!("{THINKING_GLYPH} Thinking... ({elapsed_str})")
+        } else {
+            format!("{THINKING_GLYPH} Thinking... ({elapsed_str}) (ctrl+o to expand)")
+        };
+        let thinking_tail_cap = if live.detailed_transcript { 8 } else { 2 };
+        let preview_lines: Vec<String> =
+            wrap_visual_lines(&live.thinking_text, w.saturating_sub(4).max(12))
+                .into_iter()
+                .filter(|l| !l.trim().is_empty())
+                .rev()
+                .take(thinking_tail_cap)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
 
         sections.push(
             element! {
-                View(flex_direction: FlexDirection::Column) {
-                    Text(content: header, color: pulse_color, italic: true)
-                    #(preview_rows)
+                View(width: w as u32) {
+                    Text(content: header, color: pulse_color, italic: true, wrap: TextWrap::NoWrap)
+                }
+            }
+            .into_any(),
+        );
+        for line in preview_lines {
+            sections.push(
+                element! {
+                    View(padding_left: 2, width: w as u32) {
+                        MixedText(
+                            wrap: TextWrap::NoWrap,
+                            contents: vec![
+                                MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(COLOR_DIM),
+                                MixedTextContent::new(line).color(COLOR_MUTED).italic(),
+                            ],
+                        )
+                    }
+                }
+                .into_any(),
+            );
+        }
+    }
+
+    if !live.streaming_markdown.is_empty() {
+        // Keep transient live streaming tail compact (full Markdown is rendered
+        // cleanly to native scrollback via `stdout.println` on `CommitBlock`).
+        let wrapped = wrap_visual_lines(&live.streaming_markdown, w.saturating_sub(1).max(12));
+        let start = wrapped.len().saturating_sub(6);
+        for line in &wrapped[start..] {
+            let content = if line.is_empty() { " ".to_owned() } else { line.clone() };
+            sections.push(
+                element! {
+                    View(width: w as u32) {
+                        Text(content: content, color: COLOR_TEXT, wrap: TextWrap::NoWrap)
+                    }
+                }
+                .into_any(),
+            );
+        }
+    }
+
+    let max_active_tools = 3usize;
+    for tool in live.active_tools.iter().take(max_active_tools) {
+        let label = format_tool_call_label(&tool.tool_name, &tool.concise_title);
+        let clipped = wrap_visual_lines(&label, w.saturating_sub(3).max(12))
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        sections.push(
+            element! {
+                View(width: w as u32) {
+                    MixedText(
+                        wrap: TextWrap::NoWrap,
+                        contents: vec![
+                            MixedTextContent::new(format!("{spinner} ")).color(ACCENT_PRIMARY),
+                            MixedTextContent::new(clipped).color(COLOR_TEXT).weight(Weight::Bold),
+                        ],
+                    )
                 }
             }
             .into_any(),
         );
     }
-
-    if !live.streaming_markdown.is_empty() {
-        sections.push(render_markdown_element(&live.streaming_markdown, max_width));
-    }
-
-    for tool in &live.active_tools {
-        let label = format_tool_call_label(&tool.tool_name, &tool.concise_title);
+    if live.active_tools.len() > max_active_tools {
+        let more = live.active_tools.len() - max_active_tools;
         sections.push(
             element! {
-                View(flex_direction: FlexDirection::Row) {
-                    Text(content: format!("{spinner} "), color: ACCENT_PRIMARY)
-                    Text(content: label, color: COLOR_TEXT, weight: Weight::Bold)
+                View(width: w as u32) {
+                    Text(
+                        content: format!("  … +{more} active tool(s)"),
+                        color: COLOR_DIM,
+                        italic: true,
+                        wrap: TextWrap::NoWrap,
+                    )
                 }
             }
             .into_any(),
@@ -461,9 +702,14 @@ pub fn render_live_stream_element(live: &LiveStreamView, max_width: usize) -> An
         };
         sections.push(
             element! {
-                View(flex_direction: FlexDirection::Row) {
-                    Text(content: format!("{spinner} "), color: ACCENT_PRIMARY)
-                    Text(content: label, color: COLOR_MUTED, italic: true)
+                View(width: w as u32) {
+                    MixedText(
+                        wrap: TextWrap::NoWrap,
+                        contents: vec![
+                            MixedTextContent::new(format!("{spinner} ")).color(ACCENT_PRIMARY),
+                            MixedTextContent::new(label).color(COLOR_MUTED).italic(),
+                        ],
+                    )
                 }
             }
             .into_any(),
@@ -471,7 +717,7 @@ pub fn render_live_stream_element(live: &LiveStreamView, max_width: usize) -> An
     }
 
     element! {
-        View(flex_direction: FlexDirection::Column) {
+        View(flex_direction: FlexDirection::Column, width: w as u32) {
             #(sections)
         }
     }

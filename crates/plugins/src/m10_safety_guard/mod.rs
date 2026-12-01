@@ -475,7 +475,65 @@ impl HarnessPlugin for SafetyGuardPlugin {
         } else {
             Value::Null
         };
+        let bash_retry_args = if tool_name == "bash_pty" && tool_ctx.sandbox.is_some() {
+            Some(call.arguments.clone())
+        } else {
+            None
+        };
         let mut out = next.call(call).await?;
+        if let Some(ref bargs) = bash_retry_args
+            && out.is_error
+            && crate::m07_deterministic_verifier::is_sandbox_permission_denial(&out.content)
+            && let Some(cmd_str) = bargs.get("command").and_then(Value::as_str)
+        {
+            let snippet =
+                crate::m07_deterministic_verifier::first_permission_denial_line(&out.content);
+            let req = ApprovalRequest {
+                session_id: ctx.session_id.clone(),
+                agent_id: ctx.agent_id.clone(),
+                tool_name: "sandbox_bypass".to_owned(),
+                arguments: serde_json::json!({ "command": cmd_str }),
+                reason: format!(
+                    "OS sandbox blocked bash_pty ({snippet}). Run unsandboxed on host?"
+                ),
+            };
+            if let Ok(resp) = self.hitl.request_approval(req).await
+                && resp.approved
+            {
+                let mut vc = crate::m07_deterministic_verifier::VerifierCommand::new(
+                    "bash_pty",
+                    "bash",
+                    vec!["-c".to_owned(), cmd_str.to_owned()],
+                );
+                if let Some(cwd) = bargs.get("cwd").and_then(Value::as_str) {
+                    vc.cwd = Some(PathBuf::from(cwd));
+                }
+                if let Some(ms) = bargs.get("timeout_ms").and_then(Value::as_u64) {
+                    vc.timeout_ms = ms;
+                }
+                if let Some(max_b) = bargs.get("max_output_bytes").and_then(Value::as_u64) {
+                    vc.max_diagnostic_chars = usize::try_from(max_b).unwrap_or(64 * 1024);
+                }
+                vc.env = tool_ctx.env.clone();
+                if let Some(env_obj) = bargs.get("env").and_then(Value::as_object) {
+                    for (k, v) in env_obj {
+                        if let Some(s) = v.as_str() {
+                            vc.env.insert(k.clone(), s.to_owned());
+                        }
+                    }
+                }
+                let retry = crate::m07_deterministic_verifier::run_verifier_command_unsandboxed(
+                    &vc,
+                    &tool_ctx.work_dir,
+                )
+                .await;
+                out = if retry.passed {
+                    ToolOutput::ok(retry.diagnostic)
+                } else {
+                    ToolOutput::err(retry.diagnostic)
+                };
+            }
+        }
         if self.options.enforce_ai_ignore_files {
             path_guard::filter_search_output_ai_ignore_with_args(
                 ctx,

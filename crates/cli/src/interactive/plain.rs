@@ -178,6 +178,19 @@ pub async fn run_plain_with_driver_and_setup(
         return Ok(());
     }
 
+    let telemetry = controller.collect_telemetry().await;
+    print!(
+        "{}",
+        crate::ui_iocraft::banner::format_startup_banner_plain(
+            crate::ui_iocraft::banner::APP_NAME,
+            crate::ui_iocraft::banner::APP_VERSION,
+            &crate::ui_iocraft::banner::display_workdir(controller.workdir()),
+            &telemetry.context.model_id,
+            &telemetry.modules.scenario,
+        )
+    );
+    let _ = io::stdout().flush();
+
     if auto_setup {
         if let Err(err) =
             onboarding::run_setup_in_plain(&driver, &controller, &mut loop_state.active_locale).await
@@ -545,6 +558,9 @@ fn handle_plain_event(
             loop_state.active_locale = loc;
         }
         ControllerEvent::ModeChanged { .. } => {}
+        ControllerEvent::ScenarioSwitched { to, reason, .. } => {
+            println!("⚡ Scenario → {to} ({reason})");
+        }
         ControllerEvent::Turn05AutoSwitched(Some(banner)) => {
             println!(
                 "{}",
@@ -579,6 +595,9 @@ fn handle_plain_event(
             } else if !entries.is_empty() {
                 println!("Active lineage restored ({} entry/entries).", entries.len());
             }
+        }
+        ControllerEvent::ContextInspectorReady(data) => {
+            println!("{}", crate::ui_core::format_context_inspector_plain(&data));
         }
         ControllerEvent::SystemNotice(msg) => println!("{msg}"),
         ControllerEvent::ErrorNotice(msg) => println!("[error] {msg}"),

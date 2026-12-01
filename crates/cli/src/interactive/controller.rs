@@ -40,7 +40,10 @@ use crate::interactive::settings::SettingScope;
 use crate::interactive::slash::{SlashCommand, SlashOutcome};
 use crate::interactive::turn_exec::{TurnRuntime, execute_turn_once};
 use crate::mock_script::ScriptedMockLlm;
-use crate::policy::{EventEnrichingSession, RuntimePolicyPlugin, SecretRedactor};
+use crate::policy::{
+    EventEnrichingSession, HarnessTelemetryCollector, HarnessTelemetrySnapshot,
+    RuntimePolicyPlugin, ScenarioSwitchController, SecretRedactor,
+};
 use crate::wiring::SandboxProxySource;
 use crate::wiring::llm::RoleLlmWithGuard;
 
@@ -127,6 +130,13 @@ pub enum ControllerEvent {
         scenario_id: String,
         plan_active: bool,
     },
+    ScenarioSwitched {
+        from: String,
+        to: String,
+        reason: String,
+        by_user: bool,
+        plan_active: bool,
+    },
     Turn05AutoSwitched(Option<Turn05Banner>),
     SettingsSynced {
         profile: Box<ProfileConfig>,
@@ -150,6 +160,7 @@ pub enum ControllerEvent {
     RewindTimelineUpdated(Vec<RewindTurnNode>),
     NotifyIdle(String),
     Osc52Sequence(String),
+    ContextInspectorReady(Box<crate::ui_core::ContextInspectorData>),
     SystemNotice(String),
     ErrorNotice(String),
     ShutdownComplete,
@@ -185,6 +196,7 @@ pub struct InteractiveSessionController {
     pub(super) shared_locale: Arc<StdRwLock<Locale>>,
     pub(super) shared_mode: Arc<StdRwLock<InteractionMode>>,
     pub(super) shared_guards: Arc<StdRwLock<Vec<Arc<PrefixStabilityGuard>>>>,
+    pub(super) shared_telemetry: Arc<StdRwLock<Arc<HarnessTelemetryCollector>>>,
     pub(super) backend_hook: Arc<dyn ControllerBackendHook>,
     pub(super) shared_untrusted: Arc<AtomicBool>,
     pub(super) shared_explicit_untrusted: Arc<AtomicBool>,
@@ -300,6 +312,17 @@ impl InteractiveSessionController {
             .map(|g| g.iter().map(|guard| guard.epoch()).collect())
             .unwrap_or_default()
     }
+    pub async fn collect_telemetry(&self) -> HarnessTelemetrySnapshot {
+        let collector = self
+            .shared_telemetry
+            .read()
+            .map(|g| Arc::clone(&g))
+            .ok();
+        match collector {
+            Some(c) => c.collect(None).await,
+            None => unreachable!("shared_telemetry is always initialized"),
+        }
+    }
     pub async fn active_history_snapshot(&self) -> Vec<ChatMessage> {
         self.history_plugin.history_handle().read().await.clone()
     }
@@ -360,6 +383,10 @@ pub(super) struct ActorState {
     pub(super) progressive_skills: Option<Arc<ProgressiveSkillsPlugin>>,
     pub(super) orchestrator: Option<Arc<MultiAgentOrchestratorPlugin>>,
     pub(super) output_compressor: Option<Arc<OutputCompressorPlugin>>,
+    pub(super) telemetry: Arc<HarnessTelemetryCollector>,
+    pub(super) shared_telemetry: Arc<StdRwLock<Arc<HarnessTelemetryCollector>>>,
+    pub(super) scenario_switch: Arc<ScenarioSwitchController>,
+    pub(super) scenario_tx: mpsc::UnboundedSender<crate::policy::ScenarioSwitchEvent>,
     pub(super) proxy_source: SandboxProxySource,
     pub(super) proxy_reg_tx: ProxyObserverTx,
     pub(super) active_proxy: Option<Arc<ScopedNetProxy>>,
@@ -473,7 +500,11 @@ impl ActorState {
     }
 
     pub(super) fn spawn_turn(&mut self, prompt: String) -> ActiveTurn {
-        self.turn_started_at = Some(Instant::now());
+        let now = Instant::now();
+        self.turn_started_at = Some(now);
+        self.enriching_session.set_turn_clock(Some(now));
+        self.telemetry.set_active_role(self.effective_default_role.clone());
+        self.telemetry.set_plan_mode(self.plan_plugin.is_active());
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (done_tx, done_rx) = oneshot::channel();
         let is_followup = self.turn_index > 0;

@@ -1,17 +1,17 @@
-//! Minimal dual-hairline multi-line composer view, floating `/` and `@`
-//! completion popup, and terminal event routing directly bound to
+//! Minimal dual-hairline multi-line composer view, downward-expanding `/` and
+//! `@` completion drawer, and terminal event routing directly bound to
 //! [`crate::ui_core::ComposerCore`].
 
 use iocraft::prelude::*;
 
-use crate::ui_core::{ComposerCore, PasteExpandError, PopupKind, PopupMenuModel};
+use crate::ui_core::{ComposerCore, PasteExpandError, PopupKind, PopupMenuModel, wrap_visual_lines};
 use crate::ui_iocraft::theme::{
     ACCENT_CODE, ACCENT_PILL, ACCENT_PRIMARY, COLOR_DIM, COLOR_MUTED, COLOR_TEXT, COLOR_WARN,
     POPUP_BG, POPUP_SELECTED_BG, PROMPT_GLYPH, hairline, sanitize_terminal_text,
 };
 
-/// Maximum completion candidates visible simultaneously in the floating popup.
-const MAX_POPUP_VISIBLE: usize = 8;
+/// Maximum completion candidates visible simultaneously in the downward drawer.
+pub const MAX_POPUP_VISIBLE: usize = 6;
 
 /// Action emitted by the composer key/paste router to the parent frontend loop.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,7 +91,13 @@ fn handle_composer_key(
                     ComposerKeyOutcome::Handled
                 }
             }
-            KeyCode::Char('o') | KeyCode::Char('O') => ComposerKeyOutcome::ToggleExpandTool,
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                if key.kind == KeyEventKind::Press {
+                    ComposerKeyOutcome::ToggleExpandTool
+                } else {
+                    ComposerKeyOutcome::None
+                }
+            }
             KeyCode::Char('y') | KeyCode::Char('Y') => ComposerKeyOutcome::CopyLastCode,
             KeyCode::Char('u') | KeyCode::Char('U') => {
                 clear_composer(composer);
@@ -128,14 +134,20 @@ fn handle_composer_key(
             }
         }
         KeyCode::BackTab => {
-            if !is_busy && composer.popup().is_none() {
+            if key.kind == KeyEventKind::Press {
                 ComposerKeyOutcome::CycleMode
             } else {
                 ComposerKeyOutcome::None
             }
         }
         KeyCode::Tab => {
-            if composer.popup_commit() {
+            if shift {
+                if key.kind == KeyEventKind::Press {
+                    ComposerKeyOutcome::CycleMode
+                } else {
+                    ComposerKeyOutcome::None
+                }
+            } else if composer.popup_commit() {
                 ComposerKeyOutcome::Handled
             } else {
                 ComposerKeyOutcome::None
@@ -237,7 +249,9 @@ fn clear_composer(composer: &mut ComposerCore) {
     composer.dismiss_popup();
 }
 
-/// Renders the floating `/` or `@` completion menu directly above the composer.
+/// Renders the downward-expanding `/` or `@` completion drawer directly beneath
+/// the composer's bottom hairline (at most [`MAX_POPUP_VISIBLE`] rows visible,
+/// with internal scrolling when more candidates exist).
 pub fn render_popup_menu(popup: &PopupMenuModel, width: usize) -> AnyElement<'static> {
     let total = popup.items.len();
     if total == 0 {
@@ -250,16 +264,25 @@ pub fn render_popup_menu(popup: &PopupMenuModel, width: usize) -> AnyElement<'st
     };
     let window_end = (window_start + MAX_POPUP_VISIBLE).min(total);
 
-    let header_title = match popup.kind {
-        PopupKind::Slash => "Commands (Tab/Enter select · Esc close)",
-        PopupKind::File => "Workspace files (Tab/Enter select · Esc close)",
+    let base_title = match popup.kind {
+        PopupKind::Slash => "Commands",
+        PopupKind::File => "Workspace files",
     };
+    let header_title = if total > MAX_POPUP_VISIBLE {
+        format!(
+            "{base_title} ({}-{window_end}/{total} · ↑/↓ scroll · Tab/Enter select · Esc close)",
+            window_start + 1
+        )
+    } else {
+        format!("{base_title} (Tab/Enter select · Esc close)")
+    };
+    let header_title = truncate_chars(&header_title, width.saturating_sub(2).max(12));
 
     let mut rows: Vec<AnyElement<'static>> = Vec::with_capacity(window_end - window_start + 1);
     rows.push(
         element! {
             View(padding_left: 1, padding_right: 1) {
-                Text(content: header_title, color: COLOR_MUTED, weight: Weight::Light)
+                Text(content: header_title, color: COLOR_MUTED, weight: Weight::Light, wrap: TextWrap::NoWrap)
             }
         }
         .into_any(),
@@ -314,8 +337,10 @@ pub fn render_popup_menu(popup: &PopupMenuModel, width: usize) -> AnyElement<'st
     .into_any()
 }
 
-/// Renders the minimal dual-hairline composer bound to [`ComposerCore`],
-/// including any active floating completion popup above it.
+/// Renders the bottom-anchored dual-hairline composer bound to [`ComposerCore`],
+/// with any active `/` or `@` completion popup opening strictly **above** the
+/// composer's top hairline so the input line stays permanently anchored at the
+/// bottom of the terminal above the HUD.
 pub fn render_composer_element(
     composer: &ComposerCore,
     width: usize,
@@ -337,104 +362,183 @@ pub fn render_composer_element(
         text.split('\n').collect()
     };
 
+    let content_w = w.saturating_sub(2).max(10);
     let mut input_rows: Vec<AnyElement<'static>> = Vec::with_capacity(lines.len());
-    for (row_idx, line) in lines.iter().enumerate() {
-        let mut spans = Vec::new();
-        if row_idx == 0 {
-            spans.push(
-                MixedTextContent::new(PROMPT_GLYPH)
-                    .color(if is_busy { COLOR_MUTED } else { ACCENT_PRIMARY })
-                    .weight(Weight::Bold),
-            );
+    if text.is_empty() {
+        let raw_placeholder = if is_busy {
+            "Working… (Esc / Ctrl+C to cancel)"
         } else {
-            spans.push(MixedTextContent::new("  ").color(COLOR_DIM));
-        }
-
-        if text.is_empty() && row_idx == 0 {
-            let placeholder = if is_busy {
-                "Working… (Esc / Ctrl+C to cancel)"
-            } else {
-                "Ask anything, / for commands, @ for files (Shift+Enter newline)"
-            };
-            spans.push(MixedTextContent::new(" ").invert());
-            spans.push(MixedTextContent::new(placeholder).color(COLOR_DIM));
-        } else {
-            let is_cursor_row = row_idx == cur_row;
-            spans.extend(render_line_with_pills_and_cursor(line, is_cursor_row, cur_col));
-        }
-
+            "Ask anything, / for commands, @ for files (Shift+Enter newline)"
+        };
+        let placeholder = truncate_chars(raw_placeholder, w.saturating_sub(4).max(8));
+        let spans = vec![
+            MixedTextContent::new(PROMPT_GLYPH)
+                .color(if is_busy { COLOR_MUTED } else { ACCENT_PRIMARY })
+                .weight(Weight::Bold),
+            MixedTextContent::new(" ").invert(),
+            MixedTextContent::new(placeholder).color(COLOR_DIM),
+        ];
         input_rows.push(
             element! {
-                MixedText(contents: spans, wrap: TextWrap::Wrap)
+                View(width: w as u32) {
+                    MixedText(contents: spans, wrap: TextWrap::NoWrap)
+                }
             }
             .into_any(),
         );
+    } else {
+        // Pre-wrap every input line into visual rows of <= `content_w` cells with
+        // `TextWrap::NoWrap` so `taffy` `MinContent` can never explode vertical height.
+        let mut all_visual_rows: Vec<(bool, Vec<MixedTextContent>)> = Vec::new();
+        for (row_idx, line) in lines.iter().enumerate() {
+            let is_cursor_row = row_idx == cur_row;
+            let chunks = render_wrapped_input_line(line, is_cursor_row, cur_col, content_w);
+            for (chunk_idx, (has_cursor, body_spans)) in chunks.into_iter().enumerate() {
+                let mut spans = Vec::with_capacity(body_spans.len() + 1);
+                if row_idx == 0 && chunk_idx == 0 {
+                    spans.push(
+                        MixedTextContent::new(PROMPT_GLYPH)
+                            .color(if is_busy { COLOR_MUTED } else { ACCENT_PRIMARY })
+                            .weight(Weight::Bold),
+                    );
+                } else {
+                    spans.push(MixedTextContent::new("  ").color(COLOR_DIM));
+                }
+                spans.extend(body_spans);
+                all_visual_rows.push((has_cursor, spans));
+            }
+        }
+        const MAX_COMPOSER_VISUAL_ROWS: usize = 8;
+        let total_v = all_visual_rows.len();
+        let (start, end) = if total_v <= MAX_COMPOSER_VISUAL_ROWS {
+            (0, total_v)
+        } else {
+            let cur_v = all_visual_rows
+                .iter()
+                .position(|(has_cur, _)| *has_cur)
+                .unwrap_or(total_v - 1);
+            let s = cur_v
+                .saturating_sub(MAX_COMPOSER_VISUAL_ROWS - 1)
+                .min(total_v - MAX_COMPOSER_VISUAL_ROWS);
+            (s, s + MAX_COMPOSER_VISUAL_ROWS)
+        };
+        for (_, spans) in all_visual_rows.into_iter().skip(start).take(end - start) {
+            input_rows.push(
+                element! {
+                    View(width: w as u32) {
+                        MixedText(contents: spans, wrap: TextWrap::NoWrap)
+                    }
+                }
+                .into_any(),
+            );
+        }
     }
 
-    let hint_el = local_hint.map(|hint| {
-        element! {
-            Text(content: sanitize_terminal_text(hint), color: COLOR_WARN)
-        }
-        .into_any()
-    });
+    let hint_rows: Vec<AnyElement<'static>> = local_hint
+        .map(|hint| {
+            wrap_visual_lines(hint, w)
+                .into_iter()
+                .take(2)
+                .map(|line| {
+                    element! {
+                        View(width: w as u32) {
+                            Text(content: line, color: COLOR_WARN, wrap: TextWrap::NoWrap)
+                        }
+                    }
+                    .into_any()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     element! {
         View(flex_direction: FlexDirection::Column, width: w as u32) {
             #(popup_el)
-            Text(content: rule.clone(), color: COLOR_DIM)
-            View(flex_direction: FlexDirection::Column) {
-                #(input_rows)
-            }
-            #(hint_el)
-            Text(content: rule, color: COLOR_DIM)
+            Text(content: rule.clone(), color: COLOR_DIM, wrap: TextWrap::NoWrap)
+            #(input_rows)
+            #(hint_rows)
+            Text(content: rule, color: COLOR_DIM, wrap: TextWrap::NoWrap)
         }
     }
     .into_any()
 }
 
-fn render_line_with_pills_and_cursor(
+fn render_wrapped_input_line(
     line: &str,
     is_cursor_row: bool,
     cur_col: usize,
-) -> Vec<MixedTextContent> {
+    content_w: usize,
+) -> Vec<(bool, Vec<MixedTextContent>)> {
     let chars: Vec<char> = line.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0usize;
+    let cap = content_w.max(8);
+    if chars.is_empty() {
+        let spans = if is_cursor_row {
+            vec![MixedTextContent::new(" ").invert()]
+        } else {
+            vec![MixedTextContent::new(" ")]
+        };
+        return vec![(is_cursor_row, spans)];
+    }
 
-    while i < chars.len() {
-        if is_cursor_row && i == cur_col {
-            out.push(MixedTextContent::new(chars[i].to_string()).invert());
-            i += 1;
+    let mut is_pill = vec![false; chars.len()];
+    let mut p = 0usize;
+    while p < chars.len() {
+        let rest: String = chars[p..].iter().collect();
+        if rest.starts_with("[Pasted text #")
+            && let Some(end_rel) = rest.find(']')
+        {
+            let pill_len = rest[..=end_rel].chars().count();
+            for flag in &mut is_pill[p..p + pill_len] {
+                *flag = true;
+            }
+            p += pill_len;
             continue;
         }
-        // Highlight `[Pasted text #...]` pills inline.
-        let remaining: String = chars[i..].iter().collect();
-        if remaining.starts_with("[Pasted text #")
-            && let Some(end_rel) = remaining.find(']')
-        {
-            let pill_str = &remaining[..=end_rel];
-            let pill_len = pill_str.chars().count();
-            if !is_cursor_row || cur_col < i || cur_col >= i + pill_len {
-                out.push(
-                    MixedTextContent::new(pill_str)
-                        .color(ACCENT_PILL)
-                        .weight(Weight::Bold),
-                );
-                i += pill_len;
-                continue;
-            }
+        p += 1;
+    }
+
+    let mut rows: Vec<(bool, Vec<MixedTextContent>)> = Vec::new();
+    let mut cur_spans: Vec<MixedTextContent> = Vec::new();
+    let mut cur_has_cursor = false;
+    let mut col = 0usize;
+
+    for (idx, &ch) in chars.iter().enumerate() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+        if col + cw > cap && !cur_spans.is_empty() {
+            rows.push((cur_has_cursor, std::mem::take(&mut cur_spans)));
+            cur_has_cursor = false;
+            col = 0;
         }
-        out.push(MixedTextContent::new(chars[i].to_string()).color(COLOR_TEXT));
-        i += 1;
+        if is_cursor_row && idx == cur_col {
+            cur_has_cursor = true;
+            cur_spans.push(MixedTextContent::new(ch.to_string()).invert());
+        } else if is_pill[idx] {
+            cur_spans.push(
+                MixedTextContent::new(ch.to_string())
+                    .color(ACCENT_PILL)
+                    .weight(Weight::Bold),
+            );
+        } else {
+            cur_spans.push(MixedTextContent::new(ch.to_string()).color(COLOR_TEXT));
+        }
+        col += cw;
     }
 
     if is_cursor_row && cur_col >= chars.len() {
-        out.push(MixedTextContent::new(" ").invert());
+        if col + 1 > cap && !cur_spans.is_empty() {
+            rows.push((cur_has_cursor, std::mem::take(&mut cur_spans)));
+            cur_has_cursor = true;
+            cur_spans.push(MixedTextContent::new(" ").invert());
+        } else {
+            cur_has_cursor = true;
+            cur_spans.push(MixedTextContent::new(" ").invert());
+        }
     }
-    if out.is_empty() {
-        out.push(MixedTextContent::new(""));
+
+    if !cur_spans.is_empty() {
+        rows.push((cur_has_cursor, cur_spans));
     }
-    out
+    rows
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {

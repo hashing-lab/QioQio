@@ -279,6 +279,13 @@ impl ActorState {
         if let Some(rp) = &self.runtime_policy {
             rp.sync_profile(self.profile.clone());
         }
+        self.telemetry.sync_profile(self.profile.clone());
+        self.telemetry.set_plan_mode(self.plan_plugin.is_active());
+        self.telemetry.set_sandbox_mode(match self.persistent_sandbox.sandbox_status().mode {
+            qioqio_sandbox::SandboxMode::Guard => "guard",
+            qioqio_sandbox::SandboxMode::StrictUntrusted => "strict",
+            qioqio_sandbox::SandboxMode::Off => "off",
+        });
 
         if rebuild_blackboard {
             let bb_backend = self.profile.plugins.config.m04_state_blackboard.backend;
@@ -362,6 +369,28 @@ impl ActorState {
             self.wire_m02_evolution();
             self.orchestrator = assembled.orchestrator;
             self.output_compressor = assembled.output_compressor;
+            assembled
+                .telemetry
+                .set_shared_guards(Arc::clone(&self.shared_guards));
+            assembled.telemetry.set_plan_mode(self.plan_plugin.is_active());
+            assembled.telemetry.set_sandbox_mode(match self.persistent_sandbox.sandbox_status().mode {
+                qioqio_sandbox::SandboxMode::Guard => "guard",
+                qioqio_sandbox::SandboxMode::StrictUntrusted => "strict",
+                qioqio_sandbox::SandboxMode::Off => "off",
+            });
+            self.telemetry = Arc::clone(&assembled.telemetry);
+            if let Ok(mut g) = self.shared_telemetry.write() {
+                *g = assembled.telemetry;
+            }
+            let was_locked = self.scenario_switch.is_user_locked();
+            assembled
+                .scenario_switch
+                .bind_plan_plugin(Arc::clone(&self.plan_plugin));
+            assembled
+                .scenario_switch
+                .bind_event_sender(self.scenario_tx.clone());
+            assembled.scenario_switch.set_user_locked(was_locked);
+            self.scenario_switch = assembled.scenario_switch;
             self.base_ctx.plugin_manager = Some(Arc::clone(&plugins));
             self.base_ctx.tool_registry = Some(Arc::clone(&tool_registry));
             self.backend_hook

@@ -1,13 +1,162 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use qioqio_core::{ExecRequest, SandboxHandle, SandboxProvider};
+use qioqio_core::{AgentId, ExecRequest, SandboxHandle, SandboxProvider, SessionId};
 use qioqio_sandbox::{LocalSandboxConfig, SandboxPolicyInputs, run_sandboxed_exec};
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::process::Command;
+
+use crate::m10_safety_guard::{ApprovalRequest, HitlApprover};
 
 use super::types::{CommandCheckOutcome, VerificationReport, VerifierCommand};
+
+/// Detects OS-sandbox permission failures (e.g. `sccache: error: Operation not permitted (os error 1)`,
+/// Landlock/Seatbelt EACCES/EROFS) so callers can escalate to HITL approval instead of silently failing.
+pub fn is_sandbox_permission_denial(diagnostic: &str) -> bool {
+    let lower = diagnostic.to_ascii_lowercase();
+    lower.contains("operation not permitted")
+        || lower.contains("os error 1)")
+        || lower.contains("permission denied (os error 13)")
+        || lower.contains("read-only file system")
+        || lower.contains("os error 30)")
+        || lower.contains("sandbox denied")
+        || lower.contains("seatbelt")
+        || lower.contains("landlock")
+}
+
+/// Extracts the most informative line describing an OS-sandbox permission denial.
+pub fn first_permission_denial_line(diagnostic: &str) -> String {
+    let picked = diagnostic
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && is_sandbox_permission_denial(line))
+        .or_else(|| diagnostic.lines().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or("Operation not permitted");
+    truncate_diagnostic(picked, 160)
+}
+
+fn format_verifier_command_display(cmd: &VerifierCommand) -> String {
+    if cmd.program == "sh" && cmd.args.len() == 2 && cmd.args[0] == "-c" {
+        cmd.args[1].clone()
+    } else if cmd.args.is_empty() {
+        cmd.program.clone()
+    } else {
+        format!("{} {}", cmd.program, cmd.args.join(" "))
+    }
+}
+
+/// Runs a verifier command directly on the host without OS-sandbox confinement.
+/// Must ONLY be invoked after explicit HITL approval.
+pub async fn run_verifier_command_unsandboxed(
+    cmd: &VerifierCommand,
+    default_work_dir: &Path,
+) -> CommandCheckOutcome {
+    let effective_cwd = match &cmd.cwd {
+        Some(p) if p.is_absolute() => p.clone(),
+        Some(rel) => default_work_dir.join(rel),
+        None => default_work_dir.to_path_buf(),
+    };
+    let started = Instant::now();
+    let mut proc = Command::new(&cmd.program);
+    proc.args(&cmd.args)
+        .current_dir(&effective_cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in &cmd.env {
+        proc.env(k, v);
+    }
+
+    let timeout = Duration::from_millis(cmd.timeout_ms.max(1));
+    match tokio::time::timeout(timeout, proc.output()).await {
+        Err(_) => CommandCheckOutcome {
+            name: cmd.name.clone(),
+            passed: false,
+            exit_code: None,
+            timed_out: true,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            diagnostic: format!("command '{}' timed out after {}ms", cmd.name, cmd.timeout_ms),
+        },
+        Ok(Err(err)) => CommandCheckOutcome {
+            name: cmd.name.clone(),
+            passed: false,
+            exit_code: None,
+            timed_out: false,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            diagnostic: truncate_diagnostic(
+                &format!("failed to execute '{}' on host: {err}", cmd.program),
+                cmd.max_diagnostic_chars,
+            ),
+        },
+        Ok(Ok(out)) => {
+            let exit_code = out.status.code().unwrap_or(-1);
+            let passed = exit_code == 0;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let combined = if stderr.trim().is_empty() {
+                stdout.into_owned()
+            } else if stdout.trim().is_empty() {
+                stderr.into_owned()
+            } else {
+                format!("{}\n{}", stdout.trim_end(), stderr.trim_start())
+            };
+            CommandCheckOutcome {
+                name: cmd.name.clone(),
+                passed,
+                exit_code: Some(exit_code),
+                timed_out: false,
+                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                diagnostic: truncate_diagnostic(&combined, cmd.max_diagnostic_chars),
+            }
+        }
+    }
+}
+
+/// Runs a verifier command inside the sandbox, escalating to HITL approval to
+/// retry unsandboxed on the host if the OS sandbox denies permission.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_verifier_command_with_hitl(
+    cmd: &VerifierCommand,
+    default_work_dir: &Path,
+    sandbox: Option<&Arc<dyn SandboxProvider>>,
+    sandbox_handle: Option<&SandboxHandle>,
+    hitl: Option<&Arc<dyn HitlApprover>>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> CommandCheckOutcome {
+    let outcome = run_verifier_command(cmd, default_work_dir, sandbox, sandbox_handle).await;
+    if outcome.passed || !is_sandbox_permission_denial(&outcome.diagnostic) {
+        return outcome;
+    }
+    let Some(approver) = hitl else {
+        return outcome;
+    };
+    let display_cmd = format_verifier_command_display(cmd);
+    let snippet = first_permission_denial_line(&outcome.diagnostic);
+    let req = ApprovalRequest {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        tool_name: "sandbox_bypass".to_owned(),
+        arguments: json!({
+            "command": display_cmd,
+            "check": cmd.name,
+        }),
+        reason: format!(
+            "OS sandbox blocked check '{}' ({snippet}). Run unsandboxed on host?",
+            cmd.name
+        ),
+    };
+    match approver.request_approval(req).await {
+        Ok(resp) if resp.approved => {
+            run_verifier_command_unsandboxed(cmd, default_work_dir).await
+        }
+        _ => outcome,
+    }
+}
 
 pub(super) fn truncate_diagnostic(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
@@ -145,6 +294,25 @@ pub async fn run_commands_report(
     sandbox: Option<&Arc<dyn SandboxProvider>>,
     sandbox_handle: Option<&SandboxHandle>,
 ) -> VerificationReport {
+    run_commands_report_with_hitl(
+        commands,
+        require_all,
+        work_dir,
+        sandbox,
+        sandbox_handle,
+        None,
+    )
+    .await
+}
+
+pub async fn run_commands_report_with_hitl(
+    commands: &[VerifierCommand],
+    require_all: bool,
+    work_dir: &Path,
+    sandbox: Option<&Arc<dyn SandboxProvider>>,
+    sandbox_handle: Option<&SandboxHandle>,
+    hitl_ctx: Option<(&Arc<dyn HitlApprover>, &SessionId, &AgentId)>,
+) -> VerificationReport {
     if commands.is_empty() {
         return VerificationReport {
             passed: true,
@@ -160,7 +328,21 @@ pub async fn run_commands_report(
     let mut any_passed = false;
 
     for cmd in commands {
-        let outcome = run_verifier_command(cmd, work_dir, sandbox, sandbox_handle).await;
+        let outcome = match hitl_ctx {
+            Some((hitl, sid, aid)) => {
+                run_verifier_command_with_hitl(
+                    cmd,
+                    work_dir,
+                    sandbox,
+                    sandbox_handle,
+                    Some(hitl),
+                    sid,
+                    aid,
+                )
+                .await
+            }
+            None => run_verifier_command(cmd, work_dir, sandbox, sandbox_handle).await,
+        };
         if outcome.passed {
             any_passed = true;
         } else {
@@ -351,5 +533,141 @@ pub(super) fn validate_structured_file(path: &Path, ext: &str) -> Option<Command
             }),
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use qioqio_core::{CoreResult, ExecOutput, SandboxKind, SandboxSpec};
+
+    use super::*;
+    use crate::m10_safety_guard::{ApprovalResponse, AskUserRequest, AskUserResponse};
+
+    struct EpermSandbox;
+
+    #[async_trait]
+    impl SandboxProvider for EpermSandbox {
+        fn kind(&self) -> SandboxKind {
+            SandboxKind::Local
+        }
+        async fn provision(&self, spec: &SandboxSpec) -> CoreResult<SandboxHandle> {
+            Ok(SandboxHandle {
+                id: "sb-eperm".to_owned(),
+                kind: SandboxKind::Local,
+                workspace_root: spec.workspace_root.clone(),
+                work_dir: spec.workspace_root.clone(),
+                branch: None,
+                container_id: None,
+                writable_paths: Vec::new(),
+                denied_paths: Vec::new(),
+                network_allowed: false,
+                metadata: Default::default(),
+            })
+        }
+        async fn exec(&self, _handle: &SandboxHandle, _req: ExecRequest) -> CoreResult<ExecOutput> {
+            Ok(ExecOutput {
+                exit_code: 101,
+                stdout: String::new(),
+                stderr: "sccache: error: Operation not permitted (os error 1)".to_owned(),
+                timed_out: false,
+                truncated: false,
+                duration_ms: 5,
+            })
+        }
+        async fn teardown(&self, _handle: &SandboxHandle) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    struct StubApprover {
+        approve: bool,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl HitlApprover for StubApprover {
+        async fn request_approval(&self, req: ApprovalRequest) -> CoreResult<ApprovalResponse> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(req.tool_name, "sandbox_bypass");
+            assert!(req.reason.contains("Operation not permitted"), "{}", req.reason);
+            Ok(ApprovalResponse {
+                approved: self.approve,
+                note: None,
+            })
+        }
+        async fn ask_user(&self, _req: AskUserRequest) -> CoreResult<AskUserResponse> {
+            Ok(AskUserResponse {
+                answered: false,
+                answer: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn detects_sccache_eperm_and_extracts_line() {
+        let diag = "error: process didn't exit successfully\n--- stderr\nsccache: error: Operation not permitted (os error 1)";
+        assert!(is_sandbox_permission_denial(diag));
+        assert_eq!(
+            first_permission_denial_line(diag),
+            "sccache: error: Operation not permitted (os error 1)"
+        );
+        assert!(!is_sandbox_permission_denial("error[E0308]: mismatched types"));
+    }
+
+    #[tokio::test]
+    async fn verifier_escalates_eperm_to_hitl_and_retries_unsandboxed_when_approved() {
+        let sb: Arc<dyn SandboxProvider> = Arc::new(EpermSandbox);
+        let handle = sb.provision(&SandboxSpec::local(".")).await.unwrap();
+        let cmd = VerifierCommand::new(
+            "stop_check_0",
+            "sh",
+            vec!["-c".to_owned(), "echo host-ok".to_owned()],
+        );
+        let cwd = std::env::temp_dir();
+        let sid = SessionId::new();
+        let aid = AgentId::new();
+
+        // Approved -> retries unsandboxed on host and passes.
+        let allow = Arc::new(StubApprover {
+            approve: true,
+            calls: AtomicUsize::new(0),
+        });
+        let allow_dyn: Arc<dyn HitlApprover> = allow.clone();
+        let out_ok = run_verifier_command_with_hitl(
+            &cmd,
+            &cwd,
+            Some(&sb),
+            Some(&handle),
+            Some(&allow_dyn),
+            &sid,
+            &aid,
+        )
+        .await;
+        assert_eq!(allow.calls.load(Ordering::Relaxed), 1);
+        assert!(out_ok.passed, "{out_ok:?}");
+        assert!(out_ok.diagnostic.contains("host-ok"), "{out_ok:?}");
+
+        // Denied -> remains failed with original sandbox error.
+        let deny = Arc::new(StubApprover {
+            approve: false,
+            calls: AtomicUsize::new(0),
+        });
+        let deny_dyn: Arc<dyn HitlApprover> = deny.clone();
+        let out_err = run_verifier_command_with_hitl(
+            &cmd,
+            &cwd,
+            Some(&sb),
+            Some(&handle),
+            Some(&deny_dyn),
+            &sid,
+            &aid,
+        )
+        .await;
+        assert_eq!(deny.calls.load(Ordering::Relaxed), 1);
+        assert!(!out_err.passed);
+        assert!(out_err.diagnostic.contains("Operation not permitted"));
     }
 }

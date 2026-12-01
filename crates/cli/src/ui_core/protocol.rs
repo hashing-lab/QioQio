@@ -6,7 +6,56 @@
 //! drawing types, or hard-code ANSI escape sequences. Frontends consume these
 //! types one-way and decide how to paint them.
 
+use crate::ui_core::output_drawer::ExpandableOutputEntry;
 use crate::ui_core::semantic_blocks::SemanticBlock;
+
+/// 3-tier execution mode cycled via `Shift+Tab` or `/mode [act|plan|auto]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkMode {
+    /// Standard read/write execution with tiered HITL approvals.
+    #[default]
+    Act,
+    /// Read-only planning mode (blocks write & side-effect execution tools).
+    Plan,
+    /// Auto-approves `Standard` tier requests while strictly preserving
+    /// `HighRisk` red banner + default-Deny + 2-stage confirmation.
+    Auto,
+}
+
+impl WorkMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Act => Self::Plan,
+            Self::Plan => Self::Auto,
+            Self::Auto => Self::Act,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Act => "act",
+            Self::Plan => "plan",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Act => "⏵ act",
+            Self::Plan => "⏸ plan",
+            Self::Auto => "⏵⏵ auto",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "act" | "normal" | "default" => Some(Self::Act),
+            "plan" | "plan-mode" | "plan_mode" => Some(Self::Plan),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
 
 /// User intent flowing frontend -> controller over `UiAction` channels.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +81,11 @@ pub enum UiAction {
     /// Registers a paste capsule the frontend folded locally, so the controller
     /// can losslessly expand its label back to `raw_text` on submit.
     RegisterPaste { label: String, raw_text: String },
+    /// Cycles the 3-tier work mode (`Act` -> `Plan` -> `Auto` -> `Act`)
+    /// without clearing or disturbing composer draft/cursor state.
+    CycleWorkMode,
+    /// Explicitly selects a 3-tier work mode (`Act` | `Plan` | `Auto`).
+    SetWorkMode(WorkMode),
     /// Cleanly tears down the session (sandbox teardown included) and ends the
     /// protocol session with `UiEvent::Shutdown`.
     Quit,
@@ -153,19 +207,62 @@ pub enum TokenBudgetStatus {
     Exceeded,
 }
 
+/// Aggregated tool-call activity badge shown on the `claude-hud` tool ribbon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HudToolActivity {
+    pub name: String,
+    pub count: usize,
+    pub running: usize,
+    pub failed: usize,
+}
+
+/// Recent or active subagent row shown in the `claude-hud` footer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HudSubagentActivity {
+    pub call_id: String,
+    pub name: String,
+    pub summary: String,
+    pub running: bool,
+    pub failed: bool,
+    pub elapsed_ms: Option<u64>,
+}
+
 /// Real-time, read-only view state broadcast on a `tokio::sync::watch` channel.
 /// Drives bottom-bar HUD and floating layers without touching the transcript.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiViewSnapshot {
+    pub work_mode: WorkMode,
+    /// Active scenario ID (`minimal`, `software-dev`, `code-audit`, `pentest-ctf`, `general-collab-proposal`).
+    pub scenario_id: String,
     pub model_id: String,
     pub provider: String,
     pub reasoning_effort: Option<String>,
+    /// Profile default reasoning effort; HUD omits `(effort)` when active matches default.
+    pub default_reasoning_effort: Option<String>,
     /// Estimated context-window occupancy (0.0 - 100.0), when computable.
     pub context_usage_pct: Option<f32>,
     pub token_budget_status: TokenBudgetStatus,
     pub sandbox_badge: SandboxBadge,
     /// Raw sandbox backend label (e.g. `process`, `docker`, `os`), when known.
     pub sandbox_backend: Option<String>,
+    /// Count of loaded project rule files (e.g. `AGENTS.md`, `CLAUDE.md`).
+    pub rules_count: usize,
+    /// Count of active harness modules (`m01..m13`).
+    pub active_modules_count: usize,
+    /// Count of connected/configured MCP servers (hidden in HUD when 0).
+    pub mcp_server_count: usize,
+    /// Count of currently loaded/activated skills (hidden in HUD when 0).
+    pub loaded_skills_count: usize,
+    /// Session elapsed wall-clock seconds shown by the HUD stopwatch (`⏱`).
+    pub session_elapsed_secs: u64,
+    /// Aggregated per-tool call counts & running indicators for the tool ribbon.
+    pub tool_activity: Vec<HudToolActivity>,
+    /// Recent/active subagent rows (`✓ Explore: ... (5s)`).
+    pub subagent_activity: Vec<HudSubagentActivity>,
+    /// Optional todo/task completion summary `(completed, total)`.
+    pub todo_progress: Option<(usize, usize)>,
+    /// True once at least one foldable `ToolCall` / `Thinking` output is cached for `Ctrl+O`.
+    pub has_foldable_output: bool,
     pub turn_phase: TurnPhase,
     pub active_approval: Option<ApprovalPrompt>,
     pub active_ask_user: Option<AskUserPrompt>,
@@ -177,13 +274,25 @@ pub struct UiViewSnapshot {
 impl Default for UiViewSnapshot {
     fn default() -> Self {
         Self {
+            work_mode: WorkMode::Act,
+            scenario_id: "minimal".to_owned(),
             model_id: String::new(),
             provider: String::new(),
             reasoning_effort: None,
+            default_reasoning_effort: None,
             context_usage_pct: None,
             token_budget_status: TokenBudgetStatus::Ok,
             sandbox_badge: SandboxBadge::Guard,
             sandbox_backend: None,
+            rules_count: 0,
+            active_modules_count: 0,
+            mcp_server_count: 0,
+            loaded_skills_count: 0,
+            session_elapsed_secs: 0,
+            tool_activity: Vec::new(),
+            subagent_activity: Vec::new(),
+            todo_progress: None,
+            has_foldable_output: false,
             turn_phase: TurnPhase::Idle,
             active_approval: None,
             active_ask_user: None,
@@ -258,6 +367,8 @@ pub enum StreamingDelta {
 pub enum UiEvent {
     StreamingDelta(StreamingDelta),
     CommitBlock(SemanticBlock),
+    /// Full untruncated `ToolCall` / `Thinking` payload cached for the `Ctrl+O` inline drawer.
+    OutputExpandable(ExpandableOutputEntry),
     /// The turn phase changed (mirrors the `watch` snapshot for event-driven UIs).
     TurnPhase(TurnPhase),
     /// A new approval prompt is pending (also mirrored in the snapshot).

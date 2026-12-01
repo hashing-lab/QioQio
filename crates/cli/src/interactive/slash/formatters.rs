@@ -204,12 +204,14 @@ pub(crate) async fn execute_readonly_slash(
         | SlashCommand::Plan(_)
         | SlashCommand::Approve
         | SlashCommand::Mode(_)
+        | SlashCommand::Scenario(_)
         | SlashCommand::Undo
         | SlashCommand::Focus(_)
         | SlashCommand::Kill(_)
         | SlashCommand::Team(_)
         | SlashCommand::Retest(_)
         | SlashCommand::Graph
+        | SlashCommand::Context
         | SlashCommand::Detach => None,
     }
 }

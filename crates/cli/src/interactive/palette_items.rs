@@ -32,6 +32,7 @@ fn slash_zh_keywords(name: &str) -> (&'static str, Vec<&'static str>) {
         "/lang" => ("切换中英文语言", vec!["语言", "中文", "英文", "language"]),
         "/doctor" => ("环境与沙箱诊断自检", vec!["诊断", "体检", "自检", "doctor"]),
         "/status" => ("查看会话与配置状态", vec!["状态", "status"]),
+        "/context" => ("上下文窗口与 Token 分布透视", vec!["上下文", "预算", "分布", "token", "context", "window"]),
         "/setup" => ("新手引导与凭据配置", vec!["向导", "初始化", "setup"]),
         "/login" => ("登录与保存 API Key", vec!["登录", "密钥", "login"]),
         "/logout" => ("注销并移除凭据", vec!["注销", "退出登录", "logout"]),

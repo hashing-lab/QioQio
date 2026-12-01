@@ -18,6 +18,7 @@ pub enum InteractionMode {
     #[default]
     Normal,
     PlanMode,
+    Auto,
     Scenario(String),
 }
 
@@ -25,7 +26,8 @@ impl InteractionMode {
     pub fn cycle_next(&self) -> Self {
         match self {
             Self::Normal => Self::PlanMode,
-            Self::PlanMode => Self::Scenario("software-dev".to_owned()),
+            Self::PlanMode => Self::Auto,
+            Self::Auto => Self::Normal,
             Self::Scenario(id) if id == "software-dev" => Self::Scenario("code-audit".to_owned()),
             Self::Scenario(id) if id == "code-audit" => Self::Scenario("pentest-ctf".to_owned()),
             Self::Scenario(id) if id == "pentest-ctf" => {
@@ -39,15 +41,25 @@ impl InteractionMode {
         match self {
             Self::Normal => "normal".to_owned(),
             Self::PlanMode => "plan".to_owned(),
+            Self::Auto => "auto".to_owned(),
             Self::Scenario(id) => id.clone(),
+        }
+    }
+
+    pub fn to_work_mode(&self) -> crate::ui_core::WorkMode {
+        match self {
+            Self::PlanMode => crate::ui_core::WorkMode::Plan,
+            Self::Auto => crate::ui_core::WorkMode::Auto,
+            Self::Normal | Self::Scenario(_) => crate::ui_core::WorkMode::Act,
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
         let lower = raw.trim().to_ascii_lowercase();
         match lower.as_str() {
-            "normal" | "default" => Some(Self::Normal),
+            "act" | "normal" | "default" => Some(Self::Normal),
             "plan" | "plan-mode" | "plan_mode" => Some(Self::PlanMode),
+            "auto" => Some(Self::Auto),
             s if CANONICAL_SCENARIOS.contains(&s) => Some(Self::Scenario(s.to_owned())),
             _ => None,
         }
@@ -55,7 +67,7 @@ impl InteractionMode {
 
     pub fn from_scenario_id(id: &str) -> Self {
         let trimmed = id.trim();
-        if trimmed == "software-dev" || !CANONICAL_SCENARIOS.contains(&trimmed) {
+        if trimmed == "minimal" || trimmed == "software-dev" || !CANONICAL_SCENARIOS.contains(&trimmed) {
             Self::Normal
         } else {
             Self::Scenario(trimmed.to_owned())
@@ -64,7 +76,7 @@ impl InteractionMode {
 
     pub fn scenario_id(&self) -> Option<&str> {
         match self {
-            Self::Normal => Some("software-dev"),
+            Self::Normal | Self::Auto => None,
             Self::PlanMode => None,
             Self::Scenario(id) => Some(id.as_str()),
         }
@@ -74,6 +86,7 @@ impl InteractionMode {
         match self {
             Self::Normal => tr(locale, TextKey::ModeCapsuleNormal).to_owned(),
             Self::PlanMode => tr(locale, TextKey::ModeCapsulePlan).to_owned(),
+            Self::Auto => "Auto".to_owned(),
             Self::Scenario(id) => id.clone(),
         }
     }
@@ -204,6 +217,32 @@ fn builtin_scenario_preset(scenario_id: &str) -> ProfileConfig {
     };
     p.scenario.id = scenario_id.to_owned();
     match scenario_id {
+        "minimal" => {
+            p.scenario.topology = TopologyKind::Single;
+            p.scenario.default_role = "worker".to_owned();
+            p.scenario.verification_required = false;
+            p.sandbox.kind = SandboxKind::Local;
+            p.sandbox.read_only_rootfs = false;
+            p.sandbox.writable_paths = vec![".".to_owned()];
+            p.plugins.enabled = vec![
+                "m02_progressive_skills".to_owned(),
+                "m05_context_hygiene".to_owned(),
+                "m06_sandbox_isolation".to_owned(),
+                "m10_safety_guard".to_owned(),
+                "m13_output_compressor".to_owned(),
+            ];
+            let entry = p.roles.entry("worker".to_owned()).or_default();
+            entry.visible_tools = Some(vec![
+                "read".to_owned(),
+                "write".to_owned(),
+                "hashline_edit".to_owned(),
+                "apply_patch".to_owned(),
+                "bash_pty".to_owned(),
+                "audited_rg".to_owned(),
+                "harness_status".to_owned(),
+                "switch_scenario".to_owned(),
+            ]);
+        }
         "code-audit" => {
             p.scenario.topology = TopologyKind::BlackboardSwarm;
             p.scenario.default_role = "reviewer".to_owned();
@@ -268,25 +307,33 @@ pub fn load_scenario_preset_profile(scenario_id: &str) -> ProfileConfig {
 }
 
 /// Applies scenario behavioral policy onto `target` WITHOUT altering `target.model`
-/// (`static_system_prefix`, model, etc.) or `target.plugins` (`ToolRegistry` tool list),
-/// guaranteeing zero `PrefixStabilityGuard` mutations.
+/// (`static_system_prefix`, model, etc.), guaranteeing zero `PrefixStabilityGuard` mutations.
+/// Updates scenario metadata, active module list (`plugins.enabled` + config),
+/// role `visible_tools` masks (clearing stale minimal masks when upgrading), and
+/// sandbox/safety policies.
 pub fn apply_scenario_overlay_preserving_prefix(target: &mut ProfileConfig, scenario_id: &str) {
     let preset = load_scenario_preset_profile(scenario_id);
     target.profile_name = preset.profile_name;
     target.description = preset.description;
     target.scenario = preset.scenario;
-    if !preset.roles.is_empty() {
-        for (role_name, binding) in preset.roles {
-            let entry = target.roles.entry(role_name).or_default();
-            if binding.role_prompt.is_some() {
-                entry.role_prompt = binding.role_prompt;
-            }
-            if binding.visible_tools.is_some() {
-                entry.visible_tools = binding.visible_tools;
-            }
-            if binding.reasoning_effort.is_some() {
-                entry.reasoning_effort = binding.reasoning_effort;
-            }
+    // Sync active module list & scenario-specific plugin configs (e.g. M04/M07/M11).
+    if !preset.plugins.enabled.is_empty() {
+        target.plugins.enabled = preset.plugins.enabled;
+    }
+    target.plugins.config = preset.plugins.config;
+    // Replace role `visible_tools` masks cleanly so upgrading out of `minimal`
+    // immediately unlocks specialized tools (and returning to `minimal` re-masks them).
+    for binding in target.roles.values_mut() {
+        binding.visible_tools = None;
+    }
+    for (role_name, binding) in preset.roles {
+        let entry = target.roles.entry(role_name).or_default();
+        if binding.role_prompt.is_some() {
+            entry.role_prompt = binding.role_prompt;
+        }
+        entry.visible_tools = binding.visible_tools;
+        if binding.reasoning_effort.is_some() {
+            entry.reasoning_effort = binding.reasoning_effort;
         }
     }
     target.sandbox.read_only_rootfs = preset.sandbox.read_only_rootfs;

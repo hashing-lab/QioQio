@@ -1,0 +1,449 @@
+//! Dynamic LLM-driven scenario hot-switching (`switch_scenario` tool) with
+//! zero KV-cache prefix breakage, user-lock protection, and sandbox-downgrade guard.
+//!
+//! Never mutates `static_system_prefix` or `ToolRegistry` membership/order:
+//! - Updates `RuntimePolicyPlugin` live `ProfileConfig` (`visible_tool_mask`,
+//!   sandbox write/network policies, safety rules) so the very next model/tool
+//!   step sees the newly unlocked tools and constraints;
+//! - Updates `HarnessTelemetryCollector` so `<harness_hud .../>` and `/context`
+//!   immediately reflect the new scenario, active modules, and tool count;
+//! - Optionally activates `PlanModePlugin` when entering `general-collab-proposal`;
+//! - Injects scenario-specific behavioral guidelines strictly via the
+//!   `switch_scenario` tool output (dynamic message layer) so `PrefixStabilityGuard`
+//!   remains at epoch 0 with zero prefix drift.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use qioqio_core::{CoreResult, Tool, ToolContext, ToolOutput, ToolSpec};
+use qioqio_plugins::m10_safety_guard::{ApprovalRequest, HitlApprover};
+use qioqio_profiles::{CANONICAL_SCENARIOS, ProfileConfig};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::interactive::mode_switch::apply_scenario_overlay_preserving_prefix;
+use crate::interactive::plan_lease::PlanModePlugin;
+
+use super::runtime_policy::RuntimePolicyPlugin;
+use super::telemetry::{HarnessTelemetryCollector, short_module_id};
+
+/// Emitted whenever a scenario hot-switch completes (by LLM tool call or `/scenario`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScenarioSwitchEvent {
+    pub from: String,
+    pub to: String,
+    pub reason: String,
+    pub by_user: bool,
+    pub plan_mode_active: bool,
+}
+
+/// Summary returned after applying a live scenario hot-switch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScenarioSwitchOutcome {
+    pub switched: bool,
+    pub from: String,
+    pub to: String,
+    pub reason: String,
+    pub active_modules: Vec<String>,
+    pub visible_tools: Option<Vec<String>>,
+    pub work_mode: String,
+    pub sandbox_mode: String,
+    pub guidelines: &'static str,
+}
+
+/// Restriction rank used to detect sandbox/isolation downgrades (e.g. `pentest-ctf` -> `minimal`).
+pub fn scenario_restriction_rank(scenario: &str) -> u8 {
+    match scenario.trim() {
+        "minimal" => 0,
+        "software-dev" | "general-collab-proposal" => 1,
+        "code-audit" => 2,
+        "pentest-ctf" => 3,
+        _ => 1,
+    }
+}
+
+/// Compact HUD short tag displayed next to the work mode badge for non-minimal scenarios.
+pub fn scenario_short_badge(scenario: &str) -> Option<&'static str> {
+    match scenario.trim() {
+        "minimal" => None,
+        "software-dev" => Some("[dev]"),
+        "code-audit" => Some("[audit]"),
+        "pentest-ctf" => Some("[ctf]"),
+        "general-collab-proposal" => Some("[collab]"),
+        _ => None,
+    }
+}
+
+/// Scenario-specific behavioral guidelines injected via the dynamic `switch_scenario`
+/// tool output (never written to `static_system_prefix`).
+pub fn scenario_guidelines(scenario: &str) -> &'static str {
+    match scenario.trim() {
+        "minimal" => {
+            "Minimal triage mode active: answer everyday Q&A concisely using core read/search tools. Call switch_scenario if the user enters coding, security auditing, pentesting, or multi-party design."
+        }
+        "software-dev" => {
+            "Software development mode active (M01/M04/M07/M11 enabled, full dev tools unlocked): inspect before editing, make minimal verified diffs, and run deterministic build/test verification before completing."
+        }
+        "code-audit" => {
+            "Read-only code & security audit mode active (file writes/mutating commands blocked, M04 blackboard findings enabled): cite exact file:line evidence, trace concrete exploit paths, and avoid unverified speculation."
+        }
+        "pentest-ctf" => {
+            "Authorized pentest/CTF mode active (strict sandbox & scoped target network whitelist, M04 blackboard enabled): stay strictly within authorized target scope, record hypotheses/PoCs systematically, and never exfiltrate unrelated secrets."
+        }
+        "general-collab-proposal" => {
+            "Collaborative proposal & architecture design mode active (Plan read-only mode linked, multi-round critique enabled): explore distinct alternatives, surface concrete trade-offs, preserve minority dissent, and synthesize an actionable proposal."
+        }
+        _ => "Scenario active.",
+    }
+}
+
+/// Shared live controller that executes zero-KV-cache-breakage scenario hot-switches
+/// and enforces user-lock & anti-downgrade HITL checks.
+pub struct ScenarioSwitchController {
+    runtime_policy: Arc<RuntimePolicyPlugin>,
+    telemetry: Arc<HarnessTelemetryCollector>,
+    hitl: Arc<dyn HitlApprover>,
+    plan_plugin: RwLock<Option<Arc<PlanModePlugin>>>,
+    user_locked: AtomicBool,
+    plan_auto_enabled_by_collab: AtomicBool,
+    event_tx: RwLock<Option<mpsc::UnboundedSender<ScenarioSwitchEvent>>>,
+}
+
+impl ScenarioSwitchController {
+    pub fn new(
+        runtime_policy: Arc<RuntimePolicyPlugin>,
+        telemetry: Arc<HarnessTelemetryCollector>,
+        hitl: Arc<dyn HitlApprover>,
+    ) -> Self {
+        Self {
+            runtime_policy,
+            telemetry,
+            hitl,
+            plan_plugin: RwLock::new(None),
+            user_locked: AtomicBool::new(false),
+            plan_auto_enabled_by_collab: AtomicBool::new(false),
+            event_tx: RwLock::new(None),
+        }
+    }
+
+    pub fn set_user_locked(&self, locked: bool) {
+        self.user_locked.store(locked, Ordering::Relaxed);
+    }
+
+    pub fn is_user_locked(&self) -> bool {
+        self.user_locked.load(Ordering::Relaxed)
+    }
+
+    pub fn bind_plan_plugin(&self, plan: Arc<PlanModePlugin>) {
+        if let Ok(mut g) = self.plan_plugin.write() {
+            *g = Some(plan);
+        }
+    }
+
+    pub fn bind_event_sender(&self, tx: mpsc::UnboundedSender<ScenarioSwitchEvent>) {
+        if let Ok(mut g) = self.event_tx.write() {
+            *g = Some(tx);
+        }
+    }
+
+    pub fn current_scenario(&self) -> String {
+        self.runtime_policy.profile_snapshot().scenario.id
+    }
+
+    pub fn current_profile(&self) -> ProfileConfig {
+        self.runtime_policy.profile_snapshot()
+    }
+
+    /// Hot-switches the active scenario in-place without mutating `static_system_prefix`
+    /// or `ToolRegistry` membership/order.
+    pub fn apply_hot_switch(
+        &self,
+        target: &str,
+        reason: &str,
+        by_user: bool,
+    ) -> Result<ScenarioSwitchOutcome, String> {
+        let target = target.trim();
+        if !CANONICAL_SCENARIOS.contains(&target) {
+            return Err(format!(
+                "unknown scenario '{target}'; expected one of: {}",
+                CANONICAL_SCENARIOS.join(", ")
+            ));
+        }
+
+        let mut profile = self.runtime_policy.profile_snapshot();
+        let from = profile.scenario.id.clone();
+        if by_user {
+            self.set_user_locked(true);
+        }
+
+        if from == target {
+            let active_modules = profile
+                .plugins
+                .effective_enabled()
+                .iter()
+                .map(|id| short_module_id(id))
+                .collect();
+            let visible_tools = profile
+                .roles
+                .get(&profile.scenario.default_role)
+                .and_then(|r| r.visible_tools.clone());
+            let plan_active = self
+                .plan_plugin
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|p| p.is_active()))
+                .unwrap_or(false);
+            return Ok(ScenarioSwitchOutcome {
+                switched: false,
+                from: from.clone(),
+                to: target.to_owned(),
+                reason: reason.to_owned(),
+                active_modules,
+                visible_tools,
+                work_mode: if plan_active { "plan" } else { "act" }.to_owned(),
+                sandbox_mode: if profile.sandbox.read_only_rootfs {
+                    "strict"
+                } else {
+                    "guard"
+                }
+                .to_owned(),
+                guidelines: scenario_guidelines(target),
+            });
+        }
+
+        apply_scenario_overlay_preserving_prefix(&mut profile, target);
+
+        // Link `general-collab-proposal` with `plan` work mode; restore `act` when
+        // leaving collab if plan mode was auto-enabled by the collab scenario.
+        let mut plan_active = self
+            .plan_plugin
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| p.is_active()))
+            .unwrap_or(false);
+        if target == "general-collab-proposal" {
+            if let Ok(g) = self.plan_plugin.read()
+                && let Some(plan) = g.as_ref()
+                && !plan.is_active()
+            {
+                plan.set_active(true);
+                self.plan_auto_enabled_by_collab.store(true, Ordering::Relaxed);
+            }
+            self.telemetry.set_plan_mode(true);
+            plan_active = true;
+        } else if self
+            .plan_auto_enabled_by_collab
+            .swap(false, Ordering::Relaxed)
+        {
+            if let Ok(g) = self.plan_plugin.read()
+                && let Some(plan) = g.as_ref()
+            {
+                plan.set_active(false);
+            }
+            self.telemetry.set_plan_mode(false);
+            plan_active = false;
+        }
+
+        let sandbox_mode = if profile.sandbox.read_only_rootfs || target == "pentest-ctf" {
+            "strict"
+        } else {
+            "guard"
+        };
+        let active_modules: Vec<String> = profile
+            .plugins
+            .effective_enabled()
+            .iter()
+            .map(|id| short_module_id(id))
+            .collect();
+        let visible_tools = profile
+            .roles
+            .get(&profile.scenario.default_role)
+            .and_then(|r| r.visible_tools.clone());
+
+        // Update live policy & telemetry without touching static_system_prefix or ToolRegistry.
+        self.runtime_policy.sync_profile(profile.clone());
+        // Refresh cached active_masks immediately so `harness_status` / `/context`
+        // called right after `switch_scenario` see the updated tool mask immediately.
+        let new_mask_opt: Option<BTreeSet<String>> = visible_tools
+            .as_ref()
+            .map(|list| list.iter().cloned().collect());
+        if let Ok(mut masks) = self.runtime_policy.active_masks().write() {
+            for slot in masks.values_mut() {
+                *slot = new_mask_opt.clone();
+            }
+        }
+        self.telemetry.sync_profile(profile.clone());
+        self.telemetry.set_sandbox_mode(sandbox_mode);
+        self.telemetry.set_active_role(profile.scenario.default_role);
+
+        if let Ok(g) = self.event_tx.read()
+            && let Some(tx) = g.as_ref()
+        {
+            let _ = tx.send(ScenarioSwitchEvent {
+                from: from.clone(),
+                to: target.to_owned(),
+                reason: reason.to_owned(),
+                by_user,
+                plan_mode_active: plan_active,
+            });
+        }
+
+        Ok(ScenarioSwitchOutcome {
+            switched: true,
+            from,
+            to: target.to_owned(),
+            reason: reason.to_owned(),
+            active_modules,
+            visible_tools,
+            work_mode: if plan_active { "plan" } else { "act" }.to_owned(),
+            sandbox_mode: sandbox_mode.to_owned(),
+            guidelines: scenario_guidelines(target),
+        })
+    }
+}
+
+/// Built-in tool enabling the LLM to dynamically transition from `minimal` into a
+/// specialized scenario (or switch between scenarios with lock/downgrade safety).
+pub struct SwitchScenarioTool {
+    controller: Arc<ScenarioSwitchController>,
+}
+
+impl SwitchScenarioTool {
+    pub fn new(controller: Arc<ScenarioSwitchController>) -> Self {
+        Self { controller }
+    }
+}
+
+#[async_trait]
+impl Tool for SwitchScenarioTool {
+    fn spec(&self) -> ToolSpec {
+        let mut schema = BTreeMap::new();
+        schema.insert("type".to_owned(), json!("object"));
+        schema.insert(
+            "properties".to_owned(),
+            json!({
+                "scenario": {
+                    "type": "string",
+                    "enum": CANONICAL_SCENARIOS,
+                    "description": "Target scenario profile to activate."
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Concise explanation of why the user's request matches this scenario."
+                }
+            }),
+        );
+        schema.insert("required".to_owned(), json!(["scenario", "reason"]));
+        schema.insert("additionalProperties".to_owned(), json!(false));
+
+        ToolSpec::new(
+            "switch_scenario",
+            "Hot-switches the active harness scenario (modules, visible tool mask, sandbox/safety policy) without breaking KV-cache prefix stability. Use from 'minimal' when the user starts software development, code/security auditing, pentest/CTF, or collaborative proposal design.",
+            schema,
+        )
+        .with_read_only(true)
+        .with_tags(vec!["scenario".to_owned(), "harness".to_owned()])
+    }
+
+    fn is_concurrency_safe(&self) -> bool {
+        false
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
+        let target = args
+            .get("scenario")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("intent triage");
+
+        if !CANONICAL_SCENARIOS.contains(&target) {
+            return Ok(ToolOutput::err(format!(
+                "invalid scenario '{target}': expected one of {}",
+                CANONICAL_SCENARIOS.join(", ")
+            )));
+        }
+
+        let current = self.controller.current_scenario();
+        if current == target {
+            let outcome = self
+                .controller
+                .apply_hot_switch(target, reason, false)
+                .map_err(qioqio_core::CoreError::InvalidState)?;
+            return Ok(ToolOutput::ok(serde_json::to_string_pretty(&json!({
+                "switched": false,
+                "scenario": outcome.to,
+                "note": "Already in requested scenario.",
+                "active_modules": outcome.active_modules,
+                "work_mode": outcome.work_mode,
+                "sandbox_mode": outcome.sandbox_mode,
+            }))?));
+        }
+
+        let user_locked = self.controller.is_user_locked();
+        let is_downgrade =
+            scenario_restriction_rank(target) < scenario_restriction_rank(&current);
+        if user_locked || is_downgrade {
+            let guard_reason = if user_locked && is_downgrade {
+                format!(
+                    "Scenario '{current}' is locked by user AND switching to '{target}' lowers sandbox restrictions (reason: {reason}). Allow switch?"
+                )
+            } else if user_locked {
+                format!(
+                    "Scenario '{current}' was explicitly selected by the user. Allow LLM to switch to '{target}' (reason: {reason})?"
+                )
+            } else {
+                format!(
+                    "Switching from '{current}' to lower-restriction scenario '{target}' relaxes sandbox/safety controls (reason: {reason}). Allow switch?"
+                )
+            };
+            let req = ApprovalRequest {
+                session_id: ctx.session_id.clone(),
+                agent_id: ctx.agent_id.clone(),
+                tool_name: "switch_scenario".to_owned(),
+                arguments: json!({
+                    "from": current,
+                    "scenario": target,
+                    "reason": reason,
+                    "user_locked": user_locked,
+                    "downgrade": is_downgrade,
+                }),
+                reason: guard_reason,
+            };
+            let resp = self.controller.hitl.request_approval(req).await?;
+            if !resp.approved {
+                let note = resp
+                    .note
+                    .unwrap_or_else(|| "operator denied scenario switch".to_owned());
+                return Ok(ToolOutput::err(format!(
+                    "Scenario switch '{current}' -> '{target}' denied: {note}"
+                )));
+            }
+        }
+
+        let outcome = match self.controller.apply_hot_switch(target, reason, false) {
+            Ok(o) => o,
+            Err(err) => return Ok(ToolOutput::err(err)),
+        };
+
+        let payload = json!({
+            "switched": outcome.switched,
+            "from": outcome.from,
+            "to": outcome.to,
+            "reason": outcome.reason,
+            "active_modules": outcome.active_modules,
+            "visible_tools": outcome.visible_tools,
+            "work_mode": outcome.work_mode,
+            "sandbox_mode": outcome.sandbox_mode,
+            "scenario_guidelines": outcome.guidelines,
+        });
+        Ok(ToolOutput::ok(serde_json::to_string_pretty(&payload)?))
+    }
+}

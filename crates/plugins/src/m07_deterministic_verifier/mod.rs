@@ -14,10 +14,16 @@ use qioqio_core::{
 };
 use serde_json::{Value, json};
 
+use crate::m10_safety_guard::HitlApprover;
+
 pub use anti_hallucination::{
     VerificationEvidence, audit_stop_lineage, claims_verification_pass, is_verification_command,
 };
-pub use runner::{run_commands_report, run_verifier_command};
+pub use runner::{
+    first_permission_denial_line, is_sandbox_permission_denial, run_commands_report,
+    run_commands_report_with_hitl, run_verifier_command, run_verifier_command_unsandboxed,
+    run_verifier_command_with_hitl,
+};
 pub use types::{
     CommandCheckOutcome, DeterministicVerifierConfig, DeterministicVerifierOptions,
     LightCheckRule, PLUGIN_ID, VerificationReport, VerifierCommand,
@@ -27,6 +33,7 @@ pub struct DeterministicVerifierPlugin {
     meta: PluginMetadata,
     config: DeterministicVerifierConfig,
     options: DeterministicVerifierOptions,
+    hitl: Option<Arc<dyn HitlApprover>>,
     writes_observed: Mutex<HashSet<(SessionId, AgentId)>>,
 }
 
@@ -42,8 +49,14 @@ impl DeterministicVerifierPlugin {
             },
             config,
             options: DeterministicVerifierOptions::default(),
+            hitl: None,
             writes_observed: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn with_hitl(mut self, hitl: Arc<dyn HitlApprover>) -> Self {
+        self.hitl = Some(hitl);
+        self
     }
 
     pub fn with_options(mut self, options: DeterministicVerifierOptions) -> Self {
@@ -151,11 +164,14 @@ impl HarnessPlugin for DeterministicVerifierPlugin {
                                 *arg = arg.replace("{path}", &path_str);
                             }
                         }
-                        let outcome = run_verifier_command(
+                        let outcome = run_verifier_command_with_hitl(
                             &expanded,
                             &tool_ctx.work_dir,
                             tool_ctx.sandbox.as_ref(),
                             tool_ctx.sandbox_handle.as_ref(),
+                            self.hitl.as_ref(),
+                            &ctx.session_id,
+                            &ctx.agent_id,
                         )
                         .await;
                         if !outcome.passed {
@@ -168,11 +184,14 @@ impl HarnessPlugin for DeterministicVerifierPlugin {
         }
 
         for cmd in &self.config.post_tool_commands {
-            let outcome = run_verifier_command(
+            let outcome = run_verifier_command_with_hitl(
                 cmd,
                 &tool_ctx.work_dir,
                 tool_ctx.sandbox.as_ref(),
                 tool_ctx.sandbox_handle.as_ref(),
+                self.hitl.as_ref(),
+                &ctx.session_id,
+                &ctx.agent_id,
             )
             .await;
             if !outcome.passed {
@@ -234,12 +253,17 @@ impl HarnessPlugin for DeterministicVerifierPlugin {
         };
 
         if checklist_should_run {
-            let report = run_commands_report(
+            let hitl_ctx = self
+                .hitl
+                .as_ref()
+                .map(|h| (h, &ctx.session_id, &ctx.agent_id));
+            let report = run_commands_report_with_hitl(
                 &self.config.stop_checklist,
                 self.config.require_all_stop_checks_pass,
                 &stop_ctx.work_dir,
                 ctx.sandbox.as_ref(),
                 ctx.sandbox_handle.as_ref(),
+                hitl_ctx,
             )
             .await;
 

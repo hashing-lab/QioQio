@@ -54,6 +54,11 @@ impl ActorState {
                     self.emit(ControllerEvent::SystemNotice(text));
                     false
                 }
+                Ok(SlashOutcome::ContextInspector(data)) => {
+                    self.drain_observed(obs_rx);
+                    self.emit(ControllerEvent::ContextInspectorReady(data));
+                    false
+                }
                 Ok(SlashOutcome::Osc52Copy { seq, notice }) => {
                     self.emit(ControllerEvent::Osc52Sequence(seq));
                     self.emit(ControllerEvent::SystemNotice(notice));
@@ -137,7 +142,18 @@ impl ActorState {
                         ));
                     }
                     self.prepare_turn05_before_spawn(&raw).await;
-                    let with_files = expand_at_file_references(&self.workdir, &raw);
+                    let at_exp = extract_and_expand_at_references(&self.workdir, &raw);
+                    if !at_exp.references.is_empty() {
+                        let grants = at_exp
+                            .references
+                            .iter()
+                            .flat_map(|r| [r.canonical_path.clone(), r.resolved_path.clone()]);
+                        qioqio_tools::explicit_read_grants::grant_session_read_paths(
+                            &self.session_id,
+                            grants,
+                        );
+                    }
+                    let with_files = at_exp.expanded_prompt;
                     let effective_prompt = if self.pending_bang_outputs.is_empty() {
                         with_files
                     } else {

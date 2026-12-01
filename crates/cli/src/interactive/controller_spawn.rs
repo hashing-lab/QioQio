@@ -88,9 +88,9 @@ pub(super) async fn spawn_controller_with_options(
 
     let mut profile = config.profile;
     if !options.explicit_profile
-        && profile.scenario.id == "software-dev"
+        && (profile.scenario.id == "minimal" || profile.scenario.id == "software-dev")
         && let Some(saved_scenario) = read_project_default_scenario(&workspace_root)
-        && saved_scenario != "software-dev"
+        && saved_scenario != profile.scenario.id
     {
         apply_scenario_overlay_preserving_prefix(&mut profile, &saved_scenario);
     }
@@ -258,7 +258,19 @@ pub(super) async fn spawn_controller_with_options(
     let orchestrator = assembled.orchestrator;
     let output_compressor = assembled.output_compressor;
     let blackboard_plugin = assembled.blackboard_plugin;
+    let telemetry = assembled.telemetry;
+    let scenario_switch = assembled.scenario_switch;
+    telemetry.set_sandbox_mode(match persistent_sandbox.sandbox_status().mode {
+        qioqio_sandbox::SandboxMode::Guard => "guard",
+        qioqio_sandbox::SandboxMode::StrictUntrusted => "strict",
+        qioqio_sandbox::SandboxMode::Off => "off",
+    });
+    let shared_telemetry = Arc::new(StdRwLock::new(Arc::clone(&telemetry)));
     let plan_plugin = Arc::new(PlanModePlugin::new());
+    let (scenario_tx, scenario_rx) = mpsc::unbounded_channel();
+    scenario_switch.bind_plan_plugin(Arc::clone(&plan_plugin));
+    scenario_switch.bind_event_sender(scenario_tx.clone());
+    scenario_switch.set_user_locked(options.explicit_profile);
     let lease_manager = Arc::new(TaskScopedLeaseManager::new());
     {
         let mut reg_guard = tool_registry
@@ -448,6 +460,10 @@ pub(super) async fn spawn_controller_with_options(
         progressive_skills,
         orchestrator,
         output_compressor,
+        telemetry,
+        shared_telemetry: Arc::clone(&shared_telemetry),
+        scenario_switch,
+        scenario_tx,
         proxy_source,
         proxy_reg_tx,
         active_proxy: None,
@@ -488,6 +504,9 @@ pub(super) async fn spawn_controller_with_options(
             detach_tx: None,
         });
     actor_state.sync_shared_guards();
+    actor_state
+        .telemetry
+        .set_shared_guards(Arc::clone(&actor_state.shared_guards));
     actor_state.refresh_hud_from_blackboard().await;
     actor_state.emit_hud_updated();
 
@@ -503,6 +522,7 @@ pub(super) async fn spawn_controller_with_options(
         obs_rx,
         hitl_state_rx,
         proxy_reg_rx,
+        scenario_rx,
     ));
 
     let handle = InteractiveSessionController {
@@ -523,6 +543,7 @@ pub(super) async fn spawn_controller_with_options(
         shared_locale,
         shared_mode,
         shared_guards,
+        shared_telemetry,
         backend_hook,
         shared_untrusted,
         shared_explicit_untrusted,

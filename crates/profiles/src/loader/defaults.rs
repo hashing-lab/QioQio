@@ -26,6 +26,7 @@ temperature = 0.2
 # max_tokens is intentionally unset: the transport's adaptive output-ceiling manager
 # decides per (endpoint, model) and learns the real limit at runtime.
 timeout_ms = 120000
+harness_hud_enabled = true
 cache_mode = "ephemeral"
 
 [model.reasoning_sandwich]

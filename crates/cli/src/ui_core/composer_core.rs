@@ -5,7 +5,7 @@
 //! A frontend owns a `ComposerCore`, feeds it key/paste events, and paints the
 //! returned plain data — no rendering logic lives here.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::i18n::{Locale, tr};
@@ -92,6 +92,11 @@ impl PopupMenuModel {
 /// composer kernel stays testable without touching a real filesystem.
 pub trait FileCompleter: Send + Sync {
     fn list_relative_files(&self) -> Vec<String>;
+
+    /// Optional workspace root enabling single-level `@./` and `@../` directory listing.
+    fn workspace_root(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// Walks the workspace honoring `.gitignore` (shared with the plain REPL).
@@ -108,6 +113,10 @@ impl WorkspaceFileCompleter {
 impl FileCompleter for WorkspaceFileCompleter {
     fn list_relative_files(&self) -> Vec<String> {
         list_workspace_files(&self.workdir, 2000)
+    }
+
+    fn workspace_root(&self) -> Option<&Path> {
+        Some(&self.workdir)
     }
 }
 
@@ -538,6 +547,27 @@ impl ComposerCore {
         let (token_start, token_end) = token_span_around(prefix_slice, self.cursor);
         let token = &prefix_slice[token_start..token_end];
         let needle = token.strip_prefix('@')?;
+
+        // Mode B: single-level live directory listing for `/`, `~/`, `../`, `./`.
+        if is_single_level_path_needle(needle) {
+            let ws_root = self
+                .file_completer
+                .as_deref()
+                .and_then(FileCompleter::workspace_root)
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok());
+            let home_dir = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from);
+            let items = list_single_level_fs_entries(
+                needle,
+                ws_root.as_deref(),
+                home_dir.as_deref(),
+            );
+            return (!items.is_empty()).then_some(PopupMenuModel::new(PopupKind::File, items));
+        }
+
+        // Mode A: workspace fuzzy matching.
         let completer = self.file_completer.as_ref()?;
         let needle_lower = needle.to_ascii_lowercase();
         let items: Vec<PopupItem> = completer
@@ -590,13 +620,21 @@ impl ComposerCore {
                 (token_start, token_end)
             }
         };
-        let replacement = match popup.kind {
+        let kind = popup.kind;
+        let is_dir_entry = kind == PopupKind::File && item.title.ends_with('/');
+        let replacement = match kind {
             PopupKind::Slash => format!("{} ", item.title),
             PopupKind::File => format!("@{}", item.title),
         };
         self.buffer.replace_range(span.0..span.1, &replacement);
         self.cursor = span.0 + replacement.len();
-        self.refresh_completions();
+        if kind == PopupKind::File && !is_dir_entry {
+            // Committing a concrete file finishes completion and closes the drawer.
+            self.popup = None;
+        } else {
+            // Committing a directory (`.../`) immediately refreshes its child entries.
+            self.refresh_completions();
+        }
         true
     }
 
@@ -652,6 +690,95 @@ impl ComposerCore {
         self.history.push(text.clone());
         Ok(text)
     }
+}
+
+fn is_single_level_path_needle(needle: &str) -> bool {
+    needle.starts_with('/')
+        || needle.starts_with("~/")
+        || needle == "~"
+        || needle.starts_with("../")
+        || needle == ".."
+        || needle.starts_with("./")
+}
+
+/// Lists immediate single-level children of the directory referenced by `needle`
+/// (`/`, `~/`, `../`, `./`) via a single non-recursive `std::fs::read_dir`.
+pub fn list_single_level_fs_entries(
+    needle: &str,
+    workspace_root: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Vec<PopupItem> {
+    if needle == "~" {
+        return vec![PopupItem {
+            title: "~/".to_owned(),
+            description: "dir".to_owned(),
+            detail: None,
+        }];
+    }
+    if needle == ".." {
+        return vec![PopupItem {
+            title: "../".to_owned(),
+            description: "dir".to_owned(),
+            detail: None,
+        }];
+    }
+    let Some(slash_idx) = needle.rfind('/') else {
+        return Vec::new();
+    };
+    let dir_prefix = &needle[..=slash_idx];
+    let name_prefix = &needle[slash_idx + 1..];
+    let name_prefix_lower = name_prefix.to_ascii_lowercase();
+
+    let fs_dir: PathBuf = if dir_prefix.starts_with('/') {
+        PathBuf::from(dir_prefix)
+    } else if let Some(rest) = dir_prefix.strip_prefix("~/") {
+        let Some(home) = home_dir else {
+            return Vec::new();
+        };
+        if rest.is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(rest)
+        }
+    } else {
+        let Some(ws) = workspace_root else {
+            return Vec::new();
+        };
+        ws.join(dir_prefix)
+    };
+
+    let Ok(read_dir) = std::fs::read_dir(&fs_dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(bool, String, String)> = Vec::new();
+    for dent in read_dir.flatten() {
+        let name = dent.file_name().to_string_lossy().into_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let name_lower = name.to_ascii_lowercase();
+        if !name_prefix_lower.is_empty() && !name_lower.starts_with(&name_prefix_lower) {
+            continue;
+        }
+        let is_dir = dent.path().is_dir();
+        let title = if is_dir {
+            format!("{dir_prefix}{name}/")
+        } else {
+            format!("{dir_prefix}{name}")
+        };
+        entries.push((is_dir, name_lower, title));
+    }
+    // Directories first, then files; alphabetical within each group.
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    entries
+        .into_iter()
+        .take(MAX_FILE_CANDIDATES)
+        .map(|(is_dir, _, title)| PopupItem {
+            title,
+            description: if is_dir { "dir".to_owned() } else { String::new() },
+            detail: None,
+        })
+        .collect()
 }
 
 fn is_word_char(ch: char) -> bool {

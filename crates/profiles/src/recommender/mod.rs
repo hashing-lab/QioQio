@@ -18,6 +18,7 @@ use llm::parse_and_validate_llm_output;
 pub const DEFAULT_LLM_CLASSIFIER_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub const CANONICAL_SCENARIOS: &[&str] = &[
+    "minimal",
     "software-dev",
     "code-audit",
     "pentest-ctf",

@@ -1,0 +1,66 @@
+schema_version = 1
+profile_name = "minimal"
+description = "Lightweight default entry scenario for everyday Q&A and fast triage; dynamically upgrades via switch_scenario when entering coding, audit, pentest, or collaborative design tasks"
+
+[scenario]
+id = "minimal"
+topology = "single"
+default_role = "worker"
+verification_required = false
+
+[sandbox]
+kind = "local"
+network_allowed = false
+forbid_docker_sock = true
+read_only_rootfs = false
+worktree_auto_merge = false
+writable_paths = ["."]
+denied_paths = [".env", ".env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "/var/run/docker.sock"]
+
+[safety]
+fail_closed = true
+network_mode = "offline"
+allowed_paths = ["."]
+denied_paths = [".env", ".env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "~/.ssh/**", "/var/run/docker.sock"]
+hitl_required_actions = ["destructive_write"]
+pinned_constraints = [
+  "NEVER read .env or private key files.",
+]
+
+[safety.budget]
+max_steps = 48
+max_tokens = 300000
+max_wall_secs = 600
+
+[plugins]
+max_stop_retries = 1
+enabled = [
+  "m02_progressive_skills",
+  "m05_context_hygiene",
+  "m06_sandbox_isolation",
+  "m10_safety_guard",
+  "m13_output_compressor",
+]
+
+[plugins.config.m06_sandbox_isolation]
+auto_provision = true
+serial_merge_queue = false
+detect_write_conflicts = false
+
+[plugins.config.m10_safety_guard]
+fail_closed = true
+require_hitl_for_high_risk = true
+enable_ask_user = true
+redact_secrets_in_output = true
+
+[roles.worker]
+visible_tools = [
+  "read",
+  "write",
+  "hashline_edit",
+  "apply_patch",
+  "bash_pty",
+  "audited_rg",
+  "harness_status",
+  "switch_scenario",
+]

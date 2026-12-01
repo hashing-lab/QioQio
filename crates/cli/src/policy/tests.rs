@@ -379,3 +379,39 @@ async fn event_enriching_session_observer_receives_redacted_persisted_envelope_a
     let persisted3 = log.get(&id3).await.expect("get event 3").expect("exists");
     assert_eq!(persisted3.parent_id, Some(id2));
 }
+
+#[tokio::test]
+async fn event_enriching_session_turn_clock_overrides_and_resets_elapsed_secs() {
+    use std::time::{Duration, Instant};
+    use qioqio_core::{DefaultSessionState, InMemoryEventLog};
+
+    let profile = ProfileConfig::default();
+    let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+    let inner: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        SessionId::from_string("sess-clock"),
+        log,
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let session = EventEnrichingSession::new(inner, &profile, "worker", Vec::new());
+
+    // Simulate a turn clock anchored in the past (> 600s).
+    if let Some(past) = Instant::now().checked_sub(Duration::from_secs(650)) {
+        session.set_turn_clock(Some(past));
+        let usage = session.budget_usage().await;
+        assert!(
+            usage.elapsed_secs >= 650,
+            "expected elapsed_secs >= 650, got {}",
+            usage.elapsed_secs
+        );
+    }
+
+    // Resetting the turn clock at the start of a new turn clears elapsed_secs back to ~0.
+    session.set_turn_clock(Some(Instant::now()));
+    let usage_after_reset = session.budget_usage().await;
+    assert!(
+        usage_after_reset.elapsed_secs < 5,
+        "expected reset elapsed_secs < 5, got {}",
+        usage_after_reset.elapsed_secs
+    );
+}

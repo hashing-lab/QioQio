@@ -40,8 +40,10 @@ use qioqio_tools::{
 use crate::mock_script::ScriptedMockLlm;
 use crate::policy::{
     ActivePluginContexts, AuditedRgBridgeTool, ConditionalCleanCriticPlugin, DeferredToolWrapper,
-    PolicyGuardedCodeModeTool, RuntimePolicyPlugin, ScriptAwareScaffoldsPlugin, SecretRedactor,
-    ToolSearchBridgeTool, collect_workspace_env_secrets,
+    HarnessIntrospectionPlugin, HarnessStatusTool, HarnessTelemetryCollector,
+    PolicyGuardedCodeModeTool, RuntimePolicyPlugin, ScenarioSwitchController,
+    ScriptAwareScaffoldsPlugin, SecretRedactor, SwitchScenarioTool, ToolSearchBridgeTool,
+    collect_workspace_env_secrets,
 };
 use super::DEFAULT_STATIC_PREFIX;
 use super::blackboard::parse_bb_layer;
@@ -76,6 +78,8 @@ pub(crate) struct AssembledPlugins {
     pub output_compressor: Option<Arc<OutputCompressorPlugin>>,
     pub orchestrator: Option<Arc<MultiAgentOrchestratorPlugin>>,
     pub blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
+    pub telemetry: Arc<HarnessTelemetryCollector>,
+    pub scenario_switch: Arc<ScenarioSwitchController>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -318,7 +322,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     run_stop_without_writes,
                     ..DeterministicVerifierConfig::default()
                 };
-                pm.mount(Arc::new(DeterministicVerifierPlugin::new(cfg)), &mut reg)?;
+                pm.mount(
+                    Arc::new(DeterministicVerifierPlugin::new(cfg).with_hitl(Arc::clone(&hitl))),
+                    &mut reg,
+                )?;
             }
             "m08_clean_critic" => {
                 let cfg = build_m08_config(profile);
@@ -581,13 +588,39 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         None => SecretRedactor::from_profile(profile, secret_literals),
     };
 
-    // Mount RuntimePolicyPlugin LAST so it runs after M03::before_model and enforces masks/params
+    // Mount RuntimePolicyPlugin so it runs after M03::before_model and enforces masks/params
     let runtime_policy = Arc::new(RuntimePolicyPlugin::with_shared_redactor(
         profile.clone(),
         active_contexts,
         runtime_redactor.clone(),
     ));
     pm.mount(Arc::clone(&runtime_policy) as Arc<dyn HarnessPlugin>, &mut reg)?;
+
+    // Build shared telemetry collector, register read-only built-in `harness_status` tool,
+    // and mount the passive zero-KV-cache-breakage `<harness_hud .../>` introspection plugin.
+    let telemetry = Arc::new(HarnessTelemetryCollector::new(
+        profile.clone(),
+        workspace_root.to_path_buf(),
+        session.session_id().clone(),
+        Arc::clone(&shared_reg),
+        Arc::clone(&blackboard),
+        session.event_log(),
+        progressive_skills_opt.clone(),
+        runtime_policy.active_masks(),
+    ));
+    let scenario_switch = Arc::new(ScenarioSwitchController::new(
+        Arc::clone(&runtime_policy),
+        Arc::clone(&telemetry),
+        Arc::clone(&hitl),
+    ));
+    reg.register_builtin(Arc::new(HarnessStatusTool::new(Arc::clone(&telemetry))))?;
+    reg.register_builtin(Arc::new(SwitchScenarioTool::new(Arc::clone(
+        &scenario_switch,
+    ))))?;
+    pm.mount(
+        Arc::new(HarnessIntrospectionPlugin::new(Arc::clone(&telemetry))) as Arc<dyn HarnessPlugin>,
+        &mut reg,
+    )?;
 
     // Synchronize shared_reg so ToolSearchTool & PolicyGuardedCodeModeTool see the exact final ToolRegistry
     {
@@ -618,5 +651,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         output_compressor: output_compressor_opt,
         orchestrator: orchestrator_opt,
         blackboard_plugin: blackboard_plugin_opt,
+        telemetry,
+        scenario_switch,
     })
 }

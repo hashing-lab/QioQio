@@ -380,6 +380,7 @@ async fn rebind_actor_session(
             .with_project_memory(state.workdir.clone(), Arc::clone(&state.shared_untrusted)),
     );
 
+    qioqio_tools::explicit_read_grants::clear_session_read_grants(&state.session_id);
     state.session_id = session_id.clone();
     state.session_dir = session_dir;
     state.bb_path = bb_path.clone();
