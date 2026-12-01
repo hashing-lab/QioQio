@@ -7,6 +7,7 @@ pub mod controller_runtime;
 pub mod controller_settings;
 mod controller_spawn;
 pub mod controller_ux;
+pub mod cost;
 pub mod curate;
 pub mod curate_ui;
 pub mod distill;

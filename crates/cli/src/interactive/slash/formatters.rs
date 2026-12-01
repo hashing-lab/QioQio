@@ -155,6 +155,11 @@ pub(crate) async fn execute_readonly_slash(
     match cmd {
         SlashCommand::Help => Some(Ok(SlashOutcome::Output(format_help_text_for(locale)))),
         SlashCommand::Stats => Some(format_stats_text(event_log).await.map(SlashOutcome::Output)),
+        SlashCommand::Cost => Some(
+            crate::interactive::cost::format_cost_text(event_log)
+                .await
+                .map(SlashOutcome::Output),
+        ),
         SlashCommand::Tree => Some(
             async {
                 let events = event_log.all_events().await?;

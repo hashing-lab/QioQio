@@ -435,6 +435,7 @@ pub enum TextKey {
     CmdPs,
     CmdMcp,
     CmdPermissions,
+    CmdCost,
     CurateUsage,
     CurateActiveTurnRejected,
     CuratePreviewTitle,

@@ -84,6 +84,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/ps", usage: "/ps", description: "List active background subagent lanes, turn status, and intent locks", desc_key: TextKey::CmdPs },
     SlashCommandSpec { name: "/mcp", usage: "/mcp", description: "Inspect configured MCP servers, connection status, tools, and token footprint", desc_key: TextKey::CmdMcp },
     SlashCommandSpec { name: "/permissions", usage: "/permissions [read-only|workspace-write|full-auto]", description: "Show or apply a unified permission preset (read-only | workspace-write | full-auto)", desc_key: TextKey::CmdPermissions },
+    SlashCommandSpec { name: "/cost", usage: "/cost", description: "Show session token usage, KV-cache savings, and estimated USD cost", desc_key: TextKey::CmdCost },
 ];
 
 /// Parsed interactive slash command.
@@ -178,6 +179,8 @@ pub enum SlashCommand {
     Mcp,
     /// `/permissions [read-only|workspace-write|full-auto]`: inspect or apply permission preset.
     Permissions(Option<String>),
+    /// `/cost`: show session token usage and estimated USD spend breakdown.
+    Cost,
     /// Apply a previously previewed `/distill` Patch.
     ConfirmSkillPatch(PendingSkillPatch),
 }
@@ -596,6 +599,12 @@ pub fn parse_slash_command_localized(
                 .map(|(_, rest)| rest.trim().to_owned())
                 .filter(|s| !s.is_empty());
             Ok(Some(SlashCommand::Permissions(tail)))
+        }
+        "/cost" => {
+            if parts.len() > 1 {
+                return Err("usage: /cost".to_owned());
+            }
+            Ok(Some(SlashCommand::Cost))
         }
         _ => Err(format!(
             "{} '{cmd}'; {}",

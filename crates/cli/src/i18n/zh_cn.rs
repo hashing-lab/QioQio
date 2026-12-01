@@ -320,6 +320,7 @@ impl MessageCatalog for ZhCnCatalog {
             TextKey::CmdPs => "查看当前活跃的子代理任务、后台通道与意图锁状态",
             TextKey::CmdMcp => "查看已配置的 MCP 服务、连接状态、工具列表与 token 占用",
             TextKey::CmdPermissions => "查看或一键切换统一权限预设（read-only | workspace-write | full-auto）",
+            TextKey::CmdCost => "查看当前会话 token 消耗、KV 缓存节省量及估算美元费用",
             TextKey::CurateUsage => "用法: /curate [--dry-run | --force]",
             TextKey::CurateActiveTurnRejected => "当前轮次正在运行，无法执行 /curate；请先取消当前轮次。",
             TextKey::CuratePreviewTitle => "馆长巡检计划 (/curate)",

@@ -320,6 +320,7 @@ impl MessageCatalog for EnUsCatalog {
             TextKey::CmdPs => "List active background subagent lanes, turn status, and intent locks",
             TextKey::CmdMcp => "Inspect configured MCP servers, connection status, tools, and token footprint",
             TextKey::CmdPermissions => "Show or apply a unified permission preset (read-only | workspace-write | full-auto)",
+            TextKey::CmdCost => "Show session token usage, KV-cache savings, and estimated USD cost",
             TextKey::CurateUsage => "usage: /curate [--dry-run | --force]",
             TextKey::CurateActiveTurnRejected => "Cannot run /curate while a turn is running; cancel the active turn first.",
             TextKey::CuratePreviewTitle => "Curator Plan (/curate)",
