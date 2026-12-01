@@ -36,6 +36,8 @@ pub enum ComposerKeyOutcome {
     CtrlCIdleEmpty,
     /// Exit the interactive session (`Ctrl+D` on empty buffer).
     Quit,
+    /// Open external `$VISUAL`/`$EDITOR` to compose a multi-line prompt (`Ctrl+G`).
+    OpenExternalEditor,
     /// Local warning hint (e.g. orphaned/ambiguous paste capsule label).
     LocalHint(String),
 }
@@ -111,6 +113,13 @@ fn handle_composer_key(
                 if key.kind == KeyEventKind::Press {
                     composer.start_or_next_reverse_search();
                     ComposerKeyOutcome::Handled
+                } else {
+                    ComposerKeyOutcome::None
+                }
+            }
+            KeyCode::Char('g') | KeyCode::Char('G') => {
+                if key.kind == KeyEventKind::Press {
+                    ComposerKeyOutcome::OpenExternalEditor
                 } else {
                     ComposerKeyOutcome::None
                 }

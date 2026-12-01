@@ -18,6 +18,7 @@ pub mod composer_view;
 pub mod context_view;
 pub mod diff;
 pub mod drawer_view;
+pub mod editor;
 pub mod hud;
 pub mod markdown;
 pub mod theme;
@@ -397,29 +398,6 @@ fn InlineChatApp(props: &InlineAppProps, mut hooks: Hooks) -> impl Into<AnyEleme
         if let TerminalEvent::FullscreenMouse(mouse) = event {
             let vh = transcript_rows_for_events.load(Ordering::Relaxed).max(1);
             let total_w = width_for_events.load(Ordering::Relaxed).max(24);
-            let is_wheel = matches!(
-                mouse.kind,
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-            );
-            let in_drawer =
-                is_wheel && ui_state.read().drawer.is_open() && usize::from(mouse.row) >= vh;
-            if in_drawer {
-                let hud_extra = hud_line_count(&ui_state.read().snapshot).saturating_sub(1);
-                let extra_rows =
-                    composer_extra_rows(&composer_state.read()).saturating_add(hud_extra);
-                let body_lines = drawer_max_body_lines_with_overhead(
-                    rows_for_events.load(Ordering::Relaxed),
-                    extra_rows,
-                );
-                let cw = drawer_content_width(total_w);
-                let mut st = ui_state.write();
-                if matches!(mouse.kind, MouseEventKind::ScrollUp) {
-                    st.drawer.scroll_up_wrapped(3, body_lines, cw);
-                } else {
-                    st.drawer.scroll_down_wrapped(3, body_lines, cw);
-                }
-                return;
-            }
             let outcome = {
                 let mut st = ui_state.write();
                 st.transcript
@@ -673,6 +651,16 @@ fn InlineChatApp(props: &InlineAppProps, mut hooks: Hooks) -> impl Into<AnyEleme
                     let _ = tx.send(UiAction::Quit);
                 }
                 ui_state.write().should_exit = true;
+            }
+            ComposerKeyOutcome::OpenExternalEditor => {
+                let draft = composer_state.read().text().to_owned();
+                match editor::edit_draft_in_external_editor(&draft) {
+                    Ok(edited) => {
+                        composer_state.write().set_text(edited);
+                        ui_state.write().local_hint = None;
+                    }
+                    Err(err) => ui_state.write().local_hint = Some(err.to_string()),
+                }
             }
             ComposerKeyOutcome::LocalHint(msg) => {
                 ui_state.write().local_hint = Some(msg);
