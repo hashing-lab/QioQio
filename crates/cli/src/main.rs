@@ -35,7 +35,19 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
         Some(Commands::Setup(args)) => {
             qioqio_cli::interactive::onboarding::run_setup_cli(args).await?;
         }
-        Some(Commands::Run(args)) => {
+        Some(Commands::Run(mut args)) => {
+            let piped_stdin = if args.prompt.trim() == "-"
+                || args.positional_prompt.as_deref().map(str::trim) == Some("-")
+                || !std::io::IsTerminal::is_terminal(&std::io::stdin())
+            {
+                use std::io::Read as _;
+                let mut buf = String::new();
+                let _ = std::io::stdin().read_to_string(&mut buf);
+                Some(buf)
+            } else {
+                None
+            };
+            args.prompt = args.resolve_effective_prompt(piped_stdin.as_deref())?;
             let as_json = args.json;
             let outcome = wiring::exec_run(*args).await?;
             if as_json {
@@ -179,6 +191,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 profile_overlays: args.profile_overlays,
                 profiles_dir: args.profiles_dir,
                 prompt: built.prompt,
+                positional_prompt: None,
                 steering: Vec::new(),
                 follow_ups: Vec::new(),
                 workdir: args.workdir,
@@ -239,6 +252,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 resume: Some(target_dir),
                 ui: args.ui,
                 prompt: args.prompt,
+                positional_prompt: None,
                 mock_script: args.mock_script,
                 disable_scaffolds: false,
                 model: args.model,
@@ -287,6 +301,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 resume: Some(forked.dir),
                 ui: args.ui,
                 prompt: args.prompt,
+                positional_prompt: None,
                 mock_script: args.mock_script,
                 disable_scaffolds: false,
                 model: args.model,

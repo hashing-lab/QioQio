@@ -113,6 +113,7 @@ impl EvalTrialExecutor for CliTrialExecutor {
             profile_overlays: overlays,
             profiles_dir: self.profiles_dir.clone(),
             prompt: req.prompt,
+            positional_prompt: None,
             steering: Vec::new(),
             follow_ups: Vec::new(),
             workdir: req.work_dir,

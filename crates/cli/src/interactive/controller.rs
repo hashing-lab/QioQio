@@ -72,7 +72,9 @@ impl ControllerConfig {
         );
         Self {
             profile, workdir: args.workdir.clone(), session_dir: args.session_dir.clone(),
-            resume: args.resume.clone(), initial_prompt: args.prompt.clone(), mock_script: args.mock_script.clone(),
+            resume: args.resume.clone(),
+            initial_prompt: args.prompt.clone().or_else(|| args.positional_prompt.clone()),
+            mock_script: args.mock_script.clone(),
             run_stop_without_writes: true,
             locale: Locale::EnUs,
             qioqio_home: None,

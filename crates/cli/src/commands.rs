@@ -20,7 +20,8 @@ pub struct Cli {
 pub enum Commands {
     /// Run the 5-step onboarding & credential setup wizard
     Setup(SetupArgs),
-    /// Execute a task using a 4-layer profile and native/ACP/CLI executors
+    /// Execute a task non-interactively using a 4-layer profile (aliases: exec, e)
+    #[command(visible_alias = "exec", alias = "e")]
     Run(Box<RunArgs>),
     /// Start an interactive multi-turn chat session (TUI or plain REPL)
     Chat(Box<ChatArgs>),
@@ -96,9 +97,13 @@ pub struct RunArgs {
     #[arg(long)]
     pub profiles_dir: Option<PathBuf>,
 
-    /// Task prompt
-    #[arg(long)]
+    /// Task prompt (can also be supplied positionally or via `-` / piped stdin)
+    #[arg(long, default_value = "")]
     pub prompt: String,
+
+    /// Optional positional task prompt (use `-` to read from stdin)
+    #[arg(value_name = "PROMPT")]
+    pub positional_prompt: Option<String>,
 
     /// Steering instructions injected between tool execution waves
     #[arg(long)]
@@ -191,6 +196,30 @@ impl RunArgs {
             std::io::IsTerminal::is_terminal(&std::io::stderr())
         }
     }
+
+    /// Resolves the final prompt from `--prompt`, positional `[PROMPT]`, and optional
+    /// piped stdin text (matching `codex exec` semantics: `-` reads stdin; piped stdin
+    /// alongside an explicit prompt appends a `<stdin>` block).
+    pub fn resolve_effective_prompt(&self, piped_stdin: Option<&str>) -> anyhow::Result<String> {
+        let base = if !self.prompt.trim().is_empty() {
+            Some(self.prompt.trim())
+        } else {
+            self.positional_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let stdin_clean = piped_stdin.map(str::trim).filter(|s| !s.is_empty());
+        match (base, stdin_clean) {
+            (Some("-"), Some(s)) | (None, Some(s)) => Ok(s.to_owned()),
+            (Some("-"), None) => anyhow::bail!("prompt '-' requested stdin, but stdin was empty"),
+            (Some(p), Some(s)) => Ok(format!("{p}\n\n<stdin>\n{s}\n</stdin>")),
+            (Some(p), None) => Ok(p.to_owned()),
+            (None, None) => {
+                anyhow::bail!("missing task prompt: pass --prompt <text>, positional <PROMPT>, or pipe via stdin")
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -252,6 +281,10 @@ pub struct ChatArgs {
     /// Optional initial prompt executed immediately on session start
     #[arg(long)]
     pub prompt: Option<String>,
+
+    /// Optional positional initial prompt (e.g. `qioqio-harness "fix the bug"`)
+    #[arg(value_name = "PROMPT")]
+    pub positional_prompt: Option<String>,
 
     /// Optional offline MockLlmProvider script JSON path
     #[arg(long)]

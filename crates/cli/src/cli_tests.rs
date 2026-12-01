@@ -54,6 +54,7 @@ pub(super) fn base_run_args(workdir: &Path, session_dir: &Path, mock_script: &Pa
         profile_overlays: Vec::new(),
         profiles_dir: None,
         prompt: "test".to_owned(),
+        positional_prompt: None,
         steering: Vec::new(),
         follow_ups: Vec::new(),
         workdir: workdir.to_path_buf(),
@@ -83,6 +84,12 @@ fn cli_exposes_all_expected_subcommands() {
     for expected in [
         "run",
         "chat",
+        "review",
+        "resume",
+        "fork",
+        "sessions",
+        "doctor",
+        "completion",
         "recommend",
         "replay",
         "tree",
@@ -96,6 +103,23 @@ fn cli_exposes_all_expected_subcommands() {
             "missing subcommand '{expected}' in {sub_names:?}"
         );
     }
+
+    // Positional prompt on bare CLI and `exec` alias on `run` + stdin resolution.
+    let pos_chat = Cli::try_parse_from(["qioqio-harness", "explain this repo"])
+        .expect("parse bare positional prompt");
+    assert!(pos_chat.command.is_none());
+    assert_eq!(pos_chat.chat.positional_prompt.as_deref(), Some("explain this repo"));
+
+    let exec_cli = Cli::try_parse_from(["qioqio-harness", "exec", "fix bug"])
+        .expect("parse exec alias");
+    let Some(Commands::Run(run_args)) = exec_cli.command else {
+        panic!("expected Commands::Run for exec alias");
+    };
+    assert_eq!(run_args.resolve_effective_prompt(None).unwrap(), "fix bug");
+    assert_eq!(
+        run_args.resolve_effective_prompt(Some("diff payload")).unwrap(),
+        "fix bug\n\n<stdin>\ndiff payload\n</stdin>"
+    );
 }
 
 #[test]
