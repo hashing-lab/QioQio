@@ -22,6 +22,7 @@ pub mod hud;
 pub mod interception;
 pub mod live_backend_hook;
 pub mod log_sink;
+pub mod memory_cmd;
 pub mod memory_history;
 pub mod mode_switch;
 mod mode_switch_actor;

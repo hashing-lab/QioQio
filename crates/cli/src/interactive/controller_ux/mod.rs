@@ -641,6 +641,15 @@ impl ActorState {
                     out.display()
                 )))
             }
+            SlashCommand::Memory(args) => {
+                let out = crate::interactive::memory_cmd::execute_memory_slash(
+                    &self.workdir,
+                    &self.qioqio_home,
+                    self.untrusted_repo,
+                    args.as_deref(),
+                )?;
+                Ok(SlashOutcome::Output(out))
+            }
             SlashCommand::Copy => {
                 let head = self.base_ctx.event_log.head().await?;
                 let lineage = match &head {

@@ -226,6 +226,7 @@ pub(crate) async fn execute_readonly_slash(
         | SlashCommand::Ps
         | SlashCommand::Mcp
         | SlashCommand::Permissions(_)
+        | SlashCommand::Memory(_)
         | SlashCommand::Detach => None,
     }
 }
