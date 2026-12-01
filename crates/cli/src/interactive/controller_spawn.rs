@@ -200,6 +200,14 @@ pub(super) async fn spawn_controller_with_options(
         // Interactive chat: denylist hits escalate to the user (guard tier).
         .with_hitl(Arc::clone(&hitl)),
     );
+    for extra in &options.add_dirs {
+        let _ = crate::interactive::add_dir::grant_extra_dir(
+            &session_id,
+            &workspace_root,
+            &persistent_sandbox,
+            &extra.display().to_string(),
+        );
+    }
     let profile_implied_untrusted = is_untrusted_profile(&profile);
     let untrusted_repo = explicit_untrusted || profile_implied_untrusted;
     let shared_untrusted = Arc::new(AtomicBool::new(untrusted_repo));

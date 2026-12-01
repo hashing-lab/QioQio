@@ -650,6 +650,29 @@ impl ActorState {
                 )?;
                 Ok(SlashOutcome::Output(out))
             }
+            SlashCommand::AddDir(None) => {
+                let status = self.persistent_sandbox.sandbox_status();
+                Ok(SlashOutcome::Output(
+                    crate::interactive::add_dir::format_allowed_dirs(
+                        &self.workdir,
+                        &status.session_allowed_paths,
+                    ),
+                ))
+            }
+            SlashCommand::AddDir(Some(raw_path)) => {
+                let granted = crate::interactive::add_dir::grant_extra_dir(
+                    &self.session_id,
+                    &self.workdir,
+                    &self.persistent_sandbox,
+                    &raw_path,
+                )?;
+                let status = self.persistent_sandbox.sandbox_status();
+                self.emit(ControllerEvent::SandboxStatusChanged(status));
+                Ok(SlashOutcome::Output(format!(
+                    "Added working directory: {} (read + write access granted for this session).",
+                    granted.display()
+                )))
+            }
             SlashCommand::Copy => {
                 let head = self.base_ctx.event_log.head().await?;
                 let lineage = match &head {

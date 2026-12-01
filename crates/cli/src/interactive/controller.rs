@@ -92,6 +92,7 @@ pub struct ControllerSpawnOptions {
     pub backend_hook: Arc<dyn ControllerBackendHook>,
     pub untrusted_repo: bool,
     pub explicit_profile: bool,
+    pub add_dirs: Vec<PathBuf>,
 }
 
 impl Default for ControllerSpawnOptions {
@@ -101,6 +102,7 @@ impl Default for ControllerSpawnOptions {
             backend_hook: Arc::new(LiveEngineBackendHook::new()),
             untrusted_repo: false,
             explicit_profile: false,
+            add_dirs: Vec::new(),
         }
     }
 }

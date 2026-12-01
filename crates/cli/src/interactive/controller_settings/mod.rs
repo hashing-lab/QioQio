@@ -372,6 +372,7 @@ impl ActorState {
             | SlashCommand::Init { .. }
             | SlashCommand::Export(_)
             | SlashCommand::Memory(_)
+            | SlashCommand::AddDir(_)
             | SlashCommand::Copy
             | SlashCommand::Distill(_)
             | SlashCommand::ConfirmDistill(_)

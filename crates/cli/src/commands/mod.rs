@@ -187,6 +187,10 @@ pub struct RunArgs {
     /// Isolate untrusted repository files (AGENTS.md, CLAUDE.md, .qioqio/MEMORY.md, .mcp.json)
     #[arg(long = "untrusted-repo")]
     pub untrusted_repo: bool,
+
+    /// Additional directories granted read/write access for this session (repeatable)
+    #[arg(long = "add-dir")]
+    pub add_dirs: Vec<PathBuf>,
 }
 
 impl RunArgs {
@@ -316,6 +320,10 @@ pub struct ChatArgs {
     /// Isolate untrusted repository files (AGENTS.md, CLAUDE.md, .qioqio/MEMORY.md, .mcp.json)
     #[arg(long = "untrusted-repo")]
     pub untrusted_repo: bool,
+
+    /// Additional directories granted read/write access for this session (repeatable)
+    #[arg(long = "add-dir")]
+    pub add_dirs: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

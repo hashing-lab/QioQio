@@ -133,6 +133,7 @@ impl EvalTrialExecutor for CliTrialExecutor {
             progress: false,
             no_progress: true,
             untrusted_repo: false,
+            add_dirs: Vec::new(),
         };
 
         let trial_outcome = match exec_run(run_args).await {

@@ -394,6 +394,7 @@ pub async fn exec_daemon(args: DaemonArgs) -> anyhow::Result<()> {
         backend_hook: hook,
         untrusted_repo: args.untrusted_repo,
         explicit_profile: args.profile != "software-dev" || !args.profile_overlays.is_empty(),
+        ..ControllerSpawnOptions::default()
     };
 
     let (ctrl, event_rx, hitl_rx) =

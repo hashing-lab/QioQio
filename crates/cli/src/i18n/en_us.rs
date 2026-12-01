@@ -322,6 +322,7 @@ impl MessageCatalog for EnUsCatalog {
             TextKey::CmdPermissions => "Show or apply a unified permission preset (read-only | workspace-write | full-auto)",
             TextKey::CmdCost => "Show session token usage, KV-cache savings, and estimated USD cost",
             TextKey::CmdMemory => "Inspect, view, add, or clear project and global memory/instruction files",
+            TextKey::CmdAddDir => "List or grant read/write access to an additional directory for this session",
             TextKey::CurateUsage => "usage: /curate [--dry-run | --force]",
             TextKey::CurateActiveTurnRejected => "Cannot run /curate while a turn is running; cancel the active turn first.",
             TextKey::CuratePreviewTitle => "Curator Plan (/curate)",

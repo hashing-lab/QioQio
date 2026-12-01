@@ -1,3 +1,4 @@
+pub mod add_dir;
 pub mod backend_hook;
 pub mod bang_exec;
 pub mod clipboard_notify;
@@ -319,6 +320,7 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
         user_aux: Some(user_aux),
         untrusted_repo: args.untrusted_repo,
         explicit_profile,
+        add_dirs: args.add_dirs.clone(),
         ..controller::ControllerSpawnOptions::default()
     };
     let (controller, event_rx, hitl_rx) =

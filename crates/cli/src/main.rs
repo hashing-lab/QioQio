@@ -212,6 +212,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 progress: false,
                 no_progress: as_json,
                 untrusted_repo: args.untrusted_repo,
+                add_dirs: Vec::new(),
             };
             let outcome = wiring::exec_run(run_args).await?;
             if as_json {
@@ -260,6 +261,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 sandbox: None,
                 no_sandbox: false,
                 untrusted_repo: false,
+                add_dirs: Vec::new(),
             };
             qioqio_cli::interactive::run_chat(chat_args, log_sink).await?;
         }
@@ -309,6 +311,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 sandbox: None,
                 no_sandbox: false,
                 untrusted_repo: false,
+                add_dirs: Vec::new(),
             };
             qioqio_cli::interactive::run_chat(chat_args, log_sink).await?;
         }

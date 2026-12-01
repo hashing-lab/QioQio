@@ -322,6 +322,7 @@ impl MessageCatalog for ZhCnCatalog {
             TextKey::CmdPermissions => "查看或一键切换统一权限预设（read-only | workspace-write | full-auto）",
             TextKey::CmdCost => "查看当前会话 token 消耗、KV 缓存节省量及估算美元费用",
             TextKey::CmdMemory => "查看、追加或清空项目与全局记忆/规范文件（MEMORY.md / AGENTS.md）",
+            TextKey::CmdAddDir => "查看或向当前会话添加额外可读写工作目录（跨仓库/monorepo）",
             TextKey::CurateUsage => "用法: /curate [--dry-run | --force]",
             TextKey::CurateActiveTurnRejected => "当前轮次正在运行，无法执行 /curate；请先取消当前轮次。",
             TextKey::CuratePreviewTitle => "馆长巡检计划 (/curate)",

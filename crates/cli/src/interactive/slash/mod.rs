@@ -86,6 +86,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/permissions", usage: "/permissions [read-only|workspace-write|full-auto]", description: "Show or apply a unified permission preset (read-only | workspace-write | full-auto)", desc_key: TextKey::CmdPermissions },
     SlashCommandSpec { name: "/cost", usage: "/cost", description: "Show session token usage, KV-cache savings, and estimated USD cost", desc_key: TextKey::CmdCost },
     SlashCommandSpec { name: "/memory", usage: "/memory [show|add <note>|clear]", description: "Inspect, view, add, or clear project and global memory/instruction files", desc_key: TextKey::CmdMemory },
+    SlashCommandSpec { name: "/add-dir", usage: "/add-dir [path]", description: "List or grant read/write access to an additional directory for this session", desc_key: TextKey::CmdAddDir },
 ];
 
 /// Parsed interactive slash command.
@@ -184,6 +185,8 @@ pub enum SlashCommand {
     Cost,
     /// `/memory [show|add <note>|clear]`: manage project & global memory files.
     Memory(Option<String>),
+    /// `/add-dir [path]`: list or grant read/write access to an additional workspace directory.
+    AddDir(Option<String>),
     /// Apply a previously previewed `/distill` Patch.
     ConfirmSkillPatch(PendingSkillPatch),
 }
@@ -615,6 +618,13 @@ pub fn parse_slash_command_localized(
                 .map(|(_, rest)| rest.trim().to_owned())
                 .filter(|s| !s.is_empty());
             Ok(Some(SlashCommand::Memory(tail)))
+        }
+        "/add-dir" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Ok(Some(SlashCommand::AddDir(tail)))
         }
         _ => Err(format!(
             "{} '{cmd}'; {}",

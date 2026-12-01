@@ -74,6 +74,7 @@ pub(super) fn base_run_args(workdir: &Path, session_dir: &Path, mock_script: &Pa
         progress: false,
         no_progress: false,
         untrusted_repo: false,
+        add_dirs: Vec::new(),
     }
 }
 
