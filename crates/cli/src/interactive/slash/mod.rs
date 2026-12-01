@@ -78,6 +78,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/diff", usage: "/diff [--staged | <git-ref>]", description: "Show uncommitted, staged, or branch git diff with line-level highlighting", desc_key: TextKey::CmdDiff },
     SlashCommandSpec { name: "/review", usage: "/review [base <ref> | commit <sha> | <focus>]", description: "Run prioritized [P0]-[P3] code review on uncommitted changes, base branch, or commit", desc_key: TextKey::CmdReview },
     SlashCommandSpec { name: "/fork", usage: "/fork [label]", description: "Fork the current session lineage into an independent branch session", desc_key: TextKey::CmdFork },
+    SlashCommandSpec { name: "/rename", usage: "/rename [title]", description: "Show or set a human-friendly title for the current session", desc_key: TextKey::CmdRename },
 ];
 
 /// Parsed interactive slash command.
@@ -160,6 +161,8 @@ pub enum SlashCommand {
     Review(Option<String>),
     /// `/fork [label]`: fork the active session into an independent sibling session.
     Fork(Option<String>),
+    /// `/rename [title]`: show or set a human-readable title for the active session.
+    Rename(Option<String>),
     /// Apply a previously previewed `/distill` Patch.
     ConfirmSkillPatch(PendingSkillPatch),
 }
@@ -540,6 +543,13 @@ pub fn parse_slash_command_localized(
                 .map(|(_, rest)| rest.trim().to_owned())
                 .filter(|s| !s.is_empty());
             Ok(Some(SlashCommand::Fork(tail)))
+        }
+        "/rename" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Ok(Some(SlashCommand::Rename(tail)))
         }
         _ => Err(format!(
             "{} '{cmd}'; {}",

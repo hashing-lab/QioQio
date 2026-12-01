@@ -297,6 +297,108 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
             };
             qioqio_cli::interactive::run_chat(chat_args, log_sink).await?;
         }
+        Some(Commands::Sessions(args)) => {
+            let qioqio_home = Some(qioqio_profiles::QioqioHome::resolve(None));
+            match args.op {
+                commands::SessionsSubcommand::List { workdir, all, json } => {
+                    let wd = std::fs::canonicalize(&workdir).unwrap_or(workdir);
+                    let dummy = wd.join(".qioqio").join("sessions").join("__none__");
+                    let sessions =
+                        qioqio_cli::interactive::session_ops::discover_sessions_with_home(
+                            &wd,
+                            &dummy,
+                            qioqio_home.as_deref(),
+                        );
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &qioqio_cli::interactive::session_manage::sessions_to_json(
+                                    &sessions, all
+                                )
+                            )?
+                        );
+                    } else {
+                        println!(
+                            "{}",
+                            qioqio_cli::interactive::session_manage::format_sessions_table(
+                                &sessions, all
+                            )
+                        );
+                    }
+                }
+                commands::SessionsSubcommand::Rename {
+                    session,
+                    title,
+                    workdir,
+                } => {
+                    let wd = std::fs::canonicalize(&workdir).unwrap_or(workdir);
+                    let dummy = wd.join(".qioqio").join("sessions").join("__none__");
+                    let dir = qioqio_cli::interactive::session_ops::resolve_resume_target_with_home(
+                        &wd,
+                        &dummy,
+                        qioqio_home.as_deref(),
+                        &session,
+                        qioqio_cli::i18n::Locale::EnUs,
+                    )?;
+                    let meta =
+                        qioqio_cli::interactive::session_manage::rename_session(&dir, &title)?;
+                    println!(
+                        "Renamed '{}' -> \"{}\"",
+                        dir.file_name().and_then(|n| n.to_str()).unwrap_or(&session),
+                        meta.title.unwrap_or(title)
+                    );
+                }
+                commands::SessionsSubcommand::Archive { session, workdir } => {
+                    let wd = std::fs::canonicalize(&workdir).unwrap_or(workdir);
+                    let dummy = wd.join(".qioqio").join("sessions").join("__none__");
+                    let dir = qioqio_cli::interactive::session_ops::resolve_resume_target_with_home(
+                        &wd,
+                        &dummy,
+                        qioqio_home.as_deref(),
+                        &session,
+                        qioqio_cli::i18n::Locale::EnUs,
+                    )?;
+                    qioqio_cli::interactive::session_manage::set_session_archived(&dir, true)?;
+                    println!(
+                        "Archived session '{}'.",
+                        dir.file_name().and_then(|n| n.to_str()).unwrap_or(&session)
+                    );
+                }
+                commands::SessionsSubcommand::Unarchive { session, workdir } => {
+                    let wd = std::fs::canonicalize(&workdir).unwrap_or(workdir);
+                    let dummy = wd.join(".qioqio").join("sessions").join("__none__");
+                    let dir = qioqio_cli::interactive::session_ops::resolve_resume_target_with_home(
+                        &wd,
+                        &dummy,
+                        qioqio_home.as_deref(),
+                        &session,
+                        qioqio_cli::i18n::Locale::EnUs,
+                    )?;
+                    qioqio_cli::interactive::session_manage::set_session_archived(&dir, false)?;
+                    println!(
+                        "Unarchived session '{}'.",
+                        dir.file_name().and_then(|n| n.to_str()).unwrap_or(&session)
+                    );
+                }
+                commands::SessionsSubcommand::Delete { session, workdir } => {
+                    let wd = std::fs::canonicalize(&workdir).unwrap_or(workdir);
+                    let dummy = wd.join(".qioqio").join("sessions").join("__none__");
+                    let dir = qioqio_cli::interactive::session_ops::resolve_resume_target_with_home(
+                        &wd,
+                        &dummy,
+                        qioqio_home.as_deref(),
+                        &session,
+                        qioqio_cli::i18n::Locale::EnUs,
+                    )?;
+                    qioqio_cli::interactive::session_manage::delete_session_dir(&dir)?;
+                    println!(
+                        "Deleted session '{}'.",
+                        dir.file_name().and_then(|n| n.to_str()).unwrap_or(&session)
+                    );
+                }
+            }
+        }
     }
     Ok(true)
 }

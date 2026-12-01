@@ -252,6 +252,7 @@ impl ActorState {
             | SlashCommand::New
             | SlashCommand::Resume(_)
             | SlashCommand::Fork(_)
+            | SlashCommand::Rename(_)
             | SlashCommand::Copy
             | SlashCommand::Distill(_)
             | SlashCommand::ConfirmDistill(_)

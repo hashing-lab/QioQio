@@ -577,6 +577,33 @@ impl ActorState {
                     metrics,
                 })
             }
+            SlashCommand::Rename(None) => {
+                let meta =
+                    crate::interactive::session_ops::read_session_metadata(&self.session_dir);
+                let id = self
+                    .session_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("session");
+                let msg = match meta.title {
+                    Some(t) => format!("Session '{id}' title: \"{t}\""),
+                    None => format!("Session '{id}' has no title yet (use `/rename <title>`)."),
+                };
+                Ok(SlashOutcome::Output(msg))
+            }
+            SlashCommand::Rename(Some(title)) => {
+                let meta =
+                    crate::interactive::session_manage::rename_session(&self.session_dir, &title)?;
+                let id = self
+                    .session_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("session");
+                Ok(SlashOutcome::Output(format!(
+                    "Session '{id}' renamed to \"{}\".",
+                    meta.title.unwrap_or(title)
+                )))
+            }
             SlashCommand::Copy => {
                 let head = self.base_ctx.event_log.head().await?;
                 let lineage = match &head {

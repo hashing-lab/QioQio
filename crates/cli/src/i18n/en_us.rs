@@ -314,6 +314,7 @@ impl MessageCatalog for EnUsCatalog {
             TextKey::CmdDiff => "Show uncommitted, staged, or branch git diff with line-level highlighting",
             TextKey::CmdReview => "Run prioritized [P0]-[P3] code review on uncommitted changes, base branch, or commit",
             TextKey::CmdFork => "Fork the current session lineage into an independent branch session",
+            TextKey::CmdRename => "Show or set a human-friendly title for the current session",
             TextKey::CurateUsage => "usage: /curate [--dry-run | --force]",
             TextKey::CurateActiveTurnRejected => "Cannot run /curate while a turn is running; cancel the active turn first.",
             TextKey::CuratePreviewTitle => "Curator Plan (/curate)",

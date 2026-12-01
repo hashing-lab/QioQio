@@ -51,6 +51,8 @@ pub enum Commands {
     Resume(Box<ResumeCliArgs>),
     /// Fork a previous interactive session into an independent sibling session
     Fork(Box<ForkCliArgs>),
+    /// Manage saved sessions (list, rename, archive, unarchive, delete)
+    Sessions(SessionsArgs),
 }
 
 #[derive(Debug, Args)]
@@ -788,4 +790,60 @@ pub struct ForkCliArgs {
     /// Optional offline MockLlmProvider script JSON path
     #[arg(long)]
     pub mock_script: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct SessionsArgs {
+    #[command(subcommand)]
+    pub op: SessionsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionsSubcommand {
+    /// List saved sessions for the workspace
+    List {
+        /// Workspace directory
+        #[arg(long, default_value = ".")]
+        workdir: PathBuf,
+        /// Include archived sessions
+        #[arg(long)]
+        all: bool,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set a human-readable title for a saved session
+    Rename {
+        /// Session id, title, prefix, or path
+        session: String,
+        /// New session title
+        title: String,
+        /// Workspace directory
+        #[arg(long, default_value = ".")]
+        workdir: PathBuf,
+    },
+    /// Archive a saved session so it is hidden from default listings
+    Archive {
+        /// Session id, title, prefix, or path
+        session: String,
+        /// Workspace directory
+        #[arg(long, default_value = ".")]
+        workdir: PathBuf,
+    },
+    /// Restore an archived session to active listings
+    Unarchive {
+        /// Session id, title, prefix, or path
+        session: String,
+        /// Workspace directory
+        #[arg(long, default_value = ".")]
+        workdir: PathBuf,
+    },
+    /// Permanently delete a saved session directory
+    Delete {
+        /// Session id, title, prefix, or path
+        session: String,
+        /// Workspace directory
+        #[arg(long, default_value = ".")]
+        workdir: PathBuf,
+    },
 }

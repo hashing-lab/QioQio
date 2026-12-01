@@ -37,6 +37,7 @@ pub mod review;
 pub mod rewind;
 pub mod seed;
 mod seed_parse;
+pub mod session_manage;
 pub mod session_ops;
 pub mod session_repair;
 pub mod settings;

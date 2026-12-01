@@ -215,6 +215,7 @@ pub(crate) async fn execute_readonly_slash(
         | SlashCommand::Diff(_)
         | SlashCommand::Review(_)
         | SlashCommand::Fork(_)
+        | SlashCommand::Rename(_)
         | SlashCommand::Detach => None,
     }
 }
