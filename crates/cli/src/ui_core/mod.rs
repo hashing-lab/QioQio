@@ -17,8 +17,10 @@
 //! `ui_core`, never the reverse.
 
 pub mod composer_core;
+mod composer_helpers;
 pub mod context_inspector;
 pub mod controller;
+mod controller_loop;
 pub mod frontend;
 pub mod output_drawer;
 pub mod paste_pool;

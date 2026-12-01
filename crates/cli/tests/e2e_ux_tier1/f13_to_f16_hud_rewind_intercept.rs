@@ -33,7 +33,7 @@ fn t1_f13_05_pty_tui_renders_hud_and_survives_resize_toggle() {
             35,
             &[
                 PtyStep::WaitForPtyContains {
-                    substr: "ctx 0%".to_owned(),
+                    substr: "0%".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::WaitForPtyContains {

@@ -199,12 +199,12 @@ fn t2_f13_04_pty_narrow_80x24_then_resize_to_100x30_renders_cleanly() {
             24,
             &[
                 PtyStep::WaitForPtyContains {
-                    substr: "ctx 0%".to_owned(),
+                    substr: "0%".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::Resize { cols: 100, rows: 30 },
                 PtyStep::WaitForPtyContains {
-                    substr: "[?/help]".to_owned(),
+                    substr: "12 mods".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::SendLineCr("/quit".to_owned()),

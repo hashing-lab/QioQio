@@ -433,7 +433,7 @@ async fn t2_e5_invalid_project_profile_toml_falls_back() {
     assert!(is_project_profile_corrupt(dir.path()));
     assert_eq!(read_project_default_scenario(dir.path()), None);
 
-    // Subprocess plain boot must survive corrupt .qioqio/profile.toml and default to software-dev
+    // Subprocess plain boot must survive corrupt .qioqio/profile.toml and default to minimal
     let out = HarnessCmd::new(&dir)
         .args(["chat", "--ui", "plain", "--workdir"])
         .arg(dir.path())
@@ -446,8 +446,8 @@ async fn t2_e5_invalid_project_profile_toml_falls_back() {
         out.stdout, out.stderr
     );
     assert!(
-        out.stdout.contains("software-dev"),
-        "expected fallback to software-dev:\n{}",
+        out.stdout.contains("minimal"),
+        "expected fallback to minimal:\n{}",
         out.stdout
     );
 

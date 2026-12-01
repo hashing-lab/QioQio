@@ -298,7 +298,9 @@ fn t4_s2_piped_plain_security_audit_workflow() {
         .push_text("worker", "Remediation patch applied.")
         .write_to(&dir, "mock.json");
 
-    // Omit --profile and --profile-overlay so explicit_profile == false and Turn-0.5 is active
+    // Configure project default_scenario = "software-dev" while omitting --profile so
+    // explicit_profile == false and Turn-0.5 auto-switches software-dev -> code-audit.
+    dir.write_file(".qioqio/profile.toml", "[ux]\ndefault_scenario = \"software-dev\"\n");
     let mut driver = HarnessCmd::new(&dir)
         .args(["chat", "--ui", "plain", "--workdir"])
         .arg(dir.path())
