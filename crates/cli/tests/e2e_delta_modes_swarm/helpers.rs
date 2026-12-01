@@ -13,14 +13,10 @@ use qioqio_cli::interactive::backend_hook::{
     TeamPreset, TeamSwitchOutcome,
 };
 use qioqio_cli::interactive::controller::{
-    ControllerCommand, ControllerConfig, ControllerEvent, InteractiveSessionController,
-    RunUiState, SessionMetrics,
+    ControllerConfig, ControllerEvent, InteractiveSessionController,
+    RunUiState,
 };
 use qioqio_cli::interactive::plain::PlainLineReader;
-use qioqio_cli::interactive::slash::{SlashCommand, SlashOutcome, execute_slash_command};
-use qioqio_cli::interactive::tui::TuiAction;
-use qioqio_cli::interactive::tui_render;
-use qioqio_cli::interactive::tui_state::ChatAppState;
 use qioqio_cli::wiring::load_effective_profile;
 use qioqio_core::{
     AgentRunOutcome, AgentStartContext, CoreResult, Durability, HarnessPlugin, HookDecision,
@@ -28,8 +24,6 @@ use qioqio_core::{
     StopContext, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
 };
 use qioqio_profiles::{CliOverrides, ProfileConfig};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
 use tokio::sync::mpsc;
 
 use crate::common::{self, MockScriptBuilder, TestDir};
@@ -65,32 +59,6 @@ pub fn isolated_controller_config(
     }
 }
 
-pub fn isolated_tui_state(dir: &TestDir, locale: Locale) -> ChatAppState {
-    let mut state = ChatAppState::new(SessionMetrics {
-        profile_id: "software-dev".to_owned(),
-        role: "worker".to_owned(),
-        model: "mock-model".to_owned(),
-        ..SessionMetrics::default()
-    });
-    state.set_locale(locale);
-    state.set_qioqio_home(dir.qioqio_home());
-    state.set_workdir(dir.path().to_path_buf());
-    state.set_session_dir(dir.child("sess"));
-    state
-}
-
-pub fn drain_events_to_tui(
-    event_rx: &mut mpsc::UnboundedReceiver<ControllerEvent>,
-    state: &mut ChatAppState,
-) -> Vec<ControllerEvent> {
-    let mut out = Vec::new();
-    while let Ok(ev) = event_rx.try_recv() {
-        state.apply_controller_event(ev.clone());
-        out.push(ev);
-    }
-    out
-}
-
 pub async fn collect_until_idle(
     event_rx: &mut mpsc::UnboundedReceiver<ControllerEvent>,
     timeout_secs: u64,
@@ -109,86 +77,6 @@ pub async fn collect_until_idle(
         }
     }
     events
-}
-
-pub async fn collect_until_idle_into_tui(
-    event_rx: &mut mpsc::UnboundedReceiver<ControllerEvent>,
-    state: &mut ChatAppState,
-    timeout_secs: u64,
-) -> Vec<ControllerEvent> {
-    let events = collect_until_idle(event_rx, timeout_secs).await;
-    for ev in &events {
-        state.apply_controller_event(ev.clone());
-    }
-    events
-}
-
-pub async fn dispatch_tui_action(
-    action: TuiAction,
-    state: &mut ChatAppState,
-    ctrl: &InteractiveSessionController,
-    event_rx: &mut mpsc::UnboundedReceiver<ControllerEvent>,
-) {
-    match action {
-        TuiAction::SwitchMode(mode) => {
-            match execute_slash_command(SlashCommand::Mode(Some(mode.cli_token())), ctrl).await {
-                Ok(SlashOutcome::Output(out)) => state.push_system_notice(out),
-                Err(err) => state.push_error_notice(err.to_string()),
-                _ => {}
-            }
-            tokio::task::yield_now().await;
-            drain_events_to_tui(event_rx, state);
-        }
-        TuiAction::UndoTurn05 => {
-            match execute_slash_command(SlashCommand::Undo, ctrl).await {
-                Ok(SlashOutcome::Output(out)) => state.push_system_notice(out),
-                Err(err) => state.push_error_notice(err.to_string()),
-                _ => {}
-            }
-            tokio::task::yield_now().await;
-            drain_events_to_tui(event_rx, state);
-        }
-        TuiAction::FocusHud(target) => {
-            ctrl.send(ControllerCommand::FocusHud(target))
-                .expect("send FocusHud");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            drain_events_to_tui(event_rx, state);
-        }
-        TuiAction::SubmitInput(text) => {
-            if let Ok(Some(cmd)) =
-                qioqio_cli::interactive::slash::parse_slash_command_localized(&text, state.locale)
-            {
-                match execute_slash_command(cmd, ctrl).await {
-                    Ok(SlashOutcome::Output(out)) => state.push_system_notice(out),
-                    Ok(SlashOutcome::HistorySynced {
-                        notice,
-                        entries,
-                        metrics,
-                    }) => {
-                        state.replace_history(entries);
-                        state.metrics = metrics;
-                        state.push_system_notice(notice);
-                    }
-                    Err(err) => state.push_error_notice(err.to_string()),
-                    _ => {}
-                }
-                tokio::task::yield_now().await;
-                drain_events_to_tui(event_rx, state);
-            } else {
-                ctrl.submit_input(text).await.expect("submit input");
-                let _ = collect_until_idle_into_tui(event_rx, state, 10).await;
-            }
-        }
-        _ => {}
-    }
-}
-
-pub fn render_tui_frame(state: &mut ChatAppState, cols: u16, rows: u16) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(cols, rows)).expect("TestBackend");
-    terminal
-        .draw(|f| tui_render::render(f, state))
-        .expect("render frame");
-    common::tui_buffer_text(terminal.backend())
 }
 
 pub struct ScriptedPlainReader(VecDeque<rustyline::Result<String>>);

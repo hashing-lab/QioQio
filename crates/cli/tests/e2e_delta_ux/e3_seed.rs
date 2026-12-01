@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qioqio_core::{BlackboardLayer, EventPayload, FinishReason, TokenUsage};
 use serde_json::json;
 
@@ -11,14 +10,13 @@ use qioqio_cli::interactive::seed::{
     AUTH_SEEDS_BLACKBOARD_KEY, AuthSeedBundle, SeedSourceKind, mask_seed_secret, parse_seed_input,
 };
 use qioqio_cli::interactive::slash::{
-    SlashCommand, SlashOutcome, execute_slash_command, parse_slash_command_localized,
+    SlashCommand, SlashOutcome, execute_slash_command,
 };
-use qioqio_cli::interactive::tui::{TuiAction, handle_key_event};
 
 use crate::common::{MockScriptBuilder, TestDir, read_events_jsonl};
 use crate::helpers::{
     ScriptedPlainReader, chat_plain_cmd, collect_until_idle, controller_cfg,
-    load_local_dev_profile, new_isolated_tui_state, render_tui, run_async, seed_session_events,
+    load_local_dev_profile, run_async, seed_session_events,
 };
 
 const HAR_LONG_COOKIE: &str = "ab12secret998877";
@@ -193,70 +191,6 @@ fn t1_e3_seed_multiline_curl_backslash_continuation() {
         for sec in [ck, bearer, csrf] {
             assert!(!raw_log.contains(sec), "raw secret leaked to log: {sec}");
         }
-    });
-}
-
-#[test]
-fn t1_e3_seed_masks_summary_in_tui_and_plain() {
-    // Plain CLI subprocess
-    let dir = TestDir::new("e3_masks_ui");
-    write_sample_har(&dir, "login.har");
-    let sess = dir.child("sess_plain");
-    let mock = MockScriptBuilder::new().write_to(&dir, "mock.json");
-    let out = chat_plain_cmd(&dir, &sess, "software-dev", &mock)
-        .with_lang("en-US")
-        .run_with_stdin(b"/seed login.har\n/quit\n");
-    assert!(out.success, "plain /seed failed: {}", out.stderr);
-    assert!(out.stdout.contains("core:auth_seeds"));
-    assert!(out.stdout.contains("[REDACTED]"));
-    for secret in [HAR_LONG_COOKIE, HAR_LONG_BEARER, HAR_LONG_CSRF] {
-        assert!(!out.stdout.contains(secret), "plain stdout leaked {secret}");
-    }
-
-    // TUI paste pill -> /seed -> render check
-    run_async(async {
-        let profile = load_local_dev_profile("software-dev");
-        let (ctrl, _, _) = InteractiveSessionController::spawn(controller_cfg(
-            &dir,
-            dir.child("sess_tui"),
-            profile,
-            None,
-            Locale::EnUs,
-        ))
-        .await
-        .expect("spawn");
-
-        let mut state = new_isolated_tui_state(&dir, Locale::EnUs);
-        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
-        for ch in ['s', 'e', 'e', 'd'] {
-            handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-        }
-        handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        let tui_tok = "tui_secret_tok_554433";
-        let pasted = format!(
-            "curl -X POST 'https://tui.example.test/auth' \\\n  -H 'Authorization: Bearer {tui_tok}' \\\n  -b 'sid=ck_99887766' \\\n  -H 'X-CSRF-Token: x_99887766' \\\n  --data-raw '{{}}'"
-        );
-        state.handle_bracketed_paste(&pasted);
-        let TuiAction::SubmitInput(submitted) =
-            handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-        else {
-            panic!("expected SubmitInput");
-        };
-        let cmd = parse_slash_command_localized(&submitted, Locale::EnUs)
-            .expect("parse")
-            .expect("slash");
-        let SlashOutcome::Output(summary) =
-            execute_slash_command(cmd, &ctrl).await.expect("exec /seed")
-        else {
-            panic!("expected Output");
-        };
-        state.push_system_notice(summary);
-        let screen = render_tui(&mut state, 120, 32);
-        assert!(screen.contains("core:auth_seeds"));
-        assert!(screen.contains("[REDACTED]"));
-        assert!(!screen.contains(tui_tok));
-        assert!(!screen.contains("ck_99887766"));
-        ctrl.shutdown().await.expect("shutdown");
     });
 }
 

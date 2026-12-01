@@ -314,6 +314,16 @@ impl HarnessCmd {
                     "substr": substr,
                     "timeout_ms": timeout_ms,
                 }),
+                PtyStep::WaitForPtyContainsAfter {
+                    anchor,
+                    substr,
+                    timeout_ms,
+                } => json!({
+                    "kind": "wait_for_pty_contains_after",
+                    "anchor": anchor,
+                    "substr": substr,
+                    "timeout_ms": timeout_ms,
+                }),
                 PtyStep::WaitForRawPtyContains { substr, timeout_ms } => json!({
                     "kind": "wait_for_raw_pty_contains",
                     "substr": substr,
@@ -484,6 +494,23 @@ for step in cfg["steps"]:
                 if pty_ok():
                     break
                 fail_with(f"process exited rc={proc.returncode} before PTY contained '{sub}'")
+            drain_once(0.02)
+    elif kind == "wait_for_pty_contains_after":
+        step_end = min(deadline, time.monotonic() + step["timeout_ms"] / 1000.0)
+        anchor = step["anchor"]
+        sub = step["substr"]
+        def pty_after_ok():
+            stripped = ANSI_RE.sub("", raw_buf.decode("utf-8", errors="replace"))
+            idx = stripped.find(anchor)
+            return idx != -1 and sub in stripped[idx + len(anchor):]
+        while not pty_after_ok():
+            if time.monotonic() >= step_end:
+                fail_with(f"timeout waiting for PTY output to contain '{sub}' after '{anchor}'")
+            if proc.poll() is not None:
+                drain_once(0.05)
+                if pty_after_ok():
+                    break
+                fail_with(f"process exited rc={proc.returncode} before PTY contained '{sub}' after '{anchor}'")
             drain_once(0.02)
     elif kind == "wait_for_raw_pty_contains":
         step_end = min(deadline, time.monotonic() + step["timeout_ms"] / 1000.0)

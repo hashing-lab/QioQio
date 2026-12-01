@@ -6,11 +6,6 @@ use qioqio_profiles::{
     CANONICAL_SCENARIOS, CliOverrides, NetworkPolicy, ProfileConfig, RecommendInput,
     TaskRecommender, TopologyKind,
 };
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 
 use crate::auth::store::{set_toml_subtable_value, update_toml_file};
 use crate::i18n::{Locale, TextKey, tr};
@@ -299,69 +294,4 @@ pub fn apply_scenario_overlay_preserving_prefix(target: &mut ProfileConfig, scen
     target.sandbox.denied_paths = preset.sandbox.denied_paths;
     target.sandbox.network_allowed = preset.sandbox.network_allowed;
     target.safety = preset.safety;
-}
-
-/// Formats the bottom-bar mode capsule spans cleanly for both compact (`80x24`) and wide (`120x32`) widths.
-pub fn format_mode_capsule_spans(
-    mode: &InteractionMode,
-    locale: Locale,
-    width: u16,
-) -> Vec<Span<'static>> {
-    let (bg, fg) = match mode {
-        InteractionMode::Normal => (Color::DarkGray, Color::White),
-        InteractionMode::PlanMode => (Color::Yellow, Color::Black),
-        InteractionMode::Scenario(_) => (Color::Blue, Color::White),
-    };
-    let pill_text = if width < 100 {
-        match mode {
-            InteractionMode::Normal => format!(" [{}] ", tr(locale, TextKey::ModeCapsuleNormal)),
-            InteractionMode::PlanMode => match locale {
-                Locale::EnUs => " [Plan (RO)] ".to_owned(),
-                Locale::ZhCn => " [规划只读] ".to_owned(),
-            },
-            InteractionMode::Scenario(id) => format!(" [{id}] "),
-        }
-    } else {
-        match mode {
-            InteractionMode::Normal => {
-                format!(" [Mode: {} · Shift+Tab] ", tr(locale, TextKey::ModeCapsuleNormal))
-            }
-            InteractionMode::PlanMode => match locale {
-                Locale::EnUs => " [Mode: Plan Mode (RO) · /approve | Shift+Tab] ".to_owned(),
-                Locale::ZhCn => " [模式: Plan Mode 只读 · /approve | Shift+Tab] ".to_owned(),
-            },
-            InteractionMode::Scenario(id) => match locale {
-                Locale::EnUs => format!(" [Mode: {id} · Shift+Tab] "),
-                Locale::ZhCn => format!(" [模式: {id} · Shift+Tab] "),
-            },
-        }
-    };
-    vec![Span::styled(
-        pill_text,
-        Style::default().bg(bg).fg(fg).add_modifier(Modifier::BOLD),
-    )]
-}
-
-/// Renders the non-blocking 1-line Turn-0.5 auto-configuration banner at the top of the TUI.
-pub fn render_turn05_banner(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    banner: &Turn05Banner,
-    locale: Locale,
-) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let text = tr(locale, TextKey::Turn05BannerFmt).replace("{preset}", &banner.to_scenario);
-    let line = Line::from(vec![
-        Span::raw(" "),
-        Span::styled(
-            text,
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
-    let widget = Paragraph::new(line).style(Style::default().bg(Color::DarkGray).fg(Color::Yellow));
-    frame.render_widget(widget, area);
 }

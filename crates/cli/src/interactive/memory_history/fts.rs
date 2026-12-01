@@ -172,34 +172,6 @@ pub fn format_history_hits_plain(hits: &[HistoryHit], query: Option<&str>, local
     out.trim_end().to_owned()
 }
 
-/// Queries the SQLite FTS5 index across discovery roots for TUI `PaletteMode::HistorySearch`.
-pub(crate) fn query_history_hits_for_ui(
-    workdir: Option<&Path>,
-    session_dir: Option<&Path>,
-    qioqio_home: &Path,
-    qioqio_home_explicit: bool,
-    query: &str,
-    limit: usize,
-) -> Vec<HistoryHit> {
-    let fallback_wd = PathBuf::from(".");
-    let wd = workdir.unwrap_or(&fallback_wd);
-    let fallback_sd = wd.join(".qioqio").join("sessions").join("current");
-    let sd = session_dir.unwrap_or(&fallback_sd);
-    let roots = session_discovery_roots(wd, sd, Some(qioqio_home));
-    let db_path = if qioqio_home_explicit || !cfg!(test) {
-        qioqio_home.join("history_fts.sqlite")
-    } else if let Some(w) = workdir {
-        w.join(".qioqio").join("history_fts.sqlite")
-    } else {
-        return Vec::new();
-    };
-    let Ok(idx) = HistoryFtsIndex::open(&db_path) else {
-        return Vec::new();
-    };
-    let _ = idx.index_session_dirs(&roots);
-    idx.search(query, limit).unwrap_or_default()
-}
-
 impl ActorState {
     pub(crate) fn handle_memory_hash_input(&mut self, raw: &str) -> bool {
         let Some(cmd) = parse_memory_command(raw) else {

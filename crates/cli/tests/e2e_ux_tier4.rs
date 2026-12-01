@@ -21,21 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use qioqio_cli::i18n::Locale;
-use qioqio_cli::interactive::controller::{
-    ControllerEvent, SessionMetrics, TranscriptEntry, TranscriptKind,
-};
-use qioqio_cli::interactive::palette::PaletteMode;
-use qioqio_cli::interactive::tui::{TuiAction, handle_key_event};
-use qioqio_cli::interactive::tui_render;
-use qioqio_cli::interactive::tui_state::ChatAppState;
-use qioqio_core::TokenUsage;
-use qioqio_llm::{MockLlmProvider, PrefixStabilityGuard};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
 use serde_json::json;
-use unicode_width::UnicodeWidthStr;
 
 use common::{
     HarnessCmd, MockScriptBuilder, PtyStep, TestDir, assert_file_mode_0600,
@@ -43,40 +29,6 @@ use common::{
     read_events_jsonl, read_head_file, tool_call, walk_lineage, write_local_dev_overlay,
     write_overlay_toml,
 };
-
-fn buffer_text(backend: &TestBackend) -> String {
-    let buf = backend.buffer();
-    let mut out = String::new();
-    for y in 0..buf.area.height {
-        let mut x = 0;
-        while x < buf.area.width {
-            let sym = buf[(x, y)].symbol();
-            out.push_str(sym);
-            let w = UnicodeWidthStr::width(sym);
-            x += w.max(1) as u16;
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn sample_metrics(model: &str) -> SessionMetrics {
-    SessionMetrics {
-        profile_id: "software-dev".to_owned(),
-        role: "worker".to_owned(),
-        model: model.to_owned(),
-        step_count: 4,
-        usage: TokenUsage {
-            input_tokens: 4000,
-            output_tokens: 600,
-            cached_tokens: 3000,
-            cache_creation_tokens: 0,
-            reasoning_tokens: 0,
-        },
-        cache_hit_rate: 0.75,
-        head_event_id: Some("ev_4".to_owned()),
-    }
-}
 
 #[path = "e2e_ux_tier4/scenarios_s01_s05.rs"]
 mod scenarios_s01_s05;

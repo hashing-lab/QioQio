@@ -220,26 +220,31 @@ async fn sandbox_slash_command_shows_status_and_hot_switches() {
 }
 
 #[test]
-fn sandbox_hud_badge_renders_in_tui_gauge() {
-    use crate::interactive::tui_state::ChatAppState;
-    use crate::interactive::controller::SessionMetrics;
+fn sandbox_hud_badge_renders_in_iocraft_hud() {
+    use crate::ui_core::{SandboxBadge, UiViewSnapshot};
+    use crate::ui_iocraft::hud::render_hud_bar;
+    use crate::ui_iocraft::theme::render_element_to_plain;
 
-    let mut state = ChatAppState::new(SessionMetrics::default());
-    state.sandbox_status = Some(qioqio_plugins::m06_sandbox_isolation::SandboxStatus {
-        mode: SandboxMode::Guard,
-        backend: "os".to_owned(),
-        session_allowed_paths: Vec::new(),
-        degrade_reason: None,
-    });
-    let frame = render_plain_screen(&mut state, 100, 24);
+    let mut snap = UiViewSnapshot {
+        model_id: "claude-sonnet-4".to_owned(),
+        sandbox_badge: SandboxBadge::Guard,
+        sandbox_backend: Some("os".to_owned()),
+        ..UiViewSnapshot::default()
+    };
+    let mut el = render_hud_bar(&snap, 100);
+    let frame = render_element_to_plain(&mut el, 100);
     assert!(
         frame.contains("🛡 guard"),
-        "HUD badge missing from the gauge:\n{frame}"
+        "HUD badge missing from the inline HUD:\n{frame}"
     );
 
-    state.sandbox_status.as_mut().unwrap().mode = SandboxMode::Off;
-    let frame = render_plain_screen(&mut state, 100, 24);
-    assert!(frame.contains("⚠ sandbox:off"), "off badge missing:\n{frame}");
+    snap.sandbox_badge = SandboxBadge::Off;
+    let mut el_off = render_hud_bar(&snap, 100);
+    let frame_off = render_element_to_plain(&mut el_off, 100);
+    assert!(
+        frame_off.contains("🛡 off"),
+        "off badge missing from the inline HUD:\n{frame_off}"
+    );
 }
 
 #[test]
@@ -288,28 +293,6 @@ fn guard_os_denywrite_list_never_blocks_undeclared_tool_caches() {
     }
 }
 
-
-fn render_plain_screen(
-    state: &mut crate::interactive::tui_state::ChatAppState,
-    cols: u16,
-    rows: u16,
-) -> String {
-    use ratatui::{Terminal, backend::TestBackend};
-    let backend = TestBackend::new(cols, rows);
-    let mut terminal = Terminal::new(backend).expect("terminal");
-    terminal
-        .draw(|f| crate::interactive::tui_render::render(f, state))
-        .expect("draw");
-    let buf = terminal.backend().buffer();
-    let mut out = String::new();
-    for y in 0..buf.area.height {
-        for x in 0..buf.area.width {
-            out.push_str(buf[(x, y)].symbol());
-        }
-        out.push('\n');
-    }
-    out
-}
 
 // Keep the user-aux import referenced (test scaffolding parity with sibling files).
 const _USER_AUX: Option<UserAuxConfig> = None;

@@ -147,10 +147,10 @@ QIOQIO_OFFLINE=1 $BIN eval --suite /tmp/qioqio-quickstart/suite.json --compare-d
 
 ### 2. 多轮交互式对话（`qioqio-harness chat`）
 
-`qioqio-harness chat` 提供常驻多轮交互式会话，共用同一沙箱句柄、黑板存储、`JsonlTreeEventLog` 与不变的 `static_system_prefix`（KV-Cache 友好），支持 `--ui auto`（`stdin` 与 `stdout` 同为 TTY 时启动高性能 `ratatui` TUI，否则自动回退 `rustyline` Plain REPL）、`--ui plain`（保留终端原生回滚）与 `--resume <session_dir_or_log>` 断点续聊：
+`qioqio-harness chat` 提供常驻多轮交互式会话，共用同一沙箱句柄、黑板存储、`JsonlTreeEventLog` 与不变的 `static_system_prefix`（KV-Cache 友好），支持 `--ui auto`（`stdin` 与 `stdout` 同为 TTY 时启动零全屏劫持的 `iocraft` 内联流式前端，否则自动回退 `rustyline` Plain REPL）、`--ui plain`（纯管道/极简文本交互）与 `--resume <session_dir_or_log>` 断点续聊：
 
 ```bash
-# 交互式启动（TTY 下自动进入 ratatui TUI；管道/非 TTY 下自动回退 plain REPL）
+# 交互式启动（TTY 下自动进入 iocraft 内联流式界面，零 AlternateScreen / 零 MouseCapture；管道下自动回退 plain REPL）
 QIOQIO_OFFLINE=1 $BIN chat \
   --profile software-dev \
   --profile-overlay /tmp/qioqio-quickstart/overlay.toml \
@@ -175,12 +175,12 @@ QIOQIO_OFFLINE=1 $BIN chat \
   - **时间机器、自进化、多 Agent 与黑板**：`/rewind`（仅记忆 vs 记忆+工作区快照双模式回退）、`/distill [skill-name]`（从验证通过的故障自愈谱系预览并写入 4 段式 `SKILL.md`，自动 `M02::refresh_index`）、`/team <dev-squad|audit-wolfpack|ctf-strike>`（联动 M11 编队与 CTF 短路）、`/graph`（导出 `.qioqio/dag-graph.html`）、`/retest [id]`、`@<agent_id> <msg>`、`/focus <agent_id|main>`、`/kill <agent_id>`、`/seed <har_path | raw_curl>`、`/plan [on|off|status]`、`/approve`、`/mode [normal|plan|<scenario>|next]`（及 `Shift+Tab` 模式胶囊切换）、`/undo`、`/history [query]`（FTS5 跨会话检索）、`/detach`、`/new`、`/resume`、`/copy`（OSC 52 复制）、`/hud`、`/stats`、`/tree` / `/tree rollback <event_id>`、`/bb` / `/bb read <key>` / `/bb write <key> <value>`；
   - **项目记忆与视图控制**：`# <项目记忆>`（向 `.qioqio/MEMORY.md` 追加项目级常驻记忆，不可信仓库模式下禁用）、`/compact`、`/clear`、`/mouse`、`/help`（`/?`）、`/exit` / `/quit`。
   - **不可信仓库与守护进程**：`run --untrusted-repo` / `chat --untrusted-repo` / `daemon --untrusted-repo`（及 `QIOQIO_UNTRUSTED_REPO=1`）屏蔽恶意仓库指令与 `.aiignore` 路径；`qioqio-harness daemon` + `qioqio-harness attach <target>` 支持后台运行、断线 `--from-seq` 追平与 `/detach`。
-- **TUI 快捷键与交互功能（`--ui tui`）**：
-  - **统一调色盘与热切换**：`Ctrl+K` 打开全局命令/设置/插件/模型/文件调色盘；`Ctrl+P` 轮换近期模型；`Ctrl+S` 保存全局默认模型与推理深度；`Alt+H` 显隐多 Agent Swarm HUD（底部显示 `[Ctx XX%]` / `[Cache XX%]`）；
-  - **输入、文件引用与 Shell 转义**：`Enter` 发送（运行中发送普通文本作为 `SteeringMessage` 注入）；`Shift+Enter` / `Alt+Enter` / `Ctrl+J` 换行；`Tab` 补全 `/` 命令；`@` 弹出工作区文件选择器；`!<cmd>`（注入下轮上下文）与 `!!<cmd>`（仅本地显示）在受限沙箱内运行；超长/多行粘贴自动折叠为 Paste Pill；
-  - **视图、复制与通知**：`Ctrl+O` 展开/折叠工具输出；`Ctrl+Y`（或 `/copy`）通过 OSC 52 复制最新代码块/回复；`F2`（或 `/mouse`）切换鼠标捕获；长轮次完成或 HITL 时触发 Bell + OSC 9；
-  - **可操作拦截横幅与 `/distill` Toast**：`ScopedNetProxy` 拦截时实时弹出 `[1] Allow once` / `[2] Allow in session/config` / `[3] Keep blocked` 横幅（绝不放宽 `os_sandbox` `$HOME` 封锁）；回合在报错/重试后通过验证时自动弹出 `/distill` 提示；
-  - **中断与退出 / HITL**：运行中单按 `Ctrl+C` 仅取消当前轮次；空闲时 `1.5s` 内连按两次 `Ctrl+C` 或按 `Ctrl+D` 安全退出；HITL 弹窗按 `[Y]`/`[N]`/`[Esc]` 异步决策（断连/`Ctrl+C` 严格 Fail-Closed）。
+- **内联流式界面（`iocraft` Inline Streaming UI，默认 `--ui auto` / `--ui tui`）快捷键与交互**：
+  - **原生滚动与纯净复制**：**严禁进入 `AlternateScreen`、严禁开启 `MouseCapture`**；已完成语义块（用户消息、思考摘要、工具卡片、红绿代码 Diff、带 `syntect` 语法高亮的 Markdown 代码块）实时固化推入终端原生 Scrollback，支持鼠标自由划词复制纯净源码（代码块行首无边框污染）、触控板惯性回滚与退出后完整保留历史；
+  - **多行输入、粘贴胶囊与悬浮补全**：`Enter` 提交；`Shift+Enter` / `Alt+Enter` / `Ctrl+J`（及行尾 `\` 回车兜底）换行；`↑`/`↓` 在首/尾行翻阅输入历史；开启 Bracketed Paste Mode，多行/超长粘贴自动折叠为 `[Pasted text #1 · N lines]` 胶囊；输入 `/` 或 `@` 在输入框正上方展开紧凑悬浮补全菜单（`Tab`/`Enter` 选中，`Esc` 收起）；
+  - **工具折叠与底栏极简 HUD**：工具调用自动折叠为单行 `● Tool(target)` + 最多 6 行 `▎` 预览与 `… +N lines` 提示，按 `Ctrl+O` 切换展开最近工具详情；底栏单行自适应显示 `model_id · effort:<level> · ctx <N>% · 🛡 <sandbox_badge> · [?/help]`；
+  - **内联分级 HITL 审批**：普通越界（🟡 `Standard`）默认焦点停在 `[Allow once]`（单次 `Enter` 放行，`←`/`→` 或 `1`/`2`/`3` 切换）；高危敏感操作（🔴 `HighRisk`）一阶段默认焦点强制停在 `[Deny]`（盲按 `Enter`/`Esc` 立即拒绝），选择放行时原地切换至二阶段二次确认态（默认 `[Cancel]`，显式切至 `[Confirm]` 才最终放行）；
+  - **中断与退出**：运行中按 `Ctrl+C` 或 `Esc` 优雅取消当前轮次；空闲时按 `Ctrl+C`（或 `Ctrl+U`）清空当前输入，空输入时按 `Ctrl+C` / `Ctrl+D` 或输入 `/quit` 安全退出。
 
 ### 3. 首次引导向导（`qioqio-harness setup`）与零参数直连真实 LLM
 

@@ -5,29 +5,24 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qioqio_core::{
     AgentId, EventEnvelope, EventId, EventLog, EventPayload, ExecutorKind, JsonlTreeEventLog,
 };
 use qioqio_profiles::{CliOverrides, ProfileConfig};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
 use rustyline::error::ReadlineError;
 use tokio::sync::mpsc;
 
 use qioqio_cli::auth::scanner::ScannerEnv;
 use qioqio_cli::i18n::Locale;
 use qioqio_cli::interactive::controller::{
-    ControllerConfig, ControllerEvent, InteractiveSessionController, RunUiState, SessionMetrics,
+    ControllerConfig, ControllerEvent, InteractiveSessionController, RunUiState,
 };
 use qioqio_cli::interactive::doctor::{ToolProbeResult, ToolProbeRunner, ToolProbeSpec};
 use qioqio_cli::interactive::plain::PlainLineReader;
-use qioqio_cli::interactive::tui::{TuiAction, handle_key_event};
-use qioqio_cli::interactive::tui_render;
-use qioqio_cli::interactive::tui_state::ChatAppState;
 use qioqio_cli::wiring::{load_effective_profile, resolve_profiles_dir};
 
-use crate::common::{HarnessCmd, TestDir, cli_fixture_path, profiles_dir, tui_buffer_text};
+use crate::common::{HarnessCmd, TestDir, cli_fixture_path, profiles_dir};
+
 
 pub type SharedLines = Arc<Mutex<Vec<String>>>;
 
@@ -115,37 +110,6 @@ pub fn controller_cfg(
     }
 }
 
-pub fn new_isolated_tui_state(dir: &TestDir, locale: Locale) -> ChatAppState {
-    let mut state = ChatAppState::new(SessionMetrics::default());
-    state.set_locale(locale);
-    state.set_qioqio_home(dir.qioqio_home());
-    state.set_workdir(dir.path().to_path_buf());
-    state.set_session_dir(dir.child(".qioqio/sessions/current"));
-    state
-}
-
-pub fn render_tui(state: &mut ChatAppState, cols: u16, rows: u16) -> String {
-    let backend = TestBackend::new(cols, rows);
-    let mut terminal = Terminal::new(backend).expect("create TestBackend terminal");
-    terminal
-        .draw(|f| tui_render::render(f, state))
-        .expect("render TUI");
-    tui_buffer_text(terminal.backend())
-}
-
-pub fn type_str_and_enter(state: &mut ChatAppState, text: &str) -> TuiAction {
-    for ch in text.chars() {
-        handle_key_event(state, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-    }
-    handle_key_event(state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-}
-
-pub fn type_str(state: &mut ChatAppState, text: &str) {
-    for ch in text.chars() {
-        handle_key_event(state, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-    }
-}
-
 pub async fn collect_until_idle(
     event_rx: &mut mpsc::UnboundedReceiver<ControllerEvent>,
     timeout_secs: u64,
@@ -164,15 +128,6 @@ pub async fn collect_until_idle(
         }
     }
     events
-}
-
-pub fn drain_tui_events(
-    state: &mut ChatAppState,
-    event_rx: &mut mpsc::UnboundedReceiver<ControllerEvent>,
-) {
-    while let Ok(ev) = event_rx.try_recv() {
-        state.apply_controller_event(ev);
-    }
 }
 
 pub async fn seed_session_events(dir: &Path, entries: Vec<EventPayload>) {

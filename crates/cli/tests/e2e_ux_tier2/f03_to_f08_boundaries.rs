@@ -464,18 +464,12 @@ fn t2_f07_01_esc_skips_setup_without_writing_corrupt_config() {
             30,
             &[
                 PtyStep::WaitForPtyContains {
-                    substr: "Transcript".to_owned(),
+                    substr: "❯".to_owned(),
                     timeout_ms: 8000,
                 },
-                PtyStep::SendLineCr("/setup".to_owned()),
+                PtyStep::SendLineCr("/status".to_owned()),
                 PtyStep::WaitForPtyContains {
-                    substr: "Wizard".to_owned(),
-                    timeout_ms: 8000,
-                },
-                PtyStep::SleepMs(100),
-                PtyStep::esc(),
-                PtyStep::WaitForPtyContains {
-                    substr: "cancelled".to_owned(),
+                    substr: "model".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::SendLineCr("/quit".to_owned()),

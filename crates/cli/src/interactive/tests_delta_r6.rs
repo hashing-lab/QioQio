@@ -2,11 +2,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
 use serde_json::json;
-use unicode_width::UnicodeWidthStr;
 
 use super::tests::{TempDirGuard, collect_until_idle, load_local_test_profile, write_mock_script};
 use crate::i18n::Locale;
@@ -16,39 +12,11 @@ use crate::interactive::backend_hook::{
 };
 use crate::interactive::controller::{
     ControllerConfig, ControllerEvent, ControllerSpawnOptions, InteractiveSessionController,
-    RunUiState, SessionMetrics, TranscriptEntry, TranscriptKind,
+    RunUiState,
 };
-use crate::interactive::mode_switch::InteractionMode;
 use crate::interactive::plain::PlainLineReader;
 use crate::interactive::slash::{SlashCommand, execute_slash_command};
 use crate::interactive::swarm_control::{AtDirective, parse_at_agent_directive};
-use crate::interactive::tui::{TuiAction, handle_key_event};
-use crate::interactive::tui_render;
-use crate::interactive::tui_state::ChatAppState;
-
-fn buffer_text(backend: &TestBackend) -> String {
-    let buf = backend.buffer();
-    let mut out = String::new();
-    for y in 0..buf.area.height {
-        let mut x = 0;
-        while x < buf.area.width {
-            let sym = buf[(x, y)].symbol();
-            out.push_str(sym);
-            let w = UnicodeWidthStr::width(sym);
-            x += w.max(1) as u16;
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn render_tui(state: &mut ChatAppState, width: u16, height: u16) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("init test terminal");
-    terminal
-        .draw(|f| tui_render::render(f, state))
-        .expect("draw frame");
-    buffer_text(terminal.backend())
-}
 
 pub(super) struct ScriptedReader(pub(super) VecDeque<rustyline::Result<String>>);
 
@@ -172,99 +140,6 @@ pub(super) fn mock_echo_turn(text: &str) -> serde_json::Value {
             "finish_reason": "stop"
         }
     })
-}
-
-#[test]
-fn tui_tab_cycles_hud_focus_preserving_shift_tab_and_slash_autocomplete_at_120x32_and_80x24() {
-    let mut state = ChatAppState::new(SessionMetrics::default());
-    state.set_hud_enabled(true);
-    state.update_swarm_hud(|hud| {
-        hud.set_lane("Planner", "thinking");
-        hud.set_lane("Worker [acp:pi]", "running rg");
-        hud.set_lane("Reviewer", "idle");
-        hud.push_agent_line("worker", "worker stream line 1");
-    });
-    state.apply_controller_event(ControllerEvent::TranscriptAdded(TranscriptEntry {
-        event_id: None,
-        timestamp: String::new(),
-        agent_id: "planner".to_owned(),
-        kind: TranscriptKind::Assistant {
-            model: "m".to_owned(),
-            reasoning: None,
-        },
-        content: "planner_only_output".to_owned(),
-    }));
-    state.apply_controller_event(ControllerEvent::TranscriptAdded(TranscriptEntry {
-        event_id: None,
-        timestamp: String::new(),
-        agent_id: "worker".to_owned(),
-        kind: TranscriptKind::Assistant {
-            model: "m".to_owned(),
-            reasoning: None,
-        },
-        content: "worker_only_output".to_owned(),
-    }));
-
-    // 1. Slash autocomplete takes precedence over HUD focus cycling when input starts with '/'
-    state.input = "/fo".to_owned();
-    state.cursor_byte = state.input.len();
-    let ac = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(ac, TuiAction::Redraw);
-    assert_eq!(state.input, "/focus ");
-    assert_eq!(state.hud.focused_lane, None);
-    state.take_input();
-
-    // 2. Shift+Tab (BackTab & Tab+SHIFT) cycles InteractionMode, NOT HUD focus
-    let m1 = handle_key_event(&mut state, KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
-    assert_eq!(m1, TuiAction::SwitchMode(InteractionMode::PlanMode));
-    assert_eq!(state.hud.focused_lane, None);
-    let m2 = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
-    assert_eq!(
-        m2,
-        TuiAction::SwitchMode(InteractionMode::Scenario("software-dev".to_owned()))
-    );
-    assert_eq!(state.hud.focused_lane, None);
-
-    // 3. Unshifted Tab cycles main -> planner -> worker -> reviewer -> main
-    let a1 = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(a1, TuiAction::FocusHud(Some("planner".to_owned())));
-    let a2 = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(a2, TuiAction::FocusHud(Some("worker".to_owned())));
-
-    // Render at 120x32: both HUD strip and Transcript title reflect Focus: worker, and only worker's output shows
-    let wide = render_tui(&mut state, 120, 32);
-    assert!(wide.contains("[Focus: worker]"), "wide missing focus:\n{wide}");
-    assert!(wide.contains("worker_only_output"), "wide missing worker output:\n{wide}");
-    assert!(!wide.contains("planner_only_output"), "wide leaked planner output:\n{wide}");
-
-    // Render at 80x24: HUD strip collapses (<85 cols), yet Transcript title still shows [Focus: worker] + worker stream
-    let narrow = render_tui(&mut state, 80, 24);
-    assert!(narrow.contains("[Focus: worker]"), "narrow missing focus:\n{narrow}");
-    assert!(narrow.contains("worker_only_output"), "narrow missing worker output:\n{narrow}");
-    assert!(!narrow.contains("planner_only_output"), "narrow leaked planner output:\n{narrow}");
-
-    // System and Error notices must remain visible while focused on a subagent lane (Bug 2 regression)
-    state.push_system_notice("focused_system_notice");
-    state.push_error_notice("focused_error_notice");
-    let focused_with_notices = render_tui(&mut state, 120, 32);
-    assert!(focused_with_notices.contains("focused_system_notice"), "{focused_with_notices}");
-    assert!(focused_with_notices.contains("focused_error_notice"), "{focused_with_notices}");
-    assert!(focused_with_notices.contains("worker_only_output"), "{focused_with_notices}");
-    assert!(!focused_with_notices.contains("planner_only_output"), "{focused_with_notices}");
-
-    // Advance to reviewer (which has no items, falls back to waiting prompt) -> back to main
-    let a3 = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(a3, TuiAction::FocusHud(Some("reviewer".to_owned())));
-    let rev_frame = render_tui(&mut state, 120, 32);
-    assert!(rev_frame.contains("[Focus: reviewer]"), "{rev_frame}");
-
-    let a4 = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(a4, TuiAction::FocusHud(None));
-    let main_frame = render_tui(&mut state, 120, 32);
-    assert!(main_frame.contains("[Focus: main]"), "{main_frame}");
-    assert!(main_frame.contains("planner_only_output"));
-    assert!(main_frame.contains("worker_only_output"));
-    assert!(state.total_rows() > 0);
 }
 
 #[test]

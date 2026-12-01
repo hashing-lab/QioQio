@@ -23,6 +23,11 @@ pub enum PtyStep {
         substr: String,
         timeout_ms: u64,
     },
+    WaitForPtyContainsAfter {
+        anchor: String,
+        substr: String,
+        timeout_ms: u64,
+    },
     WaitForRawPtyContains {
         substr: String,
         timeout_ms: u64,

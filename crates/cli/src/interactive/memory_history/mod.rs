@@ -502,4 +502,3 @@ fn make_single_line_preview(raw: &str, max_chars: usize) -> String {
 mod fts;
 
 pub use fts::{build_history_palette_items, format_history_hits_plain, normalize_for_fts, sanitize_fts5_query};
-pub(crate) use fts::query_history_hits_for_ui;

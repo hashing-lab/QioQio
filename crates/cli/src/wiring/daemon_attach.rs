@@ -1,23 +1,23 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crossterm::event::{self, Event as CEvent, KeyCode, KeyModifiers};
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use iocraft::prelude::*;
 use qioqio_core::EventPayload;
 use qioqio_daemon::{
     AttachOptions, AttachTarget, AttachedSession, ClientFrame, IpcEndpoint, ServerFrame,
     SshTunnelConfig, attach_session, detach_session,
 };
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::mpsc;
 
 use crate::commands::{AttachArgs, ChatUiMode};
 use crate::interactive::{ResolvedUiMode, SharedLogSink, resolve_ui_mode};
+use crate::ui_iocraft::theme::{
+    ACCENT_PRIMARY, COLOR_DIM, COLOR_MUTED, COLOR_TEXT, PROMPT_GLYPH, hairline,
+    sanitize_terminal_text,
+};
 
 /// Parses an attach target string (`ws://`, `wss://`, `ssh://`, socket path, or `<session_id>`).
 pub fn parse_attach_target(
@@ -282,122 +282,208 @@ async fn run_attach_plain(
     Ok(())
 }
 
-async fn run_attach_tui(
-    mut session: AttachedSession,
+struct AttachRuntime {
+    session: AttachedSession,
     initial_prompt: Option<String>,
-) -> anyhow::Result<()> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    crossterm::execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    cmd_rx: mpsc::UnboundedReceiver<AttachUiCmd>,
+}
 
-    let mut lines = vec![format!(
-        "[attached session={} head_seq={}] (/detach to leave running in daemon)",
-        session.welcome.session_id, session.welcome.current_head_seq
-    )];
-    let mut input = String::new();
-    let mut last_hitl_id: Option<String> = None;
+enum AttachUiCmd {
+    SubmitLine(String),
+    CancelTurn,
+    Detach,
+}
 
-    if let Some(prompt) = initial_prompt.filter(|p| !p.trim().is_empty()) {
-        session
-            .send(&ClientFrame::FollowUp {
-                prompt,
-                attachments: Vec::new(),
-            })
-            .await?;
+#[derive(Default, Props)]
+struct InlineAttachProps {
+    session_id: String,
+    initial_seq: u64,
+    cmd_tx: Option<mpsc::UnboundedSender<AttachUiCmd>>,
+    runtime: Option<Arc<Mutex<Option<AttachRuntime>>>>,
+}
+
+#[component]
+fn InlineAttachApp(props: &InlineAttachProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    let mut system = hooks.use_context_mut::<SystemContext>();
+    let (stdout, _stderr) = hooks.use_output();
+    let (term_w, _) = hooks.use_terminal_size();
+    let width = usize::from(term_w.max(24));
+
+    let session_id = props.session_id.clone();
+    let initial_seq = props.initial_seq;
+    let cmd_tx = props.cmd_tx.clone();
+    let runtime_arc = props.runtime.clone();
+
+    let mut input = hooks.use_state(String::new);
+    let last_seq = hooks.use_state(move || initial_seq);
+    let should_exit = hooks.use_state(|| false);
+
+    let stdout_bg = stdout.clone();
+    let mut last_seq_bg = last_seq;
+    let mut should_exit_bg = should_exit;
+    hooks.use_future(async move {
+        let taken = runtime_arc
+            .as_ref()
+            .and_then(|slot| slot.lock().ok().and_then(|mut g| g.take()));
+        let Some(AttachRuntime {
+            mut session,
+            initial_prompt,
+            mut cmd_rx,
+        }) = taken
+        else {
+            return;
+        };
+
+        stdout_bg.println(format!(
+            "[attached session={} head_seq={}] (/detach or Ctrl+D to detach)",
+            session.welcome.session_id, session.welcome.current_head_seq
+        ));
+
+        if let Some(prompt) = initial_prompt.filter(|p| !p.trim().is_empty()) {
+            let _ = session
+                .send(&ClientFrame::FollowUp {
+                    prompt,
+                    attachments: Vec::new(),
+                })
+                .await;
+        }
+
+        let mut last_hitl_id: Option<String> = None;
+        loop {
+            tokio::select! {
+                frame_res = session.recv() => {
+                    match frame_res {
+                        Ok(Some(f)) => {
+                            if let ServerFrame::PendingHitl { request_id, .. } = &f {
+                                last_hitl_id = Some(request_id.clone());
+                            }
+                            last_seq_bg.set(session.last_received_seq);
+                            if let Some(text) = format_server_frame(&f) {
+                                stdout_bg.println(sanitize_terminal_text(&text));
+                            }
+                        }
+                        Ok(None) => {
+                            stdout_bg.println("[daemon stream closed]");
+                            break;
+                        }
+                        Err(err) => {
+                            stdout_bg.println(format!("[error] {err}"));
+                            break;
+                        }
+                    }
+                }
+                maybe_cmd = cmd_rx.recv() => {
+                    match maybe_cmd {
+                        Some(AttachUiCmd::SubmitLine(line)) => {
+                            match handle_attach_line(&line, &mut session, &last_hitl_id).await {
+                                Ok(true) => break,
+                                Ok(false) => {}
+                                Err(err) => stdout_bg.println(format!("[error] {err}")),
+                            }
+                        }
+                        Some(AttachUiCmd::CancelTurn) => {
+                            let _ = session
+                                .send(&ClientFrame::CancelCurrentTurn { target_agent: None })
+                                .await;
+                        }
+                        Some(AttachUiCmd::Detach) | None => {
+                            let _ = detach_session(&mut session).await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        should_exit_bg.set(true);
+    });
+
+    hooks.use_terminal_events(move |ev| {
+        let TerminalEvent::Key(key) = ev else {
+            return;
+        };
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match (key.code, ctrl) {
+            (KeyCode::Char('d') | KeyCode::Char('D'), true) => {
+                if let Some(tx) = &cmd_tx {
+                    let _ = tx.send(AttachUiCmd::Detach);
+                }
+            }
+            (KeyCode::Char('c') | KeyCode::Char('C'), true) => {
+                if let Some(tx) = &cmd_tx {
+                    let _ = tx.send(AttachUiCmd::CancelTurn);
+                }
+            }
+            (KeyCode::Enter, false) => {
+                let line = std::mem::take(&mut *input.write());
+                if let Some(tx) = &cmd_tx {
+                    let _ = tx.send(AttachUiCmd::SubmitLine(line));
+                }
+            }
+            (KeyCode::Backspace, false) => {
+                input.write().pop();
+            }
+            (KeyCode::Char(c), false) => {
+                input.write().push(c);
+            }
+            _ => {}
+        }
+    });
+
+    if should_exit.get() {
+        system.exit();
+        return element!(View).into_any();
     }
 
-    let result: anyhow::Result<()> = loop {
-        while let Ok(frame) =
-            tokio::time::timeout(Duration::from_millis(10), session.recv()).await
-        {
-            match frame {
-                Ok(Some(f)) => {
-                    if let ServerFrame::PendingHitl { request_id, .. } = &f {
-                        last_hitl_id = Some(request_id.clone());
-                    }
-                    if let Some(text) = format_server_frame(&f) {
-                        lines.push(text);
-                    }
-                }
-                Ok(None) => {
-                    lines.push("[daemon stream closed]".to_owned());
-                    break;
-                }
-                Err(err) => {
-                    lines.push(format!("[error] {err}"));
-                    break;
-                }
-            }
+    let rule = hairline(width);
+    let hud = format!(
+        "attach · session={} · seq={} · /detach /approve @agent",
+        sanitize_terminal_text(&session_id),
+        last_seq.get()
+    );
+    let line_text = sanitize_terminal_text(&input.read());
+
+    element! {
+        View(flex_direction: FlexDirection::Column, width: width as u32) {
+            Text(content: rule.clone(), color: COLOR_DIM)
+            MixedText(contents: vec![
+                MixedTextContent::new(PROMPT_GLYPH).color(ACCENT_PRIMARY).weight(Weight::Bold),
+                MixedTextContent::new(line_text).color(COLOR_TEXT),
+                MixedTextContent::new(" ").invert(),
+            ])
+            Text(content: rule, color: COLOR_DIM)
+            Text(content: hud, color: COLOR_MUTED, wrap: TextWrap::NoWrap)
         }
+    }
+    .into_any()
+}
 
-        let header = format!(
-            " qioqio-attach | session={} | seq={} | /detach ",
-            session.welcome.session_id, session.last_received_seq
-        );
-        terminal.draw(|f| {
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1),
-                    Constraint::Min(4),
-                    Constraint::Length(3),
-                ])
-                .split(f.area());
-            f.render_widget(
-                Paragraph::new(header)
-                    .style(Style::default().bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD)),
-                chunks[0],
-            );
-            let visible = lines.iter().rev().take(chunks[1].height as usize).rev().cloned().collect::<Vec<_>>().join("\n");
-            f.render_widget(
-                Paragraph::new(visible)
-                    .wrap(Wrap { trim: false })
-                    .block(Block::default().borders(Borders::ALL).title("Daemon Stream")),
-                chunks[1],
-            );
-            f.render_widget(
-                Paragraph::new(input.as_str())
-                    .block(Block::default().borders(Borders::ALL).title("Input (/detach, /approve, @agent)")),
-                chunks[2],
-            );
-        })?;
-
-        if event::poll(Duration::from_millis(40))?
-            && let CEvent::Key(key) = event::read()?
-        {
-            match (key.code, key.modifiers) {
-                (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
-                    let _ = detach_session(&mut session).await;
-                    break Ok(());
-                }
-                (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                    let _ = session
-                        .send(&ClientFrame::CancelCurrentTurn { target_agent: None })
-                        .await;
-                }
-                (KeyCode::Enter, _) => {
-                    let line = std::mem::take(&mut input);
-                    if handle_attach_line(&line, &mut session, &last_hitl_id).await? {
-                        break Ok(());
-                    }
-                }
-                (KeyCode::Backspace, _) => {
-                    input.pop();
-                }
-                (KeyCode::Char(c), _) => {
-                    input.push(c);
-                }
-                _ => {}
-            }
-        }
-    };
-
-    let _ = disable_raw_mode();
-    let _ = crossterm::execute!(terminal.backend_mut(), LeaveAlternateScreen);
-    let _ = terminal.show_cursor();
-    result
+async fn run_attach_tui(
+    session: AttachedSession,
+    initial_prompt: Option<String>,
+) -> anyhow::Result<()> {
+    let session_id = session.welcome.session_id.to_string();
+    let initial_seq = session.last_received_seq;
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let runtime = Arc::new(Mutex::new(Some(AttachRuntime {
+        session,
+        initial_prompt,
+        cmd_rx,
+    })));
+    element! {
+        InlineAttachApp(
+            session_id: session_id,
+            initial_seq: initial_seq,
+            cmd_tx: Some(cmd_tx),
+            runtime: Some(runtime),
+        )
+    }
+    .render_loop()
+    .ignore_ctrl_c()
+    .await?;
+    Ok(())
 }
 
 /// Runs `qioqio-harness attach <target>` using `qioqio-daemon::attach_session` + `--ui tui|plain`.

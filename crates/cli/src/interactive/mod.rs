@@ -27,7 +27,6 @@ pub mod onboarding;
 pub mod onboarding_options;
 pub mod palette;
 pub mod palette_items;
-pub mod palette_render;
 pub mod paste_pill;
 pub mod plain;
 pub mod plain_io;
@@ -47,14 +46,6 @@ pub mod skill_telemetry;
 pub mod slash;
 pub mod slash_pickers;
 pub mod swarm_control;
-pub mod tui;
-mod tui_keys;
-pub mod tui_modal;
-pub mod tui_palette;
-pub mod tui_render;
-pub mod tui_state;
-pub mod tui_state_ops;
-pub mod tui_text;
 pub mod turn_exec;
 #[cfg(test)]
 mod tests;
@@ -79,10 +70,6 @@ mod tests_history;
 #[cfg(test)]
 mod tests_m2;
 #[cfg(test)]
-mod tests_m3;
-#[cfg(test)]
-mod tests_m4;
-#[cfg(test)]
 mod tests_m4_micro;
 #[cfg(test)]
 mod tests_m5;
@@ -92,8 +79,6 @@ mod tests_pickers;
 mod tests_m5_distill;
 #[cfg(test)]
 mod tests_plain;
-#[cfg(test)]
-mod tests_tui;
 #[cfg(test)]
 mod tests_selfheal;
 #[cfg(test)]
@@ -105,7 +90,6 @@ mod tests_v071_output_ceiling;
 
 use std::io::{self, IsTerminal};
 use std::path::Path;
-use std::sync::Arc;
 
 use qioqio_profiles::CliOverrides;
 
@@ -193,7 +177,7 @@ fn has_explicit_cli_profile_arg() -> bool {
     })
 }
 
-/// Interactive `qioqio-harness chat` entrypoint dispatching to `ratatui` TUI or `rustyline` REPL.
+/// Interactive `qioqio-harness chat` entrypoint dispatching to the `iocraft` inline streaming UI or `rustyline` REPL.
 pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result<()> {
     if !args.workdir.exists() || !args.workdir.is_dir() {
         anyhow::bail!(
@@ -334,27 +318,27 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
     let (controller, event_rx, hitl_rx) =
         InteractiveSessionController::spawn_with_options(cfg, spawn_opts).await?;
 
-    // Unified dispatch: both frontends attach through the thin `UiFrontend`
-    // adapter layer. Protocol-native frontends (headless tests, the upcoming
-    // iocraft inline UI) attach through `ui_core::UiController` instead.
-    let frontend: Box<dyn crate::ui_core::UiFrontend> = match resolved_ui {
+    // Unified dispatch: interactive TTY mode runs the protocol-native `iocraft`
+    // inline streaming frontend over `ui_core::UiController`; `--ui plain` and
+    // non-TTY pipes use `PlainUiFrontend`.
+    let mut _tui_log_guard: Option<LogSinkGuard> = None;
+    let res = match resolved_ui {
         ResolvedUiMode::Tui => {
             let log_path = controller.session_dir().join("session.log");
-            let log_guard = log_sink.redirect_to_file(&log_path, 512)?;
+            _tui_log_guard = Some(log_sink.redirect_to_file(&log_path, 512)?);
             tracing::info!(
                 session_id = %controller.session_id(),
                 profile = %profile.scenario.id,
-                "starting interactive TUI session"
+                "starting interactive iocraft inline session"
             );
-            Box::new(tui::TuiUiFrontend::new(
-                controller.clone(),
-                event_rx,
-                hitl_rx,
-                Arc::clone(log_guard.ring()),
+            let frontend = Box::new(crate::ui_iocraft::IocraftFrontend::new(
+                args.workdir.clone(),
+                locale,
                 initial_prompt,
                 should_auto_setup,
-                log_guard,
-            ))
+                None,
+            ));
+            crate::ui_core::run_headless_session(&controller, event_rx, hitl_rx, frontend).await
         }
         ResolvedUiMode::Plain => {
             tracing::info!(
@@ -362,24 +346,26 @@ pub async fn run_chat(args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Result
                 profile = %profile.scenario.id,
                 "starting interactive plain REPL session"
             );
-            Box::new(plain::PlainUiFrontend::new(
-                controller.clone(),
-                event_rx,
-                hitl_rx,
-                initial_prompt,
-                should_auto_setup,
-            ))
+            let frontend: Box<dyn crate::ui_core::UiFrontend> =
+                Box::new(plain::PlainUiFrontend::new(
+                    controller.clone(),
+                    event_rx,
+                    hitl_rx,
+                    initial_prompt,
+                    should_auto_setup,
+                ));
+            let (action_tx, protocol_event_rx, snapshot_rx) =
+                crate::ui_core::frontend::detached_protocol_channels();
+            let r = frontend.run(action_tx, protocol_event_rx, snapshot_rx).await;
+            let _ = controller.shutdown().await;
+            r
         }
     };
-    let (action_tx, protocol_event_rx, snapshot_rx) =
-        crate::ui_core::frontend::detached_protocol_channels();
-    let res = frontend.run(action_tx, protocol_event_rx, snapshot_rx).await;
-    let _ = controller.shutdown().await;
     match resolved_ui {
         ResolvedUiMode::Tui => {
             tracing::info!(
                 session_id = %controller.session_id(),
-                "ended interactive TUI session"
+                "ended interactive iocraft inline session"
             );
         }
         ResolvedUiMode::Plain => {

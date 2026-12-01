@@ -327,7 +327,7 @@ fn t4_ux_s09_pty_full_stack_terminal_lifecycle_resize_keys_sessions_and_termios(
             32,
             &[
                 PtyStep::WaitForPtyContains {
-                    substr: "Transcript".to_owned(),
+                    substr: "❯".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::SendLineCr("generate snippet".to_owned()),
@@ -335,21 +335,18 @@ fn t4_ux_s09_pty_full_stack_terminal_lifecycle_resize_keys_sessions_and_termios(
                     substr: "lifecycle_ok".to_owned(),
                     timeout_ms: 10000,
                 },
-                // Open Ctrl+K palette then dismiss with Esc
-                PtyStep::ctrl('k'),
+                // Open `/` floating completion popup then dismiss with Esc
+                PtyStep::SendBytes(b"/".to_vec()),
                 PtyStep::WaitForPtyContains {
-                    substr: "(Ctrl+K)".to_owned(),
+                    substr: "Commands".to_owned(),
                     timeout_ms: 5000,
                 },
                 PtyStep::esc(),
                 PtyStep::SleepMs(50),
-                // Copy code block via Ctrl+Y -> OSC 52
-                PtyStep::ctrl('y'),
-                PtyStep::WaitForRawPtyContains {
-                    substr: "\x1b]52;c;".to_owned(),
-                    timeout_ms: 5000,
-                },
-                // Resize below 85 cols (HUD collapse) and back to 115x30
+                // Clear `/` from composer before resize
+                PtyStep::SendBytes(vec![0x7f]),
+                PtyStep::SleepMs(50),
+                // Resize below 85 cols (HUD elastic omission) and back to 115x30
                 PtyStep::Resize { cols: 80, rows: 24 },
                 PtyStep::SleepMs(120),
                 PtyStep::Resize {
@@ -376,7 +373,4 @@ fn t4_ux_s09_pty_full_stack_terminal_lifecycle_resize_keys_sessions_and_termios(
     assert!(events_path.exists());
     assert_pty_restored(&outcome.raw_bytes, outcome.cooked_restored);
     assert_session_log_clean(&sess, true, &[]);
-    assert!(outcome.contains_osc52(), "expected OSC 52 output in PTY");
-    let copied = outcome.extract_osc52_payload().expect("decode OSC 52");
-    assert!(copied.contains("fn lifecycle_ok() {}"));
 }

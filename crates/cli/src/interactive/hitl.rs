@@ -5,9 +5,41 @@ use qioqio_plugins::m10_safety_guard::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::interactive::tui_text::{
-    next_char_boundary, prev_char_boundary, text_backspace, text_insert_char,
-};
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    if idx == 0 {
+        return 0;
+    }
+    let mut i = idx.min(s.len()).saturating_sub(1);
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    let mut i = idx.saturating_add(1);
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i.min(s.len())
+}
+
+fn text_insert_char(buf: &mut String, cursor_byte: &mut usize, ch: char) {
+    let pos = (*cursor_byte).min(buf.len());
+    buf.insert(pos, ch);
+    *cursor_byte = pos + ch.len_utf8();
+}
+
+fn text_backspace(buf: &mut String, cursor_byte: &mut usize) {
+    if *cursor_byte > 0 && *cursor_byte <= buf.len() {
+        let prev = prev_char_boundary(buf, *cursor_byte);
+        buf.drain(prev..*cursor_byte);
+        *cursor_byte = prev;
+    }
+}
 
 /// Active modal overlay waiting for a synchronous operator decision via `ChannelHitlApprover`.
 #[derive(Debug)]

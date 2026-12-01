@@ -4,7 +4,7 @@
 //! # Dependency rule (one-way, enforced)
 //!
 //! ```text
-//!   UiFrontend (ratatui / iocraft / test mock)  ← only paints & emits
+//!   UiFrontend (iocraft / plain / test mock)  ← only paints & emits
 //!        │  UiAction            ▲ UiEvent + UiViewSnapshot (watch)
 //!        ▼                      │
 //!   UiController ──► InteractiveSessionController ──► agent engine

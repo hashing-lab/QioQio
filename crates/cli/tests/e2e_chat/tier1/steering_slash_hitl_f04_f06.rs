@@ -22,7 +22,7 @@ fn t1_f04_01_mid_run_steering_records_steering_inject_and_skips_wave2() {
         30,
         &[
             PtyStep::WaitForPtyContains {
-                substr: "Transcript".to_owned(),
+                substr: "❯".to_owned(),
                 timeout_ms: 8000,
             },
             PtyStep::SendLineCr("start task".to_owned()),
@@ -31,7 +31,11 @@ fn t1_f04_01_mid_run_steering_records_steering_inject_and_skips_wave2() {
                 timeout_ms: 10000,
             },
             PtyStep::SendLineCr("prioritize module B".to_owned()),
-            PtyStep::SleepMs(250),
+            PtyStep::WaitForPtyContains {
+                substr: "prioritize module B".to_owned(),
+                timeout_ms: 8000,
+            },
+            PtyStep::SleepMs(150),
             PtyStep::WriteFile {
                 path: dir.child(".steer_sent"),
                 content: "1".to_owned(),
@@ -95,7 +99,7 @@ fn t1_f04_02_multiple_steering_messages_queued_fifo() {
         30,
         &[
             PtyStep::WaitForPtyContains {
-                substr: "Transcript".to_owned(),
+                substr: "❯".to_owned(),
                 timeout_ms: 8000,
             },
             PtyStep::SendLineCr("start".to_owned()),
@@ -104,9 +108,16 @@ fn t1_f04_02_multiple_steering_messages_queued_fifo() {
                 timeout_ms: 10000,
             },
             PtyStep::SendLineCr("steer_first".to_owned()),
-            PtyStep::SleepMs(100),
+            PtyStep::WaitForPtyContains {
+                substr: "steer_first".to_owned(),
+                timeout_ms: 8000,
+            },
             PtyStep::SendLineCr("steer_second".to_owned()),
-            PtyStep::SleepMs(250),
+            PtyStep::WaitForPtyContains {
+                substr: "steer_second".to_owned(),
+                timeout_ms: 8000,
+            },
+            PtyStep::SleepMs(150),
             PtyStep::WriteFile {
                 path: dir.child(".steer_sent"),
                 content: "1".to_owned(),

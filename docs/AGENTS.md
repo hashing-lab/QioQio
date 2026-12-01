@@ -12,7 +12,7 @@ Rust Edition 2024 10-crate workspace (`qioqio-*`, binary `qioqio-harness`, env `
 - `crates/daemon/` (`qioqio-daemon`): Background session daemon server, local IPC (`.sock`/Named Pipe), `--stdio`, WebSocket, outbound redactor, webhook notifier, incremental attach/detach client.
 - `crates/profiles/` (`qioqio-profiles`): 5-layer TOML loader (`$unset`/`$append`, `$QIOQIO_HOME`, `UserAuxConfig`), 4-D `TaskRecommender`.
 - `crates/evals/` (`qioqio-evals`): Offline ablation & Deletion Test runner (`Pass@1`, `pass^k`, comparison delta).
-- `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): 13 CLI subcommands (incl. headless `curate`), `src/{commands.rs,auth/,i18n/,policy/,wiring/}`, `src/interactive/` (`InteractiveSessionController`, `LiveEngineBackendHook`, `ChannelHitlApprover`, `ratatui` TUI, `rustyline` plain REPL, `SharedLogSink`, `interception`, `distill`), opaque-box `e2e_*` suites (`tests/`).
+- `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): 13 CLI subcommands (incl. headless `curate`), `src/{commands.rs,auth/,i18n/,policy/,wiring/}`, `src/ui_core/` (headless protocol & `ComposerCore`), `src/ui_iocraft/` (`iocraft` + `syntect` inline streaming UI), `src/interactive/` (`InteractiveSessionController`, `LiveEngineBackendHook`, `ChannelHitlApprover`, `rustyline` plain REPL, `SharedLogSink`, `interception`, `distill`), opaque-box `e2e_*` suites (`tests/`).
 
 ## Profiles, Evals & Fixtures
 - `profiles/models/`: `claude.toml`, `openai-codex.toml`, `deepseek-gemini.toml`.

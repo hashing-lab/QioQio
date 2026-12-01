@@ -3,24 +3,19 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qioqio_core::EventPayload;
 use qioqio_profiles::{CliOverrides, NetworkPolicy};
 use qioqio_sandbox::net_proxy::{ScopedNetProxy, ScopedNetworkPolicy};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
 use rustyline::error::ReadlineError;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use unicode_width::UnicodeWidthStr;
 
 use super::tests::{TempDirGuard, collect_until_idle, load_local_test_profile, write_mock_script};
 use crate::i18n::Locale;
 use crate::interactive::controller::{
-    ControllerConfig, ControllerEvent, InteractiveSessionController, SessionMetrics,
+    ControllerConfig, ControllerEvent, InteractiveSessionController,
 };
-use crate::interactive::distill::PendingDistillSkill;
 use crate::interactive::interception::{
     InterceptionBanner, InterceptionChoice, InterceptionKind, extract_target_host,
     handle_net_interception_choice, persist_allowed_domain,
@@ -28,9 +23,6 @@ use crate::interactive::interception::{
 use crate::interactive::plain::{PlainInputDriver, PlainLineReader, run_plain_with_driver};
 use crate::interactive::settings::SettingScope;
 use crate::interactive::slash::{SlashCommand, execute_slash_command};
-use crate::interactive::tui::{TuiAction, handle_key_event};
-use crate::interactive::tui_render;
-use crate::interactive::tui_state::ChatAppState;
 use crate::wiring::{load_effective_profile_5layer_with, resolve_profiles_dir};
 
 struct ScriptedPlainReader {
@@ -83,30 +75,6 @@ async fn send_proxy_http_get(proxy_port: u16, token: &str, target_port: u16) -> 
     let mut out = Vec::new();
     let _ = s.read_to_end(&mut out).await;
     String::from_utf8_lossy(&out).into_owned()
-}
-
-fn buffer_text(backend: &TestBackend) -> String {
-    let buf = backend.buffer();
-    let mut out = String::new();
-    for y in 0..buf.area.height {
-        let mut x = 0;
-        while x < buf.area.width {
-            let sym = buf[(x, y)].symbol();
-            out.push_str(sym);
-            let w = UnicodeWidthStr::width(sym);
-            x += w.max(1) as u16;
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn render_tui(state: &mut ChatAppState, width: u16, height: u16) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("init test terminal");
-    terminal
-        .draw(|f| tui_render::render(f, state))
-        .expect("draw frame");
-    buffer_text(terminal.backend())
 }
 
 #[test]
@@ -389,77 +357,6 @@ async fn controller_scoped_proxy_interception_allows_retry_and_preserves_home_bl
     assert!(m10_ack.contains("remains active") || m10_ack.contains("保持生效"));
 
     ctrl.shutdown().await.unwrap();
-}
-
-#[test]
-fn tui_interception_banner_and_distill_modal_render_and_keys() {
-    let mut state = ChatAppState::new(SessionMetrics::default());
-
-    // 1. ScopedNetProxy banner
-    state.push_net_interception_banner("api.blocked.test", "domain not in allowlist");
-    let frame1 = render_tui(&mut state, 120, 35);
-    assert!(frame1.contains("api.blocked.test"), "frame:\n{frame1}");
-    assert!(frame1.contains("[1]") && frame1.contains("[2]") && frame1.contains("[3]"));
-
-    // Invalid key '9', Esc, duplicate Esc must not panic
-    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE));
-    let a_esc = handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert_eq!(a_esc, TuiAction::Redraw);
-    assert!(state.pending_interception.is_none());
-    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-
-    // Empty composer '2' resolves interception; non-empty composer types normally
-    state.push_net_interception_banner("api.test.local:443", "blocked");
-    state.take_input();
-    let action_2 = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
-    assert!(matches!(
-        action_2,
-        TuiAction::ResolveInterception {
-            choice: InterceptionChoice::AllowSession,
-            ..
-        }
-    ));
-
-    state.push_net_interception_banner("api.test.local:443", "blocked");
-    state.insert_str("hello ");
-    let action_typed =
-        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
-    assert_eq!(action_typed, TuiAction::Redraw);
-    assert_eq!(state.input, "hello 1");
-    assert!(state.pending_interception.is_some());
-    state.pending_interception = None;
-    state.take_input();
-
-    // 2. M10Policy banner
-    state.push_m10_interception_banner("bash_pty", "high-risk operation blocked by M10");
-    let frame2 = render_tui(&mut state, 120, 35);
-    assert!(frame2.contains("M10") && frame2.contains("bash_pty"), "frame:\n{frame2}");
-
-    // 3. /distill preview modal + Enter/Esc
-    state.pending_interception = None;
-    let pending = PendingDistillSkill {
-        skill_name: "fix-build".to_owned(),
-        target_path: "ws/.agents/skills/fix-build/SKILL.md".into(),
-        already_exists: true,
-        markdown: "---\nname: fix-build\ndescription: demo\n---\n\n## When to Use\n- Demo\n"
-            .to_owned(),
-    };
-    state.preview_distill_skill(pending.clone());
-    let frame3 = render_tui(&mut state, 120, 35);
-    assert!(frame3.contains("Distill") && frame3.contains("When to Use"), "frame:\n{frame3}");
-    assert!(frame3.contains("overwritten"), "expected overwrite warning:\n{frame3}");
-
-    assert_eq!(
-        handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-        TuiAction::Redraw
-    );
-    assert!(state.pending_distill.is_none());
-
-    state.preview_distill_skill(pending);
-    assert!(matches!(
-        handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        TuiAction::ConfirmDistill(_)
-    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

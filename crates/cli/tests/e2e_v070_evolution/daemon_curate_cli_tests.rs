@@ -82,7 +82,12 @@ async fn v070_idle_hint_prompt_daemon_idle_and_off_modes() {
 }
 
 #[test]
-fn v070_tui_curate_and_patch_modals_render_and_confirm() {
+fn v070_iocraft_curate_and_patch_confirm_cards_render_and_confirm() {
+    use iocraft::prelude::{KeyCode, KeyEvent, KeyEventKind};
+    use qioqio_cli::ui_core::{ConfirmKind, ConfirmPrompt};
+    use qioqio_cli::ui_iocraft::approval_view::{ConfirmCardState, render_confirm_card};
+    use qioqio_cli::ui_iocraft::theme::render_element_to_plain;
+
     let plan = CuratorPlan {
         generated_at: "2026-11-29T00:00:00.000Z".to_owned(), archive_stamp: "20261129-000000".to_owned(),
         keeps: BTreeMap::from([("pinned-skill".to_owned(), KeepReason::Pinned)]),
@@ -94,25 +99,32 @@ fn v070_tui_curate_and_patch_modals_render_and_confirm() {
         original_markdown: "a\n".to_owned(), patched_markdown: "a\nb\n".to_owned(),
         diff_preview: "--- a/x\n+++ b/x\n@@ -1,1 +1,2 @@\n a\n+b\n".to_owned(), sanitized_count: 2,
     };
-    let key = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
-    let mut state = ChatAppState::new(SessionMetrics::default());
-    state.preview_curate_plan(plan.clone());
-    let rendered = render_to_string(&mut state);
-    assert!(rendered.contains("Curator Plan (/curate)") && rendered.contains("pinned-skill") && rendered.contains("REPORT_BODY_SENTINEL"), "{rendered}");
-    assert!(matches!(handle_key_event(&mut state, key(KeyCode::Esc)), TuiAction::Redraw) && state.pending_curate.is_none());
-    state.preview_curate_plan(plan.clone());
-    assert!(matches!(handle_key_event(&mut state, key(KeyCode::Enter)), TuiAction::ConfirmCurate(p) if p == plan));
-    state.preview_skill_patch(patch.clone());
-    let rendered = render_to_string(&mut state);
-    assert!(rendered.contains("Distill Patch Preview (/distill)") && rendered.contains("+b") && rendered.contains("stripped 2"), "{rendered}");
-    assert!(matches!(handle_key_event(&mut state, key(KeyCode::Char('n'))), TuiAction::Redraw) && state.pending_skill_patch.is_none());
-    state.preview_skill_patch(patch.clone());
-    assert!(matches!(handle_key_event(&mut state, key(KeyCode::Char('y'))), TuiAction::ConfirmSkillPatch(p) if p == patch));
-    // Idle hint banner renders above the composer while idle and clears when a turn starts.
-    state.set_curate_hint(Some("HINT_SENTINEL /curate".to_owned()));
-    assert!(render_to_string(&mut state).contains("HINT_SENTINEL"));
-    state.apply_controller_event(ControllerEvent::StatusChanged(RunUiState::Running));
-    assert!(state.curate_hint.is_none());
+    let key = |code: KeyCode| KeyEvent::new(KeyEventKind::Press, code);
+
+    let curate_preview = format_curate_preview_plain(&plan, Locale::EnUs);
+    let mut curate_card = ConfirmCardState::new(ConfirmPrompt {
+        id: 1,
+        kind: ConfirmKind::Curate,
+        preview: curate_preview,
+    });
+    let mut curate_el = render_confirm_card(&curate_card, 110);
+    let rendered = render_element_to_plain(&mut curate_el, 110);
+    assert!(rendered.contains("Execute curate plan?") && rendered.contains("REPORT_BODY_SENTINEL"), "{rendered}");
+    assert_eq!(curate_card.handle_key(&key(KeyCode::Esc)), Some(false));
+    assert_eq!(curate_card.handle_key(&key(KeyCode::Char('y'))), Some(true));
+
+    let patch_preview = format_skill_patch_preview_plain(&patch, Locale::EnUs);
+    let mut patch_card = ConfirmCardState::new(ConfirmPrompt {
+        id: 2,
+        kind: ConfirmKind::SkillPatch,
+        preview: patch_preview,
+    });
+    let mut patch_el = render_confirm_card(&patch_card, 110);
+    let rendered_patch = render_element_to_plain(&mut patch_el, 110);
+    assert!(rendered_patch.contains("Install skill patch?") && rendered_patch.contains("+b"), "{rendered_patch}");
+    assert_eq!(patch_card.handle_key(&key(KeyCode::Char('n'))), Some(false));
+    assert_eq!(patch_card.handle_key(&key(KeyCode::Char('y'))), Some(true));
+
     let plain = format_curate_preview_plain(&plan, Locale::ZhCn);
     assert!(plain.contains("馆长巡检计划") && plain.contains("执行（可逆归档）") && plain.contains("REPORT_BODY_SENTINEL"), "{plain}");
     let patch_plain = format_skill_patch_preview_plain(&patch, Locale::ZhCn);

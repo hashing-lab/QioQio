@@ -129,7 +129,7 @@ fn t1_f08_01_tui_pty_starts_and_exits_cleanly_on_quit() {
         30,
         &[
             PtyStep::WaitForPtyContains {
-                substr: "Transcript".to_owned(),
+                substr: "❯".to_owned(),
                 timeout_ms: 8000,
             },
             PtyStep::SendLineCr("/quit".to_owned()),
@@ -138,7 +138,7 @@ fn t1_f08_01_tui_pty_starts_and_exits_cleanly_on_quit() {
     );
 
     assert_eq!(outcome.status_code, 0);
-    assert!(outcome.text_lossy().contains("\x1b[?1049l"));
+    assert_pty_restored(&outcome.raw_bytes, outcome.cooked_restored);
 }
 
 #[test]
@@ -162,7 +162,7 @@ fn t1_f08_02_tui_auto_selects_tui_in_pty_and_writes_session_log() {
             30,
             &[
                 PtyStep::WaitForPtyContains {
-                    substr: "Transcript".to_owned(),
+                    substr: "❯".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::SendLineCr("hello".to_owned()),
@@ -179,8 +179,9 @@ fn t1_f08_02_tui_auto_selects_tui_in_pty_and_writes_session_log() {
 
     assert_eq!(outcome.status_code, 0);
     let raw = outcome.text_lossy();
-    assert!(raw.contains("\x1b[?1049h"));
-    assert!(raw.contains("\x1b[?1049l"));
+    // Inline streaming iron law: never enter AlternateScreen or MouseCapture.
+    assert!(!raw.contains("\x1b[?1049h"));
+    assert_pty_restored(&outcome.raw_bytes, outcome.cooked_restored);
     assert_session_log_clean(&sess, true, &[]);
     assert_stdout_free_of_tracing(&outcome.stripped_text());
 }
@@ -201,7 +202,7 @@ fn t1_f08_03_tui_pty_restores_terminal_termios_on_exit() {
         30,
         &[
             PtyStep::WaitForPtyContains {
-                substr: "Transcript".to_owned(),
+                substr: "❯".to_owned(),
                 timeout_ms: 8000,
             },
             PtyStep::SendLineCr("/quit".to_owned()),
@@ -230,7 +231,7 @@ fn t1_f08_04_tui_pty_multi_turn_and_slash_stats_smoke() {
         30,
         &[
             PtyStep::WaitForPtyContains {
-                substr: "Transcript".to_owned(),
+                substr: "❯".to_owned(),
                 timeout_ms: 8000,
             },
             PtyStep::SendLineCr("turn1".to_owned()),
@@ -258,7 +259,7 @@ fn t1_f08_04_tui_pty_multi_turn_and_slash_stats_smoke() {
 }
 
 #[test]
-fn t1_f08_05_tui_pty_f2_mouse_toggle_and_ctrl_d_exit() {
+fn t1_f08_05_tui_pty_zero_mouse_capture_and_ctrl_d_exit() {
     let dir = TestDir::new("chat_t1_f08_05");
     let sess = dir.child("sess");
 
@@ -273,13 +274,8 @@ fn t1_f08_05_tui_pty_f2_mouse_toggle_and_ctrl_d_exit() {
         30,
         &[
             PtyStep::WaitForPtyContains {
-                substr: "Transcript".to_owned(),
+                substr: "❯".to_owned(),
                 timeout_ms: 8000,
-            },
-            PtyStep::SendBytes(b"\x1bOQ".to_vec()),
-            PtyStep::WaitForPtyContains {
-                substr: "Mouse capture disabled".to_owned(),
-                timeout_ms: 5000,
             },
             PtyStep::SendBytes(vec![0x04]),
         ],
@@ -287,7 +283,6 @@ fn t1_f08_05_tui_pty_f2_mouse_toggle_and_ctrl_d_exit() {
     );
 
     assert_eq!(outcome.status_code, 0);
-    assert!(outcome.text_lossy().contains("\x1b[?1000l"));
     assert_pty_restored(&outcome.raw_bytes, outcome.cooked_restored);
 }
 

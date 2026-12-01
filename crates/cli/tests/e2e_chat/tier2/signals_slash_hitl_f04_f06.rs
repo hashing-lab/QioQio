@@ -44,7 +44,7 @@ fn t2_f04_02_double_ctrl_c_when_idle_exits_cleanly() {
         30,
         &[
             PtyStep::WaitForPtyContains {
-                substr: "Transcript".to_owned(),
+                substr: "❯".to_owned(),
                 timeout_ms: 8000,
             },
             PtyStep::SendBytes(vec![0x03]),
@@ -78,7 +78,7 @@ fn t2_f04_03_slash_command_while_running_not_injected_as_steering() {
         30,
         &[
             PtyStep::WaitForPtyContains {
-                substr: "Transcript".to_owned(),
+                substr: "❯".to_owned(),
                 timeout_ms: 8000,
             },
             PtyStep::SendLineCr("start".to_owned()),

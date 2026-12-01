@@ -1,12 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
-
 use crate::i18n::{Locale, TextKey, tr};
 use crate::interactive::history::SessionMetrics;
 
@@ -301,116 +295,6 @@ pub fn format_ctx_cache_badge(
         base.push_str(&tag);
     }
     base
-}
-
-fn mini_bar(used: u64, max: u64, width: usize) -> String {
-    let filled = if max == 0 {
-        0
-    } else {
-        let ratio = (used.min(max) as f64) / (max as f64);
-        ((ratio * (width as f64)).round() as usize).min(width)
-    };
-    let empty = width.saturating_sub(filled);
-    format!("{}{}", "█".repeat(filled), "░".repeat(empty))
-}
-
-/// Renders the compact 2-line collapsible Swarm HUD strip.
-pub fn render_swarm_hud(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    hud: &SwarmHudState,
-    metrics: &SessionMetrics,
-    locale: Locale,
-) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-
-    let lanes_txt = hud.format_lanes_line(locale);
-    let step_bar = mini_bar(hud.steps as u64, hud.max_steps as u64, 6);
-    let steps = hud.steps.max(metrics.step_count);
-    let max_steps = hud.max_steps.max(1);
-    let tokens = hud.tokens.max(metrics.usage.total_tokens());
-    let max_tokens = hud.max_tokens.max(1);
-    let lock_txt = hud.intent_lock.as_deref().unwrap_or("-");
-
-    let focus_tag = format!(
-        "[{}: {}]",
-        tr(locale, TextKey::HudFocusedTagPrefix),
-        hud.focused_name()
-    );
-    let line1 = if hud.focused_lane.is_some() {
-        Line::from(vec![
-            Span::styled(
-                " HUD ",
-                Style::default()
-                    .bg(Color::Blue)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled(
-                format!(" {focus_tag} "),
-                Style::default()
-                    .bg(Color::Yellow)
-                    .fg(Color::Black)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled(lanes_txt, Style::default().fg(Color::Cyan)),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled(
-                " HUD ",
-                Style::default()
-                    .bg(Color::Blue)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled(lanes_txt, Style::default().fg(Color::Cyan)),
-            Span::raw("  "),
-            Span::styled(focus_tag, Style::default().fg(Color::DarkGray)),
-        ])
-    };
-
-    let summary_txt = match locale {
-        Locale::EnUs => format!(
-            " BB:{} (find:{}) | Lock:{} | Steps:{}/{} [{}] | Wall:{}s/{}s | Tok:{}/{}",
-            hud.bb_entries,
-            hud.bb_findings,
-            lock_txt,
-            steps,
-            max_steps,
-            step_bar,
-            hud.wall_secs,
-            hud.max_wall_secs,
-            format_compact_k(tokens),
-            format_compact_k(max_tokens),
-        ),
-        Locale::ZhCn => format!(
-            " 黑板:{} (发现:{}) | 锁:{} | 步数:{}/{} [{}] | 耗时:{}s/{}s | Tok:{}/{}",
-            hud.bb_entries,
-            hud.bb_findings,
-            lock_txt,
-            steps,
-            max_steps,
-            step_bar,
-            hud.wall_secs,
-            hud.max_wall_secs,
-            format_compact_k(tokens),
-            format_compact_k(max_tokens),
-        ),
-    };
-    let line2 = Line::from(Span::styled(
-        summary_txt,
-        Style::default().fg(Color::DarkGray),
-    ));
-
-    let widget = Paragraph::new(vec![line1, line2])
-        .style(Style::default().bg(Color::Black).fg(Color::White));
-    frame.render_widget(widget, area);
 }
 
 /// Formats Swarm HUD status and gauges for `--ui plain` `/hud`.

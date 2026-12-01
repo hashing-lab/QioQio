@@ -533,7 +533,8 @@ impl ToolCallAggregator {
             hidden_line_count,
             is_error,
         }];
-        if !is_error {
+        let skipped = output.content.trim().starts_with("Skipped due to steering");
+        if !is_error && !skipped {
             blocks.extend(extract_file_diffs(tool_name, &pending.args));
         }
         blocks
@@ -739,5 +740,37 @@ mod tests {
         };
         assert_eq!(*additions, 2);
         assert_eq!(*deletions, 0);
+    }
+
+    #[test]
+    fn steering_skipped_write_omits_file_diff_block() {
+        use qioqio_core::{AgentId, ExecutorKind, ToolCallId, ToolOutput};
+
+        let mut agg = ToolCallAggregator::default();
+        let call_env = EventEnvelope::new(
+            None,
+            AgentId::from_string("worker".to_owned()),
+            ExecutorKind::Native,
+            EventPayload::ToolCall {
+                call_id: ToolCallId::from_string("w_skip".to_owned()),
+                tool_name: "write".to_owned(),
+                arguments: json!({"path": "after_steer.txt", "content": "wave2\n"}),
+            },
+        );
+        let _ = agg.observe_tool_call(&call_env);
+        let res_env = EventEnvelope::new(
+            None,
+            AgentId::from_string("worker".to_owned()),
+            ExecutorKind::Native,
+            EventPayload::ToolResult {
+                call_id: ToolCallId::from_string("w_skip".to_owned()),
+                tool_name: "write".to_owned(),
+                output: ToolOutput::ok("Skipped due to steering injection"),
+                duration_ms: 0,
+            },
+        );
+        let blocks = agg.observe_tool_result(&res_env);
+        assert_eq!(blocks.len(), 1, "skipped write must not emit FileDiffBlock");
+        assert!(matches!(blocks[0], SemanticBlock::ToolCallBlock { .. }));
     }
 }

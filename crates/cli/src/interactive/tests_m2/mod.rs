@@ -6,11 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qioqio_profiles::{CliOverrides, ProfileConfig, load_effective_profile_with_user};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
 use rustyline::error::ReadlineError;
 use serde_json::json;
-use unicode_width::UnicodeWidthStr;
 
 use crate::auth::scanner::ScannerEnv;
 use crate::auth::store::load_credentials;
@@ -28,9 +25,6 @@ use crate::interactive::plain::{
 };
 use crate::interactive::slash::{SlashCommand, SlashOutcome, execute_slash_command};
 use crate::interactive::should_auto_trigger_setup_with;
-use crate::interactive::tui::handle_key_event;
-use crate::interactive::tui_render;
-use crate::interactive::tui_state::ChatAppState;
 use crate::policy::SecretRedactor;
 use crate::wiring::llm::build_genai_provider_config_with_auth;
 use crate::wiring::resolve_profiles_dir;
@@ -67,22 +61,6 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn buffer_text(backend: &TestBackend) -> String {
-    let buf = backend.buffer();
-    let mut out = String::new();
-    for y in 0..buf.area.height {
-        let mut x = 0;
-        while x < buf.area.width {
-            let sym = buf[(x, y)].symbol();
-            out.push_str(sym);
-            let w = UnicodeWidthStr::width(sym);
-            x += w.max(1) as u16;
-        }
-        out.push('\n');
-    }
-    out
 }
 
 #[test]
@@ -219,29 +197,6 @@ fn doctor_login_logout_provider_and_status_offline_contracts() {
     assert!(!load_credentials(&qhome).unwrap().providers.contains_key("custom"));
     let lo2 = execute_logout_arg(Some("nonexistent"), &qhome, Locale::EnUs).unwrap();
     assert!(lo2.contains("nonexistent"));
-}
-
-#[test]
-fn tui_test_backend_switches_locale_live_and_renders_setup_overlay() {
-    let mut state = ChatAppState::new(SessionMetrics::default());
-    state.set_locale(Locale::EnUs);
-    let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
-    term.draw(|f| tui_render::render(f, &mut state)).unwrap();
-    let en = buffer_text(term.backend());
-    assert!(en.contains("Transcript") && en.contains("Cache"));
-
-    state.set_locale(Locale::ZhCn);
-    term.draw(|f| tui_render::render(f, &mut state)).unwrap();
-    let zh = buffer_text(term.backend());
-    assert!(zh.contains("对话") && zh.contains("缓存"));
-
-    // /setup opens modal containing "setup" and Esc dismisses cleanly
-    state.open_onboarding();
-    term.draw(|f| tui_render::render(f, &mut state)).unwrap();
-    let setup_frame = buffer_text(term.backend());
-    assert!(setup_frame.to_lowercase().contains("setup"));
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(state.onboarding.is_none());
 }
 
 #[test]

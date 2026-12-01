@@ -1,6 +1,6 @@
 # 协议与 Schema 契约（PROTOCOLS_AND_SCHEMAS）
 
-本文档严格对应 `crates/cli/src/{main,commands}.rs`、`crates/cli/src/{wiring/,policy/,auth/,i18n/}`、`crates/cli/src/interactive/{mod,hitl,slash,history,controller,controller_runtime,controller_ux,interception,distill,tui,tui_state,tui_render,plain,mode_switch}.rs`、`crates/adapters/src/blackboard_mcp.rs`、`crates/daemon/src/protocol.rs`、`crates/plugins/src/m04_state_blackboard/` 与 `crates/core/src/event.rs`。
+本文档严格对应 `crates/cli/src/{main,commands}.rs`、`crates/cli/src/{wiring/,policy/,auth/,i18n/}`、`crates/cli/src/ui_core/`、`crates/cli/src/ui_iocraft/`、`crates/cli/src/interactive/{mod,hitl,slash,history,controller,controller_runtime,controller_ux,interception,distill,plain,mode_switch}.rs`、`crates/adapters/src/blackboard_mcp.rs`、`crates/daemon/src/protocol.rs`、`crates/plugins/src/m04_state_blackboard/` 与 `crates/core/src/event.rs`。
 
 ---
 
@@ -11,7 +11,7 @@
 - **`stderr` 专用于诊断日志与可选进度摘要（含 `chat` TUI 隔离重定向）**：
   - `init_tracing()` 通过 `SharedLogSink`（过滤器优先级：`QIOQIO_LOG` > `RUST_LOG` > `"warn"`）默认将 `tracing_subscriber` 绑定到 `std::io::stderr`，确保 `stdout` 在 `--json` 与 `bb-mcp` 模式下绝对纯净；
   - `run` 与 `eval` 支持 `--progress` / `--no-progress`（缺省仅在 `stderr` 为交互终端 TTY 时自动开启，非 TTY 默认关闭）：开启时通过 `ProgressReporter` 严格向 `stderr` 输出单行进度（如 `[qioqio] stage=...`、`[qioqio] step=3/64 tool=... ok (118ms) | tokens: ...`、`[qioqio] verify=... | termination=...`、`[qioqio] eval ...`），绝不污染 `stdout`，且绝不输出原始工具参数、环境变量或文件内容；
-  - 在 `chat --ui tui` 全屏交替缓冲区模式下，`LogSinkGuard` 通过 `SharedLogSink::redirect_to_file(..., 512)` 将 `tracing_subscriber` 输出（经 `strip_ansi_csi` 剥离 ANSI CSI/OSC 转义序列后）写入 `<session_dir>/session.log` 与 `512` 行有界内存环形缓冲区，避免污染 `ratatui` 画面；退出或 `Drop` 时自动恢复绑定 `stderr`。
+  - 在 `chat --ui tui`（`iocraft` 内联流式模式，保持原生 Scrollback、不进入全屏备用缓冲区、不开启鼠标捕获）下，`LogSinkGuard` 通过 `SharedLogSink::redirect_to_file(..., 512)` 将 `tracing_subscriber` 输出（经 `strip_ansi_csi` 剥离 ANSI CSI/OSC 转义序列后）写入 `<session_dir>/session.log` 与 `512` 行有界内存环形缓冲区，避免污染内联流式画面；退出或 `Drop` 时自动恢复绑定 `stderr`。
 - **退出码**：
   - `0`（`ExitCode::SUCCESS`）：命令执行成功；其中 `run` 必须同时满足 `outcome.verified == true` 且 `RunTermination::Completed`；`chat` 在 `/exit`、`/quit`、`Ctrl+D`、空闲时 `1.5s` 内连按两次 `Ctrl+C` 或 `--ui plain` 遇到 `stdin` `EOF` 时执行沙箱清理后以 `0` 正常退出。
   - `1`（`ExitCode::FAILURE`）：任何初始化或运行期错误退出（如非 TTY 下强制 `--ui tui`），或 `run` 返回 `!outcome.verified` / 非 `Completed` 终止状态（同时向 `stderr` 打印 `run did not verify cleanly: ...`）。

@@ -1,133 +1,25 @@
 use std::sync::Arc;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qioqio_cli::i18n::{Locale, TextKey, tr};
 use qioqio_cli::interactive::backend_hook::TeamPreset;
 use qioqio_cli::interactive::controller::{
     ControllerEvent, ControllerSpawnOptions, InteractiveSessionController, TranscriptEntry,
     TranscriptKind,
 };
-use qioqio_cli::interactive::mode_switch::{InteractionMode, Turn05Banner};
+use qioqio_cli::interactive::mode_switch::InteractionMode;
 use qioqio_cli::interactive::palette::build_command_palette_items;
-use qioqio_cli::interactive::plain::{PlainInputDriver, run_plain_with_driver};
 use qioqio_cli::interactive::settings::SettingScope;
 use qioqio_cli::interactive::slash::{
     SLASH_COMMANDS, SlashCommand, SlashOutcome, execute_slash_command, format_help_text_for,
     parse_slash_command_localized,
 };
-use qioqio_cli::interactive::tui::{TuiAction, handle_key_event};
 use qioqio_profiles::UserAuxConfig;
 use serde_json::{Value, json};
 
 use crate::common::{MockScriptBuilder, TestDir, count_payload_type, read_events_jsonl};
 use crate::helpers::{
-    RecordingBackendHook, ScriptedPlainReader, collect_until_idle, dispatch_tui_action,
-    drain_events_to_tui, isolated_controller_config, isolated_tui_state, load_local_dev_profile,
-    render_tui_frame,
-};
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t1_e7_tui_tab_and_slash_focus_switches_stream() {
-    let dir = TestDir::new("e7_t1_focus");
-    let profile = load_local_dev_profile(&dir);
-    let cfg = isolated_controller_config(&dir, profile.clone(), None, Locale::EnUs);
-    let (ctrl, mut ev_rx, _hitl) = InteractiveSessionController::spawn(cfg)
-        .await
-        .expect("spawn");
-
-    let mut state = isolated_tui_state(&dir, Locale::EnUs);
-    drain_events_to_tui(&mut ev_rx, &mut state);
-
-    execute_slash_command(SlashCommand::Team(Some("dev-squad".to_owned())), &ctrl)
-        .await
-        .expect("/team dev-squad");
-    drain_events_to_tui(&mut ev_rx, &mut state);
-
-    state.push_entry(TranscriptEntry {
-        event_id: None,
-        timestamp: String::new(),
-        agent_id: "architect".to_owned(),
-        kind: TranscriptKind::Assistant {
-            model: "mock-model".to_owned(),
-            reasoning: None,
-        },
-        content: "ARCH_ONLY_OUTPUT".to_owned(),
-    });
-    state.push_entry(TranscriptEntry {
-        event_id: None,
-        timestamp: String::new(),
-        agent_id: "worker".to_owned(),
-        kind: TranscriptKind::Assistant {
-            model: "mock-model".to_owned(),
-            reasoning: None,
-        },
-        content: "WORKER_ONLY_OUTPUT".to_owned(),
-    });
-    state.push_entry(TranscriptEntry {
-        event_id: None,
-        timestamp: String::new(),
-        agent_id: "reviewer".to_owned(),
-        kind: TranscriptKind::Assistant {
-            model: "mock-model".to_owned(),
-            reasoning: None,
-        },
-        content: "REVIEWER_ONLY_OUTPUT".to_owned(),
-    });
-
-    // Tab 1 -> architect, Tab 2 -> worker
-    let a1 = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(a1, TuiAction::FocusHud(Some("architect".to_owned())));
-    dispatch_tui_action(a1, &mut state, &ctrl, &mut ev_rx).await;
-
-    let a2 = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(a2, TuiAction::FocusHud(Some("worker".to_owned())));
-    dispatch_tui_action(a2, &mut state, &ctrl, &mut ev_rx).await;
-
-    let frame_worker = render_tui_frame(&mut state, 120, 32);
-    assert!(frame_worker.contains("[Focus: worker]"), "{frame_worker}");
-    assert!(frame_worker.contains("WORKER_ONLY_OUTPUT"), "{frame_worker}");
-    assert!(!frame_worker.contains("ARCH_ONLY_OUTPUT"), "{frame_worker}");
-
-    // /focus reviewer then /focus main via slash
-    let SlashOutcome::Output(f_rev) =
-        execute_slash_command(SlashCommand::Focus(Some("reviewer".to_owned())), &ctrl)
-            .await
-            .expect("/focus reviewer")
-    else {
-        panic!("expected Output");
+    RecordingBackendHook, collect_until_idle, isolated_controller_config, load_local_dev_profile,
     };
-    assert!(f_rev.contains("reviewer"));
-    drain_events_to_tui(&mut ev_rx, &mut state);
-    let frame_rev = render_tui_frame(&mut state, 120, 32);
-    assert!(frame_rev.contains("[Focus: reviewer]"), "{frame_rev}");
-    assert!(frame_rev.contains("REVIEWER_ONLY_OUTPUT"), "{frame_rev}");
-    assert!(!frame_rev.contains("WORKER_ONLY_OUTPUT"), "{frame_rev}");
-
-    let SlashOutcome::Output(f_main) =
-        execute_slash_command(SlashCommand::Focus(Some("main".to_owned())), &ctrl)
-            .await
-            .expect("/focus main")
-    else {
-        panic!("expected Output");
-    };
-    assert!(f_main.contains("main"));
-    drain_events_to_tui(&mut ev_rx, &mut state);
-    assert_eq!(state.hud.focused_name(), "main");
-    ctrl.shutdown().await.expect("shutdown 1");
-
-    // Plain REPL /focus parity
-    let mut cfg2 = isolated_controller_config(&dir, profile, None, Locale::EnUs);
-    cfg2.session_dir = Some(dir.child("sess_plain"));
-    let (ctrl2, ev_rx2, hitl2) = InteractiveSessionController::spawn(cfg2)
-        .await
-        .expect("spawn 2");
-    let reader =
-        ScriptedPlainReader::from_lines(&["/team dev-squad", "/focus worker", "/focus main", "/quit"]);
-    let driver = PlainInputDriver::from_reader(Box::new(reader));
-    run_plain_with_driver(ctrl2, ev_rx2, hitl2, driver, None, false)
-        .await
-        .expect("plain focus flow");
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1_e7_at_agent_id_routes_steering_vs_at_file() {
@@ -624,37 +516,3 @@ async fn t2_e7_invalid_team_preset_rejected() {
     ctrl.shutdown().await.expect("shutdown");
 }
 
-#[test]
-fn t2_e7_responsive_tui_collapse_80x24_with_hud_and_banner() {
-    let dir = TestDir::new("e7_t2_responsive");
-    let mut state = isolated_tui_state(&dir, Locale::EnUs);
-    state.set_hud_enabled(true);
-    state.update_swarm_hud(|hud| {
-        hud.set_lane("Planner", "done");
-        hud.set_lane("Worker", "running");
-        hud.set_lane("Reviewer", "pending");
-    });
-    state.interaction_mode = InteractionMode::PlanMode;
-    state.plan_mode_active = true;
-    state.turn05_banner = Some(Turn05Banner {
-        from_scenario: "software-dev".to_owned(),
-        to_scenario: "code-audit".to_owned(),
-        previous_mode: InteractionMode::Normal,
-    });
-    state.push_system_notice("RESPONSIVE_TRANSCRIPT_LINE");
-
-    assert!(state.is_hud_visible(120));
-    let wide = render_tui_frame(&mut state, 120, 32);
-    assert!(wide.contains("HUD"), "expected HUD at 120x32:\n{wide}");
-    assert!(wide.contains("⚡"), "expected Turn-0.5 banner at 120x32:\n{wide}");
-    assert!(wide.contains("Plan Mode (RO)"), "expected Plan Mode capsule at 120x32:\n{wide}");
-    assert!(wide.contains("[Focus: main]"), "{wide}");
-    assert!(wide.contains("RESPONSIVE_TRANSCRIPT_LINE"), "{wide}");
-
-    assert!(!state.is_hud_visible(80), "HUD must auto-collapse below 85 cols");
-    let narrow = render_tui_frame(&mut state, 80, 24);
-    assert!(narrow.contains("⚡"), "expected Turn-0.5 banner at 80x24:\n{narrow}");
-    assert!(narrow.contains("[Plan (RO)]"), "expected compact Plan capsule at 80x24:\n{narrow}");
-    assert!(narrow.contains("[Focus: main]"), "{narrow}");
-    assert!(narrow.contains("RESPONSIVE_TRANSCRIPT_LINE"), "{narrow}");
-}

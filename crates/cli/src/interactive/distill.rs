@@ -4,18 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use crossterm::event::{KeyCode, KeyEvent};
 use qioqio_core::{ChatMessage, EventEnvelope, EventPayload, LlmProvider, LlmRequest, ReasoningEffort};
 use qioqio_plugins::m02_progressive_skills::{SkillFrontmatter, parse_skill_md};
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
 use crate::i18n::{Locale, TextKey, tr};
-use crate::interactive::tui::TuiAction;
-use crate::interactive::tui_state::ChatAppState;
 use crate::policy::SecretRedactor;
 
 /// Pending `/distill` skill preview awaiting explicit host-side user confirmation.
@@ -504,77 +496,4 @@ pub fn format_distill_preview_plain(pending: &PendingDistillSkill, locale: Local
     }
     let _ = writeln!(out, "{}", pending.markdown.trim_end());
     out.trim_end().to_owned()
-}
-
-/// Renders the `/distill` confirmation preview modal in `--ui tui`.
-pub fn render_distill_modal(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &ChatAppState,
-    pending: &PendingDistillSkill,
-) {
-    if area.width < 20 || area.height < 8 {
-        return;
-    }
-    let locale = state.locale;
-    let w = ((u32::from(area.width) * 86) / 100)
-        .max(44)
-        .min(u32::from(area.width.saturating_sub(2).max(1)));
-    let modal_w = u16::try_from(w).unwrap_or(area.width);
-    let modal_h = area.height.saturating_sub(4).clamp(10, 24);
-    let x = area.x.saturating_add(area.width.saturating_sub(modal_w) / 2);
-    let y = area.y.saturating_add(area.height.saturating_sub(modal_h) / 2);
-    let rect = Rect::new(x, y, modal_w, modal_h);
-
-    frame.render_widget(Clear, rect);
-    let mut lines: Vec<Line<'static>> = vec![Line::from(Span::styled(
-        format!("Target: {}", pending.target_path.display()),
-        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-    ))];
-    if pending.already_exists {
-        lines.push(Line::from(Span::styled(
-            tr(locale, TextKey::DistillOverwriteWarnFmt)
-                .replace("{path}", &pending.target_path.display().to_string()),
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        )));
-    }
-    lines.push(Line::default());
-    let max_body = usize::from(modal_h.saturating_sub(6));
-    for line in pending.markdown.lines().take(max_body) {
-        lines.push(Line::from(line.to_owned()));
-    }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        tr(locale, TextKey::DistillModalFooter),
-        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-    )));
-
-    let block = Block::bordered()
-        .border_type(BorderType::Double)
-        .border_style(Style::default().fg(Color::Green))
-        .title(format!(" {} ", tr(locale, TextKey::DistillPreviewTitle)));
-    frame.render_widget(
-        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
-        rect,
-    );
-}
-
-/// Handles `Enter`/`y` confirm and `Esc`/`n` cancel on the TUI `/distill` modal.
-pub fn handle_distill_key(state: &mut ChatAppState, key: KeyEvent) -> TuiAction {
-    let Some(pending) = state.pending_distill.take() else {
-        return TuiAction::None;
-    };
-    match key.code {
-        KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
-            TuiAction::ConfirmDistill(pending)
-        }
-        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
-            state.push_system_notice(tr(state.locale, TextKey::DistillCancelled));
-            TuiAction::Redraw
-        }
-        _ => {
-            state.pending_distill = Some(pending);
-            TuiAction::None
-        }
-    }
 }

@@ -2,15 +2,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use qioqio_cli::i18n::{Locale, TextKey, tr};
+use qioqio_cli::i18n::Locale;
 use qioqio_cli::interactive::controller::{
     ControllerCommand, ControllerEvent, InteractiveSessionController,
 };
 use qioqio_cli::interactive::mode_switch::{InteractionMode, evaluate_turn05};
-use qioqio_cli::interactive::plain::{PlainInputDriver, run_plain_with_driver};
-use qioqio_cli::interactive::slash::{SlashCommand, SlashOutcome, execute_slash_command};
-use qioqio_cli::interactive::tui::{TuiAction, handle_key_event};
+use qioqio_cli::interactive::slash::{SlashCommand, execute_slash_command};
 use qioqio_core::HarnessPlugin;
 use serde_json::{Value, json};
 
@@ -18,10 +15,7 @@ use crate::common::{
     MockScriptBuilder, TestDir, assert_prefix_hash_stable, read_events_jsonl, tool_call,
 };
 use crate::helpers::{
-    RecordingLeasePlugin, ScriptedPlainReader, collect_until_idle, collect_until_idle_into_tui,
-    dispatch_tui_action, drain_events_to_tui, isolated_controller_config, isolated_tui_state,
-    load_local_dev_profile, render_tui_frame,
-};
+    RecordingLeasePlugin, collect_until_idle, isolated_controller_config, load_local_dev_profile, };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1_e6_turn05_auto_switches_to_code_audit() {
@@ -77,114 +71,6 @@ async fn t1_e6_turn05_auto_switches_to_code_audit() {
     );
     assert!(ctrl.is_untrusted_repo());
     ctrl.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t1_e6_turn05_zh_prompt_renders_bilingual_banner() {
-    let dir = TestDir::new("e6_t1_zh_banner");
-    let mock = MockScriptBuilder::new()
-        .push_text("worker", "只读安全审计完成。")
-        .write_to(&dir, "mock.json");
-    let profile = load_local_dev_profile(&dir);
-    let cfg = isolated_controller_config(&dir, profile, Some(mock), Locale::ZhCn);
-    let (ctrl, mut ev_rx, _hitl) = InteractiveSessionController::spawn(cfg)
-        .await
-        .expect("spawn");
-
-    let mut state = isolated_tui_state(&dir, Locale::ZhCn);
-    drain_events_to_tui(&mut ev_rx, &mut state);
-
-    ctrl.submit_input("对仓库进行只读安全审计和代码审查")
-        .await
-        .expect("submit zh prompt");
-    let _ = collect_until_idle_into_tui(&mut ev_rx, &mut state, 10).await;
-
-    assert!(state.turn05_banner.is_some());
-    let frame_zh = render_tui_frame(&mut state, 120, 32);
-    assert!(
-        frame_zh.contains("⚡")
-            && frame_zh.contains("code-audit")
-            && frame_zh.contains("撤销恢复")
-            && frame_zh.contains("Ctrl+Z"),
-        "expected bilingual Chinese Turn-0.5 banner:\n{frame_zh}"
-    );
-
-    // Also verify English locale banner rendering
-    state.set_locale(Locale::EnUs);
-    let frame_en = render_tui_frame(&mut state, 120, 32);
-    assert!(
-        frame_en.contains("⚡")
-            && frame_en.contains("code-audit")
-            && frame_en.contains("Ctrl+Z Undo"),
-        "expected English Turn-0.5 banner:\n{frame_en}"
-    );
-
-    ctrl.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t1_e6_ctrl_z_undoes_turn05_switch() {
-    let dir = TestDir::new("e6_t1_ctrl_z");
-    let mock = MockScriptBuilder::new()
-        .push_text("worker", "Audit summary.")
-        .push_text("worker", "Plain audit summary.")
-        .write_to(&dir, "mock.json");
-    let profile = load_local_dev_profile(&dir);
-    let cfg = isolated_controller_config(&dir, profile.clone(), Some(mock.clone()), Locale::EnUs);
-    let (ctrl, mut ev_rx, _hitl) = InteractiveSessionController::spawn(cfg)
-        .await
-        .expect("spawn");
-
-    let mut state = isolated_tui_state(&dir, Locale::EnUs);
-    drain_events_to_tui(&mut ev_rx, &mut state);
-
-    ctrl.submit_input("audit authentication and security review")
-        .await
-        .expect("submit");
-    let _ = collect_until_idle_into_tui(&mut ev_rx, &mut state, 10).await;
-
-    assert!(state.turn05_banner.is_some());
-    assert_eq!(
-        ctrl.interaction_mode(),
-        InteractionMode::Scenario("code-audit".to_owned())
-    );
-
-    let action = handle_key_event(
-        &mut state,
-        KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
-    );
-    assert_eq!(action, TuiAction::UndoTurn05);
-    assert!(state.turn05_banner.is_none());
-    dispatch_tui_action(action, &mut state, &ctrl, &mut ev_rx).await;
-
-    assert_eq!(ctrl.interaction_mode(), InteractionMode::Normal);
-    assert_eq!(state.interaction_mode, InteractionMode::Normal);
-    let frame = render_tui_frame(&mut state, 120, 32);
-    assert!(
-        !frame.contains("⚡"),
-        "banner must be dismissed after Ctrl+Z:\n{frame}"
-    );
-    ctrl.shutdown().await.expect("shutdown 1");
-
-    // Plain /undo equivalent
-    let mut cfg2 = isolated_controller_config(&dir, profile, Some(mock), Locale::EnUs);
-    cfg2.session_dir = Some(dir.child("sess_plain_undo"));
-    let (ctrl2, ev_rx2, hitl2) = InteractiveSessionController::spawn(cfg2)
-        .await
-        .expect("spawn 2");
-    // Burn the first turn in the mock if needed or use fresh mock; here turn 2 in mock is still queued?
-    // MockScriptBuilder above has 2 turns, turn 1 was consumed by ctrl1, turn 2 is unused on disk;
-    // Wait: ScriptedMockLlm reads from disk on spawn, so ctrl2 gets both turns.
-    let reader = ScriptedPlainReader::from_lines(&[
-        "audit security vulnerabilities in auth",
-        "/undo",
-        "/quit",
-    ]);
-    let driver = PlainInputDriver::from_reader(Box::new(reader));
-    run_plain_with_driver(ctrl2.clone(), ev_rx2, hitl2, driver, None, false)
-        .await
-        .expect("plain undo flow");
-    assert_eq!(ctrl2.interaction_mode(), InteractionMode::Normal);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -360,38 +246,6 @@ async fn t2_e6_turn05_skipped_after_turn_zero() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t2_e6_ambiguous_dev_prompt_no_switch_no_banner() {
-    let dir = TestDir::new("e6_t2_ambiguous");
-    let mock = MockScriptBuilder::new()
-        .push_text("worker", "Fixed typo in README.md.")
-        .write_to(&dir, "mock.json");
-    let profile = load_local_dev_profile(&dir);
-    let cfg = isolated_controller_config(&dir, profile, Some(mock), Locale::EnUs);
-    let (ctrl, mut ev_rx, _hitl) = InteractiveSessionController::spawn(cfg)
-        .await
-        .expect("spawn");
-
-    let mut state = isolated_tui_state(&dir, Locale::EnUs);
-    drain_events_to_tui(&mut ev_rx, &mut state);
-
-    ctrl.submit_input("fix typo in README.md")
-        .await
-        .expect("submit");
-    let evs = collect_until_idle_into_tui(&mut ev_rx, &mut state, 10).await;
-
-    assert!(
-        !evs.iter()
-            .any(|e| matches!(e, ControllerEvent::Turn05AutoSwitched(Some(_))))
-    );
-    assert_eq!(ctrl.interaction_mode(), InteractionMode::Normal);
-    assert!(state.turn05_banner.is_none());
-    let frame = render_tui_frame(&mut state, 120, 32);
-    assert!(!frame.contains("⚡"));
-
-    ctrl.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t2_e6_turn05_pentest_trigger() {
     let dir = TestDir::new("e6_t2_pentest");
     let mock = MockScriptBuilder::new()
@@ -417,37 +271,6 @@ async fn t2_e6_turn05_pentest_trigger() {
         InteractionMode::Scenario("pentest-ctf".to_owned())
     );
     assert!(ctrl.is_untrusted_repo());
-
-    ctrl.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t2_e6_ctrl_z_when_no_snapshot_is_noop() {
-    let dir = TestDir::new("e6_t2_ctrl_z_noop");
-    let profile = load_local_dev_profile(&dir);
-    let cfg = isolated_controller_config(&dir, profile, None, Locale::EnUs);
-    let (ctrl, mut ev_rx, _hitl) = InteractiveSessionController::spawn(cfg)
-        .await
-        .expect("spawn");
-
-    let mut state = isolated_tui_state(&dir, Locale::EnUs);
-    drain_events_to_tui(&mut ev_rx, &mut state);
-
-    let act = handle_key_event(
-        &mut state,
-        KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
-    );
-    assert_eq!(act, TuiAction::None);
-    assert_eq!(state.interaction_mode, InteractionMode::Normal);
-
-    let SlashOutcome::Output(out) = execute_slash_command(SlashCommand::Undo, &ctrl)
-        .await
-        .expect("/undo noop")
-    else {
-        panic!("expected Output");
-    };
-    assert_eq!(out, tr(Locale::EnUs, TextKey::Turn05NothingToUndo));
-    assert_eq!(ctrl.interaction_mode(), InteractionMode::Normal);
 
     ctrl.shutdown().await.expect("shutdown");
 }

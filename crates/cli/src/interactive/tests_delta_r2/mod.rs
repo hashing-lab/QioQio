@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qioqio_core::{
     AgentId, AgentTask, ChatMessage, CoreResult, DefaultSessionState, EventEnvelope, EventId,
     EventLog, EventPayload, ExecutionContext, ExecutorKind, FinishReason, HarnessEngine,
@@ -16,34 +15,23 @@ use qioqio_core::{
 use qioqio_llm::PrefixStabilityGuard;
 use qioqio_profiles::UserAuxConfig;
 use qioqio_tools::ToolScheduler;
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
 use rustyline::error::ReadlineError;
 use serde_json::json;
-use unicode_width::UnicodeWidthStr;
 
 use crate::i18n::Locale;
 use crate::interactive::controller::{
     ControllerConfig, ControllerEvent, ControllerSpawnOptions, InteractiveSessionController,
-    RunUiState, SessionMetrics, is_untrusted_user_aux,
+    RunUiState, is_untrusted_user_aux,
 };
 use crate::interactive::history::InteractiveHistoryPlugin;
 use crate::interactive::memory_history::{
     HistoryFtsIndex, MEMORY_MAX_CHARS, MemoryAppendResult, MemoryCommand, append_project_memory,
     is_untrusted_mode, load_project_memory_for_prompt, parse_memory_command, sanitize_fts5_query,
 };
-use crate::interactive::palette::PaletteMode;
 use crate::interactive::plain::{PlainInputDriver, PlainLineReader, run_plain_with_driver};
-use crate::interactive::slash::{
-    SlashCommand, SlashOutcome, execute_slash_command, parse_slash_command_localized,
-};
 use crate::interactive::tests::{
     TempDirGuard, collect_until_idle, load_local_test_profile, write_mock_script,
 };
-use crate::interactive::tui::{TuiAction, handle_key_event};
-use crate::interactive::tui_palette::execute_composer_submission;
-use crate::interactive::tui_render;
-use crate::interactive::tui_state::ChatAppState;
 
 type SharedLines = Arc<Mutex<Vec<String>>>;
 
@@ -102,29 +90,6 @@ impl LlmProvider for RecordingLlm {
             opaque_state: None,
         })
     }
-}
-
-fn buffer_text(backend: &TestBackend) -> String {
-    let buf = backend.buffer();
-    let mut out = String::new();
-    for y in 0..buf.area.height {
-        let mut x = 0;
-        while x < buf.area.width {
-            let sym = buf[(x, y)].symbol();
-            out.push_str(sym);
-            let w = UnicodeWidthStr::width(sym);
-            x += w.max(1) as u16;
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn type_str_and_enter(state: &mut ChatAppState, text: &str) -> TuiAction {
-    for ch in text.chars() {
-        handle_key_event(state, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-    }
-    handle_key_event(state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
 }
 
 async fn seed_session_events(dir: &Path, entries: Vec<EventPayload>) {
@@ -204,35 +169,6 @@ fn memory_hash_parser_exact_1500_cap_and_overflow_preserves_bytes() {
     assert_eq!(
         std::fs::read_to_string(ws2.path().join(".qioqio/MEMORY.md")).expect("read"),
         "line1 line2\nsecond entry"
-    );
-}
-
-#[test]
-fn memory_tui_interception_writes_without_llm_and_renders_bottom_toast() {
-    let ws = TempDirGuard::new("r2_mem_tui");
-    let mut state = ChatAppState::new(SessionMetrics::default());
-    state.set_workdir(ws.path().to_path_buf());
-    state.set_locale(Locale::ZhCn);
-    state.set_untrusted_repo(false);
-
-    let act = type_str_and_enter(&mut state, "# 永远先跑 cargo clippy");
-    assert_eq!(act, TuiAction::Redraw);
-    assert_eq!(state.run_state, RunUiState::Idle);
-    let toast = state.transient_notice.clone().expect("bottom toast set");
-    assert!(toast.contains(".qioqio/MEMORY.md") && toast.contains("1500"), "toast={toast}");
-
-    let backend = TestBackend::new(100, 20);
-    let mut terminal = Terminal::new(backend).expect("test terminal");
-    terminal.draw(|f| tui_render::render(f, &mut state)).expect("render tui");
-    let rendered = buffer_text(terminal.backend());
-    assert!(rendered.contains("MEMORY.md"), "bottom toast missing in TUI render:\n{rendered}");
-
-    let bare_act = type_str_and_enter(&mut state, "#   ");
-    assert_eq!(bare_act, TuiAction::Redraw);
-    assert!(state.transient_notice.as_deref().is_some_and(|n| n.contains("用法")));
-    assert_eq!(
-        std::fs::read_to_string(ws.path().join(".qioqio/MEMORY.md")).expect("read"),
-        "永远先跑 cargo clippy"
     );
 }
 

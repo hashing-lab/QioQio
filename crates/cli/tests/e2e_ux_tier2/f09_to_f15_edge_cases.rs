@@ -5,60 +5,6 @@ use super::*;
 // F9 Boundaries: `PaletteWidget` (5 tests)
 // ============================================================================
 
-#[test]
-fn t2_f09_01_esc_closes_palette_without_mutating_state() {
-    let mut state = ChatAppState::new(sample_metrics());
-    let before_model = state.metrics().model.clone();
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(!state.is_palette_open());
-    assert_eq!(state.metrics().model, before_model);
-}
-
-#[test]
-fn t2_f09_02_no_match_fuzzy_query_renders_empty_state_safely() {
-    let mut state = ChatAppState::new(sample_metrics());
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
-    for ch in "zzzz_no_match_999".chars() {
-        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-    }
-    let frame = render_tui_screen(&mut state, 100, 30);
-    assert!(!frame.is_empty());
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-}
-
-#[test]
-fn t2_f09_03_palette_empty_query_backspace_and_rapid_open_close() {
-    let mut state = ChatAppState::new(sample_metrics());
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
-    let frame = render_tui_screen(&mut state, 100, 30);
-    assert!(!frame.is_empty());
-}
-
-#[test]
-fn t2_f09_04_palette_down_up_clamp_or_wrap_at_list_bounds() {
-    let mut state = ChatAppState::new(sample_metrics());
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-    for _ in 0..100 {
-        handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    }
-    let _ = render_tui_screen(&mut state, 100, 30);
-}
-
-#[test]
-fn t2_f09_05_narrow_terminal_renders_palette_without_overflow_panic() {
-    let mut state = ChatAppState::new(sample_metrics());
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
-    let frame = render_tui_screen(&mut state, 60, 18);
-    assert!(!frame.is_empty());
-}
-
 // ============================================================================
 // F10 Boundaries: `/provider`, `/model`, `/effort` (5 tests)
 // ============================================================================
@@ -94,30 +40,6 @@ fn t2_f10_03_empty_custom_model_name_rejected() {
         .run_with_stdin(b"/model \"\"\n/quit\n");
     assert!(out.success);
     assert!(!out.stderr.contains("panicked"));
-}
-
-#[test]
-fn t2_f10_04_ctrl_p_with_empty_recent_models_is_safe_noop() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.set_recent_models(vec![]);
-    let before = state.metrics().model.clone();
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
-    assert_eq!(state.metrics().model, before);
-}
-
-#[test]
-fn t2_f10_05_effort_boundary_values_low_and_max_clamped() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.open_model_picker();
-    for _ in 0..10 {
-        handle_key_event(&mut state, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
-    }
-    let at_min = state.active_reasoning_effort();
-    for _ in 0..10 {
-        handle_key_event(&mut state, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-    }
-    let at_max = state.active_reasoning_effort();
-    assert_ne!(at_min, at_max);
 }
 
 // ============================================================================
@@ -259,51 +181,6 @@ fn t2_f12_05_nl_settings_never_modifies_credentials_or_secrets() {
 // ============================================================================
 
 #[test]
-fn t2_f13_01_hud_auto_collapses_at_84_cols_and_expands_at_85_cols() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.set_hud_enabled(true);
-    state.update_swarm_hud_sample(
-        "Planner ✓ -> Worker [acp:pi] running -> Reviewer idle",
-        3,
-        1,
-        Some("lock:main"),
-    );
-
-    let narrow_84 = render_tui_screen(&mut state, 84, 24);
-    assert!(
-        !narrow_84.contains("Planner ✓ -> Worker"),
-        "HUD must auto-collapse when width < 85 cols (84 cols):\n{narrow_84}"
-    );
-
-    let wide_85 = render_tui_screen(&mut state, 85, 24);
-    assert!(
-        wide_85.contains("Planner"),
-        "HUD must render when width >= 85 cols (85 cols):\n{wide_85}"
-    );
-}
-
-#[test]
-fn t2_f13_02_zero_tokens_and_zero_context_window_avoid_divide_by_zero() {
-    let mut metrics = sample_metrics();
-    metrics.usage = TokenUsage::default();
-    metrics.cache_hit_rate = 0.0;
-    let mut state = ChatAppState::new(metrics);
-    state.set_context_window(0);
-    let frame = render_tui_screen(&mut state, 120, 30);
-    assert!(!frame.contains("NaN") && !frame.contains("inf"), "frame:\n{frame}");
-}
-
-#[test]
-fn t2_f13_03_over_100_percent_context_usage_clamped_cleanly() {
-    let mut metrics = sample_metrics();
-    metrics.usage.input_tokens = 500_000;
-    let mut state = ChatAppState::new(metrics);
-    state.set_context_window(100_000);
-    let frame = render_tui_screen(&mut state, 120, 30);
-    assert!(frame.contains("Ctx 100%"), "over-window usage should clamp to 100%:\n{frame}");
-}
-
-#[test]
 fn t2_f13_04_pty_narrow_80x24_then_resize_to_100x30_renders_cleanly() {
     let dir = TestDir::new("ux_t2_f13_04");
     let sess = dir.child("sess");
@@ -322,12 +199,12 @@ fn t2_f13_04_pty_narrow_80x24_then_resize_to_100x30_renders_cleanly() {
             24,
             &[
                 PtyStep::WaitForPtyContains {
-                    substr: "Ctx".to_owned(),
+                    substr: "ctx 0%".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::Resize { cols: 100, rows: 30 },
                 PtyStep::WaitForPtyContains {
-                    substr: "HUD".to_owned(),
+                    substr: "[?/help]".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::SendLineCr("/quit".to_owned()),
@@ -336,14 +213,6 @@ fn t2_f13_04_pty_narrow_80x24_then_resize_to_100x30_renders_cleanly() {
         );
     assert_eq!(outcome.status_code, 0);
     assert_pty_restored(&outcome.raw_bytes, outcome.cooked_restored);
-}
-
-#[test]
-fn t2_f13_05_hud_with_no_active_subagents_renders_minimal_idle_state() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.set_hud_enabled(true);
-    let frame = render_tui_screen(&mut state, 120, 30);
-    assert!(!frame.is_empty());
 }
 
 // ============================================================================
@@ -428,46 +297,6 @@ fn t2_f14_05_rewind_mode1_does_not_overwrite_uncommitted_workspace_edits() {
 // ============================================================================
 
 #[test]
-fn t2_f15_01_paste_pill_exact_threshold_4_lines_299_chars_vs_5_lines_300_chars() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.set_locale(qioqio_cli::i18n::Locale::EnUs);
-
-    // Below both thresholds: 4 lines, < 300 chars -> stays inline
-    let under = "a\nb\nc\nd";
-    state.apply_bracketed_paste(under);
-    let f_under = render_tui_screen(&mut state, 120, 30);
-    assert!(!f_under.contains("Pasted"), "4 lines < 300 chars must NOT collapse:\n{f_under}");
-    let _ = state.take_expanded_input();
-
-    // 299 chars single line -> stays inline
-    let chars_299 = "x".repeat(299);
-    state.apply_bracketed_paste(&chars_299);
-    let f_299 = render_tui_screen(&mut state, 120, 30);
-    assert!(!f_299.contains("Pasted"), "299 chars must NOT collapse:\n{f_299}");
-    let _ = state.take_expanded_input();
-
-    // 5 lines -> collapses into pill
-    state.apply_bracketed_paste("1\n2\n3\n4\n5");
-    let f_5 = render_tui_screen(&mut state, 120, 30);
-    assert!(f_5.contains("Pasted 5 lines"), "5 lines must collapse into pill:\n{f_5}");
-    let _ = state.take_expanded_input();
-
-    // 300 chars single line -> collapses into pill
-    let chars_300 = "y".repeat(300);
-    state.apply_bracketed_paste(&chars_300);
-    let f_300 = render_tui_screen(&mut state, 120, 30);
-    assert!(f_300.contains("Pasted"), "300 chars must collapse into pill:\n{f_300}");
-}
-
-#[test]
-fn t2_f15_02_paste_pill_backspace_deletes_entire_pill() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.apply_bracketed_paste("l1\nl2\nl3\nl4\nl5\nl6");
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
-    assert_eq!(state.take_expanded_input(), "");
-}
-
-#[test]
 fn t2_f15_03_double_bang_zero_events_and_zero_model_requests() {
     let dir = TestDir::new("ux_t2_f15_03");
     let sess = dir.child("sess");
@@ -479,24 +308,6 @@ fn t2_f15_03_double_bang_zero_events_and_zero_model_requests() {
         assert_eq!(count_payload_type(&events, "user_input"), 0);
         assert_eq!(count_payload_type(&events, "model_request"), 0);
     }
-}
-
-#[test]
-fn t2_f15_04_at_file_picker_excludes_gitignored_and_dot_git_files() {
-    let dir = TestDir::new("ux_t2_f15_04");
-    dir.init_git_repo();
-    dir.write_file(".gitignore", "secret.log\nbuild/\n");
-    dir.write_file("secret.log", "ignore me\n");
-    dir.write_file("build/out.bin", "ignore me too\n");
-    dir.write_file("src/ok.rs", "fn ok() {}\n");
-
-    let mut state = ChatAppState::new(sample_metrics());
-    state.set_workdir(dir.path());
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE));
-    let frame = render_tui_screen(&mut state, 120, 35);
-    assert!(!frame.contains("secret.log"));
-    assert!(!frame.contains("build/out.bin"));
-    assert!(!frame.contains(".git/"));
 }
 
 #[test]
@@ -522,7 +333,7 @@ fn t2_f15_05_ctrl_y_and_slash_copy_fallback_to_last_assistant_reply_when_no_code
             30,
             &[
                 PtyStep::WaitForPtyContains {
-                    substr: "Transcript".to_owned(),
+                    substr: "❯".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::SendLineCr("prose".to_owned()),

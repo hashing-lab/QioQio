@@ -323,7 +323,7 @@ fn t4_scenario_04_mid_run_steering_plus_ask_user_interactive_workflow() {
         30,
         &[
             PtyStep::WaitForPtyContains {
-                substr: "Transcript".to_owned(),
+                substr: "❯".to_owned(),
                 timeout_ms: 8000,
             },
             PtyStep::SendLineCr("start workflow".to_owned()),
@@ -477,7 +477,7 @@ fn t4_scenario_06_tui_pty_end_to_end_session_with_resize_and_log_audit() {
             30,
             &[
                 PtyStep::WaitForPtyContains {
-                    substr: "Transcript".to_owned(),
+                    substr: "❯".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::SendLineCr("第一问".to_owned()),
@@ -516,7 +516,7 @@ fn t4_scenario_06_tui_pty_end_to_end_session_with_resize_and_log_audit() {
 
     assert_eq!(outcome.status_code, 0);
     assert_pty_restored(&outcome.raw_bytes, outcome.cooked_restored);
-    assert!(outcome.text_lossy().contains("\x1b[?1049h"));
+    assert!(!outcome.text_lossy().contains("\x1b[?1049h"));
     assert_session_log_clean(&sess, true, &[]);
     assert_stdout_free_of_tracing(&outcome.stripped_text());
 

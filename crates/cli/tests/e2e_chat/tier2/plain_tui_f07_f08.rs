@@ -177,7 +177,7 @@ fn t2_f08_02_tui_pty_tiny_terminal_size_20x8_no_panic() {
         8,
         &[
             PtyStep::WaitForPtyContains {
-                substr: "Transcript".to_owned(),
+                substr: "❯".to_owned(),
                 timeout_ms: 8000,
             },
             PtyStep::SendLineCr("hi".to_owned()),
@@ -214,7 +214,7 @@ fn t2_f08_03_tui_pty_resize_sigwinch_while_running_no_panic() {
         24,
         &[
             PtyStep::WaitForPtyContains {
-                substr: "Transcript".to_owned(),
+                substr: "❯".to_owned(),
                 timeout_ms: 8000,
             },
             PtyStep::SendLineCr("中文".to_owned()),
@@ -258,7 +258,7 @@ fn t2_f08_04_tui_session_log_redacts_secrets_and_isolates_stderr() {
             30,
             &[
                 PtyStep::WaitForPtyContains {
-                    substr: "Transcript".to_owned(),
+                    substr: "❯".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::SendLineCr("echo".to_owned()),

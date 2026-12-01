@@ -11,11 +11,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{TestDir, profiles_dir, tool_call};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qioqio_cli::i18n::{Locale, TextKey, tr};
 use qioqio_cli::interactive::controller::{
     ControllerConfig, ControllerEvent, ControllerSpawnOptions, InteractiveSessionController,
-    RunUiState, SessionMetrics,
+    RunUiState,
 };
 use qioqio_cli::interactive::curate::{ArchiveReason, CuratorInput, CuratorPlan, KeepReason, LOW_WIN_RATE, PROBATION_DAYS, apply_curator_plan, build_curator_plan};
 use qioqio_cli::interactive::curate_ui::{format_curate_preview_plain, format_skill_patch_preview_plain};
@@ -23,9 +22,7 @@ use qioqio_cli::interactive::distill::RecoveryTrace;
 use qioqio_cli::interactive::distill_patch::{DistillPlan, PendingSkillPatch, UntrustedSanitizer, build_patched_skill_md, merge_skill_bodies, plan_distill_mode, unified_diff, validate_distilled_output};
 use qioqio_cli::interactive::skill_telemetry::{CurateGate, SKILL_STATS_FILE, SkillStatEntry, SkillStatsBook, TurnTelemetry, evaluate_curate_gate, format_compact_stamp_utc, format_rfc3339_utc, now_epoch_ms};
 use qioqio_cli::interactive::slash::{SLASH_COMMANDS, SlashCommand, SlashOutcome, execute_slash_command, format_help_text_for, parse_curate_request, parse_slash_command_localized};
-use qioqio_cli::interactive::tui::{TuiAction, handle_key_event};
-use qioqio_cli::interactive::tui_state::ChatAppState;
-use qioqio_cli::interactive::{curate, distill_patch, tui_render};
+use qioqio_cli::interactive::{curate, distill_patch};
 use qioqio_cli::policy::SecretRedactor;
 use qioqio_cli::wiring::load_effective_profile;
 use qioqio_core::{EventPayload, ToolOutput};
@@ -232,15 +229,6 @@ fn seed_stats(dir: &TestDir, rows: &[(&str, u64, u64, u64)]) {
         book.skills.insert((*skill).to_owned(), SkillStatEntry { mutations_since_last_curate: *mutations, ..entry(*uses, *wins, now - 60 * DAY_MS, now - 60 * DAY_MS) });
     }
     book.save_atomic(&dir.qioqio_home().join(SKILL_STATS_FILE)).unwrap();
-}
-
-fn render_to_string(state: &mut ChatAppState) -> String {
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
-    terminal.draw(|f| tui_render::render(f, state)).unwrap();
-    let buffer = terminal.backend().buffer().clone();
-    (0..buffer.area.height).map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n")
 }
 
 #[path = "e2e_v070_evolution/distill_curate_tests.rs"]

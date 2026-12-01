@@ -124,15 +124,6 @@ fn t2_f16_03_allowlist_domain_update_never_relaxes_os_sandbox_home_denial() {
     assert_no_secrets(&fs::read_to_string(sess.join("events.jsonl")).unwrap_or_default(), &[home_secret]);
 }
 
-#[test]
-fn t2_f16_04_interception_invalid_key_or_duplicate_dismiss_is_safe() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.push_net_interception_banner("api.test.local", "blocked");
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE));
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-}
-
 #[tokio::test]
 async fn t2_f16_05_allowlist_persist_rejects_wildcard_star_domain() {
     use qioqio_cli::interactive::interception::{InterceptionChoice, handle_net_interception_choice};
@@ -283,7 +274,7 @@ fn t2_f18_02_session_log_and_events_jsonl_contain_zero_secrets_after_full_ux_flo
             30,
             &[
                 PtyStep::WaitForPtyContains {
-                    substr: "Transcript".to_owned(),
+                    substr: "❯".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::SendLineCr("hi".to_owned()),
@@ -301,26 +292,3 @@ fn t2_f18_02_session_log_and_events_jsonl_contain_zero_secrets_after_full_ux_flo
     assert_session_log_clean(&sess, true, &[secret]);
 }
 
-#[test]
-fn t2_f18_03_control_chars_and_cjk_boundaries_never_crash_plain_or_tui() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.apply_controller_event(ControllerEvent::TranscriptAdded(TranscriptEntry {
-        event_id: None,
-        timestamp: "2026-11-28T08:00:00Z".to_owned(),
-        agent_id: "worker".to_owned(),
-        kind: TranscriptKind::Assistant {
-            model: "mock".to_owned(),
-            reasoning: None,
-        },
-        content: "中文边界测试\x1b[31mANSI\x1b[0m\u{0007}✨".to_owned(),
-    }));
-    let frame = render_tui_screen(&mut state, 80, 24);
-    assert!(!frame.is_empty());
-
-    let dir = TestDir::new("ux_t2_f18_03");
-    let sess = dir.child("sess");
-    let out = chat_plain_local(&dir, &sess, &cli_fixture_path("chat_empty.json"))
-        .run_with_stdin("/status 中文测试\n/quit\n".as_bytes());
-    assert!(out.success);
-    assert!(!out.stderr.contains("panicked"));
-}

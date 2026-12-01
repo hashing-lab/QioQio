@@ -1,30 +1,19 @@
 use std::fs;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use serde_json::Value;
 
 use qioqio_cli::i18n::{Locale, TextKey, tr};
-use qioqio_cli::interactive::controller::{
-    InteractiveSessionController, RunUiState, is_untrusted_env_value,
-};
+use qioqio_cli::interactive::controller::is_untrusted_env_value;
 use qioqio_cli::interactive::memory_history::{
     MEMORY_MAX_CHARS, MemoryAppendResult, MemoryCommand, append_project_memory,
     load_project_memory_for_prompt, parse_memory_command,
 };
-use qioqio_cli::interactive::mode_switch::InteractionMode;
-use qioqio_cli::interactive::slash::{SlashCommand, SlashOutcome, execute_slash_command};
-use qioqio_cli::interactive::tui::{TuiAction, handle_key_event};
-use qioqio_cli::interactive::tui_state::ChatAppState;
 
 use crate::common::{
     HarnessCmd, MockScriptBuilder, TestDir, assert_prefix_hash_stable, read_events_jsonl,
-    tool_call,
 };
 use crate::helpers::{
-    assert_zero_model_requests, chat_plain_cmd, collect_until_idle, controller_cfg,
-    drain_tui_events, first_model_request_message_count, load_local_dev_profile,
-    new_isolated_tui_state, render_tui, run_async, type_str_and_enter,
-};
+    assert_zero_model_requests, chat_plain_cmd,
+    first_model_request_message_count, };
 
 #[test]
 fn t1_e1_plain_append_creates_memory_no_llm() {
@@ -48,28 +37,6 @@ fn t1_e1_plain_append_creates_memory_no_llm() {
     assert_eq!(mem, "Always run cargo check before commit");
 
     assert_zero_model_requests(&sess);
-}
-
-#[test]
-fn t1_e1_tui_append_renders_toast_no_llm() {
-    let dir = TestDir::new("e1_tui_append");
-    let mut state: ChatAppState = new_isolated_tui_state(&dir, Locale::EnUs);
-
-    let act = type_str_and_enter(&mut state, "# Prefer pure functions");
-    assert_eq!(act, TuiAction::Redraw);
-    assert_eq!(state.run_state, RunUiState::Idle);
-    let toast = state.transient_notice.as_deref().expect("transient toast");
-    assert!(
-        toast.contains("Saved to .qioqio/MEMORY.md"),
-        "unexpected toast: {toast}"
-    );
-    assert_eq!(dir.read_file(".qioqio/MEMORY.md"), "Prefer pure functions");
-
-    let screen = render_tui(&mut state, 120, 32);
-    assert!(
-        screen.contains("MEMORY.md") && screen.contains("Saved to .qioqio/MEMORY.md"),
-        "expected toast in TUI render:\n{screen}"
-    );
 }
 
 #[test]
@@ -345,77 +312,3 @@ fn t2_e1_untrusted_env_and_profile_toml_isolation() {
     );
 }
 
-#[test]
-fn t3_p1_memory_hash_in_plan_mode() {
-    run_async(async {
-        let dir = TestDir::new("p1_mem_plan");
-        let sess = dir.child("sess");
-        let mock = MockScriptBuilder::new()
-            .push_tool_calls(
-                "worker",
-                "",
-                vec![tool_call(
-                    "plan_blk_1",
-                    "write",
-                    serde_json::json!({ "path": "forbidden_in_plan.txt", "content": "nope" }),
-                )],
-            )
-            .push_text("worker", "Plan:\n1. Inspect code only")
-            .write_to(&dir, "mock.json");
-
-        let profile = load_local_dev_profile("software-dev");
-        let (ctrl, mut rx, _) = InteractiveSessionController::spawn(controller_cfg(
-            &dir,
-            sess.clone(),
-            profile,
-            Some(mock),
-            Locale::EnUs,
-        ))
-        .await
-        .expect("spawn controller");
-
-        let mut state = new_isolated_tui_state(&dir, Locale::EnUs);
-        drain_tui_events(&mut state, &mut rx);
-
-        // Shift+Tab cycles Normal -> PlanMode
-        let switch_act = handle_key_event(&mut state, KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
-        assert_eq!(switch_act, TuiAction::SwitchMode(InteractionMode::PlanMode));
-        assert!(state.plan_mode_active);
-
-        let SlashOutcome::Output(_) =
-            execute_slash_command(SlashCommand::Mode(Some("plan".to_owned())), &ctrl)
-                .await
-                .expect("switch controller to plan")
-        else {
-            panic!("expected Output");
-        };
-        drain_tui_events(&mut state, &mut rx);
-        assert!(ctrl.is_plan_mode());
-
-        // Submit `# plan-time memory` while in Plan Mode
-        let mem_act = type_str_and_enter(&mut state, "# plan-time memory");
-        assert_eq!(mem_act, TuiAction::Redraw);
-        assert_eq!(dir.read_file(".qioqio/MEMORY.md"), "plan-time memory");
-        assert!(state.plan_mode_active);
-        assert!(ctrl.is_plan_mode());
-
-        // Verify zero LLM calls from `#` before submitting real prompt
-        assert_zero_model_requests(&sess);
-
-        // Now run a turn in Plan Mode: write tool must stay blocked!
-        ctrl.submit_input("propose plan").await.expect("submit");
-        let _ = collect_until_idle(&mut rx, 10).await;
-        drain_tui_events(&mut state, &mut rx);
-        assert!(!dir.exists("forbidden_in_plan.txt"));
-        assert!(ctrl.is_plan_mode());
-
-        let post_events = read_events_jsonl(&sess.join("events.jsonl"));
-        assert!(post_events.iter().any(|ev| {
-            ev.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
-                && ev.pointer("/payload/plugin_id").and_then(Value::as_str) == Some("cli_plan_mode")
-                && ev.pointer("/payload/decision").and_then(Value::as_str) == Some("block")
-        }));
-
-        ctrl.shutdown().await.expect("shutdown");
-    });
-}

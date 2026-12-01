@@ -270,25 +270,6 @@ fn t1_f05_04_slash_command_literals_remain_100_percent_english_in_zh_cn() {
     }
 }
 
-#[test]
-fn t1_f05_05_test_backend_hud_and_labels_switch_live_on_lang_toggle() {
-    // Phase B contract note: `ChatAppState::set_locale` (or `Locale::ZhCn`/`Locale::EnUs`).
-    let mut state = ChatAppState::new(sample_metrics());
-    state.set_locale(qioqio_cli::i18n::Locale::EnUs);
-    let en_frame = render_tui_screen(&mut state, 120, 30);
-    assert!(
-        en_frame.contains("Transcript") || en_frame.contains("Cache"),
-        "expected English TUI labels:\n{en_frame}"
-    );
-
-    state.set_locale(qioqio_cli::i18n::Locale::ZhCn);
-    let zh_frame = render_tui_screen(&mut state, 120, 30);
-    assert!(
-        zh_frame.contains("对话") || zh_frame.contains("缓存") || zh_frame.contains("省"),
-        "expected Chinese TUI labels after live switch:\n{zh_frame}"
-    );
-}
-
 // ============================================================================
 // F6: Cross-Agent Credential Scanner & `0600` Store (6 tests)
 // ============================================================================

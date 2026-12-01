@@ -68,13 +68,17 @@ pub fn assert_pty_restored(raw_pty_bytes: &[u8], cooked_restored: bool) {
         cooked_restored,
         "PTY slave_fd was NOT restored to cooked/echo mode (ICANON & ECHO)"
     );
+    // Inline streaming iron law: default interactive UI must NEVER hijack
+    // AlternateScreen (`?1049h`) or MouseCapture (`?1000h` / `?1002h` / `?1003h`).
     assert!(
-        raw_text.contains("\x1b[?1049l"),
-        "PTY output missing LeaveAlternateScreen (\\x1b[?1049l)"
+        !raw_text.contains("\x1b[?1049h"),
+        "PTY output must NOT enter AlternateScreen (\\x1b[?1049h)"
     );
     assert!(
-        raw_text.contains("\x1b[?25h"),
-        "PTY output missing cursor::Show (\\x1b[?25h)"
+        !raw_text.contains("\x1b[?1000h")
+            && !raw_text.contains("\x1b[?1002h")
+            && !raw_text.contains("\x1b[?1003h"),
+        "PTY output must NOT enable MouseCapture"
     );
 }
 
@@ -99,20 +103,4 @@ pub fn assert_file_mode_0600(path: &Path) {
             path.display()
         );
     }
-}
-
-pub fn tui_buffer_text(backend: &ratatui::backend::TestBackend) -> String {
-    let buf = backend.buffer();
-    let mut out = String::new();
-    for y in 0..buf.area.height {
-        let mut x = 0;
-        while x < buf.area.width {
-            let sym = buf[(x, y)].symbol();
-            out.push_str(sym);
-            let w = unicode_width::UnicodeWidthStr::width(sym);
-            x += w.max(1) as u16;
-        }
-        out.push('\n');
-    }
-    out
 }

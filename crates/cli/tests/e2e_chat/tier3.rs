@@ -177,7 +177,7 @@ fn t3_pair_04_f2_f4_mid_run_steering_and_followup_keeps_prefix_hash() {
         30,
         &[
             PtyStep::WaitForPtyContains {
-                substr: "Transcript".to_owned(),
+                substr: "❯".to_owned(),
                 timeout_ms: 8000,
             },
             PtyStep::SendLineCr("start".to_owned()),
@@ -186,7 +186,11 @@ fn t3_pair_04_f2_f4_mid_run_steering_and_followup_keeps_prefix_hash() {
                 timeout_ms: 10000,
             },
             PtyStep::SendLineCr("steer work".to_owned()),
-            PtyStep::SleepMs(250),
+            PtyStep::WaitForPtyContains {
+                substr: "steer work".to_owned(),
+                timeout_ms: 8000,
+            },
+            PtyStep::SleepMs(150),
             PtyStep::WriteFile {
                 path: dir.child(".steer_sent"),
                 content: "1".to_owned(),
@@ -195,6 +199,11 @@ fn t3_pair_04_f2_f4_mid_run_steering_and_followup_keeps_prefix_hash() {
                 path: events_path.clone(),
                 substr: "Steered response complete.".to_owned(),
                 min_count: 1,
+                timeout_ms: 10000,
+            },
+            PtyStep::WaitForPtyContainsAfter {
+                anchor: "Steered response complete.".to_owned(),
+                substr: "Ask anything".to_owned(),
                 timeout_ms: 10000,
             },
             PtyStep::SendLineCr("continue followup".to_owned()),
@@ -235,7 +244,7 @@ fn t3_pair_05_f4_f5_steering_then_stats_and_tree_inspection() {
         30,
         &[
             PtyStep::WaitForPtyContains {
-                substr: "Transcript".to_owned(),
+                substr: "❯".to_owned(),
                 timeout_ms: 8000,
             },
             PtyStep::SendLineCr("start".to_owned()),
@@ -244,7 +253,11 @@ fn t3_pair_05_f4_f5_steering_then_stats_and_tree_inspection() {
                 timeout_ms: 10000,
             },
             PtyStep::SendLineCr("mid steer".to_owned()),
-            PtyStep::SleepMs(250),
+            PtyStep::WaitForPtyContains {
+                substr: "mid steer".to_owned(),
+                timeout_ms: 8000,
+            },
+            PtyStep::SleepMs(150),
             PtyStep::WriteFile {
                 path: dir.child(".steer_sent"),
                 content: "1".to_owned(),
@@ -499,7 +512,7 @@ fn t3_pair_11_f4_f8_tui_pty_mid_run_sigint_cancel_and_session_log() {
         30,
         &[
             PtyStep::WaitForPtyContains {
-                substr: "Transcript".to_owned(),
+                substr: "❯".to_owned(),
                 timeout_ms: 8000,
             },
             PtyStep::SendLineCr("start".to_owned()),
@@ -544,7 +557,7 @@ fn t3_pair_12_f6_f8_tui_pty_hitl_modal_approve_and_reject() {
             30,
             &[
                 PtyStep::WaitForPtyContains {
-                    substr: "Transcript".to_owned(),
+                    substr: "❯".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::SendLineCr("rm".to_owned()),
@@ -552,7 +565,13 @@ fn t3_pair_12_f6_f8_tui_pty_hitl_modal_approve_and_reject() {
                     substr: "Approval Required".to_owned(),
                     timeout_ms: 8000,
                 },
+                // HighRisk tier requires two-stage confirmation: Stage 1 'y' -> Stage 2 'Y'.
                 PtyStep::SendBytes(b"y".to_vec()),
+                PtyStep::WaitForPtyContains {
+                    substr: "Confirm Allow once".to_owned(),
+                    timeout_ms: 5000,
+                },
+                PtyStep::SendBytes(b"Y".to_vec()),
                 PtyStep::WaitForFileContains {
                     path: events_path,
                     substr: "Single rm_rf turn completed.".to_owned(),
@@ -587,7 +606,7 @@ fn t3_pair_12_f6_f8_tui_pty_hitl_modal_approve_and_reject() {
             30,
             &[
                 PtyStep::WaitForPtyContains {
-                    substr: "Transcript".to_owned(),
+                    substr: "❯".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::SendLineCr("rm".to_owned()),

@@ -401,7 +401,7 @@ max_wall_secs = 300
   - 直接执行 `qioqio-harness`（无子命令）默认进入 `chat` 会话；
   - 当处于默认 `software-dev` 且未显式覆盖沙箱或配置叠加文件时，若工作目录不在 Git 仓库内则自动退化为 `local` 沙箱，若不存在 `Cargo.toml` 则清空默认 `cargo` `stop_verify_commands`，且 `run_stop_without_writes = false`（仅在实际写文件后运行 Stop 验证）。
 - **1. `--ui auto|tui|plain` TTY 检测规则**（`crates/cli/src/interactive/mod.rs`）：
-  - `--ui auto`（默认）：仅当 `stdin.is_terminal()` **与** `stdout.is_terminal()` 同时为 `true` 时解析为 `ratatui` TUI；只要任一端为管道/非 TTY（如脚本驱动或重定向输出），自动回退为 `rustyline` Plain REPL（`Behavior::Stdio`）；
+  - `--ui auto`（默认）：仅当 `stdin.is_terminal()` **与** `stdout.is_terminal()` 同时为 `true` 时解析为 `iocraft` 内联流式 UI（Inline Streaming UI，不进入全屏备用缓冲区、不劫持鼠标）；只要任一端为管道/非 TTY（如脚本驱动或重定向输出），自动回退为 `rustyline` Plain REPL（`Behavior::Stdio`）；
   - 显式传入 `--ui tui` 时若 `stdin` 或 `stdout` 非 TTY，直接 Fail-Closed 报错退出（提示改用 `--ui plain` 或 `--ui auto`）。
 - **2. `--resume <session_dir_or_log>` 会话恢复装配**：
   - 接收已有 `<session_dir>`（自动读取 `<dir>/events.jsonl`）或具体的 `events.jsonl` 文件路径；未显式传 `--session-dir` 时沿用日志文件所在目录；

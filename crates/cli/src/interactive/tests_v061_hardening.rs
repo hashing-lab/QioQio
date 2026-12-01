@@ -10,14 +10,13 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::i18n::Locale;
 use crate::interactive::controller::{
-    ControllerConfig, ControllerSpawnOptions, InteractiveSessionController, SessionMetrics,
+    ControllerConfig, ControllerSpawnOptions, InteractiveSessionController,
 };
 use crate::interactive::mode_switch::InteractionMode;
 use crate::interactive::slash::{SlashCommand, SlashOutcome, execute_slash_command};
 use crate::interactive::tests::{
     TempDirGuard, collect_until_idle, load_local_test_profile, write_mock_script,
 };
-use crate::interactive::tui_state::ChatAppState;
 use crate::wiring::daemon_bridge::M10OutboundRedactor;
 use crate::wiring::resolve_profiles_dir;
 
@@ -110,26 +109,16 @@ async fn untrusted_repo_roundtrip_resets_when_not_explicit_and_locks_when_forced
     .await
     .expect("spawn");
 
-    let mut state = ChatAppState::new(SessionMetrics::default());
-    while let Ok(ev) = ev_rx.try_recv() {
-        state.apply_controller_event(ev);
-    }
+    while ev_rx.try_recv().is_ok() {}
     assert!(!ctrl.is_untrusted_repo());
-    assert!(!state.untrusted_repo);
-    assert!(!state.explicit_untrusted);
 
     // Switch software-dev -> code-audit
     execute_slash_command(SlashCommand::Mode(Some("code-audit".to_owned())), &ctrl)
         .await
         .expect("switch to code-audit");
-    while let Ok(ev) = ev_rx.try_recv() {
-        state.apply_controller_event(ev);
-    }
+    while ev_rx.try_recv().is_ok() {}
     assert!(ctrl.is_untrusted_repo());
     assert!(!ctrl.is_explicit_untrusted_repo());
-    assert!(state.untrusted_repo);
-    assert!(state.profile_implied_untrusted);
-    assert!(!state.explicit_untrusted);
 
     ctrl.submit_input("audit turn").await.expect("audit turn");
     let _ = collect_until_idle(&mut ev_rx, 10).await;
@@ -157,12 +146,8 @@ async fn untrusted_repo_roundtrip_resets_when_not_explicit_and_locks_when_forced
     execute_slash_command(SlashCommand::Mode(Some("software-dev".to_owned())), &ctrl)
         .await
         .expect("switch back to software-dev");
-    while let Ok(ev) = ev_rx.try_recv() {
-        state.apply_controller_event(ev);
-    }
+    while ev_rx.try_recv().is_ok() {}
     assert!(!ctrl.is_untrusted_repo());
-    assert!(!state.untrusted_repo);
-    assert!(!state.profile_implied_untrusted);
     assert_eq!(
         crate::interactive::memory_history::load_project_memory_for_prompt(
             ws.path(),
@@ -203,7 +188,6 @@ async fn untrusted_repo_roundtrip_resets_when_not_explicit_and_locks_when_forced
     )
     .await
     .expect("spawn forced");
-    let mut forced_state = ChatAppState::new(SessionMetrics::default());
     execute_slash_command(SlashCommand::Mode(Some("code-audit".to_owned())), &forced_ctrl)
         .await
         .expect("forced audit");
@@ -213,13 +197,9 @@ async fn untrusted_repo_roundtrip_resets_when_not_explicit_and_locks_when_forced
     )
     .await
     .expect("forced back to normal");
-    while let Ok(ev) = forced_rx.try_recv() {
-        forced_state.apply_controller_event(ev);
-    }
+    while forced_rx.try_recv().is_ok() {}
     assert!(forced_ctrl.is_untrusted_repo());
     assert!(forced_ctrl.is_explicit_untrusted_repo());
-    assert!(forced_state.untrusted_repo);
-    assert!(forced_state.explicit_untrusted);
     forced_ctrl.shutdown().await.expect("shutdown forced");
 }
 

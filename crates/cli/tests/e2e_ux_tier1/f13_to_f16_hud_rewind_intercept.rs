@@ -6,57 +6,6 @@ use super::*;
 // ============================================================================
 
 #[test]
-fn t1_f13_01_swarm_hud_renders_role_lanes_m04_counts_lock_and_budget_bars() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.set_hud_enabled(true);
-    state.update_swarm_hud_sample(
-        "Planner ✓ -> Worker [acp:pi] running rg (step 7/32) -> Reviewer idle",
-        4,
-        2,
-        Some("worker:edit_auth"),
-    );
-    let frame = render_tui_screen(&mut state, 120, 35);
-    assert!(frame.contains("Planner"), "missing Planner lane:\n{frame}");
-    assert!(frame.contains("Worker"), "missing Worker lane:\n{frame}");
-    assert!(frame.contains("Reviewer"), "missing Reviewer lane:\n{frame}");
-    assert!(frame.contains("worker:edit_auth"), "missing intent lock:\n{frame}");
-}
-
-#[test]
-fn t1_f13_02_hud_toggle_via_alt_h_and_slash_hud() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.set_hud_enabled(true);
-    state.update_swarm_hud_sample("Planner ✓ -> Worker running", 1, 0, None);
-    let expanded = render_tui_screen(&mut state, 120, 35);
-    assert!(expanded.contains("Planner"));
-
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT));
-    let collapsed = render_tui_screen(&mut state, 120, 35);
-    assert!(!collapsed.contains("Planner ✓ -> Worker"), "Alt+H must collapse HUD:\n{collapsed}");
-
-    let dir = TestDir::new("ux_t1_f13_02");
-    let sess = dir.child("sess");
-    let out = chat_plain_local(&dir, &sess, &cli_fixture_path("chat_empty.json"))
-        .run_with_stdin(b"/hud\n/hud\n/quit\n");
-    assert!(out.success);
-}
-
-#[test]
-fn t1_f13_03_bottom_bar_renders_ctx_and_cache_hit_meters() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.set_locale(qioqio_cli::i18n::Locale::EnUs);
-    let en = render_tui_screen(&mut state, 120, 30);
-    assert!(en.contains("Ctx") && en.contains("Cache 80%"), "en bar:\n{en}");
-
-    state.set_locale(qioqio_cli::i18n::Locale::ZhCn);
-    let zh = render_tui_screen(&mut state, 120, 30);
-    assert!(
-        zh.contains("Ctx") && (zh.contains("Cache 80%") || zh.contains("缓存")) && zh.contains("省"),
-        "zh bar:\n{zh}"
-    );
-}
-
-#[test]
 fn t1_f13_04_hud_updates_dynamically_with_multi_turn_and_blackboard_events() {
     let dir = TestDir::new("ux_t1_f13_04");
     let sess = dir.child("sess");
@@ -84,11 +33,11 @@ fn t1_f13_05_pty_tui_renders_hud_and_survives_resize_toggle() {
             35,
             &[
                 PtyStep::WaitForPtyContains {
-                    substr: "Ctx".to_owned(),
+                    substr: "ctx 0%".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::WaitForPtyContains {
-                    substr: "HUD".to_owned(),
+                    substr: "guard".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::SleepMs(80),
@@ -222,40 +171,9 @@ fn t1_f14_04_rewind_followed_by_new_turn_creates_clean_tree_branch() {
     assert!(walk_lineage(&events, &head).iter().any(|e| e.to_string().contains("prompt 3")));
 }
 
-#[test]
-fn t1_f14_05_rewind_accessible_via_ctrl_k_palette() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.set_rewind_nodes_sample(vec![("ev_1", "first turn", 2, 1)]);
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
-    for ch in ['r', 'e', 'w', 'i', 'n', 'd'] {
-        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-    }
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    let frame = render_tui_screen(&mut state, 120, 35);
-    assert!(frame.contains("first turn"), "expected rewind timeline via Ctrl+K:\n{frame}");
-}
-
 // ============================================================================
 // F15: Input & Micro-Interactions (`@`, `!`/`!!`, Paste Pill, `/new`/`/resume`, `Ctrl+O`, `Ctrl+Y`/`/copy`, Bell/OSC 9) (8 tests)
 // ============================================================================
-
-#[test]
-fn t1_f15_01_at_file_picker_lists_workspace_files_respecting_gitignore() {
-    let dir = TestDir::new("ux_t1_f15_01");
-    dir.init_git_repo();
-    dir.write_file(".gitignore", "ignored.log\n");
-    dir.write_file("src/main.rs", "fn main() {}\n");
-    dir.write_file("ignored.log", "noise\n");
-
-    let mut state = ChatAppState::new(sample_metrics());
-    state.set_workdir(dir.path());
-    for ch in ['@', 'm', 'a', 'i', 'n'] {
-        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-    }
-    let frame = render_tui_screen(&mut state, 120, 35);
-    assert!(frame.contains("src/main.rs"), "@ file picker missing src/main.rs:\n{frame}");
-    assert!(!frame.contains("ignored.log"), "@ file picker must respect .gitignore:\n{frame}");
-}
 
 #[test]
 fn t1_f15_02_single_bang_runs_in_sandbox_and_injects_into_next_turn() {
@@ -298,22 +216,6 @@ fn t1_f15_03_double_bang_runs_in_sandbox_with_zero_events_pollution() {
 }
 
 #[test]
-fn t1_f15_04_bracketed_paste_pill_collapses_and_expands_on_submit() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.set_locale(qioqio_cli::i18n::Locale::EnUs);
-    let pasted = "line1\nline2\nline3\nline4\nline5\nline6";
-    state.apply_bracketed_paste(pasted);
-
-    let frame = render_tui_screen(&mut state, 120, 30);
-    assert!(
-        frame.contains("Pasted 6 lines") && frame.contains("Backspace"),
-        "expected English paste pill:\n{frame}"
-    );
-    let submitted = state.take_expanded_input();
-    assert_eq!(submitted, pasted, "submit must expand full pasted text");
-}
-
-#[test]
 fn t1_f15_05_new_and_resume_interactive_session_picker() {
     let dir = TestDir::new("ux_t1_f15_05");
     let mock = MockScriptBuilder::new()
@@ -329,31 +231,6 @@ fn t1_f15_05_new_and_resume_interactive_session_picker() {
         .run_with_stdin(b"first session prompt\n/new\nsecond session prompt\n/resume\n1\n/quit\n");
     assert!(out1.success, "/new + /resume failed: {}", out1.stderr);
     assert!(out1.stdout.contains("first session prompt"));
-}
-
-#[test]
-fn t1_f15_06_ctrl_o_toggles_latest_tool_output_or_diff_expansion() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.apply_controller_event(ControllerEvent::TranscriptAdded(TranscriptEntry {
-        event_id: None,
-        timestamp: "2026-11-28T08:00:00Z".to_owned(),
-        agent_id: "worker".to_owned(),
-        kind: TranscriptKind::ToolResult {
-            call_id: "c1".to_owned(),
-            tool_name: "read".to_owned(),
-            is_error: false,
-            duration_ms: 9,
-        },
-        content: "detail_line_1\ndetail_line_2\ndetail_line_3\ndetail_line_4\ndetail_line_5".to_owned(),
-    }));
-
-    let folded = render_tui_screen(&mut state, 120, 35);
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-    let expanded = render_tui_screen(&mut state, 120, 35);
-    assert!(expanded.contains("detail_line_5"), "Ctrl+O must expand tool block:\n{expanded}");
-    handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-    let refolded = render_tui_screen(&mut state, 120, 35);
-    assert_eq!(folded, refolded, "second Ctrl+O must collapse tool block");
 }
 
 #[test]
@@ -378,7 +255,7 @@ fn t1_f15_07_ctrl_y_and_slash_copy_emit_osc52_with_last_code_block() {
             30,
             &[
                 PtyStep::WaitForPtyContains {
-                    substr: "Transcript".to_owned(),
+                    substr: "❯".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::SendLineCr("show code".to_owned()),
@@ -430,7 +307,7 @@ fn t1_f15_08_bell_and_osc9_emitted_on_hitl_and_idle_threshold() {
             30,
             &[
                 PtyStep::WaitForPtyContains {
-                    substr: "Transcript".to_owned(),
+                    substr: "❯".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::SendLineCr("try rm".to_owned()),
@@ -450,18 +327,6 @@ fn t1_f15_08_bell_and_osc9_emitted_on_hitl_and_idle_threshold() {
 // ============================================================================
 // F16: Actionable Interception Banner (5 tests)
 // ============================================================================
-
-#[test]
-fn t1_f16_01_net_block_triggers_three_option_interception_banner_in_test_backend() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.push_net_interception_banner("api.blocked.test", "domain not in allowlist");
-    let frame = render_tui_screen(&mut state, 120, 35);
-    assert!(frame.contains("api.blocked.test"), "frame:\n{frame}");
-    assert!(
-        frame.contains("[1]") && frame.contains("[2]") && frame.contains("[3]"),
-        "expected [1]/[2]/[3] actionable interception banner:\n{frame}"
-    );
-}
 
 #[tokio::test]
 async fn t1_f16_02_banner_option_1_allows_blocked_domain_once_without_restart() {
@@ -557,17 +422,6 @@ fn t1_f16_03_banner_option_2_adds_domain_to_live_session_allowlist() {
 
     assert!(out.success, "interception allowlist flow failed: {}", out.stderr);
     assert!(hits.load(Ordering::SeqCst) >= 1, "expected allowed retry to reach listener");
-}
-
-#[test]
-fn t1_f16_04_m10_interception_also_surfaces_actionable_banner_and_audit_event() {
-    let mut state = ChatAppState::new(sample_metrics());
-    state.push_m10_interception_banner("bash_pty", "high-risk operation blocked by M10");
-    let frame = render_tui_screen(&mut state, 120, 35);
-    assert!(
-        frame.contains("M10") || frame.contains("bash_pty"),
-        "expected M10 interception banner:\n{frame}"
-    );
 }
 
 #[test]

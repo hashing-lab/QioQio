@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qioqio_core::{
     AgentId, BlackboardEntry, BlackboardLayer, BlackboardQuery, BlackboardStore, CoreResult,
     EventPayload, InMemoryBlackboardStore, IntentClaim,
@@ -11,7 +10,7 @@ use serde_json::json;
 
 use crate::i18n::{Locale, TextKey, tr};
 use crate::interactive::controller::{
-    ControllerConfig, ControllerEvent, InteractiveSessionController, SessionMetrics,
+    ControllerConfig, ControllerEvent, InteractiveSessionController,
 };
 use crate::interactive::plain::{PlainInputDriver, PlainLineReader, run_plain_with_driver};
 use crate::interactive::seed::{
@@ -22,8 +21,6 @@ use crate::interactive::slash::{SlashCommand, SlashOutcome, execute_slash_comman
 use crate::interactive::tests::{
     TempDirGuard, collect_until_idle, load_local_test_profile, write_mock_script,
 };
-use crate::interactive::tui::{TuiAction, handle_key_event};
-use crate::interactive::tui_state::ChatAppState;
 
 type SharedLines = Arc<Mutex<Vec<String>>>;
 
@@ -469,85 +466,6 @@ async fn controller_seed_slash_writes_blackboard_emits_mutation_and_redacts_down
     let raw_events_log = std::fs::read_to_string(ctrl.log_path()).expect("read events.jsonl");
     assert!(!raw_events_log.contains(long_secret));
     assert!(!raw_events_log.contains(short_secret));
-
-    ctrl.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tui_slash_composer_paste_pill_expands_and_executes_seed_without_leak() {
-    let ws = TempDirGuard::new("r3_tui_paste");
-    let profile = load_local_test_profile(&[]);
-    let (ctrl, _event_rx, _) = InteractiveSessionController::spawn(ControllerConfig {
-        profile,
-        workdir: ws.path().to_path_buf(),
-        session_dir: Some(ws.path().join("sess")),
-        resume: None,
-        initial_prompt: None,
-        mock_script: None,
-        run_stop_without_writes: true,
-        locale: Locale::EnUs,
-        qioqio_home: Some(ws.path().join("qhome")),
-    })
-    .await
-    .expect("spawn controller");
-
-    let mut state = ChatAppState::new(SessionMetrics::default());
-    state.set_workdir(ws.path().to_path_buf());
-    state.set_locale(Locale::EnUs);
-
-    // 1. Type "/" -> opens slash_composer_linked palette
-    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
-    assert!(state.palette.as_ref().is_some_and(|p| p.slash_composer_linked));
-
-    // 2. Type "seed" and press Tab -> completes to "/seed "
-    for ch in ['s', 'e', 'e', 'd'] {
-        let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-    }
-    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(state.input, "/seed ");
-
-    // 3. Paste a >= 5-line curl command (creates a PastePill!)
-    let short_tok = "tui_5";
-    let long_tok = "tui-secret-bearer-token-445566";
-    let pasted_curl = format!(
-        "curl -X POST 'https://tui.example.com/v1/token' \\\n  \
-         -H 'Authorization: Bearer {long_tok}' \\\n  \
-         -H 'X-CSRF-Token: {short_tok}' \\\n  \
-         -b 'sid=ck_tui_99887766' \\\n  \
-         --data-raw '{{\"grant\":\"client\"}}'"
-    );
-    state.handle_bracketed_paste(&pasted_curl);
-    assert_eq!(state.paste_pills.len(), 1);
-
-    // 4. Press Enter under slash_composer_linked -> expands PastePill cleanly!
-    let action = handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(state.paste_pills.is_empty());
-    let TuiAction::SubmitInput(submitted) = action else {
-        panic!("expected TuiAction::SubmitInput, got {action:?}");
-    };
-    assert!(submitted.starts_with("/seed curl "));
-    assert!(submitted.contains(long_tok));
-
-    let cmd = crate::interactive::slash::parse_slash_command_localized(&submitted, state.locale)
-        .expect("parse")
-        .expect("slash cmd");
-    let SlashOutcome::Output(out) = execute_slash_command(cmd, &ctrl)
-        .await
-        .expect("execute /seed")
-    else {
-        panic!("expected SlashOutcome::Output");
-    };
-    assert!(out.contains("core:auth_seeds"));
-    assert!(!out.contains(short_tok));
-    assert!(!out.contains(long_tok));
-
-    // 5. Verify Esc under slash_composer_linked also clears paste_pills
-    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
-    state.handle_bracketed_paste(&pasted_curl);
-    assert_eq!(state.paste_pills.len(), 1);
-    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(state.paste_pills.is_empty());
-    assert!(state.input.is_empty());
 
     ctrl.shutdown().await.expect("shutdown");
 }

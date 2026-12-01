@@ -6,20 +6,18 @@ use qioqio_profiles::ProfileConfig;
 
 use qioqio_cli::auth::scanner::ScannerEnv;
 use qioqio_cli::i18n::{Locale, TextKey, tr};
-use qioqio_cli::interactive::controller::InteractiveSessionController;
 use qioqio_cli::interactive::doctor::{
     EXTENDED_TOOL_PROBES, ToolProbeResult, format_doctor_text, format_doctor_text_with_probe,
 };
 use qioqio_cli::interactive::onboarding::{OnboardingSession, SetupStep};
 use qioqio_cli::interactive::slash::{
-    SLASH_COMMANDS, SlashCommand, SlashOutcome, execute_slash_command,
+    SLASH_COMMANDS,
     parse_slash_command_localized,
 };
 
 use crate::common::{MockScriptBuilder, TestDir};
 use crate::helpers::{
-    MockProbeRunner, chat_plain_cmd, controller_cfg, load_local_dev_profile,
-    new_isolated_tui_state, render_tui, run_async, write_fake_contract_bins,
+    MockProbeRunner, chat_plain_cmd, write_fake_contract_bins,
 };
 
 #[test]
@@ -118,40 +116,6 @@ fn t1_e4_plain_doctor_command_nonblocking() {
     assert!(out.success, "empty PATH /doctor must exit 0: {}", out.stderr);
     assert!(out.stdout.contains("missing (optional, non-blocking)"));
     assert!(out.stdout.contains("mux engine"));
-}
-
-#[test]
-fn t1_e4_tui_doctor_renders_in_test_backend() {
-    run_async(async {
-        let dir = TestDir::new("e4_tui_render");
-        let profile = load_local_dev_profile("software-dev");
-        let (ctrl, _, _) = InteractiveSessionController::spawn(controller_cfg(
-            &dir,
-            dir.child("sess"),
-            profile,
-            None,
-            Locale::EnUs,
-        ))
-        .await
-        .expect("spawn controller");
-
-        let SlashOutcome::Output(doc_text) = execute_slash_command(SlashCommand::Doctor, &ctrl)
-            .await
-            .expect("/doctor")
-        else {
-            panic!("expected Output");
-        };
-
-        let mut state = new_isolated_tui_state(&dir, Locale::EnUs);
-        state.push_system_notice(doc_text);
-        let wide = render_tui(&mut state, 120, 32);
-        assert!(wide.contains("Smart Contract Audit Toolchain"), "wide:\n{wide}");
-        assert!(wide.contains("tmux"), "wide:\n{wide}");
-
-        let narrow = render_tui(&mut state, 80, 24);
-        assert!(narrow.contains("tmux"), "narrow:\n{narrow}");
-        ctrl.shutdown().await.expect("shutdown");
-    });
 }
 
 #[test]

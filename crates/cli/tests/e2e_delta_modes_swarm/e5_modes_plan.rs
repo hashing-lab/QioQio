@@ -1,9 +1,8 @@
 use std::fs;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qioqio_cli::i18n::{Locale, TextKey, tr};
 use qioqio_cli::interactive::controller::{
-    ControllerConfig, ControllerSpawnOptions, InteractiveSessionController, RunUiState,
+    ControllerConfig, ControllerSpawnOptions, InteractiveSessionController,
 };
 use qioqio_cli::interactive::mode_switch::{
     InteractionMode, is_project_profile_corrupt, read_project_default_scenario,
@@ -11,85 +10,14 @@ use qioqio_cli::interactive::mode_switch::{
 use qioqio_cli::interactive::plain::{PlainInputDriver, run_plain_with_driver};
 use qioqio_cli::interactive::plan_lease::{CORE_PLAN_BLACKBOARD_KEY, PLAN_MODE_EXCLUDED_TOOLS};
 use qioqio_cli::interactive::slash::{SlashCommand, SlashOutcome, execute_slash_command};
-use qioqio_cli::interactive::tui::{TuiAction, handle_key_event};
 use serde_json::{Value, json};
 
 use crate::common::{
     HarnessCmd, MockScriptBuilder, TestDir, read_events_jsonl, tool_call,
 };
 use crate::helpers::{
-    ScriptedPlainReader, collect_until_idle, count_hook_blocks, dispatch_tui_action,
-    drain_events_to_tui, isolated_controller_config, isolated_tui_state, load_local_dev_profile,
-    render_tui_frame,
-};
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t1_e5_tui_shift_tab_cycles_modes() {
-    let dir = TestDir::new("e5_t1_shift_tab");
-    let profile = load_local_dev_profile(&dir);
-    let cfg = isolated_controller_config(&dir, profile, None, Locale::EnUs);
-    let (ctrl, mut ev_rx, _hitl) = InteractiveSessionController::spawn(cfg)
-        .await
-        .expect("spawn controller");
-
-    let mut state = isolated_tui_state(&dir, Locale::EnUs);
-    drain_events_to_tui(&mut ev_rx, &mut state);
-
-    let frame0 = render_tui_frame(&mut state, 120, 32);
-    assert!(
-        frame0.contains("[Mode: Normal · Shift+Tab]"),
-        "expected Normal capsule in wide TUI:\n{frame0}"
-    );
-    assert_eq!(ctrl.interaction_mode(), InteractionMode::Normal);
-
-    let expected = [
-        (
-            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
-            InteractionMode::PlanMode,
-            "[Mode: Plan Mode (RO) · /approve | Shift+Tab]",
-        ),
-        (
-            KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
-            InteractionMode::Scenario("software-dev".to_owned()),
-            "[Mode: software-dev · Shift+Tab]",
-        ),
-        (
-            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
-            InteractionMode::Scenario("code-audit".to_owned()),
-            "[Mode: code-audit · Shift+Tab]",
-        ),
-        (
-            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
-            InteractionMode::Scenario("pentest-ctf".to_owned()),
-            "[Mode: pentest-ctf · Shift+Tab]",
-        ),
-        (
-            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
-            InteractionMode::Scenario("general-collab-proposal".to_owned()),
-            "[Mode: general-collab-proposal · Shift+Tab]",
-        ),
-        (
-            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
-            InteractionMode::Normal,
-            "[Mode: Normal · Shift+Tab]",
-        ),
-    ];
-
-    for (key, expected_mode, capsule) in expected {
-        let action = handle_key_event(&mut state, key);
-        assert_eq!(action, TuiAction::SwitchMode(expected_mode.clone()));
-        dispatch_tui_action(action, &mut state, &ctrl, &mut ev_rx).await;
-        assert_eq!(ctrl.interaction_mode(), expected_mode);
-        let frame = render_tui_frame(&mut state, 120, 32);
-        assert!(
-            frame.contains(capsule),
-            "expected capsule '{capsule}' for {expected_mode:?}:\n{frame}"
-        );
-    }
-
-    assert!(ctrl.prefix_guard_epochs().iter().all(|&e| e == 0));
-    ctrl.shutdown().await.expect("shutdown");
-}
+    ScriptedPlainReader, collect_until_idle, count_hook_blocks, isolated_controller_config, load_local_dev_profile,
+    };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1_e5_plan_mode_blocks_write_tool_saves_core_plan() {
@@ -496,43 +424,6 @@ async fn t2_e5_double_approve_idempotent() {
         .expect("core:plan");
     assert_eq!(entry.value["approved"], json!(true));
     ctrl.shutdown().await.expect("shutdown");
-}
-
-#[test]
-fn t2_e5_shift_tab_wraps_and_respects_modal_priority() {
-    let dir = TestDir::new("e5_t2_modal_prio");
-    let mut state = isolated_tui_state(&dir, Locale::EnUs);
-
-    // 1. Palette open -> BackTab must NOT mutate interaction_mode
-    state.open_command_palette();
-    assert!(state.is_palette_open());
-    let act_pal = handle_key_event(&mut state, KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
-    assert_ne!(act_pal, TuiAction::SwitchMode(InteractionMode::PlanMode));
-    assert_eq!(state.interaction_mode, InteractionMode::Normal);
-    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(!state.is_palette_open());
-
-    // 2. Onboarding modal open -> BackTab must NOT mutate interaction_mode
-    state.open_onboarding();
-    assert!(state.onboarding.is_some());
-    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
-    assert_eq!(state.interaction_mode, InteractionMode::Normal);
-    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(state.onboarding.is_none());
-
-    // 3. Running turn -> BackTab rejected without switching mode
-    state.run_state = RunUiState::Running;
-    let act_run = handle_key_event(&mut state, KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
-    assert_eq!(act_run, TuiAction::Redraw);
-    assert_eq!(state.interaction_mode, InteractionMode::Normal);
-    state.run_state = RunUiState::Idle;
-
-    // 4. Full 6-step wrap cycle back to Normal
-    for _ in 0..6 {
-        let act = handle_key_event(&mut state, KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
-        assert!(matches!(act, TuiAction::SwitchMode(_)));
-    }
-    assert_eq!(state.interaction_mode, InteractionMode::Normal);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

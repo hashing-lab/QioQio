@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qioqio_core::{
     AgentStartContext, BlackboardEntryKind, BlackboardLayer, BlackboardStore, ChatMessage,
     CoreResult, Durability, EventLog, EventPayload, HarnessPlugin, HookDecision,
@@ -13,16 +12,13 @@ use qioqio_core::{
     Tool, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput, ToolSpec,
 };
 use qioqio_profiles::{RecommendInput, TaskRecommender};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
 use serde_json::json;
 
 use crate::i18n::Locale;
 use crate::interactive::controller::{
-    ControllerConfig, ControllerEvent, InteractiveSessionController, RunUiState, SessionMetrics,
+    ControllerConfig, ControllerEvent, InteractiveSessionController,
 };
-use crate::interactive::mode_switch::{InteractionMode, Turn05Banner, evaluate_turn05};
-use crate::interactive::palette::{PaletteMode, PaletteState};
+use crate::interactive::mode_switch::evaluate_turn05;
 use crate::interactive::plan_lease::{
     CORE_PLAN_BLACKBOARD_KEY, PLAN_MODE_EXCLUDED_TOOLS, PlanModePlugin,
 };
@@ -30,9 +26,6 @@ use crate::interactive::slash::{SlashCommand, SlashOutcome, execute_slash_comman
 use crate::interactive::tests::{
     TempDirGuard, collect_until_idle, load_local_test_profile, write_mock_script,
 };
-use crate::interactive::tui::{TuiAction, handle_key_event};
-use crate::interactive::tui_render;
-use crate::interactive::tui_state::ChatAppState;
 
 struct DummyTool(&'static str);
 
@@ -175,18 +168,6 @@ impl HarnessPlugin for RecordingHookLeasePlugin {
     }
 }
 
-fn buffer_text(backend: &TestBackend) -> String {
-    let buf = backend.buffer();
-    let mut out = String::new();
-    for y in 0..buf.area.height {
-        for x in 0..buf.area.width {
-            out.push_str(buf[(x, y)].symbol());
-        }
-        out.push('\n');
-    }
-    out
-}
-
 #[test]
 fn recommender_turn05_classifies_en_and_cn_sub_millisecond() {
     let cases = [
@@ -211,104 +192,6 @@ fn recommender_turn05_classifies_en_and_cn_sub_millisecond() {
     );
     assert!(evaluate_turn05("请帮我做系统架构分析", "software-dev").is_some());
     assert!(evaluate_turn05("implement unit tests", "software-dev").is_none());
-}
-
-#[test]
-fn tui_shift_tab_cycles_modes_and_respects_modals_and_renders_80x24_and_120x32() {
-    let mut state = ChatAppState::new(SessionMetrics {
-        profile_id: "software-dev".to_owned(),
-        role: "worker".to_owned(),
-        model: "mock-model".to_owned(),
-        ..SessionMetrics::default()
-    });
-    assert_eq!(state.interaction_mode, InteractionMode::Normal);
-
-    let expected_cycle = [
-        InteractionMode::PlanMode,
-        InteractionMode::Scenario("software-dev".to_owned()),
-        InteractionMode::Scenario("code-audit".to_owned()),
-        InteractionMode::Scenario("pentest-ctf".to_owned()),
-        InteractionMode::Scenario("general-collab-proposal".to_owned()),
-        InteractionMode::Normal,
-    ];
-
-    // Both KeyCode::BackTab and KeyCode::Tab + SHIFT must cycle cleanly.
-    for (idx, exp) in expected_cycle.iter().enumerate() {
-        let key = if idx % 2 == 0 {
-            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)
-        } else {
-            KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)
-        };
-        assert_eq!(
-            handle_key_event(&mut state, key),
-            TuiAction::SwitchMode(exp.clone())
-        );
-        assert_eq!(&state.interaction_mode, exp);
-    }
-
-    // When palette is open, Shift+Tab must NOT cycle interaction mode.
-    state.palette = Some(PaletteState::for_mode(PaletteMode::CommandPalette));
-    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
-    assert_eq!(state.interaction_mode, InteractionMode::Normal);
-    state.palette = None;
-
-    // When Turn is running, Shift+Tab must be rejected without switching mode.
-    state.run_state = RunUiState::Running;
-    assert_eq!(
-        handle_key_event(&mut state, KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
-        TuiAction::Redraw
-    );
-    assert_eq!(state.interaction_mode, InteractionMode::Normal);
-    state.run_state = RunUiState::Idle;
-
-    // Turn-0.5 banner + Ctrl+Z undo in TUI
-    state.interaction_mode = InteractionMode::Scenario("code-audit".to_owned());
-    state.turn05_banner = Some(Turn05Banner {
-        from_scenario: "software-dev".to_owned(),
-        to_scenario: "code-audit".to_owned(),
-        previous_mode: InteractionMode::Normal,
-    });
-
-    for (cols, rows) in [(80, 24), (120, 32)] {
-        let mut terminal =
-            Terminal::new(TestBackend::new(cols, rows)).expect("create TestBackend");
-        terminal
-            .draw(|f| tui_render::render(f, &mut state))
-            .expect("render tui");
-        let text = buffer_text(terminal.backend());
-        assert!(text.contains("code-audit"), "missing mode capsule at {cols}x{rows}:\n{text}");
-        assert!(text.contains("Ctrl+Z Undo"), "missing Turn-0.5 banner at {cols}x{rows}:\n{text}");
-        let f2_needle = if cols >= 100 {
-            "F2: Toggle Mouse Copy (ON)"
-        } else {
-            "F2: Toggle Mouse"
-        };
-        assert!(
-            text.contains(f2_needle),
-            "missing footer F2 hint at {cols}x{rows}:\n{text}"
-        );
-    }
-
-    // ZH banner check
-    state.locale = Locale::ZhCn;
-    let mut zh_term = Terminal::new(TestBackend::new(80, 24)).expect("zh TestBackend");
-    zh_term
-        .draw(|f| tui_render::render(f, &mut state))
-        .expect("render zh");
-    let zh_text = buffer_text(zh_term.backend());
-    let zh_compact: String = zh_text.chars().filter(|c| !c.is_whitespace()).collect();
-    assert!(
-        zh_compact.contains("已按首句意图自动装配：code-audit")
-            && zh_compact.contains("Ctrl+Z撤销恢复"),
-        "missing ZH banner:\n{zh_text}"
-    );
-
-    assert_eq!(
-        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)),
-        TuiAction::UndoTurn05
-    );
-    assert_eq!(state.interaction_mode, InteractionMode::Normal);
-    assert!(state.turn05_banner.is_none());
 }
 
 #[tokio::test]

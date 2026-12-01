@@ -17,12 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use qioqio_core::TokenUsage;
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
-use unicode_width::UnicodeWidthStr;
 
 use common::{
     HarnessCmd, MockScriptBuilder, PtyStep, TestDir, assert_failure_diagnostic,
@@ -30,37 +25,6 @@ use common::{
     count_payload_type, read_events_jsonl, read_head_file, tool_call, write_local_dev_overlay,
     write_overlay_toml,
 };
-use qioqio_cli::interactive::{
-    ControllerEvent, SessionMetrics, TranscriptEntry, TranscriptKind,
-    tui::handle_key_event,
-    tui_render,
-    tui_state::ChatAppState,
-};
-
-fn buffer_text(backend: &TestBackend) -> String {
-    let buf = backend.buffer();
-    let mut out = String::new();
-    for y in 0..buf.area.height {
-        let mut x = 0;
-        while x < buf.area.width {
-            let sym = buf[(x, y)].symbol();
-            out.push_str(sym);
-            let w = UnicodeWidthStr::width(sym);
-            x += w.max(1) as u16;
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn render_tui_screen(state: &mut ChatAppState, cols: u16, rows: u16) -> String {
-    let backend = TestBackend::new(cols, rows);
-    let mut terminal = Terminal::new(backend).expect("create TestBackend terminal");
-    terminal
-        .draw(|f| tui_render::render(f, state))
-        .expect("draw TUI frame");
-    buffer_text(terminal.backend())
-}
 
 async fn spawn_loopback_http_server() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -95,24 +59,6 @@ async fn send_proxy_http_get_host(proxy_port: u16, token: &str, host: &str, targ
     let mut out = Vec::new();
     let _ = s.read_to_end(&mut out).await;
     String::from_utf8_lossy(&out).into_owned()
-}
-
-fn sample_metrics() -> SessionMetrics {
-    SessionMetrics {
-        profile_id: "software-dev".to_owned(),
-        role: "worker".to_owned(),
-        model: "claude-sonnet-4".to_owned(),
-        step_count: 2,
-        usage: TokenUsage {
-            input_tokens: 500,
-            output_tokens: 100,
-            cached_tokens: 250,
-            cache_creation_tokens: 0,
-            reasoning_tokens: 0,
-        },
-        cache_hit_rate: 0.5,
-        head_event_id: Some("ev_2".to_owned()),
-    }
 }
 
 fn chat_plain_local(dir: &TestDir, sess: &Path, mock: &Path) -> HarnessCmd {

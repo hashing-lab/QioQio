@@ -7,10 +7,10 @@
 //! tiered HITL approval bridging (with session-scope auto-allow), and the live
 //! HUD snapshot broadcast. Frontends only ever see pure semantic data.
 //!
-//! The legacy `plain` REPL and `ratatui` TUI keep rendering from the raw
-//! controller streams (see the thin `UiFrontend` adapters); every
-//! protocol-native frontend — headless tests today, the upcoming `iocraft`
-//! inline UI tomorrow — attaches exclusively through [`UiController`].
+//! The `plain` REPL renders from the raw controller streams (see the thin
+//! `PlainUiFrontend` adapter); every protocol-native frontend — headless tests
+//! and the default `iocraft` inline streaming UI — attaches exclusively
+//! through [`UiController`].
 
 use std::collections::BTreeSet;
 use std::time::Instant;
