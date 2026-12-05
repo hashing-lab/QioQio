@@ -379,6 +379,49 @@ impl AgentHttpClient {
         Ok(body)
     }
 
+    /// Queries typed usage report from live Gateway Control API (`GET /api/usage?groupBy=model`),
+    /// reusing canonical `qioqio_contract::api::UsageReport` without fabricating unknown prices.
+    pub async fn fetch_usage_report(&self) -> Result<qioqio_contract::api::UsageReport> {
+        let raw = self.fetch_usage_summary().await?;
+        serde_json::from_value(raw).context("decode UsageReport from /api/usage")
+    }
+
+    /// Queries recent request logs from live Gateway Control API (`GET /api/requests?limit=<limit>`).
+    pub async fn fetch_recent_requests(
+        &self,
+        limit: u32,
+    ) -> Result<qioqio_contract::api::RequestsPage> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let bounded = limit.clamp(1, 100);
+        let endpoint = format!("/api/requests?limit={bounded}");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.get(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            self.push_trace("GET", &endpoint, status, elapsed, "failed");
+            return Err(anyhow!("GET {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        let page: qioqio_contract::api::RequestsPage = resp
+            .json()
+            .await
+            .context("decode RequestsPage from /api/requests")?;
+        self.push_trace(
+            "GET",
+            &endpoint,
+            status,
+            elapsed,
+            &format!("{} requests", page.requests.len()),
+        );
+        Ok(page)
+    }
+
     pub async fn create_mock_pull_request(&self, branch: &str, title: &str) -> Result<String> {
         let started = Instant::now();
         let mode = self.mode();

@@ -269,6 +269,7 @@ fn render_settings_tab_body(
             let live_gw = store.http_client.gateway_config();
             let live_providers = store.live_providers.clone();
             let live_err = store.live_providers_error.clone();
+            let live_usage = store.live_usage_report.clone();
             let st_refresh = app_state.clone();
             let st_add_local = app_state.clone();
             let gw_label = live_gw
@@ -399,6 +400,53 @@ fn render_settings_tab_body(
                                 )
                         })),
                 )
+                .children(live_usage.map(|report| {
+                    let total_reqs: u64 = report.buckets.iter().map(|b| b.requests).sum();
+                    let total_in: u64 = report.buckets.iter().map(|b| b.tokens_in).sum();
+                    let total_out: u64 = report.buckets.iter().map(|b| b.tokens_out).sum();
+                    let total_err: u64 = report.buckets.iter().map(|b| b.errors).sum();
+                    let coverage_note = report
+                        .coverage
+                        .as_ref()
+                        .map(|c| c.note.clone())
+                        .unwrap_or_else(|| "Observed Gateway traffic only".to_owned());
+
+                    v_flex()
+                        .p_2p5()
+                        .gap_1p5()
+                        .rounded_lg()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child(format!(
+                                    "Live Gateway Usage · {total_reqs} reqs · {total_in} in / {total_out} out · {total_err} errs"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(palette.text_muted)
+                                .child(coverage_note),
+                        )
+                        .children(report.buckets.into_iter().take(4).map(|b| {
+                            let cost_label = b
+                                .cost_estimate
+                                .map(|c| format!("${c:.4}"))
+                                .unwrap_or_else(|| "unpriced".to_owned());
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(palette.text_secondary)
+                                .child(format!(
+                                    "{} · {} req · {} in / {} out · {}",
+                                    b.key, b.requests, b.tokens_in, b.tokens_out, cost_label
+                                ))
+                        }))
+                }))
                 .child(
                     div()
                         .text_sm()

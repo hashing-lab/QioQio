@@ -37,7 +37,8 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
         let gw_home = tmp.path().join("gw-home");
         std::fs::create_dir_all(&gw_home).expect("mkdir gw-home");
 
-        // 1. Boot real unified qioqiod (Harness + Gateway in one process).
+        // 1. Boot real unified qioqiod (Harness + Gateway in one process) with session registry snapshot.
+        let registry_path = tmp.path().join("run").join("qioqiod-sessions.json");
         let rt = UnifiedDaemonRuntime::start(UnifiedDaemonOptions {
             mode: SubsystemMode::Unified,
             gateway: ServeOptions {
@@ -46,6 +47,7 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
                 home_override: Some(gw_home.clone()),
                 ..ServeOptions::default()
             },
+            session_registry_path: Some(registry_path.clone()),
         })
         .await
         .expect("start unified qioqiod");
@@ -66,6 +68,7 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
         let cfg = DesktopConfig {
             gateway_base_url: Some(format!("http://127.0.0.1:{}", ports.control)),
             gateway_token_path: Some(token_path.display().to_string()),
+            session_registry_path: Some(registry_path.display().to_string()),
             ..DesktopConfig::default()
         };
         cfg.save(&cfg_path).expect("save desktop.toml");
@@ -116,6 +119,20 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
             .expect("fetch live usage");
         assert!(usage.is_object());
 
+        let typed_usage = store
+            .http_client
+            .fetch_usage_report()
+            .await
+            .expect("fetch typed UsageReport");
+        assert!(typed_usage.buckets.is_empty());
+
+        let recent_requests = store
+            .http_client
+            .fetch_recent_requests(10)
+            .await
+            .expect("fetch typed RequestsPage");
+        assert!(recent_requests.requests.is_empty());
+
         store
             .http_client
             .delete_provider("desktop-live-test", true)
@@ -131,7 +148,7 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
                 .any(|p| p.id == "desktop-live-test")
         );
 
-        // 4. Host a live Harness session directly via UnifiedDaemonRuntime::host_session().
+        // 4. Host TWO live Harness sessions via UnifiedDaemonRuntime::host_session() and verify discovery.
         let sid = SessionId::from_string("desktop-live-sess-1");
         let (backend, notify_rx) = MockSessionBackend::new(sid.clone());
         let endpoint = IpcEndpoint::UnixSocket(tmp.path().join("desktop-live.sock"));
@@ -143,16 +160,59 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
                 endpoint.clone(),
             )
             .await
-            .expect("host session via qioqiod");
+            .expect("host session 1 via qioqiod");
         assert_eq!(hosted.session_id, sid);
 
-        // 5. Attach Desktop's HarnessSessionBridge & bind onto DesktopStore.
+        let sid2 = SessionId::from_string("desktop-live-sess-2");
+        let (backend2, notify_rx2) = MockSessionBackend::new(sid2.clone());
+        let endpoint2 = IpcEndpoint::UnixSocket(tmp.path().join("desktop-live-2.sock"));
+        rt.host_session(
+            Arc::clone(&backend2) as _,
+            notify_rx2,
+            DaemonHostConfig::default(),
+            endpoint2.clone(),
+        )
+        .await
+        .expect("host session 2 via qioqiod");
+
+        let registry_raw =
+            std::fs::read_to_string(&registry_path).expect("read qioqiod-sessions.json");
+        assert!(
+            !registry_raw.contains(&raw_secret_token),
+            "session registry snapshot must never contain gateway auth secrets"
+        );
+        assert_eq!(store.refresh_discovered_sessions(), 2);
+        let discovered_1 = store
+            .discovered_sessions
+            .iter()
+            .find(|s| s.session_id == "desktop-live-sess-1")
+            .expect("session 1 discovered");
+        let discovered_ep = IpcEndpoint::from_target_string(
+            discovered_1
+                .ipc_target
+                .as_deref()
+                .expect("ipc_target present"),
+        );
+        assert_eq!(discovered_ep, endpoint);
+
+        // Switching between discovered sessions binds dedicated threads and reuses on re-select.
+        let t1 = store.ensure_live_session_thread("desktop-live-sess-1");
+        let t2 = store.ensure_live_session_thread("desktop-live-sess-2");
+        assert_ne!(t1, t2);
+        assert_eq!(store.ensure_live_session_thread("desktop-live-sess-1"), t1);
+
+        // Unhosting session 2 updates discovery immediately.
+        assert!(rt.unhost_session(&sid2).await.expect("unhost session 2"));
+        assert_eq!(store.refresh_discovered_sessions(), 1);
+        assert_eq!(store.discovered_sessions[0].session_id, "desktop-live-sess-1");
+
+        // 5. Attach Desktop's HarnessSessionBridge using discovered IPC target.
         let (thread_id, turn_id, _) = store
             .submit_composer_text("Run live qioqiod verification")
             .expect("prepare active assistant turn");
 
         let (bridge, mut delta_rx) = HarnessSessionBridge::connect(
-            AttachTarget::Ipc(endpoint),
+            AttachTarget::Ipc(discovered_ep),
             AttachOptions::default(),
             thread_id.clone(),
             turn_id.clone(),

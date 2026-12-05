@@ -12,12 +12,14 @@
 //!   graceful shutdown.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use qioqio_core::SessionId;
 use qioqio_daemon::{
     BackendNotification, DaemonError as HarnessDaemonError, DaemonHostConfig, DaemonSessionBackend,
-    DaemonSessionHost, IpcEndpoint, IpcListener, ManagedSessionSummary, MultiSessionManager,
+    DaemonSessionHost, HOSTED_SESSIONS_SCHEMA_VERSION, HostedSessionRecord, HostedSessionsSnapshot,
+    IpcEndpoint, IpcListener, ManagedSessionSummary, MultiSessionManager,
 };
 use qioqio_gateway_daemon::{
     DaemonError as GatewayDaemonError, DaemonRuntime, ResolvedPorts, ServeOptions,
@@ -49,6 +51,15 @@ impl SubsystemMode {
     pub const fn runs_gateway(self) -> bool {
         matches!(self, Self::Unified | Self::GatewayOnly)
     }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unified => "unified",
+            Self::HarnessOnly => "harness_only",
+            Self::GatewayOnly => "gateway_only",
+        }
+    }
 }
 
 /// Startup options for [`UnifiedDaemonRuntime`].
@@ -56,6 +67,9 @@ impl SubsystemMode {
 pub struct UnifiedDaemonOptions {
     pub mode: SubsystemMode,
     pub gateway: ServeOptions,
+    /// Optional path to atomically publish [`HostedSessionsSnapshot`] for local clients
+    /// (GPUI Desktop / CLI `attach`). When `None`, no discovery file is written.
+    pub session_registry_path: Option<PathBuf>,
 }
 
 /// Errors returned by [`UnifiedDaemonRuntime`] lifecycle operations.
@@ -106,6 +120,7 @@ pub struct UnifiedDaemonRuntime {
     harness: Option<Arc<MultiSessionManager>>,
     hosted_listeners: RwLock<HashMap<SessionId, HostedListener>>,
     gateway: Option<RunningGateway>,
+    session_registry_path: Option<PathBuf>,
 }
 
 impl UnifiedDaemonRuntime {
@@ -131,12 +146,15 @@ impl UnifiedDaemonRuntime {
             None
         };
 
-        Ok(Self {
+        let rt = Self {
             mode: options.mode,
             harness,
             hosted_listeners: RwLock::new(HashMap::new()),
             gateway,
-        })
+            session_registry_path: options.session_registry_path,
+        };
+        rt.sync_session_registry().await;
+        Ok(rt)
     }
 
     #[must_use]
@@ -184,12 +202,67 @@ impl UnifiedDaemonRuntime {
                 task,
             },
         );
+        self.sync_session_registry().await;
 
         Ok(HostedSessionHandle {
             session_id,
             ipc_endpoint,
             host,
         })
+    }
+
+    /// Unregisters a hosted Harness session, stops its IPC listener, and updates the discovery snapshot.
+    pub async fn unhost_session(&self, session_id: &SessionId) -> Result<bool, UnifiedDaemonError> {
+        let Some(mgr) = self.harness.as_ref() else {
+            return Err(UnifiedDaemonError::HarnessDisabled(self.mode));
+        };
+        let removed = mgr.remove_session(session_id).await.is_some();
+        if let Some(hosted) = self.hosted_listeners.write().await.remove(session_id) {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), hosted.task).await;
+        }
+        self.sync_session_registry().await;
+        Ok(removed)
+    }
+
+    /// Builds a serializable discovery snapshot of all hosted sessions (zero secrets).
+    pub async fn hosted_sessions_snapshot(&self) -> HostedSessionsSnapshot {
+        let sessions = self
+            .list_hosted_sessions()
+            .await
+            .into_iter()
+            .map(|info| HostedSessionRecord {
+                session_id: info.summary.session_id.as_str().to_owned(),
+                status: info.summary.status,
+                head_seq: info.summary.head_seq,
+                attached_clients: info.summary.attached_clients,
+                pending_hitl_count: info.summary.pending_hitl_count,
+                ipc_target: info.ipc_endpoint.map(|ep| ep.to_target_string()),
+            })
+            .collect();
+        HostedSessionsSnapshot {
+            schema_version: HOSTED_SESSIONS_SCHEMA_VERSION,
+            pid: std::process::id(),
+            mode: self.mode.as_str().to_owned(),
+            gateway_control_port: self.gateway_ports().map(|p| p.control),
+            sessions,
+        }
+    }
+
+    /// Returns the configured session discovery snapshot file path, if enabled.
+    #[must_use]
+    pub fn session_registry_path(&self) -> Option<&Path> {
+        self.session_registry_path.as_deref()
+    }
+
+    /// Rewrites the discovery snapshot file if `session_registry_path` is configured.
+    pub async fn sync_session_registry(&self) {
+        let Some(path) = self.session_registry_path.as_deref() else {
+            return;
+        };
+        let snapshot = self.hosted_sessions_snapshot().await;
+        if let Err(err) = snapshot.write_atomic(path) {
+            tracing::warn!(path = %path.display(), error = %err, "failed syncing qioqiod session registry");
+        }
     }
 
     /// Returns the local IPC endpoint bound for `session_id`, if any.
@@ -250,6 +323,16 @@ impl UnifiedDaemonRuntime {
         };
         for hosted in listeners {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), hosted.task).await;
+        }
+        if let Some(path) = self.session_registry_path.as_deref() {
+            let empty = HostedSessionsSnapshot {
+                schema_version: HOSTED_SESSIONS_SCHEMA_VERSION,
+                pid: std::process::id(),
+                mode: self.mode.as_str().to_owned(),
+                gateway_control_port: None,
+                sessions: Vec::new(),
+            };
+            let _ = empty.write_atomic(path);
         }
         if let Some(gw) = self.gateway.take() {
             gw.runtime.request_shutdown();

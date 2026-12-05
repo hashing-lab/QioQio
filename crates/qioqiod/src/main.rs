@@ -78,9 +78,14 @@ async fn main() -> ExitCode {
                 test_keychain: insecure_test_keychain,
                 ..ServeOptions::default()
             };
+            let registry_path = qioqio_daemon::default_session_registry_path(
+                std::env::var("QIOQIO_HOME").ok().as_deref(),
+                std::env::var("HOME").ok().as_deref(),
+            );
             let opts = UnifiedDaemonOptions {
                 mode: mode.into(),
                 gateway,
+                session_registry_path: Some(registry_path),
             };
             let runtime = match UnifiedDaemonRuntime::start(opts).await {
                 Ok(rt) => rt,

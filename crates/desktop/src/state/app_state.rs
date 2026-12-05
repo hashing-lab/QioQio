@@ -124,6 +124,11 @@ pub struct DesktopStore {
     pub live_providers: Vec<GatewayProviderSummary>,
     pub live_providers_error: Option<String>,
     pub live_usage: Option<serde_json::Value>,
+    pub live_usage_report: Option<qioqio_contract::api::UsageReport>,
+    pub live_recent_requests: Vec<qioqio_contract::api::RequestLog>,
+    pub live_usage_error: Option<String>,
+    pub discovered_sessions: Vec<qioqio_daemon::HostedSessionRecord>,
+    pub discovered_sessions_error: Option<String>,
 }
 
 impl DesktopStore {
@@ -240,6 +245,11 @@ impl DesktopStore {
             live_providers: Vec::new(),
             live_providers_error: None,
             live_usage: None,
+            live_usage_report: None,
+            live_recent_requests: Vec::new(),
+            live_usage_error: None,
+            discovered_sessions: Vec::new(),
+            discovered_sessions_error: None,
         };
         store.deduplicate_empty_draft_threads();
         store
@@ -295,6 +305,44 @@ impl DesktopStore {
             open_diff_panel: self.right_dock_open && self.right_dock_tab == RightDockTab::Diff,
             open_terminal: self.terminal_open,
         }
+    }
+
+    /// Reads the local `qioqiod` hosted-session discovery snapshot (`qioqiod-sessions.json`)
+    /// into `discovered_sessions` without blocking on network IO.
+    pub fn refresh_discovered_sessions(&mut self) -> usize {
+        let path = self.config.resolve_session_registry_path();
+        if !path.exists() {
+            self.discovered_sessions.clear();
+            self.discovered_sessions_error = None;
+            return 0;
+        }
+        match qioqio_daemon::HostedSessionsSnapshot::read_from_path(&path) {
+            Ok(snapshot) => {
+                self.discovered_sessions = snapshot.sessions;
+                self.discovered_sessions_error = None;
+                self.discovered_sessions.len()
+            }
+            Err(err) => {
+                self.discovered_sessions.clear();
+                self.discovered_sessions_error = Some(err.to_string());
+                0
+            }
+        }
+    }
+
+    /// Selects or creates a dedicated thread bound to a live `qioqiod`-hosted Harness session.
+    pub fn ensure_live_session_thread(&mut self, session_id: &str) -> ThreadId {
+        let title = format!("Live · {session_id}");
+        if let Some(existing) = self
+            .threads
+            .iter()
+            .find(|t| t.title == title)
+            .map(|t| t.id.clone())
+        {
+            self.select_thread(&existing);
+            return existing;
+        }
+        self.create_thread(None, Some(title))
     }
 
     pub fn refresh_db_stats(&mut self) {
@@ -1847,7 +1895,7 @@ impl AppState {
         cx.notify();
     }
 
-    /// Refreshes live provider list and usage summary from `qioqiod` Gateway Control API.
+    /// Refreshes live provider list, typed usage report, and recent request logs from `qioqiod` Gateway Control API.
     pub fn refresh_gateway_providers(entity: Entity<Self>, cx: &mut Context<Self>) {
         let (rt, client) = {
             let s = &entity.read(cx).store;
@@ -1856,19 +1904,19 @@ impl AppState {
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
             let providers = client.list_providers().await;
-            let usage = client.fetch_usage_summary().await.ok();
-            let _ = tx.send((providers, usage));
+            let usage_report = client.fetch_usage_report().await;
+            let recent_requests = client.fetch_recent_requests(10).await;
+            let _ = tx.send((providers, usage_report, recent_requests));
         });
         let weak = entity.downgrade();
         cx.spawn(async move |_, cx| {
-            if let Ok((providers_res, usage_opt)) = rx.await {
+            if let Ok((providers_res, usage_res, requests_res)) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
                     match providers_res {
                         Ok(list) => {
                             let count = list.len();
                             this.store.live_providers = list;
                             this.store.live_providers_error = None;
-                            this.store.live_usage = usage_opt;
                             this.store.push_toast(
                                 ToastLevel::Success,
                                 format!("Loaded {count} Gateway providers"),
@@ -1884,11 +1932,43 @@ impl AppState {
                             );
                         }
                     }
+                    match usage_res {
+                        Ok(report) => {
+                            this.store.live_usage = serde_json::to_value(&report).ok();
+                            this.store.live_usage_report = Some(report);
+                            this.store.live_usage_error = None;
+                        }
+                        Err(err) => {
+                            this.store.live_usage_error = Some(err.to_string());
+                        }
+                    }
+                    if let Ok(page) = requests_res {
+                        this.store.live_recent_requests = page.requests;
+                    }
                     cx.notify();
                 });
             }
         })
         .detach();
+    }
+
+    /// Switches to (or creates) a thread for a discovered `qioqiod` Harness session and attaches via local IPC.
+    pub fn attach_discovered_session(
+        entity: Entity<Self>,
+        session_id: String,
+        ipc_target: String,
+        cx: &mut Context<Self>,
+    ) {
+        entity.update(cx, |this, cx| {
+            if let Some(prev) = this.store.active_harness_bridge.take() {
+                let _ = prev.detach();
+            }
+            this.store.ensure_live_session_thread(&session_id);
+            this.store.config.harness_ipc_target = Some(ipc_target.clone());
+            cx.notify();
+        });
+        let endpoint = qioqio_daemon::IpcEndpoint::from_target_string(&ipc_target);
+        Self::connect_harness_session(entity, qioqio_daemon::AttachTarget::Ipc(endpoint), None, cx);
     }
 
     /// Creates a provider on live `qioqiod` Gateway Control API and refreshes the provider list.

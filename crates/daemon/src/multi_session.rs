@@ -4,6 +4,7 @@
 //! inside one process while preventing dual-owner corruption on the same session.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use qioqio_core::{SessionId, SessionStatus};
@@ -14,6 +15,9 @@ use crate::backend::{BackendNotification, DaemonSessionBackend};
 use crate::error::{DaemonError, DaemonResult};
 use crate::server::{DaemonHostConfig, DaemonSessionHost};
 
+/// Schema version for [`HostedSessionsSnapshot`].
+pub const HOSTED_SESSIONS_SCHEMA_VERSION: u32 = 1;
+
 /// Point-in-time summary of a hosted session inside [`MultiSessionManager`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedSessionSummary {
@@ -22,6 +26,95 @@ pub struct ManagedSessionSummary {
     pub head_seq: u64,
     pub attached_clients: usize,
     pub pending_hitl_count: usize,
+}
+
+/// Serializable discovery record for a hosted Harness session exposed by `qioqiod`.
+///
+/// Intentionally carries zero authentication secrets or tokens.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedSessionRecord {
+    pub session_id: String,
+    pub status: SessionStatus,
+    pub head_seq: u64,
+    pub attached_clients: usize,
+    pub pending_hitl_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipc_target: Option<String>,
+}
+
+/// Atomic discovery snapshot written by `qioqiod` so GPUI Desktop and CLI clients can list
+/// and attach to live hosted Harness sessions without hardcoding socket paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedSessionsSnapshot {
+    pub schema_version: u32,
+    pub pid: u32,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_control_port: Option<u16>,
+    #[serde(default)]
+    pub sessions: Vec<HostedSessionRecord>,
+}
+
+impl Default for HostedSessionsSnapshot {
+    fn default() -> Self {
+        Self {
+            schema_version: HOSTED_SESSIONS_SCHEMA_VERSION,
+            pid: std::process::id(),
+            mode: "unified".to_owned(),
+            gateway_control_port: None,
+            sessions: Vec::new(),
+        }
+    }
+}
+
+impl HostedSessionsSnapshot {
+    /// Atomically persists the discovery snapshot to `path` (temp file + rename, `0600` on Unix).
+    pub fn write_atomic(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let encoded = serde_json::to_vec_pretty(self)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("sessions"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        std::fs::write(&tmp_path, encoded)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
+    /// Reads a discovery snapshot from `path`.
+    pub fn read_from_path(path: &Path) -> std::io::Result<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        serde_json::from_str(&raw)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    }
+}
+
+/// Resolves the default local path for the `qioqiod` hosted-session discovery snapshot.
+///
+/// Priority: `$QIOQIO_HOME/run/qioqiod-sessions.json` -> `$HOME/.qioqio/run/qioqiod-sessions.json`
+/// -> `<temp_dir>/qioqio/run/qioqiod-sessions.json`.
+#[must_use]
+pub fn default_session_registry_path(qioqio_home: Option<&str>, home: Option<&str>) -> PathBuf {
+    let base = if let Some(dir) = qioqio_home.map(str::trim).filter(|s| !s.is_empty()) {
+        PathBuf::from(dir)
+    } else if let Some(dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        PathBuf::from(dir).join(".qioqio")
+    } else {
+        std::env::temp_dir().join("qioqio")
+    };
+    base.join("run").join("qioqiod-sessions.json")
 }
 
 /// Thread-safe multi-session registry guaranteeing unique active ownership per [`SessionId`].

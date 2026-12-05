@@ -32,6 +32,7 @@ async fn harness_only_mode_runs_multi_session_without_gateway() {
     let rt = UnifiedDaemonRuntime::start(UnifiedDaemonOptions {
         mode: SubsystemMode::HarnessOnly,
         gateway: ServeOptions::default(),
+        session_registry_path: None,
     })
     .await
     .expect("start harness-only");
@@ -56,6 +57,7 @@ async fn gateway_only_mode_serves_health_without_harness() {
     let rt = UnifiedDaemonRuntime::start(UnifiedDaemonOptions {
         mode: SubsystemMode::GatewayOnly,
         gateway: isolated_gateway_opts(tmp.path()),
+        session_registry_path: None,
     })
     .await
     .expect("start gateway-only");
@@ -78,6 +80,7 @@ async fn unified_mode_cohosts_harness_unique_owner_and_gateway_control_api() {
     let rt = UnifiedDaemonRuntime::start(UnifiedDaemonOptions {
         mode: SubsystemMode::Unified,
         gateway: isolated_gateway_opts(tmp.path()),
+        session_registry_path: None,
     })
     .await
     .expect("start unified runtime");
@@ -121,15 +124,24 @@ async fn unified_mode_cohosts_harness_unique_owner_and_gateway_control_api() {
 
 #[tokio::test]
 async fn host_session_exposes_ipc_endpoint_and_tears_down_cleanly() {
-    use qioqio_daemon::{AttachOptions, AttachTarget, IpcEndpoint, attach_session};
+    use qioqio_daemon::{
+        AttachOptions, AttachTarget, HostedSessionsSnapshot, IpcEndpoint, attach_session,
+    };
 
     let tmp = tempfile::tempdir().expect("tempdir");
+    let registry_path = tmp.path().join("run").join("qioqiod-sessions.json");
     let rt = UnifiedDaemonRuntime::start(UnifiedDaemonOptions {
         mode: SubsystemMode::HarnessOnly,
         gateway: ServeOptions::default(),
+        session_registry_path: Some(registry_path.clone()),
     })
     .await
     .expect("start harness-only");
+
+    let initial_snap =
+        HostedSessionsSnapshot::read_from_path(&registry_path).expect("read initial snapshot");
+    assert!(initial_snap.sessions.is_empty());
+    assert_eq!(initial_snap.mode, "harness_only");
 
     let sid = SessionId::from_string("sess-hosted-ipc-1");
     let (backend, rx) = MockSessionBackend::new(sid.clone());
@@ -147,11 +159,25 @@ async fn host_session_exposes_ipc_endpoint_and_tears_down_cleanly() {
     assert_eq!(hosted[0].summary.session_id, sid);
     assert_eq!(hosted[0].ipc_endpoint, Some(ep.clone()));
 
+    let snap = HostedSessionsSnapshot::read_from_path(&registry_path).expect("read hosted snapshot");
+    assert_eq!(snap.sessions.len(), 1);
+    assert_eq!(snap.sessions[0].session_id, "sess-hosted-ipc-1");
+    assert_eq!(
+        snap.sessions[0].ipc_target.as_deref(),
+        Some(ep.to_target_string().as_str())
+    );
+
     let mut attached = attach_session(AttachTarget::Ipc(ep), AttachOptions::default())
         .await
         .expect("attach to hosted session");
     assert_eq!(attached.session_id(), &sid);
     attached.detach().await.expect("detach cleanly");
+
+    assert!(rt.unhost_session(&sid).await.expect("unhost session"));
+    assert!(rt.list_hosted_sessions().await.is_empty());
+    let after_unhost =
+        HostedSessionsSnapshot::read_from_path(&registry_path).expect("read after unhost");
+    assert!(after_unhost.sessions.is_empty());
 
     assert_eq!(rt.shutdown().await.expect("clean shutdown"), 0);
 }

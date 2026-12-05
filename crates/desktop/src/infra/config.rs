@@ -37,6 +37,8 @@ pub struct DesktopConfig {
     pub gateway_token_path: Option<String>,
     /// Optional local IPC socket path or `ws://` URL for live Harness daemon attachment.
     pub harness_ipc_target: Option<String>,
+    /// Optional path to the `qioqiod` hosted-session discovery snapshot (`qioqiod-sessions.json`).
+    pub session_registry_path: Option<String>,
 }
 
 impl Default for DesktopConfig {
@@ -64,6 +66,7 @@ impl Default for DesktopConfig {
             gateway_base_url: None,
             gateway_token_path: None,
             harness_ipc_target: None,
+            session_registry_path: None,
         }
     }
 }
@@ -112,6 +115,23 @@ impl DesktopConfig {
             base_url,
             bearer_token,
         })
+    }
+
+    /// Resolves the `qioqiod` hosted-session registry file path, honoring `session_registry_path`
+    /// when configured and falling back to the standard `$QIOQIO_HOME/run/qioqiod-sessions.json`.
+    pub fn resolve_session_registry_path(&self) -> PathBuf {
+        if let Some(raw) = self
+            .session_registry_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return PathBuf::from(raw);
+        }
+        qioqio_daemon::default_session_registry_path(
+            std::env::var("QIOQIO_HOME").ok().as_deref(),
+            std::env::var("HOME").ok().as_deref(),
+        )
     }
 
     pub fn load_or_default(path: &Path) -> Result<Self> {
