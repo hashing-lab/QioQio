@@ -2708,6 +2708,81 @@ impl AppState {
         .detach();
     }
 
+    /// Executes offline emergency system-proxy recovery directly from the local recovery journal
+    /// (works even when `qioqiod` is stopped or unreachable).
+    pub fn emergency_restore_proxy_offline(&self, cx: &mut Context<Self>) {
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = crate::infra::service::emergency_restore_local_guarded(false);
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(res) => {
+                            let level = if res.external_change {
+                                ToastLevel::Warning
+                            } else if res.proxy_restored {
+                                ToastLevel::Success
+                            } else {
+                                ToastLevel::Warning
+                            };
+                            this.store.push_toast(
+                                level,
+                                format!("Offline Proxy Recovery: {}", res.status),
+                                Some(res.detail),
+                            );
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Offline Proxy Recovery failed",
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Restarts the managed background `qioqiod` service (macOS launchd / Linux systemd --user).
+    pub fn restart_local_daemon(&self, cx: &mut Context<Self>) {
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = crate::infra::service::restart_daemon_blocking();
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(res) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.push_toast(
+                        if res.ok {
+                            ToastLevel::Success
+                        } else {
+                            ToastLevel::Warning
+                        },
+                        if res.ok {
+                            "Background service restarted"
+                        } else {
+                            "Service restart unavailable"
+                        },
+                        Some(res.detail),
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Toggles a Gateway routing rule's `enabled` state and refreshes the rule list.
     pub fn toggle_gateway_rule(
         &self,

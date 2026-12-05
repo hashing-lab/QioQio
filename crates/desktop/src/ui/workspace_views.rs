@@ -2041,6 +2041,8 @@ pub fn render_settings_view(
     let st_refresh = app_state.clone();
     let st_restore = app_state.clone();
     let st_retake = app_state.clone();
+    let st_offline_rec = app_state.clone();
+    let st_restart_svc = app_state.clone();
     let st_diag = app_state.clone();
 
     let subnav_items: Vec<(SettingsTab, &'static str)> = SettingsTab::ALL
@@ -2330,6 +2332,7 @@ pub fn render_settings_view(
                                             .child(
                                                 h_flex()
                                                     .gap_2()
+                                                    .flex_wrap()
                                                     .child(
                                                         Button::new("set-net-refresh")
                                                             .outline()
@@ -2360,6 +2363,28 @@ pub fn render_settings_view(
                                                             .on_click(move |_, _, cx| {
                                                                 st_retake.update(cx, |s, cx| {
                                                                     s.run_gateway_proxy_action(false, cx);
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("set-net-offline-recovery")
+                                                            .ghost()
+                                                            .small()
+                                                            .label("Offline Emergency Restore")
+                                                            .on_click(move |_, _, cx| {
+                                                                st_offline_rec.update(cx, |s, cx| {
+                                                                    s.emergency_restore_proxy_offline(cx);
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("set-net-restart-svc")
+                                                            .ghost()
+                                                            .small()
+                                                            .label("Restart Service")
+                                                            .on_click(move |_, _, cx| {
+                                                                st_restart_svc.update(cx, |s, cx| {
+                                                                    s.restart_local_daemon(cx);
                                                                 });
                                                             }),
                                                     ),

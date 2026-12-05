@@ -5,11 +5,6 @@ members = [
     "crates/daemon",
     "gateway/crates/*",
 ]
-exclude = [
-    # Legacy macOS-first Tauri dashboard shell preserved intact until GPUI replaces it;
-    # excluded from cross-platform workspace default build (RunEvent::Reopen is macOS-only).
-    "gateway/app/src-tauri",
-]
 
 [workspace.package]
 version = "0.7.0"

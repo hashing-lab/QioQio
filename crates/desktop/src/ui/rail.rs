@@ -15,7 +15,15 @@ fn brand_logo_path() -> PathBuf {
     if local.exists() {
         return local;
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../gateway/app/src-tauri/icons/icon.png")
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(macos_dir) = exe.parent()
+    {
+        let bundle_res = macos_dir.join("../Resources/icon.png");
+        if bundle_res.exists() {
+            return bundle_res;
+        }
+    }
+    local
 }
 
 /// Calm 48px primary Icon Rail (single primary switcher — zero duplication in TitleBar).

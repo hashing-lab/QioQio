@@ -1,7 +1,9 @@
 pub mod config;
 pub mod db;
 pub mod http_client;
+pub mod instance;
 pub mod logging;
 pub mod markdown;
+pub mod service;
 pub mod syntax;
 pub mod terminal;

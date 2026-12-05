@@ -96,11 +96,22 @@ fi
 APP_NAME_DIR="$(basename "$APP")"
 [[ "$APP_NAME_DIR" == "QioQio.app" ]] || { echo "FAIL: bundle directory must be QioQio.app, got $APP_NAME_DIR" >&2; FAIL=1; }
 PLIST="$APP/Contents/Info.plist"
+read_plist_key() {
+  local plist="$1" key="$2"
+  if [[ -x /usr/libexec/PlistBuddy ]]; then
+    /usr/libexec/PlistBuddy -c "Print :${key}" "$plist" 2>/dev/null || echo '?'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")).get(sys.argv[2],"?"))' "$plist" "$key" 2>/dev/null || echo '?'
+  else
+    echo '?'
+  fi
+}
+
 if [[ -f "$PLIST" ]]; then
-  ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST" 2>/dev/null || echo '?')"
-  BUNDLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$PLIST" 2>/dev/null || echo '?')"
-  DISPLAY_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$PLIST" 2>/dev/null || echo '?')"
-  VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST" 2>/dev/null || echo '?')"
+  ID="$(read_plist_key "$PLIST" CFBundleIdentifier)"
+  BUNDLE_NAME="$(read_plist_key "$PLIST" CFBundleName)"
+  DISPLAY_NAME="$(read_plist_key "$PLIST" CFBundleDisplayName)"
+  VER="$(read_plist_key "$PLIST" CFBundleShortVersionString)"
   echo "-- identity: bundleId=$ID name=$BUNDLE_NAME displayName=$DISPLAY_NAME version=$VER"
   [[ "$ID" == "com.qioqio.desktop" ]] || { echo "FAIL: unexpected bundle id $ID" >&2; FAIL=1; }
   [[ "$BUNDLE_NAME" == "QioQio" ]] || { echo "FAIL: CFBundleName must be QioQio, got $BUNDLE_NAME" >&2; FAIL=1; }

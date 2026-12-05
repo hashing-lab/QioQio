@@ -16,7 +16,9 @@ use gpui_kit::{
 };
 
 use crate::infra::config::DesktopConfig;
+use crate::infra::instance::{AcquireOutcome, AppInstanceLock};
 use crate::infra::logging::init_desktop_tracing;
+use crate::infra::service;
 use crate::state::{AppState, DesktopStore};
 use crate::theme::apply_t3_theme;
 use crate::ui::{DesktopShell, bind_global_keys};
@@ -27,6 +29,27 @@ pub fn crate_name() -> &'static str {
 
 pub fn run_desktop_app() {
     let logs = init_desktop_tracing();
+
+    // Enforce foreground single-instance lock (skip only when explicitly allowed for parallel tests).
+    let allow_multi = std::env::var("QIOQIO_DESKTOP_ALLOW_MULTI")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+        .unwrap_or(false);
+    let _instance_lock = if allow_multi {
+        None
+    } else {
+        match AppInstanceLock::acquire(&service::qioqio_home_dir()) {
+            Ok(AcquireOutcome::Primary(lock)) => Some(lock),
+            Ok(AcquireOutcome::AlreadyRunning { pid, activated }) => {
+                tracing::info!(pid, activated, "qioqio-desktop already running; exiting duplicate launch");
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed acquiring single-instance lock; continuing");
+                None
+            }
+        }
+    };
+
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -37,6 +60,11 @@ pub fn run_desktop_app() {
     let config_path = DesktopConfig::default_config_path();
     let db_path = DesktopConfig::default_db_path();
     let store = DesktopStore::bootstrap(runtime, config_path, db_path, false, logs);
+    if store.http_client.gateway_config().is_none()
+        && let Some(discovered) = service::discover_local_gateway_endpoint()
+    {
+        store.http_client.configure_gateway(Some(discovered));
+    }
     let initial_theme = store.config.theme_mode;
 
     gpui_kit::application()

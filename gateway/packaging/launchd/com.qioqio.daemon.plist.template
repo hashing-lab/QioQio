@@ -11,7 +11,7 @@
                        install/build-release/uninstall 全仓统一引用该路径）
     @QIOQIO_APP_DIR@  ~/Library/Application Support/QioQio
                       （仅作 WorkingDirectory；数据布局由 daemon 默认解析，
-                       与桌面壳 app/src-tauri/src/lib.rs 读取路径一致）
+                       与桌面端 crates/desktop/src/infra/service.rs 读取路径一致）
     @LOG_DIR@         launchd stdout/stderr 日志目录
                       （<QIOQIO_APP_DIR>/runtime/router/logs）
 

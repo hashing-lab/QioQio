@@ -1,8 +1,7 @@
-//! QioQio 桌面前台单实例文件锁与激活唤醒（flock + Unix Domain Socket）。
+//! Desktop foreground single-instance file lock (`0600` flock) and Unix socket wakeup,
+//! plus strict `qioqio://extension/login?pairId=<id>` deep-link parsing.
 //!
-//! - 锁文件：`<home>/runtime/router/state/app.lock`（`0600` 权限，`fs2` 非阻塞排他 `flock`）。
-//! - 已有实例存活时：尝试通过锁内记录的 `app.sock` 发送 `"show\n"` 唤醒并聚焦已有窗口，
-//!   然后新进程立刻优雅退出（绝不允许多个 QioQio.app 窗口或托盘图标共存）。
+//! Relocated from legacy `gateway/app/src-tauri/src/instance.rs` with zero Tauri dependencies.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -14,8 +13,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 
 use fs2::FileExt;
 use qioqio_platform::process::{ProcessInfo, PsProcessInfo};
+use serde::Serialize;
 
-/// 单实例文件锁路径。
+/// Canonical single-instance lock file path (`<home>/runtime/router/state/app.lock`).
 #[must_use]
 pub fn app_lock_path(home: &Path) -> PathBuf {
     home.join("runtime")
@@ -24,7 +24,8 @@ pub fn app_lock_path(home: &Path) -> PathBuf {
         .join("app.lock")
 }
 
-/// 解析 Unix Socket 路径：优先 `<state>/app.sock`，超过 macOS `sun_path` 安全上限时回退到 `/tmp` 短路径。
+/// Resolves the wakeup Unix socket path, falling back to `/tmp` when the path exceeds
+/// macOS's 104-byte `sun_path` limit.
 #[must_use]
 pub fn app_socket_path(lock_path: &Path) -> PathBuf {
     let candidate = lock_path
@@ -46,7 +47,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// 持有桌面前台单实例锁（`Drop` 时释放 `flock` 并清理自己创建的 socket）。
+/// Holds the desktop single-instance exclusive file lock (`Drop` unlocks and removes socket).
 pub struct AppInstanceLock {
     file: File,
     lock_path: PathBuf,
@@ -64,12 +65,9 @@ impl std::fmt::Debug for AppInstanceLock {
     }
 }
 
-/// 单实例抢锁结果。
 #[derive(Debug)]
 pub enum AcquireOutcome {
-    /// 成功成为唯一主实例。
     Primary(AppInstanceLock),
-    /// 已有存活主实例。
     AlreadyRunning { pid: u32, activated: bool },
 }
 
@@ -126,35 +124,15 @@ fn notify_existing_instance(sock: &Path, command: &str) -> bool {
 }
 
 impl AppInstanceLock {
-    /// 尝试获取前台单实例锁；若已被持有则唤醒已有实例并返回 [`AcquireOutcome::AlreadyRunning`]。
-    ///
-    /// # Errors
-    /// 锁文件创建/打开或 I/O 失败（不含已被占用情况）。
     pub fn acquire(home: &Path) -> std::io::Result<AcquireOutcome> {
         Self::acquire_with_command(home, "show")
     }
 
-    /// 尝试获取前台单实例锁；若已被持有则向已有实例发送指定唤醒命令（如 `"open qioqio://..."`）。
-    ///
-    /// # Errors
-    /// 锁文件创建/打开或 I/O 失败（不含已被占用情况）。
     pub fn acquire_with_command(home: &Path, command: &str) -> std::io::Result<AcquireOutcome> {
         let lock_path = app_lock_path(home);
         Self::acquire_at_with_command(&lock_path, command)
     }
 
-    /// 在指定锁文件路径执行抢锁（测试与内部共用）。
-    ///
-    /// # Errors
-    /// 锁文件创建/打开或 I/O 失败。
-    pub fn acquire_at(lock_path: &Path) -> std::io::Result<AcquireOutcome> {
-        Self::acquire_at_with_command(lock_path, "show")
-    }
-
-    /// 在指定锁文件路径执行抢锁并在已占用时发送自定义唤醒命令。
-    ///
-    /// # Errors
-    /// 锁文件创建/打开或 I/O 失败。
     pub fn acquire_at_with_command(
         lock_path: &Path,
         command: &str,
@@ -257,20 +235,17 @@ impl AppInstanceLock {
         }))
     }
 
-    /// 锁文件路径。
     #[must_use]
     pub fn lock_path(&self) -> &Path {
         &self.lock_path
     }
 
-    /// 取出唤醒 Socket 监听器，交由宿主后台线程监听二次启动唤醒。
     #[cfg(unix)]
     pub fn take_activation_listener(&mut self) -> Option<UnixListener> {
         self.listener.take()
     }
 }
 
-/// 读取唤醒客户端发送的指令文本（如 `"show"` 或 `"open qioqio://..."`），失败返回 `None`。
 #[cfg(unix)]
 pub fn read_activation_command(mut stream: UnixStream) -> Option<String> {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
@@ -289,27 +264,54 @@ impl Drop for AppInstanceLock {
     }
 }
 
+/// Parsed `qioqio://extension/login?pairId=<id>` deep-link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionLoginDeepLink {
+    pub pair_id: String,
+    pub raw_url: String,
+}
+
+fn is_valid_pair_id(id: &str) -> bool {
+    (4..=80).contains(&id.len())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+#[must_use]
+pub fn parse_extension_login_uri(raw: &str) -> Option<ExtensionLoginDeepLink> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("qioqio://")?;
+    let (route_part, query) = rest.split_once('?')?;
+    let route = route_part.trim_end_matches('/').to_ascii_lowercase();
+    if route != "extension/login" && route != "extension-login" {
+        return None;
+    }
+    let pair_id = query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        let key = k.trim();
+        (key.eq_ignore_ascii_case("pairId") || key.eq_ignore_ascii_case("pair_id"))
+            .then(|| v.trim())
+    })?;
+    if !is_valid_pair_id(pair_id) {
+        return None;
+    }
+    Some(ExtensionLoginDeepLink {
+        pair_id: pair_id.to_string(),
+        raw_url: trimmed.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp_home(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "qioqio-app-inst-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn singleton_lock_blocks_second_acquire_and_notifies_primary() {
-        let home = temp_home("primary");
-        let AcquireOutcome::Primary(mut first) = AppInstanceLock::acquire(&home).unwrap() else {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let AcquireOutcome::Primary(mut first) = AppInstanceLock::acquire(dir.path()).unwrap()
+        else {
             panic!("first acquire must succeed");
         };
 
@@ -324,39 +326,44 @@ mod tests {
             assert_eq!(mode, 0o600, "app.lock must be 0600");
         }
 
-        let listener = first
-            .take_activation_listener()
-            .expect("activation listener must bind");
-        listener.set_nonblocking(false).unwrap();
-        let recv_handle = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            read_activation_command(stream)
-        });
+        #[cfg(unix)]
+        let recv_handle = {
+            let listener = first
+                .take_activation_listener()
+                .expect("activation listener must bind");
+            listener.set_nonblocking(false).unwrap();
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                read_activation_command(stream)
+            })
+        };
 
-        let second = AppInstanceLock::acquire(&home).unwrap();
+        let second = AppInstanceLock::acquire(dir.path()).unwrap();
         match second {
             AcquireOutcome::AlreadyRunning { pid, activated } => {
                 assert_eq!(pid, std::process::id());
+                #[cfg(unix)]
                 assert!(activated, "second launch must notify primary");
             }
             AcquireOutcome::Primary(_) => panic!("second acquire must be rejected"),
         }
 
-        let cmd = recv_handle.join().unwrap();
-        assert_eq!(cmd.as_deref(), Some("show"));
+        #[cfg(unix)]
+        {
+            let cmd = recv_handle.join().unwrap();
+            assert_eq!(cmd.as_deref(), Some("show"));
+        }
 
-        let sock_path = first.sock_path.clone().unwrap();
+        let sock_path = first.sock_path.clone();
         drop(first);
-        assert!(
-            !sock_path.exists(),
-            "socket should be removed when primary drops"
-        );
+        if let Some(sp) = sock_path {
+            assert!(!sp.exists(), "socket should be removed when primary drops");
+        }
 
-        let AcquireOutcome::Primary(third) = AppInstanceLock::acquire(&home).unwrap() else {
+        let AcquireOutcome::Primary(third) = AppInstanceLock::acquire(dir.path()).unwrap() else {
             panic!("re-acquire after drop must succeed");
         };
         drop(third);
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -364,5 +371,15 @@ mod tests {
         let long_dir = PathBuf::from("/tmp").join("a".repeat(120)).join("app.lock");
         let sock = app_socket_path(&long_dir);
         assert!(sock.as_os_str().len() <= 96, "sock too long: {sock:?}");
+    }
+
+    #[test]
+    fn extension_login_uri_validates_scheme_and_pair_id() {
+        let ok = parse_extension_login_uri("qioqio://extension/login?pairId=pair_abc-1234")
+            .expect("valid uri");
+        assert_eq!(ok.pair_id, "pair_abc-1234");
+        assert!(parse_extension_login_uri("https://extension/login?pairId=abcd").is_none());
+        assert!(parse_extension_login_uri("qioqio://extension/login?pairId=a").is_none());
+        assert!(parse_extension_login_uri("qioqio://extension/login?pairId=../bad").is_none());
     }
 }
