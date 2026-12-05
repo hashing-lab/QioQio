@@ -13,6 +13,7 @@ use crate::infra::http_client::{AgentHttpClient, MockHttpMode, ProbeResponse};
 use crate::infra::logging::TracingRingBuffer;
 use crate::infra::syntax::SyntaxHighlighter;
 use crate::infra::terminal::EmbeddedTerminal;
+use crate::state::harness_bridge::HarnessUiDelta;
 use crate::state::mock_engine::{MockStreamDelta, spawn_mock_turn_stream};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1201,6 +1202,129 @@ impl DesktopStore {
                     let _ = self.db.upsert_thread(t);
                 }
                 self.refresh_db_stats();
+            }
+        }
+    }
+
+    /// Applies a live [`HarnessUiDelta`] received from a real `qioqio-daemon` / `qioqiod` session.
+    pub fn apply_harness_delta(&mut self, delta: HarnessUiDelta) {
+        match delta {
+            HarnessUiDelta::Connected { session_id, head_seq } => {
+                self.push_toast(
+                    ToastLevel::Success,
+                    format!("Attached to session {session_id}"),
+                    Some(format!("head_seq={head_seq}")),
+                );
+            }
+            HarnessUiDelta::MarkdownChunk {
+                thread_id,
+                turn_id,
+                chunk,
+                tokens_out,
+            } => {
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            thinking,
+                            markdown,
+                            tokens_out: turn_tokens,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            if let Some(tb) = thinking {
+                                tb.is_active = false;
+                            }
+                            markdown.push_str(&chunk);
+                            *turn_tokens += tokens_out.max((chunk.len() / 4) as u64);
+                            break;
+                        }
+                    }
+                }
+            }
+            HarnessUiDelta::ToolUpdate {
+                thread_id,
+                turn_id,
+                entry,
+            } => {
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.status = if entry.status == ToolStatus::Running {
+                        SessionStatus::RunningTools
+                    } else {
+                        SessionStatus::Streaming
+                    };
+                }
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn { id, work_log, .. } = item
+                            && *id == turn_id
+                        {
+                            if let Some(existing) = work_log.iter_mut().find(|e| e.id == entry.id) {
+                                *existing = entry;
+                            } else {
+                                work_log.push(entry);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            HarnessUiDelta::ApprovalRequested {
+                thread_id,
+                request_id,
+                tier,
+                tool_name,
+                prompt,
+                reason,
+            } => {
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.status = SessionStatus::PendingApproval;
+                }
+                let items = self.timelines.entry(thread_id).or_default();
+                items.push(TimelineItem::ApprovalCard {
+                    id: request_id,
+                    tier,
+                    tool_name,
+                    target: prompt.clone(),
+                    preview: prompt,
+                    reason,
+                    resolution: None,
+                });
+            }
+            HarnessUiDelta::Notice { kind, message } => {
+                let level = if kind.starts_with("error") {
+                    ToastLevel::Error
+                } else {
+                    ToastLevel::Warning
+                };
+                self.push_toast(level, kind, Some(message));
+            }
+            HarnessUiDelta::TurnComplete { thread_id, turn_id } => {
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            is_streaming,
+                            thinking,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            *is_streaming = false;
+                            if let Some(tb) = thinking {
+                                tb.is_active = false;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.status = SessionStatus::Completed;
+                }
+            }
+            HarnessUiDelta::Disconnected { reason } => {
+                self.push_toast(ToastLevel::Warning, "Harness Disconnected", Some(reason));
             }
         }
     }

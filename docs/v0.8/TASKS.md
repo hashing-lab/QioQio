@@ -62,7 +62,8 @@ Return: commit SHA(s), diff summary, exact test commands + exit codes + counts, 
    - `codex` (`codex app-server` / `codex exec`)
 2. Inspect `backup/h-wip-stash-7ab761f` (specifically `crates/adapters/src/acp/persistent.rs` and `crates/adapters/src/codex_app_server.rs` in commit `c39c2589` / `7ab761f`) and selectively port only clean, tested persistent-session / capability-negotiation / cancellation / subprocess-cleanup improvements (using `acpx` purely as an engineering checklist for single-owner queuing, cancel races, and zombie cleanup — NEVER as a runtime dependency).
 3. Add an offline regression test in `crates/adapters` / `evals` covering the 3-stage delegation loop (`delegate -> fail -> retry -> pass`) using `tests/fixtures/mock_acp_agent.py`.
-4. **Real Delegation Verification (requires user quota confirmation if not already authorized)**:
+4. **Real Delegation Verification (USER AUTHORIZED 2026-12-05 — MUST USE CHEAPEST MODEL)**:
+   - User explicitly approved real model usage for C1 & A2 with the **cheapest available model** (e.g., `claude-haiku-4-5` / `haiku` for `claude-agent-acp`, cheapest model for `pi-acp` / `codex`).
    - Run a real delegated task in an isolated temporary git clone (e.g. a small code fix + `cargo test`) via at least one real authorized ACP adapter (`claude-agent-acp` and/or `pi-acp`), verifying: session creation, multi-turn follow-up, permission policy enforcement, cancellation/subprocess cleanup, real git diff inspection, build/test verification, and failure-retry recovery.
    - Honestly mark any adapter lacking auth/quota as `BLOCKED (auth/quota)` — never claim untested compatibility.
 

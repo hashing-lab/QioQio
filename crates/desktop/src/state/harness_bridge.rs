@@ -1,0 +1,364 @@
+//! Live bridge connecting `qioqio-desktop` to a `qioqio-daemon` / `qioqiod` Harness session.
+//!
+//! Replaces `mock_engine::spawn_mock_turn_stream` when attached to a live session host,
+//! translating [`ServerFrame`] protocol frames (`EventDelta`, `PendingHitl`, `ActionableAlert`)
+//! into structured UI deltas while sending `FollowUp`, `HitlDecision`, `CancelCurrentTurn`,
+//! and `Detach` frames back to the single session owner.
+
+use anyhow::{Context, Result, anyhow};
+use qioqio_core::{EventPayload, SessionId};
+use qioqio_daemon::{
+    AttachOptions, AttachTarget, AttachmentRef, ClientFrame, ServerFrame, attach_session,
+};
+use tokio::sync::mpsc;
+
+use crate::domain::{ApprovalTier, ToolKind, ToolStatus, WorkLogEntry};
+
+/// Structured live event emitted by [`HarnessSessionBridge`] toward `DesktopStore`.
+#[derive(Clone, Debug)]
+pub enum HarnessUiDelta {
+    Connected {
+        session_id: SessionId,
+        head_seq: u64,
+    },
+    MarkdownChunk {
+        thread_id: String,
+        turn_id: String,
+        chunk: String,
+        tokens_out: u64,
+    },
+    ToolUpdate {
+        thread_id: String,
+        turn_id: String,
+        entry: WorkLogEntry,
+    },
+    ApprovalRequested {
+        thread_id: String,
+        request_id: String,
+        tier: ApprovalTier,
+        tool_name: String,
+        prompt: String,
+        reason: String,
+    },
+    Notice {
+        kind: String,
+        message: String,
+    },
+    TurnComplete {
+        thread_id: String,
+        turn_id: String,
+    },
+    Disconnected {
+        reason: String,
+    },
+}
+
+/// Live bidirectional handle to a `qioqio-daemon` / `qioqiod` Harness session.
+#[derive(Clone)]
+pub struct HarnessSessionBridge {
+    session_id: SessionId,
+    cmd_tx: mpsc::UnboundedSender<ClientFrame>,
+}
+
+impl HarnessSessionBridge {
+    /// Attaches to `target` using `options` and spawns a background frame-pumping task.
+    pub async fn connect(
+        target: AttachTarget,
+        options: AttachOptions,
+        thread_id: String,
+        turn_id: String,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<HarnessUiDelta>)> {
+        let mut attached = attach_session(target, options)
+            .await
+            .context("attach to Harness daemon session")?;
+        let session_id = attached.session_id().clone();
+        let head_seq = attached.welcome.current_head_seq;
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ClientFrame>();
+        let (delta_tx, delta_rx) = mpsc::unbounded_channel::<HarnessUiDelta>();
+
+        let _ = delta_tx.send(HarnessUiDelta::Connected {
+            session_id: session_id.clone(),
+            head_seq,
+        });
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    maybe_cmd = cmd_rx.recv() => {
+                        match maybe_cmd {
+                            Some(ClientFrame::Detach) => {
+                                let _ = attached.detach().await;
+                                let _ = delta_tx.send(HarnessUiDelta::Disconnected {
+                                    reason: "detached".to_owned(),
+                                });
+                                break;
+                            }
+                            Some(frame) => {
+                                if let Err(err) = attached.send(&frame).await {
+                                    let _ = delta_tx.send(HarnessUiDelta::Disconnected {
+                                        reason: format!("send failed: {err}"),
+                                    });
+                                    break;
+                                }
+                            }
+                            None => {
+                                let _ = attached.detach().await;
+                                break;
+                            }
+                        }
+                    }
+                    recv_res = attached.recv() => {
+                        match recv_res {
+                            Ok(Some(frame)) => {
+                                for delta in translate_server_frame(frame, &thread_id, &turn_id) {
+                                    if delta_tx.send(delta).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                let _ = delta_tx.send(HarnessUiDelta::Disconnected {
+                                    reason: "server closed connection".to_owned(),
+                                });
+                                break;
+                            }
+                            Err(err) => {
+                                let _ = delta_tx.send(HarnessUiDelta::Disconnected {
+                                    reason: format!("recv failed: {err}"),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok((Self { session_id, cmd_tx }, delta_rx))
+    }
+
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    pub fn send_follow_up(&self, prompt: impl Into<String>, attachments: Vec<AttachmentRef>) -> Result<()> {
+        self.cmd_tx
+            .send(ClientFrame::FollowUp {
+                prompt: prompt.into(),
+                attachments,
+            })
+            .map_err(|_| anyhow!("harness bridge channel closed"))
+    }
+
+    pub fn resolve_hitl(
+        &self,
+        request_id: impl Into<String>,
+        approved: bool,
+        user_input: Option<String>,
+    ) -> Result<()> {
+        self.cmd_tx
+            .send(ClientFrame::HitlDecision {
+                request_id: request_id.into(),
+                approved,
+                user_input,
+            })
+            .map_err(|_| anyhow!("harness bridge channel closed"))
+    }
+
+    pub fn cancel_current_turn(&self, target_agent: Option<String>) -> Result<()> {
+        self.cmd_tx
+            .send(ClientFrame::CancelCurrentTurn { target_agent })
+            .map_err(|_| anyhow!("harness bridge channel closed"))
+    }
+
+    pub fn detach(&self) -> Result<()> {
+        self.cmd_tx
+            .send(ClientFrame::Detach)
+            .map_err(|_| anyhow!("harness bridge channel closed"))
+    }
+}
+
+fn classify_tool_kind(tool_name: &str) -> ToolKind {
+    let lower = tool_name.to_ascii_lowercase();
+    if lower.contains("read") {
+        ToolKind::Read
+    } else if lower.contains("write") {
+        ToolKind::Write
+    } else if lower.contains("edit") || lower.contains("patch") {
+        ToolKind::Edit
+    } else if lower.contains("rg") || lower.contains("search") || lower.contains("grep") {
+        ToolKind::Search
+    } else if lower.contains("subagent") || lower.contains("agent") {
+        ToolKind::SubAgent
+    } else if lower.contains("mcp") {
+        ToolKind::Mcp
+    } else {
+        ToolKind::Bash
+    }
+}
+
+/// Pure translation from daemon [`ServerFrame`] to GPUI [`HarnessUiDelta`]s.
+pub fn translate_server_frame(
+    frame: ServerFrame,
+    thread_id: &str,
+    turn_id: &str,
+) -> Vec<HarnessUiDelta> {
+    match frame {
+        ServerFrame::Welcome {
+            session_id,
+            current_head_seq,
+            ..
+        } => vec![HarnessUiDelta::Connected {
+            session_id,
+            head_seq: current_head_seq,
+        }],
+        ServerFrame::EventDelta { event, .. } => match event.payload {
+            EventPayload::ModelResponse {
+                content, usage, ..
+            } => {
+                let mut out = Vec::new();
+                if !content.is_empty() {
+                    out.push(HarnessUiDelta::MarkdownChunk {
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                        chunk: content,
+                        tokens_out: usage.output_tokens,
+                    });
+                }
+                out.push(HarnessUiDelta::TurnComplete {
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                });
+                out
+            }
+            EventPayload::ExternalAgentOutput {
+                stream,
+                content,
+                is_final,
+                ..
+            } => {
+                let mut out = Vec::new();
+                if stream == "stdout" && !content.is_empty() {
+                    out.push(HarnessUiDelta::MarkdownChunk {
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                        chunk: content,
+                        tokens_out: 0,
+                    });
+                }
+                if stream == "stdout" && is_final {
+                    out.push(HarnessUiDelta::TurnComplete {
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                    });
+                }
+                out
+            }
+            EventPayload::ToolCall {
+                call_id,
+                tool_name,
+                arguments,
+            } => vec![HarnessUiDelta::ToolUpdate {
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                entry: WorkLogEntry {
+                    id: call_id.as_str().to_owned(),
+                    kind: classify_tool_kind(&tool_name),
+                    title: tool_name.clone(),
+                    target: arguments.to_string(),
+                    status: ToolStatus::Running,
+                    duration_ms: 0,
+                    summary: format!("Running {tool_name}..."),
+                    detail_output: arguments.to_string(),
+                    expanded: false,
+                    diff_stats: None,
+                },
+            }],
+            EventPayload::ToolResult {
+                call_id,
+                tool_name,
+                output,
+                duration_ms,
+            } => vec![HarnessUiDelta::ToolUpdate {
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                entry: WorkLogEntry {
+                    id: call_id.as_str().to_owned(),
+                    kind: classify_tool_kind(&tool_name),
+                    title: tool_name.clone(),
+                    target: tool_name,
+                    status: if output.is_error {
+                        ToolStatus::Failed
+                    } else {
+                        ToolStatus::Success
+                    },
+                    duration_ms,
+                    summary: if output.is_error {
+                        "Tool returned error".to_owned()
+                    } else {
+                        "Completed".to_owned()
+                    },
+                    detail_output: output.content,
+                    expanded: false,
+                    diff_stats: None,
+                },
+            }],
+            EventPayload::VerificationResult {
+                verifier,
+                passed,
+                summary,
+                diagnostics,
+            } => vec![HarnessUiDelta::ToolUpdate {
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                entry: WorkLogEntry {
+                    id: format!("verify-{verifier}"),
+                    kind: ToolKind::Bash,
+                    title: format!("Verify ({verifier})"),
+                    target: verifier,
+                    status: if passed {
+                        ToolStatus::Success
+                    } else {
+                        ToolStatus::Failed
+                    },
+                    duration_ms: 0,
+                    summary,
+                    detail_output: diagnostics.join("\n"),
+                    expanded: false,
+                    diff_stats: None,
+                },
+            }],
+            _ => Vec::new(),
+        },
+        ServerFrame::PendingHitl {
+            request_id,
+            prompt,
+            high_risk_reason,
+        } => {
+            let tier = if high_risk_reason.to_ascii_lowercase().contains("high")
+                || high_risk_reason.to_ascii_lowercase().contains("destructive")
+            {
+                ApprovalTier::HighRisk
+            } else {
+                ApprovalTier::Standard
+            };
+            vec![HarnessUiDelta::ApprovalRequested {
+                thread_id: thread_id.to_owned(),
+                request_id,
+                tier,
+                tool_name: "harness_hitl".to_owned(),
+                prompt,
+                reason: high_risk_reason,
+            }]
+        }
+        ServerFrame::ActionableAlert { kind, message, .. } => {
+            vec![HarnessUiDelta::Notice { kind, message }]
+        }
+        ServerFrame::Error { code, message } => vec![HarnessUiDelta::Notice {
+            kind: format!("error:{code}"),
+            message,
+        }],
+        ServerFrame::Pong { .. } => Vec::new(),
+    }
+}

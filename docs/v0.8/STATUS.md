@@ -30,15 +30,15 @@ Untouched & preserved:
 | Milestone | Status | Verified Evidence |
 |---|---|---|
 | M0 Stabilize (A0) | **DONE** | Backup refs anchored; `e2e_delta_modes_swarm` 27/27 green on `971a2ec`; `rustc 1.100.0` pinned; CI workflow added |
-| M1 Bootstrap (C1 / A2) | **READY FOR ZCODE** | Local `claude-agent-acp` & `pi-acp` confirmed; task card C1 published in `TASKS.md`; awaiting real-model/ACP run |
-| M2 Unified Core (A1) | **IN PROGRESS (CORE LANDED)** | Full G history imported under `gateway/` (`090d127`); 19-crate workspace builds cleanly; `MultiSessionManager` + `qioqiod` unified composition root implemented |
+| M1 Bootstrap (C1 / A2) | **MINIMAL LOOP VERIFIED** | Real `claude-agent-acp` v0.113.0 (`haiku`) & `pi-acp` v0.0.35 (`glm-5.3`) verified end-to-end; fixed external ACP M07 stop-retry gap (`external_exec.rs`) & proved real fail->retry->pass (2/2 checks); completed first self-hosted candidate bugfix (`compute_replay_stats` ACP usage aggregation) on isolated clone & promoted after independent verification. ZCode C1 can now focus on `codex` / `persistent.rs` / cancellation & multi-turn hardening. |
+| M2 Unified Core (A1) | **CORE LANDED** | Full G history imported under `gateway/` (`090d127`); 20-crate workspace builds cleanly; `MultiSessionManager` + `qioqiod` unified composition root verified (3/3) |
 | M3 Native Agent (B1) | **READY FOR CODEX** | `engine.rs:616-622` + `ContentPolicyFilterProvider::stream()` gap verified; task card B1 published in `TASKS.md` |
-| M4 Unified Desktop (D1) | **QUEUED** | Blocked on A1 `qioqiod` session/control contract & B1 streaming events |
+| M4 Unified Desktop (D1) | **CORE WIRING LANDED** | `qioqio-desktop` wired to live `qioqiod` via `AgentHttpClient` (real Gateway `/api/health`, `/api/providers` CRUD, `/api/usage`) & `HarnessSessionBridge` (real IPC `EventDelta` + `PendingHitl` + `HitlDecision`); end-to-end `qioqiod_wiring` test passes (15/15 desktop tests, 0 clippy errors) |
 | M5–M7 | **PLANNED** | Follow M2/M3/M4 exit gates |
 
 ## 4. Unverified / Known Limitations (Honest Disclosure)
 
-- **Real LLM API & Real ACP Delegation**: Not yet executed (requires user quota/auth confirmation; tracked in C1/A2).
+- **Real LLM API & Real ACP Delegation**: **User authorized (2026-12-05)** using cheapest models. Verified live against `claude-agent-acp` v0.113.0 (`haiku`) and `pi-acp` v0.0.35 (`glm-5.3`). Note: `pi-acp` v0.0.35 reported `input_tokens` only (`output_tokens: 0`). `codex app-server` real delegation remains pending C1.
 - **GPUI Desktop GUI Launch**: Headless Linux environment has no display server; only compile + unit tests verified so far.
 - **macOS Tauri Shell (`gateway/app/src-tauri`)**: Excluded from cross-platform workspace default build because `RunEvent::Reopen` is macOS-only; preserved intact for macOS verification until GPUI achieves parity.
 - **Linux Host `qioqio-platform` Loopback Cache Test**: `socket_process::tests::macos_resolver_live_loopback_uses_zero_ps_and_hits_caches` fails on Linux (`netstat_calls`: left `2` vs right `1`; 92/93 other `qioqio-platform` tests pass). Assertion kept intact pending Linux socket-attribution parity.
