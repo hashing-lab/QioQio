@@ -347,7 +347,7 @@ fn render_settings_tab_body(
                         .children(live_providers.into_iter().map(|prov| {
                             let pid = prov.id.clone();
                             let st_del = app_state.clone();
-                            let key_badge = if prov.has_key { "key" } else { "no-key" };
+                            let key_badge = if prov.key_stored { "key" } else { "no-key" };
                             h_flex()
                                 .id(ElementId::Name(format!("set-prov-{}", prov.id).into()))
                                 .p_2()

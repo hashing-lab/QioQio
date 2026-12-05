@@ -63,11 +63,20 @@ pub fn render_primary_rail(
             .on_click(move |_, _, cx| {
                 st.update(cx, |s, cx| {
                     s.store.primary_mode = mode;
-                    if matches!(mode, PrimaryMode::Resources | PrimaryMode::Settings)
-                        && s.store.http_client.gateway_config().is_some()
-                    {
-                        s.refresh_gateway_providers(cx);
-                        s.refresh_gateway_control(cx);
+                    if s.store.http_client.gateway_config().is_some() {
+                        match mode {
+                            PrimaryMode::Resources => {
+                                s.refresh_gateway_providers(cx);
+                                s.refresh_gateway_control(cx);
+                            }
+                            PrimaryMode::Integrations => {
+                                s.refresh_gateway_integrations(cx);
+                            }
+                            PrimaryMode::Settings => {
+                                s.refresh_gateway_control(cx);
+                            }
+                            PrimaryMode::Workspace => {}
+                        }
                     }
                     cx.notify();
                 });

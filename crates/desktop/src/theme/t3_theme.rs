@@ -45,9 +45,14 @@ pub struct T3Palette {
 
 impl T3Palette {
     pub fn for_mode(mode: ThemePreference) -> Self {
-        match mode {
-            ThemePreference::Dark => Self::dark(),
-            ThemePreference::Light => Self::light(),
+        Self::for_resolved_dark(mode.resolve_dark(false))
+    }
+
+    pub fn for_resolved_dark(is_dark: bool) -> Self {
+        if is_dark {
+            Self::dark()
+        } else {
+            Self::light()
         }
     }
 
@@ -217,13 +222,19 @@ fn ansi_index_color(idx: u8) -> Hsla {
 /// (dark) or QioQio Cream (light) so every built-in button, input, switch, sidebar, and
 /// title bar shares one authoritative Warm Native Tech palette.
 pub fn apply_t3_theme(mode: ThemePreference, cx: &mut App) {
-    let gpui_mode = match mode {
-        ThemePreference::Dark => ThemeMode::Dark,
-        ThemePreference::Light => ThemeMode::Light,
+    let is_dark = mode.resolve_dark(false);
+    apply_t3_theme_resolved(is_dark, cx);
+}
+
+pub fn apply_t3_theme_resolved(is_dark: bool, cx: &mut App) {
+    let gpui_mode = if is_dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
     };
     Theme::change(gpui_mode, None, cx);
 
-    let p = T3Palette::for_mode(mode);
+    let p = T3Palette::for_resolved_dark(is_dark);
     let (primary_hover, primary_active, danger_bg, danger_hover, danger_fg) = if p.is_dark {
         (
             rgb(0x8FC2EC).into(),

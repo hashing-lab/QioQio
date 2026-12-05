@@ -1425,36 +1425,56 @@ fn render_approval_card(
                 h_flex()
                     .pt_1()
                     .gap_2()
-                    .child(
+                    .child(if is_high {
                         Button::new(ElementId::Name(format!("appr-deny-{id}").into()))
-                            .danger()
+                            .outline()
                             .small()
-                            .label(if is_high { "Deny (Default)" } else { "Deny" })
+                            .label("Deny (Safe default)")
                             .on_click(move |_, _, cx| {
                                 let cid = id_deny.clone();
                                 st_deny.update(cx, |s, cx| {
                                     s.store.resolve_approval(&cid, ApprovalDecision::Deny);
                                     cx.notify();
                                 });
-                            }),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("appr-once-{id}").into()))
-                            .primary()
-                            .small()
-                            .label(if is_high {
-                                "Confirm High-Risk Allow"
-                            } else {
-                                "Allow Once"
                             })
+                    } else {
+                        Button::new(ElementId::Name(format!("appr-deny-{id}").into()))
+                            .danger()
+                            .small()
+                            .label("Deny")
+                            .on_click(move |_, _, cx| {
+                                let cid = id_deny.clone();
+                                st_deny.update(cx, |s, cx| {
+                                    s.store.resolve_approval(&cid, ApprovalDecision::Deny);
+                                    cx.notify();
+                                });
+                            })
+                    })
+                    .child(if is_high {
+                        Button::new(ElementId::Name(format!("appr-once-{id}").into()))
+                            .danger()
+                            .small()
+                            .label("Confirm High-Risk Allow")
                             .on_click(move |_, _, cx| {
                                 let cid = id_once.clone();
                                 st_once.update(cx, |s, cx| {
                                     s.store.resolve_approval(&cid, ApprovalDecision::AllowOnce);
                                     cx.notify();
                                 });
-                            }),
-                    )
+                            })
+                    } else {
+                        Button::new(ElementId::Name(format!("appr-once-{id}").into()))
+                            .primary()
+                            .small()
+                            .label("Allow Once")
+                            .on_click(move |_, _, cx| {
+                                let cid = id_once.clone();
+                                st_once.update(cx, |s, cx| {
+                                    s.store.resolve_approval(&cid, ApprovalDecision::AllowOnce);
+                                    cx.notify();
+                                });
+                            })
+                    })
                     .when(!is_high, |row| {
                         row.child(
                             Button::new(ElementId::Name(format!("appr-sess-{id}").into()))

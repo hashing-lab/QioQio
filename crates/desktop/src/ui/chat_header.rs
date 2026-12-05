@@ -39,6 +39,7 @@ pub fn render_chat_header(
     let right_dock_open = store.right_dock_open;
     let diff_open = right_dock_open && store.right_dock_tab == RightDockTab::Diff;
     let dev_open = right_dock_open && store.right_dock_tab == RightDockTab::DevPanel;
+    let show_dev_tools = store.config.show_developer_tools || dev_open;
     let terminal_open = store.terminal_open;
     let pending_approvals = store.pending_approvals_count();
     let approvals_open = store.approvals_drawer_open;
@@ -375,22 +376,24 @@ pub fn render_chat_header(
                                         });
                                     }),
                             )
-                            .child(
-                                Button::new("hdr-dev")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(LucideIcon::Bug))
-                                    .tooltip("Developer Mock Panel (Ctrl+Shift+D)")
-                                    .when(dev_open, |b| {
-                                        b.bg(palette.warning_soft).text_color(palette.warning)
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        st_dev.update(cx, |s, cx| {
-                                            s.store.toggle_right_dock(RightDockTab::DevPanel);
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
+                            .when(show_dev_tools, |row| {
+                                row.child(
+                                    Button::new("hdr-dev")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::Bug))
+                                        .tooltip("Developer Panel (Ctrl+Shift+D)")
+                                        .when(dev_open, |b| {
+                                            b.bg(palette.warning_soft).text_color(palette.warning)
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            st_dev.update(cx, |s, cx| {
+                                                s.store.toggle_right_dock(RightDockTab::DevPanel);
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                            })
                         }),
                 ),
         )

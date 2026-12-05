@@ -11,7 +11,7 @@ use gpui_kit::{
 
 use crate::domain::{RightDockTab, ToastLevel};
 use crate::state::{AppState, ComposerPopupKind, PrimaryMode};
-use crate::theme::T3Palette;
+use crate::theme::{T3Palette, apply_t3_theme_resolved};
 use crate::ui::approvals_drawer::render_approvals_drawer;
 use crate::ui::chat_header::render_chat_header;
 use crate::ui::command_palette::render_command_palette;
@@ -27,7 +27,7 @@ use crate::ui::surface_picker::render_surface_picker;
 use crate::ui::terminal_drawer::render_terminal_drawer;
 use crate::ui::welcome_view::render_welcome_view;
 use crate::ui::workspace_views::{
-    render_integrations_view, render_resources_view, render_settings_view,
+    WorkspaceViewInputs, render_integrations_view, render_resources_view, render_settings_view,
 };
 
 actions!(
@@ -93,6 +93,11 @@ pub struct DesktopShell {
     terminal_input: Entity<InputState>,
     palette_input: Entity<InputState>,
     commit_input: Entity<InputState>,
+    provider_name_input: Entity<InputState>,
+    provider_url_input: Entity<InputState>,
+    provider_key_input: Entity<InputState>,
+    dry_run_model_input: Entity<InputState>,
+    last_applied_dark: Option<bool>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -121,6 +126,17 @@ impl DesktopShell {
             InputState::new(window, cx)
                 .placeholder("feat(desktop): add T3 Code GPUI workspace")
         });
+        let provider_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Anthropic"));
+        let provider_url_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("https://api.anthropic.com"));
+        let provider_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Paste API key (stored in OS Keychain)")
+        });
+        let dry_run_model_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("api.anthropic.com"));
 
         let mut subs = Vec::new();
 
@@ -223,6 +239,11 @@ impl DesktopShell {
             terminal_input,
             palette_input,
             commit_input,
+            provider_name_input,
+            provider_url_input,
+            provider_key_input,
+            dry_run_model_input,
+            last_applied_dark: None,
             _subscriptions: subs,
         }
     }
@@ -236,8 +257,23 @@ impl Focusable for DesktopShell {
 
 impl Render for DesktopShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let system_is_dark = matches!(
+            window.appearance(),
+            gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+        );
+        let resolved_dark = self
+            .app_state
+            .read(cx)
+            .store
+            .config
+            .theme_mode
+            .resolve_dark(system_is_dark);
+        if self.last_applied_dark != Some(resolved_dark) {
+            self.last_applied_dark = Some(resolved_dark);
+            apply_t3_theme_resolved(resolved_dark, cx);
+        }
         let store = &self.app_state.read(cx).store;
-        let palette = T3Palette::for_mode(store.config.theme_mode);
+        let palette = T3Palette::for_resolved_dark(resolved_dark);
         let primary_mode = store.primary_mode;
         let rail_open = store.rail_open;
         let sidebar_open = store.sidebar_open;
@@ -545,18 +581,30 @@ impl Render for DesktopShell {
                                         )
                                     })
                                     .into_any_element(),
-                                PrimaryMode::Resources => {
-                                    render_resources_view(&self.app_state, &palette, cx)
-                                        .into_any_element()
-                                }
+                                PrimaryMode::Resources => render_resources_view(
+                                    &self.app_state,
+                                    WorkspaceViewInputs {
+                                        provider_name: &self.provider_name_input,
+                                        provider_url: &self.provider_url_input,
+                                        provider_key: &self.provider_key_input,
+                                        dry_run_model: &self.dry_run_model_input,
+                                    },
+                                    &palette,
+                                    window,
+                                    cx,
+                                )
+                                .into_any_element(),
                                 PrimaryMode::Integrations => {
                                     render_integrations_view(&self.app_state, &palette, cx)
                                         .into_any_element()
                                 }
-                                PrimaryMode::Settings => {
-                                    render_settings_view(&self.app_state, &palette, cx)
-                                        .into_any_element()
-                                }
+                                PrimaryMode::Settings => render_settings_view(
+                                    &self.app_state,
+                                    &palette,
+                                    system_is_dark,
+                                    cx,
+                                )
+                                .into_any_element(),
                             })
                             // Workspace Right Dock (DiffPanel / Developer Panel)
                             .when(

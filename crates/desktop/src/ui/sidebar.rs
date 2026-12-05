@@ -9,7 +9,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
-use crate::domain::{Project, RightDockTab, SessionStatus, SidebarViewMode, ThemePreference, Thread};
+use crate::domain::{Project, RightDockTab, SessionStatus, SidebarViewMode, Thread};
 use crate::state::AppState;
 use crate::theme::{T3Palette, apply_t3_theme};
 
@@ -45,6 +45,7 @@ pub fn render_sidebar(
     let can_fwd = store.can_navigate_forward();
     let theme_mode = store.config.theme_mode;
     let dev_open = store.right_dock_open && store.right_dock_tab == RightDockTab::DevPanel;
+    let show_dev_tools = store.config.show_developer_tools || dev_open;
     let discovered_sessions = store.discovered_sessions.clone();
     let attached_sid = store
         .active_harness_bridge
@@ -735,30 +736,36 @@ pub fn render_sidebar(
                                     });
                                 }),
                         )
-                        .child(
-                            Button::new("sb-ic-dev")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(LucideIcon::Activity))
-                                .tooltip("Developer Mock Panel (Ctrl+Shift+D)")
-                                .when(dev_open, |b| b.text_color(palette.warning))
-                                .on_click(move |_, _, cx| {
-                                    st_dev.update(cx, |s, cx| {
-                                        s.store.toggle_right_dock(RightDockTab::DevPanel);
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
+                        .when(show_dev_tools, |row| {
+                            row.child(
+                                Button::new("sb-ic-dev")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(LucideIcon::Activity))
+                                    .tooltip("Developer Panel (Ctrl+Shift+D)")
+                                    .when(dev_open, |b| b.text_color(palette.warning))
+                                    .on_click(move |_, _, cx| {
+                                        st_dev.update(cx, |s, cx| {
+                                            s.store.toggle_right_dock(RightDockTab::DevPanel);
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                        }),
                 )
                 .child(
                     Button::new("sb-ic-theme")
                         .ghost()
                         .small()
-                        .icon(Icon::new(match theme_mode {
-                            ThemePreference::Dark => LucideIcon::Sun,
-                            ThemePreference::Light => LucideIcon::Moon,
+                        .icon(Icon::new(if palette.is_dark {
+                            LucideIcon::Sun
+                        } else {
+                            LucideIcon::Moon
                         }))
-                        .tooltip("Toggle Light / Dark Theme")
+                        .tooltip(format!(
+                            "Theme: {} (click to switch)",
+                            theme_mode.label()
+                        ))
                         .on_click(move |_, _, cx| {
                             let next = st_theme.update(cx, |s, cx| {
                                 s.store.toggle_theme();

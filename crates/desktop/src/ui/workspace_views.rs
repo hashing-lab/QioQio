@@ -1,19 +1,155 @@
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px, rgb,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
 };
 
 use crate::domain::{ThemePreference, UiDensity};
-use crate::infra::http_client::CreateGatewayProviderRequest;
+use crate::infra::http_client::{CreateGatewayProviderRequest, GatewayProviderSummary};
 use crate::state::{AppState, IntegrationsTab, ResourcesTab, SettingsTab};
-use crate::theme::{T3Palette, apply_t3_theme};
+use crate::theme::{T3Palette, apply_t3_theme_resolved};
+
+/// Interactive GPUI `InputState` handles owned by `DesktopShell` and passed into M4.2 views.
+pub struct WorkspaceViewInputs<'a> {
+    pub provider_name: &'a Entity<InputState>,
+    pub provider_url: &'a Entity<InputState>,
+    pub provider_key: &'a Entity<InputState>,
+    pub dry_run_model: &'a Entity<InputState>,
+}
+
+struct ProviderTemplate {
+    label: &'static str,
+    id: &'static str,
+    name: &'static str,
+    base_url: &'static str,
+    protocol: &'static str,
+    local: bool,
+}
+
+const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
+    ProviderTemplate {
+        label: "Anthropic",
+        id: "anthropic",
+        name: "Anthropic",
+        base_url: "https://api.anthropic.com",
+        protocol: "anthropic",
+        local: false,
+    },
+    ProviderTemplate {
+        label: "OpenAI",
+        id: "openai",
+        name: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        protocol: "openai-compat",
+        local: false,
+    },
+    ProviderTemplate {
+        label: "DeepSeek",
+        id: "deepseek",
+        name: "DeepSeek",
+        base_url: "https://api.deepseek.com/v1",
+        protocol: "openai-compat",
+        local: false,
+    },
+    ProviderTemplate {
+        label: "Gemini",
+        id: "google-gemini",
+        name: "Google Gemini",
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        protocol: "openai-compat",
+        local: false,
+    },
+    ProviderTemplate {
+        label: "Ollama",
+        id: "local-ollama",
+        name: "Local Ollama",
+        base_url: "http://127.0.0.1:11434/v1",
+        protocol: "openai-compat",
+        local: true,
+    },
+    ProviderTemplate {
+        label: "Custom",
+        id: "custom-provider",
+        name: "Custom Provider",
+        base_url: "https://api.example.com/v1",
+        protocol: "openai-compat",
+        local: false,
+    },
+];
+
+fn slugify_provider_id(name: &str, fallback: &str) -> String {
+    let slug: String = name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn friendly_protocol(proto: &str) -> &'static str {
+    match proto.trim().to_ascii_lowercase().as_str() {
+        "anthropic" => "Anthropic API",
+        "openai-compat" | "openai_compat" | "openai" => "OpenAI-compatible",
+        "google" | "gemini" => "Gemini API",
+        _ => "Custom API",
+    }
+}
+
+fn display_host(url: &str) -> String {
+    let without_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    without_scheme
+        .split('/')
+        .next()
+        .unwrap_or(without_scheme)
+        .to_owned()
+}
+
+fn provider_monogram_badge(prov: &GatewayProviderSummary, palette: &T3Palette) -> impl IntoElement {
+    let lower = format!("{} {}", prov.id, prov.display_name()).to_ascii_lowercase();
+    let (mono, tint) = if lower.contains("anthropic") || lower.contains("claude") {
+        ("AN", palette.brand_mocha)
+    } else if lower.contains("openai") || lower.contains("codex") || lower.contains("gpt") {
+        ("OA", palette.text_secondary)
+    } else if lower.contains("deepseek") {
+        ("DS", palette.accent)
+    } else if lower.contains("gemini") || lower.contains("google") {
+        ("GM", palette.accent)
+    } else if lower.contains("ollama") || prov.is_local() {
+        ("OL", palette.brand_mocha)
+    } else {
+        ("AI", palette.text_muted)
+    };
+
+    div()
+        .w(px(28.0))
+        .h(px(28.0))
+        .flex_shrink_0()
+        .rounded_md()
+        .bg(palette.bg_row_hover)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.0))
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_color(tint)
+        .child(mono)
+}
 
 /// Flat, native left sub-navigation column shared by Resources, Integrations, and Settings.
-/// Zero cards, zero uppercase micro-headers, zero pill counters — just typography & subtle hover.
 fn render_subnav_column<T: Copy + PartialEq + 'static>(
     title: &'static str,
     items: &[(T, &'static str)],
@@ -80,7 +216,7 @@ fn render_subnav_column<T: Copy + PartialEq + 'static>(
 fn flat_section_heading(title: &str, subtitle: Option<&str>, palette: &T3Palette) -> impl IntoElement {
     v_flex()
         .gap_0p5()
-        .pb_2()
+        .pb_1()
         .child(
             div()
                 .text_size(px(15.0))
@@ -98,25 +234,56 @@ fn flat_section_heading(title: &str, subtitle: Option<&str>, palette: &T3Palette
         })
 }
 
-/// Primary `Resources` surface (Providers & Accounts / Models & Routing / Usage & Cost).
-/// Strictly Anti-AI UI: flat layout, hairline row dividers, plain text metadata (no badges/pills).
+/// Primary `Resources` surface (Providers & Accounts / Models & Routing / Usage & Traffic).
+/// Anti-AI UI: flat Master-Detail layout, hairline dividers, plain-text statuses, zero row-level Remove buttons.
 pub fn render_resources_view(
     app_state: &Entity<AppState>,
+    inputs: WorkspaceViewInputs<'_>,
     palette: &T3Palette,
+    _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let active_tab = store.resources_tab;
     let live_gw = store.http_client.gateway_config();
     let live_providers = store.live_providers.clone();
+    let selected_pid = store.selected_provider_id.clone();
+    let add_open = store.add_provider_open;
+    let add_tpl_idx = store
+        .add_provider_template
+        .min(PROVIDER_TEMPLATES.len().saturating_sub(1));
+    let confirm_remove_pid = store.provider_confirm_remove_id.clone();
+    let test_results = store.provider_test_results.clone();
+    let live_subs = store.live_subscriptions.clone();
+    let live_catalog = store.live_model_catalog.clone();
     let live_rules = store.live_rules.clone();
+    let dry_run_res = store.live_dry_run_result.clone();
+    let dry_run_err = store.live_dry_run_error.clone();
     let live_usage = store.live_usage_report.clone();
     let live_requests = store.live_recent_requests.clone();
+    let selected_req_id = store.selected_request_id.clone();
     let live_err = store.live_providers_error.clone();
+
+    let selected_provider = selected_pid
+        .as_deref()
+        .and_then(|id| live_providers.iter().find(|p| p.id == id))
+        .cloned();
+    let selected_request = selected_req_id
+        .as_deref()
+        .and_then(|id| live_requests.iter().find(|r| r.id == id))
+        .cloned();
 
     let st_nav = app_state.clone();
     let st_refresh = app_state.clone();
-    let st_add_local = app_state.clone();
+    let st_toggle_add = app_state.clone();
+    let st_create = app_state.clone();
+    let st_dry_run = app_state.clone();
+    let st_usage_refresh = app_state.clone();
+
+    let name_in = inputs.provider_name.clone();
+    let url_in = inputs.provider_url.clone();
+    let key_in = inputs.provider_key.clone();
+    let dry_in = inputs.dry_run_model.clone();
 
     let subnav_items: Vec<(ResourcesTab, &'static str)> = ResourcesTab::ALL
         .into_iter()
@@ -136,10 +303,15 @@ pub fn render_resources_view(
             move |tab, cx| {
                 st_nav.update(cx, |s, cx| {
                     s.store.resources_tab = tab;
+                    if s.store.http_client.gateway_config().is_some() {
+                        s.refresh_gateway_providers(cx);
+                        s.refresh_gateway_control(cx);
+                    }
                     cx.notify();
                 });
             },
         ))
+        // Main flat content canvas
         .child(
             v_flex()
                 .id("resources-main-scroll")
@@ -154,25 +326,33 @@ pub fn render_resources_view(
                     v_flex()
                         .w_full()
                         .max_w(px(860.0))
-                        .gap_6()
+                        .gap_5()
                         .child(match active_tab {
                             ResourcesTab::Providers => {
-                                let gw_note = live_gw
-                                    .as_ref()
-                                    .map(|c| format!("Connected to {} · API keys stay in OS Keychain", c.base_url))
-                                    .unwrap_or_else(|| {
-                                        "Gateway not connected · Connect qioqiod in Settings to manage live providers"
+                                let conn_sub = match &live_gw {
+                                    Some(_) => {
+                                        "Connected to qioqiod · Credentials stored in OS Keychain"
                                             .to_owned()
-                                    });
+                                    }
+                                    None => {
+                                        "qioqiod is not connected. Start the local service to manage live providers."
+                                            .to_owned()
+                                    }
+                                };
+                                let tpl_name_in = name_in.clone();
+                                let tpl_url_in = url_in.clone();
+                                let create_name_in = name_in.clone();
+                                let create_url_in = url_in.clone();
+
                                 v_flex()
-                                    .gap_4()
+                                    .gap_5()
                                     .child(
                                         h_flex()
                                             .justify_between()
                                             .items_center()
                                             .child(flat_section_heading(
                                                 "Providers & Accounts",
-                                                Some(&gw_note),
+                                                Some(&conn_sub),
                                                 palette,
                                             ))
                                             .child(
@@ -190,31 +370,176 @@ pub fn render_resources_view(
                                                             }),
                                                     )
                                                     .child(
-                                                        Button::new("res-prov-add-ollama")
+                                                        Button::new("res-prov-add-toggle")
                                                             .primary()
                                                             .small()
-                                                            .label("Add Local Ollama")
-                                                            .on_click(move |_, _, cx| {
-                                                                let req = CreateGatewayProviderRequest {
-                                                                    id: "local-ollama".to_owned(),
-                                                                    name: "Local Ollama".to_owned(),
-                                                                    base_url: "http://127.0.0.1:11434/v1".to_owned(),
-                                                                    protocol: "openai-compat".to_owned(),
-                                                                    local: true,
-                                                                };
-                                                                st_add_local.update(cx, |s, cx| {
-                                                                    s.create_gateway_provider(req, cx);
+                                                            .label(if add_open {
+                                                                "Close Form"
+                                                            } else {
+                                                                "Add Provider"
+                                                            })
+                                                            .on_click(move |_, window, cx| {
+                                                                let tpl = &PROVIDER_TEMPLATES[0];
+                                                                if !add_open {
+                                                                    tpl_name_in.update(cx, |i, cx| {
+                                                                        i.set_value(tpl.name, window, cx);
+                                                                    });
+                                                                    tpl_url_in.update(cx, |i, cx| {
+                                                                        i.set_value(tpl.base_url, window, cx);
+                                                                    });
+                                                                }
+                                                                st_toggle_add.update(cx, |s, cx| {
+                                                                    s.store.add_provider_open = !s.store.add_provider_open;
+                                                                    s.store.add_provider_template = 0;
+                                                                    cx.notify();
                                                                 });
                                                             }),
                                                     ),
                                             ),
                                     )
+                                    // Generic multi-provider creation panel (flat, hairline-bounded)
+                                    .when(add_open, |col| {
+                                        let tpl = &PROVIDER_TEMPLATES[add_tpl_idx];
+                                        let protocol = tpl.protocol.to_owned();
+                                        let is_local = tpl.local;
+                                        let fallback_id = tpl.id.to_owned();
+                                        col.child(
+                                            v_flex()
+                                                .py_4()
+                                                .gap_3()
+                                                .border_t_1()
+                                                .border_b_1()
+                                                .border_color(palette.border_subtle)
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .children(
+                                                            PROVIDER_TEMPLATES.iter().enumerate().map(
+                                                                |(idx, t)| {
+                                                                    let active = idx == add_tpl_idx;
+                                                                    let st_t = app_state.clone();
+                                                                    let n_in = name_in.clone();
+                                                                    let u_in = url_in.clone();
+                                                                    let t_name = t.name;
+                                                                    let t_url = t.base_url;
+                                                                    div()
+                                                                        .id(ElementId::Name(
+                                                                            format!("add-prov-tpl-{}", t.id).into(),
+                                                                        ))
+                                                                        .cursor_pointer()
+                                                                        .px_2p5()
+                                                                        .py_1()
+                                                                        .rounded_md()
+                                                                        .text_size(px(12.0))
+                                                                        .bg(if active {
+                                                                            palette.bg_row_active
+                                                                        } else {
+                                                                            gpui_kit::transparent_black()
+                                                                        })
+                                                                        .text_color(if active {
+                                                                            palette.text_primary
+                                                                        } else {
+                                                                            palette.text_muted
+                                                                        })
+                                                                        .hover(|s| s.bg(palette.bg_row_hover))
+                                                                        .on_click(move |_, window, cx| {
+                                                                            n_in.update(cx, |i, cx| {
+                                                                                i.set_value(t_name, window, cx);
+                                                                            });
+                                                                            u_in.update(cx, |i, cx| {
+                                                                                i.set_value(t_url, window, cx);
+                                                                            });
+                                                                            st_t.update(cx, |s, cx| {
+                                                                                s.store.add_provider_template = idx;
+                                                                                cx.notify();
+                                                                            });
+                                                                        })
+                                                                        .child(t.label)
+                                                                },
+                                                            ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_3()
+                                                        .items_end()
+                                                        .child(
+                                                            v_flex()
+                                                                .w(px(210.0))
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.5))
+                                                                        .text_color(palette.text_muted)
+                                                                        .child("Display Name"),
+                                                                )
+                                                                .child(Input::new(&name_in).small()),
+                                                        )
+                                                        .child(
+                                                            v_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.5))
+                                                                        .text_color(palette.text_muted)
+                                                                        .child("API Base URL"),
+                                                                )
+                                                                .child(Input::new(&url_in).small()),
+                                                        )
+                                                        .child(
+                                                            Button::new("add-prov-submit")
+                                                                .primary()
+                                                                .small()
+                                                                .label("Create")
+                                                                .on_click(move |_, _, cx| {
+                                                                    let raw_name = create_name_in
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .to_string();
+                                                                    let raw_url = create_url_in
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .to_string();
+                                                                    if raw_url.trim().is_empty() {
+                                                                        return;
+                                                                    }
+                                                                    let clean_name = if raw_name.trim().is_empty() {
+                                                                        fallback_id.clone()
+                                                                    } else {
+                                                                        raw_name.trim().to_owned()
+                                                                    };
+                                                                    let id = slugify_provider_id(
+                                                                        &clean_name,
+                                                                        &fallback_id,
+                                                                    );
+                                                                    let req = CreateGatewayProviderRequest {
+                                                                        id: id.clone(),
+                                                                        name: clean_name,
+                                                                        base_url: raw_url.trim().to_owned(),
+                                                                        protocol: protocol.clone(),
+                                                                        local: is_local,
+                                                                    };
+                                                                    st_create.update(cx, |s, cx| {
+                                                                        s.store.add_provider_open = false;
+                                                                        s.store.selected_provider_id = Some(id);
+                                                                        s.create_gateway_provider(req, cx);
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
+                                                        ),
+                                                ),
+                                        )
+                                    })
                                     .children(live_err.map(|err| {
                                         div()
                                             .text_size(px(12.0))
                                             .text_color(palette.danger)
                                             .child(err)
                                     }))
+                                    // Clean flat Provider list (click row to inspect; zero row-level Remove buttons)
                                     .child(
                                         v_flex()
                                             .border_t_1()
@@ -225,36 +550,76 @@ pub fn render_resources_view(
                                                         .py_6()
                                                         .text_size(px(13.0))
                                                         .text_color(palette.text_muted)
-                                                        .child("No providers loaded yet. Start qioqiod and click Refresh."),
+                                                        .child("No providers configured yet. Click Add Provider to register a model endpoint."),
                                                 )
                                             })
-                                            .children(live_providers.into_iter().map(|prov| {
+                                            .children(live_providers.iter().map(|prov| {
                                                 let pid = prov.id.clone();
-                                                let st_del = app_state.clone();
-                                                let key_state = if prov.has_key {
-                                                    "Key stored in Keychain"
+                                                let is_selected = selected_pid.as_deref() == Some(prov.id.as_str());
+                                                let st_sel = app_state.clone();
+                                                let (dot_color, status_text) = if !prov.enabled {
+                                                    (palette.text_muted, "Disabled".to_owned())
+                                                } else if prov.health.eq_ignore_ascii_case("down") {
+                                                    (palette.danger, "Unreachable".to_owned())
+                                                } else if prov.key_stored {
+                                                    let latency = prov
+                                                        .p50
+                                                        .map(|ms| format!(" · {:.0} ms", ms))
+                                                        .unwrap_or_default();
+                                                    (palette.success, format!("Keychain ready{latency}"))
+                                                } else if prov.is_local() {
+                                                    (palette.success, "Local · No key needed".to_owned())
                                                 } else {
-                                                    "No key stored"
+                                                    (palette.warning, "API key needed".to_owned())
                                                 };
+
                                                 h_flex()
+                                                    .id(ElementId::Name(format!("res-prov-row-{}", prov.id).into()))
+                                                    .cursor_pointer()
+                                                    .px_2p5()
                                                     .py_3()
-                                                    .justify_between()
+                                                    .gap_3()
                                                     .items_center()
+                                                    .justify_between()
+                                                    .rounded_md()
+                                                    .bg(if is_selected {
+                                                        palette.bg_row_active
+                                                    } else {
+                                                        gpui_kit::transparent_black()
+                                                    })
+                                                    .hover(|s| {
+                                                        if is_selected {
+                                                            s
+                                                        } else {
+                                                            s.bg(palette.bg_row_hover)
+                                                        }
+                                                    })
                                                     .border_b_1()
                                                     .border_color(palette.border_subtle)
+                                                    .on_click(move |_, _, cx| {
+                                                        let id = pid.clone();
+                                                        st_sel.update(cx, |s, cx| {
+                                                            s.store.selected_provider_id = Some(id);
+                                                            s.store.provider_confirm_remove_id = None;
+                                                            cx.notify();
+                                                        });
+                                                    })
                                                     .child(
-                                                        v_flex()
-                                                            .gap_0p5()
+                                                        h_flex()
+                                                            .gap_3()
+                                                            .items_center()
+                                                            .min_w_0()
+                                                            .child(provider_monogram_badge(prov, palette))
                                                             .child(
-                                                                h_flex()
-                                                                    .gap_2p5()
-                                                                    .items_baseline()
+                                                                v_flex()
+                                                                    .gap_0p5()
+                                                                    .min_w_0()
                                                                     .child(
                                                                         div()
                                                                             .text_size(px(13.5))
                                                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                             .text_color(palette.text_primary)
-                                                                            .child(prov.id.clone()),
+                                                                            .child(prov.display_name().to_owned()),
                                                                     )
                                                                     .child(
                                                                         div()
@@ -262,105 +627,305 @@ pub fn render_resources_view(
                                                                             .text_color(palette.text_muted)
                                                                             .child(format!(
                                                                                 "{} · {}",
-                                                                                prov.protocol, key_state
+                                                                                friendly_protocol(&prov.protocol),
+                                                                                display_host(&prov.base_url)
                                                                             )),
                                                                     ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .flex_shrink_0()
+                                                            .child(
+                                                                div()
+                                                                    .w(px(6.0))
+                                                                    .h(px(6.0))
+                                                                    .rounded_full()
+                                                                    .bg(dot_color),
                                                             )
                                                             .child(
                                                                 div()
                                                                     .text_size(px(12.0))
                                                                     .text_color(palette.text_secondary)
-                                                                    .child(prov.base_url),
+                                                                    .child(status_text),
+                                                            )
+                                                            .child(
+                                                                Icon::new(LucideIcon::ChevronRight)
+                                                                    .size(px(13.0))
+                                                                    .text_color(palette.text_muted),
+                                                            ),
+                                                    )
+                                            })),
+                                    )
+                                    // Subscription Accounts (only real data from GET /api/subscriptions)
+                                    .child(
+                                        v_flex()
+                                            .pt_2()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_primary)
+                                                    .child("Subscription Accounts"),
+                                            )
+                                            .when(live_subs.is_empty(), |col| {
+                                                col.child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .text_color(palette.text_muted)
+                                                        .child("No OAuth or subscription accounts connected."),
+                                                )
+                                            })
+                                            .children(live_subs.into_iter().map(|sub| {
+                                                h_flex()
+                                                    .py_2p5()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .border_t_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .child(
+                                                        v_flex()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                    .text_color(palette.text_primary)
+                                                                    .child(sub.label),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.0))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(
+                                                                        sub.account_identity
+                                                                            .unwrap_or_else(|| sub.id.clone()),
+                                                                    ),
                                                             ),
                                                     )
                                                     .child(
-                                                        Button::new(ElementId::Name(
-                                                            format!("res-del-{}", prov.id).into(),
-                                                        ))
-                                                        .ghost()
-                                                        .small()
-                                                        .label("Remove")
-                                                        .on_click(move |_, _, cx| {
-                                                            let id = pid.clone();
-                                                            st_del.update(cx, |s, cx| {
-                                                                s.delete_gateway_provider(id, cx);
-                                                            });
-                                                        }),
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .text_color(palette.text_secondary)
+                                                            .child(format!("{:?}", sub.auth_status)),
                                                     )
                                             })),
                                     )
                                     .into_any_element()
                             }
-                            ResourcesTab::Routing => v_flex()
-                                .gap_4()
-                                .child(flat_section_heading(
-                                    "Models & Routing Rules",
-                                    Some("Single ordered rule list shared across Agent quick policies and Gateway routing."),
-                                    palette,
-                                ))
-                                .child(
-                                    v_flex()
-                                        .border_t_1()
-                                        .border_color(palette.border_subtle)
-                                        .when(live_rules.is_empty(), |this| {
-                                            this.child(
+                            ResourcesTab::Routing => {
+                                let dry_in_run = dry_in.clone();
+                                v_flex()
+                                    .gap_5()
+                                    .child(flat_section_heading(
+                                        "Models & Routing",
+                                        Some("Single ordered rule list and live policy dry-run shared across Workspace and Gateway."),
+                                        palette,
+                                    ))
+                                    // Live Route Dry-Run tester (POST /api/rules/dry-run)
+                                    .child(
+                                        v_flex()
+                                            .py_3p5()
+                                            .gap_2p5()
+                                            .border_t_1()
+                                            .border_b_1()
+                                            .border_color(palette.border_subtle)
+                                            .child(
                                                 div()
-                                                    .py_6()
-                                                    .text_size(px(13.0))
-                                                    .text_color(palette.text_muted)
-                                                    .child("No routing rules loaded. Connect qioqiod and refresh."),
+                                                    .text_size(px(12.5))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(palette.text_primary)
+                                                    .child("Route Dry-Run"),
                                             )
-                                        })
-                                        .children(live_rules.into_iter().map(|rule| {
-                                            let rid = rule.id.clone();
-                                            let is_default = rule.id == "default";
-                                            let enabled = rule.enabled;
-                                            let st_toggle = app_state.clone();
-                                            h_flex()
-                                                .py_3()
-                                                .justify_between()
-                                                .items_center()
-                                                .border_b_1()
-                                                .border_color(palette.border_subtle)
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .w(px(280.0))
+                                                            .child(Input::new(&dry_in).small()),
+                                                    )
+                                                    .child(
+                                                        Button::new("res-dry-run-btn")
+                                                            .outline()
+                                                            .small()
+                                                            .label("Test Route")
+                                                            .on_click(move |_, _, cx| {
+                                                                let raw = dry_in_run.read(cx).value().to_string();
+                                                                let model = if raw.trim().is_empty() {
+                                                                    "claude-sonnet-4-5".to_owned()
+                                                                } else {
+                                                                    raw.trim().to_owned()
+                                                                };
+                                                                st_dry_run.update(cx, |s, cx| {
+                                                                    s.run_gateway_dry_run(model, cx);
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                            .children(dry_run_err.map(|err| {
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(palette.danger)
+                                                    .child(err)
+                                            }))
+                                            .when_some(dry_run_res, |col, dec| {
+                                                let rule_lbl = dec
+                                                    .rule_name
+                                                    .or(dec.selected_rule_id)
+                                                    .unwrap_or_else(|| "default".into());
+                                                let target_lbl = dec
+                                                    .provider
+                                                    .unwrap_or_else(|| "direct".into());
+                                                let model_lbl = dec
+                                                    .actual_model
+                                                    .or(dec.original_model)
+                                                    .unwrap_or_else(|| "unchanged".into());
+                                                col.child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .text_color(palette.text_secondary)
+                                                        .child(format!(
+                                                            "Decision: {} · Rule: {} · Target: {} ({}) — {}",
+                                                            dec.decision,
+                                                            rule_lbl,
+                                                            target_lbl,
+                                                            model_lbl,
+                                                            dec.reason
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    // Ordered Routing Rules
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .pb_1()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_primary)
+                                                    .child(format!("Routing Rules ({})", live_rules.len())),
+                                            )
+                                            .when(live_rules.is_empty(), |this| {
+                                                this.child(
+                                                    div()
+                                                        .py_4()
+                                                        .text_size(px(13.0))
+                                                        .text_color(palette.text_muted)
+                                                        .child("No routing rules loaded from qioqiod."),
+                                                )
+                                            })
+                                            .children(live_rules.into_iter().map(|rule| {
+                                                let rid = rule.id.clone();
+                                                let is_default = rule.id == "default";
+                                                let enabled = rule.enabled;
+                                                let st_toggle = app_state.clone();
+                                                h_flex()
+                                                    .py_3()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .border_t_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .child(
+                                                        v_flex()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.5))
+                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                    .text_color(palette.text_primary)
+                                                                    .child(rule.name),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.0))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(format!(
+                                                                        "{} · {} hits (24h)",
+                                                                        rule.id, rule.hits24h
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Switch::new(ElementId::Name(
+                                                            format!("res-rule-{}", rule.id).into(),
+                                                        ))
+                                                        .checked(enabled)
+                                                        .on_change(move |v, _, cx| {
+                                                            if is_default {
+                                                                return;
+                                                            }
+                                                            let id = rid.clone();
+                                                            let next = *v;
+                                                            st_toggle.update(cx, |s, cx| {
+                                                                s.toggle_gateway_rule(id, next, cx);
+                                                            });
+                                                        }),
+                                                    )
+                                            })),
+                                    )
+                                    // Canonical Model Catalog (from GET /api/models/catalog)
+                                    .when(!live_catalog.is_empty(), |col| {
+                                        col.child(
+                                            v_flex()
+                                                .pt_2()
+                                                .gap_1()
                                                 .child(
-                                                    v_flex()
-                                                        .gap_0p5()
+                                                    div()
+                                                        .pb_1()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(palette.text_primary)
+                                                        .child(format!(
+                                                            "Model Catalog ({})",
+                                                            live_catalog.len()
+                                                        )),
+                                                )
+                                                .children(live_catalog.into_iter().take(20).map(|m| {
+                                                    let title = if m.label.trim().is_empty() {
+                                                        m.id.clone()
+                                                    } else {
+                                                        m.label.clone()
+                                                    };
+                                                    let provs = if m.providers.is_empty() {
+                                                        "unassigned".to_owned()
+                                                    } else {
+                                                        m.providers.join(", ")
+                                                    };
+                                                    let ctx = if m.context.trim().is_empty() {
+                                                        "context unreported".to_owned()
+                                                    } else {
+                                                        m.context.clone()
+                                                    };
+                                                    h_flex()
+                                                        .py_2p5()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .border_t_1()
+                                                        .border_color(palette.border_subtle)
                                                         .child(
                                                             div()
-                                                                .text_size(px(13.5))
-                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_size(px(13.0))
                                                                 .text_color(palette.text_primary)
-                                                                .child(rule.name),
+                                                                .child(title),
                                                         )
                                                         .child(
                                                             div()
                                                                 .text_size(px(12.0))
                                                                 .text_color(palette.text_muted)
-                                                                .child(format!(
-                                                                    "{} · {:?} · {} hits (24h)",
-                                                                    rule.id, rule.origin, rule.hits24h
-                                                                )),
-                                                        ),
-                                                )
-                                                .child(
-                                                    Switch::new(ElementId::Name(
-                                                        format!("res-rule-{}", rule.id).into(),
-                                                    ))
-                                                    .checked(enabled)
-                                                    .on_change(move |v, _, cx| {
-                                                        if is_default {
-                                                            return;
-                                                        }
-                                                        let id = rid.clone();
-                                                        let next = *v;
-                                                        st_toggle.update(cx, |s, cx| {
-                                                            s.toggle_gateway_rule(id, next, cx);
-                                                        });
-                                                    }),
-                                                )
-                                        })),
-                                )
-                                .into_any_element(),
+                                                                .child(format!("{provs} · {ctx}")),
+                                                        )
+                                                })),
+                                        )
+                                    })
+                                    .into_any_element()
+                            }
                             ResourcesTab::Usage => {
                                 let (reqs, tin, tout, errs) = live_usage
                                     .as_ref()
@@ -373,19 +938,47 @@ pub fn render_resources_view(
                                         )
                                     })
                                     .unwrap_or((0, 0, 0, 0));
-
+                                let coverage = live_usage
+                                    .as_ref()
+                                    .and_then(|r| r.coverage.as_ref())
+                                    .map(|c| {
+                                        format!(
+                                            "Priced {} of {} requests (unpriced calls are never fabricated).",
+                                            c.priced_requests, c.total_requests
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        "Live Gateway usage telemetry. Unknown prices remain unreported."
+                                            .to_owned()
+                                    });
                                 v_flex()
                                     .gap_5()
-                                    .child(flat_section_heading(
-                                        "Usage & Cost",
-                                        Some("Observed traffic only. Unknown rates are reported honestly as unpriced."),
-                                        palette,
-                                    ))
-                                    // Flat inline telemetry strip (space before border)
                                     .child(
                                         h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(flat_section_heading(
+                                                "Usage & Traffic",
+                                                Some(&coverage),
+                                                palette,
+                                            ))
+                                            .child(
+                                                Button::new("res-usage-refresh")
+                                                    .outline()
+                                                    .small()
+                                                    .label("Refresh")
+                                                    .on_click(move |_, _, cx| {
+                                                        st_usage_refresh.update(cx, |s, cx| {
+                                                            s.refresh_gateway_providers(cx);
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                                    // Plain flat summary row (no boxes/charts)
+                                    .child(
+                                        h_flex()
+                                            .py_3p5()
                                             .gap_8()
-                                            .py_3()
                                             .border_t_1()
                                             .border_b_1()
                                             .border_color(palette.border_subtle)
@@ -394,85 +987,88 @@ pub fn render_resources_view(
                                             .child(metric_col("Output tokens", &tout.to_string(), palette))
                                             .child(metric_col("Errors", &errs.to_string(), palette)),
                                     )
-                                    .when_some(live_usage, |this, report| {
-                                        this.child(
-                                            v_flex()
-                                                .children(report.buckets.into_iter().map(|b| {
-                                                    let cost = b
-                                                        .cost_estimate
-                                                        .map(|c| format!("${c:.4}"))
-                                                        .unwrap_or_else(|| "unpriced".to_owned());
-                                                    h_flex()
-                                                        .py_2p5()
-                                                        .justify_between()
-                                                        .border_b_1()
-                                                        .border_color(palette.border_subtle)
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(13.0))
-                                                                .text_color(palette.text_primary)
-                                                                .child(b.key),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(12.0))
-                                                                .text_color(palette.text_muted)
-                                                                .child(format!(
-                                                                    "{} req · {} in / {} out · {}",
-                                                                    b.requests, b.tokens_in, b.tokens_out, cost
-                                                                )),
-                                                        )
-                                                })),
-                                        )
-                                    })
                                     .child(
                                         v_flex()
                                             .gap_1()
                                             .child(
                                                 div()
+                                                    .pb_1()
                                                     .text_size(px(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
-                                                    .child("Recent Requests"),
+                                                    .child(format!(
+                                                        "Recent Requests ({})",
+                                                        live_requests.len()
+                                                    )),
                                             )
                                             .when(live_requests.is_empty(), |this| {
                                                 this.child(
                                                     div()
-                                                        .py_3()
+                                                        .py_4()
                                                         .text_size(px(12.5))
                                                         .text_color(palette.text_muted)
-                                                        .child("No recent Gateway requests recorded."),
+                                                        .child("No Gateway requests recorded yet."),
                                                 )
                                             })
-                                            .children(live_requests.into_iter().take(12).map(|req| {
+                                            .children(live_requests.iter().map(|req| {
+                                                let rid = req.id.clone();
+                                                let is_sel = selected_req_id.as_deref() == Some(req.id.as_str());
+                                                let st_sel = app_state.clone();
                                                 let model = req
                                                     .actual_model
-                                                    .or(req.original_model)
-                                                    .unwrap_or_else(|| "unknown".to_owned());
-                                                let code = req
-                                                    .code
-                                                    .map(|c| c.to_string())
-                                                    .unwrap_or_else(|| "-".to_owned());
-                                                let ms = req
+                                                    .as_deref()
+                                                    .or(req.original_model.as_deref())
+                                                    .unwrap_or("unknown");
+                                                let prov = if req.provider.trim().is_empty() {
+                                                    "direct"
+                                                } else {
+                                                    req.provider.as_str()
+                                                };
+                                                let status = format!("{:?}", req.status);
+                                                let lat = req
                                                     .latency
-                                                    .map(|l| format!("{l:.0}ms"))
-                                                    .unwrap_or_else(|| "-".to_owned());
+                                                    .map(|ms| format!("{:.0} ms", ms))
+                                                    .unwrap_or_else(|| "—".into());
                                                 h_flex()
-                                                    .py_2()
+                                                    .id(ElementId::Name(format!("res-req-{}", req.id).into()))
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_2p5()
+                                                    .rounded_md()
                                                     .justify_between()
-                                                    .border_b_1()
+                                                    .items_center()
+                                                    .bg(if is_sel {
+                                                        palette.bg_row_active
+                                                    } else {
+                                                        gpui_kit::transparent_black()
+                                                    })
+                                                    .hover(|s| {
+                                                        if is_sel {
+                                                            s
+                                                        } else {
+                                                            s.bg(palette.bg_row_hover)
+                                                        }
+                                                    })
+                                                    .border_t_1()
                                                     .border_color(palette.border_subtle)
+                                                    .on_click(move |_, _, cx| {
+                                                        let id = rid.clone();
+                                                        st_sel.update(cx, |s, cx| {
+                                                            s.store.selected_request_id = Some(id);
+                                                            cx.notify();
+                                                        });
+                                                    })
                                                     .child(
                                                         div()
-                                                            .text_size(px(12.5))
+                                                            .text_size(px(13.0))
                                                             .text_color(palette.text_primary)
-                                                            .child(format!("{} · {}", req.provider, model)),
+                                                            .child(format!("{model} · {prov}")),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_size(px(12.0))
                                                             .text_color(palette.text_muted)
-                                                            .child(format!("HTTP {code} · {ms}")),
+                                                            .child(format!("HTTP {status} · {lat}")),
                                                     )
                                             })),
                                     )
@@ -481,9 +1077,432 @@ pub fn render_resources_view(
                         }),
                 ),
         )
+        // Right Provider Inspector (Master-Detail; only when a provider is selected on Providers tab)
+        .when(active_tab == ResourcesTab::Providers, |row| {
+            row.when_some(selected_provider, |row, prov| {
+                let test_res = test_results.get(&prov.id).cloned();
+                let confirm_remove = confirm_remove_pid.as_deref() == Some(prov.id.as_str());
+                row.child(render_provider_inspector(
+                    app_state,
+                    prov,
+                    &key_in,
+                    test_res,
+                    confirm_remove,
+                    palette,
+                ))
+            })
+        })
+        // Right Request Detail Inspector (when a request row is clicked on Usage tab)
+        .when(active_tab == ResourcesTab::Usage, |row| {
+            row.when_some(selected_request, |row, req| {
+                let st_close = app_state.clone();
+                row.child(
+                    v_flex()
+                        .w(px(340.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .bg(palette.bg_sidebar)
+                        .border_l_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            h_flex()
+                                .h(px(44.0))
+                                .px_4()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(palette.border_subtle)
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_primary)
+                                        .child("Request Detail"),
+                                )
+                                .child(
+                                    Button::new("res-req-close")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::X))
+                                        .on_click(move |_, _, cx| {
+                                            st_close.update(cx, |s, cx| {
+                                                s.store.selected_request_id = None;
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .p_4()
+                                .gap_3()
+                                .child(detail_kv("Request ID", &req.id, palette))
+                                .child(detail_kv(
+                                    "Model",
+                                    req.actual_model
+                                        .as_deref()
+                                        .or(req.original_model.as_deref())
+                                        .unwrap_or("unknown"),
+                                    palette,
+                                ))
+                                .child(detail_kv(
+                                    "Provider",
+                                    if req.provider.trim().is_empty() {
+                                        "direct"
+                                    } else {
+                                        req.provider.as_str()
+                                    },
+                                    palette,
+                                ))
+                                .child(detail_kv(
+                                    "Strategy",
+                                    &format!("{:?}", req.strategy),
+                                    palette,
+                                ))
+                                .child(detail_kv(
+                                    "Status",
+                                    &format!("{:?}", req.status),
+                                    palette,
+                                ))
+                                .child(detail_kv(
+                                    "Latency",
+                                    &req.latency
+                                        .map(|ms| format!("{:.0} ms", ms))
+                                        .unwrap_or_else(|| "—".into()),
+                                    palette,
+                                )),
+                        ),
+                )
+            })
+        })
 }
 
-/// Primary `Integrations` surface (External Agents / Skills & MCP / Browser Extension / Endpoints).
+fn render_provider_inspector(
+    app_state: &Entity<AppState>,
+    prov: GatewayProviderSummary,
+    key_input: &Entity<InputState>,
+    test_res: Option<qioqio_contract::api::ProviderTestResult>,
+    confirm_remove: bool,
+    palette: &T3Palette,
+) -> impl IntoElement {
+    let pid_close = app_state.clone();
+    let pid_toggle = prov.id.clone();
+    let st_toggle = app_state.clone();
+    let pid_save_key = prov.id.clone();
+    let st_save_key = app_state.clone();
+    let key_in_save = key_input.clone();
+    let pid_clear_key = prov.id.clone();
+    let st_clear_key = app_state.clone();
+    let pid_test = prov.id.clone();
+    let st_test = app_state.clone();
+    let pid_disc = prov.id.clone();
+    let st_disc = app_state.clone();
+    let pid_arm_rm = prov.id.clone();
+    let st_arm_rm = app_state.clone();
+    let pid_confirm_rm = prov.id.clone();
+    let st_confirm_rm = app_state.clone();
+    let st_cancel_rm = app_state.clone();
+
+    let discovered: Vec<String> = test_res
+        .as_ref()
+        .and_then(|r| r.discovered_models.clone())
+        .or_else(|| prov.discovered_models.clone())
+        .unwrap_or_default();
+
+    v_flex()
+        .w(px(360.0))
+        .h_full()
+        .flex_shrink_0()
+        .bg(palette.bg_sidebar)
+        .border_l_1()
+        .border_color(palette.border_subtle)
+        .child(
+            h_flex()
+                .h(px(44.0))
+                .px_4()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child(prov.display_name().to_owned()),
+                )
+                .child(
+                    Button::new("prov-insp-close")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(LucideIcon::X))
+                        .on_click(move |_, _, cx| {
+                            pid_close.update(cx, |s, cx| {
+                                s.store.selected_provider_id = None;
+                                s.store.provider_confirm_remove_id = None;
+                                cx.notify();
+                            });
+                        }),
+                ),
+        )
+        .child(
+            v_flex()
+                .id("prov-insp-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_4()
+                .gap_4()
+                // Identity & Enabled switch
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child("Enabled"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_muted)
+                                        .child(format!(
+                                            "{} · {}",
+                                            friendly_protocol(&prov.protocol),
+                                            prov.id
+                                        )),
+                                ),
+                        )
+                        .child(
+                            Switch::new(ElementId::Name(format!("prov-en-{}", prov.id).into()))
+                                .checked(prov.enabled)
+                                .on_change(move |v, _, cx| {
+                                    let id = pid_toggle.clone();
+                                    let next = *v;
+                                    st_toggle.update(cx, |s, cx| {
+                                        s.toggle_gateway_provider(id, next, cx);
+                                    });
+                                }),
+                        ),
+                )
+                .child(detail_kv("Endpoint URL", &prov.base_url, palette))
+                // Credentials (OS Keychain)
+                .child(
+                    v_flex()
+                        .pt_3()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child("API Key (OS Keychain)"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(palette.text_muted)
+                                .child(if prov.key_stored {
+                                    "Key stored in OS Keychain. Never echoed or saved to TOML."
+                                } else if prov.is_local() {
+                                    "Local endpoint — API key is optional."
+                                } else {
+                                    "No API key stored yet. Paste a key to store directly in OS Keychain."
+                                }),
+                        )
+                        .child(Input::new(key_input).small())
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("prov-insp-save-key")
+                                        .primary()
+                                        .small()
+                                        .label("Save to Keychain")
+                                        .on_click(move |_, window, cx| {
+                                            let secret = key_in_save.read(cx).value().to_string();
+                                            if secret.trim().is_empty() {
+                                                return;
+                                            }
+                                            key_in_save.update(cx, |i, cx| {
+                                                i.set_value("", window, cx);
+                                            });
+                                            let id = pid_save_key.clone();
+                                            st_save_key.update(cx, |s, cx| {
+                                                s.put_gateway_provider_key(
+                                                    id,
+                                                    secret.trim().to_owned(),
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                                .when(prov.key_stored, |row| {
+                                    row.child(
+                                        Button::new("prov-insp-clear-key")
+                                            .outline()
+                                            .small()
+                                            .label("Clear Key")
+                                            .on_click(move |_, _, cx| {
+                                                let id = pid_clear_key.clone();
+                                                st_clear_key.update(cx, |s, cx| {
+                                                    s.delete_gateway_provider_key(id, cx);
+                                                });
+                                            }),
+                                    )
+                                }),
+                        ),
+                )
+                // Live Connection Test & Model Discovery
+                .child(
+                    v_flex()
+                        .pt_3()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child("Connectivity & Models"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("prov-insp-test")
+                                        .outline()
+                                        .small()
+                                        .label("Test Connection")
+                                        .on_click(move |_, _, cx| {
+                                            let id = pid_test.clone();
+                                            st_test.update(cx, |s, cx| {
+                                                s.test_gateway_provider(id, false, cx);
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("prov-insp-discover")
+                                        .ghost()
+                                        .small()
+                                        .label("Discover Models")
+                                        .on_click(move |_, _, cx| {
+                                            let id = pid_disc.clone();
+                                            st_disc.update(cx, |s, cx| {
+                                                s.test_gateway_provider(id, true, cx);
+                                            });
+                                        }),
+                                ),
+                        )
+                        .when_some(test_res, |col, res| {
+                            let msg = if res.ok {
+                                format!(
+                                    "Reachable{}",
+                                    res.latency_ms
+                                        .map(|ms| format!(" · {:.0} ms", ms))
+                                        .unwrap_or_default()
+                                )
+                            } else {
+                                res.error.unwrap_or_else(|| "Connection check failed".into())
+                            };
+                            col.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(if res.ok {
+                                        palette.success
+                                    } else {
+                                        palette.danger
+                                    })
+                                    .child(msg),
+                            )
+                        })
+                        .when(!discovered.is_empty(), |col| {
+                            col.child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(palette.text_muted)
+                                            .child(format!("Discovered models ({})", discovered.len())),
+                                    )
+                                    .children(discovered.into_iter().take(8).map(|m| {
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(palette.text_secondary)
+                                            .child(m)
+                                    })),
+                            )
+                        }),
+                )
+                // Danger zone: explicit 2-step removal (never exposed on list rows)
+                .child(
+                    h_flex()
+                        .pt_3()
+                        .gap_2()
+                        .items_center()
+                        .border_t_1()
+                        .border_color(palette.border_subtle)
+                        .child(if confirm_remove {
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new("prov-insp-rm-confirm")
+                                        .danger()
+                                        .small()
+                                        .label("Confirm Remove")
+                                        .on_click(move |_, _, cx| {
+                                            let id = pid_confirm_rm.clone();
+                                            st_confirm_rm.update(cx, |s, cx| {
+                                                s.store.provider_confirm_remove_id = None;
+                                                s.store.selected_provider_id = None;
+                                                s.delete_gateway_provider(id, cx);
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("prov-insp-rm-cancel")
+                                        .ghost()
+                                        .small()
+                                        .label("Cancel")
+                                        .on_click(move |_, _, cx| {
+                                            st_cancel_rm.update(cx, |s, cx| {
+                                                s.store.provider_confirm_remove_id = None;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .into_any_element()
+                        } else {
+                            Button::new("prov-insp-rm-arm")
+                                .ghost()
+                                .small()
+                                .label("Remove Provider…")
+                                .on_click(move |_, _, cx| {
+                                    let id = pid_arm_rm.clone();
+                                    st_arm_rm.update(cx, |s, cx| {
+                                        s.store.provider_confirm_remove_id = Some(id);
+                                        cx.notify();
+                                    });
+                                })
+                                .into_any_element()
+                        }),
+                ),
+        )
+}
+
+/// Primary `Integrations` surface (External Agents / Skills & MCP / Browser Extension / Endpoints & Bypass).
 pub fn render_integrations_view(
     app_state: &Entity<AppState>,
     palette: &T3Palette,
@@ -491,35 +1510,21 @@ pub fn render_integrations_view(
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let active_tab = store.integrations_tab;
+    let agents = store.live_agents.clone();
+    let caps = store.live_capabilities.clone();
+    let pairs = store.live_extension_pairs.clone();
+    let endpoints = store.live_endpoints.clone();
+    let bypass = store.live_bypass.clone();
+    let live_err = store.live_integrations_error.clone();
+
     let st_nav = app_state.clone();
+    let st_refresh = app_state.clone();
+    let st_scan = app_state.clone();
 
     let subnav_items: Vec<(IntegrationsTab, &'static str)> = IntegrationsTab::ALL
         .into_iter()
         .map(|t| (t, t.label()))
         .collect();
-
-    let (heading, subtitle, note) = match active_tab {
-        IntegrationsTab::Agents => (
-            "External Agents",
-            "ACP adapters and local coding tools discovered on this host.",
-            "Installed adapters (claude-agent-acp, pi-acp, codex) and Gateway discovery integrate here in M4.2.",
-        ),
-        IntegrationsTab::Capabilities => (
-            "Skills & MCP",
-            "Unified view of workspace skills, external MCP servers, and capability governance.",
-            "Connected MCP servers and skill toggles wire to qioqiod /api/capabilities/* in M4.2.",
-        ),
-        IntegrationsTab::Browser => (
-            "Browser Extension",
-            "MV3 web AI bridge with explicit workspace disclosure approval.",
-            "Pair the browser extension via qioqiod /api/extension/pair/* while keeping workspace data opt-in.",
-        ),
-        IntegrationsTab::Endpoints => (
-            "Endpoints & Bypass",
-            "LLM endpoint allowlist and domain bypass rules for optional Gateway routing.",
-            "Hosts outside the endpoint allowlist always passthrough safely without inspection.",
-        ),
-    };
 
     h_flex()
         .flex_1()
@@ -534,15 +1539,20 @@ pub fn render_integrations_view(
             move |tab, cx| {
                 st_nav.update(cx, |s, cx| {
                     s.store.integrations_tab = tab;
+                    if s.store.http_client.gateway_config().is_some() {
+                        s.refresh_gateway_integrations(cx);
+                    }
                     cx.notify();
                 });
             },
         ))
         .child(
             v_flex()
+                .id("integrations-main-scroll")
                 .flex_1()
                 .min_w_0()
                 .h_full()
+                .overflow_y_scroll()
                 .px_8()
                 .py_6()
                 .bg(palette.bg_canvas)
@@ -550,37 +1560,488 @@ pub fn render_integrations_view(
                     v_flex()
                         .w_full()
                         .max_w(px(860.0))
-                        .gap_4()
-                        .child(flat_section_heading(heading, Some(subtitle), palette))
-                        .child(
+                        .gap_5()
+                        .children(live_err.map(|err| {
                             div()
-                                .py_4()
-                                .border_t_1()
-                                .border_color(palette.border_subtle)
-                                .text_size(px(13.0))
-                                .text_color(palette.text_secondary)
-                                .child(note),
-                        ),
+                                .text_size(px(12.0))
+                                .text_color(palette.danger)
+                                .child(err)
+                        }))
+                        .child(match active_tab {
+                            IntegrationsTab::Agents => v_flex()
+                                .gap_4()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(flat_section_heading(
+                                            "External Agents",
+                                            Some("Discovered local CLI, Desktop, and Web AI tools observed by qioqiod."),
+                                            palette,
+                                        ))
+                                        .child(
+                                            Button::new("int-agents-refresh")
+                                                .outline()
+                                                .small()
+                                                .label("Refresh")
+                                                .on_click(move |_, _, cx| {
+                                                    st_refresh.update(cx, |s, cx| {
+                                                        s.refresh_gateway_integrations(cx);
+                                                    });
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .border_t_1()
+                                        .border_color(palette.border_subtle)
+                                        .when(agents.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .py_6()
+                                                    .text_size(px(13.0))
+                                                    .text_color(palette.text_muted)
+                                                    .child("No external agents discovered yet."),
+                                            )
+                                        })
+                                        .children(agents.into_iter().map(|agent| {
+                                            let state_text = if agent.running {
+                                                "Running"
+                                            } else if agent.executable_exists.unwrap_or(false) {
+                                                "Installed"
+                                            } else {
+                                                "Config detected"
+                                            };
+                                            let model_note = agent
+                                                .current_model
+                                                .as_deref()
+                                                .map(|m| format!(" · {m}"))
+                                                .unwrap_or_default();
+                                            h_flex()
+                                                .py_3()
+                                                .justify_between()
+                                                .items_center()
+                                                .border_b_1()
+                                                .border_color(palette.border_subtle)
+                                                .child(
+                                                    v_flex()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(13.5))
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_color(palette.text_primary)
+                                                                .child(agent.name),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .text_color(palette.text_muted)
+                                                                .child(format!(
+                                                                    "{:?}{model_note} · {}",
+                                                                    agent.kind, agent.path
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .w(px(6.0))
+                                                                .h(px(6.0))
+                                                                .rounded_full()
+                                                                .bg(if agent.running {
+                                                                    palette.success
+                                                                } else {
+                                                                    palette.text_muted
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .text_color(palette.text_secondary)
+                                                                .child(state_text),
+                                                        ),
+                                                )
+                                        })),
+                                )
+                                .into_any_element(),
+                            IntegrationsTab::Capabilities => {
+                                let skills = caps.as_ref().map(|c| c.skills.clone()).unwrap_or_default();
+                                let mcps = caps.as_ref().map(|c| c.mcp_servers.clone()).unwrap_or_default();
+                                v_flex()
+                                    .gap_5()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(flat_section_heading(
+                                                "Skills & MCP",
+                                                Some("Read-only workspace skills and MCP servers governed by qioqiod."),
+                                                palette,
+                                            ))
+                                            .child(
+                                                Button::new("int-caps-scan")
+                                                    .outline()
+                                                    .small()
+                                                    .label("Scan Capabilities")
+                                                    .on_click(move |_, _, cx| {
+                                                        st_scan.update(cx, |s, cx| {
+                                                            s.scan_gateway_capabilities(cx);
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .pb_1()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_primary)
+                                                    .child(format!("Discovered Skills ({})", skills.len())),
+                                            )
+                                            .when(skills.is_empty(), |col| {
+                                                col.child(
+                                                    div()
+                                                        .py_3()
+                                                        .text_size(px(12.5))
+                                                        .text_color(palette.text_muted)
+                                                        .child("No skills scanned yet. Click Scan Capabilities to index local SKILL.md files."),
+                                                )
+                                            })
+                                            .children(skills.into_iter().take(20).map(|sk| {
+                                                v_flex()
+                                                    .py_2p5()
+                                                    .gap_0p5()
+                                                    .border_t_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .child(
+                                                        h_flex()
+                                                            .justify_between()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                    .text_color(palette.text_primary)
+                                                                    .child(sk.name),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(sk.source_label),
+                                                            ),
+                                                    )
+                                                    .when(!sk.description.is_empty(), |c| {
+                                                        c.child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .text_color(palette.text_secondary)
+                                                                .child(sk.description),
+                                                        )
+                                                    })
+                                            })),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .pb_1()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_primary)
+                                                    .child(format!("MCP Servers ({})", mcps.len())),
+                                            )
+                                            .when(mcps.is_empty(), |col| {
+                                                col.child(
+                                                    div()
+                                                        .py_3()
+                                                        .text_size(px(12.5))
+                                                        .text_color(palette.text_muted)
+                                                        .child("No MCP servers detected."),
+                                                )
+                                            })
+                                            .children(mcps.into_iter().map(|srv| {
+                                                h_flex()
+                                                    .py_2p5()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .border_t_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .child(
+                                                        v_flex()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                    .text_color(palette.text_primary)
+                                                                    .child(srv.name),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.0))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(format!(
+                                                                        "{} · {}",
+                                                                        srv.transport, srv.command_or_url
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .text_color(palette.text_secondary)
+                                                            .child(srv.connection_status),
+                                                    )
+                                            })),
+                                    )
+                                    .into_any_element()
+                            }
+                            IntegrationsTab::Browser => v_flex()
+                                .gap_4()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(flat_section_heading(
+                                            "Browser Extension",
+                                            Some("MV3 web AI bridge with explicit user pairing and opt-in workspace disclosure."),
+                                            palette,
+                                        ))
+                                        .child(
+                                            Button::new("int-ext-refresh")
+                                                .outline()
+                                                .small()
+                                                .label("Refresh")
+                                                .on_click(move |_, _, cx| {
+                                                    st_refresh.update(cx, |s, cx| {
+                                                        s.refresh_gateway_integrations(cx);
+                                                    });
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .border_t_1()
+                                        .border_color(palette.border_subtle)
+                                        .when(pairs.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .py_6()
+                                                    .text_size(px(13.0))
+                                                    .text_color(palette.text_muted)
+                                                    .child("No pending browser extension pairing requests. Start pairing from the QioQio Chrome extension to approve here."),
+                                            )
+                                        })
+                                        .children(pairs.into_iter().map(|sess| {
+                                            let pid_ok = sess.pair_id.clone();
+                                            let pid_no = sess.pair_id.clone();
+                                            let st_ok = app_state.clone();
+                                            let st_no = app_state.clone();
+                                            h_flex()
+                                                .py_3()
+                                                .justify_between()
+                                                .items_center()
+                                                .border_b_1()
+                                                .border_color(palette.border_subtle)
+                                                .child(
+                                                    v_flex()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(13.5))
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_color(palette.text_primary)
+                                                                .child(
+                                                                    sess.extension_name
+                                                                        .unwrap_or_else(|| sess.extension_id.clone()),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .text_color(palette.text_muted)
+                                                                .child(sess.extension_origin),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .child(
+                                                            Button::new(ElementId::Name(
+                                                                format!("ext-ok-{}", sess.pair_id).into(),
+                                                            ))
+                                                            .primary()
+                                                            .small()
+                                                            .label("Approve")
+                                                            .on_click(move |_, _, cx| {
+                                                                let id = pid_ok.clone();
+                                                                st_ok.update(cx, |s, cx| {
+                                                                    s.decide_extension_pair(id, true, cx);
+                                                                });
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            Button::new(ElementId::Name(
+                                                                format!("ext-no-{}", sess.pair_id).into(),
+                                                            ))
+                                                            .danger()
+                                                            .small()
+                                                            .label("Reject")
+                                                            .on_click(move |_, _, cx| {
+                                                                let id = pid_no.clone();
+                                                                st_no.update(cx, |s, cx| {
+                                                                    s.decide_extension_pair(id, false, cx);
+                                                                });
+                                                            }),
+                                                        ),
+                                                )
+                                        })),
+                                )
+                                .into_any_element(),
+                            IntegrationsTab::Endpoints => v_flex()
+                                .gap_5()
+                                .child(flat_section_heading(
+                                    "Endpoints & Bypass",
+                                    Some("Registered LLM endpoint allowlist and passthrough bypass domains."),
+                                    palette,
+                                ))
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .pb_1()
+                                                .text_size(px(13.0))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_primary)
+                                                .child(format!(
+                                                    "LLM Endpoints ({})",
+                                                    endpoints.len()
+                                                )),
+                                        )
+                                        .when(endpoints.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .py_3()
+                                                    .text_size(px(12.5))
+                                                    .text_color(palette.text_muted)
+                                                    .child("No endpoints loaded from qioqiod."),
+                                            )
+                                        })
+                                        .children(endpoints.into_iter().take(20).map(|ep| {
+                                            h_flex()
+                                                .py_2p5()
+                                                .justify_between()
+                                                .items_center()
+                                                .border_t_1()
+                                                .border_color(palette.border_subtle)
+                                                .child(
+                                                    v_flex()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(13.0))
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_color(palette.text_primary)
+                                                                .child(ep.id),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .text_color(palette.text_muted)
+                                                                .child(ep.hosts.join(", ")),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .text_color(palette.text_secondary)
+                                                        .child(if ep.enabled {
+                                                            ep.adapter
+                                                        } else {
+                                                            format!("{} · Disabled", ep.adapter)
+                                                        }),
+                                                )
+                                        })),
+                                )
+                                .when_some(bypass, |col, snap| {
+                                    col.child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .pb_1()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_primary)
+                                                    .child(format!(
+                                                        "Global Bypass Hosts ({})",
+                                                        snap.global.len()
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .py_2p5()
+                                                    .border_t_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .text_size(px(12.5))
+                                                    .text_color(palette.text_secondary)
+                                                    .child(if snap.global.is_empty() {
+                                                        "No global bypass hosts configured.".to_owned()
+                                                    } else {
+                                                        snap.global.join(" · ")
+                                                    }),
+                                            ),
+                                    )
+                                })
+                                .into_any_element(),
+                        }),
                 ),
         )
 }
 
-/// Primary `Settings` surface (pinned at bottom of Left Rail; flat native settings layout).
+/// Primary `Settings` surface (pinned at bottom of Left Rail).
+/// General & Appearance auto-save immediately; side-effectful Network & Diagnostics stay explicit.
 pub fn render_settings_view(
     app_state: &Entity<AppState>,
     palette: &T3Palette,
+    system_is_dark: bool,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
-    let active_tab = store.settings_tab;
+    let active_tab = match store.settings_tab {
+        SettingsTab::Appearance => SettingsTab::General,
+        other => other,
+    };
     let cfg = store.config.clone();
     let live_status = store.live_runtime_status.clone();
+    let gw_history = store.live_gateway_approval_history.clone();
+    let harness_history = store.resolved_harness_approvals();
+    let diag_checks = store.live_diagnostics_checks.clone();
+    let diag_running = store.live_diagnostics_running;
+    let diag_err = store.live_diagnostics_error.clone();
+    let config_path_str = store.config_path.display().to_string();
+    let db_label = store.db.path_label();
+
     let st_nav = app_state.clone();
-    let st_dark = app_state.clone();
-    let st_light = app_state.clone();
+    let st_sys = app_state.clone();
+    let st_cream = app_state.clone();
+    let st_mid = app_state.clone();
     let st_density = app_state.clone();
-    let st_save = app_state.clone();
+    let st_cp = app_state.clone();
+    let st_dev_tools = app_state.clone();
     let st_refresh = app_state.clone();
+    let st_restore = app_state.clone();
+    let st_retake = app_state.clone();
+    let st_diag = app_state.clone();
 
     let subnav_items: Vec<(SettingsTab, &'static str)> = SettingsTab::ALL
         .into_iter()
@@ -600,6 +2061,11 @@ pub fn render_settings_view(
             move |tab, cx| {
                 st_nav.update(cx, |s, cx| {
                     s.store.settings_tab = tab;
+                    if matches!(tab, SettingsTab::Gateway | SettingsTab::Models | SettingsTab::StorageToml)
+                        && s.store.http_client.gateway_config().is_some()
+                    {
+                        s.refresh_gateway_control(cx);
+                    }
                     cx.notify();
                 });
             },
@@ -619,202 +2085,502 @@ pub fn render_settings_view(
                         .w_full()
                         .max_w(px(780.0))
                         .gap_6()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
+                        .child(match active_tab {
+                            SettingsTab::General | SettingsTab::Appearance => v_flex()
+                                .gap_6()
                                 .child(flat_section_heading(
-                                    match active_tab {
-                                        SettingsTab::General => "General",
-                                        SettingsTab::Appearance => "Appearance",
-                                        SettingsTab::Models => "Default Models",
-                                        SettingsTab::Gateway => "System Service, Network & Approvals",
-                                        SettingsTab::GitWorktrees => "Git & Worktrees",
-                                        SettingsTab::StorageToml => "Storage & Configuration",
-                                    },
-                                    Some(match active_tab {
-                                        SettingsTab::General => {
-                                            "Theme, workspace density, and unified qioqiod service overview."
-                                        }
-                                        SettingsTab::Appearance => {
-                                            "QioQio Midnight and QioQio Cream share native gpui-kit Theme tokens."
-                                        }
-                                        SettingsTab::Models => {
-                                            "Default model and reasoning effort used for new Workspace threads."
-                                        }
-                                        SettingsTab::Gateway => {
-                                            "qioqiod lifecycle, optional system proxy takeover, and approval audit history."
-                                        }
-                                        SettingsTab::GitWorktrees => {
-                                            "Branch prefix and pre-turn checkpoint defaults for isolated worktrees."
-                                        }
-                                        SettingsTab::StorageToml => {
-                                            "Local TOML preferences and SQLite WAL cache paths."
-                                        }
-                                    }),
+                                    "General & Appearance",
+                                    Some("Preferences apply immediately and save automatically."),
                                     palette,
                                 ))
-                                .child(
-                                    Button::new("set-view-save-toml")
-                                        .outline()
-                                        .small()
-                                        .label("Save Config")
-                                        .on_click(move |_, _, cx| {
-                                            st_save.update(cx, |s, cx| {
-                                                s.store.save_config();
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
-                        )
-                        // Theme picker row (clean minimal border only on selection)
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .child(theme_option(
-                                    "QioQio Midnight",
-                                    "Warm ink charcoal · ivory text · cat-eye blue",
-                                    rgb(0x15181D).into(),
-                                    rgb(0x78B4E5).into(),
-                                    cfg.theme_mode == ThemePreference::Dark,
-                                    palette,
-                                    move |cx| {
-                                        st_dark.update(cx, |s, cx| {
-                                            s.store.config.theme_mode = ThemePreference::Dark;
-                                            cx.notify();
-                                        });
-                                        apply_t3_theme(ThemePreference::Dark, cx);
-                                    },
-                                ))
-                                .child(theme_option(
-                                    "QioQio Cream",
-                                    "Warm paper cream · ink text · cat-eye blue",
-                                    rgb(0xFAF7F2).into(),
-                                    rgb(0x326DA0).into(),
-                                    cfg.theme_mode == ThemePreference::Light,
-                                    palette,
-                                    move |cx| {
-                                        st_light.update(cx, |s, cx| {
-                                            s.store.config.theme_mode = ThemePreference::Light;
-                                            cx.notify();
-                                        });
-                                        apply_t3_theme(ThemePreference::Light, cx);
-                                    },
-                                )),
-                        )
-                        // Flat settings rows separated by hairlines
-                        .child(
-                            v_flex()
-                                .border_t_1()
-                                .border_color(palette.border_subtle)
+                                // Theme picker: System / QioQio Cream / QioQio Midnight
                                 .child(
                                     h_flex()
-                                        .py_3p5()
-                                        .justify_between()
-                                        .items_center()
-                                        .border_b_1()
-                                        .border_color(palette.border_subtle)
-                                        .child(
-                                            v_flex()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(13.5))
-                                                        .text_color(palette.text_primary)
-                                                        .child("Compact thread rows"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.0))
-                                                        .text_color(palette.text_muted)
-                                                        .child("Show denser vertical spacing in Workspace sidebar."),
-                                                ),
-                                        )
-                                        .child(
-                                            Switch::new("set-view-compact")
-                                                .checked(cfg.density == UiDensity::Compact)
-                                                .on_change(move |_, _, cx| {
-                                                    st_density.update(cx, |s, cx| {
-                                                        s.store.toggle_density();
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        ),
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_3()
+                                        .child(theme_option(
+                                            "Follow System",
+                                            "Matches OS theme automatically",
+                                            if system_is_dark {
+                                                rgb(0x15181D).into()
+                                            } else {
+                                                rgb(0xFAF7F2).into()
+                                            },
+                                            palette.accent,
+                                            cfg.theme_mode == ThemePreference::System,
+                                            palette,
+                                            move |cx| {
+                                                st_sys.update(cx, |s, cx| {
+                                                    s.store.set_theme_mode(ThemePreference::System);
+                                                    cx.notify();
+                                                });
+                                                apply_t3_theme_resolved(system_is_dark, cx);
+                                            },
+                                        ))
+                                        .child(theme_option(
+                                            "QioQio Cream",
+                                            "Warm paper · ink · cat-eye blue",
+                                            rgb(0xFAF7F2).into(),
+                                            rgb(0x326DA0).into(),
+                                            cfg.theme_mode == ThemePreference::Light,
+                                            palette,
+                                            move |cx| {
+                                                st_cream.update(cx, |s, cx| {
+                                                    s.store.set_theme_mode(ThemePreference::Light);
+                                                    cx.notify();
+                                                });
+                                                apply_t3_theme_resolved(false, cx);
+                                            },
+                                        ))
+                                        .child(theme_option(
+                                            "QioQio Midnight",
+                                            "Warm charcoal · ivory · cat-eye blue",
+                                            rgb(0x15181D).into(),
+                                            rgb(0x78B4E5).into(),
+                                            cfg.theme_mode == ThemePreference::Dark,
+                                            palette,
+                                            move |cx| {
+                                                st_mid.update(cx, |s, cx| {
+                                                    s.store.set_theme_mode(ThemePreference::Dark);
+                                                    cx.notify();
+                                                });
+                                                apply_t3_theme_resolved(true, cx);
+                                            },
+                                        )),
                                 )
                                 .child(
-                                    h_flex()
-                                        .py_3p5()
-                                        .justify_between()
-                                        .items_center()
-                                        .border_b_1()
+                                    v_flex()
+                                        .border_t_1()
                                         .border_color(palette.border_subtle)
+                                        .child(setting_toggle_row(
+                                            "Compact thread rows",
+                                            "Show denser vertical spacing in the Workspace sidebar.",
+                                            "set-view-compact",
+                                            cfg.density == UiDensity::Compact,
+                                            palette,
+                                            move |_, cx| {
+                                                st_density.update(cx, |s, cx| {
+                                                    s.store.toggle_density();
+                                                    cx.notify();
+                                                });
+                                            },
+                                        ))
+                                        .child(setting_toggle_row(
+                                            "Auto-checkpoint before turns",
+                                            "Record a durable Git checkpoint before the agent edits files.",
+                                            "set-view-autocheckpoint",
+                                            cfg.auto_checkpoint,
+                                            palette,
+                                            move |v, cx| {
+                                                st_cp.update(cx, |s, cx| {
+                                                    s.store.set_auto_checkpoint(v);
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )),
+                                )
+                                .into_any_element(),
+                            SettingsTab::Gateway => v_flex()
+                                .gap_5()
+                                .child(flat_section_heading(
+                                    "Security & Approvals",
+                                    Some("M10 safety policies are enforced by the runtime and cannot be bypassed by UI actions."),
+                                    palette,
+                                ))
+                                .child(
+                                    v_flex()
+                                        .gap_1()
                                         .child(
-                                            v_flex()
-                                                .gap_0p5()
-                                                .child(
+                                            div()
+                                                .pb_1()
+                                                .text_size(px(13.0))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_primary)
+                                                .child(format!(
+                                                    "Approval History ({})",
+                                                    harness_history.len() + gw_history.len()
+                                                )),
+                                        )
+                                        .when(
+                                            harness_history.is_empty() && gw_history.is_empty(),
+                                            |col| {
+                                                col.child(
                                                     div()
-                                                        .text_size(px(13.5))
-                                                        .text_color(palette.text_primary)
-                                                        .child("qioqiod Unified Service & Network Takeover"),
+                                                        .py_4()
+                                                        .border_t_1()
+                                                        .border_color(palette.border_subtle)
+                                                        .text_size(px(12.5))
+                                                        .text_color(palette.text_muted)
+                                                        .child("No completed approval decisions recorded in this session."),
+                                                )
+                                            },
+                                        )
+                                        .children(harness_history.into_iter().map(
+                                            |(_, _, tier, tool, preview, dec)| {
+                                                h_flex()
+                                                    .py_2p5()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .border_t_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .child(
+                                                        v_flex()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.0))
+                                                                    .text_color(palette.text_primary)
+                                                                    .child(format!("Harness · {tool}")),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.0))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(format!("{tier:?} · {preview}")),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .text_color(palette.text_secondary)
+                                                            .child(dec.label()),
+                                                    )
+                                            },
+                                        ))
+                                        .children(gw_history.into_iter().map(|appr| {
+                                            h_flex()
+                                                .py_2p5()
+                                                .justify_between()
+                                                .items_center()
+                                                .border_t_1()
+                                                .border_color(palette.border_subtle)
+                                                .child(
+                                                    v_flex()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(13.0))
+                                                                .text_color(palette.text_primary)
+                                                                .child(format!(
+                                                                    "Gateway · {}",
+                                                                    appr.capability_name
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .text_color(palette.text_muted)
+                                                                .child(appr.side_effects_hint),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_size(px(12.0))
-                                                        .text_color(palette.text_muted)
-                                                        .child(match &live_status {
-                                                            Some(st) => format!(
-                                                                "Phase: {:?} · Gateway :{} · Frontend :{} · System Proxy: {:?}",
-                                                                st.phase,
-                                                                st.gateway.port,
-                                                                st.frontend.port,
-                                                                st.system_proxy.state
-                                                            ),
-                                                            None => "Optional system proxy takeover is Not Enabled (not a fault).".to_owned(),
-                                                        }),
-                                                ),
-                                        )
+                                                        .text_color(palette.text_secondary)
+                                                        .child(appr.status),
+                                                )
+                                        })),
+                                )
+                                .into_any_element(),
+                            SettingsTab::Models => {
+                                let proxy_summary = match &live_status {
+                                    Some(st) => match st.system_proxy.state {
+                                        qioqio_contract::api::HealthState::Ok => {
+                                            "System proxy takeover is active."
+                                        }
+                                        qioqio_contract::api::HealthState::Disabled => {
+                                            "Optional system proxy takeover is not enabled (normal for direct workspace use)."
+                                        }
+                                        _ => "System proxy requires attention. Use Restore System Proxy to revert cleanly.",
+                                    },
+                                    None => "qioqiod is not connected. Start the local background service to manage network routing.",
+                                };
+                                v_flex()
+                                    .gap_5()
+                                    .child(flat_section_heading(
+                                        "Network & Service",
+                                        Some("Actions here affect OS-level proxy settings and require explicit confirmation."),
+                                        palette,
+                                    ))
+                                    .child(
+                                        v_flex()
+                                            .py_3p5()
+                                            .gap_3()
+                                            .border_t_1()
+                                            .border_b_1()
+                                            .border_color(palette.border_subtle)
+                                            .child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.5))
+                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                            .text_color(palette.text_primary)
+                                                            .child("System Proxy Takeover"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .text_color(palette.text_muted)
+                                                            .child(proxy_summary),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(
+                                                        Button::new("set-net-refresh")
+                                                            .outline()
+                                                            .small()
+                                                            .label("Refresh Status")
+                                                            .on_click(move |_, _, cx| {
+                                                                st_refresh.update(cx, |s, cx| {
+                                                                    s.refresh_gateway_control(cx);
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("set-net-restore")
+                                                            .outline()
+                                                            .small()
+                                                            .label("Restore System Proxy")
+                                                            .on_click(move |_, _, cx| {
+                                                                st_restore.update(cx, |s, cx| {
+                                                                    s.run_gateway_proxy_action(true, cx);
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("set-net-retake")
+                                                            .ghost()
+                                                            .small()
+                                                            .label("Re-apply Proxy")
+                                                            .on_click(move |_, _, cx| {
+                                                                st_retake.update(cx, |s, cx| {
+                                                                    s.run_gateway_proxy_action(false, cx);
+                                                                });
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            }
+                            SettingsTab::GitWorktrees => v_flex()
+                                .gap_5()
+                                .child(flat_section_heading(
+                                    "Workspace & Git",
+                                    Some("Defaults used when creating new threads and isolated Git worktrees."),
+                                    palette,
+                                ))
+                                .child(
+                                    v_flex()
+                                        .border_t_1()
+                                        .border_color(palette.border_subtle)
+                                        .child(flat_info_row("Default model", &cfg.default_model_id, palette))
+                                        .child(flat_info_row(
+                                            "Default reasoning effort",
+                                            cfg.default_reasoning_effort.label(),
+                                            palette,
+                                        ))
+                                        .child(flat_info_row(
+                                            "Default work mode",
+                                            cfg.default_work_mode.label(),
+                                            palette,
+                                        ))
+                                        .child(flat_info_row("Worktree branch prefix", &cfg.worktree_prefix, palette)),
+                                )
+                                .into_any_element(),
+                            SettingsTab::StorageToml => v_flex()
+                                .gap_6()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(flat_section_heading(
+                                            "Diagnostics & Advanced",
+                                            Some("Live self-checks, internal service endpoints, local storage paths, and developer tools."),
+                                            palette,
+                                        ))
                                         .child(
-                                            Button::new("set-view-refresh-gw")
+                                            Button::new("set-diag-run")
                                                 .outline()
                                                 .small()
-                                                .label("Refresh Status")
+                                                .label(if diag_running {
+                                                    "Running…"
+                                                } else {
+                                                    "Run Diagnostics"
+                                                })
                                                 .on_click(move |_, _, cx| {
-                                                    st_refresh.update(cx, |s, cx| {
-                                                        s.refresh_gateway_control(cx);
+                                                    st_diag.update(cx, |s, cx| {
+                                                        s.run_gateway_diagnostics(cx);
                                                     });
                                                 }),
                                         ),
                                 )
+                                .children(diag_err.map(|err| {
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(palette.danger)
+                                        .child(err)
+                                }))
+                                .when(!diag_checks.is_empty(), |col| {
+                                    col.child(
+                                        v_flex()
+                                            .border_t_1()
+                                            .border_color(palette.border_subtle)
+                                            .children(diag_checks.into_iter().map(|chk| {
+                                                h_flex()
+                                                    .py_2p5()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .border_b_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .child(
+                                                        v_flex()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.0))
+                                                                    .text_color(palette.text_primary)
+                                                                    .child(chk.title),
+                                                            )
+                                                            .when_some(chk.detail, |c, d| {
+                                                                c.child(
+                                                                    div()
+                                                                        .text_size(px(11.5))
+                                                                        .text_color(palette.text_muted)
+                                                                        .child(d),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .text_color(if chk.ok {
+                                                                palette.success
+                                                            } else {
+                                                                palette.warning
+                                                            })
+                                                            .child(if chk.ok { "OK" } else { "Check" }),
+                                                    )
+                                            })),
+                                    )
+                                })
                                 .child(
-                                    h_flex()
-                                        .py_3p5()
-                                        .justify_between()
-                                        .items_center()
-                                        .border_b_1()
+                                    v_flex()
+                                        .border_t_1()
                                         .border_color(palette.border_subtle)
-                                        .child(
-                                            v_flex()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(13.5))
-                                                        .text_color(palette.text_primary)
-                                                        .child("Configuration & Local Cache"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.0))
-                                                        .text_color(palette.text_muted)
-                                                        .child(format!(
-                                                            "{} · SQLite {}",
-                                                            store.config_path.display(),
-                                                            store.db.path_label()
-                                                        )),
+                                        .child(flat_info_row(
+                                            "Service internals",
+                                            &match &live_status {
+                                                Some(st) => format!(
+                                                    "Phase: {:?} · Gateway :{} · Frontend :{} · Proxy: {:?}",
+                                                    st.phase,
+                                                    st.gateway.port,
+                                                    st.frontend.port,
+                                                    st.system_proxy.state
                                                 ),
-                                        ),
-                                ),
-                        ),
+                                                None => "Disconnected".to_owned(),
+                                            },
+                                            palette,
+                                        ))
+                                        .child(flat_info_row("Preferences TOML", &config_path_str, palette))
+                                        .child(flat_info_row("Local SQLite WAL", db_label, palette))
+                                        .child(setting_toggle_row(
+                                            "Show Developer Panel controls",
+                                            "Expose mock transport and preset inspector buttons in Workspace chrome (Ctrl+Shift+D).",
+                                            "set-view-devtools",
+                                            cfg.show_developer_tools,
+                                            palette,
+                                            move |v, cx| {
+                                                st_dev_tools.update(cx, |s, cx| {
+                                                    s.store.set_show_developer_tools(v);
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )),
+                                )
+                                .into_any_element(),
+                        }),
                 ),
+        )
+}
+
+fn detail_kv(label: &str, value: &str, palette: &T3Palette) -> impl IntoElement {
+    v_flex()
+        .gap_0p5()
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(palette.text_muted)
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(palette.text_primary)
+                .child(value.to_owned()),
+        )
+}
+
+fn flat_info_row(label: &str, value: &str, palette: &T3Palette) -> impl IntoElement {
+    h_flex()
+        .py_3()
+        .justify_between()
+        .items_center()
+        .gap_4()
+        .border_b_1()
+        .border_color(palette.border_subtle)
+        .child(
+            div()
+                .text_size(px(13.0))
+                .text_color(palette.text_primary)
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(palette.text_muted)
+                .child(value.to_owned()),
+        )
+}
+
+fn setting_toggle_row(
+    title: &str,
+    subtitle: &str,
+    id: &'static str,
+    checked: bool,
+    palette: &T3Palette,
+    on_change: impl Fn(bool, &mut App) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .py_3p5()
+        .justify_between()
+        .items_center()
+        .border_b_1()
+        .border_color(palette.border_subtle)
+        .child(
+            v_flex()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .text_color(palette.text_primary)
+                        .child(title.to_owned()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(palette.text_muted)
+                        .child(subtitle.to_owned()),
+                ),
+        )
+        .child(
+            Switch::new(id)
+                .checked(checked)
+                .on_change(move |v, _, cx| on_change(*v, cx)),
         )
 }
 
@@ -848,8 +2614,9 @@ fn theme_option(
     v_flex()
         .id(ElementId::Name(format!("theme-opt-{title}").into()))
         .flex_1()
+        .min_w_0()
         .cursor_pointer()
-        .p_3p5()
+        .p_3()
         .gap_1p5()
         .rounded_md()
         .bg(if selected {

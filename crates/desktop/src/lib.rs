@@ -51,6 +51,7 @@ pub fn run_desktop_app() {
                 app_state.update(cx, |s, cx| {
                     s.refresh_gateway_providers(cx);
                     s.refresh_gateway_control(cx);
+                    s.refresh_gateway_integrations(cx);
                 });
             }
             let (win_w, win_h) = std::env::var("QIOQIO_DESKTOP_WINDOW_SIZE")
