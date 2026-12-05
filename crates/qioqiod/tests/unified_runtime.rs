@@ -118,3 +118,40 @@ async fn unified_mode_cohosts_harness_unique_owner_and_gateway_control_api() {
     let exit_code = rt.shutdown().await.expect("clean unified shutdown");
     assert_eq!(exit_code, 0);
 }
+
+#[tokio::test]
+async fn host_session_exposes_ipc_endpoint_and_tears_down_cleanly() {
+    use qioqio_daemon::{AttachOptions, AttachTarget, IpcEndpoint, attach_session};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let rt = UnifiedDaemonRuntime::start(UnifiedDaemonOptions {
+        mode: SubsystemMode::HarnessOnly,
+        gateway: ServeOptions::default(),
+    })
+    .await
+    .expect("start harness-only");
+
+    let sid = SessionId::from_string("sess-hosted-ipc-1");
+    let (backend, rx) = MockSessionBackend::new(sid.clone());
+    let ep = IpcEndpoint::UnixSocket(tmp.path().join("hosted-1.sock"));
+
+    let handle = rt
+        .host_session(backend, rx, DaemonHostConfig::default(), ep.clone())
+        .await
+        .expect("host session on ipc");
+    assert_eq!(handle.session_id, sid);
+    assert_eq!(rt.resolve_session_endpoint(&sid).await, Some(ep.clone()));
+
+    let hosted = rt.list_hosted_sessions().await;
+    assert_eq!(hosted.len(), 1);
+    assert_eq!(hosted[0].summary.session_id, sid);
+    assert_eq!(hosted[0].ipc_endpoint, Some(ep.clone()));
+
+    let mut attached = attach_session(AttachTarget::Ipc(ep), AttachOptions::default())
+        .await
+        .expect("attach to hosted session");
+    assert_eq!(attached.session_id(), &sid);
+    attached.detach().await.expect("detach cleanly");
+
+    assert_eq!(rt.shutdown().await.expect("clean shutdown"), 0);
+}

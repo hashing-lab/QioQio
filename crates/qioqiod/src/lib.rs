@@ -11,14 +11,20 @@
 //! - [`SubsystemMode::Unified`]: co-hosts both subsystems in one process with coordinated
 //!   graceful shutdown.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use qioqio_daemon::MultiSessionManager;
+use qioqio_core::SessionId;
+use qioqio_daemon::{
+    BackendNotification, DaemonError as HarnessDaemonError, DaemonHostConfig, DaemonSessionBackend,
+    DaemonSessionHost, IpcEndpoint, IpcListener, ManagedSessionSummary, MultiSessionManager,
+};
 use qioqio_gateway_daemon::{
     DaemonError as GatewayDaemonError, DaemonRuntime, ResolvedPorts, ServeOptions,
     start_runtime as start_gateway_runtime,
 };
 use thiserror::Error;
+use tokio::sync::{RwLock, mpsc};
 use tokio::task::JoinHandle;
 
 /// Which subsystems [`UnifiedDaemonRuntime`] activates.
@@ -55,11 +61,32 @@ pub struct UnifiedDaemonOptions {
 /// Errors returned by [`UnifiedDaemonRuntime`] lifecycle operations.
 #[derive(Debug, Error)]
 pub enum UnifiedDaemonError {
+    #[error("harness subsystem is disabled in mode {0:?}")]
+    HarnessDisabled(SubsystemMode),
+
+    #[error("harness subsystem error: {0}")]
+    Harness(#[from] HarnessDaemonError),
+
     #[error("gateway subsystem error: {0}")]
     Gateway(#[from] GatewayDaemonError),
 
     #[error("gateway supervisor task panicked: {0}")]
     GatewayTaskJoin(String),
+}
+
+/// Handle returned when a Harness session is registered and bound to a local IPC endpoint.
+#[derive(Clone, Debug)]
+pub struct HostedSessionHandle {
+    pub session_id: SessionId,
+    pub ipc_endpoint: IpcEndpoint,
+    pub host: Arc<DaemonSessionHost>,
+}
+
+/// Summary of a hosted session paired with its bound local IPC endpoint (when exposed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedSessionInfo {
+    pub summary: ManagedSessionSummary,
+    pub ipc_endpoint: Option<IpcEndpoint>,
 }
 
 struct RunningGateway {
@@ -68,10 +95,16 @@ struct RunningGateway {
     join: JoinHandle<qioqio_gateway_daemon::Result<i32>>,
 }
 
+struct HostedListener {
+    endpoint: IpcEndpoint,
+    task: JoinHandle<qioqio_daemon::DaemonResult<()>>,
+}
+
 /// Running handle for the unified `qioqiod` service.
 pub struct UnifiedDaemonRuntime {
     mode: SubsystemMode,
     harness: Option<Arc<MultiSessionManager>>,
+    hosted_listeners: RwLock<HashMap<SessionId, HostedListener>>,
     gateway: Option<RunningGateway>,
 }
 
@@ -101,6 +134,7 @@ impl UnifiedDaemonRuntime {
         Ok(Self {
             mode: options.mode,
             harness,
+            hosted_listeners: RwLock::new(HashMap::new()),
             gateway,
         })
     }
@@ -113,6 +147,79 @@ impl UnifiedDaemonRuntime {
     #[must_use]
     pub fn harness(&self) -> Option<&Arc<MultiSessionManager>> {
         self.harness.as_ref()
+    }
+
+    /// Registers a Harness session under unique ownership and exposes it on `ipc_endpoint`.
+    ///
+    /// Rolls back registration cleanly if binding `ipc_endpoint` fails.
+    pub async fn host_session(
+        &self,
+        backend: Arc<dyn DaemonSessionBackend>,
+        notifications: mpsc::UnboundedReceiver<BackendNotification>,
+        host_config: DaemonHostConfig,
+        ipc_endpoint: IpcEndpoint,
+    ) -> Result<HostedSessionHandle, UnifiedDaemonError> {
+        let Some(mgr) = self.harness.as_ref() else {
+            return Err(UnifiedDaemonError::HarnessDisabled(self.mode));
+        };
+        let session_id = backend.session_id();
+        let host = mgr
+            .register_session(backend, notifications, host_config)
+            .await?;
+
+        let listener = match IpcListener::bind(&ipc_endpoint).await {
+            Ok(listener) => listener,
+            Err(err) => {
+                let _ = mgr.remove_session(&session_id).await;
+                return Err(UnifiedDaemonError::Harness(err));
+            }
+        };
+
+        let serve_host = Arc::clone(&host);
+        let task = tokio::spawn(async move { listener.serve(serve_host).await });
+        self.hosted_listeners.write().await.insert(
+            session_id.clone(),
+            HostedListener {
+                endpoint: ipc_endpoint.clone(),
+                task,
+            },
+        );
+
+        Ok(HostedSessionHandle {
+            session_id,
+            ipc_endpoint,
+            host,
+        })
+    }
+
+    /// Returns the local IPC endpoint bound for `session_id`, if any.
+    pub async fn resolve_session_endpoint(&self, session_id: &SessionId) -> Option<IpcEndpoint> {
+        self.hosted_listeners
+            .read()
+            .await
+            .get(session_id)
+            .map(|h| h.endpoint.clone())
+    }
+
+    /// Lists all active Harness sessions alongside their bound local IPC endpoints.
+    pub async fn list_hosted_sessions(&self) -> Vec<HostedSessionInfo> {
+        let Some(mgr) = self.harness.as_ref() else {
+            return Vec::new();
+        };
+        let summaries = mgr.list_sessions().await;
+        let listeners = self.hosted_listeners.read().await;
+        summaries
+            .into_iter()
+            .map(|summary| {
+                let ipc_endpoint = listeners
+                    .get(&summary.session_id)
+                    .map(|l| l.endpoint.clone());
+                HostedSessionInfo {
+                    summary,
+                    ipc_endpoint,
+                }
+            })
+            .collect()
     }
 
     #[must_use]
@@ -136,6 +243,13 @@ impl UnifiedDaemonRuntime {
     pub async fn shutdown(mut self) -> Result<i32, UnifiedDaemonError> {
         if let Some(harness) = self.harness.take() {
             harness.shutdown_all().await;
+        }
+        let listeners: Vec<HostedListener> = {
+            let mut guard = self.hosted_listeners.write().await;
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        for hosted in listeners {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), hosted.task).await;
         }
         if let Some(gw) = self.gateway.take() {
             gw.runtime.request_shutdown();
