@@ -84,6 +84,10 @@ pub fn resolve_acp_executor_alias(
         "pi" | "pi_agent" | "pi-acp" | "pi_acp" => Some("pi_agent"),
         "claude" | "claude_code" | "claude-code" | "claude-agent-acp" => Some("claude_code"),
         "codex" | "codex-acp" | "codex_acp" => Some("codex"),
+        "antigravity" | "agy" | "antigravity-cli" | "antigravity-acp" | "antigravity_acp" => {
+            Some("antigravity")
+        }
+        "zcode" | "zcode-acp" | "zcode_acp" | "zcode-acp-server" => Some("zcode"),
         "gemini" | "gemini_cli" | "gemini-cli" => Some("gemini_cli"),
         "opencode" => Some("opencode"),
         other if profile.acp_templates.contains_key(other) => Some(other),

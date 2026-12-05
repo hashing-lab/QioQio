@@ -1585,6 +1585,8 @@ pub fn render_integrations_view(
     let store = &app_state.read(cx).store;
     let active_tab = store.integrations_tab;
     let agents = store.live_agents.clone();
+    let acp_backends = store.local_acp_backends.clone();
+    let active_backend = store.active_agent_backend;
     let caps = store.live_capabilities.clone();
     let pairs = store.live_extension_pairs.clone();
     let endpoints = store.live_endpoints.clone();
@@ -1645,106 +1647,238 @@ pub fn render_integrations_view(
                                 .child(err)
                         }))
                         .child(match active_tab {
-                            IntegrationsTab::Agents => v_flex()
-                                .gap_4()
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(flat_section_heading(
-                                            "External Agents",
-                                            Some("Discovered local CLI, Desktop, and Web AI tools observed by qioqiod."),
-                                            palette,
-                                        ))
-                                        .child(
-                                            Button::new("int-agents-refresh")
-                                                .outline()
-                                                .small()
-                                                .label("Refresh")
-                                                .on_click(move |_, _, cx| {
-                                                    st_refresh.update(cx, |s, cx| {
-                                                        s.refresh_gateway_integrations(cx);
-                                                    });
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    v_flex()
-                                        .border_t_1()
-                                        .border_color(palette.border_subtle)
-                                        .when(agents.is_empty(), |col| {
-                                            col.child(
-                                                div()
-                                                    .py_6()
-                                                    .text_size(px(13.0))
-                                                    .text_color(palette.text_muted)
-                                                    .child("No external agents discovered yet."),
+                            IntegrationsTab::Agents => {
+                                let st_rescan_acp = app_state.clone();
+                                v_flex()
+                                    .gap_6()
+                                    .child(
+                                        v_flex()
+                                            .gap_4()
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .child(flat_section_heading(
+                                                        "ACP Coding Agents",
+                                                        Some("Select the execution backend for workspace turns (Native Harness or local ACP adapters)."),
+                                                        palette,
+                                                    ))
+                                                    .child(
+                                                        Button::new("int-acp-rescan")
+                                                            .outline()
+                                                            .small()
+                                                            .label("Re-scan PATH")
+                                                            .on_click(move |_, _, cx| {
+                                                                st_rescan_acp.update(cx, |s, cx| {
+                                                                    s.refresh_local_acp_backends(cx);
+                                                                });
+                                                            }),
+                                                    ),
                                             )
-                                        })
-                                        .children(agents.into_iter().map(|agent| {
-                                            let state_text = if agent.running {
-                                                "Running"
-                                            } else if agent.executable_exists.unwrap_or(false) {
-                                                "Installed"
-                                            } else {
-                                                "Config detected"
-                                            };
-                                            let model_note = agent
-                                                .current_model
-                                                .as_deref()
-                                                .map(|m| format!(" · {m}"))
-                                                .unwrap_or_default();
-                                            h_flex()
-                                                .py_3()
-                                                .justify_between()
-                                                .items_center()
-                                                .border_b_1()
-                                                .border_color(palette.border_subtle)
-                                                .child(
-                                                    v_flex()
-                                                        .gap_0p5()
-                                                        .child(
+                                            .child(
+                                                v_flex()
+                                                    .border_t_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .children(acp_backends.into_iter().map(|item| {
+                                                        let b = item.backend;
+                                                        let is_active = b == active_backend;
+                                                        let st_use = app_state.clone();
+                                                        let (dot_color, status_text) = if item.installed {
+                                                            (palette.success, "Installed")
+                                                        } else if item.via_npx_fallback {
+                                                            (palette.warning, "npx fallback")
+                                                        } else {
+                                                            (palette.text_muted, "Not installed")
+                                                        };
+                                                        let detail_line = item
+                                                            .binary_path
+                                                            .as_ref()
+                                                            .map(|p| format!("{} · {}", b.command_summary(), p.display()))
+                                                            .unwrap_or_else(|| format!("{} · {}", b.command_summary(), b.install_hint()));
+                                                        h_flex()
+                                                            .py_3()
+                                                            .gap_3()
+                                                            .justify_between()
+                                                            .items_center()
+                                                            .border_b_1()
+                                                            .border_color(palette.border_subtle)
+                                                            .child(
+                                                                v_flex()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .gap_0p5()
+                                                                    .child(
+                                                                        h_flex()
+                                                                            .items_center()
+                                                                            .gap_2()
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_size(px(13.5))
+                                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                                    .text_color(palette.text_primary)
+                                                                                    .child(b.display_name()),
+                                                                            )
+                                                                            .child(
+                                                                                h_flex()
+                                                                                    .items_center()
+                                                                                    .gap_1()
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .w(px(6.0))
+                                                                                            .h(px(6.0))
+                                                                                            .rounded_full()
+                                                                                            .bg(dot_color),
+                                                                                    )
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .text_size(px(11.5))
+                                                                                            .text_color(palette.text_muted)
+                                                                                            .child(status_text),
+                                                                                    ),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(11.5))
+                                                                            .text_color(palette.text_muted)
+                                                                            .truncate()
+                                                                            .child(detail_line),
+                                                                    ),
+                                                            )
+                                                            .child(if is_active {
+                                                                div()
+                                                                    .px_2()
+                                                                    .text_size(px(12.0))
+                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                    .text_color(palette.accent)
+                                                                    .child("Active")
+                                                                    .into_any_element()
+                                                            } else {
+                                                                Button::new(ElementId::Name(
+                                                                    format!("int-acp-use-{b:?}").into(),
+                                                                ))
+                                                                .ghost()
+                                                                .small()
+                                                                .label("Use")
+                                                                .on_click(move |_, _, cx| {
+                                                                    st_use.update(cx, |s, cx| {
+                                                                        s.store.active_agent_backend = b;
+                                                                        s.store.push_toast(
+                                                                            ToastLevel::Success,
+                                                                            format!("Execution backend -> {}", b.display_name()),
+                                                                            Some(b.command_summary().to_string()),
+                                                                        );
+                                                                        cx.notify();
+                                                                    });
+                                                                })
+                                                                .into_any_element()
+                                                            })
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap_4()
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .child(flat_section_heading(
+                                                        "Observed Local Tools",
+                                                        Some("Discovered local CLI, Desktop, and Web AI tools observed by qioqiod."),
+                                                        palette,
+                                                    ))
+                                                    .child(
+                                                        Button::new("int-agents-refresh")
+                                                            .outline()
+                                                            .small()
+                                                            .label("Refresh")
+                                                            .on_click(move |_, _, cx| {
+                                                                st_refresh.update(cx, |s, cx| {
+                                                                    s.refresh_gateway_integrations(cx);
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .border_t_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .when(agents.is_empty(), |col| {
+                                                        col.child(
                                                             div()
-                                                                .text_size(px(13.5))
-                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                                .text_color(palette.text_primary)
-                                                                .child(agent.name),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(12.0))
+                                                                .py_6()
+                                                                .text_size(px(13.0))
                                                                 .text_color(palette.text_muted)
-                                                                .child(format!(
-                                                                    "{:?}{model_note} · {}",
-                                                                    agent.kind, agent.path
-                                                                )),
-                                                        ),
-                                                )
-                                                .child(
-                                                    h_flex()
-                                                        .gap_1p5()
-                                                        .items_center()
-                                                        .child(
-                                                            div()
-                                                                .w(px(6.0))
-                                                                .h(px(6.0))
-                                                                .rounded_full()
-                                                                .bg(if agent.running {
-                                                                    palette.success
-                                                                } else {
-                                                                    palette.text_muted
-                                                                }),
+                                                                .child("No external agents discovered by qioqiod yet."),
                                                         )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(12.0))
-                                                                .text_color(palette.text_secondary)
-                                                                .child(state_text),
-                                                        ),
-                                                )
-                                        })),
-                                )
-                                .into_any_element(),
+                                                    })
+                                                    .children(agents.into_iter().map(|agent| {
+                                                        let state_text = if agent.running {
+                                                            "Running"
+                                                        } else if agent.executable_exists.unwrap_or(false) {
+                                                            "Installed"
+                                                        } else {
+                                                            "Config detected"
+                                                        };
+                                                        let model_note = agent
+                                                            .current_model
+                                                            .as_deref()
+                                                            .map(|m| format!(" · {m}"))
+                                                            .unwrap_or_default();
+                                                        h_flex()
+                                                            .py_3()
+                                                            .justify_between()
+                                                            .items_center()
+                                                            .border_b_1()
+                                                            .border_color(palette.border_subtle)
+                                                            .child(
+                                                                v_flex()
+                                                                    .gap_0p5()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(13.5))
+                                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                            .text_color(palette.text_primary)
+                                                                            .child(agent.name),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(12.0))
+                                                                            .text_color(palette.text_muted)
+                                                                            .child(format!(
+                                                                                "{:?}{model_note} · {}",
+                                                                                agent.kind, agent.path
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_1p5()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        div()
+                                                                            .w(px(6.0))
+                                                                            .h(px(6.0))
+                                                                            .rounded_full()
+                                                                            .bg(if agent.running {
+                                                                                palette.success
+                                                                            } else {
+                                                                                palette.text_muted
+                                                                            }),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(12.0))
+                                                                            .text_color(palette.text_secondary)
+                                                                            .child(state_text),
+                                                                    ),
+                                                            )
+                                                    })),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            }
                             IntegrationsTab::Capabilities => {
                                 let skills = caps.as_ref().map(|c| c.skills.clone()).unwrap_or_default();
                                 let mcps = caps.as_ref().map(|c| c.mcp_servers.clone()).unwrap_or_default();

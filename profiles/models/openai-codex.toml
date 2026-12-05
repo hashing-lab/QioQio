@@ -25,7 +25,7 @@ max_retries = 3
 [acp_templates.codex]
 adapter_name = "codex-acp"
 acp_command = "npx"
-acp_args = ["-y", "@zed-industries/codex-acp"]
+acp_args = ["-y", "@agentclientprotocol/codex-acp"]
 supports_mcp_injection = true
 
 [acp_templates.codex.env]
@@ -51,7 +51,7 @@ executor = "acp"
 acp_template = "codex"
 model = "gpt-5-codex"
 acp_command = "npx"
-acp_args = ["-y", "@zed-industries/codex-acp"]
+acp_args = ["-y", "@agentclientprotocol/codex-acp"]
 
 [roles.external_codex.env]
 OPENAI_API_KEY = "${OPENAI_API_KEY:-}"

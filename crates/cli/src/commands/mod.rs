@@ -358,6 +358,10 @@ pub struct ChatArgs {
     /// Append custom baseline instructions for this session (pinned across compactions)
     #[arg(long = "append-system-prompt")]
     pub append_system_prompt: Option<String>,
+
+    /// Override worker execution backend (`native`, `acp:claude_code`, `acp:codex`, `acp:antigravity`, `acp:zcode`, `acp:pi_agent`)
+    #[arg(long)]
+    pub executor: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

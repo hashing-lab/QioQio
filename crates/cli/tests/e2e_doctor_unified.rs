@@ -347,7 +347,10 @@ async fn doctor_json_and_text_cover_the_three_unified_surfaces_secret_free() {
         .iter()
         .filter_map(|a| a.get("binary").and_then(serde_json::Value::as_str))
         .collect();
-    assert_eq!(bins, vec!["claude-agent-acp", "pi-acp", "codex"]);
+    assert_eq!(
+        bins,
+        vec!["claude-agent-acp", "pi-acp", "codex-acp", "agy", "zcode-acp-server"]
+    );
     for adapter in &adapters {
         assert!(
             adapter.get("on_path").and_then(serde_json::Value::as_bool).is_some(),

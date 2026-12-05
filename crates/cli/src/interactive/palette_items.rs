@@ -154,7 +154,9 @@ pub fn build_command_palette_items(
     for (slash, role, exec, lbl_en, lbl_zh) in [
         ("/pi", "worker", "acp:pi_agent", "Worker -> acp:pi_agent (Pi ACP)", "Worker 执行器 -> acp:pi_agent (Pi)"),
         ("/claude-acp", "worker", "acp:claude_code", "Worker -> acp:claude_code", "Worker 执行器 -> acp:claude_code"),
-        ("/codex-acp", "worker", "acp:codex", "Worker -> acp:codex", "Worker 执行器 -> acp:codex"),
+        ("/codex-acp", "worker", "acp:codex", "Worker -> acp:codex (Codex ACP)", "Worker 执行器 -> acp:codex (Codex)"),
+        ("/antigravity-acp", "worker", "acp:antigravity", "Worker -> acp:antigravity (Antigravity ACP)", "Worker 执行器 -> acp:antigravity (Antigravity)"),
+        ("/zcode-acp", "worker", "acp:zcode", "Worker -> acp:zcode (ZCode ACP)", "Worker 执行器 -> acp:zcode (ZCode)"),
         ("/native", "worker", "native", "Worker -> native", "Worker 执行器 -> native 原生"),
     ] {
         items.push(PaletteItem {

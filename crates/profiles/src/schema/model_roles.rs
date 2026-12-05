@@ -372,8 +372,34 @@ impl AcpTemplate {
         Self {
             adapter_name: "codex-acp".to_owned(),
             acp_command: "npx".to_owned(),
-            acp_args: vec!["-y".to_owned(), "@zed-industries/codex-acp".to_owned()],
+            acp_args: vec!["-y".to_owned(), "@agentclientprotocol/codex-acp".to_owned()],
             env,
+            supports_mcp_injection: true,
+            acp_permission_policy: None,
+            mcp_injection_mode: None,
+            persistent_session: None,
+        }
+    }
+
+    pub fn antigravity() -> Self {
+        Self {
+            adapter_name: "antigravity-acp".to_owned(),
+            acp_command: "agy".to_owned(),
+            acp_args: vec!["acp".to_owned()],
+            env: BTreeMap::new(),
+            supports_mcp_injection: true,
+            acp_permission_policy: None,
+            mcp_injection_mode: None,
+            persistent_session: None,
+        }
+    }
+
+    pub fn zcode() -> Self {
+        Self {
+            adapter_name: "zcode-acp".to_owned(),
+            acp_command: "zcode-acp-server".to_owned(),
+            acp_args: Vec::new(),
+            env: BTreeMap::new(),
             supports_mcp_injection: true,
             acp_permission_policy: None,
             mcp_injection_mode: None,
@@ -414,6 +440,8 @@ impl AcpTemplate {
         map.insert("pi_agent".to_owned(), Self::pi_agent());
         map.insert("claude_code".to_owned(), Self::claude_code());
         map.insert("codex".to_owned(), Self::codex());
+        map.insert("antigravity".to_owned(), Self::antigravity());
+        map.insert("zcode".to_owned(), Self::zcode());
         map.insert("gemini_cli".to_owned(), Self::gemini_cli());
         map.insert("opencode".to_owned(), Self::opencode());
         map

@@ -279,6 +279,24 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
     {
         profile.safety.pinned_constraints.push(extra_sys.to_owned());
     }
+    if let Some(exec_raw) = args
+        .executor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some((kind, tpl)) = settings::resolve_acp_executor_alias(exec_raw, &profile) else {
+            anyhow::bail!(
+                "unknown --executor '{exec_raw}' (expected native, acp:claude_code, acp:codex, acp:antigravity, acp:zcode, acp:pi_agent)"
+            );
+        };
+        let binding = profile
+            .roles
+            .entry("worker".to_owned())
+            .or_default();
+        binding.executor = kind;
+        binding.acp_template = tpl;
+    }
 
     let effective_ui_arg = match (args.ui, user_aux.default_ui.as_deref()) {
         (ChatUiMode::Auto, Some(s)) if s.trim().eq_ignore_ascii_case("plain") => ChatUiMode::Plain,

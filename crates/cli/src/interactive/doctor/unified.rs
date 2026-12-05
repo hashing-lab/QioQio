@@ -42,8 +42,14 @@ pub const DAEMON_STATUS_RUNNING: &str = "running";
 /// `DoctorDaemonSection::status` when no live snapshot owner was confirmed.
 pub const DAEMON_STATUS_NOT_RUNNING: &str = "not_running";
 
-/// ACP adapter binaries probed for the unified v0.8 stack (task card C4).
-pub const UNIFIED_ACP_ADAPTER_BINS: &[&str] = &["claude-agent-acp", "pi-acp", "codex"];
+/// ACP adapter binaries probed for the unified v0.8 stack (task card C4 + Phase 2 ACP roster).
+pub const UNIFIED_ACP_ADAPTER_BINS: &[&str] = &[
+    "claude-agent-acp",
+    "pi-acp",
+    "codex-acp",
+    "agy",
+    "zcode-acp-server",
+];
 
 /// Structured v0.8 diagnostics covering credential authority, the unified
 /// `qioqiod` daemon, and local ACP adapter readiness (zero secret material).
@@ -598,7 +604,10 @@ mod tests {
 
         let section = gather_acp_section_with(&profile, &env, None);
         let bins: Vec<&str> = section.adapters.iter().map(|a| a.binary).collect();
-        assert_eq!(bins, vec!["claude-agent-acp", "pi-acp", "codex"]);
+        assert_eq!(
+            bins,
+            vec!["claude-agent-acp", "pi-acp", "codex-acp", "agy", "zcode-acp-server"]
+        );
         for adapter in &section.adapters {
             assert_eq!(adapter.on_path, adapter.path.is_some());
         }
