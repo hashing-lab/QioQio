@@ -13,6 +13,11 @@ pub mod sidebar;
 pub mod surface_picker;
 pub mod terminal_drawer;
 pub mod welcome_view;
+pub mod window_drag;
 pub mod workspace_views;
 
-pub use shell::{DesktopShell, bind_global_keys};
+pub use shell::{
+    CloseWindow, DesktopShell, HideApp, HideOthers, MinimizeWindow, NewThread, OpenSettings,
+    QuitApp, ShowAllApps, ToggleCommandPalette, ToggleDevPanel, ToggleDiffPanel, ToggleSidebar,
+    ToggleTerminalDrawer, ZoomWindow, bind_global_keys,
+};

@@ -15,6 +15,7 @@ use gpui_kit::{
 use crate::domain::{Project, RightDockTab, SessionStatus, SidebarViewMode, Thread, ToastLevel};
 use crate::state::AppState;
 use crate::theme::{T3Palette, apply_t3_theme};
+use crate::ui::window_drag::{WindowDragHeader, use_unified_top_titlebar};
 
 /// Clean folder icon for project headers and breadcrumbs.
 pub fn project_folder_icon(open: bool, palette: &T3Palette) -> Icon {
@@ -100,6 +101,13 @@ pub fn render_sidebar(
     let st_dev = app_state.clone();
     let st_theme = app_state.clone();
 
+    let unified_top = use_unified_top_titlebar();
+    let collapse_tooltip = if cfg!(target_os = "macos") {
+        "Hide Sidebar (⌘B)"
+    } else {
+        "Hide Sidebar (Ctrl+B)"
+    };
+
     v_flex()
         .flex_1()
         .min_h_0()
@@ -107,85 +115,92 @@ pub fn render_sidebar(
         .bg(palette.bg_sidebar)
         .border_r_1()
         .border_color(palette.border_subtle)
-        // Row 1: 48px Workspace Header + Collapse + History Back/Forward
-        .child(
-            h_flex()
-                .h(px(48.0))
-                .px_3()
-                .items_center()
-                .justify_between()
-                .border_b_1()
-                .border_color(palette.border_subtle)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            Button::new("sb-collapse")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(LucideIcon::PanelLeftClose))
-                                .tooltip("Hide Sidebar (Ctrl+B)")
-                                .on_click(move |_, _, cx| {
-                                    st_collapse.update(cx, |s, cx| {
-                                        s.store.sidebar_open = false;
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(palette.text_primary)
-                                .child("Workspace"),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_0p5()
-                        .child(
-                            Button::new("sb-nav-back")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(LucideIcon::ArrowLeft))
-                                .tooltip("Previous thread")
-                                .text_color(if can_back {
-                                    palette.text_secondary
-                                } else {
-                                    palette.border_focus
-                                })
-                                .on_click(move |_, _, cx| {
-                                    st_back.update(cx, |s, cx| {
-                                        s.store.navigate_back();
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("sb-nav-fwd")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(LucideIcon::ArrowRight))
-                                .tooltip("Next thread")
-                                .text_color(if can_fwd {
-                                    palette.text_secondary
-                                } else {
-                                    palette.border_focus
-                                })
-                                .on_click(move |_, _, cx| {
-                                    st_fwd.update(cx, |s, cx| {
-                                        s.store.navigate_forward();
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
-                ),
-        )
+        // Row 1: 48px draggable Workspace Header + Collapse + History Back/Forward
+        // (omitted when unified full-width TitleBar hosts these controls on macOS).
+        .when(!unified_top, |this| {
+            this.child(
+                WindowDragHeader::new("sidebar-top-drag")
+                    .h(px(48.0))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .px_3()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(palette.border_subtle)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Button::new("sb-collapse")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(LucideIcon::PanelLeftClose))
+                                    .tooltip(collapse_tooltip)
+                                    .on_click(move |_, _, cx| {
+                                        st_collapse.update(cx, |s, cx| {
+                                            s.store.sidebar_open = false;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_primary)
+                                    .child("Workspace"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(
+                                Button::new("sb-nav-back")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(LucideIcon::ArrowLeft))
+                                    .tooltip("Previous thread")
+                                    .text_color(if can_back {
+                                        palette.text_secondary
+                                    } else {
+                                        palette.border_focus
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        st_back.update(cx, |s, cx| {
+                                            s.store.navigate_back();
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("sb-nav-fwd")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(LucideIcon::ArrowRight))
+                                    .tooltip("Next thread")
+                                    .text_color(if can_fwd {
+                                        palette.text_secondary
+                                    } else {
+                                        palette.border_focus
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        st_fwd.update(cx, |s, cx| {
+                                            s.store.navigate_forward();
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        })
         // Row 2: Borderless minimal Search row + Add Project + New Thread
         .child(
             h_flex()
+                .when(unified_top, gpui_kit::Styled::pt_2)
                 .px_2p5()
                 .pb_1p5()
                 .items_center()

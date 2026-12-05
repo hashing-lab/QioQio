@@ -27,6 +27,7 @@ use crate::ui::sidebar::render_sidebar;
 use crate::ui::surface_picker::render_surface_picker;
 use crate::ui::terminal_drawer::render_terminal_drawer;
 use crate::ui::welcome_view::render_welcome_view;
+use crate::ui::window_drag::use_unified_top_titlebar;
 use crate::ui::workspace_views::{
     WorkspaceViewInputs, render_integrations_view, render_resources_view, render_settings_view,
 };
@@ -43,6 +44,13 @@ actions!(
         NewThread,
         CycleWorkModeAction,
         CloseOverlays,
+        QuitApp,
+        HideApp,
+        HideOthers,
+        ShowAllApps,
+        CloseWindow,
+        MinimizeWindow,
+        ZoomWindow,
     ]
 );
 
@@ -68,7 +76,7 @@ pub fn global_key_bindings() -> Vec<KeyBinding> {
         "ctrl-n",
     );
 
-    vec![
+    let mut bindings = vec![
         KeyBinding::new(b, ToggleSidebar, None),
         KeyBinding::new(d, ToggleDiffPanel, None),
         KeyBinding::new(j, ToggleTerminalDrawer, None),
@@ -78,7 +86,23 @@ pub fn global_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(n, NewThread, None),
         KeyBinding::new("shift-tab", CycleWorkModeAction, None),
         KeyBinding::new("escape", CloseOverlays, None),
-    ]
+    ];
+
+    #[cfg(target_os = "macos")]
+    {
+        bindings.push(KeyBinding::new("cmd-q", QuitApp, None));
+        bindings.push(KeyBinding::new("cmd-h", HideApp, None));
+        bindings.push(KeyBinding::new("cmd-alt-h", HideOthers, None));
+        bindings.push(KeyBinding::new("cmd-w", CloseWindow, None));
+        bindings.push(KeyBinding::new("cmd-m", MinimizeWindow, None));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        bindings.push(KeyBinding::new("ctrl-q", QuitApp, None));
+        bindings.push(KeyBinding::new("ctrl-w", CloseWindow, None));
+    }
+
+    bindings
 }
 
 pub fn bind_global_keys(cx: &mut App) {
@@ -528,12 +552,16 @@ impl Render for DesktopShell {
             }
         };
 
+        let unified_top = use_unified_top_titlebar();
+
         let right_main_column = v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .child(render_chat_header(&self.app_state, &palette, window, cx))
+            .when(!unified_top, |col| {
+                col.child(render_chat_header(&self.app_state, &palette, window, cx))
+            })
             .child(
                 h_flex()
                     .flex_1()
@@ -580,8 +608,30 @@ impl Render for DesktopShell {
         let dbg_tl_scroll = self.timeline_scroll.clone();
         let dbg_tl_click = self.timeline_scroll.clone();
 
-        // 1:1 T3 Code shell: full-height left Sidebar flush to top + right column with ONE single 48px header!
-        h_flex()
+        let workspace_row = h_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_stretch()
+            .overflow_hidden()
+            // Far-Left: 48px QioQio Primary Icon Rail (Workspace / Resources / Integrations + bottom Settings)
+            .when(rail_open, |this| {
+                this.child(render_primary_rail(&self.app_state, &palette, cx))
+            })
+            // Resizable Workspace Split (Sidebar | Chat + Terminal + Right Dock)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(main_body),
+            );
+
+        // Unified shell root:
+        // - macOS (`unified_top`): single full-width 48px TitleBar above Rail + Sidebar (clear of traffic lights).
+        // - Linux/Windows: full-height draggable Rail + Sidebar top 48px flush alongside the TitleBar.
+        v_flex()
             .size_full()
             .items_stretch()
             .overflow_hidden()
@@ -680,19 +730,19 @@ impl Render for DesktopShell {
                     cx.notify();
                 });
             }))
-            // Far-Left: 48px QioQio Primary Icon Rail (Workspace / Resources / Integrations + bottom Settings)
-            .when(rail_open, |this| {
-                this.child(render_primary_rail(&self.app_state, &palette, cx))
+            .on_action(|_: &CloseWindow, window, _| {
+                window.remove_window();
             })
-            // Resizable Workspace Split (Sidebar | Chat + Terminal + Right Dock)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .child(main_body),
-            )
+            .on_action(|_: &MinimizeWindow, window, _| {
+                window.minimize_window();
+            })
+            .on_action(|_: &ZoomWindow, window, _| {
+                window.zoom_window();
+            })
+            .when(unified_top, |this| {
+                this.child(render_chat_header(&self.app_state, &palette, window, cx))
+            })
+            .child(workspace_row)
             // Floating Modal Overlays
             .when(command_palette_open, |this| {
                 this.child(render_command_palette(
@@ -796,6 +846,7 @@ mod tests {
     #[test]
     fn all_global_key_bindings_parse_cleanly() {
         let bindings = global_key_bindings();
-        assert_eq!(bindings.len(), 9);
+        let expected = if cfg!(target_os = "macos") { 14 } else { 11 };
+        assert_eq!(bindings.len(), expected);
     }
 }

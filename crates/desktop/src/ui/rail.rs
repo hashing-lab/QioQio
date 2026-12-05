@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, img, px,
@@ -9,8 +10,9 @@ use gpui_kit::{
 
 use crate::state::{AppState, PrimaryMode};
 use crate::theme::T3Palette;
+use crate::ui::window_drag::{WindowDragHeader, use_unified_top_titlebar};
 
-fn brand_logo_path() -> PathBuf {
+pub(crate) fn brand_logo_path() -> PathBuf {
     let local = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icons/icon.png");
     if local.exists() {
         return local;
@@ -100,6 +102,8 @@ pub fn render_primary_rail(
             )
     };
 
+    let unified_top = use_unified_top_titlebar();
+
     v_flex()
         .w(px(48.0))
         .h_full()
@@ -109,25 +113,28 @@ pub fn render_primary_rail(
         .bg(palette.bg_sidebar)
         .border_r_1()
         .border_color(palette.border_subtle)
-        // Pixel-aligned 48px brand header matching the TitleBar height across the full window
-        .child(
-            div()
-                .w_full()
-                .h(px(48.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .border_b_1()
-                .border_color(palette.border_subtle)
-                .child(
-                    div()
-                        .w(px(26.0))
-                        .h(px(26.0))
-                        .rounded_md()
-                        .overflow_hidden()
-                        .child(img(logo_path).size(px(26.0))),
-                ),
-        )
+        // On non-macOS (split header mode), render a 48px draggable brand header matching the TitleBar.
+        // On macOS (unified top TitleBar), the brand mark lives cleanly in the top TitleBar clear of traffic lights.
+        .when(!unified_top, |this| {
+            this.child(
+                WindowDragHeader::new("rail-top-drag")
+                    .w_full()
+                    .h(px(48.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_b_1()
+                    .border_color(palette.border_subtle)
+                    .child(
+                        div()
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(img(logo_path).size(px(26.0))),
+                    ),
+            )
+        })
         .child(
             v_flex()
                 .w_full()

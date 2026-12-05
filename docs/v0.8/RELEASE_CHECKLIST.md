@@ -1,6 +1,6 @@
 # QioQio v0.8 Unified Architecture — Release, Migration & Rollback Checklist
 
-Updated: 2026-12-05 | Integration Branch: `qioqio_v08_unified_architecture`
+Updated: 2026-12-05 | Branch: `main` (`origin/main` @ `git@github.com:hashing-lab/QioQio.git`)
 
 ## 1. Unified Build & Startup Verification
 
@@ -84,7 +84,7 @@ Every integrated parallel task (`B1`–`B4`, `C1`–`C4`, `D1`–`D3`) landed vi
 | Capability Approvals (Shared Approval Surface) | **Wired (`D3`)** | Live `GET /api/capabilities/approvals` + `POST .../decide` alongside Harness tool HITL |
 | Live Harness Session Attach / Switch | **Wired (`D1`/`D2`/`D3`)** | `HarnessSessionBridge` IPC + startup auto-discovery (`qioqiod-sessions.json`) + Sidebar quick-attach |
 | System Proxy Toggle / CA Install / Browser Pairing UI | **Deferred to M4 Design Gate** | Backend Control APIs remain 100% intact in `qioqio-gateway-daemon`; UI deferred to unified M4 design pass |
-| Legacy Tauri Shell (`gateway/app/src-tauri`) | **Preserved (Excluded on Linux)** | Archived until macOS GUI parity & M4 Tauri removal gate completes |
+| Legacy Tauri Shell (`gateway/app/src-tauri`) | **Removed (M4.3)** | Deleted cleanly after M4.3 parity & rollback anchor `backup/pre-tauri-removal-02ff4ba`; zero `tauri`/`wry`/`tao` dependencies remain |
 
 ---
 
@@ -100,7 +100,7 @@ Every integrated parallel task (`B1`–`B4`, `C1`–`C4`, `D1`–`D3`) landed vi
 - Real ACP live delegation (`claude-agent-acp` v0.113.0 `haiku` persistent fail→same-session-retry→pass + `pi-acp` v0.0.35 `glm-5.3` + first self-hosted bugfix `935e410`): **PASS**
 
 ### Pending / Requires Target Environment Verification (Honest Disclosure)
-- [ ] **macOS Real GUI Launch**: Visual inspection of `qioqio-desktop` window rendering, theme, and live interactions on macOS (Linux Wayland live launch & screenshot already verified).
+- [ ] **macOS Real GUI Re-Verification**: Verify Stage 1 unified top `TitleBar` + centered traffic lights (no overlap with logo/sidebar), top-left drag, native App Menu Bar (`Cmd+Q/H/W/M/,`), and Dock reopen on macOS host.
 - [ ] **macOS Real OS Keychain**: `SecurityCliKeychain` live read/write/migrate round-trip on macOS (Linux uses `FakeKeychain` / `QIOQIO_KEYCHAIN_FILE` opt-in).
 - [x] **Real Online LLM Native Streaming Smoke**: Verified live (`glm-5.3-flash` via `stream-json`, 2026-12-05). Multi-endpoint live online failover smoke remains optional (already covered end-to-end against dual loopback SSE servers).
 - [ ] **Real OS System Proxy Takeover & Rollback**: Host network proxy switch verification on macOS.
