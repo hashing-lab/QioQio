@@ -7,6 +7,7 @@ pub mod cold_replay;
 pub mod error;
 pub mod framing;
 pub mod ipc;
+pub mod multi_session;
 pub mod protocol;
 pub mod server;
 pub mod server_loop;
@@ -29,6 +30,7 @@ pub use cold_replay::{count_events_jsonl, count_events_jsonl_sync, read_events_j
 pub use error::{DaemonError, DaemonResult};
 pub use framing::{FrameReader, FrameWriter, NdjsonFrameReader, NdjsonFrameWriter};
 pub use ipc::{IpcEndpoint, IpcListener, connect_ipc, format_windows_pipe_name, resolve_unix_socket_path};
+pub use multi_session::{ManagedSessionSummary, MultiSessionManager};
 pub use protocol::{
     AttachmentRef, ClientFrame, DefaultSecretRedactor, MAX_FRAME_BYTES, OutboundRedactor,
     PROTOCOL_VERSION, ServerFrame, SessionStatusSnapshot, constant_time_eq, decode_client_frame,
