@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 
 use crate::domain::{ThemePreference, UiDensity, catalog_models};
+use crate::infra::http_client::CreateGatewayProviderRequest;
 use crate::state::{AppState, SettingsTab};
 use crate::theme::{T3Palette, apply_t3_theme};
 
@@ -263,59 +264,193 @@ fn render_settings_tab_body(
                 )
                 .into_any_element()
         }
-        SettingsTab::Models => v_flex()
-            .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(palette.text_primary)
-                    .child("Default Agent Model (Mock Catalog)"),
-            )
-            .children(catalog_models().into_iter().map(|m| {
-                let selected = m.id == cfg.default_model_id;
-                let mid = m.id.clone();
-                let st = app_state.clone();
-                h_flex()
-                    .id(ElementId::Name(format!("set-mdl-{}", m.id).into()))
-                    .cursor_pointer()
-                    .p_2p5()
-                    .rounded_lg()
-                    .justify_between()
-                    .bg(if selected {
-                        palette.accent_soft
-                    } else {
-                        palette.bg_surface
-                    })
-                    .border_1()
-                    .border_color(if selected {
-                        palette.accent
-                    } else {
-                        palette.border
-                    })
-                    .on_click(move |_, _, cx| {
-                        let id = mid.clone();
-                        st.update(cx, |s, cx| {
-                            s.store.config.default_model_id = id.clone();
-                            s.store.set_active_model(&id);
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(palette.text_primary)
-                            .child(format!("{} ({})", m.display_name, m.provider)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(palette.text_muted)
-                            .child(format!("{}k ctx", m.context_limit / 1000)),
-                    )
-            }))
-            .into_any_element(),
+        SettingsTab::Models => {
+            let store = &app_state.read(cx).store;
+            let live_gw = store.http_client.gateway_config();
+            let live_providers = store.live_providers.clone();
+            let live_err = store.live_providers_error.clone();
+            let st_refresh = app_state.clone();
+            let st_add_local = app_state.clone();
+            let gw_label = live_gw
+                .as_ref()
+                .map(|c| format!("Live Gateway: {}", c.base_url))
+                .unwrap_or_else(|| "Gateway: Mock Mode (connect qioqiod in Dev Panel)".to_owned());
+
+            v_flex()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_primary)
+                                        .child("Gateway Providers (qioqiod Control API)"),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("set-gw-refresh")
+                                                .outline()
+                                                .xsmall()
+                                                .label("Refresh")
+                                                .on_click(move |_, _, cx| {
+                                                    let entity = st_refresh.clone();
+                                                    st_refresh.update(cx, |_, cx| {
+                                                        AppState::refresh_gateway_providers(
+                                                            entity, cx,
+                                                        );
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("set-gw-add-ollama")
+                                                .primary()
+                                                .xsmall()
+                                                .label("+ Local Ollama")
+                                                .on_click(move |_, _, cx| {
+                                                    let entity = st_add_local.clone();
+                                                    let req = CreateGatewayProviderRequest {
+                                                        id: "local-ollama".to_owned(),
+                                                        name: "Local Ollama".to_owned(),
+                                                        base_url: "http://127.0.0.1:11434/v1"
+                                                            .to_owned(),
+                                                        protocol: "openai-compat".to_owned(),
+                                                        local: true,
+                                                    };
+                                                    st_add_local.update(cx, |_, cx| {
+                                                        AppState::create_gateway_provider(
+                                                            entity, req, cx,
+                                                        );
+                                                    });
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(if live_gw.is_some() {
+                                    palette.success
+                                } else {
+                                    palette.text_muted
+                                })
+                                .child(gw_label),
+                        )
+                        .children(live_err.map(|err| {
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.danger)
+                                .child(err)
+                        }))
+                        .children(live_providers.into_iter().map(|prov| {
+                            let pid = prov.id.clone();
+                            let st_del = app_state.clone();
+                            let key_badge = if prov.has_key { "key" } else { "no-key" };
+                            h_flex()
+                                .id(ElementId::Name(format!("set-prov-{}", prov.id).into()))
+                                .p_2()
+                                .rounded_md()
+                                .justify_between()
+                                .items_center()
+                                .bg(palette.bg_surface)
+                                .border_1()
+                                .border_color(palette.border)
+                                .child(
+                                    v_flex()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .child(format!(
+                                                    "{} · {} ({})",
+                                                    prov.id, prov.protocol, key_badge
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(palette.text_muted)
+                                                .child(prov.base_url),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(ElementId::Name(
+                                        format!("set-prov-del-{}", prov.id).into(),
+                                    ))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Delete")
+                                    .on_click(move |_, _, cx| {
+                                        let entity = st_del.clone();
+                                        let id = pid.clone();
+                                        st_del.update(cx, |_, cx| {
+                                            AppState::delete_gateway_provider(entity, id, cx);
+                                        });
+                                    }),
+                                )
+                        })),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child("Default Agent Model"),
+                )
+                .children(catalog_models().into_iter().map(|m| {
+                    let selected = m.id == cfg.default_model_id;
+                    let mid = m.id.clone();
+                    let st = app_state.clone();
+                    h_flex()
+                        .id(ElementId::Name(format!("set-mdl-{}", m.id).into()))
+                        .cursor_pointer()
+                        .p_2p5()
+                        .rounded_lg()
+                        .justify_between()
+                        .bg(if selected {
+                            palette.accent_soft
+                        } else {
+                            palette.bg_surface
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            palette.accent
+                        } else {
+                            palette.border
+                        })
+                        .on_click(move |_, _, cx| {
+                            let id = mid.clone();
+                            st.update(cx, |s, cx| {
+                                s.store.config.default_model_id = id.clone();
+                                s.store.set_active_model(&id);
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(format!("{} ({})", m.display_name, m.provider)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.text_muted)
+                                .child(format!("{}k ctx", m.context_limit / 1000)),
+                        )
+                }))
+                .into_any_element()
+        }
         SettingsTab::GitWorktrees => {
             let st_cp = app_state.clone();
             v_flex()

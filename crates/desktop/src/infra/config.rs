@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{
     DiffViewMode, PresetId, ReasoningEffort, ThemePreference, UiDensity, WorkMode,
 };
+use crate::infra::http_client::GatewayEndpointConfig;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,6 +31,12 @@ pub struct DesktopConfig {
     pub default_preset: PresetId,
     pub dev_panel_open_on_start: bool,
     pub use_in_memory_db: bool,
+    /// Optional live `qioqiod` Gateway Control API base URL (e.g. `http://127.0.0.1:18082`).
+    pub gateway_base_url: Option<String>,
+    /// Optional path to the `0600` Bearer token file for Gateway Control API (never stores raw secrets in TOML).
+    pub gateway_token_path: Option<String>,
+    /// Optional local IPC socket path or `ws://` URL for live Harness daemon attachment.
+    pub harness_ipc_target: Option<String>,
 }
 
 impl Default for DesktopConfig {
@@ -54,6 +61,9 @@ impl Default for DesktopConfig {
             default_preset: PresetId::IdleWorkspace,
             dev_panel_open_on_start: true,
             use_in_memory_db: false,
+            gateway_base_url: None,
+            gateway_token_path: None,
+            harness_ipc_target: None,
         }
     }
 }
@@ -79,6 +89,29 @@ impl DesktopConfig {
 
     pub fn default_db_path() -> PathBuf {
         Self::desktop_home_dir().join("desktop_mock.db")
+    }
+
+    /// Resolves live Gateway Control API settings by reading the Bearer token from
+    /// `gateway_token_path` on disk (if configured), keeping plaintext tokens out of TOML.
+    pub fn resolve_gateway_endpoint(&self) -> Option<GatewayEndpointConfig> {
+        let base_url = self
+            .gateway_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        let bearer_token = self
+            .gateway_token_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map(|raw| raw.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        Some(GatewayEndpointConfig {
+            base_url,
+            bearer_token,
+        })
     }
 
     pub fn load_or_default(path: &Path) -> Result<Self> {

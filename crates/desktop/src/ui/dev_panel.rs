@@ -617,6 +617,11 @@ fn render_layout_tab(
     let sidebar_open = store.sidebar_open;
     let terminal_open = store.terminal_open;
     let http_mode = store.http_client.mode();
+    let live_gw = store.http_client.gateway_config();
+    let live_session_id = store
+        .active_harness_bridge
+        .as_ref()
+        .map(|b| b.session_id().as_str().to_owned());
     let probe = store.last_http_probe.clone();
     let probe_err = store.last_http_error.clone();
 
@@ -626,6 +631,9 @@ fn render_layout_tab(
     let st_term = app_state.clone();
     let st_welcome = app_state.clone();
     let st_probe = app_state.clone();
+    let st_gw_connect = app_state.clone();
+    let st_gw_disconnect = app_state.clone();
+    let st_harness_detach = app_state.clone();
 
     v_flex()
         .gap_3()
@@ -699,7 +707,79 @@ fn render_layout_tab(
         .child(
             v_flex()
                 .gap_1p5()
-                .child(section_title("REQWEST MOCK NETWORK TRANSPORT", palette))
+                .child(section_title("QIOQIOD GATEWAY & HARNESS TRANSPORT", palette))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(if live_gw.is_some() {
+                            palette.success
+                        } else {
+                            palette.text_muted
+                        })
+                        .child(match &live_gw {
+                            Some(cfg) => format!("Gateway: Live ({})", cfg.base_url),
+                            None => "Gateway: Mock simulator".to_owned(),
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(if live_session_id.is_some() {
+                            palette.success
+                        } else {
+                            palette.text_muted
+                        })
+                        .child(match &live_session_id {
+                            Some(sid) => format!("Harness IPC: Attached ({sid})"),
+                            None => "Harness IPC: Detached (Mock stream)".to_owned(),
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            Button::new("dev-gw-live")
+                                .xsmall()
+                                .outline()
+                                .label("Connect qioqiod (:18082)")
+                                .on_click(move |_, _, cx| {
+                                    let default_url = format!(
+                                        "http://{}:{}",
+                                        qioqio_contract::BIND_HOST,
+                                        qioqio_contract::DEFAULT_CONTROL_PORT
+                                    );
+                                    st_gw_connect.update(cx, |s, cx| {
+                                        let tok = s.store.config.gateway_token_path.clone();
+                                        s.configure_gateway_endpoint(Some(default_url), tok, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("dev-gw-mock")
+                                .xsmall()
+                                .outline()
+                                .label("Use Mock HTTP")
+                                .on_click(move |_, _, cx| {
+                                    st_gw_disconnect.update(cx, |s, cx| {
+                                        s.configure_gateway_endpoint(None, None, cx);
+                                    });
+                                }),
+                        )
+                        .when(live_session_id.is_some(), |this| {
+                            this.child(
+                                Button::new("dev-harness-detach")
+                                    .xsmall()
+                                    .outline()
+                                    .label("Detach Harness")
+                                    .on_click(move |_, _, cx| {
+                                        st_harness_detach.update(cx, |s, cx| {
+                                            s.disconnect_harness_session(cx);
+                                        });
+                                    }),
+                            )
+                        }),
+                )
                 .child(
                     h_flex()
                         .flex_wrap()
@@ -725,7 +805,11 @@ fn render_layout_tab(
                         .primary()
                         .small()
                         .icon(Icon::new(LucideIcon::Globe))
-                        .label("Send Mock Health Probe")
+                        .label(if live_gw.is_some() {
+                            "Probe Live Gateway /api/health"
+                        } else {
+                            "Send Mock Health Probe"
+                        })
                         .on_click(move |_, _, cx| {
                             let entity = st_probe.clone();
                             st_probe.update(cx, |_, cx| {
