@@ -112,6 +112,11 @@ pub fn render_chat_header(
         .min_w_0()
         .overflow_hidden()
         .bg(palette.bg_titlebar)
+        .when(
+            !unified_top
+                && (rail_open || (primary_mode == PrimaryMode::Workspace && sidebar_open)),
+            |this| this.rounded_tl(px(0.0)),
+        )
         .border_b_1()
         .border_color(palette.border_subtle)
         .child(

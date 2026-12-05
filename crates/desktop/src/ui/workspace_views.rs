@@ -324,7 +324,6 @@ pub fn render_resources_view(
                 .h_full()
                 .px_8()
                 .py_6()
-                .bg(palette.bg_canvas)
                 .overflow_y_scrollbar()
                 .id("resources-main-scroll")
                 .child(
@@ -1632,7 +1631,6 @@ pub fn render_integrations_view(
                 .h_full()
                 .px_8()
                 .py_6()
-                .bg(palette.bg_canvas)
                 .overflow_y_scrollbar()
                 .id("integrations-main-scroll")
                 .child(
@@ -2426,7 +2424,6 @@ pub fn render_settings_view(
                 .h_full()
                 .px_8()
                 .py_6()
-                .bg(palette.bg_canvas)
                 .overflow_y_scrollbar()
                 .id("settings-main-scroll")
                 .child(

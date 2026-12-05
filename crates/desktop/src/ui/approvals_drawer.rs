@@ -1,11 +1,11 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::domain::{ApprovalDecision, ApprovalTier};
@@ -20,8 +20,10 @@ use crate::theme::T3Palette;
 pub fn render_approvals_drawer(
     app_state: &Entity<AppState>,
     palette: &T3Palette,
+    window: &Window,
     cx: &App,
 ) -> impl IntoElement {
+    let radii = window_corner_radii(window, cx);
     let store = &app_state.read(cx).store;
     let harness_items = store.pending_harness_approvals();
     let gateway_items = store.live_gateway_approvals.clone();
@@ -38,6 +40,7 @@ pub fn render_approvals_drawer(
         .flex_shrink_0()
         .overflow_hidden()
         .bg(palette.bg_sidebar)
+        .rounded_br(radii.bottom_right)
         .border_l_1()
         .border_color(palette.border_subtle)
         // Header

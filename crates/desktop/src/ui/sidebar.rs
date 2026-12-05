@@ -4,7 +4,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
@@ -37,10 +37,12 @@ pub fn render_sidebar(
     app_state: &Entity<AppState>,
     search_input: &Entity<InputState>,
     palette: &T3Palette,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let rail_open = store.rail_open;
+    let radii = window_corner_radii(window, cx);
     let query = store.sidebar_search.trim().to_ascii_lowercase();
     let view_mode = store.sidebar_view_mode;
     let active_thread_id = store.active_thread_id.clone();
@@ -113,6 +115,10 @@ pub fn render_sidebar(
         .min_h_0()
         .w_full()
         .bg(palette.bg_sidebar)
+        .when(!rail_open && !unified_top, |this| {
+            this.rounded_tl(radii.top_left)
+        })
+        .when(!rail_open, |this| this.rounded_bl(radii.bottom_left))
         .border_r_1()
         .border_color(palette.border_subtle)
         // Row 1: 48px draggable Workspace Header + Collapse + History Back/Forward

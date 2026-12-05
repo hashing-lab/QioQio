@@ -29,8 +29,10 @@ pub fn render_terminal_drawer(
 ) -> impl IntoElement {
     let radii = window_corner_radii(window, cx);
     let store = &app_state.read(cx).store;
+    let rail_open = store.rail_open;
     let sidebar_open = store.sidebar_open;
     let right_dock_open = store.right_dock_open;
+    let approvals_open = store.approvals_drawer_open;
     let active_idx = store.active_terminal_idx;
     let pty_shell = store
         .terminals
@@ -79,8 +81,12 @@ pub fn render_terminal_drawer(
         .relative()
         .size_full()
         .bg(palette.bg_terminal)
-        .when(!sidebar_open, |this| this.rounded_bl(radii.bottom_left))
-        .when(!right_dock_open, |this| this.rounded_br(radii.bottom_right))
+        .when(!rail_open && !sidebar_open, |this| {
+            this.rounded_bl(radii.bottom_left)
+        })
+        .when(!right_dock_open && !approvals_open, |this| {
+            this.rounded_br(radii.bottom_right)
+        })
         .border_t_1()
         .border_color(palette.border)
         // Clean flat 28px header bar (never overlaps line 0 of terminal output)

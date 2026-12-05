@@ -27,7 +27,6 @@ pub fn render_dev_panel(
         .min_h_0()
         .w_full()
         .overflow_hidden()
-        .bg(palette.bg_sidebar)
         // Sub-navigation tabs
         .child(
             h_flex()
