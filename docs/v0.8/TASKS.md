@@ -12,41 +12,44 @@ All write tasks MUST run in an isolated git worktree/branch branched from the re
 | `C1` | ZCode | `21ec892`, `3597251` | `3227e7c` (+ `abf9c1c` replay usage dedup) | Persistent single-owner ACP worker (`acp/persistent.rs`), cancel-race guard, 4s graceful teardown, sanitized capability snapshots, 5-turn real `claude-agent-acp` fail->retry->pass proof |
 | `B2` | Codex | `241b14f` | `2df32b6` | Multi-endpoint `provider/model` failover, CJK/JSON token estimation + `EngineConfig::compaction_token_threshold`, `ComposerCore` extended-grapheme editing |
 | `C2` | ZCode | `d8a0568` | `350942c` | Gateway read-through `GatewayAuthority` (`providers.json` + OS Keychain -> legacy `credentials.toml`), one-way rollback-safe `migrate_gateway`, `persistent_session` profile schema & wiring |
-| `A0/A1/A2/D1` | Antigravity | `090d127`..`3b5fee8` | direct on integration branch | Rollback anchors, 20-crate unified monorepo, `MultiSessionManager` + `qioqiod`, real ACP M07 retry + first self-hosted bugfix, GPUI Desktop live `qioqiod` + Gateway CRUD wiring |
+| `B3` | Codex | `7108379` | `0fa2433` | Profile `model.compaction_token_threshold` schema/validation/runtime wiring + headless `chat --print --output-format stream-json` NDJSON real-time streaming with cross-chunk secret redaction |
+| `A0/A1/A2/D1/D2/D3` | Antigravity | `090d127`..`0a777be` | direct on integration branch | Rollback anchors, 20-crate unified monorepo, `MultiSessionManager` + `qioqiod` + atomic `HostedSessionsSnapshot`, real ACP M07 retry + self-hosted bugfix, GPUI Desktop live `qioqiod` + Gateway Providers/Usage/Rules/Shared Approvals + Sidebar live session auto-discovery |
 
 ---
 
 ## Batch 3 — Active Parallel Task Cards
 
-### Task Card B3 — Codex (Recommended): Profile Compaction Threshold Wiring & Headless `stream-json` Output (M3)
+### Task Card B4 — Codex (Recommended): v0.8 Evals Regression Expansion & TUI Streaming/HUD Polish (M3 / M6)
 
-- **Task ID**: `B3`
+- **Task ID**: `B4`
 - **Owner**: Codex (independent implementation; Antigravity integrates & verifies)
-- **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after Batch 2 verification commit)
-- **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-b3-stream-json-and-compaction-profile`
-- **Shared Contract**: `docs/v0.8/CONTRACTS.md` §4 & `05-ROADMAP.md` M3
+- **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after B3 merge)
+- **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-b4-evals-and-tui-streaming-polish`
+- **Shared Contract**: `docs/v0.8/CONTRACTS.md` §4 & `05-ROADMAP.md` M3 / M6
 
 #### Objective & Acceptance Criteria
-1. **Profile & CLI Wiring for `compaction_token_threshold`**:
-   - Add optional `compaction_token_threshold: Option<u64>` (default `None`) to `ModelDefaultsConfig` in `crates/profiles/src/schema/model_roles.rs` (preserving `#[serde(deny_unknown_fields)]` and validation in `validate.rs`, rejecting `Some(0)` cleanly).
-   - Wire `profile.model.compaction_token_threshold` into `EngineConfig::compaction_token_threshold` across CLI/interactive/eval construction points (`crates/cli/src/wiring/`, `crates/cli/src/interactive/turn_exec.rs`) so users and `--set model.compaction_token_threshold=...` can activate token-budget compaction without code changes.
-   - Add unit tests in `qioqio-profiles` and `qioqio-cli` confirming profile TOML parsing, `Some(0)` validation rejection, and runtime propagation into `EngineConfig`.
-2. **Headless Real-Time `stream-json` Output Format**:
-   - Extend `PrintOutputFormat` (`crates/cli/src/commands/`) with `StreamJson` (`--output-format stream-json`) for `chat --print` (and optionally `run --stream-json` or matching flag if minimal and non-breaking).
-   - Emit line-delimited JSON (NDJSON) events to `stdout` as native streaming deltas arrive (`text_delta`, `reasoning_delta`, `tool_call_delta`, `final_result`), keeping diagnostics on `stderr` and applying existing secret redaction so credentials never leak to `stdout`.
-   - Preserve existing `--output-format text` and `--output-format json` behavior unchanged.
-   - Add deterministic local-SSE / mock integration tests verifying incremental NDJSON lines are flushed before final result and parse cleanly.
+1. **Expand Offline v0.8 Eval Regression Suite (`evals/` + `crates/evals/`)**:
+   - Add a dedicated offline v0.8 regression suite `evals/v08_regression_suite.json` (plus minimal overlay/mock assets under `evals/overlays/` and `evals/mocks/`) that exercises:
+     - Token-budget compaction (`model.compaction_token_threshold`) over a multi-turn CJK/JSON tool trajectory, proving the task still completes and verifies cleanly.
+     - Structured multi-step tool + M07 verifier self-heal with `qioqio-harness eval --suite evals/v08_regression_suite.json --json` exiting `0` with `Pass@1 == 1.0`.
+   - Clean up the 2 unused dependency warnings in `crates/evals/Cargo.toml` (`qioqio-adapters`, `qioqio-plugins`) and 1 in `crates/tools/Cargo.toml` (`ignore`) if confirmed unused across all targets.
+2. **Interactive TUI Native Streaming & HUD Preview Polish (`crates/cli/src/ui_core/`, `crates/cli/src/ui_iocraft/`)**:
+   - Audit `UiCore` (`crates/cli/src/ui_core/controller*.rs`) and `iocraft` rendering for live `StreamingDelta` (`ReasoningDelta`, `TextDelta`, `ToolCallDelta`) -> final `TurnCompleted` commit transitions and mid-turn cancellation cleanup (no stale/duplicated streaming preview buffers).
+   - Add deterministic headless tests in `crates/cli/tests/headless_ui_core_tests.rs` (or `crates/cli/src/ui_core/`) verifying:
+     1) Incremental `ReasoningDelta` + `TextDelta` + `ToolCallDelta` preview updates and clean promotion to finalized turn without duplicate text.
+     2) Mid-stream cancellation clears transient streaming preview cleanly and preserves subsequent turns.
 
 #### Code Anchors & Boundaries
-- **In Scope**: `crates/profiles/src/schema/{model_roles.rs,validate.rs}`, `crates/cli/src/commands/`, `crates/cli/src/main.rs` (only `run_chat_or_print` / `PrintOutputFormat` handling), `crates/cli/src/wiring/engine.rs` (or run wiring), `crates/cli/src/interactive/turn_exec.rs`, and corresponding tests.
-- **Out of Scope**: Do NOT modify `crates/cli/src/auth/` (owned by C3), `crates/desktop/`, `crates/qioqiod/`, `gateway/`, `crates/adapters/`, or root `Cargo.toml` workspace membership.
+- **In Scope**: `evals/`, `crates/evals/`, `crates/tools/Cargo.toml` (unused `ignore` cleanup only), `crates/cli/src/ui_core/`, `crates/cli/src/ui_iocraft/`, `crates/cli/tests/headless_ui_core_tests.rs`.
+- **Out of Scope**: Do NOT modify `crates/cli/src/auth/`, `crates/cli/src/commands/`, `crates/cli/src/main.rs` (C3 boundary), `crates/desktop/`, `crates/qioqiod/`, `crates/daemon/`, `gateway/`, or root `Cargo.toml`.
 
 #### Required Verification Commands
 ```bash
 RUSTC_WRAPPER="" cargo check --workspace --all-targets
-RUSTC_WRAPPER="" cargo clippy -p qioqio-profiles -p qioqio-core -p qioqio-llm -p qioqio-cli --no-deps --all-targets -- -D warnings
-RUSTC_WRAPPER="" cargo test -p qioqio-profiles -p qioqio-core -p qioqio-llm
-RUSTC_WRAPPER="" cargo test -p qioqio-cli --test e2e_delta_modes_swarm --test headless_ui_core_tests
+RUSTC_WRAPPER="" cargo clippy -p qioqio-evals -p qioqio-tools -p qioqio-cli --no-deps --all-targets -- -D warnings
+RUSTC_WRAPPER="" cargo test -p qioqio-evals
+RUSTC_WRAPPER="" cargo test -p qioqio-cli --test headless_ui_core_tests --test e2e_delta_modes_swarm
+RUSTC_WRAPPER="" cargo run -p qioqio-cli -- eval --suite evals/v08_regression_suite.json --json
 ```
 
 ---
