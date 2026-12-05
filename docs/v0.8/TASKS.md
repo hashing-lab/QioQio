@@ -6,8 +6,39 @@ All write tasks MUST run in an isolated git worktree/branch branched from the re
 
 ## Task Card B1 — Codex (Recommended): Native Streaming Pipeline & Provider Stream Integrity
 
-- **Task ID**: `B1`
+- **Task ID**: `B1` — **MERGED & VERIFIED** (`2e5f4d2` merged via `1328803` on `qioqio_v08_unified_architecture`)
+- **Owner**: Codex (implemented) / Antigravity (reviewed, merged, post-merge re-verified)
+
+---
+
+## Task Card B2 — Codex (Recommended): Multi-Endpoint Failover, Token-Budget Compaction & CLI Composer CJK/Grapheme UX
+
+- **Task ID**: `B2`
 - **Owner**: Codex (independent implementation; Antigravity integrates & verifies)
+- **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after B1 integration)
+- **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-b2-native-quality`
+- **Shared Contract**: `docs/v0.8/CONTRACTS.md` §4 & `05-ROADMAP.md` M3
+
+### Objective & Acceptance Criteria
+1. **Fix Same-Endpoint Failover (`crates/cli/src/wiring/llm.rs:221-226`)**: Allow `fallback_models` that specify a distinct provider/endpoint (e.g., `provider/model` or configured failover provider profile) to build distinct `LlmProvider` targets instead of cloning the exact same `primary` endpoint, while preserving existing same-provider model override behavior when no distinct provider is specified.
+2. **Token-Budget Compaction & Smarter Token Estimation (`crates/llm/src/output_ceiling/math.rs`, `crates/core/src/engine.rs`)**:
+   - Improve token estimation beyond naive ASCII `chars / 4` (account accurately for CJK/multibyte UTF-8 & JSON tool payloads so long Chinese/code sessions do not silently overflow).
+   - Support an additive `compaction_token_threshold: Option<u64>` alongside existing `compaction_message_threshold` in `EngineConfig` so compaction triggers before hitting context limits even with few large messages.
+3. **CLI `ComposerCore` Grapheme / CJK Editing Hardening (`crates/cli/src/ui_core/composer_core*.rs`)**:
+   - Verify and fix cursor movement (`Left`/`Right`/word jump/backspace/delete) across CJK wide characters, multi-codepoint emoji/combining clusters, and multi-line wrapping without byte-index panics or cursor drift; add deterministic unit tests.
+
+### Code Anchors & Boundaries
+- **In Scope**: `crates/llm/src/output_ceiling/`, `crates/core/src/engine.rs` (additive `EngineConfig` field with `Default` preserved), `crates/cli/src/wiring/llm.rs`, `crates/cli/src/ui_core/composer_core*.rs`, and corresponding tests.
+- **Out of Scope**: Do NOT modify `gateway/`, `crates/desktop/`, `crates/qioqiod/`, `crates/adapters/`, `crates/plugins/src/m11_*`, or root `Cargo.toml` workspace membership.
+
+### Required Verification Commands
+```bash
+RUSTC_WRAPPER="" cargo check --workspace --all-targets
+RUSTC_WRAPPER="" cargo clippy -p qioqio-core -p qioqio-llm --no-deps --all-targets -- -D warnings
+RUSTC_WRAPPER="" cargo test -p qioqio-core -p qioqio-llm
+RUSTC_WRAPPER="" cargo test -p qioqio-cli --lib composer_core
+RUSTC_WRAPPER="" cargo test -p qioqio-cli --test e2e_delta_modes_swarm --test headless_ui_core_tests
+```
 - **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after A1 unified workspace commits)
 - **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-b1-native-streaming`
 - **Shared Contract**: `docs/v0.8/CONTRACTS.md` §4
