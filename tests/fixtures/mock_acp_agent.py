@@ -1001,6 +1001,21 @@ class MockAcpAgent:
         self.emit_message(session_id, json.dumps(payload))
         return {"stopReason": "end_turn"}
 
+    def _run_session_echo_mode(
+        self, session_id: str, prompt_count: int, total_sessions: int
+    ) -> dict[str, Any]:
+        # Reports which ACP session the prompt landed on and how many prompts
+        # that session has served, so callers can assert subprocess/session
+        # reuse across turns (persistent sessions) vs per-turn cold starts.
+        payload = {
+            "mode": "session_echo",
+            "sessionId": session_id,
+            "sessionPrompts": prompt_count,
+            "totalSessions": total_sessions,
+        }
+        self.emit_message(session_id, json.dumps(payload))
+        return {"stopReason": "end_turn"}
+
     def handle_session_prompt(self, req_id: Any, params: dict[str, Any]) -> None:
         session_id = params.get("sessionId")
         if not isinstance(session_id, str) or session_id not in self.sessions:
@@ -1010,6 +1025,10 @@ class MockAcpAgent:
         session = self.sessions[session_id]
         cancel_ev = self.cancel_events[session_id]
         cancel_ev.clear()
+        with self.state_lock:
+            session["prompt_count"] = int(session.get("prompt_count", 0)) + 1
+            prompt_count = session["prompt_count"]
+            total_sessions = self.session_counter
 
         prompt_text = extract_prompt_text(params)
         mode = self._effective_mode(prompt_text)
@@ -1051,6 +1070,10 @@ class MockAcpAgent:
                 result = self._run_cancel_slow_mode(session_id, cancel_ev, directives)
             elif mode == "env_echo":
                 result = self._run_env_echo_mode(session_id)
+            elif mode == "session_echo":
+                result = self._run_session_echo_mode(
+                    session_id, prompt_count, total_sessions
+                )
             else:
                 self.send_error(req_id, -32602, f"Unsupported mock mode: {mode}")
                 return
