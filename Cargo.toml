@@ -103,5 +103,12 @@ ja4 = { version = "=0.3.0", default-features = false, features = ["ring"] }
 ring = "=0.17.14"
 mitmproxy = { git = "https://github.com/mitmproxy/mitmproxy_rs", rev = "07dae2c9e6609eb9840b2355450139bdeef0360a" }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [patch.crates-io]
 boringtun = { git = "https://github.com/cloudflare/boringtun", rev = "2f3c85f5c4a601018c10b464b1ca890d9504bf6e" }
+gpui-pre-linux = { path = "vendor/gpui-pre-linux" }

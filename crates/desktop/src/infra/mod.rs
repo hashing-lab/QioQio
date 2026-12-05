@@ -1,5 +1,6 @@
 pub mod config;
 pub mod db;
+pub mod git;
 pub mod http_client;
 pub mod instance;
 pub mod logging;

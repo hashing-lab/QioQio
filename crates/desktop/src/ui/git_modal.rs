@@ -3,11 +3,12 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
 };
 
 use crate::domain::ToastLevel;
+use crate::infra::git::resolve_existing_dir;
 use crate::state::AppState;
 use crate::theme::T3Palette;
 
@@ -19,9 +20,18 @@ pub fn render_git_modal(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let is_real_repo = store
+        .active_project()
+        .and_then(|p| resolve_existing_dir(&p.root_path))
+        .is_some();
     let branch = store
-        .active_thread()
-        .map(|t| t.workspace_strategy.short_badge())
+        .active_project()
+        .map(|p| p.default_branch.clone())
+        .or_else(|| {
+            store
+                .active_thread()
+                .map(|t| t.workspace_strategy.short_badge())
+        })
         .unwrap_or_else(|| "main".to_string());
     let files = store.active_diffs().to_vec();
     let staged_count = files.iter().filter(|f| f.staged).count();
@@ -106,13 +116,24 @@ pub fn render_git_modal(
                                 )),
                         )
                         .children(files.into_iter().map(|f| {
+                            let fid = f.id.clone();
+                            let st_tog = app_state.clone();
                             h_flex()
+                                .id(ElementId::Name(format!("git-modal-file-{}", f.id).into()))
+                                .cursor_pointer()
                                 .justify_between()
                                 .px_2()
                                 .py_1()
                                 .rounded_md()
                                 .bg(palette.bg_surface)
+                                .hover(|s| s.bg(palette.bg_row_hover))
                                 .text_xs()
+                                .on_click(move |_, _, cx| {
+                                    let id = fid.clone();
+                                    st_tog.update(cx, |s, cx| {
+                                        s.toggle_diff_file_staged_live(id, cx);
+                                    });
+                                })
                                 .child(div().text_color(palette.text_primary).child(f.path))
                                 .child(
                                     div()
@@ -142,24 +163,18 @@ pub fn render_git_modal(
                         .gap_2()
                         .child(
                             Button::new("git-commit-go")
-                                .outline()
+                                .primary()
                                 .small()
-                                .label("Mock Commit & Push")
-                                .on_click(move |_, _, cx| {
+                                .label(if is_real_repo {
+                                    "Commit"
+                                } else {
+                                    "Mock Commit"
+                                })
+                                .on_click(move |_, window, cx| {
                                     let msg = inp_commit.read(cx).value().to_string();
-                                    let title = if msg.trim().is_empty() {
-                                        "feat(desktop): checkpoint update".to_string()
-                                    } else {
-                                        msg
-                                    };
+                                    inp_commit.update(cx, |i, cx| i.set_value("", window, cx));
                                     st_commit.update(cx, |s, cx| {
-                                        s.store.git_modal_open = false;
-                                        s.store.push_toast(
-                                            ToastLevel::Success,
-                                            "Committed & pushed (mock)",
-                                            Some(title),
-                                        );
-                                        cx.notify();
+                                        s.commit_active_project_live(msg, cx);
                                     });
                                 }),
                         )

@@ -1,15 +1,18 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    px,
 };
 
-use crate::domain::{Project, RightDockTab, SessionStatus, SidebarViewMode, Thread};
+use crate::domain::{Project, RightDockTab, SessionStatus, SidebarViewMode, Thread, ToastLevel};
 use crate::state::AppState;
 use crate::theme::{T3Palette, apply_t3_theme};
 
@@ -98,7 +101,9 @@ pub fn render_sidebar(
     let st_theme = app_state.clone();
 
     v_flex()
-        .size_full()
+        .flex_1()
+        .min_h_0()
+        .w_full()
         .bg(palette.bg_sidebar)
         .border_r_1()
         .border_color(palette.border_subtle)
@@ -358,13 +363,14 @@ pub fn render_sidebar(
         // Main Scrollable Body (Workbench Cards OR Projects Tree)
         .child(
             v_flex()
-                .id("sidebar-scroll-list")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .w_full()
                 .px_2()
                 .py_1()
                 .gap_2p5()
+                .overflow_y_scrollbar()
+                .id("sidebar-scroll-list")
                 .when(!discovered_sessions.is_empty(), |this| {
                     this.child(
                         v_flex()
@@ -887,7 +893,15 @@ fn render_workbench_card(
     palette: &T3Palette,
 ) -> impl IntoElement {
     let tid = thread.id.clone();
+    let tid_mid = thread.id.clone();
+    let tid_open = thread.id.clone();
+    let tid_pin = thread.id.clone();
+    let tid_del = thread.id.clone();
+    let title_copy = thread.title.clone();
+    let is_pinned = thread.pinned;
     let st_sel = app_state.clone();
+    let st_mid = app_state.clone();
+    let st_ctx = app_state.clone();
     let proj_name = project
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "workspace".into());
@@ -923,6 +937,13 @@ fn render_workbench_card(
             let id = tid.clone();
             st_sel.update(cx, |s, cx| {
                 s.store.select_thread(&id);
+                cx.notify();
+            });
+        })
+        .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+            let id = tid_mid.clone();
+            st_mid.update(cx, |s, cx| {
+                s.store.toggle_pin_thread(&id);
                 cx.notify();
             });
         })
@@ -1060,4 +1081,59 @@ fn render_workbench_card(
                         ),
                 ),
         )
+        .context_menu(move |menu, _, _| {
+            let st_open = st_ctx.clone();
+            let st_pin = st_ctx.clone();
+            let st_copy = st_ctx.clone();
+            let st_del = st_ctx.clone();
+            let id_open = tid_open.clone();
+            let id_pin = tid_pin.clone();
+            let id_del = tid_del.clone();
+            let copy_title = title_copy.clone();
+            menu.item(
+                PopupMenuItem::new("Open thread")
+                    .icon(Icon::new(LucideIcon::MessageSquare))
+                    .on_click(move |_, _, cx| {
+                        let id = id_open.clone();
+                        st_open.update(cx, |s, cx| {
+                            s.store.select_thread(&id);
+                            cx.notify();
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(if is_pinned { "Unpin thread" } else { "Pin thread" })
+                    .icon(Icon::new(LucideIcon::Pin))
+                    .on_click(move |_, _, cx| {
+                        let id = id_pin.clone();
+                        st_pin.update(cx, |s, cx| {
+                            s.store.toggle_pin_thread(&id);
+                            cx.notify();
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Copy title")
+                    .icon(Icon::new(LucideIcon::Copy))
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_title.clone()));
+                        st_copy.update(cx, |s, cx| {
+                            s.store.push_toast(ToastLevel::Info, "Copied thread title", None);
+                            cx.notify();
+                        });
+                    }),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new("Delete thread")
+                    .icon(Icon::new(LucideIcon::Trash))
+                    .on_click(move |_, _, cx| {
+                        let id = id_del.clone();
+                        st_del.update(cx, |s, cx| {
+                            s.store.delete_thread(&id);
+                            cx.notify();
+                        });
+                    }),
+            )
+        })
 }

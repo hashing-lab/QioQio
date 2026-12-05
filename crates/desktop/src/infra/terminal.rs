@@ -1,3 +1,7 @@
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+
 use alacritty_terminal::Term;
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
@@ -5,6 +9,11 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::Config as TermConfig;
 use alacritty_terminal::term::cell::Flags as CellFlags;
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+use crate::infra::git::resolve_existing_dir;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalColor {
@@ -81,12 +90,70 @@ impl EmbeddedTerminal {
     }
 
     fn feed_banner(&mut self) {
+        let mode_lbl = if resolve_existing_dir(&self.cwd).is_some() {
+            "live shell"
+        } else {
+            "demo shell"
+        };
         let banner = format!(
-            "\x1b[1;36mqioqio-desktop\x1b[0m \x1b[90m· alacritty_terminal v0.26 · mock pty ({})\x1b[0m\r\n\
-             \x1b[32m➜\x1b[0m \x1b[1;34m{}\x1b[0m \x1b[35mgit:(t3code/gpui-desktop)\x1b[0m Type \x1b[33mhelp\x1b[0m, \x1b[33mgit status\x1b[0m, \x1b[33mcargo test\x1b[0m, or \x1b[33mansi\x1b[0m\r\n",
-            self.title, self.cwd
+            "\x1b[1;36mqioqio-desktop\x1b[0m \x1b[90m· alacritty_terminal v0.26 · {} ({})\x1b[0m\r\n\
+             \x1b[32m➜\x1b[0m \x1b[1;34m{}\x1b[0m Ready.\r\n",
+            mode_lbl, self.title, self.cwd
         );
         self.feed_bytes(banner.as_bytes());
+    }
+
+    pub fn set_cwd(&mut self, cwd: impl Into<String>) {
+        self.cwd = cwd.into();
+    }
+
+    /// Executes a real shell command inside `cwd` on disk, streaming stdout + stderr bytes
+    /// with CRLF normalization into `alacritty_terminal`. Handles `cd <dir>` inline.
+    pub fn spawn_real_command(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        raw_cmd: &str,
+    ) -> Option<mpsc::UnboundedReceiver<Vec<u8>>> {
+        let dir = resolve_existing_dir(&self.cwd)?;
+        let cmd = raw_cmd.trim();
+        let prompt_line = format!(
+            "\x1b[32m➜\x1b[0m \x1b[1;34m{}\x1b[0m \x1b[37m{}\x1b[0m\r\n",
+            self.cwd, cmd
+        );
+        self.feed_bytes(prompt_line.as_bytes());
+
+        if cmd.is_empty() {
+            return None;
+        }
+        if cmd == "clear" || cmd == "cls" {
+            self.clear();
+            return None;
+        }
+        if let Some(target) = cmd.strip_prefix("cd ").map(str::trim) {
+            let next = if target.starts_with('/') || target.starts_with('~') {
+                resolve_existing_dir(target)
+            } else {
+                let joined = dir.join(target);
+                joined.canonicalize().ok().filter(|p| p.is_dir())
+            };
+            match next {
+                Some(new_dir) => {
+                    self.cwd = new_dir.display().to_string();
+                }
+                None => {
+                    let msg = format!("\x1b[31mcd: no such directory: {target}\x1b[0m\r\n");
+                    self.feed_bytes(msg.as_bytes());
+                }
+            }
+            return None;
+        }
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let cmd_owned = cmd.to_string();
+        rt.spawn(async move {
+            run_shell_stream(&dir, &cmd_owned, tx).await;
+        });
+        Some(rx)
     }
 
     pub fn feed_bytes(&mut self, bytes: &[u8]) {
@@ -266,6 +333,86 @@ impl EmbeddedTerminal {
     }
 }
 
+/// Normalizes bare `\n` bytes into `\r\n` so `alacritty_terminal` resets column to 0 on every line.
+fn normalize_crlf(chunk: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(chunk.len() + 16);
+    let mut prev = 0u8;
+    for &b in chunk {
+        if b == b'\n' && prev != b'\r' {
+            out.push(b'\r');
+        }
+        out.push(b);
+        prev = b;
+    }
+    out
+}
+
+async fn run_shell_stream(dir: &Path, cmd: &str, tx: mpsc::UnboundedSender<Vec<u8>>) {
+    let mut child = match Command::new("sh")
+        .arg("-lc")
+        .arg(cmd)
+        .current_dir(dir)
+        .env("CLICOLOR_FORCE", "1")
+        .env("CARGO_TERM_COLOR", "always")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = format!("\x1b[31mfailed to launch shell: {err}\x1b[0m\r\n");
+            let _ = tx.send(msg.into_bytes());
+            return;
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let tx_out = tx.clone();
+    let out_task = tokio::spawn(async move {
+        if let Some(mut reader) = stdout {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if tx_out.send(normalize_crlf(&buf[..n])).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let tx_err = tx.clone();
+    let err_task = tokio::spawn(async move {
+        if let Some(mut reader) = stderr {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if tx_err.send(normalize_crlf(&buf[..n])).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let _ = tokio::join!(out_task, err_task);
+    if let Ok(status) = child.wait().await
+        && !status.success()
+    {
+        let code = status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        let msg = format!("\x1b[31m[exit {code}]\x1b[0m\r\n");
+        let _ = tx.send(msg.into_bytes());
+    }
+}
+
 fn map_color(color: AnsiColor, is_fg: bool) -> TerminalColor {
     match color {
         AnsiColor::Named(named) => match named {
@@ -327,5 +474,41 @@ mod tests {
         term.clear();
         let after_clear = term.plain_text_snapshot();
         assert!(after_clear.trim().is_empty());
+    }
+
+    #[test]
+    fn real_shell_command_streams_output_and_handles_cd() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("hello.txt"), "qioqio-live-ok\n").unwrap();
+
+        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio rt"));
+        let mut term = EmbeddedTerminal::new("t-live", "sh", dir.path().display().to_string());
+        assert!(term.plain_text_snapshot().contains("live shell"));
+
+        // cd into nested directory
+        assert!(term.spawn_real_command(&rt, "cd nested").is_none());
+        assert!(term.cwd.ends_with("nested"));
+
+        // Run a real shell command inside nested/
+        let mut rx = term
+            .spawn_real_command(&rt, "cat hello.txt && printf '\\033[32mOK\\033[0m\\n'")
+            .expect("real command stream");
+        rt.block_on(async {
+            while let Some(chunk) = rx.recv().await {
+                term.feed_bytes(&chunk);
+            }
+        });
+
+        let text = term.plain_text_snapshot();
+        assert!(
+            text.contains("qioqio-live-ok"),
+            "expected real cat output in grid: {text}"
+        );
+        assert!(
+            text.contains("OK"),
+            "expected ANSI OK output in grid: {text}"
+        );
     }
 }
