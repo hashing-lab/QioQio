@@ -1,0 +1,498 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, anyhow};
+use chrono::Utc;
+use rusqlite::{Connection, params};
+
+use crate::domain::{
+    DiffFile, Project, ReasoningEffort, SessionStatus, Thread, ThreadId, TimelineItem, WorkMode,
+    WorkspaceSnapshot, WorkspaceStrategy,
+};
+
+const SCHEMA_VERSION: i32 = 1;
+const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryAuditEntry {
+    pub timestamp: String,
+    pub operation: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DbStats {
+    pub path_label: String,
+    pub journal_mode: String,
+    pub projects: usize,
+    pub threads: usize,
+    pub timeline_items: usize,
+    pub diff_files: usize,
+    pub recent_queries: Vec<QueryAuditEntry>,
+}
+
+/// Thread-safe SQLite store powered by workspace-unified `rusqlite` (bundled + WAL).
+#[derive(Clone)]
+pub struct DesktopDb {
+    conn: Arc<Mutex<Connection>>,
+    path_label: String,
+}
+
+impl DesktopDb {
+    pub fn open_file(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed creating db dir {}", parent.display()))?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("failed opening sqlite db at {}", path.display()))?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            path_label: path.display().to_string(),
+        };
+        db.configure_and_migrate(true)?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().context("failed opening in-memory sqlite db")?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            path_label: ":memory:".to_string(),
+        };
+        db.configure_and_migrate(false)?;
+        Ok(db)
+    }
+
+    pub fn path_label(&self) -> &str {
+        &self.path_label
+    }
+
+    fn configure_and_migrate(&self, enable_wal: bool) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        if enable_wal {
+            let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
+        }
+        let version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        if version < SCHEMA_VERSION {
+            conn.execute_batch(MIGRATION_0001)
+                .context("failed applying 0001_init.sql migration")?;
+            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            Self::record_audit(&conn, "MIGRATE", "Applied 0001_init.sql (schema v1)");
+        }
+        Ok(())
+    }
+
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| anyhow!("sqlite connection mutex poisoned"))
+    }
+
+    fn record_audit(conn: &Connection, op: &str, detail: &str) {
+        let ts = Utc::now().format("%H:%M:%S").to_string();
+        let _ = conn.execute(
+            "INSERT INTO query_audit (timestamp, operation, detail) VALUES (?1, ?2, ?3)",
+            params![ts, op, detail],
+        );
+        let _ = conn.execute(
+            "DELETE FROM query_audit WHERE id NOT IN (SELECT id FROM query_audit ORDER BY id DESC LIMIT 40)",
+            [],
+        );
+    }
+
+    pub fn seed_snapshot(&self, snapshot: &WorkspaceSnapshot) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+
+        tx.execute("DELETE FROM diff_files", [])?;
+        tx.execute("DELETE FROM timeline_items", [])?;
+        tx.execute("DELETE FROM threads", [])?;
+        tx.execute("DELETE FROM projects", [])?;
+
+        for (idx, proj) in snapshot.projects.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    proj.id,
+                    proj.name,
+                    proj.root_path,
+                    proj.default_branch,
+                    proj.git_remote,
+                    i32::from(proj.collapsed),
+                    idx as i64,
+                ],
+            )?;
+        }
+
+        for (idx, thread) in snapshot.threads.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO threads (
+                    id, project_id, title, pinned, status_json, work_mode_json,
+                    workspace_strategy_json, model_id, reasoning_effort_json,
+                    context_used_tokens, context_limit_tokens, diff_added, diff_removed,
+                    updated_at, unread, sort_order
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    thread.id,
+                    thread.project_id,
+                    thread.title,
+                    i32::from(thread.pinned),
+                    serde_json::to_string(&thread.status)?,
+                    serde_json::to_string(&thread.work_mode)?,
+                    serde_json::to_string(&thread.workspace_strategy)?,
+                    thread.model_id,
+                    serde_json::to_string(&thread.reasoning_effort)?,
+                    thread.context_used_tokens as i64,
+                    thread.context_limit_tokens as i64,
+                    thread.diff_added as i64,
+                    thread.diff_removed as i64,
+                    thread.updated_at,
+                    i32::from(thread.unread),
+                    idx as i64,
+                ],
+            )?;
+        }
+
+        for (thread_id, items) in &snapshot.timelines {
+            for (pos, item) in items.iter().enumerate() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO timeline_items (id, thread_id, position, payload_json)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        format!("{thread_id}::{}", item.id()),
+                        thread_id,
+                        pos as i64,
+                        serde_json::to_string(item)?,
+                    ],
+                )?;
+            }
+        }
+
+        for (thread_id, files) in &snapshot.diffs {
+            for file in files {
+                tx.execute(
+                    "INSERT OR REPLACE INTO diff_files (id, thread_id, file_path, payload_json)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        format!("{thread_id}::{}", file.id),
+                        thread_id,
+                        file.path,
+                        serde_json::to_string(file)?,
+                    ],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Self::record_audit(
+            &conn,
+            "SEED",
+            &format!(
+                "Seeded {} projects, {} threads",
+                snapshot.projects.len(),
+                snapshot.threads.len()
+            ),
+        );
+        Ok(())
+    }
+
+    pub fn load_workspace(&self) -> Result<Option<WorkspaceSnapshot>> {
+        let conn = self.lock_conn()?;
+        let mut proj_stmt = conn.prepare(
+            "SELECT id, name, root_path, default_branch, git_remote, collapsed
+             FROM projects ORDER BY sort_order ASC",
+        )?;
+        let projects: Vec<Project> = proj_stmt
+            .query_map([], |row| {
+                Ok(Project {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    root_path: row.get(2)?,
+                    default_branch: row.get(3)?,
+                    git_remote: row.get(4)?,
+                    collapsed: row.get::<_, i32>(5)? != 0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        if projects.is_empty() {
+            return Ok(None);
+        }
+
+        let mut thread_stmt = conn.prepare(
+            "SELECT id, project_id, title, pinned, status_json, work_mode_json,
+                    workspace_strategy_json, model_id, reasoning_effort_json,
+                    context_used_tokens, context_limit_tokens, diff_added, diff_removed,
+                    updated_at, unread
+             FROM threads ORDER BY sort_order ASC",
+        )?;
+        let mut threads = Vec::new();
+        let rows = thread_stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i32>(3)? != 0,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, i64>(9)? as u64,
+                row.get::<_, i64>(10)? as u64,
+                row.get::<_, i64>(11)? as usize,
+                row.get::<_, i64>(12)? as usize,
+                row.get::<_, String>(13)?,
+                row.get::<_, i32>(14)? != 0,
+            ))
+        })?;
+
+        for row in rows {
+            let (
+                id,
+                project_id,
+                title,
+                pinned,
+                status_json,
+                work_mode_json,
+                strategy_json,
+                model_id,
+                effort_json,
+                context_used_tokens,
+                context_limit_tokens,
+                diff_added,
+                diff_removed,
+                updated_at,
+                unread,
+            ) = row?;
+            threads.push(Thread {
+                id,
+                project_id,
+                title,
+                pinned,
+                status: serde_json::from_str::<SessionStatus>(&status_json)?,
+                work_mode: serde_json::from_str::<WorkMode>(&work_mode_json)?,
+                workspace_strategy: serde_json::from_str::<WorkspaceStrategy>(&strategy_json)?,
+                model_id,
+                reasoning_effort: serde_json::from_str::<ReasoningEffort>(&effort_json)?,
+                context_used_tokens,
+                context_limit_tokens,
+                diff_added,
+                diff_removed,
+                updated_at,
+                unread,
+            });
+        }
+
+        let mut timelines: HashMap<ThreadId, Vec<TimelineItem>> = HashMap::new();
+        let mut tl_stmt = conn.prepare(
+            "SELECT thread_id, payload_json FROM timeline_items ORDER BY position ASC",
+        )?;
+        let tl_rows = tl_stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in tl_rows {
+            let (thread_id, payload) = row?;
+            let item: TimelineItem = serde_json::from_str(&payload)?;
+            timelines.entry(thread_id).or_default().push(item);
+        }
+
+        let mut diffs: HashMap<ThreadId, Vec<DiffFile>> = HashMap::new();
+        let mut diff_stmt = conn.prepare("SELECT thread_id, payload_json FROM diff_files")?;
+        let diff_rows = diff_stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in diff_rows {
+            let (thread_id, payload) = row?;
+            let file: DiffFile = serde_json::from_str(&payload)?;
+            diffs.entry(thread_id).or_default().push(file);
+        }
+
+        let active_thread_id = threads.first().map(|t| t.id.clone());
+        Self::record_audit(
+            &conn,
+            "LOAD",
+            &format!("Loaded {} projects, {} threads", projects.len(), threads.len()),
+        );
+
+        Ok(Some(WorkspaceSnapshot {
+            projects,
+            threads,
+            active_thread_id,
+            timelines,
+            diffs,
+            queued_messages: HashMap::new(),
+            open_diff_panel: false,
+            open_terminal: false,
+        }))
+    }
+
+    pub fn upsert_thread(&self, thread: &Thread) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO threads (
+                id, project_id, title, pinned, status_json, work_mode_json,
+                workspace_strategy_json, model_id, reasoning_effort_json,
+                context_used_tokens, context_limit_tokens, diff_added, diff_removed,
+                updated_at, unread, sort_order
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                pinned = excluded.pinned,
+                status_json = excluded.status_json,
+                work_mode_json = excluded.work_mode_json,
+                workspace_strategy_json = excluded.workspace_strategy_json,
+                model_id = excluded.model_id,
+                reasoning_effort_json = excluded.reasoning_effort_json,
+                context_used_tokens = excluded.context_used_tokens,
+                context_limit_tokens = excluded.context_limit_tokens,
+                diff_added = excluded.diff_added,
+                diff_removed = excluded.diff_removed,
+                updated_at = excluded.updated_at,
+                unread = excluded.unread",
+            params![
+                thread.id,
+                thread.project_id,
+                thread.title,
+                i32::from(thread.pinned),
+                serde_json::to_string(&thread.status)?,
+                serde_json::to_string(&thread.work_mode)?,
+                serde_json::to_string(&thread.workspace_strategy)?,
+                thread.model_id,
+                serde_json::to_string(&thread.reasoning_effort)?,
+                thread.context_used_tokens as i64,
+                thread.context_limit_tokens as i64,
+                thread.diff_added as i64,
+                thread.diff_removed as i64,
+                thread.updated_at,
+                i32::from(thread.unread),
+            ],
+        )?;
+        Self::record_audit(&conn, "UPSERT_THREAD", &thread.id);
+        Ok(())
+    }
+
+    pub fn delete_thread(&self, thread_id: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
+        Self::record_audit(&conn, "DELETE_THREAD", thread_id);
+        Ok(())
+    }
+
+    pub fn reset_all(&self) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute_batch(
+            "DELETE FROM diff_files; DELETE FROM timeline_items; DELETE FROM threads; DELETE FROM projects;",
+        )?;
+        Self::record_audit(&conn, "RESET", "Cleared all workspace tables");
+        Ok(())
+    }
+
+    pub fn stats(&self) -> Result<DbStats> {
+        let conn = self.lock_conn()?;
+        let journal_mode: String =
+            conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
+        let projects: i64 = conn.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))?;
+        let threads: i64 = conn.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))?;
+        let timeline_items: i64 =
+            conn.query_row("SELECT COUNT(*) FROM timeline_items", [], |r| r.get(0))?;
+        let diff_files: i64 =
+            conn.query_row("SELECT COUNT(*) FROM diff_files", [], |r| r.get(0))?;
+
+        let mut stmt = conn.prepare(
+            "SELECT timestamp, operation, detail FROM query_audit ORDER BY id DESC LIMIT 12",
+        )?;
+        let recent_queries = stmt
+            .query_map([], |row| {
+                Ok(QueryAuditEntry {
+                    timestamp: row.get(0)?,
+                    operation: row.get(1)?,
+                    detail: row.get(2)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        Ok(DbStats {
+            path_label: self.path_label.clone(),
+            journal_mode,
+            projects: projects as usize,
+            threads: threads as usize,
+            timeline_items: timeline_items as usize,
+            diff_files: diff_files as usize,
+            recent_queries,
+        })
+    }
+
+    /// Async Tokio wrapper using `spawn_blocking` for background persistence.
+    pub async fn seed_snapshot_async(&self, snapshot: WorkspaceSnapshot) -> Result<()> {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || db.seed_snapshot(&snapshot))
+            .await
+            .context("tokio spawn_blocking panicked")?
+    }
+
+    pub async fn open_or_fallback(path: PathBuf, in_memory: bool) -> Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            if in_memory {
+                Self::open_in_memory()
+            } else {
+                Self::open_file(&path).or_else(|_| Self::open_in_memory())
+            }
+        })
+        .await
+        .context("tokio spawn_blocking panicked")?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{PresetId, build_preset_snapshot};
+
+    #[test]
+    fn sqlite_wal_file_migrations_and_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("desktop_test.db");
+        let db = DesktopDb::open_file(&db_path).expect("open file db");
+
+        let snap = build_preset_snapshot(PresetId::MultiFileDiffAndCheckpoints);
+        db.seed_snapshot(&snap).expect("seed snapshot");
+
+        let stats = db.stats().expect("stats");
+        assert_eq!(stats.journal_mode.to_lowercase(), "wal");
+        assert_eq!(stats.projects, snap.projects.len());
+        assert_eq!(stats.threads, snap.threads.len());
+        assert!(stats.timeline_items > 0);
+        assert!(stats.diff_files > 0);
+
+        let loaded = db.load_workspace().expect("load").expect("non-empty");
+        assert_eq!(loaded.projects.len(), snap.projects.len());
+        assert_eq!(loaded.threads.len(), snap.threads.len());
+
+        let first_id = loaded.threads[0].id.clone();
+        db.delete_thread(&first_id).expect("delete thread");
+        let after_del = db.stats().expect("stats after delete");
+        assert_eq!(after_del.threads, snap.threads.len() - 1);
+
+        db.reset_all().expect("reset");
+        let empty = db.load_workspace().expect("load empty");
+        assert!(empty.is_none());
+    }
+
+    #[tokio::test]
+    async fn tokio_async_seed_all_presets() {
+        let db = DesktopDb::open_in_memory().expect("in-memory db");
+        for preset in PresetId::ALL {
+            let snap = build_preset_snapshot(preset);
+            db.seed_snapshot_async(snap.clone()).await.expect("async seed");
+            let stats = db.stats().expect("stats");
+            assert_eq!(stats.projects, snap.projects.len());
+            assert_eq!(stats.threads, snap.threads.len());
+        }
+    }
+}

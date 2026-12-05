@@ -1,6 +1,6 @@
 # AGENTS.md — qioqio-harness Repository Navigation Map
 
-Rust Edition 2024 10-crate workspace (`qioqio-*`, binary `qioqio-harness`, env `QIOQIO_*`). Zero RAG/vector DBs; zero `cdylib`.
+Rust Edition 2024 11-crate workspace (`qioqio-*`, binaries `qioqio-harness` & `qioqio-desktop`, env `QIOQIO_*`). Zero RAG/vector DBs; zero `cdylib`.
 
 ## Workspace Crates (`crates/`)
 - `crates/core/` (`qioqio-core`): Frozen microkernel. `EventEnvelope`/`JsonlTreeEventLog`, `LlmProvider`, `ToolRegistry`, `BlackboardStore`, `SandboxProvider`, `HarnessPlugin`, `PluginManager`, `HarnessEngine`. Zero third-party SDK types.
@@ -13,6 +13,7 @@ Rust Edition 2024 10-crate workspace (`qioqio-*`, binary `qioqio-harness`, env `
 - `crates/profiles/` (`qioqio-profiles`): 5-layer TOML loader (`$unset`/`$append`, `$QIOQIO_HOME`, `UserAuxConfig`), 4-D `TaskRecommender`.
 - `crates/evals/` (`qioqio-evals`): Offline ablation & Deletion Test runner (`Pass@1`, `pass^k`, comparison delta).
 - `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): 13 CLI subcommands (incl. headless `curate`), `src/{commands.rs,auth/,i18n/,policy/,wiring/}`, `src/ui_core/` (headless protocol & `ComposerCore`), `src/ui_iocraft/` (`iocraft` + `syntect` inline streaming UI), `src/interactive/` (`InteractiveSessionController`, `LiveEngineBackendHook`, `ChannelHitlApprover`, `rustyline` plain REPL, `SharedLogSink`, `interception`, `distill`), opaque-box `e2e_*` suites (`tests/`).
+- `crates/desktop/` (`qioqio-desktop` -> `qioqio-desktop`): GPUI + `gpui-kit` desktop client replicating the T3 Code UI (`TitleBar`, `Sidebar`, `ChatView`, `MessagesTimeline`, `ChatComposer`, `DiffPanel`, `ThreadTerminalDrawer`, `CommandPalette`, `SettingsModal`, `GitModal`) with a 5-tab Developer Panel, 10 mock presets, `rusqlite` WAL persistence, TOML config, `reqwest` mock transport, `tracing` ring logs, `pulldown-cmark`, `tree-sitter`, and `alacritty_terminal`.
 
 ## Profiles, Evals & Fixtures
 - `profiles/models/`: `claude.toml`, `openai-codex.toml`, `deepseek-gemini.toml`.

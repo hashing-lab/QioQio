@@ -1,0 +1,1874 @@
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, ClipboardItem, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px, rgb, rgba,
+};
+
+use crate::domain::*;
+use crate::infra::markdown::{MarkdownBlock, TextSpan, parse_markdown};
+use crate::infra::syntax::SyntaxHighlighter;
+use crate::state::AppState;
+use crate::theme::T3Palette;
+
+/// Official T3 Code `--chat-content-max-width: 46rem` (736px).
+const CHAT_MAX_WIDTH: f32 = 736.0;
+
+/// Maximum circular dots rendered simultaneously on the left timeline rail.
+/// Longer conversations switch to a focus-centered sliding window with tapered edge dots.
+const MAX_VISIBLE_DOTS: usize = 15;
+
+#[derive(Clone)]
+struct TimelineDot {
+    scroll_idx: usize,
+    item_id: String,
+    tooltip: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct VisibleDotSlot {
+    dot_idx: usize,
+    diameter_px: f32,
+    dimmed: bool,
+}
+
+fn compute_visible_dot_window(
+    total: usize,
+    active_idx: usize,
+    max_visible: usize,
+) -> Vec<VisibleDotSlot> {
+    if total == 0 || max_visible == 0 {
+        return Vec::new();
+    }
+    if total <= max_visible {
+        return (0..total)
+            .map(|dot_idx| VisibleDotSlot {
+                dot_idx,
+                diameter_px: 7.0,
+                dimmed: false,
+            })
+            .collect();
+    }
+
+    let clamped_active = active_idx.min(total - 1);
+    let half = max_visible / 2;
+    let max_start = total - max_visible;
+    let start = clamped_active.saturating_sub(half).min(max_start);
+    let end = start + max_visible;
+    let has_more_above = start > 0;
+    let has_more_below = end < total;
+    let visible_len = end - start;
+
+    (0..visible_len)
+        .map(|pos| {
+            let dot_idx = start + pos;
+            if dot_idx == clamped_active {
+                VisibleDotSlot {
+                    dot_idx,
+                    diameter_px: 7.0,
+                    dimmed: false,
+                }
+            } else if (has_more_above && pos == 0) || (has_more_below && pos + 1 == visible_len) {
+                VisibleDotSlot {
+                    dot_idx,
+                    diameter_px: 4.0,
+                    dimmed: true,
+                }
+            } else if (has_more_above && pos == 1) || (has_more_below && pos + 2 == visible_len) {
+                VisibleDotSlot {
+                    dot_idx,
+                    diameter_px: 5.5,
+                    dimmed: true,
+                }
+            } else {
+                VisibleDotSlot {
+                    dot_idx,
+                    diameter_px: 7.0,
+                    dimmed: false,
+                }
+            }
+        })
+        .collect()
+}
+
+pub fn render_messages_timeline(
+    app_state: &Entity<AppState>,
+    scroll_handle: &ScrollHandle,
+    palette: &T3Palette,
+    _window: &mut Window,
+    cx: &App,
+) -> impl IntoElement {
+    let store = &app_state.read(cx).store;
+    let items: Vec<TimelineItem> = store.active_timeline().to_vec();
+    let highlighter = store.highlighter.clone();
+    let focused_id = store.focused_timeline_item_id.clone();
+
+    let mut prompt_num = 0usize;
+    let dots: Vec<TimelineDot> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| match item {
+            TimelineItem::UserMessage { id, text, .. } => {
+                prompt_num += 1;
+                let snippet: String = text.chars().take(60).collect();
+                Some(TimelineDot {
+                    scroll_idx: idx,
+                    item_id: id.clone(),
+                    tooltip: format!("Prompt #{prompt_num} · {snippet}"),
+                })
+            }
+            TimelineItem::CheckpointMarker {
+                id,
+                turn_index,
+                summary,
+                ..
+            } => Some(TimelineDot {
+                scroll_idx: idx,
+                item_id: id.clone(),
+                tooltip: format!("Checkpoint #{turn_index} · {summary}"),
+            }),
+            TimelineItem::ApprovalCard { id, tool_name, .. } => Some(TimelineDot {
+                scroll_idx: idx,
+                item_id: id.clone(),
+                tooltip: format!("Approval · {tool_name}"),
+            }),
+            TimelineItem::AskUserCard { id, question, .. } => {
+                let snippet: String = question.chars().take(54).collect();
+                Some(TimelineDot {
+                    scroll_idx: idx,
+                    item_id: id.clone(),
+                    tooltip: format!("Question · {snippet}"),
+                })
+            }
+            TimelineItem::ProposedPlanCard { id, title, .. } => Some(TimelineDot {
+                scroll_idx: idx,
+                item_id: id.clone(),
+                tooltip: format!("Plan · {title}"),
+            }),
+            TimelineItem::ErrorBanner {
+                id,
+                title,
+                dismissed: false,
+                ..
+            } => Some(TimelineDot {
+                scroll_idx: idx,
+                item_id: id.clone(),
+                tooltip: format!("Error · {title}"),
+            }),
+            TimelineItem::AssistantTurn { .. }
+            | TimelineItem::ErrorBanner {
+                dismissed: true, ..
+            } => None,
+        })
+        .collect();
+
+    let total_dots = dots.len();
+    let active_idx = if total_dots == 0 {
+        0
+    } else if let Some(idx) = focused_id
+        .as_deref()
+        .and_then(|fid| dots.iter().position(|d| d.item_id == fid))
+    {
+        idx
+    } else {
+        let max_y = f32::from(scroll_handle.max_offset().y);
+        if max_y > 1.0 {
+            let cur_y = (-f32::from(scroll_handle.offset().y)).clamp(0.0, max_y);
+            let ratio = (cur_y / max_y).clamp(0.0, 1.0);
+            ((ratio * (total_dots.saturating_sub(1)) as f32).round() as usize)
+                .min(total_dots.saturating_sub(1))
+        } else {
+            0
+        }
+    };
+
+    let visible_slots = compute_visible_dot_window(total_dots, active_idx, MAX_VISIBLE_DOTS);
+
+    // Minimalist monochrome dot colors matching reference design
+    let (dot_inactive, dot_dimmed, dot_hover, dot_active): (Hsla, Hsla, Hsla, Hsla) =
+        if palette.is_dark {
+            (
+                rgb(0x323238).into(),
+                rgba(0x32323888).into(),
+                rgb(0x71717a).into(),
+                rgb(0xd4d4d8).into(),
+            )
+        } else {
+            (
+                rgb(0xdcdce0).into(),
+                rgba(0xdcdce099).into(),
+                rgb(0xa1a1aa).into(),
+                rgb(0x6e6e73).into(),
+            )
+        };
+
+    let st_scroll_sync = app_state.clone();
+    let rail_dots = dots.clone();
+    let rail_handle = scroll_handle.clone();
+    let st_rail_wheel = app_state.clone();
+
+    h_flex()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .items_stretch()
+        .overflow_hidden()
+        .bg(palette.bg_canvas)
+        // Left-side minimalist floating circular dot rail with generous breathing room on both sides
+        .when(total_dots >= 2, |this| {
+            this.child(
+                v_flex()
+                    .id("timeline-dot-rail")
+                    .w(px(44.0))
+                    .h_full()
+                    .min_h_0()
+                    .flex_shrink_0()
+                    .pl_3()
+                    .pr_2()
+                    .items_center()
+                    .justify_center()
+                    .on_scroll(move |event, _, cx| {
+                        let dy = f32::from(event.delta.pixel_delta(px(20.0)).y);
+                        if dy.abs() < 0.5 || rail_dots.is_empty() {
+                            return;
+                        }
+                        let next_idx = if dy < 0.0 {
+                            (active_idx + 1).min(rail_dots.len() - 1)
+                        } else {
+                            active_idx.saturating_sub(1)
+                        };
+                        if next_idx != active_idx {
+                            let target = &rail_dots[next_idx];
+                            rail_handle.scroll_to_item(target.scroll_idx);
+                            let id = target.item_id.clone();
+                            st_rail_wheel.update(cx, |s, cx| {
+                                s.store.focused_timeline_item_id = Some(id);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .items_center()
+                            .children(visible_slots.into_iter().map(|slot| {
+                                let dot = &dots[slot.dot_idx];
+                                let is_active = slot.dot_idx == active_idx;
+                                let handle = scroll_handle.clone();
+                                let st = app_state.clone();
+                                let item_id = dot.item_id.clone();
+                                let scroll_idx = dot.scroll_idx;
+                                let tip = format!(
+                                    "{} / {} · {}",
+                                    slot.dot_idx + 1,
+                                    total_dots,
+                                    dot.tooltip
+                                );
+                                let group_name: SharedString =
+                                    format!("tl-dot-grp-{scroll_idx}").into();
+
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("tl-dot-{scroll_idx}").into(),
+                                    ))
+                                    .group(group_name.clone())
+                                    .cursor_pointer()
+                                    .w(px(28.0))
+                                    .h(px(16.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tip.clone()).build(window, cx)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        handle.scroll_to_item(scroll_idx);
+                                        let id = item_id.clone();
+                                        st.update(cx, |s, cx| {
+                                            s.store.focused_timeline_item_id = Some(id);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .size(px(slot.diameter_px))
+                                            .rounded_full()
+                                            .bg(if is_active {
+                                                dot_active
+                                            } else if slot.dimmed {
+                                                dot_dimmed
+                                            } else {
+                                                dot_inactive
+                                            })
+                                            .when(!is_active, |circle| {
+                                                circle.group_hover(group_name, |s| s.bg(dot_hover))
+                                            }),
+                                    )
+                            })),
+                    ),
+            )
+        })
+        .child(
+            // Fixed-height bounded viewport wrapper so the inner `overflow_y_scroll()`
+            // container never expands its flex row to match content height.
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    v_flex()
+                        .id("messages-timeline-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
+                        .track_scroll(scroll_handle)
+                        .on_scroll(move |_, _, cx| {
+                            st_scroll_sync.update(cx, |s, cx| {
+                                if s.store.focused_timeline_item_id.take().is_some() {
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .pl(if total_dots >= 2 { px(12.0) } else { px(24.0) })
+                        .pr_8()
+                        .py_6()
+                        .gap_5()
+                        .children(items.into_iter().map(|item| {
+                            div()
+                                .flex_shrink_0()
+                                .w_full()
+                                .max_w(px(CHAT_MAX_WIDTH))
+                                .mx_auto()
+                                .child(render_timeline_item(
+                                    app_state,
+                                    item,
+                                    &highlighter,
+                                    palette,
+                                ))
+                        })),
+                ),
+        )
+}
+
+/// Centered Mac T3 Code empty-thread headline shown directly above the centered Composer (Images 3 & 5).
+pub fn render_empty_hero_header(
+    app_state: &Entity<AppState>,
+    palette: &T3Palette,
+    cx: &App,
+) -> impl IntoElement {
+    let store = &app_state.read(cx).store;
+    let project_name = store
+        .active_project()
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "workspace".to_string());
+    let quick_chips = [
+        ("Streaming turn", PresetId::ActiveStreamingTurn),
+        ("Tool storm", PresetId::ToolExecutionStorm),
+        ("High-risk approval", PresetId::PendingHighRiskApproval),
+        ("Plan review", PresetId::PlanModeReview),
+        ("Multi-file diff", PresetId::MultiFileDiffAndCheckpoints),
+    ];
+    let st_scratch = app_state.clone();
+
+    v_flex()
+        .w_full()
+        .items_center()
+        .pb_4()
+        .gap_2()
+        .child(
+            div()
+                .text_size(px(26.0))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .child(format!("What should we build in {project_name}?")),
+        )
+        .child(
+            div()
+                .id("hero-start-without-project")
+                .cursor_pointer()
+                .text_xs()
+                .text_color(palette.text_muted)
+                .hover(|s| s.text_color(palette.text_secondary))
+                .on_click(move |_, _, cx| {
+                    st_scratch.update(cx, |s, cx| {
+                        s.store.onboarding_open = true;
+                        cx.notify();
+                    });
+                })
+                .child("or open Welcome & Agent setup"),
+        )
+        .child(
+            h_flex()
+                .pt_2()
+                .flex_wrap()
+                .justify_center()
+                .gap_1p5()
+                .children(quick_chips.into_iter().map(|(label, preset)| {
+                    let st = app_state.clone();
+                    div()
+                        .id(ElementId::Name(format!("empty-chip-{preset:?}").into()))
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_full()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border)
+                        .text_size(px(11.0))
+                        .text_color(palette.text_muted)
+                        .hover(|s| {
+                            s.bg(palette.bg_surface_elevated)
+                                .text_color(palette.text_primary)
+                                .border_color(palette.border_focus)
+                        })
+                        .on_click(move |_, _, cx| {
+                            st.update(cx, |s, cx| {
+                                s.store.apply_preset(preset);
+                                cx.notify();
+                            });
+                        })
+                        .child(label)
+                })),
+        )
+}
+
+fn render_timeline_item(
+    app_state: &Entity<AppState>,
+    item: TimelineItem,
+    highlighter: &SyntaxHighlighter,
+    palette: &T3Palette,
+) -> AnyElement {
+    match item {
+        TimelineItem::UserMessage {
+            id,
+            text,
+            chips,
+            timestamp,
+        } => render_user_message(&id, &text, &chips, &timestamp, palette).into_any_element(),
+        TimelineItem::AssistantTurn {
+            id,
+            model_id,
+            thinking,
+            work_log,
+            work_log_collapsed,
+            markdown,
+            is_streaming,
+            duration_ms,
+            tokens_in,
+            tokens_out,
+            cached_tokens,
+            cost_usd,
+        } => render_assistant_turn(
+            app_state,
+            &id,
+            &model_id,
+            thinking,
+            work_log,
+            work_log_collapsed,
+            &markdown,
+            is_streaming,
+            duration_ms,
+            tokens_in,
+            tokens_out,
+            cached_tokens,
+            cost_usd,
+            highlighter,
+            palette,
+        )
+        .into_any_element(),
+        TimelineItem::CheckpointMarker {
+            id,
+            turn_index,
+            git_ref,
+            files_changed,
+            added,
+            removed,
+            summary,
+        } => render_checkpoint_marker(
+            app_state,
+            &id,
+            turn_index,
+            &git_ref,
+            files_changed,
+            added,
+            removed,
+            &summary,
+            palette,
+        )
+        .into_any_element(),
+        TimelineItem::ApprovalCard {
+            id,
+            tier,
+            tool_name,
+            target,
+            preview,
+            reason,
+            resolution,
+        } => render_approval_card(
+            app_state, &id, tier, &tool_name, &target, &preview, &reason, resolution, palette,
+        )
+        .into_any_element(),
+        TimelineItem::AskUserCard {
+            id,
+            question,
+            options,
+            selected_ids,
+            submitted,
+            ..
+        } => render_ask_user_card(
+            app_state,
+            &id,
+            &question,
+            &options,
+            &selected_ids,
+            submitted,
+            palette,
+        )
+        .into_any_element(),
+        TimelineItem::ProposedPlanCard {
+            id,
+            title,
+            markdown,
+            steps,
+            status,
+        } => render_plan_card(
+            app_state,
+            &id,
+            &title,
+            &markdown,
+            &steps,
+            status,
+            highlighter,
+            palette,
+        )
+        .into_any_element(),
+        TimelineItem::ErrorBanner {
+            id,
+            error_kind,
+            title,
+            detail,
+            recoverable,
+            dismissed,
+        } => {
+            if dismissed {
+                div().into_any_element()
+            } else {
+                render_error_banner(
+                    app_state,
+                    &id,
+                    error_kind,
+                    &title,
+                    &detail,
+                    recoverable,
+                    palette,
+                )
+                .into_any_element()
+            }
+        }
+    }
+}
+
+fn render_user_message(
+    id: &str,
+    text: &str,
+    chips: &[ContextChip],
+    timestamp: &str,
+    palette: &T3Palette,
+) -> impl IntoElement {
+    v_flex()
+        .id(ElementId::Name(format!("usr-{id}").into()))
+        .w_full()
+        .items_end()
+        .child(
+            v_flex()
+                .max_w(px(620.0))
+                .px_4()
+                .py_3()
+                .gap_2()
+                .rounded_2xl()
+                .bg(palette.bg_message_user)
+                .when(!chips.is_empty(), |this| {
+                    this.child(h_flex().flex_wrap().gap_1p5().children(chips.iter().map(|chip| {
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded_md()
+                            .bg(palette.bg_surface)
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(
+                                Icon::new(LucideIcon::FileText)
+                                    .size(px(11.0))
+                                    .text_color(palette.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(palette.accent)
+                                    .child(chip.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(palette.text_muted)
+                                    .child(chip.detail.clone()),
+                            )
+                    })))
+                })
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .text_color(palette.text_primary)
+                        .child(text.to_string()),
+                )
+                .child(
+                    h_flex().justify_end().child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(palette.text_muted)
+                            .child(timestamp.to_string()),
+                    ),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_assistant_turn(
+    app_state: &Entity<AppState>,
+    id: &str,
+    model_id: &str,
+    thinking: Option<ThinkingBlock>,
+    work_log: Vec<WorkLogEntry>,
+    work_log_collapsed: bool,
+    markdown: &str,
+    is_streaming: bool,
+    duration_ms: u64,
+    tokens_in: u64,
+    tokens_out: u64,
+    cached_tokens: u64,
+    cost_usd: f64,
+    highlighter: &SyntaxHighlighter,
+    palette: &T3Palette,
+) -> impl IntoElement {
+    let blocks = parse_markdown(markdown);
+    let turn_id_thinking = id.to_string();
+    let turn_id_wl = id.to_string();
+    let st_think = app_state.clone();
+    let st_wl = app_state.clone();
+    let copy_text = markdown.to_string();
+
+    v_flex()
+        .w_full()
+        .gap_3()
+        // Clean T3 Code Thinking / Working row (Image 6)
+        .when_some(thinking, |this, tb| {
+            this.child(
+                v_flex()
+                    .gap_1p5()
+                    .when(tb.is_active, |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(format!(
+                                    "Working for {:.0}s",
+                                    tb.duration_ms as f64 / 1000.0
+                                )),
+                        )
+                        .child(div().h(px(1.0)).w_full().bg(palette.border_subtle))
+                    })
+                    .child(
+                        h_flex()
+                            .id(ElementId::Name(format!("think-hdr-{id}").into()))
+                            .cursor_pointer()
+                            .items_center()
+                            .gap_1p5()
+                            .on_click(move |_, _, cx| {
+                                let tid = turn_id_thinking.clone();
+                                st_think.update(cx, |s, cx| {
+                                    s.store.toggle_thinking_expanded(&tid);
+                                    cx.notify();
+                                });
+                            })
+                            .child(
+                                Icon::new(if tb.is_active {
+                                    LucideIcon::Brain
+                                } else if tb.expanded {
+                                    LucideIcon::ChevronDown
+                                } else {
+                                    LucideIcon::ChevronRight
+                                })
+                                .size(px(13.0))
+                                .text_color(palette.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if tb.is_active {
+                                        palette.text_primary
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .child(if tb.is_active {
+                                        "Thinking".to_string()
+                                    } else {
+                                        format!(
+                                            "Thought for {:.1}s",
+                                            tb.duration_ms as f64 / 1000.0
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(tb.expanded, |box_el| {
+                        box_el.child(
+                            div()
+                                .pl_4()
+                                .border_l_2()
+                                .border_color(palette.border)
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(tb.text),
+                        )
+                    }),
+            )
+        })
+        // Grouped WorkLog accordion ("Worked for Xs · N steps")
+        .when(!work_log.is_empty(), |this| {
+            let total_ms: u64 = work_log.iter().map(|w| w.duration_ms).sum();
+            let running = work_log
+                .iter()
+                .filter(|w| w.status == ToolStatus::Running)
+                .count();
+            let step_count = work_log.len();
+            this.child(
+                v_flex()
+                    .rounded_xl()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .child(
+                        h_flex()
+                            .id(ElementId::Name(format!("wl-hdr-{id}").into()))
+                            .cursor_pointer()
+                            .px_3()
+                            .py_2()
+                            .items_center()
+                            .justify_between()
+                            .on_click(move |_, _, cx| {
+                                let tid = turn_id_wl.clone();
+                                st_wl.update(cx, |s, cx| {
+                                    s.store.toggle_work_log_collapsed(&tid);
+                                    cx.notify();
+                                });
+                            })
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(if work_log_collapsed {
+                                            LucideIcon::ChevronRight
+                                        } else {
+                                            LucideIcon::ChevronDown
+                                        })
+                                        .size(px(12.0))
+                                        .text_color(palette.text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(palette.text_secondary)
+                                            .child(if running > 0 {
+                                                format!(
+                                                    "Working ({running} active · {step_count} steps)"
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Worked for {:.1}s · {step_count} steps",
+                                                    total_ms as f64 / 1000.0
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .when(!work_log_collapsed, |box_el| {
+                        box_el.child(
+                            v_flex()
+                                .border_t_1()
+                                .border_color(palette.border_subtle)
+                                .children(work_log.into_iter().map(|entry| {
+                                    render_work_log_row(app_state, id, entry, palette)
+                                })),
+                        )
+                    }),
+            )
+        })
+        // Markdown Body
+        .child(
+            v_flex()
+                .gap_2p5()
+                .children(blocks.into_iter().enumerate().map(|(idx, block)| {
+                    render_markdown_block(&format!("{id}-md-{idx}"), block, highlighter, palette)
+                }))
+                .when(is_streaming, |this| {
+                    this.child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().w(px(6.0)).h(px(14.0)).rounded_xs().bg(palette.accent))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("Streaming..."),
+                            ),
+                    )
+                }),
+        )
+        // Quiet Turn Metadata Footer
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(11.0))
+                        .text_color(palette.text_muted)
+                        .child(model_id.to_string())
+                        .child(format!("{:.1}s", duration_ms as f64 / 1000.0))
+                        .child(format!(
+                            "{tokens_in} in · {tokens_out} out ({cached_tokens} cached)"
+                        ))
+                        .child(format!("${cost_usd:.3}")),
+                )
+                .child(
+                    Button::new(ElementId::Name(format!("copy-turn-{id}").into()))
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(LucideIcon::Copy))
+                        .label("Copy")
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        }),
+                ),
+        )
+}
+
+fn render_work_log_row(
+    app_state: &Entity<AppState>,
+    turn_id: &str,
+    entry: WorkLogEntry,
+    palette: &T3Palette,
+) -> impl IntoElement {
+    let tid = turn_id.to_string();
+    let eid = entry.id.clone();
+    let st = app_state.clone();
+    let st_diff = app_state.clone();
+
+    let status_color = match entry.status {
+        ToolStatus::Running => palette.accent,
+        ToolStatus::Success => palette.success,
+        ToolStatus::Failed => palette.danger,
+    };
+    let icon = match entry.kind {
+        ToolKind::Read => LucideIcon::FileText,
+        ToolKind::Search => LucideIcon::Search,
+        ToolKind::Edit | ToolKind::Write => LucideIcon::FileCode,
+        ToolKind::Bash => LucideIcon::Terminal,
+        ToolKind::SubAgent => LucideIcon::Bot,
+        ToolKind::Mcp => LucideIcon::Cpu,
+    };
+
+    v_flex()
+        .border_b_1()
+        .border_color(palette.border_subtle)
+        .child(
+            h_flex()
+                .id(ElementId::Name(format!("wl-row-{turn_id}-{}", entry.id).into()))
+                .cursor_pointer()
+                .px_3()
+                .py_1p5()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .hover(|s| s.bg(palette.bg_row_hover))
+                .on_click(move |_, _, cx| {
+                    let t = tid.clone();
+                    let e = eid.clone();
+                    st.update(cx, |s, cx| {
+                        s.store.toggle_work_log_entry_expanded(&t, &e);
+                        cx.notify();
+                    });
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_1()
+                        .overflow_hidden()
+                        .child(div().size(px(6.0)).rounded_full().bg(status_color))
+                        .child(Icon::new(icon).size(px(12.0)).text_color(palette.text_muted))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_primary)
+                                .child(entry.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.text_muted)
+                                .truncate()
+                                .child(entry.target.clone()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .when_some(entry.diff_stats, |this, (add, del)| {
+                            this.child(
+                                h_flex()
+                                    .gap_1()
+                                    .text_size(px(11.0))
+                                    .child(
+                                        div()
+                                            .text_color(palette.diff_add_fg)
+                                            .child(format!("+{add}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(palette.diff_del_fg)
+                                            .child(format!("-{del}")),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(palette.text_muted)
+                                .child(format!("{}ms", entry.duration_ms)),
+                        ),
+                ),
+        )
+        .when(entry.expanded, |this| {
+            this.child(
+                v_flex()
+                    .px_4()
+                    .py_2()
+                    .gap_1p5()
+                    .bg(palette.bg_code)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(palette.text_secondary)
+                            .child(entry.summary),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(palette.text_muted)
+                            .child(entry.detail_output),
+                    )
+                    .when(entry.diff_stats.is_some(), |inner| {
+                        inner.child(
+                            h_flex().justify_end().child(
+                                Button::new(ElementId::Name(
+                                    format!("wl-open-diff-{}", entry.id).into(),
+                                ))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::Diff))
+                                .label("View in Diff")
+                                .on_click(move |_, _, cx| {
+                                    st_diff.update(cx, |s, cx| {
+                                        s.store.right_dock_open = true;
+                                        s.store.right_dock_tab = RightDockTab::Diff;
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                        )
+                    }),
+            )
+        })
+}
+
+fn render_markdown_block(
+    key: &str,
+    block: MarkdownBlock,
+    highlighter: &SyntaxHighlighter,
+    palette: &T3Palette,
+) -> AnyElement {
+    match block {
+        MarkdownBlock::Heading { level, spans } => {
+            let size = match level {
+                1 => px(18.0),
+                2 => px(16.0),
+                _ => px(14.5),
+            };
+            render_spans_line(spans, palette)
+                .text_size(size)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(palette.text_primary)
+                .into_any_element()
+        }
+        MarkdownBlock::Paragraph { spans } => render_spans_line(spans, palette)
+            .text_size(px(14.0))
+            .text_color(palette.text_primary)
+            .into_any_element(),
+        MarkdownBlock::BlockQuote { spans } => div()
+            .pl_3()
+            .py_1()
+            .border_l_2()
+            .border_color(palette.border_focus)
+            .text_color(palette.text_secondary)
+            .child(render_spans_line(spans, palette).text_xs())
+            .into_any_element(),
+        MarkdownBlock::List { ordered, items } => v_flex()
+            .gap_1()
+            .pl_2()
+            .children(items.into_iter().enumerate().map(|(i, item)| {
+                let marker = match item.checked {
+                    Some(true) => "☑".to_string(),
+                    Some(false) => "☐".to_string(),
+                    None if ordered => format!("{}.", i + 1),
+                    None => "•".to_string(),
+                };
+                h_flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if item.checked == Some(true) {
+                                palette.success
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(marker),
+                    )
+                    .child(
+                        render_spans_line(item.spans, palette)
+                            .flex_1()
+                            .text_size(px(14.0))
+                            .text_color(palette.text_primary),
+                    )
+            }))
+            .into_any_element(),
+        MarkdownBlock::Table { headers, rows } => v_flex()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette.border)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .bg(palette.bg_surface)
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .children(headers.into_iter().map(|h| {
+                        div()
+                            .flex_1()
+                            .px_3()
+                            .py_1p5()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(palette.text_primary)
+                            .child(h)
+                    })),
+            )
+            .children(rows.into_iter().map(|row| {
+                h_flex()
+                    .border_b_1()
+                    .border_color(palette.border_subtle)
+                    .children(row.into_iter().map(|cell| {
+                        div()
+                            .flex_1()
+                            .px_3()
+                            .py_1p5()
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .child(cell)
+                    }))
+            }))
+            .into_any_element(),
+        MarkdownBlock::CodeBlock { language, code } => {
+            let highlighted = highlighter.highlight(&language, &code);
+            let copy_code = code.clone();
+            v_flex()
+                .rounded_xl()
+                .bg(palette.bg_code)
+                .border_1()
+                .border_color(palette.border)
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .justify_between()
+                        .bg(palette.bg_surface)
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.text_muted)
+                                .child(language),
+                        )
+                        .child(
+                            Button::new(ElementId::Name(format!("copy-code-{key}").into()))
+                                .ghost()
+                                .small()
+                                .icon(Icon::new(LucideIcon::Copy))
+                                .label("Copy")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_code.clone(),
+                                    ));
+                                }),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .px_3()
+                        .py_2p5()
+                        .gap_0p5()
+                        .children(highlighted.into_iter().enumerate().map(|(ln, line)| {
+                            h_flex()
+                                .gap_3()
+                                .text_size(px(12.0))
+                                .child(
+                                    div()
+                                        .w(px(22.0))
+                                        .text_right()
+                                        .text_color(palette.text_muted)
+                                        .child(format!("{}", ln + 1)),
+                                )
+                                .child(h_flex().flex_wrap().children(line.tokens.into_iter().map(
+                                    |tok| {
+                                        div()
+                                            .text_color(palette.syntax_color(tok.scope))
+                                            .child(tok.text)
+                                    },
+                                )))
+                        })),
+                )
+                .into_any_element()
+        }
+        MarkdownBlock::ThematicBreak => div()
+            .h(px(1.0))
+            .w_full()
+            .bg(palette.border_subtle)
+            .into_any_element(),
+    }
+}
+
+fn render_spans_line(spans: Vec<TextSpan>, palette: &T3Palette) -> gpui_kit::Div {
+    h_flex()
+        .flex_wrap()
+        .items_baseline()
+        .gap_0p5()
+        .children(spans.into_iter().map(|span| {
+            let mut el = div().child(span.text);
+            if span.bold {
+                el = el.font_weight(gpui_kit::FontWeight::SEMIBOLD);
+            }
+            if span.code {
+                el = el
+                    .px_1()
+                    .rounded_sm()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .text_size(px(12.0))
+                    .text_color(palette.text_primary);
+            } else if span.link_url.is_some() {
+                el = el.text_color(palette.accent);
+            }
+            el
+        }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_checkpoint_marker(
+    app_state: &Entity<AppState>,
+    id: &str,
+    turn_index: usize,
+    git_ref: &str,
+    files_changed: usize,
+    added: usize,
+    removed: usize,
+    summary: &str,
+    palette: &T3Palette,
+) -> impl IntoElement {
+    let st_diff = app_state.clone();
+    let st_restore = app_state.clone();
+    let git_ref_owned = git_ref.to_string();
+
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .py_1()
+        .child(div().flex_1().h(px(1.0)).bg(palette.border_subtle))
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border)
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.text_secondary)
+                        .child(format!("Checkpoint #{turn_index}")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(palette.text_muted)
+                        .child(format!("{files_changed} files · {summary}")),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .text_size(px(11.0))
+                        .child(
+                            div()
+                                .text_color(palette.diff_add_fg)
+                                .child(format!("+{added}")),
+                        )
+                        .child(
+                            div()
+                                .text_color(palette.diff_del_fg)
+                                .child(format!("-{removed}")),
+                        ),
+                )
+                .child(
+                    Button::new(ElementId::Name(format!("cp-diff-{id}").into()))
+                        .ghost()
+                        .xsmall()
+                        .label("Diff")
+                        .on_click(move |_, _, cx| {
+                            st_diff.update(cx, |s, cx| {
+                                s.store.diff_scope = DiffScope::Checkpoint(turn_index);
+                                s.store.right_dock_open = true;
+                                s.store.right_dock_tab = RightDockTab::Diff;
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    Button::new(ElementId::Name(format!("cp-restore-{id}").into()))
+                        .ghost()
+                        .xsmall()
+                        .label("Restore")
+                        .on_click(move |_, _, cx| {
+                            let gref = git_ref_owned.clone();
+                            st_restore.update(cx, |s, cx| {
+                                s.store.restore_checkpoint(turn_index, &gref);
+                                cx.notify();
+                            });
+                        }),
+                ),
+        )
+        .child(div().flex_1().h(px(1.0)).bg(palette.border_subtle))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_approval_card(
+    app_state: &Entity<AppState>,
+    id: &str,
+    tier: ApprovalTier,
+    tool_name: &str,
+    target: &str,
+    preview: &str,
+    reason: &str,
+    resolution: Option<ApprovalDecision>,
+    palette: &T3Palette,
+) -> impl IntoElement {
+    let is_high = tier == ApprovalTier::HighRisk;
+    let accent = if is_high { palette.danger } else { palette.warning };
+    let soft = if is_high {
+        palette.danger_soft
+    } else {
+        palette.warning_soft
+    };
+
+    let id_once = id.to_string();
+    let id_sess = id.to_string();
+    let id_deny = id.to_string();
+    let st_once = app_state.clone();
+    let st_sess = app_state.clone();
+    let st_deny = app_state.clone();
+
+    v_flex()
+        .w_full()
+        .p_4()
+        .gap_2p5()
+        .rounded_2xl()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(accent)
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(if is_high {
+                                LucideIcon::ShieldAlert
+                            } else {
+                                LucideIcon::TriangleAlert
+                            })
+                            .size(px(15.0))
+                            .text_color(accent),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(accent)
+                                .child(if is_high {
+                                    "High-Risk Action Approval Required"
+                                } else {
+                                    "Approval Required"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded_sm()
+                                .bg(soft)
+                                .text_size(px(11.0))
+                                .text_color(accent)
+                                .child(tool_name.to_string()),
+                        ),
+                )
+                .when_some(resolution, |this, dec| {
+                    this.child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(palette.bg_surface_elevated)
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .child(dec.label()),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(palette.bg_code)
+                .border_1()
+                .border_color(palette.border)
+                .text_xs()
+                .text_color(palette.text_primary)
+                .child(target.to_string()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .child(preview.to_string()),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(palette.text_muted)
+                .child(reason.to_string()),
+        )
+        .when(resolution.is_none(), |this| {
+            this.child(
+                h_flex()
+                    .pt_1()
+                    .gap_2()
+                    .child(
+                        Button::new(ElementId::Name(format!("appr-deny-{id}").into()))
+                            .danger()
+                            .small()
+                            .label(if is_high { "Deny (Default)" } else { "Deny" })
+                            .on_click(move |_, _, cx| {
+                                let cid = id_deny.clone();
+                                st_deny.update(cx, |s, cx| {
+                                    s.store.resolve_approval(&cid, ApprovalDecision::Deny);
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("appr-once-{id}").into()))
+                            .primary()
+                            .small()
+                            .label(if is_high {
+                                "Confirm High-Risk Allow"
+                            } else {
+                                "Allow Once"
+                            })
+                            .on_click(move |_, _, cx| {
+                                let cid = id_once.clone();
+                                st_once.update(cx, |s, cx| {
+                                    s.store.resolve_approval(&cid, ApprovalDecision::AllowOnce);
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .when(!is_high, |row| {
+                        row.child(
+                            Button::new(ElementId::Name(format!("appr-sess-{id}").into()))
+                                .outline()
+                                .small()
+                                .label("Allow for Session")
+                                .on_click(move |_, _, cx| {
+                                    let cid = id_sess.clone();
+                                    st_sess.update(cx, |s, cx| {
+                                        s.store
+                                            .resolve_approval(&cid, ApprovalDecision::AllowSession);
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                    }),
+            )
+        })
+}
+
+fn render_ask_user_card(
+    app_state: &Entity<AppState>,
+    id: &str,
+    question: &str,
+    options: &[QuestionOption],
+    selected_ids: &[String],
+    submitted: bool,
+    palette: &T3Palette,
+) -> impl IntoElement {
+    let cid_sub = id.to_string();
+    let st_sub = app_state.clone();
+
+    v_flex()
+        .w_full()
+        .p_4()
+        .gap_3()
+        .rounded_2xl()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_focus)
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child("Clarifying Question"),
+                )
+                .when(submitted, |this| {
+                    this.child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(palette.success_soft)
+                            .text_xs()
+                            .text_color(palette.success)
+                            .child("Answered"),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(palette.text_secondary)
+                .child(question.to_string()),
+        )
+        .child(v_flex().gap_1p5().children(options.iter().map(|opt| {
+            let selected = selected_ids.iter().any(|s| s == &opt.id);
+            let cid = id.to_string();
+            let oid = opt.id.clone();
+            let st = app_state.clone();
+
+            h_flex()
+                .id(ElementId::Name(format!("ask-{id}-{}", opt.id).into()))
+                .cursor_pointer()
+                .p_2p5()
+                .gap_2p5()
+                .items_start()
+                .rounded_xl()
+                .bg(if selected {
+                    palette.bg_row_active
+                } else {
+                    palette.bg_canvas
+                })
+                .border_1()
+                .border_color(if selected {
+                    palette.accent
+                } else {
+                    palette.border
+                })
+                .on_click(move |_, _, cx| {
+                    let c = cid.clone();
+                    let o = oid.clone();
+                    st.update(cx, |s, cx| {
+                        s.store.toggle_ask_user_option(&c, &o);
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .mt_0p5()
+                        .size(px(14.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if selected {
+                            palette.accent
+                        } else {
+                            palette.text_muted
+                        })
+                        .bg(if selected {
+                            palette.accent
+                        } else {
+                            gpui_kit::transparent_black()
+                        }),
+                )
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(opt.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.text_muted)
+                                .child(opt.description.clone()),
+                        ),
+                )
+        })))
+        .when(!submitted, |this| {
+            this.child(
+                h_flex().justify_end().child(
+                    Button::new(ElementId::Name(format!("ask-submit-{id}").into()))
+                        .primary()
+                        .small()
+                        .label("Submit Answer")
+                        .on_click(move |_, _, cx| {
+                            let c = cid_sub.clone();
+                            st_sub.update(cx, |s, cx| {
+                                s.store.submit_ask_user(&c);
+                                cx.notify();
+                            });
+                        }),
+                ),
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_plan_card(
+    app_state: &Entity<AppState>,
+    id: &str,
+    title: &str,
+    markdown: &str,
+    steps: &[PlanStep],
+    status: PlanStatus,
+    highlighter: &SyntaxHighlighter,
+    palette: &T3Palette,
+) -> impl IntoElement {
+    let blocks = parse_markdown(markdown);
+    let id_ok = id.to_string();
+    let id_rev = id.to_string();
+    let st_ok = app_state.clone();
+    let st_rev = app_state.clone();
+
+    v_flex()
+        .w_full()
+        .p_4()
+        .gap_3()
+        .rounded_2xl()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_focus)
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(palette.accent_soft)
+                        .text_size(px(11.0))
+                        .text_color(palette.accent)
+                        .child(status.label()),
+                ),
+        )
+        .children(blocks.into_iter().enumerate().map(|(idx, b)| {
+            render_markdown_block(&format!("plan-{id}-{idx}"), b, highlighter, palette)
+        }))
+        .child(
+            v_flex()
+                .gap_1()
+                .p_3()
+                .rounded_xl()
+                .bg(palette.bg_canvas)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .children(steps.iter().map(|step| {
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(if step.completed {
+                                LucideIcon::CircleCheck
+                            } else {
+                                LucideIcon::Clock
+                            })
+                            .size(px(13.0))
+                            .text_color(if step.completed {
+                                palette.success
+                            } else {
+                                palette.text_muted
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_primary)
+                                .child(step.title.clone()),
+                        )
+                })),
+        )
+        .when(status == PlanStatus::Pending, |this| {
+            this.child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new(ElementId::Name(format!("plan-rev-{id}").into()))
+                            .outline()
+                            .small()
+                            .label("Revise")
+                            .on_click(move |_, _, cx| {
+                                let cid = id_rev.clone();
+                                st_rev.update(cx, |s, cx| {
+                                    s.store.resolve_plan(&cid, false);
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("plan-ok-{id}").into()))
+                            .primary()
+                            .small()
+                            .icon(Icon::new(LucideIcon::Play))
+                            .label("Implement Plan")
+                            .on_click(move |_, _, cx| {
+                                let cid = id_ok.clone();
+                                st_ok.update(cx, |s, cx| {
+                                    s.store.resolve_plan(&cid, true);
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            )
+        })
+}
+
+fn render_error_banner(
+    app_state: &Entity<AppState>,
+    id: &str,
+    error_kind: ErrorKind,
+    title: &str,
+    detail: &str,
+    recoverable: bool,
+    palette: &T3Palette,
+) -> impl IntoElement {
+    let id_dismiss = id.to_string();
+    let st_dismiss = app_state.clone();
+    let st_retry = app_state.clone();
+    let st_switch = app_state.clone();
+
+    v_flex()
+        .w_full()
+        .p_4()
+        .gap_2()
+        .rounded_2xl()
+        .bg(palette.danger_soft)
+        .border_1()
+        .border_color(palette.danger)
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(LucideIcon::CircleAlert)
+                                .size(px(15.0))
+                                .text_color(palette.danger),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.danger)
+                                .child(title.to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(palette.bg_canvas)
+                        .text_size(px(10.0))
+                        .text_color(palette.danger)
+                        .child(error_kind.badge()),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.text_primary)
+                .child(detail.to_string()),
+        )
+        .when(recoverable, |this| {
+            this.child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new(ElementId::Name(format!("err-retry-{id}").into()))
+                            .primary()
+                            .xsmall()
+                            .icon(Icon::new(LucideIcon::RefreshCw))
+                            .label("Retry")
+                            .on_click(move |_, _, cx| {
+                                let entity = st_retry.clone();
+                                st_retry.update(cx, |s, cx| {
+                                    s.store.set_active_status(SessionStatus::Idle);
+                                    AppState::submit_prompt_and_stream(
+                                        entity,
+                                        "Retry last turn after transient error".to_string(),
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("err-failover-{id}").into()))
+                            .outline()
+                            .xsmall()
+                            .label("Switch to GPT-5.3 Codex")
+                            .on_click(move |_, _, cx| {
+                                st_switch.update(cx, |s, cx| {
+                                    s.store.set_active_model("gpt-5-3-codex");
+                                    s.store.set_active_status(SessionStatus::Idle);
+                                    s.store.push_toast(
+                                        ToastLevel::Success,
+                                        "Switched to GPT-5.3 Codex failover",
+                                        None,
+                                    );
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("err-dismiss-{id}").into()))
+                            .ghost()
+                            .xsmall()
+                            .label("Dismiss")
+                            .on_click(move |_, _, cx| {
+                                let bid = id_dismiss.clone();
+                                st_dismiss.update(cx, |s, cx| {
+                                    s.store.dismiss_error_banner(&bid);
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dot_window_shows_all_for_short_conversations() {
+        let slots = compute_visible_dot_window(6, 3, MAX_VISIBLE_DOTS);
+        assert_eq!(slots.len(), 6);
+        assert!(slots.iter().all(|s| s.diameter_px == 7.0 && !s.dimmed));
+    }
+
+    #[test]
+    fn dot_window_slides_and_tapers_for_long_conversations() {
+        // Middle of a 60-turn conversation: both top and bottom edges taper
+        let mid = compute_visible_dot_window(60, 30, 15);
+        assert_eq!(mid.len(), 15);
+        assert_eq!(mid[0].dot_idx, 23);
+        assert_eq!(mid[14].dot_idx, 37);
+        assert_eq!(mid[0].diameter_px, 4.0);
+        assert_eq!(mid[1].diameter_px, 5.5);
+        assert_eq!(mid[7].dot_idx, 30);
+        assert_eq!(mid[7].diameter_px, 7.0);
+        assert_eq!(mid[13].diameter_px, 5.5);
+        assert_eq!(mid[14].diameter_px, 4.0);
+
+        // Near top: no top taper, bottom tapers
+        let top = compute_visible_dot_window(60, 0, 15);
+        assert_eq!(top[0].dot_idx, 0);
+        assert_eq!(top[0].diameter_px, 7.0);
+        assert_eq!(top[14].diameter_px, 4.0);
+
+        // Near bottom: top tapers, active bottom dot stays full 7px
+        let bottom = compute_visible_dot_window(60, 59, 15);
+        assert_eq!(bottom[0].dot_idx, 45);
+        assert_eq!(bottom[0].diameter_px, 4.0);
+        assert_eq!(bottom[14].dot_idx, 59);
+        assert_eq!(bottom[14].diameter_px, 7.0);
+    }
+}

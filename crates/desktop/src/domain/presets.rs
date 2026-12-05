@@ -1,0 +1,862 @@
+use std::collections::HashMap;
+
+use crate::domain::models::*;
+
+pub fn catalog_models() -> Vec<ModelOption> {
+    vec![
+        ModelOption {
+            id: "claude-sonnet-4-5".into(),
+            display_name: "Claude Sonnet 4.5".into(),
+            provider: "Anthropic".into(),
+            short_badge: "Sonnet 4.5".into(),
+            context_limit: 200_000,
+            supports_reasoning: true,
+        },
+        ModelOption {
+            id: "claude-opus-4-5".into(),
+            display_name: "Claude Opus 4.5".into(),
+            provider: "Anthropic".into(),
+            short_badge: "Opus 4.5".into(),
+            context_limit: 200_000,
+            supports_reasoning: true,
+        },
+        ModelOption {
+            id: "gpt-5-3-codex".into(),
+            display_name: "GPT-5.3 Codex".into(),
+            provider: "OpenAI".into(),
+            short_badge: "Codex 5.3".into(),
+            context_limit: 256_000,
+            supports_reasoning: true,
+        },
+        ModelOption {
+            id: "gemini-3-1-pro".into(),
+            display_name: "Gemini 3.1 Pro".into(),
+            provider: "Google".into(),
+            short_badge: "Gemini 3.1".into(),
+            context_limit: 1_000_000,
+            supports_reasoning: true,
+        },
+        ModelOption {
+            id: "deepseek-r1".into(),
+            display_name: "DeepSeek R1".into(),
+            provider: "DeepSeek".into(),
+            short_badge: "DeepSeek R1".into(),
+            context_limit: 128_000,
+            supports_reasoning: true,
+        },
+    ]
+}
+
+pub fn slash_commands() -> Vec<SlashCommandDef> {
+    vec![
+        SlashCommandDef {
+            command: "/plan",
+            description: "Switch thread into Read-Only Plan Mode",
+            shortcut: Some("Shift+Tab"),
+        },
+        SlashCommandDef {
+            command: "/act",
+            description: "Switch thread into Supervised Act Mode",
+            shortcut: Some("Shift+Tab"),
+        },
+        SlashCommandDef {
+            command: "/auto",
+            description: "Switch thread into Auto Full-Access Mode",
+            shortcut: Some("Shift+Tab"),
+        },
+        SlashCommandDef {
+            command: "/diff",
+            description: "Toggle the right-side Git Diff review panel",
+            shortcut: Some("Ctrl+D"),
+        },
+        SlashCommandDef {
+            command: "/terminal",
+            description: "Toggle the embedded Alacritty terminal drawer",
+            shortcut: Some("Ctrl+J"),
+        },
+        SlashCommandDef {
+            command: "/checkpoint",
+            description: "Snapshot current mock working tree as a Git checkpoint",
+            shortcut: None,
+        },
+        SlashCommandDef {
+            command: "/compact",
+            description: "Compact conversation context window usage",
+            shortcut: None,
+        },
+        SlashCommandDef {
+            command: "/clear",
+            description: "Clear active thread messages",
+            shortcut: None,
+        },
+    ]
+}
+
+pub fn mention_files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("crates/core/src/engine.rs", "HarnessEngine core event loop"),
+        ("crates/daemon/src/server.rs", "Local IPC & WebSocket daemon"),
+        ("crates/sandbox/src/worktree.rs", "Git worktree isolation provider"),
+        ("crates/desktop/src/ui/shell.rs", "GPUI desktop root shell"),
+        ("apps/web/src/components/ChatView.tsx", "Reference T3 Code chat view"),
+        ("Cargo.toml", "Workspace manifest"),
+    ]
+}
+
+pub fn sample_prs() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("#142", "feat(worktree): serial merge queue & checkpoint refs"),
+        ("#138", "fix(daemon): incremental attach replay cursor"),
+        ("#129", "feat(desktop): gpui-kit T3 Code UI replica"),
+    ]
+}
+
+pub fn sample_diff_files() -> Vec<DiffFile> {
+    vec![
+        DiffFile {
+            id: "diff-engine-rs".into(),
+            path: "crates/core/src/engine.rs".into(),
+            status: FileChangeStatus::Modified,
+            staged: true,
+            language: "rust".into(),
+            added: 18,
+            removed: 5,
+            checkpoint_turn: Some(2),
+            hunks: vec![DiffHunk {
+                id: "hunk-1".into(),
+                header: "@@ -84,12 +84,25 @@ impl HarnessEngine {".into(),
+                staged: true,
+                lines: vec![
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        old_line: Some(84),
+                        new_line: Some(84),
+                        content: "    pub async fn dispatch_turn(&mut self, turn: TurnInput) -> Result<TurnReceipt> {".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Removed,
+                        old_line: Some(85),
+                        new_line: None,
+                        content: "        let budget = self.config.max_tokens;".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(85),
+                        content: "        let budget = self.resolve_context_budget(&turn.model_id);".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(86),
+                        content: "        self.emit_checkpoint_if_dirty(&turn.thread_id).await?;".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        old_line: Some(86),
+                        new_line: Some(87),
+                        content: "        let envelope = EventEnvelope::turn_started(turn.id, budget);".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Removed,
+                        old_line: Some(87),
+                        new_line: None,
+                        content: "        self.event_log.append(envelope)?;".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(88),
+                        content: "        self.event_log.append_durable(envelope).await?;".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(89),
+                        content: "        tracing::info!(thread = %turn.thread_id, budget, \"turn dispatched\");".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        old_line: Some(88),
+                        new_line: Some(90),
+                        content: "        self.run_agent_loop(turn).await".into(),
+                    },
+                ],
+            }],
+        },
+        DiffFile {
+            id: "diff-worktree-ts".into(),
+            path: "apps/web/src/components/DiffPanel.tsx".into(),
+            status: FileChangeStatus::Modified,
+            staged: false,
+            language: "typescript".into(),
+            added: 14,
+            removed: 4,
+            checkpoint_turn: Some(3),
+            hunks: vec![DiffHunk {
+                id: "hunk-2".into(),
+                header: "@@ -41,9 +41,19 @@ export function DiffPanel({ threadId, scope }: DiffPanelProps) {".into(),
+                staged: false,
+                lines: vec![
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        old_line: Some(41),
+                        new_line: Some(41),
+                        content: "  const [mode, setMode] = useState<'unified' | 'split'>('unified');".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Removed,
+                        old_line: Some(42),
+                        new_line: None,
+                        content: "  const files = useThreadDiffs(threadId);".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(42),
+                        content: "  const { files, checkpointRef } = useScopedThreadDiffs(threadId, scope);".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(43),
+                        content: "  const totalAdded = files.reduce((acc, f) => acc + f.added, 0);".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(44),
+                        content: "  const totalRemoved = files.reduce((acc, f) => acc + f.removed, 0);".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        old_line: Some(43),
+                        new_line: Some(45),
+                        content: "  return <DiffViewport mode={mode} files={files} />;".into(),
+                    },
+                ],
+            }],
+        },
+        DiffFile {
+            id: "diff-config-toml".into(),
+            path: "profiles/scenarios/software-dev.toml".into(),
+            status: FileChangeStatus::Added,
+            staged: false,
+            language: "json".into(),
+            added: 12,
+            removed: 0,
+            checkpoint_turn: Some(3),
+            hunks: vec![DiffHunk {
+                id: "hunk-3".into(),
+                header: "@@ -0,0 +1,12 @@".into(),
+                staged: false,
+                lines: vec![
+                    DiffLine {
+                        kind: DiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(1),
+                        content: "{".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(2),
+                        content: "  \"profile\": \"software-dev\",".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(3),
+                        content: "  \"worktree_isolation\": true,".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(4),
+                        content: "  \"auto_checkpoint\": true".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(5),
+                        content: "}".into(),
+                    },
+                ],
+            }],
+        },
+    ]
+}
+
+fn base_projects() -> Vec<Project> {
+    vec![
+        Project {
+            id: "proj-qioqio".into(),
+            name: "qioqio-harness".into(),
+            root_path: "~/workspace/qioqio-harness".into(),
+            default_branch: "main".into(),
+            git_remote: "origin/main".into(),
+            collapsed: false,
+        },
+        Project {
+            id: "proj-t3".into(),
+            name: "t3-control-plane".into(),
+            root_path: "~/workspace/t3-control-plane".into(),
+            default_branch: "main".into(),
+            git_remote: "origin/main".into(),
+            collapsed: false,
+        },
+        Project {
+            id: "proj-acme".into(),
+            name: "acme-billing-api".into(),
+            root_path: "~/workspace/acme-billing-api".into(),
+            default_branch: "develop".into(),
+            git_remote: "origin/develop".into(),
+            collapsed: true,
+        },
+    ]
+}
+
+fn base_threads() -> Vec<Thread> {
+    vec![
+        Thread {
+            id: "th-desktop-ui".into(),
+            project_id: "proj-qioqio".into(),
+            title: "Build GPUI desktop crate matching T3 Code UI".into(),
+            pinned: true,
+            status: SessionStatus::Completed,
+            work_mode: WorkMode::Act,
+            workspace_strategy: WorkspaceStrategy::Worktree {
+                branch: "t3code/gpui-desktop".into(),
+                path: ".worktrees/gpui-desktop".into(),
+            },
+            model_id: "claude-sonnet-4-5".into(),
+            reasoning_effort: ReasoningEffort::High,
+            context_used_tokens: 48_400,
+            context_limit_tokens: 200_000,
+            diff_added: 44,
+            diff_removed: 9,
+            updated_at: "2m".into(),
+            unread: false,
+        },
+        Thread {
+            id: "th-merge-queue".into(),
+            project_id: "proj-qioqio".into(),
+            title: "Audit GitWorktreeProvider serial merge queue".into(),
+            pinned: true,
+            status: SessionStatus::Idle,
+            work_mode: WorkMode::Plan,
+            workspace_strategy: WorkspaceStrategy::Worktree {
+                branch: "t3code/worktree-lock".into(),
+                path: ".worktrees/worktree-lock".into(),
+            },
+            model_id: "claude-opus-4-5".into(),
+            reasoning_effort: ReasoningEffort::Max,
+            context_used_tokens: 91_200,
+            context_limit_tokens: 200_000,
+            diff_added: 12,
+            diff_removed: 3,
+            updated_at: "18m".into(),
+            unread: false,
+        },
+        Thread {
+            id: "th-daemon-ws".into(),
+            project_id: "proj-qioqio".into(),
+            title: "Fix WebSocket incremental attach cursor drift".into(),
+            pinned: false,
+            status: SessionStatus::RunningTools,
+            work_mode: WorkMode::Act,
+            workspace_strategy: WorkspaceStrategy::Local,
+            model_id: "gpt-5-3-codex".into(),
+            reasoning_effort: ReasoningEffort::High,
+            context_used_tokens: 63_500,
+            context_limit_tokens: 256_000,
+            diff_added: 27,
+            diff_removed: 11,
+            updated_at: "now".into(),
+            unread: true,
+        },
+        Thread {
+            id: "th-hitl-guard".into(),
+            project_id: "proj-qioqio".into(),
+            title: "Verify M10 high-risk shell approval banner".into(),
+            pinned: false,
+            status: SessionStatus::PendingApproval,
+            work_mode: WorkMode::Act,
+            workspace_strategy: WorkspaceStrategy::Worktree {
+                branch: "t3code/m10-banner".into(),
+                path: ".worktrees/m10-banner".into(),
+            },
+            model_id: "claude-sonnet-4-5".into(),
+            reasoning_effort: ReasoningEffort::Medium,
+            context_used_tokens: 34_100,
+            context_limit_tokens: 200_000,
+            diff_added: 6,
+            diff_removed: 2,
+            updated_at: "5m".into(),
+            unread: true,
+        },
+        Thread {
+            id: "th-t3-diff".into(),
+            project_id: "proj-t3".into(),
+            title: "Virtualized split diff viewport with Tree-sitter".into(),
+            pinned: false,
+            status: SessionStatus::Completed,
+            work_mode: WorkMode::Auto,
+            workspace_strategy: WorkspaceStrategy::Worktree {
+                branch: "t3code/split-diff".into(),
+                path: ".worktrees/split-diff".into(),
+            },
+            model_id: "gemini-3-1-pro".into(),
+            reasoning_effort: ReasoningEffort::High,
+            context_used_tokens: 118_000,
+            context_limit_tokens: 1_000_000,
+            diff_added: 185,
+            diff_removed: 64,
+            updated_at: "1h".into(),
+            unread: false,
+        },
+        Thread {
+            id: "th-t3-term".into(),
+            project_id: "proj-t3".into(),
+            title: "Alacritty VT100 truecolor grid renderer".into(),
+            pinned: false,
+            status: SessionStatus::WaitingUserInput,
+            work_mode: WorkMode::Act,
+            workspace_strategy: WorkspaceStrategy::Local,
+            model_id: "deepseek-r1".into(),
+            reasoning_effort: ReasoningEffort::High,
+            context_used_tokens: 41_900,
+            context_limit_tokens: 128_000,
+            diff_added: 0,
+            diff_removed: 0,
+            updated_at: "3h".into(),
+            unread: false,
+        },
+        Thread {
+            id: "th-acme-stripe".into(),
+            project_id: "proj-acme".into(),
+            title: "Idempotent invoice webhook retry pipeline".into(),
+            pinned: false,
+            status: SessionStatus::Error,
+            work_mode: WorkMode::Act,
+            workspace_strategy: WorkspaceStrategy::Worktree {
+                branch: "t3code/webhook-retry".into(),
+                path: ".worktrees/webhook-retry".into(),
+            },
+            model_id: "claude-sonnet-4-5".into(),
+            reasoning_effort: ReasoningEffort::Low,
+            context_used_tokens: 162_000,
+            context_limit_tokens: 200_000,
+            diff_added: 19,
+            diff_removed: 7,
+            updated_at: "Yesterday".into(),
+            unread: false,
+        },
+    ]
+}
+
+fn default_rich_timeline() -> Vec<TimelineItem> {
+    vec![
+        TimelineItem::UserMessage {
+            id: "msg-u1".into(),
+            text: "Audit the event dispatch loop in `crates/core/src/engine.rs` and add durable checkpoint snapshots before each turn runs. Also keep the DiffPanel scoped by checkpoint.".into(),
+            chips: vec![
+                ContextChip {
+                    id: "chip-1".into(),
+                    kind: ContextChipKind::File,
+                    label: "@crates/core/src/engine.rs".into(),
+                    detail: "lines 1-140".into(),
+                },
+                ContextChip {
+                    id: "chip-2".into(),
+                    kind: ContextChipKind::PullRequest,
+                    label: "#142".into(),
+                    detail: "worktree merge queue".into(),
+                },
+            ],
+            timestamp: "09:24".into(),
+        },
+        TimelineItem::AssistantTurn {
+            id: "msg-a1".into(),
+            model_id: "claude-sonnet-4-5".into(),
+            thinking: Some(ThinkingBlock {
+                text: "Let me trace `HarnessEngine::dispatch_turn` first. We want checkpoints emitted before mutating the worktree so rollback is atomic and zero-cost. I should also check `DiffPanel.tsx` for scope wiring.".into(),
+                duration_ms: 4_200,
+                expanded: false,
+                is_active: false,
+            }),
+            work_log: vec![
+                WorkLogEntry {
+                    id: "wl-1".into(),
+                    kind: ToolKind::Read,
+                    title: "Read engine.rs".into(),
+                    target: "crates/core/src/engine.rs:70-120".into(),
+                    status: ToolStatus::Success,
+                    duration_ms: 85,
+                    summary: "Read 51 lines".into(),
+                    detail_output: "pub async fn dispatch_turn(&mut self, turn: TurnInput) -> Result<TurnReceipt>".into(),
+                    expanded: false,
+                    diff_stats: None,
+                },
+                WorkLogEntry {
+                    id: "wl-2".into(),
+                    kind: ToolKind::Search,
+                    title: "Search emit_checkpoint".into(),
+                    target: "rg \"checkpoint\" crates/".into(),
+                    status: ToolStatus::Success,
+                    duration_ms: 140,
+                    summary: "6 matches across 3 files".into(),
+                    detail_output: "crates/sandbox/src/worktree.rs:112: pub fn create_checkpoint_ref(...)".into(),
+                    expanded: false,
+                    diff_stats: None,
+                },
+                WorkLogEntry {
+                    id: "wl-3".into(),
+                    kind: ToolKind::Edit,
+                    title: "Edit engine.rs".into(),
+                    target: "crates/core/src/engine.rs".into(),
+                    status: ToolStatus::Success,
+                    duration_ms: 210,
+                    summary: "Added durable append & pre-turn checkpoint".into(),
+                    detail_output: "+ self.emit_checkpoint_if_dirty(&turn.thread_id).await?;\n+ self.event_log.append_durable(envelope).await?;".into(),
+                    expanded: false,
+                    diff_stats: Some((18, 5)),
+                },
+                WorkLogEntry {
+                    id: "wl-4".into(),
+                    kind: ToolKind::Bash,
+                    title: "Run cargo test -p qioqio-core".into(),
+                    target: "cargo test -p qioqio-core -- --nocapture".into(),
+                    status: ToolStatus::Success,
+                    duration_ms: 3_420,
+                    summary: "exit 0 · 28 passed, 0 failed".into(),
+                    detail_output: "running 28 tests\ntest engine::tests::durable_checkpoint_snapshot ... ok\ntest result: ok. 28 passed; 0 failed".into(),
+                    expanded: false,
+                    diff_stats: None,
+                },
+            ],
+            work_log_collapsed: false,
+            markdown: "### Summary of Changes\n\nI updated **`HarnessEngine::dispatch_turn`** to record a durable checkpoint reference before executing each turn and scoped the diff viewport accordingly.\n\n| Component | Change | Status |\n| --- | --- | --- |\n| `crates/core/src/engine.rs` | Resolve per-model token budget & emit pre-turn checkpoint | Verified |\n| `DiffPanel.tsx` | Support `Checkpoint #N` scope selector | Ready |\n| `software-dev.toml` | Enable `auto_checkpoint = true` by default | Added |\n\n```rust\npub async fn dispatch_turn(&mut self, turn: TurnInput) -> Result<TurnReceipt> {\n    let budget = self.resolve_context_budget(&turn.model_id);\n    self.emit_checkpoint_if_dirty(&turn.thread_id).await?;\n    let envelope = EventEnvelope::turn_started(turn.id, budget);\n    self.event_log.append_durable(envelope).await?;\n    self.run_agent_loop(turn).await\n}\n```\n\n> Use the **Diff Panel (`Ctrl+D`)** on the right or click **Inspect Diff** on the checkpoint divider below to review every hunk.".into(),
+            is_streaming: false,
+            duration_ms: 8_420,
+            tokens_in: 12_480,
+            tokens_out: 1_940,
+            cached_tokens: 9_120,
+            cost_usd: 0.038,
+        },
+        TimelineItem::CheckpointMarker {
+            id: "cp-1".into(),
+            turn_index: 2,
+            git_ref: "refs/t3/checkpoints/turn-2".into(),
+            files_changed: 3,
+            added: 44,
+            removed: 9,
+            summary: "Pre-turn durable checkpoint & DiffPanel scope wiring".into(),
+        },
+    ]
+}
+
+pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
+    if preset == PresetId::EmptyFirstRun {
+        return WorkspaceSnapshot {
+            projects: base_projects(),
+            threads: vec![],
+            active_thread_id: None,
+            timelines: HashMap::new(),
+            diffs: HashMap::new(),
+            queued_messages: HashMap::new(),
+            open_diff_panel: false,
+            open_terminal: false,
+        };
+    }
+
+    let projects = base_projects();
+    let mut threads = base_threads();
+    let mut timelines: HashMap<ThreadId, Vec<TimelineItem>> = HashMap::new();
+    let mut diffs: HashMap<ThreadId, Vec<DiffFile>> = HashMap::new();
+    let mut queued_messages: HashMap<ThreadId, Vec<QueuedMessage>> = HashMap::new();
+
+    for t in &threads {
+        timelines.insert(t.id.clone(), default_rich_timeline());
+        diffs.insert(t.id.clone(), sample_diff_files());
+    }
+
+    let active_id = "th-desktop-ui".to_string();
+    let mut open_diff_panel = false;
+    let mut open_terminal = false;
+
+    match preset {
+        PresetId::IdleWorkspace => {
+            // Default clean multi-project state
+        }
+        PresetId::ActiveStreamingTurn => {
+            if let Some(t) = threads.iter_mut().find(|t| t.id == active_id) {
+                t.status = SessionStatus::Streaming;
+            }
+            let items = timelines.entry(active_id.clone()).or_default();
+            items.push(TimelineItem::UserMessage {
+                id: "msg-stream-u".into(),
+                text: "Explain how the GPUI TerminalDrawer renders ANSI truecolor cells without blocking the UI thread.".into(),
+                chips: vec![],
+                timestamp: "09:31".into(),
+            });
+            items.push(TimelineItem::AssistantTurn {
+                id: "msg-stream-a".into(),
+                model_id: "claude-sonnet-4-5".into(),
+                thinking: Some(ThinkingBlock {
+                    text: "Structuring a concise breakdown covering `alacritty_terminal::Term`, `vte::ansi::Processor`, and immutable cell snapshots handed to GPUI render...".into(),
+                    duration_ms: 1_850,
+                    expanded: true,
+                    is_active: true,
+                }),
+                work_log: vec![WorkLogEntry {
+                    id: "wl-stream-1".into(),
+                    kind: ToolKind::Read,
+                    title: "Inspect terminal.rs".into(),
+                    target: "crates/desktop/src/infra/terminal.rs".into(),
+                    status: ToolStatus::Success,
+                    duration_ms: 42,
+                    summary: "Read Alacritty grid adapter".into(),
+                    detail_output: "pub struct EmbeddedTerminal { term: Term<VoidListener>, ... }".into(),
+                    expanded: false,
+                    diff_stats: None,
+                }],
+                work_log_collapsed: false,
+                markdown: "### Zero-Block Terminal Pipeline\n\nThe terminal drawer isolates VT100 parsing from GPU rendering in three steps:\n\n1. Incoming byte chunks pass through `alacritty_terminal::vte::ansi::Processor`.\n2. The `Term` grid updates cell runes, flags, and SGR colors in place.\n3. GPUI paints a lightweight row snapshot...".into(),
+                is_streaming: true,
+                duration_ms: 2_300,
+                tokens_in: 14_200,
+                tokens_out: 410,
+                cached_tokens: 11_000,
+                cost_usd: 0.019,
+            });
+            queued_messages.insert(
+                active_id.clone(),
+                vec![QueuedMessage {
+                    id: "q-1".into(),
+                    text: "After that, add a `neofetch` command to the mock terminal shell.".into(),
+                    created_at: "09:32".into(),
+                }],
+            );
+        }
+        PresetId::ToolExecutionStorm => {
+            if let Some(t) = threads.iter_mut().find(|t| t.id == active_id) {
+                t.status = SessionStatus::RunningTools;
+            }
+            let items = timelines.entry(active_id.clone()).or_default();
+            items.push(TimelineItem::UserMessage {
+                id: "msg-storm-u".into(),
+                text: "Run a full security and clippy sweep across `crates/sandbox` and `crates/daemon` using parallel sub-agents.".into(),
+                chips: vec![],
+                timestamp: "09:33".into(),
+            });
+            items.push(TimelineItem::AssistantTurn {
+                id: "msg-storm-a".into(),
+                model_id: "claude-opus-4-5".into(),
+                thinking: Some(ThinkingBlock {
+                    text: "Fanning out read-only audits across sandbox net_proxy, worktree merge queue, and daemon WebSocket auth...".into(),
+                    duration_ms: 2_900,
+                    expanded: false,
+                    is_active: false,
+                }),
+                work_log: vec![
+                    WorkLogEntry {
+                        id: "storm-1".into(),
+                        kind: ToolKind::Search,
+                        title: "Audit unsafe & Command spawns".into(),
+                        target: "rg \"Command::new|unsafe\" crates/sandbox".into(),
+                        status: ToolStatus::Success,
+                        duration_ms: 190,
+                        summary: "0 unsafe blocks, 4 sandboxed spawns".into(),
+                        detail_output: "All spawns routed through LocalProcessProvider / os_sandbox.".into(),
+                        expanded: false,
+                        diff_stats: None,
+                    },
+                    WorkLogEntry {
+                        id: "storm-2".into(),
+                        kind: ToolKind::SubAgent,
+                        title: "Sub-Agent: Daemon Auth Reviewer".into(),
+                        target: "spawn_subagent(role=\"Security Reviewer\", model=\"sonnet-4.5\")".into(),
+                        status: ToolStatus::Running,
+                        duration_ms: 4_120,
+                        summary: "Inspecting Bearer token & WS upgrade handshake...".into(),
+                        detail_output: "Checking crates/daemon/src/ws.rs lines 45-190".into(),
+                        expanded: true,
+                        diff_stats: None,
+                    },
+                    WorkLogEntry {
+                        id: "storm-3".into(),
+                        kind: ToolKind::Bash,
+                        title: "Run cargo clippy --workspace".into(),
+                        target: "cargo clippy --workspace --all-targets -- -D warnings".into(),
+                        status: ToolStatus::Running,
+                        duration_ms: 6_840,
+                        summary: "Checking qioqio-daemon (8/11 crates)...".into(),
+                        detail_output: "Checking qioqio-core v0.7.0\nChecking qioqio-sandbox v0.7.0\nChecking qioqio-daemon v0.7.0...".into(),
+                        expanded: true,
+                        diff_stats: None,
+                    },
+                    WorkLogEntry {
+                        id: "storm-4".into(),
+                        kind: ToolKind::Mcp,
+                        title: "Blackboard claim audit-slot".into(),
+                        target: "mcp://blackboard/claim { key: \"sec-sweep\" }".into(),
+                        status: ToolStatus::Success,
+                        duration_ms: 54,
+                        summary: "Lease granted for 120s".into(),
+                        detail_output: "{\"lease_id\":\"ls_9f81\",\"ttl_secs\":120}".into(),
+                        expanded: false,
+                        diff_stats: None,
+                    },
+                ],
+                work_log_collapsed: false,
+                markdown: "Running parallel verification sweep across `sandbox` and `daemon`...".into(),
+                is_streaming: true,
+                duration_ms: 6_840,
+                tokens_in: 18_300,
+                tokens_out: 620,
+                cached_tokens: 14_000,
+                cost_usd: 0.052,
+            });
+            open_terminal = true;
+        }
+        PresetId::PendingStandardApproval => {
+            if let Some(t) = threads.iter_mut().find(|t| t.id == active_id) {
+                t.status = SessionStatus::PendingApproval;
+                t.work_mode = WorkMode::Act;
+            }
+            let items = timelines.entry(active_id.clone()).or_default();
+            items.push(TimelineItem::ApprovalCard {
+                id: "appr-std-1".into(),
+                tier: ApprovalTier::Standard,
+                tool_name: "bash_pty".into(),
+                target: "cargo clippy --fix --allow-dirty -p qioqio-desktop".into(),
+                preview: "Will auto-apply 3 lint suggestions in crates/desktop/src/ui/sidebar.rs".into(),
+                reason: "Supervised Act mode requires approval before executing workspace-mutating shell commands.".into(),
+                resolution: None,
+            });
+        }
+        PresetId::PendingHighRiskApproval => {
+            if let Some(t) = threads.iter_mut().find(|t| t.id == active_id) {
+                t.status = SessionStatus::PendingApproval;
+                t.work_mode = WorkMode::Auto;
+            }
+            let items = timelines.entry(active_id.clone()).or_default();
+            items.push(TimelineItem::ApprovalCard {
+                id: "appr-hr-1".into(),
+                tier: ApprovalTier::HighRisk,
+                tool_name: "bash_pty".into(),
+                target: "git push --force origin main && rm -rf target/old-artifacts".into(),
+                preview: "HIGH-RISK: Force-pushing to protected branch `main` and recursively removing directory.".into(),
+                reason: "M10 Safety Guard flagged destructive git force-push & recursive delete. Default action is DENY even in Auto mode.".into(),
+                resolution: None,
+            });
+        }
+        PresetId::ClarifyingQuestion => {
+            if let Some(t) = threads.iter_mut().find(|t| t.id == active_id) {
+                t.status = SessionStatus::WaitingUserInput;
+            }
+            let items = timelines.entry(active_id.clone()).or_default();
+            items.push(TimelineItem::AskUserCard {
+                id: "ask-1".into(),
+                question: "How should local mock sessions be persisted when you restart `qioqio-desktop`?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "opt-wal".into(),
+                        label: "SQLite WAL file (~/.qioqio/desktop/desktop_mock.db)".into(),
+                        description: "Recommended — persists threads, timelines, and diffs across restarts via rusqlite.".into(),
+                    },
+                    QuestionOption {
+                        id: "opt-mem".into(),
+                        label: "Ephemeral In-Memory SQLite".into(),
+                        description: "Starts fresh from the active Developer Panel preset on every launch.".into(),
+                    },
+                    QuestionOption {
+                        id: "opt-json".into(),
+                        label: "Read-only JSON Snapshot".into(),
+                        description: "Loads immutable fixtures for visual UI regression review.".into(),
+                    },
+                ],
+                multi_select: false,
+                selected_ids: vec!["opt-wal".into()],
+                custom_note: String::new(),
+                submitted: false,
+            });
+        }
+        PresetId::PlanModeReview => {
+            if let Some(t) = threads.iter_mut().find(|t| t.id == active_id) {
+                t.status = SessionStatus::PlanReview;
+                t.work_mode = WorkMode::Plan;
+            }
+            let items = timelines.entry(active_id.clone()).or_default();
+            items.push(TimelineItem::ProposedPlanCard {
+                id: "plan-1".into(),
+                title: "Implementation Plan: Multi-Agent Worktree Orchestration".into(),
+                markdown: "### Proposed Architecture\n\n- Isolate each spawned coding thread inside `.worktrees/<thread-id>`.\n- Record automatic checkpoints (`refs/t3/checkpoints/turn-N`) at turn boundaries.\n- Surface unified & split Tree-sitter diffs before merging via `WorktreeMergeQueue`.".into(),
+                steps: vec![
+                    PlanStep {
+                        id: "ps-1".into(),
+                        title: "Provision Git worktree & branch naming (`t3code/<slug>`)".into(),
+                        completed: true,
+                    },
+                    PlanStep {
+                        id: "ps-2".into(),
+                        title: "Emit checkpoint refs after each file-mutating tool turn".into(),
+                        completed: true,
+                    },
+                    PlanStep {
+                        id: "ps-3".into(),
+                        title: "Wire DiffPanel scope selector to checkpoint refs".into(),
+                        completed: false,
+                    },
+                    PlanStep {
+                        id: "ps-4".into(),
+                        title: "Run headless integration suite & verify clean rollback".into(),
+                        completed: false,
+                    },
+                ],
+                status: PlanStatus::Pending,
+            });
+        }
+        PresetId::MultiFileDiffAndCheckpoints => {
+            open_diff_panel = true;
+            let items = timelines.entry(active_id.clone()).or_default();
+            items.push(TimelineItem::CheckpointMarker {
+                id: "cp-2".into(),
+                turn_index: 3,
+                git_ref: "refs/t3/checkpoints/turn-3".into(),
+                files_changed: 2,
+                added: 26,
+                removed: 4,
+                summary: "Scoped DiffPanel & software-dev.toml auto-checkpoint profile".into(),
+            });
+        }
+        PresetId::ErrorRateLimitRecovery => {
+            if let Some(t) = threads.iter_mut().find(|t| t.id == active_id) {
+                t.status = SessionStatus::Error;
+                t.context_used_tokens = 186_000;
+            }
+            let items = timelines.entry(active_id.clone()).or_default();
+            items.push(TimelineItem::ErrorBanner {
+                id: "err-429".into(),
+                error_kind: ErrorKind::RateLimit429,
+                title: "Upstream Provider Rate Limited (429 Too Many Requests)".into(),
+                detail: "Anthropic API returned retry-after: 12s while streaming turn #4. You can retry now, switch to GPT-5.3 Codex failover, or inspect mock network latency in the Developer Panel.".into(),
+                recoverable: true,
+                dismissed: false,
+            });
+        }
+        PresetId::EmptyFirstRun => unreachable!(),
+    }
+
+    WorkspaceSnapshot {
+        projects,
+        threads,
+        active_thread_id: Some(active_id),
+        timelines,
+        diffs,
+        queued_messages,
+        open_diff_panel,
+        open_terminal,
+    }
+}

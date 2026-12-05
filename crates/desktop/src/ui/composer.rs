@@ -1,0 +1,967 @@
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::progress::ProgressCircle;
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    Anchor, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathPromptOptions, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
+};
+
+use crate::domain::{
+    ContextChipKind, ReasoningEffort, ToastLevel, WorkMode, catalog_models, mention_files,
+    sample_prs, slash_commands,
+};
+use crate::state::{AppState, ComposerPopupKind};
+use crate::theme::T3Palette;
+
+const CHAT_MAX_WIDTH: f32 = 736.0;
+
+/// Mac T3 Code-inspired `ChatComposer` (Images 3, 5, 6, 7):
+/// - `rounded-2xl` raised card (`max-w-[736px]`)
+/// - Inside bottom-left: native OS file picker (`📎`)
+/// - Inside bottom-right: anchored `Model ⌄` + `Effort ⌄` + circular `ProgressCircle` ctx ring
+///   + single circular action button (red `■` Stop while working, `↑` Send when idle)
+/// - Below card: clean borderless metadata bar (`Current checkout / Worktree` on left,
+///   `⎇ branch` + anchored `Supervised / Plan / Full access ⌄` on right)
+pub fn render_composer(
+    app_state: &Entity<AppState>,
+    composer_input: &Entity<TextareaState>,
+    palette: &T3Palette,
+    _window: &mut Window,
+    cx: &App,
+) -> impl IntoElement {
+    let store = &app_state.read(cx).store;
+    let chips = store.composer_chips.clone();
+    let queued = store.active_queued().to_vec();
+    let popup = store.composer_popup;
+
+    let (
+        is_working,
+        model_id,
+        effort,
+        work_mode,
+        is_worktree,
+        branch_label,
+        ctx_pct,
+        ctx_used,
+        ctx_limit,
+    ) = store
+        .active_thread()
+        .map(|t| {
+            let branch = match &t.workspace_strategy {
+                crate::domain::WorkspaceStrategy::Local => "main".to_string(),
+                crate::domain::WorkspaceStrategy::Worktree { branch, .. } => branch.clone(),
+            };
+            (
+                t.status.is_active_work(),
+                t.model_id.clone(),
+                t.reasoning_effort,
+                t.work_mode,
+                t.workspace_strategy.is_worktree(),
+                branch,
+                t.context_percent(),
+                t.context_used_tokens,
+                t.context_limit_tokens,
+            )
+        })
+        .unwrap_or_else(|| {
+            (
+                false,
+                store.config.default_model_id.clone(),
+                store.config.default_reasoning_effort,
+                store.config.default_work_mode,
+                false,
+                "main".to_string(),
+                0,
+                0,
+                200_000,
+            )
+        });
+
+    let active_model_label = catalog_models()
+        .into_iter()
+        .find(|m| m.id == model_id)
+        .map(|m| m.short_badge)
+        .unwrap_or_else(|| model_id.clone());
+
+    let mode_text = match work_mode {
+        WorkMode::Act => "Supervised",
+        WorkMode::Plan => "Plan",
+        WorkMode::Auto => "Full access",
+    };
+
+    let st_ws = app_state.clone();
+    let st_attach = app_state.clone();
+    let st_stop = app_state.clone();
+    let st_send = app_state.clone();
+    let input_for_send = composer_input.clone();
+
+    let send_bg = if palette.is_dark {
+        rgb(0xf1f3f7)
+    } else {
+        rgb(0x18181b)
+    };
+    let send_fg = if palette.is_dark {
+        rgb(0x000000)
+    } else {
+        rgb(0xffffff)
+    };
+
+    let model_popover = build_model_popover(app_state, &model_id, &active_model_label, *palette);
+    let effort_popover = build_effort_popover(app_state, effort, *palette);
+    let mode_popover = build_mode_popover(app_state, work_mode, mode_text, *palette);
+    let ctx_ring_popover =
+        build_context_ring_popover(app_state, ctx_pct, ctx_used, ctx_limit, *palette);
+
+    v_flex()
+        .w_full()
+        .flex_shrink_0()
+        .px_6()
+        .pb_3()
+        .pt_1()
+        .bg(palette.bg_canvas)
+        .child(
+            v_flex()
+                .relative()
+                .w_full()
+                .max_w(px(CHAT_MAX_WIDTH))
+                .mx_auto()
+                // Queued follow-up messages dock right above composer
+                .when(!queued.is_empty(), |this| {
+                    this.child(
+                        v_flex()
+                            .mx_3()
+                            .px_3()
+                            .py_2()
+                            .gap_1()
+                            .rounded_t_xl()
+                            .bg(palette.bg_surface)
+                            .border_x_1()
+                            .border_t_1()
+                            .border_color(palette.border)
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(palette.text_muted)
+                                    .child(format!("Queued ({})", queued.len())),
+                            )
+                            .children(queued.into_iter().map(|qm| {
+                                let qid = qm.id.clone();
+                                let st_rm = app_state.clone();
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_secondary)
+                                            .truncate()
+                                            .child(qm.text),
+                                    )
+                                    .child(
+                                        Button::new(ElementId::Name(format!("q-rm-{}", qm.id).into()))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(LucideIcon::X))
+                                            .on_click(move |_, _, cx| {
+                                                let id = qid.clone();
+                                                st_rm.update(cx, |s, cx| {
+                                                    s.store.remove_queued_message(&id);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                            })),
+                    )
+                })
+                // Inline typing autocomplete popover (`@`, `/`, `#`) right above the textarea
+                .when_some(popup, |this, kind| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_full()
+                            .mb_1p5()
+                            .child(render_composer_popup(
+                                app_state,
+                                composer_input,
+                                kind,
+                                palette,
+                            )),
+                    )
+                })
+                // Main ComposerSurface.Main (`rounded-2xl`)
+                .child(
+                    v_flex()
+                        .w_full()
+                        .rounded_2xl()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border)
+                        .px_3p5()
+                        .pt_3()
+                        .pb_2()
+                        .gap_2()
+                        // Quiet context chips
+                        .when(!chips.is_empty(), |this| {
+                            this.child(h_flex().flex_wrap().gap_1p5().children(chips.into_iter().map(
+                                |chip| {
+                                    let cid = chip.id.clone();
+                                    let st_rm = app_state.clone();
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_md()
+                                        .bg(palette.bg_surface_elevated)
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .child(
+                                            Icon::new(LucideIcon::FileText)
+                                                .size(px(11.0))
+                                                .text_color(palette.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(palette.accent)
+                                                .child(chip.label),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("chip-rm-{}", chip.id).into(),
+                                                ))
+                                                .cursor_pointer()
+                                                .on_click(move |_, _, cx| {
+                                                    let id = cid.clone();
+                                                    st_rm.update(cx, |s, cx| {
+                                                        s.store.remove_composer_chip(&id);
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .child(
+                                                    Icon::new(LucideIcon::X)
+                                                        .size(px(10.0))
+                                                        .text_color(palette.text_muted),
+                                                ),
+                                        )
+                                },
+                            )))
+                        })
+                        // Borderless Multiline Textarea
+                        .child(
+                            Textarea::new(composer_input)
+                                .appearance(false)
+                                .bordered(false),
+                        )
+                        // Mac T3 Code internal footer: Left = Paperclip, Right = Model + Effort + Ctx Ring + Send/Stop
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .pt_1()
+                                .child(
+                                    Button::new("cmp-attach-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::Paperclip))
+                                        .tooltip("Attach files from file browser")
+                                        .on_click(move |_, _, cx| {
+                                            let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                files: true,
+                                                directories: false,
+                                                multiple: true,
+                                                prompt: Some("Select files to attach".into()),
+                                            });
+                                            let weak = st_attach.downgrade();
+                                            cx.spawn(async move |cx| match rx.await {
+                                                Ok(Ok(Some(paths))) => {
+                                                    let _ = weak.update(cx, |s, cx| {
+                                                        let count = paths.len();
+                                                        for path in paths {
+                                                            let name = path
+                                                                .file_name()
+                                                                .and_then(|n| n.to_str())
+                                                                .map(str::to_string)
+                                                                .unwrap_or_else(|| {
+                                                                    path.display().to_string()
+                                                                });
+                                                            s.store.add_composer_chip(
+                                                                ContextChipKind::File,
+                                                                &name,
+                                                                &path.display().to_string(),
+                                                            );
+                                                        }
+                                                        if count > 0 {
+                                                            s.store.push_toast(
+                                                                ToastLevel::Success,
+                                                                format!(
+                                                                    "Attached {count} file(s)"
+                                                                ),
+                                                                None,
+                                                            );
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                }
+                                                Ok(Err(err)) => {
+                                                    let _ = weak.update(cx, |s, cx| {
+                                                        s.store.push_toast(
+                                                            ToastLevel::Error,
+                                                            "File picker unavailable",
+                                                            Some(err.to_string()),
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                }
+                                                _ => {}
+                                            })
+                                            .detach();
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(model_popover)
+                                        .child(effort_popover)
+                                        .child(ctx_ring_popover)
+                                        // Single primary circular button: vibrant red Stop when working, crisp Send when idle (Image 6)
+                                        .child(if is_working {
+                                            div()
+                                                .id("cmp-stop-circle")
+                                                .cursor_pointer()
+                                                .size(px(28.0))
+                                                .rounded_full()
+                                                .bg(rgb(0xef4444))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(move |_, _, cx| {
+                                                    st_stop.update(cx, |s, cx| {
+                                                        s.store.stop_active_stream();
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .child(
+                                                    Icon::new(LucideIcon::Square)
+                                                        .size(px(10.5))
+                                                        .text_color(rgb(0xffffff)),
+                                                )
+                                        } else {
+                                            div()
+                                                .id("cmp-send-circle")
+                                                .cursor_pointer()
+                                                .size(px(28.0))
+                                                .rounded_full()
+                                                .bg(send_bg)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(move |_, window, cx| {
+                                                    let raw =
+                                                        input_for_send.read(cx).value().to_string();
+                                                    if raw.trim().is_empty() {
+                                                        return;
+                                                    }
+                                                    input_for_send.update(cx, |inp, cx| {
+                                                        inp.set_value("", window, cx);
+                                                    });
+                                                    let entity = st_send.clone();
+                                                    st_send.update(cx, |s, cx| {
+                                                        s.store.composer_popup = None;
+                                                        AppState::submit_prompt_and_stream(
+                                                            entity, raw, cx,
+                                                        );
+                                                    });
+                                                })
+                                                .child(
+                                                    Icon::new(LucideIcon::ArrowUp)
+                                                        .size(px(14.0))
+                                                        .text_color(send_fg),
+                                                )
+                                        }),
+                                ),
+                        ),
+                )
+                // Clean borderless T3 Code metadata bar below composer (Images 3 & 5)
+                .child(
+                    h_flex()
+                        .px_2()
+                        .pt_1p5()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .id("strip-ws-toggle")
+                                .cursor_pointer()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_md()
+                                .items_center()
+                                .gap_1p5()
+                                .hover(|s| s.bg(palette.bg_row_hover))
+                                .on_click(move |_, _, cx| {
+                                    st_ws.update(cx, |s, cx| {
+                                        s.store.toggle_workspace_strategy();
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::Folder)
+                                        .size(px(12.0))
+                                        .text_color(palette.text_muted),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_muted)
+                                        .child(if is_worktree {
+                                            "Isolated worktree"
+                                        } else {
+                                            "Current checkout"
+                                        }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Icon::new(LucideIcon::GitBranch)
+                                                .size(px(11.5))
+                                                .text_color(palette.text_muted),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(palette.text_muted)
+                                                .child(branch_label),
+                                        ),
+                                )
+                                .child(mode_popover),
+                        ),
+                ),
+        )
+}
+
+/// Anchored directly above the model trigger button.
+fn build_model_popover(
+    app_state: &Entity<AppState>,
+    active_model_id: &str,
+    active_model_label: &str,
+    palette: T3Palette,
+) -> Popover {
+    let active_id = active_model_id.to_string();
+    let app = app_state.clone();
+
+    Popover::new("cmp-model-popover")
+        .anchor(Anchor::BottomRight)
+        .offset(px(6.0))
+        .p_1()
+        .trigger(
+            Button::new("cmp-model-btn")
+                .ghost()
+                .small()
+                .icon(Icon::new(LucideIcon::Bot))
+                .label(active_model_label.to_string()),
+        )
+        .content(move |_, _, cx| {
+            let pop = cx.entity();
+            let models = catalog_models();
+            v_flex()
+                .w(px(300.0))
+                .gap_0p5()
+                .children(models.into_iter().map(|m| {
+                    let selected = m.id == active_id;
+                    let mid = m.id.clone();
+                    let st = app.clone();
+                    let pop_close = pop.clone();
+                    h_flex()
+                        .id(ElementId::Name(format!("pop-mdl-{}", m.id).into()))
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .items_center()
+                        .justify_between()
+                        .bg(if selected {
+                            palette.bg_row_active
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .on_click(move |_, window, cx| {
+                            let id = mid.clone();
+                            st.update(cx, |s, cx| {
+                                s.store.set_active_model(&id);
+                                cx.notify();
+                            });
+                            pop_close.update(cx, |p, cx| p.dismiss(window, cx));
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().w(px(12.0)).child(if selected {
+                                    Icon::new(LucideIcon::Check)
+                                        .size(px(12.0))
+                                        .text_color(palette.accent)
+                                        .into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(m.display_name),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(palette.text_muted)
+                                        .child(m.provider),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(palette.text_muted)
+                                .child(format!("{}k", m.context_limit / 1000)),
+                        )
+                }))
+        })
+}
+
+/// Anchored directly above the reasoning effort trigger button.
+fn build_effort_popover(
+    app_state: &Entity<AppState>,
+    current: ReasoningEffort,
+    palette: T3Palette,
+) -> Popover {
+    let app = app_state.clone();
+
+    Popover::new("cmp-effort-popover")
+        .anchor(Anchor::BottomRight)
+        .offset(px(6.0))
+        .p_1()
+        .trigger(
+            Button::new("cmp-effort-btn")
+                .ghost()
+                .small()
+                .label(current.label()),
+        )
+        .content(move |_, _, cx| {
+            let pop = cx.entity();
+            v_flex()
+                .w(px(150.0))
+                .gap_0p5()
+                .children(ReasoningEffort::ALL.into_iter().map(|effort| {
+                    let selected = effort == current;
+                    let st = app.clone();
+                    let pop_close = pop.clone();
+                    h_flex()
+                        .id(ElementId::Name(format!("pop-eff-{effort:?}").into()))
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .items_center()
+                        .gap_2()
+                        .bg(if selected {
+                            palette.bg_row_active
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .on_click(move |_, window, cx| {
+                            st.update(cx, |s, cx| {
+                                s.store.set_active_reasoning_effort(effort);
+                                cx.notify();
+                            });
+                            pop_close.update(cx, |p, cx| p.dismiss(window, cx));
+                        })
+                        .child(div().w(px(12.0)).child(if selected {
+                            Icon::new(LucideIcon::Check)
+                                .size(px(12.0))
+                                .text_color(palette.accent)
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_primary)
+                                .child(effort.label()),
+                        )
+                }))
+        })
+}
+
+/// Anchored directly above the `Supervised / Plan / Full access` mode button.
+fn build_mode_popover(
+    app_state: &Entity<AppState>,
+    current: WorkMode,
+    mode_text: &str,
+    palette: T3Palette,
+) -> Popover {
+    let app = app_state.clone();
+    let modes = [
+        (WorkMode::Act, "Supervised", "Ask approval before mutating tools"),
+        (WorkMode::Plan, "Plan", "Read-only planning before editing"),
+        (
+            WorkMode::Auto,
+            "Full access",
+            "Auto-approve standard tools (guard high-risk)",
+        ),
+    ];
+
+    let trigger_btn = Button::new("cmp-mode-btn")
+        .ghost()
+        .small()
+        .label(mode_text.to_string())
+        .when(current == WorkMode::Plan, |b| b.text_color(palette.accent))
+        .when(current == WorkMode::Auto, |b| b.text_color(palette.warning));
+
+    Popover::new("cmp-mode-popover")
+        .anchor(Anchor::BottomRight)
+        .offset(px(6.0))
+        .p_1()
+        .trigger(trigger_btn)
+        .content(move |_, _, cx| {
+            let pop = cx.entity();
+            v_flex()
+                .w(px(270.0))
+                .gap_0p5()
+                .children(modes.into_iter().map(|(mode, title, desc)| {
+                    let selected = mode == current;
+                    let st = app.clone();
+                    let pop_close = pop.clone();
+                    h_flex()
+                        .id(ElementId::Name(format!("pop-mode-{mode:?}").into()))
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .items_start()
+                        .gap_2()
+                        .bg(if selected {
+                            palette.bg_row_active
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .on_click(move |_, window, cx| {
+                            st.update(cx, |s, cx| {
+                                s.store.set_active_work_mode(mode);
+                                cx.notify();
+                            });
+                            pop_close.update(cx, |p, cx| p.dismiss(window, cx));
+                        })
+                        .child(div().mt_0p5().w(px(12.0)).child(if selected {
+                            Icon::new(LucideIcon::Check)
+                                .size(px(12.0))
+                                .text_color(palette.accent)
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        }))
+                        .child(
+                            v_flex()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(palette.text_muted)
+                                        .child(desc),
+                                ),
+                        )
+                }))
+        })
+}
+
+/// Circular ring indicator for context window utilization, with click popover
+/// showing exact token counts and one-click `/compact`.
+fn build_context_ring_popover(
+    app_state: &Entity<AppState>,
+    ctx_pct: u8,
+    ctx_used: u64,
+    ctx_limit: u64,
+    palette: T3Palette,
+) -> Popover {
+    let ring_color = if ctx_pct >= 90 {
+        palette.danger
+    } else if ctx_pct >= 70 {
+        palette.warning
+    } else if ctx_pct > 0 {
+        palette.accent
+    } else {
+        palette.text_muted
+    };
+    let app = app_state.clone();
+
+    Popover::new("cmp-ctx-ring-popover")
+        .anchor(Anchor::BottomRight)
+        .offset(px(6.0))
+        .p_2p5()
+        .trigger(
+            Button::new("cmp-ctx-ring-btn")
+                .ghost()
+                .small()
+                .tooltip(format!(
+                    "Context: {:.1}k / {}k tokens ({ctx_pct}%)",
+                    ctx_used as f64 / 1000.0,
+                    ctx_limit / 1000
+                ))
+                .child(
+                    ProgressCircle::new("cmp-ctx-circle")
+                        .value(ctx_pct as f32)
+                        .size(px(16.0))
+                        .color(ring_color),
+                ),
+        )
+        .content(move |_, _, cx| {
+            let pop = cx.entity();
+            let st_compact = app.clone();
+            v_flex()
+                .w(px(230.0))
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child("Context Window"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(ring_color)
+                                .child(format!("{ctx_pct}%")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(palette.text_muted)
+                        .child(format!(
+                            "{:.1}k / {}k tokens used",
+                            ctx_used as f64 / 1000.0,
+                            ctx_limit / 1000
+                        )),
+                )
+                .child(
+                    Button::new("ctx-compact-btn")
+                        .outline()
+                        .xsmall()
+                        .label("Compact Context (/compact)")
+                        .on_click(move |_, window, cx| {
+                            st_compact.update(cx, |s, cx| {
+                                s.store.set_context_usage_percent(18);
+                                s.store.push_toast(
+                                    ToastLevel::Success,
+                                    "Context compacted to 18%",
+                                    None,
+                                );
+                                cx.notify();
+                            });
+                            pop.update(cx, |p, cx| p.dismiss(window, cx));
+                        }),
+                )
+        })
+}
+
+fn render_composer_popup(
+    app_state: &Entity<AppState>,
+    composer_input: &Entity<TextareaState>,
+    kind: ComposerPopupKind,
+    palette: &T3Palette,
+) -> impl IntoElement {
+    let header = match kind {
+        ComposerPopupKind::MentionFile => "Files (@)",
+        ComposerPopupKind::SlashCommand => "Commands (/)",
+        ComposerPopupKind::PullRequest => "Pull Requests (#)",
+    };
+
+    let mut container = v_flex()
+        .w_full()
+        .p_1p5()
+        .gap_0p5()
+        .rounded_xl()
+        .bg(palette.bg_surface_elevated)
+        .border_1()
+        .border_color(palette.border_focus)
+        .child(
+            div()
+                .px_2p5()
+                .py_1()
+                .text_size(px(10.5))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.text_muted)
+                .child(header),
+        );
+
+    match kind {
+        ComposerPopupKind::MentionFile => {
+            for (path, desc) in mention_files() {
+                let st = app_state.clone();
+                container = container.child(
+                    h_flex()
+                        .id(ElementId::Name(format!("mf-{path}").into()))
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_lg()
+                        .justify_between()
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .on_click(move |_, _, cx| {
+                            st.update(cx, |s, cx| {
+                                s.store.add_composer_chip(
+                                    ContextChipKind::File,
+                                    &format!("@{path}"),
+                                    desc,
+                                );
+                                s.store.composer_popup = None;
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_primary)
+                                .child(format!("@{path}")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.text_muted)
+                                .child(desc),
+                        ),
+                );
+            }
+        }
+        ComposerPopupKind::SlashCommand => {
+            for sc in slash_commands() {
+                let st = app_state.clone();
+                let inp = composer_input.clone();
+                container = container.child(
+                    h_flex()
+                        .id(ElementId::Name(format!("sc-{}", sc.command).into()))
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_lg()
+                        .justify_between()
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .on_click(move |_, window, cx| {
+                            inp.update(cx, |i, cx| {
+                                i.set_value("", window, cx);
+                            });
+                            let entity = st.clone();
+                            st.update(cx, |s, cx| {
+                                s.store.composer_popup = None;
+                                AppState::submit_prompt_and_stream(
+                                    entity,
+                                    sc.command.to_string(),
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.accent)
+                                        .child(sc.command),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_secondary)
+                                        .child(sc.description),
+                                ),
+                        )
+                        .when_some(sc.shortcut, |row, key| {
+                            row.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(palette.text_muted)
+                                    .child(key),
+                            )
+                        }),
+                );
+            }
+        }
+        ComposerPopupKind::PullRequest => {
+            for (pr, title) in sample_prs() {
+                let st = app_state.clone();
+                container = container.child(
+                    h_flex()
+                        .id(ElementId::Name(format!("pr-{pr}").into()))
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_lg()
+                        .justify_between()
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .on_click(move |_, _, cx| {
+                            st.update(cx, |s, cx| {
+                                s.store.add_composer_chip(
+                                    ContextChipKind::PullRequest,
+                                    pr,
+                                    title,
+                                );
+                                s.store.composer_popup = None;
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(pr),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.text_muted)
+                                .child(title),
+                        ),
+                );
+            }
+        }
+    }
+
+    container
+}

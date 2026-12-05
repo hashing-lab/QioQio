@@ -1,0 +1,1000 @@
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+};
+
+use crate::domain::*;
+use crate::infra::http_client::MockHttpMode;
+use crate::state::AppState;
+use crate::theme::{T3Palette, apply_t3_theme};
+
+pub fn render_dev_panel(
+    app_state: &Entity<AppState>,
+    palette: &T3Palette,
+    _window: &mut Window,
+    cx: &App,
+) -> impl IntoElement {
+    let active_tab = app_state.read(cx).store.dev_panel_tab;
+
+    v_flex()
+        .size_full()
+        .bg(palette.bg_sidebar)
+        // Sub-navigation tabs
+        .child(
+            h_flex()
+                .px_2()
+                .py_1p5()
+                .gap_1()
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .children(DevPanelTab::ALL.into_iter().map(|tab| {
+                    let selected = tab == active_tab;
+                    let st = app_state.clone();
+                    div()
+                        .id(ElementId::Name(format!("dev-tab-{}", tab.label()).into()))
+                        .cursor_pointer()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .text_size(px(11.0))
+                        .font_weight(if selected {
+                            gpui_kit::FontWeight::SEMIBOLD
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
+                        .bg(if selected {
+                            palette.warning_soft
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .text_color(if selected {
+                            palette.warning
+                        } else {
+                            palette.text_muted
+                        })
+                        .on_click(move |_, _, cx| {
+                            st.update(cx, |s, cx| {
+                                s.store.dev_panel_tab = tab;
+                                if tab == DevPanelTab::Inspectors {
+                                    s.store.refresh_db_stats();
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .child(tab.label())
+                })),
+        )
+        // Scrollable Tab Body
+        .child(
+            v_flex()
+                .id("dev-panel-body-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .min_w_0()
+                .overflow_y_scroll()
+                .p_3()
+                .gap_3()
+                .child(match active_tab {
+                    DevPanelTab::Presets => render_presets_tab(app_state, palette, cx).into_any_element(),
+                    DevPanelTab::State => render_state_tab(app_state, palette, cx).into_any_element(),
+                    DevPanelTab::Inject => render_inject_tab(app_state, palette, cx).into_any_element(),
+                    DevPanelTab::Layout => render_layout_tab(app_state, palette, cx).into_any_element(),
+                    DevPanelTab::Inspectors => {
+                        render_inspectors_tab(app_state, palette, cx).into_any_element()
+                    }
+                }),
+        )
+}
+
+fn section_title(text: &str, palette: &T3Palette) -> gpui_kit::Div {
+    div()
+        .text_size(px(10.0))
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_color(palette.text_muted)
+        .child(text.to_string())
+}
+
+fn render_presets_tab(
+    app_state: &Entity<AppState>,
+    palette: &T3Palette,
+    cx: &App,
+) -> impl IntoElement {
+    let current = app_state.read(cx).store.current_preset;
+
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .child(section_title("ONE-CLICK SCENARIO PRESETS (10)", palette))
+        .children(PresetId::ALL.into_iter().map(|preset| {
+            let active = preset == current;
+            let st = app_state.clone();
+            v_flex()
+                .id(ElementId::Name(format!("dev-preset-{preset:?}").into()))
+                .w_full()
+                .min_w_0()
+                .cursor_pointer()
+                .p_2p5()
+                .gap_0p5()
+                .rounded_lg()
+                .bg(if active {
+                    palette.accent_soft
+                } else {
+                    palette.bg_surface
+                })
+                .border_1()
+                .border_color(if active {
+                    palette.accent
+                } else {
+                    palette.border
+                })
+                .hover(|s| s.bg(palette.bg_row_hover))
+                .on_click(move |_, _, cx| {
+                    st.update(cx, |s, cx| {
+                        s.store.apply_preset(preset);
+                        cx.notify();
+                    });
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child(preset.title()),
+                        )
+                        .when(active, |row| {
+                            row.child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(palette.accent)
+                                    .child("ACTIVE"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(palette.text_muted)
+                        .child(preset.description()),
+                )
+        }))
+}
+
+fn render_state_tab(
+    app_state: &Entity<AppState>,
+    palette: &T3Palette,
+    cx: &App,
+) -> impl IntoElement {
+    let store = &app_state.read(cx).store;
+    let active_status = store
+        .active_thread()
+        .map(|t| t.status)
+        .unwrap_or(SessionStatus::Idle);
+    let active_mode = store
+        .active_thread()
+        .map(|t| t.work_mode)
+        .unwrap_or(WorkMode::Act);
+    let ctx_pct = store
+        .active_thread()
+        .map(Thread::context_percent)
+        .unwrap_or(0);
+    let stream_delay = store.config.mock_stream_delay_ms;
+
+    let st_sim = app_state.clone();
+    let st_stop = app_state.clone();
+    let st_ws = app_state.clone();
+
+    v_flex()
+        .gap_3()
+        // Session Status Grid
+        .child(
+            v_flex()
+                .gap_1p5()
+                .child(section_title("ACTIVE THREAD SESSION STATUS", palette))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(SessionStatus::ALL.into_iter().map(|status| {
+                            let selected = status == active_status;
+                            let dot = palette.status_color(status);
+                            let st = app_state.clone();
+                            h_flex()
+                                .id(ElementId::Name(format!("dev-st-{status:?}").into()))
+                                .cursor_pointer()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(if selected {
+                                    palette.bg_row_active
+                                } else {
+                                    palette.bg_surface
+                                })
+                                .border_1()
+                                .border_color(if selected { dot } else { palette.border })
+                                .on_click(move |_, _, cx| {
+                                    st.update(cx, |s, cx| {
+                                        s.store.set_active_status(status);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(div().size(px(6.0)).rounded_full().bg(dot))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(palette.text_primary)
+                                        .child(status.label()),
+                                )
+                        })),
+                ),
+        )
+        // Work Mode & Workspace Strategy
+        .child(
+            v_flex()
+                .gap_1p5()
+                .child(section_title("EXECUTION MODE & WORKSPACE", palette))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .children(WorkMode::ALL.into_iter().map(|mode| {
+                            let selected = mode == active_mode;
+                            let st = app_state.clone();
+                            Button::new(ElementId::Name(format!("dev-wm-{mode:?}").into()))
+                                .xsmall()
+                                .outline()
+                                .label(mode.label())
+                                .bg(if selected {
+                                    palette.accent_soft
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .on_click(move |_, _, cx| {
+                                    st.update(cx, |s, cx| {
+                                        s.store.set_active_work_mode(mode);
+                                        cx.notify();
+                                    });
+                                })
+                        }))
+                        .child(
+                            Button::new("dev-toggle-ws")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::GitBranch))
+                                .label("Toggle Local / Worktree")
+                                .on_click(move |_, _, cx| {
+                                    st_ws.update(cx, |s, cx| {
+                                        s.store.toggle_workspace_strategy();
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                ),
+        )
+        // Context Usage Controls
+        .child(
+            v_flex()
+                .gap_1p5()
+                .child(section_title(
+                    &format!("CONTEXT WINDOW USAGE ({ctx_pct}%)"),
+                    palette,
+                ))
+                .child(h_flex().gap_1().children([15u8, 45, 72, 94, 100].into_iter().map(|p| {
+                    let st = app_state.clone();
+                    Button::new(ElementId::Name(format!("dev-ctx-{p}").into()))
+                        .xsmall()
+                        .outline()
+                        .label(format!("{p}%"))
+                        .bg(if ctx_pct == p {
+                            palette.accent_soft
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .on_click(move |_, _, cx| {
+                            st.update(cx, |s, cx| {
+                                s.store.set_context_usage_percent(p);
+                                cx.notify();
+                            });
+                        })
+                }))),
+        )
+        // Stream Speed & Live Simulation
+        .child(
+            v_flex()
+                .gap_1p5()
+                .child(section_title(
+                    &format!("TOKIO STREAM SPEED ({stream_delay}ms / tick)"),
+                    palette,
+                ))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .children([15u64, 45, 110, 240].into_iter().map(|ms| {
+                            let st = app_state.clone();
+                            Button::new(ElementId::Name(format!("dev-spd-{ms}").into()))
+                                .xsmall()
+                                .outline()
+                                .label(format!("{ms}ms"))
+                                .bg(if stream_delay == ms {
+                                    palette.accent_soft
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .on_click(move |_, _, cx| {
+                                    st.update(cx, |s, cx| {
+                                        s.store.config.mock_stream_delay_ms = ms;
+                                        cx.notify();
+                                    });
+                                })
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .pt_1()
+                        .child(
+                            Button::new("dev-run-sim")
+                                .primary()
+                                .small()
+                                .icon(Icon::new(LucideIcon::Play))
+                                .label("Trigger Live Stream Turn")
+                                .on_click(move |_, _, cx| {
+                                    let entity = st_sim.clone();
+                                    st_sim.update(cx, |s, cx| {
+                                        s.store.set_active_status(SessionStatus::Idle);
+                                        AppState::submit_prompt_and_stream(
+                                            entity,
+                                            "Simulate full thinking + tool call + code stream turn".into(),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("dev-stop-sim")
+                                .danger()
+                                .small()
+                                .icon(Icon::new(LucideIcon::Square))
+                                .label("Stop")
+                                .on_click(move |_, _, cx| {
+                                    st_stop.update(cx, |s, cx| {
+                                        s.store.stop_active_stream();
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                ),
+        )
+}
+
+fn render_inject_tab(
+    app_state: &Entity<AppState>,
+    palette: &T3Palette,
+    cx: &App,
+) -> impl IntoElement {
+    let store = &app_state.read(cx).store;
+    let tool_kind = store.dev_inject_tool_kind;
+    let tool_status = store.dev_inject_tool_status;
+
+    let st_md = app_state.clone();
+    let st_tool = app_state.clone();
+    let st_appr_std = app_state.clone();
+    let st_appr_hr = app_state.clone();
+    let st_ask = app_state.clone();
+    let st_plan = app_state.clone();
+    let st_cp = app_state.clone();
+    let st_term = app_state.clone();
+    let st_toast = app_state.clone();
+
+    v_flex()
+        .gap_3()
+        .child(
+            v_flex()
+                .gap_1p5()
+                .child(section_title("INJECT WORK-LOG TOOL CALL", palette))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(ToolKind::ALL.into_iter().map(|k| {
+                            let st = app_state.clone();
+                            Button::new(ElementId::Name(format!("inj-tk-{k:?}").into()))
+                                .xsmall()
+                                .outline()
+                                .label(k.label())
+                                .bg(if k == tool_kind {
+                                    palette.accent_soft
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .on_click(move |_, _, cx| {
+                                    st.update(cx, |s, cx| {
+                                        s.store.dev_inject_tool_kind = k;
+                                        cx.notify();
+                                    });
+                                })
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .children([ToolStatus::Running, ToolStatus::Success, ToolStatus::Failed]
+                            .into_iter()
+                            .map(|ts| {
+                                let st = app_state.clone();
+                                Button::new(ElementId::Name(format!("inj-ts-{ts:?}").into()))
+                                    .xsmall()
+                                    .outline()
+                                    .label(ts.label())
+                                    .bg(if ts == tool_status {
+                                        palette.accent_soft
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        st.update(cx, |s, cx| {
+                                            s.store.dev_inject_tool_status = ts;
+                                            cx.notify();
+                                        });
+                                    })
+                            }))
+                        .child(
+                            Button::new("inj-tool-go")
+                                .primary()
+                                .xsmall()
+                                .label("+ Inject Tool")
+                                .on_click(move |_, _, cx| {
+                                    st_tool.update(cx, |s, cx| {
+                                        let k = s.store.dev_inject_tool_kind;
+                                        let st = s.store.dev_inject_tool_status;
+                                        s.store.inject_tool_call(k, st);
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                ),
+        )
+        .child(
+            v_flex()
+                .gap_1p5()
+                .child(section_title("INJECT TIMELINE CARDS & INTERACTIONS", palette))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(
+                            Button::new("inj-md")
+                                .outline()
+                                .xsmall()
+                                .label("+ Thinking & Markdown")
+                                .on_click(move |_, _, cx| {
+                                    st_md.update(cx, |s, cx| {
+                                        s.store.inject_thinking_and_markdown();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("inj-appr-std")
+                                .outline()
+                                .xsmall()
+                                .label("+ Standard Approval")
+                                .on_click(move |_, _, cx| {
+                                    st_appr_std.update(cx, |s, cx| {
+                                        s.store.inject_approval(ApprovalTier::Standard);
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("inj-appr-hr")
+                                .danger()
+                                .xsmall()
+                                .label("+ High-Risk Approval")
+                                .on_click(move |_, _, cx| {
+                                    st_appr_hr.update(cx, |s, cx| {
+                                        s.store.inject_approval(ApprovalTier::HighRisk);
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("inj-ask")
+                                .outline()
+                                .xsmall()
+                                .label("+ AskUser Question")
+                                .on_click(move |_, _, cx| {
+                                    st_ask.update(cx, |s, cx| {
+                                        s.store.inject_ask_user();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("inj-plan")
+                                .outline()
+                                .xsmall()
+                                .label("+ Proposed Plan")
+                                .on_click(move |_, _, cx| {
+                                    st_plan.update(cx, |s, cx| {
+                                        s.store.inject_proposed_plan();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("inj-cp")
+                                .outline()
+                                .xsmall()
+                                .label("+ Checkpoint & Diff")
+                                .on_click(move |_, _, cx| {
+                                    st_cp.update(cx, |s, cx| {
+                                        s.store.inject_checkpoint_and_diff();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("inj-term")
+                                .outline()
+                                .xsmall()
+                                .label("+ Terminal ANSI Burst")
+                                .on_click(move |_, _, cx| {
+                                    st_term.update(cx, |s, cx| {
+                                        s.store.inject_terminal_burst();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("inj-toast")
+                                .ghost()
+                                .xsmall()
+                                .label("+ Toast Alert")
+                                .on_click(move |_, _, cx| {
+                                    st_toast.update(cx, |s, cx| {
+                                        s.store.push_toast(
+                                            ToastLevel::Success,
+                                            "Synthetic Toast Triggered",
+                                            Some("Dispatched from Developer Panel".into()),
+                                        );
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                ),
+        )
+        .child(
+            v_flex()
+                .gap_1p5()
+                .child(section_title("INJECT ERROR BANNERS", palette))
+                .child(
+                    h_flex().flex_wrap().gap_1().children(
+                        [
+                            ErrorKind::RateLimit429,
+                            ErrorKind::ContextOverflow,
+                            ErrorKind::SandboxTimeout,
+                            ErrorKind::AuthExpired,
+                        ]
+                        .into_iter()
+                        .map(|ek| {
+                            let st = app_state.clone();
+                            Button::new(ElementId::Name(format!("inj-err-{ek:?}").into()))
+                                .danger()
+                                .xsmall()
+                                .label(ek.badge())
+                                .on_click(move |_, _, cx| {
+                                    st.update(cx, |s, cx| {
+                                        s.store.inject_error_banner(ek);
+                                        cx.notify();
+                                    });
+                                })
+                        }),
+                    ),
+                ),
+        )
+}
+
+fn render_layout_tab(
+    app_state: &Entity<AppState>,
+    palette: &T3Palette,
+    cx: &App,
+) -> impl IntoElement {
+    let store = &app_state.read(cx).store;
+    let is_dark = store.config.theme_mode == ThemePreference::Dark;
+    let is_compact = store.config.density == UiDensity::Compact;
+    let sidebar_open = store.sidebar_open;
+    let terminal_open = store.terminal_open;
+    let http_mode = store.http_client.mode();
+    let probe = store.last_http_probe.clone();
+    let probe_err = store.last_http_error.clone();
+
+    let st_theme = app_state.clone();
+    let st_density = app_state.clone();
+    let st_sb = app_state.clone();
+    let st_term = app_state.clone();
+    let st_welcome = app_state.clone();
+    let st_probe = app_state.clone();
+
+    v_flex()
+        .gap_3()
+        .child(
+            v_flex()
+                .gap_2()
+                .child(section_title("VISUAL & PANEL TOGGLES", palette))
+                .child(
+                    Switch::new("dev-sw-dark")
+                        .checked(is_dark)
+                        .label("Dark Theme (T3 Obsidian)")
+                        .on_change(move |_, _, cx| {
+                            let next = st_theme.update(cx, |s, cx| {
+                                s.store.toggle_theme();
+                                let m = s.store.config.theme_mode;
+                                cx.notify();
+                                m
+                            });
+                            apply_t3_theme(next, cx);
+                        }),
+                )
+                .child(
+                    Switch::new("dev-sw-compact")
+                        .checked(is_compact)
+                        .label("Compact Sidebar Density")
+                        .on_change(move |_, _, cx| {
+                            st_density.update(cx, |s, cx| {
+                                s.store.toggle_density();
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    Switch::new("dev-sw-sidebar")
+                        .checked(sidebar_open)
+                        .label("Left Thread Sidebar")
+                        .on_change(move |checked, _, cx| {
+                            let val = *checked;
+                            st_sb.update(cx, |s, cx| {
+                                s.store.sidebar_open = val;
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    Switch::new("dev-sw-term")
+                        .checked(terminal_open)
+                        .label("Bottom Alacritty Terminal Drawer")
+                        .on_change(move |checked, _, cx| {
+                            let val = *checked;
+                            st_term.update(cx, |s, cx| {
+                                s.store.terminal_open = val;
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("dev-open-welcome")
+                        .outline()
+                        .xsmall()
+                        .icon(Icon::new(LucideIcon::Sparkles))
+                        .label("Preview Welcome / Agent Onboarding")
+                        .on_click(move |_, _, cx| {
+                            st_welcome.update(cx, |s, cx| {
+                                s.store.onboarding_open = true;
+                                cx.notify();
+                            });
+                        }),
+                ),
+        )
+        .child(
+            v_flex()
+                .gap_1p5()
+                .child(section_title("REQWEST MOCK NETWORK TRANSPORT", palette))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(MockHttpMode::ALL.into_iter().map(|m| {
+                            let st = app_state.clone();
+                            Button::new(ElementId::Name(format!("dev-http-{m:?}").into()))
+                                .xsmall()
+                                .outline()
+                                .label(m.label())
+                                .bg(if m == http_mode {
+                                    palette.accent_soft
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .on_click(move |_, _, cx| {
+                                    st.update(cx, |s, cx| s.set_http_mode(m, cx));
+                                })
+                        })),
+                )
+                .child(
+                    Button::new("dev-http-probe")
+                        .primary()
+                        .small()
+                        .icon(Icon::new(LucideIcon::Globe))
+                        .label("Send Mock Health Probe")
+                        .on_click(move |_, _, cx| {
+                            let entity = st_probe.clone();
+                            st_probe.update(cx, |_, cx| {
+                                AppState::run_http_probe(entity, cx);
+                            });
+                        }),
+                )
+                .when_some(probe, |this, resp| {
+                    this.child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(palette.bg_code)
+                            .border_1()
+                            .border_color(if resp.ok {
+                                palette.success
+                            } else {
+                                palette.warning
+                            })
+                            .text_size(px(11.0))
+                            .text_color(palette.text_secondary)
+                            .child(format!(
+                                "HTTP {} ({}ms) · {}",
+                                resp.status, resp.latency_ms, resp.message
+                            )),
+                    )
+                })
+                .when_some(probe_err, |this, err| {
+                    this.child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(palette.danger_soft)
+                            .border_1()
+                            .border_color(palette.danger)
+                            .text_size(px(11.0))
+                            .text_color(palette.danger)
+                            .child(err),
+                    )
+                }),
+        )
+}
+
+fn render_inspectors_tab(
+    app_state: &Entity<AppState>,
+    palette: &T3Palette,
+    cx: &App,
+) -> impl IntoElement {
+    let store = &app_state.read(cx).store;
+    let db = store.last_db_stats.clone();
+    let toml_preview = store
+        .config
+        .to_toml_string()
+        .unwrap_or_else(|e| format!("error: {e}"));
+    let http_traces = store.http_client.recent_traces();
+    let logs = store.logs.snapshot();
+
+    let st_seed = app_state.clone();
+    let st_reset_db = app_state.clone();
+    let st_save_cfg = app_state.clone();
+    let st_reload_cfg = app_state.clone();
+    let st_clear_logs = app_state.clone();
+
+    v_flex()
+        .gap_3()
+        // SQLite (rusqlite) Inspector
+        .child(
+            v_flex()
+                .p_2p5()
+                .gap_2()
+                .rounded_lg()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(LucideIcon::Database)
+                                        .size(px(12.0))
+                                        .text_color(palette.accent),
+                                )
+                                .child(section_title("SQLITE (RUSQLITE WAL)", palette)),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("insp-db-seed")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Persist")
+                                        .on_click(move |_, _, cx| {
+                                            st_seed.update(cx, |s, cx| {
+                                                s.store.seed_database();
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("insp-db-reset")
+                                        .danger()
+                                        .xsmall()
+                                        .label("Clear")
+                                        .on_click(move |_, _, cx| {
+                                            st_reset_db.update(cx, |s, cx| {
+                                                s.store.reset_database();
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(palette.text_secondary)
+                        .child(format!(
+                            "projects: {} · threads: {} · items: {} · diffs: {} (mode: {})",
+                            db.projects,
+                            db.threads,
+                            db.timeline_items,
+                            db.diff_files,
+                            db.journal_mode
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(palette.text_muted)
+                        .truncate()
+                        .child(db.path_label),
+                )
+                .children(db.recent_queries.into_iter().take(4).map(|q| {
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(palette.text_muted)
+                        .child(format!("[{}] {} — {}", q.timestamp, q.operation, q.detail))
+                })),
+        )
+        // TOML Config Inspector
+        .child(
+            v_flex()
+                .p_2p5()
+                .gap_1p5()
+                .rounded_lg()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section_title("LOCAL CONFIG (TOML)", palette))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("insp-toml-save")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Save")
+                                        .on_click(move |_, _, cx| {
+                                            st_save_cfg.update(cx, |s, cx| {
+                                                s.store.save_config();
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("insp-toml-reload")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Reload")
+                                        .on_click(move |_, _, cx| {
+                                            st_reload_cfg.update(cx, |s, cx| {
+                                                s.store.reload_config();
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .bg(palette.bg_code)
+                        .text_size(px(10.5))
+                        .text_color(palette.text_secondary)
+                        .child(toml_preview),
+                ),
+        )
+        // Reqwest Trace Log
+        .child(
+            v_flex()
+                .p_2p5()
+                .gap_1()
+                .rounded_lg()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border)
+                .child(section_title(
+                    &format!("REQWEST HTTP TRACES ({})", http_traces.len()),
+                    palette,
+                ))
+                .children(http_traces.into_iter().take(5).map(|tr| {
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(palette.text_secondary)
+                        .child(format!(
+                            "[{}] {} {} -> {} ({}ms) {}",
+                            tr.timestamp, tr.method, tr.endpoint, tr.status, tr.duration_ms, tr.note
+                        ))
+                })),
+        )
+        // Tracing Live Logs
+        .child(
+            v_flex()
+                .p_2p5()
+                .gap_1()
+                .rounded_lg()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section_title(
+                            &format!("TRACING LOG STREAM ({})", logs.len()),
+                            palette,
+                        ))
+                        .child(
+                            Button::new("insp-logs-clear")
+                                .ghost()
+                                .xsmall()
+                                .label("Clear")
+                                .on_click(move |_, _, cx| {
+                                    st_clear_logs.update(cx, |s, cx| {
+                                        s.store.logs.clear();
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+                .children(logs.into_iter().take(8).map(|entry| {
+                    let lvl_color = match entry.level.as_str() {
+                        "ERROR" => palette.danger,
+                        "WARN" => palette.warning,
+                        _ => palette.success,
+                    };
+                    h_flex()
+                        .gap_1p5()
+                        .text_size(px(10.5))
+                        .child(div().text_color(palette.text_muted).child(entry.timestamp))
+                        .child(div().text_color(lvl_color).child(entry.level))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(palette.text_secondary)
+                                .truncate()
+                                .child(entry.message),
+                        )
+                })),
+        )
+}

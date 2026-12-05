@@ -1,0 +1,149 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::domain::{
+    DiffViewMode, PresetId, ReasoningEffort, ThemePreference, UiDensity, WorkMode,
+};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopConfig {
+    pub theme_mode: ThemePreference,
+    pub accent_hex: String,
+    pub density: UiDensity,
+    pub font_size_ui: f32,
+    pub font_size_code: f32,
+    pub sidebar_width: f32,
+    pub right_dock_width: f32,
+    pub terminal_height: f32,
+    pub diff_view_mode: DiffViewMode,
+    pub default_model_id: String,
+    pub default_reasoning_effort: ReasoningEffort,
+    pub default_work_mode: WorkMode,
+    pub worktree_prefix: String,
+    pub auto_checkpoint: bool,
+    pub mock_stream_delay_ms: u64,
+    pub mock_network_latency_ms: u64,
+    pub default_preset: PresetId,
+    pub dev_panel_open_on_start: bool,
+    pub use_in_memory_db: bool,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemePreference::Dark,
+            accent_hex: "#6366f1".to_string(),
+            density: UiDensity::Comfortable,
+            font_size_ui: 13.0,
+            font_size_code: 12.5,
+            sidebar_width: 268.0,
+            right_dock_width: 460.0,
+            terminal_height: 220.0,
+            diff_view_mode: DiffViewMode::Unified,
+            default_model_id: "claude-sonnet-4-5".to_string(),
+            default_reasoning_effort: ReasoningEffort::High,
+            default_work_mode: WorkMode::Act,
+            worktree_prefix: "t3code/".to_string(),
+            auto_checkpoint: true,
+            mock_stream_delay_ms: 45,
+            mock_network_latency_ms: 120,
+            default_preset: PresetId::IdleWorkspace,
+            dev_panel_open_on_start: true,
+            use_in_memory_db: false,
+        }
+    }
+}
+
+impl DesktopConfig {
+    pub fn desktop_home_dir() -> PathBuf {
+        if let Ok(home) = std::env::var("QIOQIO_HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home).join("desktop");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home).join(".qioqio").join("desktop");
+        }
+        std::env::temp_dir().join("qioqio-desktop")
+    }
+
+    pub fn default_config_path() -> PathBuf {
+        Self::desktop_home_dir().join("desktop.toml")
+    }
+
+    pub fn default_db_path() -> PathBuf {
+        Self::desktop_home_dir().join("desktop_mock.db")
+    }
+
+    pub fn load_or_default(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            let cfg = Self::default();
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = cfg.save(path);
+            return Ok(cfg);
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed reading TOML config at {}", path.display()))?;
+        Self::from_toml_str(&raw)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed creating config directory {}", parent.display())
+            })?;
+        }
+        let encoded = self.to_toml_string()?;
+        fs::write(path, encoded)
+            .with_context(|| format!("failed writing TOML config to {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn to_toml_string(&self) -> Result<String> {
+        toml::to_string_pretty(self).context("failed serializing DesktopConfig to TOML")
+    }
+
+    pub fn from_toml_str(raw: &str) -> Result<Self> {
+        toml::from_str(raw).context("failed parsing DesktopConfig TOML")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_roundtrip_and_file_persistence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("desktop.toml");
+
+        let cfg = DesktopConfig {
+            theme_mode: ThemePreference::Light,
+            mock_stream_delay_ms: 90,
+            worktree_prefix: "dev/".to_string(),
+            ..DesktopConfig::default()
+        };
+
+        cfg.save(&path).expect("save config");
+        let loaded = DesktopConfig::load_or_default(&path).expect("load config");
+        assert_eq!(loaded, cfg);
+
+        let pretty = loaded.to_toml_string().expect("pretty toml");
+        assert!(pretty.contains("theme_mode = \"light\""));
+        assert!(pretty.contains("mock_stream_delay_ms = 90"));
+    }
+
+    #[test]
+    fn invalid_toml_returns_error() {
+        let err = DesktopConfig::from_toml_str("theme_mode = [invalid").unwrap_err();
+        assert!(err.to_string().contains("failed parsing DesktopConfig TOML"));
+    }
+}

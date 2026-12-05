@@ -1,0 +1,645 @@
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, actions, div, px,
+};
+
+use crate::domain::{RightDockTab, ToastLevel};
+use crate::state::{AppState, ComposerPopupKind};
+use crate::theme::T3Palette;
+use crate::ui::chat_header::render_chat_header;
+use crate::ui::command_palette::render_command_palette;
+use crate::ui::composer::render_composer;
+use crate::ui::dev_panel::render_dev_panel;
+use crate::ui::diff_panel::render_diff_panel;
+use crate::ui::git_modal::render_git_modal;
+use crate::ui::messages_timeline::{render_empty_hero_header, render_messages_timeline};
+use crate::ui::settings_modal::render_settings_modal;
+use crate::ui::sidebar::render_sidebar;
+use crate::ui::surface_picker::render_surface_picker;
+use crate::ui::terminal_drawer::render_terminal_drawer;
+use crate::ui::welcome_view::render_welcome_view;
+
+actions!(
+    qioqio_desktop,
+    [
+        ToggleSidebar,
+        ToggleDiffPanel,
+        ToggleTerminalDrawer,
+        ToggleDevPanel,
+        ToggleCommandPalette,
+        OpenSettings,
+        NewThread,
+        CycleWorkModeAction,
+        CloseOverlays,
+    ]
+);
+
+pub fn global_key_bindings() -> Vec<KeyBinding> {
+    #[cfg(target_os = "macos")]
+    let (b, d, j, shift_d, k, comma, n) = (
+        "cmd-b",
+        "cmd-d",
+        "cmd-j",
+        "cmd-shift-d",
+        "cmd-k",
+        "cmd-,",
+        "cmd-n",
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (b, d, j, shift_d, k, comma, n) = (
+        "ctrl-b",
+        "ctrl-d",
+        "ctrl-j",
+        "ctrl-shift-d",
+        "ctrl-k",
+        "ctrl-,",
+        "ctrl-n",
+    );
+
+    vec![
+        KeyBinding::new(b, ToggleSidebar, None),
+        KeyBinding::new(d, ToggleDiffPanel, None),
+        KeyBinding::new(j, ToggleTerminalDrawer, None),
+        KeyBinding::new(shift_d, ToggleDevPanel, None),
+        KeyBinding::new(k, ToggleCommandPalette, None),
+        KeyBinding::new(comma, OpenSettings, None),
+        KeyBinding::new(n, NewThread, None),
+        KeyBinding::new("shift-tab", CycleWorkModeAction, None),
+        KeyBinding::new("escape", CloseOverlays, None),
+    ]
+}
+
+pub fn bind_global_keys(cx: &mut App) {
+    cx.bind_keys(global_key_bindings());
+}
+
+pub struct DesktopShell {
+    app_state: Entity<AppState>,
+    focus_handle: FocusHandle,
+    timeline_scroll: ScrollHandle,
+    sidebar_search_input: Entity<InputState>,
+    composer_input: Entity<TextareaState>,
+    terminal_input: Entity<InputState>,
+    palette_input: Entity<InputState>,
+    commit_input: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl DesktopShell {
+    pub fn new(
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+
+        let sidebar_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let composer_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 7)
+                .placeholder("Ask anything. @ files, $ skills, / commands")
+        });
+        let terminal_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Run mock shell command (git status, cargo test, ansi, help)...")
+        });
+        let palette_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search threads, actions, or mock presets...")
+        });
+        let commit_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("feat(desktop): add T3 Code GPUI workspace")
+        });
+
+        let mut subs = Vec::new();
+
+        subs.push(cx.observe(&app_state, |_, _, cx| {
+            cx.notify();
+        }));
+
+        let st_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &sidebar_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    st_search.update(cx, |s, cx| {
+                        s.store.sidebar_search = val;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        let st_cmp = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &composer_input,
+            window,
+            move |_, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let val = input.read(cx).value().to_string();
+                    let popup = if val.ends_with('@') {
+                        Some(ComposerPopupKind::MentionFile)
+                    } else if val == "/" {
+                        Some(ComposerPopupKind::SlashCommand)
+                    } else if val.ends_with('#') {
+                        Some(ComposerPopupKind::PullRequest)
+                    } else if val.is_empty() {
+                        None
+                    } else {
+                        st_cmp.read(cx).store.composer_popup
+                    };
+                    st_cmp.update(cx, |s, cx| {
+                        if s.store.composer_popup != popup {
+                            s.store.composer_popup = popup;
+                            cx.notify();
+                        }
+                    });
+                }
+                InputEvent::PressEnter { shift: false, .. } => {
+                    let raw = input.read(cx).value().to_string();
+                    if raw.trim().is_empty() {
+                        return;
+                    }
+                    input.update(cx, |i, cx| i.set_value("", window, cx));
+                    let entity = st_cmp.clone();
+                    st_cmp.update(cx, |s, cx| {
+                        s.store.composer_popup = None;
+                        AppState::submit_prompt_and_stream(entity, raw, cx);
+                    });
+                }
+                _ => {}
+            },
+        ));
+
+        let st_term = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &terminal_input,
+            window,
+            move |_, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let cmd = input.read(cx).value().to_string();
+                    input.update(cx, |i, cx| i.set_value("", window, cx));
+                    st_term.update(cx, |s, cx| {
+                        s.store.run_terminal_command(&cmd);
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        let st_pal = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &palette_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let q = input.read(cx).value().to_string();
+                    st_pal.update(cx, |s, cx| {
+                        s.store.command_palette_query = q;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        Self {
+            app_state,
+            focus_handle,
+            timeline_scroll: ScrollHandle::new(),
+            sidebar_search_input,
+            composer_input,
+            terminal_input,
+            palette_input,
+            commit_input,
+            _subscriptions: subs,
+        }
+    }
+}
+
+impl Focusable for DesktopShell {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for DesktopShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let store = &self.app_state.read(cx).store;
+        let palette = T3Palette::for_mode(store.config.theme_mode);
+        let sidebar_open = store.sidebar_open;
+        let terminal_open = store.terminal_open;
+        let right_dock_open = store.right_dock_open;
+        let right_dock_tab = store.right_dock_tab;
+        let command_palette_open = store.command_palette_open;
+        let settings_open = store.settings_open;
+        let git_modal_open = store.git_modal_open;
+        let onboarding_open = store.onboarding_open;
+        let is_empty_thread = store.active_timeline().is_empty();
+        let toasts = store.toasts.clone();
+
+        let st_dock_surf = self.app_state.clone();
+        let st_dock_diff = self.app_state.clone();
+        let st_dock_dev = self.app_state.clone();
+        let st_dock_close = self.app_state.clone();
+
+        let radii = window_corner_radii(window, cx);
+
+        let right_dock = v_flex()
+            .w(px(410.0))
+            .min_w(px(340.0))
+            .h_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded_br(radii.bottom_right)
+            .bg(palette.bg_sidebar)
+            .border_l_1()
+            .border_color(palette.border)
+            .child(
+                h_flex()
+                    .h(px(40.0))
+                    .px_2p5()
+                    .items_center()
+                    .justify_between()
+                    .bg(palette.bg_titlebar)
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("dock-tab-surf")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(LucideIcon::Plus))
+                                    .tooltip("Open a surface")
+                                    .bg(if right_dock_tab == RightDockTab::SurfacePicker {
+                                        palette.bg_row_active
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        st_dock_surf.update(cx, |s, cx| {
+                                            s.store.right_dock_tab = RightDockTab::SurfacePicker;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("dock-tab-diff")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(LucideIcon::Diff))
+                                    .label("Diff")
+                                    .bg(if right_dock_tab == RightDockTab::Diff {
+                                        palette.bg_row_active
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        st_dock_diff.update(cx, |s, cx| {
+                                            s.store.right_dock_tab = RightDockTab::Diff;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("dock-tab-dev")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(LucideIcon::Bug))
+                                    .label("Dev Panel")
+                                    .bg(if right_dock_tab == RightDockTab::DevPanel {
+                                        palette.warning_soft
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        st_dock_dev.update(cx, |s, cx| {
+                                            s.store.right_dock_tab = RightDockTab::DevPanel;
+                                            s.store.refresh_db_stats();
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Button::new("dock-close")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(LucideIcon::X))
+                            .on_click(move |_, _, cx| {
+                                st_dock_close.update(cx, |s, cx| {
+                                    s.store.right_dock_open = false;
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(match right_dock_tab {
+                        RightDockTab::SurfacePicker => {
+                            render_surface_picker(&self.app_state, &palette, window, cx)
+                                .into_any_element()
+                        }
+                        RightDockTab::Diff => {
+                            render_diff_panel(&self.app_state, &palette, window, cx)
+                                .into_any_element()
+                        }
+                        RightDockTab::DevPanel => {
+                            render_dev_panel(&self.app_state, &palette, window, cx)
+                                .into_any_element()
+                        }
+                    }),
+            );
+
+        // 1:1 T3 Code shell: full-height left Sidebar flush to top + right column with ONE single 48px header!
+        h_flex()
+            .size_full()
+            .items_stretch()
+            .overflow_hidden()
+            .relative()
+            .rounded_tl(radii.top_left)
+            .rounded_tr(radii.top_right)
+            .rounded_bl(radii.bottom_left)
+            .rounded_br(radii.bottom_right)
+            .bg(palette.bg_canvas)
+            .text_color(palette.text_primary)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.store.sidebar_open = !s.store.sidebar_open;
+                    cx.notify();
+                });
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDiffPanel, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.store.toggle_right_dock(RightDockTab::Diff);
+                    cx.notify();
+                });
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTerminalDrawer, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.store.terminal_open = !s.store.terminal_open;
+                    cx.notify();
+                });
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDevPanel, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.store.toggle_right_dock(RightDockTab::DevPanel);
+                    cx.notify();
+                });
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCommandPalette, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.store.command_palette_open = !s.store.command_palette_open;
+                    cx.notify();
+                });
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.store.settings_open = true;
+                    cx.notify();
+                });
+            }))
+            .on_action(cx.listener(|this, _: &NewThread, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.store.create_thread(None, None);
+                    cx.notify();
+                });
+            }))
+            .on_action(cx.listener(|this, _: &CycleWorkModeAction, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.store.cycle_work_mode();
+                    cx.notify();
+                });
+            }))
+            .on_action(cx.listener(|this, _: &CloseOverlays, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.store.command_palette_open = false;
+                    s.store.settings_open = false;
+                    s.store.git_modal_open = false;
+                    s.store.onboarding_open = false;
+                    s.store.model_picker_open = false;
+                    s.store.composer_popup = None;
+                    cx.notify();
+                });
+            }))
+            // Left: Full-height Sidebar
+            .when(sidebar_open, |this| {
+                this.child(
+                    div()
+                        .w(px(258.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .child(render_sidebar(
+                            &self.app_state,
+                            &self.sidebar_search_input,
+                            &palette,
+                            window,
+                            cx,
+                        )),
+                )
+            })
+            // Right: Single 48px Header + Main Workspace Body
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(render_chat_header(&self.app_state, &palette, window, cx))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .items_stretch()
+                            .overflow_hidden()
+                            // Center Chat + Bottom Terminal Drawer
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(if is_empty_thread {
+                                        // Centered Hero Composer on empty threads (Images 3 & 5)
+                                        v_flex()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .justify_center()
+                                            .overflow_hidden()
+                                            .child(render_empty_hero_header(
+                                                &self.app_state,
+                                                &palette,
+                                                cx,
+                                            ))
+                                            .child(render_composer(
+                                                &self.app_state,
+                                                &self.composer_input,
+                                                &palette,
+                                                window,
+                                                cx,
+                                            ))
+                                    } else {
+                                        v_flex()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .overflow_hidden()
+                                            .child(render_messages_timeline(
+                                                &self.app_state,
+                                                &self.timeline_scroll,
+                                                &palette,
+                                                window,
+                                                cx,
+                                            ))
+                                            .child(render_composer(
+                                                &self.app_state,
+                                                &self.composer_input,
+                                                &palette,
+                                                window,
+                                                cx,
+                                            ))
+                                    })
+                                    .when(terminal_open, |col| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .h(px(230.0))
+                                                .flex_shrink_0()
+                                                .child(render_terminal_drawer(
+                                                    &self.app_state,
+                                                    &self.terminal_input,
+                                                    &palette,
+                                                    window,
+                                                    cx,
+                                                )),
+                                        )
+                                    }),
+                            )
+                            // Right Dock (DiffPanel / Developer Panel)
+                            .when(right_dock_open, |row| row.child(right_dock)),
+                    ),
+            )
+            // Floating Modal Overlays
+            .when(command_palette_open, |this| {
+                this.child(render_command_palette(
+                    &self.app_state,
+                    &self.palette_input,
+                    &palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when(settings_open, |this| {
+                this.child(render_settings_modal(&self.app_state, &palette, window, cx))
+            })
+            .when(git_modal_open, |this| {
+                this.child(render_git_modal(
+                    &self.app_state,
+                    &self.commit_input,
+                    &palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when(onboarding_open, |this| {
+                this.child(render_welcome_view(&self.app_state, &palette, window, cx))
+            })
+            // Floating Bottom-Right Toast Stack
+            .when(!toasts.is_empty(), |this| {
+                this.child(
+                    v_flex()
+                        .absolute()
+                        .bottom_4()
+                        .right_4()
+                        .w(px(320.0))
+                        .gap_2()
+                        .children(toasts.into_iter().map(|toast| {
+                            let border = match toast.level {
+                                ToastLevel::Info => palette.border_focus,
+                                ToastLevel::Success => palette.success,
+                                ToastLevel::Warning => palette.warning,
+                                ToastLevel::Error => palette.danger,
+                            };
+                            let tid = toast.id.clone();
+                            let st_rm = self.app_state.clone();
+                            h_flex()
+                                .id(ElementId::Name(format!("toast-{}", toast.id).into()))
+                                .p_2p5()
+                                .gap_2()
+                                .items_start()
+                                .justify_between()
+                                .rounded_xl()
+                                .bg(palette.bg_surface_elevated)
+                                .border_1()
+                                .border_color(border)
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_primary)
+                                                .child(toast.title),
+                                        )
+                                        .when_some(toast.detail, |inner, detail| {
+                                            inner.child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(palette.text_muted)
+                                                    .child(detail),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(format!("toast-x-{}", toast.id).into()))
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            let id = tid.clone();
+                                            st_rm.update(cx, |s, cx| {
+                                                s.store.dismiss_toast(&id);
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(
+                                            Icon::new(LucideIcon::X)
+                                                .size(px(12.0))
+                                                .text_color(palette.text_muted),
+                                        ),
+                                )
+                        })),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_global_key_bindings_parse_cleanly() {
+        let bindings = global_key_bindings();
+        assert_eq!(bindings.len(), 9);
+    }
+}

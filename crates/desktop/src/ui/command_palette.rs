@@ -1,0 +1,447 @@
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::{
+    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathPromptOptions, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
+};
+
+use crate::domain::{PresetId, RightDockTab, ToastLevel};
+use crate::state::AppState;
+use crate::theme::{T3Palette, apply_t3_theme};
+
+/// Mac T3 Code-inspired Command Palette & Project Sources modal (Image 2):
+/// borderless `← Search...`, rich icon + title + subtitle rows (incl. native
+/// `Local folder` directory picker), and bottom `kbd` navigation footer.
+pub fn render_command_palette(
+    app_state: &Entity<AppState>,
+    palette_input: &Entity<InputState>,
+    palette: &T3Palette,
+    _window: &mut Window,
+    cx: &App,
+) -> impl IntoElement {
+    let store = &app_state.read(cx).store;
+    let query = store.command_palette_query.trim().to_ascii_lowercase();
+    let threads = store.threads.clone();
+
+    let st_close_bg = app_state.clone();
+    let st_back = app_state.clone();
+    let st_new_proj = app_state.clone();
+    let st_local_dir = app_state.clone();
+    let st_git_url = app_state.clone();
+    let st_github = app_state.clone();
+    let st_welcome = app_state.clone();
+    let st_diff = app_state.clone();
+    let st_term = app_state.clone();
+    let st_dev = app_state.clone();
+    let st_theme = app_state.clone();
+
+    div()
+        .id("cmd-palette-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x00000072))
+        .flex()
+        .items_start()
+        .justify_center()
+        .pt(px(88.0))
+        .on_click(move |_, _, cx| {
+            st_close_bg.update(cx, |s, cx| {
+                s.store.command_palette_open = false;
+                cx.notify();
+            });
+        })
+        .child(
+            v_flex()
+                .id("cmd-palette-card")
+                .w(px(560.0))
+                .max_h(px(520.0))
+                .rounded_2xl()
+                .bg(palette.bg_surface_elevated)
+                .border_1()
+                .border_color(palette.border)
+                .overflow_hidden()
+                .on_click(|_, _, _| {})
+                // Borderless `← Search...` header (Image 2)
+                .child(
+                    h_flex()
+                        .px_4()
+                        .py_3()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .id("cmd-pal-back")
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    st_back.update(cx, |s, cx| {
+                                        s.store.command_palette_open = false;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::ArrowLeft)
+                                        .size(px(14.0))
+                                        .text_color(palette.text_muted),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(palette_input).small().appearance(false)),
+                        ),
+                )
+                // Scrollable Body
+                .child(
+                    v_flex()
+                        .id("cmd-pal-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_2p5()
+                        .gap_3()
+                        // Project Sources (Image 2)
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .px_2p5()
+                                        .py_1()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_muted)
+                                        .child("Sources"),
+                                )
+                                .child(rich_row(
+                                    "src-new",
+                                    LucideIcon::FolderPlus,
+                                    "New project",
+                                    "Start a new Git repository from a name",
+                                    palette,
+                                    move |cx| {
+                                        st_new_proj.update(cx, |s, cx| {
+                                            s.store.add_mock_project();
+                                            s.store.command_palette_open = false;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(rich_row(
+                                    "src-local",
+                                    LucideIcon::Folder,
+                                    "Local folder",
+                                    "Browse a folder on disk",
+                                    palette,
+                                    move |cx| {
+                                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                                            files: false,
+                                            directories: true,
+                                            multiple: false,
+                                            prompt: Some("Select project folder".into()),
+                                        });
+                                        let weak = st_local_dir.downgrade();
+                                        st_local_dir.update(cx, |s, cx| {
+                                            s.store.command_palette_open = false;
+                                            cx.notify();
+                                        });
+                                        cx.spawn(async move |cx| {
+                                            if let Ok(Ok(Some(paths))) = rx.await
+                                                && let Some(dir) = paths.first()
+                                            {
+                                                let dir = dir.clone();
+                                                let _ = weak.update(cx, |s, cx| {
+                                                    s.store.add_project_from_path(&dir);
+                                                    cx.notify();
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    },
+                                ))
+                                .child(rich_row(
+                                    "src-git-url",
+                                    LucideIcon::Link,
+                                    "Git URL",
+                                    "Clone from a remote URL",
+                                    palette,
+                                    move |cx| {
+                                        st_git_url.update(cx, |s, cx| {
+                                            s.store.command_palette_open = false;
+                                            s.store.push_toast(
+                                                ToastLevel::Info,
+                                                "Clone Git URL (Mock)",
+                                                Some("Ready to clone remote repo into workspace".into()),
+                                            );
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(rich_row(
+                                    "src-github",
+                                    LucideIcon::GitBranch,
+                                    "GitHub repository",
+                                    "Clone GitHub owner/repo",
+                                    palette,
+                                    move |cx| {
+                                        st_github.update(cx, |s, cx| {
+                                            s.store.command_palette_open = false;
+                                            s.store.push_toast(
+                                                ToastLevel::Info,
+                                                "GitHub Repository Picker (Mock)",
+                                                None,
+                                            );
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                        )
+                        // Quick Actions
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .px_2p5()
+                                        .py_1()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_muted)
+                                        .child("Actions"),
+                                )
+                                .child(rich_row(
+                                    "act-welcome",
+                                    LucideIcon::Sparkles,
+                                    "Open Welcome & Agent Setup",
+                                    "Configure Claude, Codex, ACP Registry & project import",
+                                    palette,
+                                    move |cx| {
+                                        st_welcome.update(cx, |s, cx| {
+                                            s.store.onboarding_open = true;
+                                            s.store.command_palette_open = false;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(rich_row(
+                                    "act-diff",
+                                    LucideIcon::Diff,
+                                    "Toggle Diff Review Panel",
+                                    "Inspect Tree-sitter highlighted unified/split hunks",
+                                    palette,
+                                    move |cx| {
+                                        st_diff.update(cx, |s, cx| {
+                                            s.store.toggle_right_dock(RightDockTab::Diff);
+                                            s.store.command_palette_open = false;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(rich_row(
+                                    "act-term",
+                                    LucideIcon::Terminal,
+                                    "Toggle Terminal Drawer",
+                                    "Open integrated Alacritty VT100 terminal",
+                                    palette,
+                                    move |cx| {
+                                        st_term.update(cx, |s, cx| {
+                                            s.store.terminal_open = !s.store.terminal_open;
+                                            s.store.command_palette_open = false;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(rich_row(
+                                    "act-dev",
+                                    LucideIcon::Bug,
+                                    "Toggle Developer Mock Panel",
+                                    "Switch presets, inject events, inspect SQLite/TOML/Tracing",
+                                    palette,
+                                    move |cx| {
+                                        st_dev.update(cx, |s, cx| {
+                                            s.store.toggle_right_dock(RightDockTab::DevPanel);
+                                            s.store.command_palette_open = false;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(rich_row(
+                                    "act-theme",
+                                    LucideIcon::Sun,
+                                    "Switch Light / Dark Theme",
+                                    "Toggle between T3 Code light zinc & true-black obsidian",
+                                    palette,
+                                    move |cx| {
+                                        let next = st_theme.update(cx, |s, cx| {
+                                            s.store.toggle_theme();
+                                            s.store.command_palette_open = false;
+                                            let m = s.store.config.theme_mode;
+                                            cx.notify();
+                                            m
+                                        });
+                                        apply_t3_theme(next, cx);
+                                    },
+                                )),
+                        )
+                        // Matching Threads & Presets
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .px_2p5()
+                                        .py_1()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_muted)
+                                        .child("Threads & Mock Presets"),
+                                )
+                                .children(
+                                    threads
+                                        .into_iter()
+                                        .filter(|t| {
+                                            query.is_empty()
+                                                || t.title.to_ascii_lowercase().contains(&query)
+                                        })
+                                        .take(4)
+                                        .map(|t| {
+                                            let tid = t.id.clone();
+                                            let st = app_state.clone();
+                                            rich_row(
+                                                &format!("cp-th-{}", t.id),
+                                                LucideIcon::MessageSquare,
+                                                &t.title,
+                                                &format!(
+                                                    "{} · {}",
+                                                    t.status.label(),
+                                                    t.workspace_strategy.short_badge()
+                                                ),
+                                                palette,
+                                                move |cx| {
+                                                    let id = tid.clone();
+                                                    st.update(cx, |s, cx| {
+                                                        s.store.select_thread(&id);
+                                                        s.store.command_palette_open = false;
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            )
+                                        }),
+                                )
+                                .children(
+                                    PresetId::ALL
+                                        .into_iter()
+                                        .filter(|p| {
+                                            query.is_empty()
+                                                || p.title().to_ascii_lowercase().contains(&query)
+                                        })
+                                        .take(5)
+                                        .map(|preset| {
+                                            let st = app_state.clone();
+                                            rich_row(
+                                                &format!("cp-pre-{preset:?}"),
+                                                LucideIcon::SlidersHorizontal,
+                                                preset.title(),
+                                                preset.description(),
+                                                palette,
+                                                move |cx| {
+                                                    st.update(cx, |s, cx| {
+                                                        s.store.apply_preset(preset);
+                                                        s.store.command_palette_open = false;
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            )
+                                        }),
+                                ),
+                        ),
+                )
+                // Signature T3 Code bottom keyboard hints footer (Image 2)
+                .child(
+                    h_flex()
+                        .px_4()
+                        .py_2p5()
+                        .gap_3()
+                        .items_center()
+                        .border_t_1()
+                        .border_color(palette.border_subtle)
+                        .bg(palette.bg_surface)
+                        .child(kbd_hint("↑↓", "Navigate", palette))
+                        .child(kbd_hint("Enter", "Select", palette))
+                        .child(kbd_hint("Esc", "Close", palette)),
+                ),
+        )
+}
+
+fn rich_row<F: Fn(&mut App) + 'static>(
+    id: &str,
+    icon: LucideIcon,
+    title: &str,
+    subtitle: &str,
+    palette: &T3Palette,
+    on_select: F,
+) -> impl IntoElement + use<F> {
+    h_flex()
+        .id(ElementId::Name(id.to_string().into()))
+        .cursor_pointer()
+        .px_2p5()
+        .py_2()
+        .rounded_lg()
+        .items_start()
+        .gap_2p5()
+        .hover(|s| s.bg(palette.bg_row_hover))
+        .on_click(move |_, _, cx| on_select(cx))
+        .child(
+            div()
+                .mt_0p5()
+                .child(Icon::new(icon).size(px(14.0)).text_color(palette.text_muted)),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .truncate()
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(palette.text_muted)
+                        .truncate()
+                        .child(subtitle.to_string()),
+                ),
+        )
+}
+
+fn kbd_hint(key: &str, label: &str, palette: &T3Palette) -> gpui_kit::Div {
+    h_flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .px_1p5()
+                .py(px(1.0))
+                .rounded_sm()
+                .bg(palette.bg_surface_elevated)
+                .border_1()
+                .border_color(palette.border)
+                .text_size(px(10.0))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.text_secondary)
+                .child(key.to_string()),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(palette.text_muted)
+                .child(label.to_string()),
+        )
+}

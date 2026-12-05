@@ -1,0 +1,485 @@
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::{
+    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+};
+
+use crate::domain::{DiffFile, DiffLineKind, DiffScope, DiffViewMode, FileChangeStatus};
+use crate::infra::syntax::SyntaxHighlighter;
+use crate::state::AppState;
+use crate::theme::T3Palette;
+
+pub fn render_diff_panel(
+    app_state: &Entity<AppState>,
+    palette: &T3Palette,
+    _window: &mut Window,
+    cx: &App,
+) -> impl IntoElement {
+    let store = &app_state.read(cx).store;
+    let all_files = store.active_diffs().to_vec();
+    let scope = store.diff_scope.clone();
+    let mode = store.diff_view_mode;
+    let selected_id = store.selected_diff_file_id.clone();
+    let highlighter = store.highlighter.clone();
+
+    let files: Vec<DiffFile> = match &scope {
+        DiffScope::Checkpoint(turn) => all_files
+            .iter()
+            .filter(|f| f.checkpoint_turn == Some(*turn))
+            .cloned()
+            .collect(),
+        _ => all_files.clone(),
+    };
+    let visible_files = if files.is_empty() { all_files } else { files };
+
+    let active_file = selected_id
+        .as_deref()
+        .and_then(|id| visible_files.iter().find(|f| f.id == id))
+        .or_else(|| visible_files.first())
+        .cloned();
+
+    let total_add: usize = visible_files.iter().map(|f| f.added).sum();
+    let total_del: usize = visible_files.iter().map(|f| f.removed).sum();
+
+    let st_unified = app_state.clone();
+    let st_split = app_state.clone();
+    let st_scope = app_state.clone();
+    let st_git = app_state.clone();
+
+    v_flex()
+        .size_full()
+        .bg(palette.bg_sidebar)
+        // Diff Toolbar
+        .child(
+            h_flex()
+                .px_3()
+                .py_2()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Button::new("diff-scope-cycle")
+                                .outline()
+                                .xsmall()
+                                .label(scope.label())
+                                .on_click(move |_, _, cx| {
+                                    st_scope.update(cx, |s, cx| {
+                                        s.store.diff_scope = match s.store.diff_scope {
+                                            DiffScope::Uncommitted => DiffScope::Checkpoint(2),
+                                            DiffScope::Checkpoint(_) => DiffScope::BranchVsMain,
+                                            DiffScope::BranchVsMain => DiffScope::Uncommitted,
+                                        };
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .text_size(px(11.0))
+                                .child(
+                                    div()
+                                        .text_color(palette.diff_add_fg)
+                                        .child(format!("+{total_add}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(palette.diff_del_fg)
+                                        .child(format!("-{total_del}")),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new("diff-mode-unified")
+                                .ghost()
+                                .xsmall()
+                                .label("Unified")
+                                .bg(if mode == DiffViewMode::Unified {
+                                    palette.accent_soft
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .on_click(move |_, _, cx| {
+                                    st_unified.update(cx, |s, cx| {
+                                        s.store.diff_view_mode = DiffViewMode::Unified;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("diff-mode-split")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::Columns2))
+                                .label("Split")
+                                .bg(if mode == DiffViewMode::Split {
+                                    palette.accent_soft
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .on_click(move |_, _, cx| {
+                                    st_split.update(cx, |s, cx| {
+                                        s.store.diff_view_mode = DiffViewMode::Split;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("diff-commit-btn")
+                                .primary()
+                                .xsmall()
+                                .label("Commit")
+                                .on_click(move |_, _, cx| {
+                                    st_git.update(cx, |s, cx| {
+                                        s.store.git_modal_open = true;
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                ),
+        )
+        // Changed Files List
+        .child(
+            v_flex()
+                .p_2()
+                .gap_1()
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .children(visible_files.iter().map(|file| {
+                    let is_sel = active_file.as_ref().is_some_and(|af| af.id == file.id);
+                    let fid_sel = file.id.clone();
+                    let fid_stage = file.id.clone();
+                    let st_sel = app_state.clone();
+                    let st_stage = app_state.clone();
+                    let badge_color = match file.status {
+                        FileChangeStatus::Modified => palette.warning,
+                        FileChangeStatus::Added => palette.success,
+                        FileChangeStatus::Deleted => palette.danger,
+                        FileChangeStatus::Renamed => palette.purple,
+                    };
+
+                    h_flex()
+                        .id(ElementId::Name(format!("df-item-{}", file.id).into()))
+                        .cursor_pointer()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .bg(if is_sel {
+                            palette.bg_row_active
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .on_click(move |_, _, cx| {
+                            let id = fid_sel.clone();
+                            st_sel.update(cx, |s, cx| {
+                                s.store.selected_diff_file_id = Some(id);
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_1()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(gpui_kit::FontWeight::BOLD)
+                                        .text_color(badge_color)
+                                        .child(file.status.badge()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_primary)
+                                        .truncate()
+                                        .child(file.path.clone()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(palette.diff_add_fg)
+                                        .child(format!("+{}", file.added)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(palette.diff_del_fg)
+                                        .child(format!("-{}", file.removed)),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(format!("df-stg-{}", file.id).into()))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(if file.staged {
+                                            palette.success_soft
+                                        } else {
+                                            palette.bg_surface
+                                        })
+                                        .text_size(px(10.0))
+                                        .text_color(if file.staged {
+                                            palette.success
+                                        } else {
+                                            palette.text_muted
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            let id = fid_stage.clone();
+                                            st_stage.update(cx, |s, cx| {
+                                                s.store.toggle_diff_file_staged(&id);
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(if file.staged { "Staged" } else { "Stage" }),
+                                ),
+                        )
+                })),
+        )
+        // Hunk Diff Viewport
+        .child(
+            v_flex()
+                .id("diff-hunks-scroll")
+                .flex_1()
+                .overflow_y_scroll()
+                .p_2p5()
+                .gap_3()
+                .child(match active_file {
+                    Some(file) => {
+                        render_diff_file_hunks(app_state, &file, mode, &highlighter, palette)
+                            .into_any_element()
+                    }
+                    None => div()
+                        .p_6()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("No working tree changes in this thread. Inject a Checkpoint + Diff from the Developer Panel.")
+                        .into_any_element(),
+                }),
+        )
+}
+
+fn render_diff_file_hunks(
+    app_state: &Entity<AppState>,
+    file: &DiffFile,
+    mode: DiffViewMode,
+    highlighter: &SyntaxHighlighter,
+    palette: &T3Palette,
+) -> impl IntoElement {
+    v_flex()
+        .gap_3()
+        .children(file.hunks.iter().map(|hunk| {
+            let fid = file.id.clone();
+            let hid = hunk.id.clone();
+            let st_hunk = app_state.clone();
+
+            v_flex()
+                .rounded_lg()
+                .bg(palette.bg_code)
+                .border_1()
+                .border_color(palette.border)
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .px_2p5()
+                        .py_1()
+                        .items_center()
+                        .justify_between()
+                        .bg(palette.bg_surface)
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.text_muted)
+                                .truncate()
+                                .child(hunk.header.clone()),
+                        )
+                        .child(
+                            Button::new(ElementId::Name(
+                                format!("hunk-stg-{}-{}", file.id, hunk.id).into(),
+                            ))
+                            .ghost()
+                            .xsmall()
+                            .label(if hunk.staged { "Unstage Hunk" } else { "Stage Hunk" })
+                            .on_click(move |_, _, cx| {
+                                let f = fid.clone();
+                                let h = hid.clone();
+                                st_hunk.update(cx, |s, cx| {
+                                    s.store.toggle_hunk_staged(&f, &h);
+                                    cx.notify();
+                                });
+                            }),
+                        ),
+                )
+                .child(match mode {
+                    DiffViewMode::Unified => {
+                        v_flex().py_1().children(hunk.lines.iter().map(|line| {
+                            let (bg, sign, sign_color) = match line.kind {
+                                DiffLineKind::Added => {
+                                    (palette.diff_add_bg, "+", palette.diff_add_fg)
+                                }
+                                DiffLineKind::Removed => {
+                                    (palette.diff_del_bg, "-", palette.diff_del_fg)
+                                }
+                                DiffLineKind::Context => {
+                                    (gpui_kit::transparent_black(), " ", palette.text_muted)
+                                }
+                            };
+                            let tokens = highlighter
+                                .highlight(&file.language, &line.content)
+                                .into_iter()
+                                .next()
+                                .map(|l| l.tokens)
+                                .unwrap_or_default();
+
+                            h_flex()
+                                .px_2()
+                                .py(px(1.0))
+                                .gap_2()
+                                .bg(bg)
+                                .text_size(px(11.5))
+                                .child(
+                                    div()
+                                        .w(px(26.0))
+                                        .text_right()
+                                        .text_color(palette.text_muted)
+                                        .child(
+                                            line.old_line
+                                                .map(|n| n.to_string())
+                                                .unwrap_or_default(),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(26.0))
+                                        .text_right()
+                                        .text_color(palette.text_muted)
+                                        .child(
+                                            line.new_line
+                                                .map(|n| n.to_string())
+                                                .unwrap_or_default(),
+                                        ),
+                                )
+                                .child(div().w(px(10.0)).text_color(sign_color).child(sign))
+                                .child(h_flex().flex_1().overflow_hidden().children(
+                                    tokens.into_iter().map(|tok| {
+                                        div()
+                                            .text_color(palette.syntax_color(tok.scope))
+                                            .child(tok.text)
+                                    }),
+                                ))
+                        }))
+                    }
+                    DiffViewMode::Split => {
+                        v_flex().py_1().children(hunk.lines.iter().map(|line| {
+                            let tokens = highlighter
+                                .highlight(&file.language, &line.content)
+                                .into_iter()
+                                .next()
+                                .map(|l| l.tokens)
+                                .unwrap_or_default();
+                            let left_bg = if line.kind == DiffLineKind::Removed {
+                                palette.diff_del_bg
+                            } else {
+                                gpui_kit::transparent_black()
+                            };
+                            let right_bg = if line.kind == DiffLineKind::Added {
+                                palette.diff_add_bg
+                            } else {
+                                gpui_kit::transparent_black()
+                            };
+                            let show_left = line.kind != DiffLineKind::Added;
+                            let show_right = line.kind != DiffLineKind::Removed;
+
+                            h_flex()
+                                .w_full()
+                                .text_size(px(11.0))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .px_2()
+                                        .gap_1p5()
+                                        .bg(left_bg)
+                                        .border_r_1()
+                                        .border_color(palette.border_subtle)
+                                        .child(
+                                            div()
+                                                .w(px(22.0))
+                                                .text_right()
+                                                .text_color(palette.text_muted)
+                                                .child(
+                                                    line.old_line
+                                                        .map(|n| n.to_string())
+                                                        .unwrap_or_default(),
+                                                ),
+                                        )
+                                        .child(if show_left {
+                                            h_flex().overflow_hidden().children(
+                                                tokens.clone().into_iter().map(|tok| {
+                                                    div()
+                                                        .text_color(palette.syntax_color(tok.scope))
+                                                        .child(tok.text)
+                                                }),
+                                            )
+                                        } else {
+                                            div()
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .px_2()
+                                        .gap_1p5()
+                                        .bg(right_bg)
+                                        .child(
+                                            div()
+                                                .w(px(22.0))
+                                                .text_right()
+                                                .text_color(palette.text_muted)
+                                                .child(
+                                                    line.new_line
+                                                        .map(|n| n.to_string())
+                                                        .unwrap_or_default(),
+                                                ),
+                                        )
+                                        .child(if show_right {
+                                            h_flex().overflow_hidden().children(
+                                                tokens.into_iter().map(|tok| {
+                                                    div()
+                                                        .text_color(palette.syntax_color(tok.scope))
+                                                        .child(tok.text)
+                                                }),
+                                            )
+                                        } else {
+                                            div()
+                                        }),
+                                )
+                        }))
+                    }
+                })
+        }))
+}

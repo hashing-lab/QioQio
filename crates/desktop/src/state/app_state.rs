@@ -1,0 +1,1775 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use chrono::Utc;
+use gpui_kit::{Context, Entity};
+use uuid::Uuid;
+
+use crate::domain::*;
+use crate::infra::config::DesktopConfig;
+use crate::infra::db::{DbStats, DesktopDb};
+use crate::infra::http_client::{AgentHttpClient, MockHttpMode, ProbeResponse};
+use crate::infra::logging::TracingRingBuffer;
+use crate::infra::syntax::SyntaxHighlighter;
+use crate::infra::terminal::EmbeddedTerminal;
+use crate::state::mock_engine::{MockStreamDelta, spawn_mock_turn_stream};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerPopupKind {
+    MentionFile,
+    SlashCommand,
+    PullRequest,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Appearance,
+    Models,
+    GitWorktrees,
+    StorageToml,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 5] = [
+        Self::General,
+        Self::Appearance,
+        Self::Models,
+        Self::GitWorktrees,
+        Self::StorageToml,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Appearance => "Appearance",
+            Self::Models => "Models",
+            Self::GitWorktrees => "Git & Worktrees",
+            Self::StorageToml => "Storage & TOML",
+        }
+    }
+}
+
+/// Pure, headless-testable desktop application store containing all workspace data,
+/// UI layout toggles, mock simulator controls, and infrastructure handles.
+pub struct DesktopStore {
+    pub runtime: Arc<tokio::runtime::Runtime>,
+    pub config: DesktopConfig,
+    pub config_path: PathBuf,
+    pub db: DesktopDb,
+    pub http_client: AgentHttpClient,
+    pub logs: TracingRingBuffer,
+    pub highlighter: SyntaxHighlighter,
+
+    // Workspace data
+    pub projects: Vec<Project>,
+    pub threads: Vec<Thread>,
+    pub active_thread_id: Option<ThreadId>,
+    pub timelines: HashMap<ThreadId, Vec<TimelineItem>>,
+    pub diffs: HashMap<ThreadId, Vec<DiffFile>>,
+    pub queued_messages: HashMap<ThreadId, Vec<QueuedMessage>>,
+    pub composer_chips: Vec<ContextChip>,
+
+    // Terminal drawer tabs (real alacritty_terminal instances)
+    pub terminals: Vec<EmbeddedTerminal>,
+    pub active_terminal_idx: usize,
+
+    // Chrome & Panel state
+    pub sidebar_open: bool,
+    pub sidebar_view_mode: SidebarViewMode,
+    pub sidebar_search: String,
+    pub sidebar_filter: SidebarFilter,
+    pub settled_shelf_open: bool,
+    pub nav_history: Vec<ThreadId>,
+    pub nav_index: usize,
+    pub right_dock_open: bool,
+    pub right_dock_tab: RightDockTab,
+    pub dev_panel_tab: DevPanelTab,
+    pub terminal_open: bool,
+    pub diff_view_mode: DiffViewMode,
+    pub diff_scope: DiffScope,
+    pub selected_diff_file_id: Option<String>,
+    pub focused_timeline_item_id: Option<String>,
+    pub command_palette_open: bool,
+    pub command_palette_query: String,
+    pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub git_modal_open: bool,
+    pub onboarding_open: bool,
+    pub onboarding_agents_expanded: bool,
+    pub onboarding_enabled_agents: Vec<String>,
+    pub onboarding_import_projects: bool,
+    pub model_picker_open: bool,
+    pub composer_popup: Option<ComposerPopupKind>,
+    pub toasts: Vec<ToastMessage>,
+
+    // Developer Panel & Simulator controls
+    pub current_preset: PresetId,
+    pub sim_generation: u64,
+    pub sim_paused: bool,
+    pub dev_inject_tool_kind: ToolKind,
+    pub dev_inject_tool_status: ToolStatus,
+    pub last_http_probe: Option<ProbeResponse>,
+    pub last_http_error: Option<String>,
+    pub last_db_stats: DbStats,
+}
+
+impl DesktopStore {
+    pub fn bootstrap(
+        runtime: Arc<tokio::runtime::Runtime>,
+        config_path: PathBuf,
+        db_path: PathBuf,
+        in_memory_db: bool,
+        logs: TracingRingBuffer,
+    ) -> Self {
+        let config = DesktopConfig::load_or_default(&config_path).unwrap_or_default();
+        let db = if in_memory_db || config.use_in_memory_db {
+            DesktopDb::open_in_memory().expect("in-memory sqlite db")
+        } else {
+            DesktopDb::open_file(&db_path)
+                .or_else(|_| DesktopDb::open_in_memory())
+                .expect("sqlite db")
+        };
+
+        let snapshot = match db.load_workspace() {
+            Ok(Some(loaded)) => loaded,
+            _ => {
+                let snap = build_preset_snapshot(config.default_preset);
+                let _ = db.seed_snapshot(&snap);
+                snap
+            }
+        };
+        let last_db_stats = db.stats().unwrap_or_default();
+
+        let http_client = AgentHttpClient::new(config.mock_network_latency_ms);
+        let terminals = vec![
+            EmbeddedTerminal::new("term-1", "zsh · worktree", "~/qioqio-harness"),
+            EmbeddedTerminal::new("term-2", "cargo watch", "~/qioqio-harness"),
+        ];
+
+        let selected_diff_file_id = snapshot
+            .active_thread_id
+            .as_ref()
+            .and_then(|tid| snapshot.diffs.get(tid))
+            .and_then(|files| files.first())
+            .map(|f| f.id.clone());
+
+        let right_dock_open = config.dev_panel_open_on_start || snapshot.open_diff_panel;
+        let right_dock_tab = if snapshot.open_diff_panel {
+            RightDockTab::Diff
+        } else {
+            RightDockTab::DevPanel
+        };
+
+        tracing::info!(
+            db = db.path_label(),
+            preset = ?config.default_preset,
+            "qioqio-desktop store bootstrapped"
+        );
+
+        let initial_history: Vec<ThreadId> = snapshot.active_thread_id.iter().cloned().collect();
+
+        let mut store = Self {
+            runtime,
+            diff_view_mode: config.diff_view_mode,
+            current_preset: config.default_preset,
+            config,
+            config_path,
+            db,
+            http_client,
+            logs,
+            highlighter: SyntaxHighlighter::new(),
+            projects: snapshot.projects,
+            threads: snapshot.threads,
+            active_thread_id: snapshot.active_thread_id,
+            timelines: snapshot.timelines,
+            diffs: snapshot.diffs,
+            queued_messages: snapshot.queued_messages,
+            composer_chips: Vec::new(),
+            terminals,
+            active_terminal_idx: 0,
+            sidebar_open: true,
+            sidebar_view_mode: SidebarViewMode::Workbench,
+            sidebar_search: String::new(),
+            sidebar_filter: SidebarFilter::All,
+            settled_shelf_open: false,
+            nav_history: initial_history,
+            nav_index: 0,
+            right_dock_open,
+            right_dock_tab,
+            dev_panel_tab: DevPanelTab::Presets,
+            terminal_open: snapshot.open_terminal,
+            diff_scope: DiffScope::Uncommitted,
+            selected_diff_file_id,
+            focused_timeline_item_id: None,
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            settings_open: false,
+            settings_tab: SettingsTab::General,
+            git_modal_open: false,
+            onboarding_open: false,
+            onboarding_agents_expanded: true,
+            onboarding_enabled_agents: vec!["Claude".into(), "QioQio Native".into()],
+            onboarding_import_projects: true,
+            model_picker_open: false,
+            composer_popup: None,
+            toasts: Vec::new(),
+            sim_generation: 1,
+            sim_paused: false,
+            dev_inject_tool_kind: ToolKind::Bash,
+            dev_inject_tool_status: ToolStatus::Success,
+            last_http_probe: None,
+            last_http_error: None,
+            last_db_stats,
+        };
+        store.deduplicate_empty_draft_threads();
+        store
+    }
+
+    pub fn active_thread(&self) -> Option<&Thread> {
+        let id = self.active_thread_id.as_ref()?;
+        self.threads.iter().find(|t| &t.id == id)
+    }
+
+    pub fn active_thread_mut(&mut self) -> Option<&mut Thread> {
+        let id = self.active_thread_id.clone()?;
+        self.threads.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn active_project(&self) -> Option<&Project> {
+        let thread = self.active_thread()?;
+        self.projects.iter().find(|p| p.id == thread.project_id)
+    }
+
+    pub fn active_timeline(&self) -> &[TimelineItem] {
+        self.active_thread_id
+            .as_ref()
+            .and_then(|id| self.timelines.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn active_diffs(&self) -> &[DiffFile] {
+        self.active_thread_id
+            .as_ref()
+            .and_then(|id| self.diffs.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn active_queued(&self) -> &[QueuedMessage] {
+        self.active_thread_id
+            .as_ref()
+            .and_then(|id| self.queued_messages.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn current_snapshot(&self) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            projects: self.projects.clone(),
+            threads: self.threads.clone(),
+            active_thread_id: self.active_thread_id.clone(),
+            timelines: self.timelines.clone(),
+            diffs: self.diffs.clone(),
+            queued_messages: self.queued_messages.clone(),
+            open_diff_panel: self.right_dock_open && self.right_dock_tab == RightDockTab::Diff,
+            open_terminal: self.terminal_open,
+        }
+    }
+
+    pub fn refresh_db_stats(&mut self) {
+        if let Ok(stats) = self.db.stats() {
+            self.last_db_stats = stats;
+        }
+    }
+
+    pub fn push_toast(&mut self, level: ToastLevel, title: impl Into<String>, detail: Option<String>) {
+        let id = Uuid::new_v4().to_string();
+        let title_s = title.into();
+        tracing::info!(?level, title = %title_s, "toast notification");
+        self.toasts.push(ToastMessage {
+            id,
+            level,
+            title: title_s,
+            detail,
+        });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
+
+    pub fn dismiss_toast(&mut self, id: &str) {
+        self.toasts.retain(|t| t.id != id);
+    }
+
+    pub fn apply_preset(&mut self, preset: PresetId) {
+        self.sim_generation += 1;
+        self.sim_paused = false;
+        self.current_preset = preset;
+        let snap = build_preset_snapshot(preset);
+        let _ = self.db.seed_snapshot(&snap);
+        self.projects = snap.projects;
+        self.threads = snap.threads;
+        self.active_thread_id = snap.active_thread_id;
+        self.timelines = snap.timelines;
+        self.diffs = snap.diffs;
+        self.queued_messages = snap.queued_messages;
+        if snap.open_diff_panel {
+            self.right_dock_open = true;
+            self.right_dock_tab = RightDockTab::Diff;
+        }
+        if snap.open_terminal {
+            self.terminal_open = true;
+        }
+        self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
+        self.focused_timeline_item_id = None;
+        self.refresh_db_stats();
+        tracing::info!(preset = preset.title(), "loaded mock preset");
+        self.push_toast(
+            ToastLevel::Info,
+            format!("Preset: {}", preset.title()),
+            Some(preset.description().to_string()),
+        );
+    }
+
+    pub fn select_thread(&mut self, thread_id: &str) {
+        if self.threads.iter().any(|t| t.id == thread_id) {
+            self.active_thread_id = Some(thread_id.to_string());
+            if self.nav_history.get(self.nav_index).map(String::as_str) != Some(thread_id) {
+                if self.nav_index + 1 < self.nav_history.len() {
+                    self.nav_history.truncate(self.nav_index + 1);
+                }
+                self.nav_history.push(thread_id.to_string());
+                self.nav_index = self.nav_history.len().saturating_sub(1);
+            }
+            if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                t.unread = false;
+                let _ = self.db.upsert_thread(t);
+            }
+            self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
+            self.focused_timeline_item_id = None;
+            self.refresh_db_stats();
+        }
+    }
+
+    pub fn can_navigate_back(&self) -> bool {
+        self.nav_index > 0
+    }
+
+    pub fn can_navigate_forward(&self) -> bool {
+        self.nav_index + 1 < self.nav_history.len()
+    }
+
+    pub fn navigate_back(&mut self) {
+        if self.nav_index > 0 {
+            self.nav_index -= 1;
+            if let Some(id) = self.nav_history.get(self.nav_index).cloned() {
+                self.active_thread_id = Some(id);
+                self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
+            }
+        }
+    }
+
+    pub fn navigate_forward(&mut self) {
+        if self.nav_index + 1 < self.nav_history.len() {
+            self.nav_index += 1;
+            if let Some(id) = self.nav_history.get(self.nav_index).cloned() {
+                self.active_thread_id = Some(id);
+                self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
+            }
+        }
+    }
+
+    pub fn add_project_from_path(&mut self, path: &std::path::Path) {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("local-project")
+            .to_string();
+        let id = format!("proj-{}", &Uuid::new_v4().to_string()[..8]);
+        self.projects.push(Project {
+            id: id.clone(),
+            name: name.clone(),
+            root_path: path.display().to_string(),
+            default_branch: "main".into(),
+            git_remote: "origin/main".into(),
+            collapsed: false,
+        });
+        let _ = self.db.seed_snapshot(&self.current_snapshot());
+        self.refresh_db_stats();
+        self.create_thread(Some(id), Some("New thread".into()));
+        self.push_toast(
+            ToastLevel::Success,
+            format!("Opened project `{name}`"),
+            Some(path.display().to_string()),
+        );
+    }
+
+    pub fn toggle_onboarding_agent(&mut self, agent_name: &str) {
+        if let Some(pos) = self
+            .onboarding_enabled_agents
+            .iter()
+            .position(|a| a == agent_name)
+        {
+            self.onboarding_enabled_agents.remove(pos);
+        } else {
+            self.onboarding_enabled_agents.push(agent_name.to_string());
+        }
+    }
+
+    fn is_default_draft_title(title: &str) -> bool {
+        matches!(title, "New thread" | "New agent thread")
+    }
+
+    fn is_empty_draft_thread(&self, thread: &Thread) -> bool {
+        Self::is_default_draft_title(&thread.title)
+            && thread.status == SessionStatus::Idle
+            && !thread.pinned
+            && self.timelines.get(&thread.id).is_none_or(Vec::is_empty)
+            && thread.diff_added == 0
+            && thread.diff_removed == 0
+    }
+
+    fn deduplicate_empty_draft_threads(&mut self) {
+        let draft_ids: Vec<ThreadId> = self
+            .threads
+            .iter()
+            .filter(|t| self.is_empty_draft_thread(t))
+            .map(|t| t.id.clone())
+            .collect();
+
+        if draft_ids.is_empty() {
+            return;
+        }
+
+        let keep_id = self
+            .active_thread_id
+            .as_ref()
+            .filter(|active| draft_ids.iter().any(|id| id == *active))
+            .cloned()
+            .unwrap_or_else(|| draft_ids[0].clone());
+
+        let mut changed = false;
+        for dup_id in draft_ids {
+            if dup_id == keep_id {
+                continue;
+            }
+            self.threads.retain(|t| t.id != dup_id);
+            self.timelines.remove(&dup_id);
+            self.diffs.remove(&dup_id);
+            self.queued_messages.remove(&dup_id);
+            let _ = self.db.delete_thread(&dup_id);
+            changed = true;
+        }
+
+        if let Some(kept) = self.threads.iter_mut().find(|t| t.id == keep_id)
+            && kept.title != "New thread"
+        {
+            kept.title = "New thread".to_string();
+            let _ = self.db.upsert_thread(kept);
+            changed = true;
+        }
+
+        if changed {
+            self.refresh_db_stats();
+        }
+    }
+
+    pub fn create_thread(&mut self, project_id: Option<String>, title: Option<String>) -> ThreadId {
+        let is_draft_request = title.as_deref().is_none_or(Self::is_default_draft_title);
+
+        if is_draft_request
+            && let Some(existing_id) = self
+                .threads
+                .iter()
+                .find(|t| self.is_empty_draft_thread(t))
+                .map(|t| t.id.clone())
+        {
+            let target_proj_id = project_id.clone();
+            if let Some(t) = self.threads.iter_mut().find(|t| t.id == existing_id) {
+                if let Some(pid) = target_proj_id {
+                    t.project_id = pid;
+                }
+                t.title = "New thread".to_string();
+                t.updated_at = "just now".to_string();
+                let proj_to_expand = t.project_id.clone();
+                let _ = self.db.upsert_thread(t);
+                if let Some(proj) = self.projects.iter_mut().find(|p| p.id == proj_to_expand) {
+                    proj.collapsed = false;
+                }
+            }
+            self.select_thread(&existing_id);
+            tracing::info!(thread_id = %existing_id, "reused existing empty draft thread");
+            return existing_id;
+        }
+
+        let proj_id = project_id
+            .or_else(|| self.active_thread().map(|t| t.project_id.clone()))
+            .or_else(|| self.projects.first().map(|p| p.id.clone()))
+            .unwrap_or_else(|| "proj-qioqio".to_string());
+
+        let id = format!("th-{}", &Uuid::new_v4().to_string()[..8]);
+        let slug = &id[3..];
+        let thread = Thread {
+            id: id.clone(),
+            project_id: proj_id,
+            title: title.unwrap_or_else(|| "New thread".to_string()),
+            pinned: false,
+            status: SessionStatus::Idle,
+            work_mode: self.config.default_work_mode,
+            workspace_strategy: WorkspaceStrategy::Worktree {
+                branch: format!("{}{slug}", self.config.worktree_prefix),
+                path: format!(".worktrees/{slug}"),
+            },
+            model_id: self.config.default_model_id.clone(),
+            reasoning_effort: self.config.default_reasoning_effort,
+            context_used_tokens: 4_200,
+            context_limit_tokens: 200_000,
+            diff_added: 0,
+            diff_removed: 0,
+            updated_at: "just now".to_string(),
+            unread: false,
+        };
+        let _ = self.db.upsert_thread(&thread);
+        if let Some(proj) = self.projects.iter_mut().find(|p| p.id == thread.project_id) {
+            proj.collapsed = false;
+        }
+        self.threads.insert(0, thread);
+        self.timelines.insert(id.clone(), Vec::new());
+        self.diffs.insert(id.clone(), Vec::new());
+        self.select_thread(&id);
+        tracing::info!(thread_id = %id, "created new thread");
+        id
+    }
+
+    pub fn toggle_pin_thread(&mut self, thread_id: &str) {
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.pinned = !t.pinned;
+            let _ = self.db.upsert_thread(t);
+            self.refresh_db_stats();
+        }
+    }
+
+    pub fn delete_thread(&mut self, thread_id: &str) {
+        self.threads.retain(|t| t.id != thread_id);
+        self.timelines.remove(thread_id);
+        self.diffs.remove(thread_id);
+        self.queued_messages.remove(thread_id);
+        let _ = self.db.delete_thread(thread_id);
+        if self.active_thread_id.as_deref() == Some(thread_id) {
+            self.active_thread_id = self.threads.first().map(|t| t.id.clone());
+        }
+        self.refresh_db_stats();
+    }
+
+    pub fn toggle_project_collapsed(&mut self, project_id: &str) {
+        if let Some(p) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            p.collapsed = !p.collapsed;
+        }
+    }
+
+    pub fn add_mock_project(&mut self) {
+        let idx = self.projects.len() + 1;
+        let id = format!("proj-custom-{idx}");
+        let name = format!("service-repo-{idx}");
+        self.projects.push(Project {
+            id: id.clone(),
+            name: name.clone(),
+            root_path: format!("~/workspace/{name}"),
+            default_branch: "main".into(),
+            git_remote: "origin/main".into(),
+            collapsed: false,
+        });
+        let _ = self.db.seed_snapshot(&self.current_snapshot());
+        self.refresh_db_stats();
+        self.push_toast(
+            ToastLevel::Success,
+            format!("Added project `{name}`"),
+            Some("Mock repository attached to sidebar".into()),
+        );
+    }
+
+    fn update_active_thread(&mut self, f: impl FnOnce(&mut Thread)) {
+        if let Some(id) = self.active_thread_id.as_deref()
+            && let Some(t) = self.threads.iter_mut().find(|t| t.id == id)
+        {
+            f(t);
+            let _ = self.db.upsert_thread(t);
+        }
+    }
+
+    pub fn set_active_status(&mut self, status: SessionStatus) {
+        self.update_active_thread(|t| t.status = status);
+        self.refresh_db_stats();
+    }
+
+    pub fn set_active_work_mode(&mut self, mode: WorkMode) {
+        self.update_active_thread(|t| t.work_mode = mode);
+        self.refresh_db_stats();
+    }
+
+    pub fn cycle_work_mode(&mut self) {
+        self.update_active_thread(|t| t.work_mode = t.work_mode.next());
+        self.refresh_db_stats();
+    }
+
+    pub fn set_active_model(&mut self, model_id: &str) {
+        let limit = catalog_models()
+            .into_iter()
+            .find(|m| m.id == model_id)
+            .map(|m| m.context_limit)
+            .unwrap_or(200_000);
+        let model_owned = model_id.to_string();
+        self.update_active_thread(|t| {
+            t.model_id = model_owned;
+            t.context_limit_tokens = limit;
+        });
+        self.model_picker_open = false;
+        self.refresh_db_stats();
+    }
+
+    pub fn set_active_reasoning_effort(&mut self, effort: ReasoningEffort) {
+        self.update_active_thread(|t| t.reasoning_effort = effort);
+    }
+
+    pub fn cycle_reasoning_effort(&mut self) {
+        self.update_active_thread(|t| t.reasoning_effort = t.reasoning_effort.next());
+    }
+
+    pub fn toggle_workspace_strategy(&mut self) {
+        let prefix = self.config.worktree_prefix.clone();
+        self.update_active_thread(|t| {
+            t.workspace_strategy = match &t.workspace_strategy {
+                WorkspaceStrategy::Local => WorkspaceStrategy::Worktree {
+                    branch: format!("{prefix}{}", &t.id[..t.id.len().min(8)]),
+                    path: format!(".worktrees/{}", t.id),
+                },
+                WorkspaceStrategy::Worktree { .. } => WorkspaceStrategy::Local,
+            };
+        });
+    }
+
+    pub fn set_context_usage_percent(&mut self, percent: u8) {
+        let clamped = percent.min(100);
+        self.update_active_thread(|t| {
+            t.context_used_tokens = (t.context_limit_tokens * clamped as u64) / 100;
+        });
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.config.theme_mode = self.config.theme_mode.toggle();
+        let _ = self.config.save(&self.config_path);
+    }
+
+    pub fn toggle_density(&mut self) {
+        self.config.density = self.config.density.toggle();
+        let _ = self.config.save(&self.config_path);
+    }
+
+    pub fn toggle_right_dock(&mut self, tab: RightDockTab) {
+        if self.right_dock_open && self.right_dock_tab == tab {
+            self.right_dock_open = false;
+        } else {
+            self.right_dock_open = true;
+            self.right_dock_tab = tab;
+        }
+    }
+
+    pub fn toggle_thinking_expanded(&mut self, item_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::AssistantTurn {
+                    id,
+                    thinking: Some(tb),
+                    ..
+                } = item
+                    && id == item_id
+                {
+                    tb.expanded = !tb.expanded;
+                }
+            }
+        }
+    }
+
+    pub fn toggle_work_log_collapsed(&mut self, turn_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::AssistantTurn {
+                    id,
+                    work_log_collapsed,
+                    ..
+                } = item
+                    && id == turn_id
+                {
+                    *work_log_collapsed = !*work_log_collapsed;
+                }
+            }
+        }
+    }
+
+    pub fn toggle_work_log_entry_expanded(&mut self, turn_id: &str, entry_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::AssistantTurn { id, work_log, .. } = item
+                    && id == turn_id
+                {
+                    for entry in work_log {
+                        if entry.id == entry_id {
+                            entry.expanded = !entry.expanded;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn resolve_approval(&mut self, card_id: &str, decision: ApprovalDecision) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::ApprovalCard { id, resolution, .. } = item
+                    && id == card_id
+                {
+                    *resolution = Some(decision);
+                }
+            }
+        }
+        let next_status = match decision {
+            ApprovalDecision::Deny => SessionStatus::Idle,
+            ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => {
+                SessionStatus::Completed
+            }
+        };
+        self.set_active_status(next_status);
+        self.push_toast(
+            match decision {
+                ApprovalDecision::Deny => ToastLevel::Warning,
+                _ => ToastLevel::Success,
+            },
+            format!("Approval: {}", decision.label()),
+            None,
+        );
+    }
+
+    pub fn toggle_ask_user_option(&mut self, card_id: &str, option_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::AskUserCard {
+                    id,
+                    multi_select,
+                    selected_ids,
+                    submitted,
+                    ..
+                } = item
+                    && id == card_id
+                    && !*submitted
+                {
+                    if *multi_select {
+                        if let Some(pos) = selected_ids.iter().position(|x| x == option_id) {
+                            selected_ids.remove(pos);
+                        } else {
+                            selected_ids.push(option_id.to_string());
+                        }
+                    } else {
+                        selected_ids.clear();
+                        selected_ids.push(option_id.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn submit_ask_user(&mut self, card_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::AskUserCard { id, submitted, .. } = item
+                    && id == card_id
+                {
+                    *submitted = true;
+                }
+            }
+        }
+        self.set_active_status(SessionStatus::Completed);
+        self.push_toast(ToastLevel::Success, "Submitted answer to agent", None);
+    }
+
+    pub fn resolve_plan(&mut self, card_id: &str, approve: bool) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::ProposedPlanCard {
+                    id, status, steps, ..
+                } = item
+                    && id == card_id
+                {
+                    if approve {
+                        *status = PlanStatus::Approved;
+                        for step in steps {
+                            step.completed = true;
+                        }
+                    } else {
+                        *status = PlanStatus::Rejected;
+                    }
+                }
+            }
+        }
+        if approve {
+            self.set_active_work_mode(WorkMode::Act);
+            self.set_active_status(SessionStatus::Completed);
+            self.push_toast(
+                ToastLevel::Success,
+                "Plan approved — switched to Act mode",
+                None,
+            );
+        } else {
+            self.set_active_status(SessionStatus::Idle);
+            self.push_toast(ToastLevel::Info, "Requested plan revision", None);
+        }
+    }
+
+    pub fn dismiss_error_banner(&mut self, banner_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::ErrorBanner { id, dismissed, .. } = item
+                    && id == banner_id
+                {
+                    *dismissed = true;
+                }
+            }
+        }
+        self.set_active_status(SessionStatus::Idle);
+    }
+
+    pub fn restore_checkpoint(&mut self, turn_index: usize, git_ref: &str) {
+        self.diff_scope = DiffScope::Checkpoint(turn_index);
+        self.push_toast(
+            ToastLevel::Info,
+            format!("Restored checkpoint #{turn_index}"),
+            Some(format!("Mock worktree reset to {git_ref}")),
+        );
+    }
+
+    pub fn toggle_diff_file_staged(&mut self, file_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(files) = self.diffs.get_mut(&tid)
+        {
+            for file in files {
+                if file.id == file_id {
+                    file.staged = !file.staged;
+                    for hunk in &mut file.hunks {
+                        hunk.staged = file.staged;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn toggle_hunk_staged(&mut self, file_id: &str, hunk_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(files) = self.diffs.get_mut(&tid)
+        {
+            for file in files {
+                if file.id == file_id {
+                    for hunk in &mut file.hunks {
+                        if hunk.id == hunk_id {
+                            hunk.staged = !hunk.staged;
+                        }
+                    }
+                    file.staged = file.hunks.iter().all(|h| h.staged);
+                }
+            }
+        }
+    }
+
+    pub fn add_composer_chip(&mut self, kind: ContextChipKind, label: &str, detail: &str) {
+        if self.composer_chips.iter().any(|c| c.label == label) {
+            return;
+        }
+        self.composer_chips.push(ContextChip {
+            id: Uuid::new_v4().to_string(),
+            kind,
+            label: label.to_string(),
+            detail: detail.to_string(),
+        });
+    }
+
+    pub fn remove_composer_chip(&mut self, chip_id: &str) {
+        self.composer_chips.retain(|c| c.id != chip_id);
+    }
+
+    pub fn stop_thread(&mut self, thread_id: &str) {
+        self.sim_generation += 1;
+        if let Some(items) = self.timelines.get_mut(thread_id) {
+            for item in items {
+                if let TimelineItem::AssistantTurn {
+                    is_streaming,
+                    thinking,
+                    ..
+                } = item
+                {
+                    *is_streaming = false;
+                    if let Some(tb) = thinking {
+                        tb.is_active = false;
+                    }
+                }
+            }
+        }
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.status = SessionStatus::Idle;
+            let _ = self.db.upsert_thread(t);
+        }
+        self.refresh_db_stats();
+        self.push_toast(ToastLevel::Info, "Generation paused", None);
+    }
+
+    pub fn stop_active_stream(&mut self) {
+        if let Some(tid) = self.active_thread_id.clone() {
+            self.stop_thread(&tid);
+        } else {
+            self.sim_generation += 1;
+        }
+    }
+
+    /// Submits composer text; returns `Some((thread_id, turn_id, prompt))` when a
+    /// live mock stream should be started.
+    pub fn submit_composer_text(&mut self, raw_text: &str) -> Option<(String, String, String)> {
+        let text = raw_text.trim();
+        if text.is_empty() {
+            return None;
+        }
+
+        // Handle slash commands directly
+        if let Some(cmd) = text.split_whitespace().next()
+            && cmd.starts_with('/')
+        {
+            match cmd {
+                "/plan" => {
+                    self.set_active_work_mode(WorkMode::Plan);
+                    self.push_toast(ToastLevel::Info, "Switched to Plan mode", None);
+                    return None;
+                }
+                "/act" => {
+                    self.set_active_work_mode(WorkMode::Act);
+                    self.push_toast(ToastLevel::Info, "Switched to Act mode", None);
+                    return None;
+                }
+                "/auto" => {
+                    self.set_active_work_mode(WorkMode::Auto);
+                    self.push_toast(ToastLevel::Info, "Switched to Auto mode", None);
+                    return None;
+                }
+                "/diff" => {
+                    self.toggle_right_dock(RightDockTab::Diff);
+                    return None;
+                }
+                "/terminal" => {
+                    self.terminal_open = !self.terminal_open;
+                    return None;
+                }
+                "/checkpoint" => {
+                    self.inject_checkpoint_and_diff();
+                    return None;
+                }
+                "/compact" => {
+                    self.set_context_usage_percent(18);
+                    self.push_toast(ToastLevel::Success, "Context compacted to 18%", None);
+                    return None;
+                }
+                "/clear" => {
+                    if let Some(tid) = self.active_thread_id.clone() {
+                        self.timelines.insert(tid, Vec::new());
+                    }
+                    self.push_toast(ToastLevel::Info, "Cleared active thread timeline", None);
+                    return None;
+                }
+                _ => {}
+            }
+        }
+
+        let thread_id = match self.active_thread_id.clone() {
+            Some(id) => id,
+            None => self.create_thread(None, Some(text.chars().take(48).collect())),
+        };
+
+        // If already streaming, queue the follow-up message (T3 Code UX!)
+        if self.active_thread().is_some_and(|t| t.status.is_active_work()) {
+            self.queued_messages
+                .entry(thread_id)
+                .or_default()
+                .push(QueuedMessage {
+                    id: Uuid::new_v4().to_string(),
+                    text: text.to_string(),
+                    created_at: Utc::now().format("%H:%M").to_string(),
+                });
+            self.push_toast(ToastLevel::Info, "Queued follow-up message", None);
+            return None;
+        }
+
+        let chips = std::mem::take(&mut self.composer_chips);
+        let model_id = self
+            .active_thread()
+            .map(|t| t.model_id.clone())
+            .unwrap_or_else(|| self.config.default_model_id.clone());
+
+        let turn_id = format!("turn-{}", &Uuid::new_v4().to_string()[..8]);
+        let timeline = self.timelines.entry(thread_id.clone()).or_default();
+        timeline.push(TimelineItem::UserMessage {
+            id: format!("u-{}", &Uuid::new_v4().to_string()[..8]),
+            text: text.to_string(),
+            chips,
+            timestamp: Utc::now().format("%H:%M").to_string(),
+        });
+        timeline.push(TimelineItem::AssistantTurn {
+            id: turn_id.clone(),
+            model_id,
+            thinking: Some(ThinkingBlock {
+                text: String::new(),
+                duration_ms: 0,
+                expanded: true,
+                is_active: true,
+            }),
+            work_log: Vec::new(),
+            work_log_collapsed: false,
+            markdown: String::new(),
+            is_streaming: true,
+            duration_ms: 0,
+            tokens_in: 8_400,
+            tokens_out: 0,
+            cached_tokens: 6_200,
+            cost_usd: 0.012,
+        });
+
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            if Self::is_default_draft_title(&t.title) {
+                t.title = text.chars().take(54).collect();
+            }
+            t.status = SessionStatus::Streaming;
+            t.updated_at = "now".to_string();
+            let _ = self.db.upsert_thread(t);
+        }
+
+        self.sim_generation += 1;
+        Some((thread_id, turn_id, text.to_string()))
+    }
+
+    pub fn apply_stream_delta(&mut self, delta: MockStreamDelta) {
+        match delta {
+            MockStreamDelta::ThinkingChunk {
+                generation,
+                thread_id,
+                turn_id,
+                chunk,
+            } => {
+                if generation != self.sim_generation {
+                    return;
+                }
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            thinking: Some(tb),
+                            duration_ms,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            tb.text.push_str(&chunk);
+                            tb.duration_ms += 450;
+                            *duration_ms += 450;
+                            break;
+                        }
+                    }
+                }
+            }
+            MockStreamDelta::ToolUpdate {
+                generation,
+                thread_id,
+                turn_id,
+                entry,
+            } => {
+                if generation != self.sim_generation {
+                    return;
+                }
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.status = if entry.status == ToolStatus::Running {
+                        SessionStatus::RunningTools
+                    } else {
+                        SessionStatus::Streaming
+                    };
+                }
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn { id, work_log, .. } = item
+                            && *id == turn_id
+                        {
+                            if let Some(existing) = work_log.iter_mut().find(|e| e.id == entry.id) {
+                                *existing = entry;
+                            } else {
+                                work_log.push(entry);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            MockStreamDelta::MarkdownChunk {
+                generation,
+                thread_id,
+                turn_id,
+                chunk,
+            } => {
+                if generation != self.sim_generation {
+                    return;
+                }
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            thinking,
+                            markdown,
+                            tokens_out,
+                            duration_ms,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            if let Some(tb) = thinking {
+                                tb.is_active = false;
+                            }
+                            markdown.push_str(&chunk);
+                            *tokens_out += (chunk.len() / 3).max(4) as u64;
+                            *duration_ms += 120;
+                            break;
+                        }
+                    }
+                }
+            }
+            MockStreamDelta::TerminalBytes { generation, bytes } => {
+                if generation != self.sim_generation {
+                    return;
+                }
+                if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
+                    term.feed_bytes(&bytes);
+                }
+            }
+            MockStreamDelta::TurnComplete {
+                generation,
+                thread_id,
+                turn_id,
+            } => {
+                if generation != self.sim_generation {
+                    return;
+                }
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            is_streaming,
+                            thinking,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            *is_streaming = false;
+                            if let Some(tb) = thinking {
+                                tb.is_active = false;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.status = SessionStatus::Completed;
+                    t.context_used_tokens = (t.context_used_tokens + 2_400).min(t.context_limit_tokens);
+                    let _ = self.db.upsert_thread(t);
+                }
+                self.refresh_db_stats();
+            }
+        }
+    }
+
+    pub fn remove_queued_message(&mut self, msg_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(list) = self.queued_messages.get_mut(&tid)
+        {
+            list.retain(|m| m.id != msg_id);
+        }
+    }
+
+    // --- Developer Panel Event Injectors ---
+
+    fn ensure_active_thread(&mut self) -> ThreadId {
+        match self.active_thread_id.clone() {
+            Some(id) => id,
+            None => self.create_thread(None, Some("Dev Panel Sandbox Thread".into())),
+        }
+    }
+
+    pub fn inject_thinking_and_markdown(&mut self) {
+        let tid = self.ensure_active_thread();
+        let model_id = self
+            .active_thread()
+            .map(|t| t.model_id.clone())
+            .unwrap_or_else(|| "claude-sonnet-4-5".into());
+        self.timelines.entry(tid).or_default().push(
+            TimelineItem::AssistantTurn {
+                id: format!("inj-md-{}", &Uuid::new_v4().to_string()[..6]),
+                model_id,
+                thinking: Some(ThinkingBlock {
+                    text: "Injected via Developer Panel: verifying pulldown-cmark GFM tables and Tree-sitter syntax tokens.".into(),
+                    duration_ms: 1_240,
+                    expanded: true,
+                    is_active: false,
+                }),
+                work_log: Vec::new(),
+                work_log_collapsed: false,
+                markdown: "### Injected Rich Markdown Turn\n\nRendered via **`pulldown-cmark`** + **`tree-sitter`**:\n\n```typescript\nexport async function syncThread(id: string): Promise<number> {\n  const res = await fetch(`/v1/threads/${id}`);\n  return res.status;\n}\n```\n\n- [x] Verified syntax tokens\n- [x] Verified dark/light palette".into(),
+                is_streaming: false,
+                duration_ms: 1_920,
+                tokens_in: 3_100,
+                tokens_out: 480,
+                cached_tokens: 2_100,
+                cost_usd: 0.011,
+            },
+        );
+        self.set_active_status(SessionStatus::Completed);
+    }
+
+    pub fn inject_tool_call(&mut self, kind: ToolKind, status: ToolStatus) {
+        let tid = self.ensure_active_thread();
+        let entry = WorkLogEntry {
+            id: format!("inj-tool-{}", &Uuid::new_v4().to_string()[..6]),
+            kind,
+            title: format!("Injected {} step", kind.label()),
+            target: match kind {
+                ToolKind::Read => "crates/desktop/src/ui/shell.rs:1-80".into(),
+                ToolKind::Search => "rg \"DesktopStore\" crates/desktop".into(),
+                ToolKind::Edit => "crates/desktop/src/ui/dev_panel.rs".into(),
+                ToolKind::Write => "crates/desktop/src/new_widget.rs".into(),
+                ToolKind::Bash => "cargo test -p qioqio-desktop".into(),
+                ToolKind::SubAgent => "spawn_subagent(role=\"UI Verifier\")".into(),
+                ToolKind::Mcp => "mcp://blackboard/write { key: \"status\" }".into(),
+            },
+            status,
+            duration_ms: 340,
+            summary: format!("{} · injected from Dev Panel", status.label()),
+            detail_output: "Synthetic tool output payload for UI state inspection.".into(),
+            expanded: true,
+            diff_stats: matches!(kind, ToolKind::Edit | ToolKind::Write).then_some((16, 4)),
+        };
+
+        let timeline = self.timelines.entry(tid).or_default();
+        if let Some(TimelineItem::AssistantTurn {
+            work_log,
+            work_log_collapsed,
+            ..
+        }) = timeline.last_mut()
+        {
+            work_log.push(entry);
+            *work_log_collapsed = false;
+        } else {
+            timeline.push(TimelineItem::AssistantTurn {
+                id: format!("inj-wl-{}", &Uuid::new_v4().to_string()[..6]),
+                model_id: "claude-sonnet-4-5".into(),
+                thinking: None,
+                work_log: vec![entry],
+                work_log_collapsed: false,
+                markdown: "Injected work-log turn from Developer Panel.".into(),
+                is_streaming: status == ToolStatus::Running,
+                duration_ms: 340,
+                tokens_in: 1_200,
+                tokens_out: 180,
+                cached_tokens: 900,
+                cost_usd: 0.004,
+            });
+        }
+
+        if status == ToolStatus::Running {
+            self.set_active_status(SessionStatus::RunningTools);
+        }
+    }
+
+    pub fn inject_approval(&mut self, tier: ApprovalTier) {
+        let tid = self.ensure_active_thread();
+        let (target, preview, reason) = match tier {
+            ApprovalTier::Standard => (
+                "cargo fmt --all && cargo clippy --fix".into(),
+                "Formats workspace Rust files and applies 2 safe lint fixes.".into(),
+                "Standard supervised approval injected via Developer Panel.".into(),
+            ),
+            ApprovalTier::HighRisk => (
+                "git reset --hard origin/main && rm -rf .worktrees/".into(),
+                "DESTRUCTIVE: Discards uncommitted changes and removes all worktrees.".into(),
+                "High-risk safety guard banner injected via Developer Panel.".into(),
+            ),
+        };
+        self.timelines
+            .entry(tid)
+            .or_default()
+            .push(TimelineItem::ApprovalCard {
+                id: format!("inj-appr-{}", &Uuid::new_v4().to_string()[..6]),
+                tier,
+                tool_name: "bash_pty".into(),
+                target,
+                preview,
+                reason,
+                resolution: None,
+            });
+        self.set_active_status(SessionStatus::PendingApproval);
+    }
+
+    pub fn inject_ask_user(&mut self) {
+        let tid = self.ensure_active_thread();
+        self.timelines
+            .entry(tid)
+            .or_default()
+            .push(TimelineItem::AskUserCard {
+                id: format!("inj-ask-{}", &Uuid::new_v4().to_string()[..6]),
+                question: "Which diff renderer density should be the default for code reviews?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "unified".into(),
+                        label: "Unified Inline Diff".into(),
+                        description: "Compact single-column view ideal for side panels.".into(),
+                    },
+                    QuestionOption {
+                        id: "split".into(),
+                        label: "Side-by-Side Split Diff".into(),
+                        description: "Old vs New columns with synchronized line numbers.".into(),
+                    },
+                ],
+                multi_select: false,
+                selected_ids: vec!["unified".into()],
+                custom_note: String::new(),
+                submitted: false,
+            });
+        self.set_active_status(SessionStatus::WaitingUserInput);
+    }
+
+    pub fn inject_proposed_plan(&mut self) {
+        let tid = self.ensure_active_thread();
+        self.timelines
+            .entry(tid)
+            .or_default()
+            .push(TimelineItem::ProposedPlanCard {
+                id: format!("inj-plan-{}", &Uuid::new_v4().to_string()[..6]),
+                title: "Injected Plan: Add Daemon WebSocket Live Bridge".into(),
+                markdown: "Connect `qioqio-desktop` to `qioqio-daemon --ws` behind a transport trait so mock and real engines swap cleanly.".into(),
+                steps: vec![
+                    PlanStep {
+                        id: "s1".into(),
+                        title: "Define `AgentTransport` trait for mock & live WS".into(),
+                        completed: true,
+                    },
+                    PlanStep {
+                        id: "s2".into(),
+                        title: "Stream daemon `EventEnvelope` deltas into `DesktopStore`".into(),
+                        completed: false,
+                    },
+                ],
+                status: PlanStatus::Pending,
+            });
+        self.set_active_work_mode(WorkMode::Plan);
+        self.set_active_status(SessionStatus::PlanReview);
+    }
+
+    pub fn inject_checkpoint_and_diff(&mut self) {
+        let tid = self.ensure_active_thread();
+        let next_turn = self
+            .timelines
+            .get(&tid)
+            .map(|v| {
+                v.iter()
+                    .filter(|i| matches!(i, TimelineItem::CheckpointMarker { .. }))
+                    .count()
+                    + 1
+            })
+            .unwrap_or(1);
+
+        self.timelines
+            .entry(tid.clone())
+            .or_default()
+            .push(TimelineItem::CheckpointMarker {
+                id: format!("inj-cp-{}", &Uuid::new_v4().to_string()[..6]),
+                turn_index: next_turn,
+                git_ref: format!("refs/t3/checkpoints/turn-{next_turn}"),
+                files_changed: 3,
+                added: 44,
+                removed: 9,
+                summary: format!("Developer Panel snapshot #{next_turn}"),
+            });
+
+        let files = self.diffs.entry(tid.clone()).or_default();
+        if files.is_empty() {
+            *files = crate::domain::presets::sample_diff_files();
+        }
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+            t.diff_added = files.iter().map(|f| f.added).sum();
+            t.diff_removed = files.iter().map(|f| f.removed).sum();
+        }
+        self.selected_diff_file_id = files.first().map(|f| f.id.clone());
+        self.right_dock_open = true;
+        self.right_dock_tab = RightDockTab::Diff;
+    }
+
+    pub fn inject_error_banner(&mut self, kind: ErrorKind) {
+        let tid = self.ensure_active_thread();
+        let (title, detail) = match kind {
+            ErrorKind::RateLimit429 => (
+                "HTTP 429 Rate Limit Exceeded".into(),
+                "Simulated upstream rate limit. Retry or switch provider failover.".into(),
+            ),
+            ErrorKind::ContextOverflow => (
+                "Context Window Overflow (99%)".into(),
+                "Run `/compact` or reduce attached files before dispatching next turn.".into(),
+            ),
+            ErrorKind::SandboxTimeout => (
+                "Sandbox Command Timed Out (30s)".into(),
+                "Isolated process exceeded execution budget and was terminated cleanly.".into(),
+            ),
+            ErrorKind::AuthExpired => (
+                "Provider Token Expired (401)".into(),
+                "Re-authenticate credentials in Settings -> Models.".into(),
+            ),
+        };
+        self.timelines
+            .entry(tid)
+            .or_default()
+            .push(TimelineItem::ErrorBanner {
+                id: format!("inj-err-{}", &Uuid::new_v4().to_string()[..6]),
+                error_kind: kind,
+                title,
+                detail,
+                recoverable: true,
+                dismissed: false,
+            });
+        self.set_active_status(SessionStatus::Error);
+    }
+
+    pub fn inject_terminal_burst(&mut self) {
+        self.terminal_open = true;
+        if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
+            term.inject_mock_build_burst();
+        }
+    }
+
+    pub fn run_terminal_command(&mut self, cmd: &str) {
+        if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
+            term.execute_mock_command(cmd);
+        }
+    }
+
+    pub fn add_terminal_tab(&mut self) {
+        let idx = self.terminals.len() + 1;
+        let cwd = self
+            .active_project()
+            .map(|p| p.root_path.clone())
+            .unwrap_or_else(|| "~/qioqio-harness".into());
+        self.terminals.push(EmbeddedTerminal::new(
+            format!("term-{idx}"),
+            format!("shell #{idx}"),
+            cwd,
+        ));
+        self.active_terminal_idx = self.terminals.len() - 1;
+    }
+
+    pub fn close_terminal_tab(&mut self, idx: usize) {
+        if self.terminals.len() <= 1 || idx >= self.terminals.len() {
+            return;
+        }
+        self.terminals.remove(idx);
+        if self.active_terminal_idx >= self.terminals.len() {
+            self.active_terminal_idx = self.terminals.len() - 1;
+        }
+    }
+
+    pub fn save_config(&mut self) {
+        match self.config.save(&self.config_path) {
+            Ok(()) => self.push_toast(
+                ToastLevel::Success,
+                "Saved desktop.toml",
+                Some(self.config_path.display().to_string()),
+            ),
+            Err(err) => self.push_toast(
+                ToastLevel::Error,
+                "Failed saving TOML config",
+                Some(err.to_string()),
+            ),
+        }
+    }
+
+    pub fn reload_config(&mut self) {
+        match DesktopConfig::load_or_default(&self.config_path) {
+            Ok(cfg) => {
+                self.config = cfg;
+                self.push_toast(ToastLevel::Info, "Reloaded desktop.toml", None);
+            }
+            Err(err) => self.push_toast(
+                ToastLevel::Error,
+                "Failed loading TOML config",
+                Some(err.to_string()),
+            ),
+        }
+    }
+
+    pub fn reset_config(&mut self) {
+        self.config = DesktopConfig::default();
+        self.save_config();
+    }
+
+    pub fn reset_database(&mut self) {
+        let _ = self.db.reset_all();
+        self.refresh_db_stats();
+        self.push_toast(
+            ToastLevel::Warning,
+            "SQLite tables cleared",
+            Some("Click Seed Demo DB or pick a preset to repopulate".into()),
+        );
+    }
+
+    pub fn seed_database(&mut self) {
+        let snap = self.current_snapshot();
+        let _ = self.db.seed_snapshot(&snap);
+        self.refresh_db_stats();
+        self.push_toast(
+            ToastLevel::Success,
+            "Persisted workspace to SQLite (rusqlite)",
+            None,
+        );
+    }
+}
+
+/// GPUI reactive entity wrapping [`DesktopStore`] and driving Tokio async mock tasks.
+pub struct AppState {
+    pub store: DesktopStore,
+}
+
+impl AppState {
+    pub fn new(store: DesktopStore) -> Self {
+        Self { store }
+    }
+
+    pub fn submit_prompt_and_stream(
+        entity: Entity<Self>,
+        raw_text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let maybe_job = entity.update(cx, |this, cx| {
+            let job = this.store.submit_composer_text(&raw_text);
+            cx.notify();
+            job
+        });
+
+        if let Some((thread_id, turn_id, prompt)) = maybe_job {
+            let (rt, generation, delay_ms) = {
+                let s = &entity.read(cx).store;
+                (s.runtime.clone(), s.sim_generation, s.config.mock_stream_delay_ms)
+            };
+            let mut rx = spawn_mock_turn_stream(
+                &rt,
+                generation,
+                thread_id,
+                turn_id,
+                prompt,
+                delay_ms,
+            );
+            let weak = entity.downgrade();
+            cx.spawn(async move |_, cx| {
+                while let Some(delta) = rx.recv().await {
+                    let ok = weak.update(cx, |this, cx| {
+                        this.store.apply_stream_delta(delta);
+                        cx.notify();
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub fn run_http_probe(entity: Entity<Self>, cx: &mut Context<Self>) {
+        let (rt, client) = {
+            let s = &entity.read(cx).store;
+            (s.runtime.clone(), s.http_client.clone())
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.probe_health().await;
+            let _ = tx.send(res);
+        });
+        let weak = entity.downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(resp) => {
+                            let level = if resp.ok {
+                                ToastLevel::Success
+                            } else {
+                                ToastLevel::Warning
+                            };
+                            this.store.last_http_error = None;
+                            this.store.push_toast(
+                                level,
+                                format!("HTTP {} ({}ms)", resp.status, resp.latency_ms),
+                                Some(resp.message.clone()),
+                            );
+                            this.store.last_http_probe = Some(resp);
+                        }
+                        Err(err) => {
+                            this.store.last_http_probe = None;
+                            this.store.last_http_error = Some(err.to_string());
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "HTTP Probe Failed",
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn set_http_mode(&mut self, mode: MockHttpMode, cx: &mut Context<Self>) {
+        self.store.http_client.set_mode(mode);
+        self.store.push_toast(
+            ToastLevel::Info,
+            format!("Mock HTTP: {}", mode.label()),
+            None,
+        );
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_store() -> DesktopStore {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("desktop.toml");
+        let db_path = dir.path().join("desktop.db");
+        DesktopStore::bootstrap(rt, cfg_path, db_path, true, TracingRingBuffer::new())
+    }
+
+    #[test]
+    fn presets_injectors_approvals_and_slash_commands() {
+        let mut store = test_store();
+        assert!(!store.projects.is_empty());
+        assert!(!store.threads.is_empty());
+
+        store.apply_preset(PresetId::PendingHighRiskApproval);
+        assert_eq!(
+            store.active_thread().expect("thread").status,
+            SessionStatus::PendingApproval
+        );
+        let appr_id = store
+            .active_timeline()
+            .iter()
+            .find_map(|item| match item {
+                TimelineItem::ApprovalCard { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .expect("approval card");
+        store.resolve_approval(&appr_id, ApprovalDecision::Deny);
+        assert_eq!(store.active_thread().expect("thread").status, SessionStatus::Idle);
+
+        store.apply_preset(PresetId::PlanModeReview);
+        assert_eq!(store.active_thread().expect("thread").work_mode, WorkMode::Plan);
+        let plan_id = store
+            .active_timeline()
+            .iter()
+            .find_map(|item| match item {
+                TimelineItem::ProposedPlanCard { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .expect("plan card");
+        store.resolve_plan(&plan_id, true);
+        assert_eq!(store.active_thread().expect("thread").work_mode, WorkMode::Act);
+
+        // Slash command handling
+        assert!(store.submit_composer_text("/compact").is_none());
+        assert_eq!(store.active_thread().expect("thread").context_percent(), 18);
+
+        // Prompt submit triggers stream job and queues follow-ups while streaming
+        let job = store.submit_composer_text("Refactor worktree merge queue");
+        assert!(job.is_some());
+        assert!(store.submit_composer_text("Also add benchmarks").is_none());
+        assert_eq!(store.active_queued().len(), 1);
+
+        // Dev panel injectors
+        store.stop_active_stream();
+        store.inject_ask_user();
+        store.inject_checkpoint_and_diff();
+        store.inject_terminal_burst();
+        assert!(store.terminal_open);
+        assert!(store.right_dock_open);
+    }
+
+    #[test]
+    fn single_empty_new_thread_draft_is_reused() {
+        let mut store = test_store();
+        let initial_len = store.threads.len();
+
+        // First New Thread creates one empty draft
+        let first_draft = store.create_thread(None, None);
+        assert_eq!(store.threads.len(), initial_len + 1);
+        assert_eq!(store.active_thread_id.as_deref(), Some(first_draft.as_str()));
+        assert_eq!(store.active_thread().expect("draft").title, "New thread");
+
+        // Repeated New Thread calls reuse the same empty draft instead of duplicating
+        let second_call = store.create_thread(None, None);
+        assert_eq!(second_call, first_draft);
+        assert_eq!(store.threads.len(), initial_len + 1);
+
+        // Switching project via New Thread updates the single draft's project instead of creating another
+        let other_proj = store
+            .projects
+            .last()
+            .expect("second project")
+            .id
+            .clone();
+        let third_call = store.create_thread(Some(other_proj.clone()), Some("New thread".into()));
+        assert_eq!(third_call, first_draft);
+        assert_eq!(store.threads.len(), initial_len + 1);
+        assert_eq!(store.active_thread().expect("draft").project_id, other_proj);
+
+        // Once the user submits a message in the draft, a new draft can be created
+        assert!(store.submit_composer_text("Implement single draft guard").is_some());
+        assert_eq!(
+            store.active_thread().expect("active").title,
+            "Implement single draft guard"
+        );
+        let next_draft = store.create_thread(None, None);
+        assert_ne!(next_draft, first_draft);
+        assert_eq!(store.threads.len(), initial_len + 2);
+    }
+}
