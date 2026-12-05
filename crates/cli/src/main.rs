@@ -523,13 +523,29 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 &[],
                 None,
             )?;
-            let out = qioqio_cli::interactive::doctor::format_doctor_text(
-                qioqio_cli::i18n::Locale::EnUs,
-                &profile,
-                &qioqio_home,
-                &qioqio_cli::auth::scanner::ScannerEnv::from_env(),
-            );
-            println!("{out}");
+            let env = qioqio_cli::auth::scanner::ScannerEnv::from_env();
+            if args.json {
+                // Task C4: structured unified v0.8 diagnostics (pure JSON on
+                // stdout so callers can pipe it straight into a parser).
+                let report =
+                    qioqio_cli::interactive::doctor::gather_unified_doctor_report(&profile, &env);
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let out = qioqio_cli::interactive::doctor::format_doctor_text(
+                    qioqio_cli::i18n::Locale::EnUs,
+                    &profile,
+                    &qioqio_home,
+                    &env,
+                );
+                println!("{out}");
+                let report =
+                    qioqio_cli::interactive::doctor::gather_unified_doctor_report(&profile, &env);
+                println!();
+                println!(
+                    "{}",
+                    qioqio_cli::interactive::doctor::render_unified_doctor_text(&report)
+                );
+            }
         }
         Some(Commands::Completion(args)) => {
             print!("{}", wiring::completion::generate_completion_script(args.shell));

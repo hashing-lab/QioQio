@@ -526,5 +526,12 @@ pub fn format_doctor_text_with_probe(
 }
 
 mod login;
+pub mod unified;
 
 pub use login::{execute_login_args, execute_logout_arg};
+pub use unified::{
+    DAEMON_STATUS_NOT_RUNNING, DAEMON_STATUS_RUNNING, DOCTOR_REPORT_SCHEMA_VERSION,
+    UNIFIED_ACP_ADAPTER_BINS, DoctorAcpAdapter, DoctorAcpPersistentSession, DoctorAcpSection,
+    DoctorAuthSection, DoctorDaemonSection, DoctorReport, gather_unified_doctor_report,
+    render_unified_doctor_text,
+};
