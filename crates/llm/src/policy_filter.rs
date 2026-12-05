@@ -3,7 +3,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use qioqio_core::{CoreError, CoreResult, FinishReason, LlmProvider, LlmRequest, LlmResponse};
+use qioqio_core::{
+    CoreError, CoreResult, FinishReason, LlmProvider, LlmRequest, LlmResponse, LlmStream,
+    LlmStreamChunk,
+};
+use tokio::sync::mpsc;
 
 use crate::error::POLICY_ERROR_TAG;
 
@@ -39,5 +43,38 @@ impl LlmProvider for ContentPolicyFilterProvider {
 
     async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
         Self::check(self.inner.complete(request).await?)
+    }
+
+    async fn stream(&self, request: LlmRequest) -> CoreResult<LlmStream> {
+        let mut inner = self.inner.stream(request).await?;
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    _ = tx.closed() => break,
+                    item = inner.recv() => item,
+                };
+                match item {
+                    Some(Ok(LlmStreamChunk::Done(response))) => {
+                        let _ = tx
+                            .send(Self::check(response).map(LlmStreamChunk::Done))
+                            .await;
+                        break;
+                    }
+                    Some(Err(err)) => {
+                        let _ = tx.send(Err(err)).await;
+                        break;
+                    }
+                    Some(Ok(delta)) => {
+                        if tx.send(Ok(delta)).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        });
+        Ok(rx)
     }
 }

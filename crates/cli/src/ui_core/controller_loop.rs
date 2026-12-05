@@ -1,11 +1,11 @@
 //! Event-envelope ingestion, `UiController::spawn` bridge loop, and `claude-hud`
 //! activity trackers for [`super::controller`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use anyhow::Result;
-use qioqio_core::EventEnvelope;
+use qioqio_core::{EventEnvelope, EventId, LlmStreamChunk, ModelStreamUpdate};
 use tokio::sync::{mpsc, watch};
 
 use crate::interactive::controller::{ControllerEvent, InteractiveSessionController};
@@ -18,6 +18,90 @@ use crate::ui_core::protocol::{
     UiAction, UiEvent, UiViewSnapshot,
 };
 use crate::ui_core::semantic_blocks::{SemanticBlock, ToolCallAggregator, concise_tool_title};
+
+#[derive(Default)]
+pub(super) struct ModelPreview {
+    request_id: Option<EventId>,
+    tools: HashMap<usize, ToolPreview>,
+    emitted: bool,
+    suppress_until_idle: bool,
+}
+
+#[derive(Default)]
+struct ToolPreview {
+    call_id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+impl ModelPreview {
+    fn start(&mut self, request_id: EventId) {
+        self.finish();
+        self.request_id = Some(request_id);
+    }
+
+    fn finish(&mut self) {
+        self.request_id = None;
+        self.tools.clear();
+        self.emitted = false;
+    }
+
+    pub(super) fn project(
+        &mut self,
+        request_id: &EventId,
+        update: ModelStreamUpdate,
+    ) -> Option<StreamingDelta> {
+        if self.request_id.as_ref() != Some(request_id) {
+            return None;
+        }
+        let ModelStreamUpdate::Delta(delta) = update else {
+            self.tools.clear();
+            // The inline frontend appends deltas and clears its transient
+            // region on Idle. After a discarded visible preview, subsequent
+            // attempts still run, but only their validated blocks are shown.
+            self.suppress_until_idle |= self.emitted;
+            return None;
+        };
+        if self.suppress_until_idle {
+            return None;
+        }
+
+        let delta = match delta {
+            LlmStreamChunk::TextDelta(text) if !text.is_empty() => StreamingDelta::TextDelta(text),
+            LlmStreamChunk::ReasoningDelta(text) if !text.is_empty() => {
+                StreamingDelta::ThinkingDelta(text)
+            }
+            LlmStreamChunk::ToolCallDelta {
+                index,
+                call_id,
+                name,
+                arguments_delta,
+            } => {
+                let tool = self.tools.entry(index).or_default();
+                if call_id.is_some() {
+                    tool.call_id = call_id;
+                }
+                if name.is_some() {
+                    tool.name = name;
+                }
+                tool.arguments.push_str(&arguments_delta);
+                let tool_name = tool.name.as_ref()?.clone();
+                let concise_title = serde_json::from_str(&tool.arguments).map_or_else(
+                    |_| tool_name.clone(),
+                    |args| concise_tool_title(&tool_name, &args),
+                );
+                StreamingDelta::ToolCallProgress {
+                    call_id: tool.call_id.as_ref()?.clone(),
+                    tool_name,
+                    concise_title,
+                }
+            }
+            _ => return None,
+        };
+        self.emitted = true;
+        Some(delta)
+    }
+}
 
 impl BridgeState {
     pub(super) fn handle_observed_event(&mut self, env: &EventEnvelope) {
@@ -37,9 +121,11 @@ impl BridgeState {
                 // Reasoning for this exchange started now (flush any earlier
                 // unpaired request defensively).
                 self.thinking_start.get_or_insert_with(Instant::now);
+                self.model_preview.start(env.id.clone());
                 self.push_snapshot();
             }
             qioqio_core::EventPayload::ModelResponse { model, usage, .. } => {
+                self.model_preview.finish();
                 self.snapshot.note_model(model);
                 self.snapshot.note_input_tokens(usage.input_tokens, self.context_window_tokens);
                 if let Some(start) = self.thinking_start.take() {
@@ -142,6 +228,7 @@ impl UiController {
             pre_approval_phase: TurnPhase::Streaming,
             context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
             thinking_start: None,
+            model_preview: ModelPreview::default(),
             turn_thinking_ms: 0,
             session_started: Instant::now(),
             last_confirmed_effort: None,

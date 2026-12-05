@@ -38,6 +38,8 @@ use crate::interactive::plan_lease::{PlanModePlugin, TaskScopedLeaseManager};
 use crate::interactive::rewind::RewindTurnNode;
 use crate::interactive::settings::SettingScope;
 use crate::interactive::slash::{SlashCommand, SlashOutcome};
+use crate::interactive::stream_preview::StreamPreviews;
+use crate::interactive::stream_session::SessionObservation;
 use crate::interactive::turn_exec::{TurnRuntime, execute_turn_once};
 use crate::mock_script::ScriptedMockLlm;
 use crate::policy::{
@@ -126,6 +128,10 @@ pub enum ControllerEvent {
     StatusChanged(RunUiState),
     TranscriptAdded(TranscriptEntry),
     EventObserved(EventEnvelope),
+    ModelStream {
+        request_id: qioqio_core::EventId,
+        update: qioqio_core::ModelStreamUpdate,
+    },
     MetricsUpdated(SessionMetrics),
     HistoryReplaced(Vec<TranscriptEntry>),
     LocaleChanged(Locale),
@@ -361,7 +367,8 @@ pub(super) struct ActorState {
     pub(super) turn_index: usize,
     pub(super) event_tx: mpsc::UnboundedSender<ControllerEvent>,
     pub(super) shutdown_tx: watch::Sender<bool>,
-    pub(super) obs_tx: mpsc::UnboundedSender<EventEnvelope>,
+    pub(super) stream_previews: StreamPreviews,
+    pub(super) obs_tx: mpsc::UnboundedSender<SessionObservation>,
     pub(super) locale: Locale,
     pub(super) shared_locale: Arc<StdRwLock<Locale>>,
     pub(super) interaction_mode: InteractionMode,
@@ -501,13 +508,36 @@ impl ActorState {
         need_bb
     }
 
-    pub(super) fn drain_observed(&mut self, obs_rx: &mut mpsc::UnboundedReceiver<EventEnvelope>) {
-        while let Ok(env) = obs_rx.try_recv() { let _ = self.handle_observed_event(env); }
+    pub(super) async fn handle_observation(&mut self, observation: SessionObservation) -> bool {
+        match observation {
+            SessionObservation::Persisted(env) => self.handle_observed_event(env),
+            SessionObservation::ModelStream { request_id, update } => {
+                if let Some(update) = self.stream_previews.redact(
+                    &request_id,
+                    update,
+                    &self.secret_redactor,
+                    self.safety_guard.as_ref().map(|guard| guard.redactor()),
+                ).await {
+                    self.emit(ControllerEvent::ModelStream { request_id, update });
+                }
+                false
+            }
+        }
+    }
+
+    pub(super) async fn drain_observed(
+        &mut self,
+        obs_rx: &mut mpsc::UnboundedReceiver<SessionObservation>,
+    ) {
+        while let Ok(observation) = obs_rx.try_recv() {
+            self.handle_observation(observation).await;
+        }
     }
 
     pub(super) fn spawn_turn(&mut self, prompt: String) -> ActiveTurn {
         let now = Instant::now();
         self.turn_started_at = Some(now);
+        self.stream_previews.clear();
         self.enriching_session.set_turn_clock(Some(now));
         self.telemetry.set_active_role(self.effective_default_role.clone());
         self.telemetry.set_plan_mode(self.plan_plugin.is_active());

@@ -8,7 +8,9 @@
 use futures::StreamExt;
 use genai::chat::{ChatStream, ChatStreamEvent};
 
-use qioqio_core::{CoreError, LlmRequest, LlmResponse, LlmStream, LlmStreamChunk};
+use qioqio_core::{
+    CoreError, CoreResult, FinishReason, LlmRequest, LlmResponse, LlmStream, LlmStreamChunk,
+};
 use tokio::sync::mpsc;
 
 use super::request_map::{to_genai_options, to_genai_request};
@@ -43,9 +45,28 @@ pub(super) fn hint_stream(resp: LlmResponse) -> LlmStream {
                 .send(Ok(LlmStreamChunk::TextDelta(resp.content.clone())))
                 .await;
         }
-        let _ = tx.send(Ok(LlmStreamChunk::Done(resp))).await;
+        let _ = tx.send(finish_stream(resp)).await;
     });
     rx
+}
+
+fn finish_stream(response: LlmResponse) -> CoreResult<LlmStreamChunk> {
+    // The SDK preserves an unparseable argument buffer as a JSON string.
+    // Function calls use object arguments. Length stops are handled by the
+    // output-ceiling recovery path and the engine never dispatches their calls.
+    if !matches!(
+        response.finish_reason,
+        FinishReason::Length | FinishReason::ContentFilter
+    ) && response
+        .tool_calls
+        .iter()
+        .any(|call| !call.arguments.is_object())
+    {
+        return Err(CoreError::Model(
+            "model stream ended with invalid tool arguments".to_owned(),
+        ));
+    }
+    Ok(LlmStreamChunk::Done(response))
 }
 
 impl GenaiLlmProvider {
@@ -65,9 +86,9 @@ impl GenaiLlmProvider {
             .client
             .exec_chat_stream(model.as_str(), chat_req, Some(&options));
         let stream_resp = match deadline {
-            Some(dl) => tokio::time::timeout_at(dl, fut)
-                .await
-                .map_err(|_| AttemptError::Timeout(handshake_timeout_message(request.timeout_ms)))?,
+            Some(dl) => tokio::time::timeout_at(dl, fut).await.map_err(|_| {
+                AttemptError::Timeout(handshake_timeout_message(request.timeout_ms))
+            })?,
             None => fut.await,
         }
         .map_err(AttemptError::Genai)?;
@@ -81,11 +102,9 @@ impl GenaiLlmProvider {
         let first_event = loop {
             let next_fut = genai_stream.next();
             let item = match deadline {
-                Some(dl) => tokio::time::timeout_at(dl, next_fut)
-                    .await
-                    .map_err(|_| {
-                        AttemptError::Timeout(handshake_timeout_message(request.timeout_ms))
-                    })?,
+                Some(dl) => tokio::time::timeout_at(dl, next_fut).await.map_err(|_| {
+                    AttemptError::Timeout(handshake_timeout_message(request.timeout_ms))
+                })?,
                 None => next_fut.await,
             };
 
@@ -113,6 +132,8 @@ impl GenaiLlmProvider {
         &self,
         handshake: StreamHandshake,
         attempt: CeilingPlan,
+        deadline: Option<tokio::time::Instant>,
+        timeout_ms: Option<u64>,
     ) -> LlmStream {
         let StreamHandshake {
             mut stream,
@@ -128,7 +149,7 @@ impl GenaiLlmProvider {
             self.config
                 .output_ceiling
                 .observe_response(&attempt, &mut resp);
-            let _ = tx.send(Ok(LlmStreamChunk::Done(resp))).await;
+            let _ = tx.send(finish_stream(resp)).await;
             return rx;
         }
         if matches!(
@@ -140,12 +161,33 @@ impl GenaiLlmProvider {
 
         let ceiling = self.config.output_ceiling.clone();
         tokio::spawn(async move {
-            while let Some(item) = stream.next().await {
+            let timeout = async {
+                if let Some(deadline) = deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::pin!(timeout);
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    _ = &mut timeout => {
+                        let _ = tx.send(Err(CoreError::Model(format!(
+                            "[transient:timeout] request timed out after {}ms",
+                            timeout_ms.unwrap_or(0),
+                        )))).await;
+                        return;
+                    },
+                    item = stream.next() => item,
+                };
+                let Some(item) = item else { break };
                 match item {
                     Ok(ChatStreamEvent::End(end)) => {
                         let mut resp = from_stream_end(end, &resolved_model);
                         ceiling.observe_response(&attempt, &mut resp);
-                        let _ = tx.send(Ok(LlmStreamChunk::Done(resp))).await;
+                        let _ = tx.send(finish_stream(resp)).await;
                         return;
                     }
                     Ok(event) => {

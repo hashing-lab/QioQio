@@ -247,6 +247,6 @@ impl LlmProvider for GenaiLlmProvider {
                 Err(AttemptError::Surface(err)) => return Err(err),
             }
         };
-        Ok(self.forward_stream(handshake, attempt).await)
+        Ok(self.forward_stream(handshake, attempt, deadline, request.timeout_ms).await)
     }
 }

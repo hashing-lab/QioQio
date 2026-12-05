@@ -25,7 +25,7 @@ pub use executor::{
 };
 pub use model::{
     CacheHint, CacheMode, ChatMessage, FinishReason, LlmProvider, LlmRequest, LlmResponse,
-    LlmStream, LlmStreamChunk, Role, ToolCallSpec, ToolSpec, canonical_json_string,
+    LlmStream, LlmStreamChunk, ModelStreamUpdate, Role, ToolCallSpec, ToolSpec, canonical_json_string,
     canonicalize_json_value, hash_static_prefix,
 };
 pub use plugin::{
