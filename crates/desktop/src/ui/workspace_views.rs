@@ -1,6 +1,7 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -294,6 +295,8 @@ pub fn render_resources_view(
         .flex_1()
         .min_h_0()
         .min_w_0()
+        .h_full()
+        .overflow_hidden()
         .items_stretch()
         .child(render_subnav_column(
             "Resources",
@@ -314,14 +317,15 @@ pub fn render_resources_view(
         // Main flat content canvas
         .child(
             v_flex()
-                .id("resources-main-scroll")
                 .flex_1()
                 .min_w_0()
+                .min_h_0()
                 .h_full()
-                .overflow_y_scroll()
                 .px_8()
                 .py_6()
                 .bg(palette.bg_canvas)
+                .overflow_y_scrollbar()
+                .id("resources-main-scroll")
                 .child(
                     v_flex()
                         .w_full()
@@ -1212,7 +1216,9 @@ fn render_provider_inspector(
     v_flex()
         .w(px(360.0))
         .h_full()
+        .min_h_0()
         .flex_shrink_0()
+        .overflow_hidden()
         .bg(palette.bg_sidebar)
         .border_l_1()
         .border_color(palette.border_subtle)
@@ -1247,12 +1253,13 @@ fn render_provider_inspector(
         )
         .child(
             v_flex()
-                .id("prov-insp-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .w_full()
                 .p_4()
                 .gap_4()
+                .overflow_y_scrollbar()
+                .id("prov-insp-scroll")
                 // Identity & Enabled switch
                 .child(
                     h_flex()
@@ -1530,6 +1537,8 @@ pub fn render_integrations_view(
         .flex_1()
         .min_h_0()
         .min_w_0()
+        .h_full()
+        .overflow_hidden()
         .items_stretch()
         .child(render_subnav_column(
             "Integrations",
@@ -1548,14 +1557,15 @@ pub fn render_integrations_view(
         ))
         .child(
             v_flex()
-                .id("integrations-main-scroll")
                 .flex_1()
                 .min_w_0()
+                .min_h_0()
                 .h_full()
-                .overflow_y_scroll()
                 .px_8()
                 .py_6()
                 .bg(palette.bg_canvas)
+                .overflow_y_scrollbar()
+                .id("integrations-main-scroll")
                 .child(
                     v_flex()
                         .w_full()
@@ -2054,6 +2064,8 @@ pub fn render_settings_view(
         .flex_1()
         .min_h_0()
         .min_w_0()
+        .h_full()
+        .overflow_hidden()
         .items_stretch()
         .child(render_subnav_column(
             "Settings",
@@ -2074,14 +2086,15 @@ pub fn render_settings_view(
         ))
         .child(
             v_flex()
-                .id("settings-main-scroll")
                 .flex_1()
                 .min_w_0()
+                .min_h_0()
                 .h_full()
-                .overflow_y_scroll()
                 .px_8()
                 .py_6()
                 .bg(palette.bg_canvas)
+                .overflow_y_scrollbar()
+                .id("settings-main-scroll")
                 .child(
                     v_flex()
                         .w_full()

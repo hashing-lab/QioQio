@@ -1,6 +1,7 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -147,14 +148,15 @@ pub fn render_terminal_drawer(
         // Alacritty Terminal Cell Grid Viewport
         .child(
             v_flex()
-                .id("alacritty-grid-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .w_full()
                 .px_4()
                 .pt_2p5()
                 .pb_1()
                 .gap_0p5()
+                .overflow_y_scrollbar()
+                .id("alacritty-grid-scroll")
                 .children(lines.into_iter().map(|line| {
                     h_flex()
                         .min_h(px(16.0))

@@ -1,6 +1,7 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -98,7 +99,9 @@ pub fn render_sidebar(
     let st_theme = app_state.clone();
 
     v_flex()
-        .size_full()
+        .flex_1()
+        .min_h_0()
+        .w_full()
         .bg(palette.bg_sidebar)
         .border_r_1()
         .border_color(palette.border_subtle)
@@ -358,13 +361,14 @@ pub fn render_sidebar(
         // Main Scrollable Body (Workbench Cards OR Projects Tree)
         .child(
             v_flex()
-                .id("sidebar-scroll-list")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .w_full()
                 .px_2()
                 .py_1()
                 .gap_2p5()
+                .overflow_y_scrollbar()
+                .id("sidebar-scroll-list")
                 .when(!discovered_sessions.is_empty(), |this| {
                     this.child(
                         v_flex()

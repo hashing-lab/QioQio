@@ -1,5 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -313,9 +314,10 @@ pub fn render_messages_timeline(
             )
         })
         .child(
-            // Fixed-height bounded viewport wrapper so the inner `overflow_y_scroll()`
-            // container never expands its flex row to match content height.
-            div()
+            // Fixed-height bounded flex viewport wrapper + native GPUI Kit vertical scrollbar
+            // so the inner `overflow_y_scroll()` container always has bounded height and never
+            // expands its flex row to match content height.
+            v_flex()
                 .relative()
                 .flex_1()
                 .min_w_0()
@@ -325,9 +327,10 @@ pub fn render_messages_timeline(
                 .child(
                     v_flex()
                         .id("messages-timeline-scroll")
-                        .size_full()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
                         .overflow_y_scroll()
-                        .restrict_scroll_to_axis()
                         .track_scroll(scroll_handle)
                         .on_scroll(move |_, _, cx| {
                             st_scroll_sync.update(cx, |s, cx| {
@@ -353,7 +356,8 @@ pub fn render_messages_timeline(
                                     palette,
                                 ))
                         })),
-                ),
+                )
+                .vertical_scrollbar(scroll_handle),
         )
 }
 

@@ -1,5 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -96,12 +97,13 @@ pub fn render_command_palette(
                 // Scrollable Body
                 .child(
                     v_flex()
-                        .id("cmd-pal-scroll")
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
+                        .w_full()
                         .p_2p5()
                         .gap_3()
+                        .overflow_y_scrollbar()
+                        .id("cmd-pal-scroll")
                         // Project Sources (Image 2)
                         .child(
                             v_flex()

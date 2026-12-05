@@ -1,5 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -33,7 +34,9 @@ pub fn render_approvals_drawer(
     v_flex()
         .w(px(360.0))
         .h_full()
+        .min_h_0()
         .flex_shrink_0()
+        .overflow_hidden()
         .bg(palette.bg_sidebar)
         .border_l_1()
         .border_color(palette.border_subtle)
@@ -80,10 +83,11 @@ pub fn render_approvals_drawer(
         // Scrollable flat list with hairline separators
         .child(
             v_flex()
-                .id("appr-drawer-list")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .w_full()
+                .overflow_y_scrollbar()
+                .id("appr-drawer-list")
                 .when(total == 0, |this| {
                     this.child(
                         v_flex()

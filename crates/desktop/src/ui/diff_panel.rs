@@ -1,5 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -50,7 +51,10 @@ pub fn render_diff_panel(
     let st_git = app_state.clone();
 
     v_flex()
-        .size_full()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden()
         .bg(palette.bg_sidebar)
         // Diff Toolbar
         .child(
@@ -275,11 +279,13 @@ pub fn render_diff_panel(
         // Hunk Diff Viewport
         .child(
             v_flex()
-                .id("diff-hunks-scroll")
                 .flex_1()
-                .overflow_y_scroll()
+                .min_h_0()
+                .w_full()
                 .p_2p5()
                 .gap_3()
+                .overflow_y_scrollbar()
+                .id("diff-hunks-scroll")
                 .child(match active_file {
                     Some(file) => {
                         render_diff_file_hunks(app_state, &file, mode, &highlighter, palette)

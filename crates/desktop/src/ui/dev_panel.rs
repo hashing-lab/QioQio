@@ -1,5 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -22,7 +23,10 @@ pub fn render_dev_panel(
     let active_tab = app_state.read(cx).store.dev_panel_tab;
 
     v_flex()
-        .size_full()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden()
         .bg(palette.bg_sidebar)
         // Sub-navigation tabs
         .child(
@@ -72,14 +76,14 @@ pub fn render_dev_panel(
         // Scrollable Tab Body
         .child(
             v_flex()
-                .id("dev-panel-body-scroll")
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .min_w_0()
-                .overflow_y_scroll()
                 .p_3()
                 .gap_3()
+                .overflow_y_scrollbar()
+                .id("dev-panel-body-scroll")
                 .child(match active_tab {
                     DevPanelTab::Presets => render_presets_tab(app_state, palette, cx).into_any_element(),
                     DevPanelTab::State => render_state_tab(app_state, palette, cx).into_any_element(),

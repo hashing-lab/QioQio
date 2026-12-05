@@ -392,7 +392,7 @@ impl Render for DesktopShell {
                     ),
             )
             .child(
-                div()
+                v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -498,10 +498,12 @@ impl Render for DesktopShell {
             // Workspace Left Sidebar (preserved 1:1 T3 Code Workspace geometry)
             .when(primary_mode == PrimaryMode::Workspace && sidebar_open, |this| {
                 this.child(
-                    div()
+                    v_flex()
                         .w(px(258.0))
                         .h_full()
+                        .min_h_0()
                         .flex_shrink_0()
+                        .overflow_hidden()
                         .child(render_sidebar(
                             &self.app_state,
                             &self.sidebar_search_input,
@@ -574,10 +576,11 @@ impl Render for DesktopShell {
                                     })
                                     .when(terminal_open, |col| {
                                         col.child(
-                                            div()
+                                            v_flex()
                                                 .w_full()
                                                 .h(px(230.0))
                                                 .flex_shrink_0()
+                                                .overflow_hidden()
                                                 .child(render_terminal_drawer(
                                                     &self.app_state,
                                                     &self.terminal_input,

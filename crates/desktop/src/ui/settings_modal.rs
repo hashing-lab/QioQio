@@ -1,5 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -152,13 +153,14 @@ pub fn render_settings_modal(
                         )
                         .child(
                             v_flex()
-                                .id("settings-content-scroll")
                                 .flex_1()
                                 .min_w_0()
+                                .min_h_0()
                                 .h_full()
-                                .overflow_y_scroll()
                                 .p_4()
                                 .gap_3()
+                                .overflow_y_scrollbar()
+                                .id("settings-content-scroll")
                                 .child(render_settings_tab_body(
                                     app_state, active_tab, palette, cx,
                                 )),
