@@ -7,8 +7,8 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
     let workspace_root = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
+        .ancestors()
+        .find(|p| p.join(".git").exists())
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest_dir.clone());
 

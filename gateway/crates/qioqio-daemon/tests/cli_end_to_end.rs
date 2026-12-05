@@ -13,17 +13,16 @@ use support::{cleanup, temp_home, wait_for_file};
 
 fn cli_bin() -> Option<PathBuf> {
     // daemon 测试不含 CLI bin 的 CARGO_BIN_EXE；用 workspace target 布局定位
-    // （`cargo test -p qioqio-daemon -p qioqio-cli` 会先构建 CLI）。
+    // （`cargo test -p qioqio-gateway-daemon -p qioqio-gateway-cli` 会先构建 CLI）。
     let manifest = env!("CARGO_MANIFEST_DIR");
-    let candidate = PathBuf::from(manifest)
-        .join("../../target/debug/qioqio-cli")
-        .canonicalize()
-        .ok();
-    if candidate.as_ref().is_some_and(|p| p.exists()) {
-        candidate
-    } else {
-        None
+    for rel in ["../../../target/debug/qioqio-cli", "../../target/debug/qioqio-cli"] {
+        if let Ok(candidate) = PathBuf::from(manifest).join(rel).canonicalize()
+            && candidate.exists()
+        {
+            return Some(candidate);
+        }
     }
+    None
 }
 
 fn daemon_bin() -> &'static str {

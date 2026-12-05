@@ -1,12 +1,22 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "crates/daemon"]
+members = [
+    "crates/*",
+    "crates/daemon",
+    "gateway/crates/*",
+]
+exclude = [
+    # Legacy macOS-first Tauri dashboard shell preserved intact until GPUI replaces it;
+    # excluded from cross-platform workspace default build (RunEvent::Reopen is macOS-only).
+    "gateway/app/src-tauri",
+]
 
 [workspace.package]
 version = "0.7.0"
 edition = "2024"
+rust-version = "1.98"
 license = "MIT OR Apache-2.0"
-authors = ["qioqio-harness contributors"]
+authors = ["qioqio-harness contributors", "qioqio contributors"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -24,15 +34,25 @@ cloned_instead_of_copied = "warn"
 redundant_closure_for_method_calls = "warn"
 
 [workspace.dependencies]
-# Internal workspace crates
+# Internal workspace crates (Harness + Desktop)
 qioqio-core = { path = "crates/core" }
 qioqio-llm = { path = "crates/llm" }
 qioqio-sandbox = { path = "crates/sandbox" }
 qioqio-tools = { path = "crates/tools" }
 qioqio-adapters = { path = "crates/adapters" }
 qioqio-plugins = { path = "crates/plugins" }
+qioqio-daemon = { path = "crates/daemon" }
 qioqio-profiles = { path = "crates/profiles" }
 qioqio-evals = { path = "crates/evals" }
+
+# Internal workspace crates (Gateway / Policy / Capture / Platform)
+qioqio-contract = { path = "gateway/crates/qioqio-contract" }
+qioqio-gateway-core = { path = "gateway/crates/qioqio-core" }
+qioqio-policy = { path = "gateway/crates/qioqio-policy" }
+qioqio-capture = { path = "gateway/crates/qioqio-capture" }
+qioqio-gateway = { path = "gateway/crates/qioqio-gateway" }
+qioqio-platform = { path = "gateway/crates/qioqio-platform" }
+qioqio-gateway-daemon = { path = "gateway/crates/qioqio-daemon" }
 
 # Core / Async / Serialization / Diagnostics
 async-trait = "0.1"
@@ -75,3 +95,18 @@ syntect = { version = "5.3", default-features = false, features = ["default-synt
 crossterm = { version = "0.29", features = ["event-stream"] }
 rustyline = "19.0"
 unicode-width = "0.2"
+
+# Gateway / Policy / Platform / Capture dependencies
+sha1 = "0.10"
+sha2 = "0.10"
+fs2 = "0.4"
+flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+wreq = { version = "=0.16.4", features = ["stream"] }
+wreq-util = { version = "=0.2.1", default-features = false, features = ["emulation"] }
+ja4 = { version = "=0.3.0", default-features = false, features = ["ring"] }
+ring = "=0.17.14"
+mitmproxy = { git = "https://github.com/mitmproxy/mitmproxy_rs", rev = "07dae2c9e6609eb9840b2355450139bdeef0360a" }
+
+[patch.crates-io]
+boringtun = { git = "https://github.com/cloudflare/boringtun", rev = "2f3c85f5c4a601018c10b464b1ca890d9504bf6e" }

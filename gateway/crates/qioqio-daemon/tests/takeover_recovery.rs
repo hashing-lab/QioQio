@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use qioqio_daemon::supervisor::ServeOptions;
+use qioqio_gateway_daemon::supervisor::ServeOptions;
 use serde_json::{Value, json};
 
 use support::{cleanup, http_request, temp_home};
@@ -21,11 +21,11 @@ use support::{cleanup, http_request, temp_home};
 /// 测试上下文（同 control_api.rs 的 Running：runtime + 端口 + token + home
 /// + 真实主循环句柄）。
 struct Running {
-    runtime: Arc<qioqio_daemon::supervisor::DaemonRuntime>,
+    runtime: Arc<qioqio_gateway_daemon::supervisor::DaemonRuntime>,
     ports: support::StartedPorts,
     token: String,
     home: std::path::PathBuf,
-    join: tokio::task::JoinHandle<qioqio_daemon::Result<i32>>,
+    join: tokio::task::JoinHandle<qioqio_gateway_daemon::Result<i32>>,
 }
 
 impl Running {
@@ -39,7 +39,7 @@ impl Running {
 }
 
 async fn boot_with(home: std::path::PathBuf, options: ServeOptions) -> Running {
-    let started = qioqio_daemon::start_runtime(options)
+    let started = qioqio_gateway_daemon::start_runtime(options)
         .await
         .expect("daemon start");
     let ports = support::StartedPorts {

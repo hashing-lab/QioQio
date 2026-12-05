@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use qioqio_contract::RuntimePhase;
-use qioqio_daemon::supervisor::{ServeOptions, evaluate_watchdog_tick};
+use qioqio_gateway_daemon::supervisor::{ServeOptions, evaluate_watchdog_tick};
 use qioqio_platform::backend::SystemProxyBackend;
 use qioqio_platform::{
     BeginPlan, ExpectedProxy, FakeClock, FakeProcessControl, FakeProcessInfo,
@@ -24,15 +24,15 @@ use serde_json::{Value, json};
 use support::{cleanup, http_request, temp_home};
 
 struct Running {
-    runtime: Arc<qioqio_daemon::supervisor::DaemonRuntime>,
+    runtime: Arc<qioqio_gateway_daemon::supervisor::DaemonRuntime>,
     ports: support::StartedPorts,
     token: String,
     home: std::path::PathBuf,
-    join: tokio::task::JoinHandle<qioqio_daemon::Result<i32>>,
+    join: tokio::task::JoinHandle<qioqio_gateway_daemon::Result<i32>>,
 }
 
 async fn boot_with(home: std::path::PathBuf, options: ServeOptions) -> Running {
-    let started = qioqio_daemon::start_runtime(options)
+    let started = qioqio_gateway_daemon::start_runtime(options)
         .await
         .expect("daemon start");
     let ports = support::StartedPorts {

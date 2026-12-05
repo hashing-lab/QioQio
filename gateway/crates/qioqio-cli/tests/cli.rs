@@ -220,7 +220,7 @@ fn ca_init_writes_0600_material_locally() {
     let key = home.join("runtime/router/state/ca/qioqio-ca.key");
     let cert = home.join("runtime/router/state/ca/qioqio-ca.crt");
     assert!(key.exists() && cert.exists());
-    assert!(qioqio_cli::ca::key_is_private(&key), "key must be 0600");
+    assert!(qioqio_gateway_cli::ca::key_is_private(&key), "key must be 0600");
     // 复用：第二次 init 不重签（mtime 不变）。
     let before = std::fs::metadata(&cert).unwrap().modified().unwrap();
     thread::sleep(Duration::from_millis(50));

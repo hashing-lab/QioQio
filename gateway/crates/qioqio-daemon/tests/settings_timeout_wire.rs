@@ -22,7 +22,7 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use qioqio_daemon::supervisor::DaemonRuntime;
+use qioqio_gateway_daemon::supervisor::DaemonRuntime;
 use qioqio_gateway::config::Timeouts;
 use serde_json::{Value, json};
 
@@ -34,7 +34,7 @@ struct Running {
     runtime: Arc<DaemonRuntime>,
     ports: support::StartedPorts,
     token: String,
-    join: tokio::task::JoinHandle<qioqio_daemon::Result<i32>>,
+    join: tokio::task::JoinHandle<qioqio_gateway_daemon::Result<i32>>,
 }
 
 impl Running {
@@ -49,7 +49,7 @@ impl Running {
 
 async fn boot_at(home: std::path::PathBuf) -> Running {
     let options = support::test_options(&home);
-    let started = qioqio_daemon::start_runtime(options)
+    let started = qioqio_gateway_daemon::start_runtime(options)
         .await
         .expect("daemon start");
     let ports = support::StartedPorts {

@@ -22,7 +22,7 @@ async fn daemon_starts_quic_relay_via_options_and_stops_cleanly_on_shutdown() {
     opts.quic_relay_listen = Some("127.0.0.1:0".parse::<SocketAddr>().unwrap());
     opts.quic_relay_upstream = Some(up_addr);
 
-    let started = qioqio_daemon::start_runtime(opts).await.unwrap();
+    let started = qioqio_gateway_daemon::start_runtime(opts).await.unwrap();
     let ctrl_port = started.ports.control;
     let tok = started.runtime.token.clone();
     let rt = started.runtime.clone();
@@ -94,7 +94,7 @@ async fn control_api_starts_and_stops_quic_relay_with_loopback_guard() {
     let up_addr = upstream.local_addr().unwrap();
     let home = temp_home("quic-ctrl");
 
-    let started = qioqio_daemon::start_runtime(support::test_options(&home))
+    let started = qioqio_gateway_daemon::start_runtime(support::test_options(&home))
         .await
         .unwrap();
     let ctrl_port = started.ports.control;

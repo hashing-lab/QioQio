@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use qioqio_daemon::supervisor::ServeOptions;
+use qioqio_gateway_daemon::supervisor::ServeOptions;
 
 /// 唯一临时目录（进程 id + 纳秒；测试结束由调用方清理）。
 pub fn temp_home(tag: &str) -> PathBuf {
@@ -51,7 +51,7 @@ pub fn test_options(home: &Path) -> ServeOptions {
 
 /// 启动运行时并返回（runtime 引用保留用于关机/事件注入）。
 pub async fn start_daemon(home: &Path) -> (ArcRuntime, StartedPorts) {
-    let started = qioqio_daemon::start_runtime(test_options(home))
+    let started = qioqio_gateway_daemon::start_runtime(test_options(home))
         .await
         .expect("daemon start");
     let runtime = ArcRuntime(started.runtime.clone());
@@ -65,7 +65,7 @@ pub async fn start_daemon(home: &Path) -> (ArcRuntime, StartedPorts) {
 
 /// Arc 运行时句柄（关机/事件注入用）。
 #[derive(Clone)]
-pub struct ArcRuntime(pub std::sync::Arc<qioqio_daemon::supervisor::DaemonRuntime>);
+pub struct ArcRuntime(pub std::sync::Arc<qioqio_gateway_daemon::supervisor::DaemonRuntime>);
 
 /// 解析后的真实端口。
 #[derive(Debug, Clone, Copy)]

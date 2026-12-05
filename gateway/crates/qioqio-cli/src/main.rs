@@ -9,9 +9,9 @@
 
 use std::process::ExitCode;
 
-use qioqio_cli::client::{ControlClient, Response};
-use qioqio_cli::error::CliError;
-use qioqio_cli::{ca, mcp, paths, recover, shim};
+use qioqio_gateway_cli::client::{ControlClient, Response};
+use qioqio_gateway_cli::error::CliError;
+use qioqio_gateway_cli::{ca, mcp, paths, recover, shim};
 use serde_json::{Value, json};
 
 fn main() -> ExitCode {
@@ -731,7 +731,7 @@ fn print_json(response: Response) -> Result<(), CliError> {
     }
 }
 
-fn api_body_error(err: qioqio_cli::client::ClientError) -> CliError {
+fn api_body_error(err: qioqio_gateway_cli::client::ClientError) -> CliError {
     CliError::Local(format!("response body: {err}"))
 }
 

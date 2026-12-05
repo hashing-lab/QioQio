@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use qioqio_contract::DiagnosticEvent;
-use qioqio_daemon::upstream_auto::{AutoUpstreamReject, ScutilProxyReader};
+use qioqio_gateway_daemon::upstream_auto::{AutoUpstreamReject, ScutilProxyReader};
 
 use support::{cleanup, temp_home};
 
@@ -37,7 +37,7 @@ async fn boot_with_stub(tag: &str, stub: FixedReader) -> Vec<DiagnosticEvent> {
     let home = temp_home(tag);
     let mut options = support::test_options(&home);
     options.scutil_proxy = Some(Arc::new(stub));
-    let started = qioqio_daemon::start_runtime(options)
+    let started = qioqio_gateway_daemon::start_runtime(options)
         .await
         .expect("daemon start");
     let runtime = started.runtime.clone();
@@ -55,7 +55,7 @@ async fn boot_with_stub(tag: &str, stub: FixedReader) -> Vec<DiagnosticEvent> {
 async fn boot_default(tag: &str) -> Vec<DiagnosticEvent> {
     let home = temp_home(tag);
     let options = support::test_options(&home);
-    let started = qioqio_daemon::start_runtime(options)
+    let started = qioqio_gateway_daemon::start_runtime(options)
         .await
         .expect("daemon start");
     let runtime = started.runtime.clone();

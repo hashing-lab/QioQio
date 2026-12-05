@@ -20,12 +20,12 @@ use std::time::Duration;
 use base64::Engine as _;
 use http::Method;
 use qioqio_contract::{SubscriptionAuthMethod, SubscriptionAuthStatus, SubscriptionQuota};
-use qioqio_daemon::adapters::{
+use qioqio_gateway_daemon::adapters::{
     AdapterError, AdapterRegistry, SubscriptionTokenSet, classify_transport_error,
 };
-use qioqio_daemon::providers::http_request_with_headers;
-use qioqio_daemon::start_runtime;
-use qioqio_daemon::subscriptions::{CompleteAuthInput, CreateSubscriptionInput, SubscriptionStore};
+use qioqio_gateway_daemon::providers::http_request_with_headers;
+use qioqio_gateway_daemon::start_runtime;
+use qioqio_gateway_daemon::subscriptions::{CompleteAuthInput, CreateSubscriptionInput, SubscriptionStore};
 use qioqio_platform::{Clock, FakeClock, FakeKeychain, KeyRef, KeychainBackend};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1245,7 +1245,7 @@ async fn matrix_03_openai_siwc_dynamic_client_id_token_checks_models_quota_and_r
     assert!(
         !keychain
             .exists(&KeyRef {
-                service: qioqio_daemon::subscriptions::SUBSCRIPTION_TOKEN_SERVICE.to_string(),
+                service: qioqio_gateway_daemon::subscriptions::SUBSCRIPTION_TOKEN_SERVICE.to_string(),
                 account: "sub-siwc".to_string(),
             })
             .unwrap()

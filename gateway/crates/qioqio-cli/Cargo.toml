@@ -1,12 +1,12 @@
 [package]
-name = "qioqio-cli"
+name = "qioqio-gateway-cli"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-description = "qioqio 命令行：经 Control API 操作 daemon（loopback + Bearer token）；daemon 停止时提供 ca init 本地路径"
+description = "qioqio gateway 命令行：经 Control API 操作 daemon（loopback + Bearer token）；daemon 停止时提供 ca init 本地路径"
 
 [lib]
-name = "qioqio_cli"
+name = "qioqio_gateway_cli"
 path = "src/lib.rs"
 
 [[bin]]
@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 qioqio-contract.workspace = true
-qioqio-core.workspace = true
+qioqio-core = { package = "qioqio-gateway-core", path = "../qioqio-core" }
 qioqio-platform.workspace = true
 serde.workspace = true
 serde_json.workspace = true

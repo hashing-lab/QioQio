@@ -1,12 +1,12 @@
 [package]
-name = "qioqio-daemon"
+name = "qioqio-gateway-daemon"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-description = "QioQio daemon：唯一 composition root——生命周期、单实例锁、Control API、Gateway/Frontend/Policy 监督"
+description = "QioQio gateway daemon：生命周期、单实例锁、Control API、Gateway/Frontend/Policy 监督"
 
 [lib]
-name = "qioqio_daemon"
+name = "qioqio_gateway_daemon"
 path = "src/lib.rs"
 
 [[bin]]
@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 qioqio-contract.workspace = true
-qioqio-core.workspace = true
+qioqio-core = { package = "qioqio-gateway-core", path = "../qioqio-core" }
 qioqio-capture.workspace = true
 qioqio-policy.workspace = true
 qioqio-platform.workspace = true

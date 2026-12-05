@@ -14,7 +14,7 @@
 use std::process::ExitCode;
 
 use qioqio_core::LogLevel;
-use qioqio_daemon::supervisor::ServeOptions;
+use qioqio_gateway_daemon::supervisor::ServeOptions;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -109,7 +109,7 @@ fn serve(options: ServeOptions) -> Result<u8, String> {
         .build()
         .map_err(|err| format!("tokio runtime: {err}"))?;
     let code = runtime.block_on(async move {
-        let started = match qioqio_daemon::start_runtime(options).await {
+        let started = match qioqio_gateway_daemon::start_runtime(options).await {
             Ok(started) => started,
             Err(err) => {
                 eprintln!("qioqio-daemon: startup failed: {err}");
@@ -136,7 +136,7 @@ fn ca_command(args: &[String]) -> Result<u8, String> {
         .map(String::as_str);
     match sub {
         Some("init") | Some("info") | None => {
-            let paths = qioqio_daemon::Paths::resolve();
+            let paths = qioqio_gateway_daemon::Paths::resolve();
             paths.ensure_layout().map_err(|err| err.to_string())?;
             let store = paths.ca_store();
             if sub == Some("info") {
@@ -145,7 +145,7 @@ fn ca_command(args: &[String]) -> Result<u8, String> {
                 println!("exists:  {}", store.cert_path().exists());
                 return Ok(0);
             }
-            qioqio_daemon::ca::ensure_ca(&store).map_err(|err| err.to_string())?;
+            qioqio_gateway_daemon::ca::ensure_ca(&store).map_err(|err| err.to_string())?;
             println!("CA ready: {}", store.cert_path().display());
             println!(
                 "note: generating a CA does not trust it; run `qioqio ca trust` when available"
@@ -167,7 +167,7 @@ fn parse_log_level(value: &str) -> Result<LogLevel, String> {
 }
 
 fn print_help() {
-    println!("qioqio-daemon {}", qioqio_daemon::VERSION);
+    println!("qioqio-daemon {}", qioqio_gateway_daemon::VERSION);
     println!();
     println!("用法: qioqio-daemon <命令>");
     println!();

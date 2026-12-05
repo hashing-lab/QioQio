@@ -31,6 +31,12 @@ pub const ALPN_HTTP_1_1: &[u8] = b"http/1.1";
 /// leaf 证书缓存上限（超过即整体清空；真实 agent 场景远小于此）。
 const LEAF_CACHE_CAPACITY: usize = 512;
 
+/// Ensures `rustls` has a deterministic process-level CryptoProvider (`ring`)
+/// when unified workspace feature unification enables both `ring` and `aws-lc-rs`.
+pub fn ensure_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// CA 权威：持 CA 证书 DER + CA 私钥，按 host 现签/缓存 leaf。
 pub struct LeafCertAuthority {
     ca_cert_der: CertificateDer<'static>,
@@ -149,6 +155,7 @@ impl LeafCertAuthority {
     /// # Errors
     /// rustls 配置失败。
     pub fn server_config(self: &Arc<Self>) -> Result<Arc<ServerConfig>> {
+        ensure_crypto_provider();
         let mut config = ServerConfig::builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(LeafResolver {
@@ -245,6 +252,7 @@ impl UpstreamTls {
                 .add(root.clone())
                 .map_err(|err| GatewayError::Ca(format!("add injected root: {err}")))?;
         }
+        ensure_crypto_provider();
         let mut config = ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
@@ -371,6 +379,7 @@ mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add(ca.ca_cert_der().clone()).unwrap();
+        ensure_crypto_provider();
         let mut client_cfg = ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();

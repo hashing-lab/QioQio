@@ -8,7 +8,7 @@ mod support;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
-use qioqio_daemon::supervisor::{DaemonRuntime, ResolvedPorts};
+use qioqio_gateway_daemon::supervisor::{DaemonRuntime, ResolvedPorts};
 use serde_json::{Value, json};
 
 use support::{
@@ -22,7 +22,7 @@ struct Running {
     ports: StartedPorts,
     token: String,
     home: std::path::PathBuf,
-    join: tokio::task::JoinHandle<qioqio_daemon::Result<i32>>,
+    join: tokio::task::JoinHandle<qioqio_gateway_daemon::Result<i32>>,
 }
 
 impl Running {
@@ -44,9 +44,9 @@ async fn boot(tag: &str) -> Running {
 /// 以给定选项启动（测试注入 backend / 生产形状用例走这里）。
 async fn boot_with(
     home: std::path::PathBuf,
-    options: qioqio_daemon::supervisor::ServeOptions,
+    options: qioqio_gateway_daemon::supervisor::ServeOptions,
 ) -> Running {
-    let started = qioqio_daemon::start_runtime(options)
+    let started = qioqio_gateway_daemon::start_runtime(options)
         .await
         .expect("daemon start");
     let runtime = ArcRuntime(started.runtime.clone());
@@ -1861,7 +1861,7 @@ async fn graceful_request_shutdown_returns_zero() {
 #[tokio::test]
 async fn single_instance_lock_rejects_second_runtime() {
     let home = temp_home("single");
-    let started = qioqio_daemon::start_runtime(support::test_options(&home))
+    let started = qioqio_gateway_daemon::start_runtime(support::test_options(&home))
         .await
         .expect("daemon start");
     let runtime = ArcRuntime(started.runtime);
@@ -1869,9 +1869,9 @@ async fn single_instance_lock_rejects_second_runtime() {
         // 不进入主循环也可以；锁已由 start_runtime 获取。
     });
     // 同一 home 再起一个 → InstanceHeld。
-    let second = qioqio_daemon::start_runtime(support::test_options(&home)).await;
+    let second = qioqio_gateway_daemon::start_runtime(support::test_options(&home)).await;
     match second {
-        Err(qioqio_daemon::DaemonError::InstanceHeld { pid }) => {
+        Err(qioqio_gateway_daemon::DaemonError::InstanceHeld { pid }) => {
             assert_eq!(pid, std::process::id());
         }
         Err(err) => panic!("expected InstanceHeld, got {err}"),
@@ -4741,7 +4741,7 @@ async fn stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_e
     // 先验证瞬态 RPC 错误不会触发恢复或覆盖（2 次瞬态失败后 watchdog 仍放行）
     for _ in 0..2 {
         let wd =
-            qioqio_daemon::supervisor::evaluate_watchdog_tick(&running.runtime.0, false, false)
+            qioqio_gateway_daemon::supervisor::evaluate_watchdog_tick(&running.runtime.0, false, false)
                 .await;
         assert_eq!(
             wd,
@@ -4756,7 +4756,7 @@ async fn stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_e
     fake_proxy.set_service_config("Wi-Fi", "HTTPSPort", serde_json::json!(7890));
 
     let wd_conflict =
-        qioqio_daemon::supervisor::evaluate_watchdog_tick(&running.runtime.0, true, true).await;
+        qioqio_gateway_daemon::supervisor::evaluate_watchdog_tick(&running.runtime.0, true, true).await;
     assert_eq!(
         wd_conflict,
         qioqio_platform::WatchdogDecision::ExternalConflictDetected

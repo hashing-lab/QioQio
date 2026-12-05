@@ -12,7 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use qioqio_daemon::supervisor::evaluate_watchdog_tick;
+use qioqio_gateway_daemon::supervisor::evaluate_watchdog_tick;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -288,7 +288,7 @@ async fn stage10_cross_cutting_e2e_acceptance_scenarios_a_through_h() {
     let mut opts = support::test_options(&home);
     opts.system_proxy_backend = Some(fake_proxy.clone());
     opts.system_proxy_context = Some(fake_system_context());
-    let started = qioqio_daemon::start_runtime(opts)
+    let started = qioqio_gateway_daemon::start_runtime(opts)
         .await
         .expect("start daemon runtime");
     let rt = started.runtime.clone();
