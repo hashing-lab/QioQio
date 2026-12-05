@@ -1,0 +1,105 @@
+# QioQio v0.8 Unified Architecture — Release, Migration & Rollback Checklist
+
+Updated: 2026-12-05 | Integration Branch: `qioqio_v08_unified_architecture`
+
+## 1. Unified Build & Startup Verification
+
+### Build Unified Binaries
+```bash
+cargo build --release -p qioqiod -p qioqio-cli -p qioqio-desktop
+```
+
+Produces:
+- `target/release/qioqiod` — Unified daemon composition root (`serve --mode unified|harness|gateway`, `info`)
+- `target/release/qioqio-harness` — Unified CLI/TUI/headless agent (`chat`, `run`, `eval`, `auth`, `doctor`, `attach`, `daemon`, ...)
+- `target/release/qioqio-desktop` — GPUI desktop workbench (`qioqio-desktop`)
+
+### Subsystem Independence Checks
+1. **Harness-Only Mode (Zero Gateway / Network Takeover)**:
+   ```bash
+   qioqiod serve --mode harness
+   ```
+   - Starts `MultiSessionManager` and writes `$QIOQIO_HOME/run/qioqiod-sessions.json` (`0600`, zero secrets).
+   - Never starts HTTP/TLS proxy listeners or touches OS proxy settings.
+2. **Gateway-Only Mode (Zero Agent Loop)**:
+   ```bash
+   qioqiod serve --mode gateway
+   ```
+   - Starts Gateway Control API (`127.0.0.1:18082`) with `0600` Bearer token file without initializing any Harness session.
+3. **Unified Mode**:
+   ```bash
+   qioqiod serve --mode unified
+   ```
+   - Co-hosts both subsystems in one process with coordinated graceful shutdown on `Ctrl-C`.
+
+---
+
+## 2. Credential Migration & Safe Rollback (D12)
+
+Legacy Harness users with `$QIOQIO_HOME/credentials.toml` migrate safely in one direction without data loss:
+
+```bash
+# 1. Inspect active authority (always secret-free)
+qioqio-harness auth status [--json]
+
+# 2. Preview migration (default --dry-run, zero writes)
+qioqio-harness auth migrate-gateway --dry-run [--json]
+
+# 3. Apply one-way import into Gateway providers.json + OS Keychain
+#    (legacy credentials.toml is NEVER deleted or modified)
+qioqio-harness auth migrate-gateway --apply [--json]
+
+# 4. Emergency kill-switch rollback to legacy credentials.toml (zero data loss)
+QIOQIO_GATEWAY_AUTH=0 qioqio-harness auth status
+```
+
+- Plaintext API keys and Gateway control tokens are never persisted into `desktop.toml`, `qioqiod-sessions.json`, `events.jsonl`, or CLI `stdout`/`stderr`.
+
+---
+
+## 3. Repository & Branch Rollback Anchors
+
+All pre-v0.8 assets remain untouched and directly restorable:
+
+| Anchor | Commit SHA | Purpose |
+|---|---|---|
+| `backup/h-main-971a2ec` | `971a2ec3163a0860ded77927331ea05e96db1ddd` | Clean `qioqio-harness` `main` prior to v0.8 integration |
+| `backup/h-wip-stash-7ab761f` | `7ab761f7cdea509552dc5ca5727ad76e1b0feeda` | Full 144-file historical WIP + untracked tree `c39c2589` |
+| `backup/g-main-bd4b617` | `bd4b617d366f9f251fb4a174d461ef7c98f0b357` | Original `qioqio` Gateway `origin/main` before subtree import |
+
+Every integrated parallel task (`B1`–`B4`, `C1`–`C3`, `D1`–`D3`) landed via explicit merge or atomic feature commits and can be cleanly reverted individually without losing prior work.
+
+---
+
+## 4. Tauri Dashboard → GPUI Desktop Parity Matrix & M4 Removal Gate
+
+> **M4 Design-First Requirement (Recorded 2026-12-05)**: Before formal M4 UI expansion, first define QioQio's visual direction, information architecture (IA), lightweight Design System, and shared GPUI component spec. Execute remaining Dashboard migration, real-data wiring, and visual polish as one unified design process, and **completely remove Tauri dependencies** (`gateway/app/src-tauri`) during M4 once platform verification passes.
+
+| Legacy Tauri Dashboard Surface | GPUI Desktop Status (v0.8 Baseline) | Notes |
+|---|---|---|
+| Gateway Health & Runtime Status | **Wired (`D1`/`D3`)** | Live `GET /api/health` + `GET /api/status` (`RuntimeStatus`) in `SettingsTab::Gateway` & `DevPanel` |
+| Provider CRUD (`providers.json`) | **Wired (`D1`)** | Live `GET/POST/DELETE /api/providers` in `SettingsTab::Models` |
+| Usage & Request Monitor | **Wired (`D2`)** | Canonical `UsageReport` + `RequestsPage` in `SettingsTab::Models` & `DevPanel` (honest `unpriced` handling) |
+| Routing & Policy Rules | **Wired (`D3`)** | Live `GET /api/rules` + `PATCH /api/rules/{id}` enable/disable toggle in `SettingsTab::Gateway` |
+| Capability Approvals (Shared Approval Surface) | **Wired (`D3`)** | Live `GET /api/capabilities/approvals` + `POST .../decide` alongside Harness tool HITL |
+| Live Harness Session Attach / Switch | **Wired (`D1`/`D2`/`D3`)** | `HarnessSessionBridge` IPC + startup auto-discovery (`qioqiod-sessions.json`) + Sidebar quick-attach |
+| System Proxy Toggle / CA Install / Browser Pairing UI | **Deferred to M4 Design Gate** | Backend Control APIs remain 100% intact in `qioqio-gateway-daemon`; UI deferred to unified M4 design pass |
+| Legacy Tauri Shell (`gateway/app/src-tauri`) | **Preserved (Excluded on Linux)** | Archived until macOS GUI parity & M4 Tauri removal gate completes |
+
+---
+
+## 5. Honest Verification Matrix (v0.8 RC)
+
+### Verified on Linux Integration Host
+- Unified 20-crate `cargo check --workspace --all-targets`: **PASS (0 errors)**
+- Strict `cargo clippy --no-deps --all-targets -- -D warnings` on all unified Harness/Desktop/`qioqiod` crates: **PASS (0 errors)**
+- Offline unit & E2E suites (`qioqio-core`, `qioqio-llm`, `qioqio-profiles`, `qioqio-adapters`, `qioqio-daemon`, `qioqiod`, `qioqio-desktop`, `qioqio-evals`, `qioqio-cli` auth/composer/streaming/replay/e2e/headless, Python ACP 13/13, Browser Extension `bun test` 8/8): **PASS**
+- `evals/v08_regression_suite.json` (`Pass@1 = 1.0`, ordered trajectory checks): **PASS**
+- Real ACP live delegation (`claude-agent-acp` v0.113.0 `haiku` persistent fail→same-session-retry→pass + `pi-acp` v0.0.35 `glm-5.3` + first self-hosted bugfix `935e410`): **PASS**
+
+### Pending / Requires Target Environment Verification (Honest Disclosure)
+- [ ] **macOS Real GUI Launch**: Visual inspection of `qioqio-desktop` window rendering, theme, and live interactions on macOS (headless Linux cannot launch GPU window).
+- [ ] **macOS Real OS Keychain**: `SecurityCliKeychain` live read/write/migrate round-trip on macOS (Linux uses `FakeKeychain` / `QIOQIO_KEYCHAIN_FILE` opt-in).
+- [ ] **Real Online LLM Native Streaming & Multi-Endpoint Failover Smoke**: End-to-end live provider streaming check (all streaming/failover tests so far run against local loopback SSE servers).
+- [ ] **Real OS System Proxy Takeover & Rollback**: Host network proxy switch verification on macOS.
+- [ ] **Known Linux Host Test Deltas**: `qioqio-platform` `macos_resolver_live_loopback_uses_zero_ps_and_hits_caches` (Linux `netstat_calls` 2 vs 1) and `qioqio-gateway-daemon` `stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_end` (host DNS latency flake `"timeout"` vs `"dns_failed"`). Assertions intentionally left unmodified.
