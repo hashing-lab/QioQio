@@ -154,6 +154,7 @@ pub fn render_command_palette(
                                                 let dir = dir.clone();
                                                 let _ = weak.update(cx, |s, cx| {
                                                     s.store.add_project_from_path(&dir);
+                                                    s.refresh_live_git_diff(cx);
                                                     cx.notify();
                                                 });
                                             }
@@ -234,6 +235,11 @@ pub fn render_command_palette(
                                     move |cx| {
                                         st_diff.update(cx, |s, cx| {
                                             s.store.toggle_right_dock(RightDockTab::Diff);
+                                            if s.store.right_dock_open
+                                                && s.store.right_dock_tab == RightDockTab::Diff
+                                            {
+                                                s.refresh_live_git_diff(cx);
+                                            }
                                             s.store.command_palette_open = false;
                                             cx.notify();
                                         });

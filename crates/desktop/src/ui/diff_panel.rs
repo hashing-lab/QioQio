@@ -46,6 +46,7 @@ pub fn render_diff_panel(
     let st_unified = app_state.clone();
     let st_split = app_state.clone();
     let st_scope = app_state.clone();
+    let st_refresh = app_state.clone();
     let st_git = app_state.clone();
 
     v_flex()
@@ -133,6 +134,18 @@ pub fn render_diff_panel(
                                     st_split.update(cx, |s, cx| {
                                         s.store.diff_view_mode = DiffViewMode::Split;
                                         cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("diff-refresh-btn")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::RefreshCw))
+                                .tooltip("Refresh Git Diff")
+                                .on_click(move |_, _, cx| {
+                                    st_refresh.update(cx, |s, cx| {
+                                        s.refresh_live_git_diff(cx);
                                     });
                                 }),
                         )

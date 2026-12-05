@@ -117,7 +117,7 @@ impl DesktopShell {
         });
         let terminal_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Run mock shell command (git status, cargo test, ansi, help)...")
+                .placeholder("Run shell command (git status, cargo check, ls, clear)...")
         });
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search threads, actions, or mock presets...")
@@ -208,8 +208,7 @@ impl DesktopShell {
                     let cmd = input.read(cx).value().to_string();
                     input.update(cx, |i, cx| i.set_value("", window, cx));
                     st_term.update(cx, |s, cx| {
-                        s.store.run_terminal_command(&cmd);
-                        cx.notify();
+                        s.run_terminal_command_live(cmd, cx);
                     });
                 }
             },
@@ -280,6 +279,8 @@ impl Render for DesktopShell {
         let terminal_open = store.terminal_open;
         let right_dock_open = store.right_dock_open;
         let right_dock_tab = store.right_dock_tab;
+        let show_dev_tools =
+            store.config.show_developer_tools || right_dock_tab == RightDockTab::DevPanel;
         let approvals_drawer_open = store.approvals_drawer_open;
         let command_palette_open = store.command_palette_open;
         let settings_open = store.settings_open;
@@ -350,29 +351,32 @@ impl Render for DesktopShell {
                                     .on_click(move |_, _, cx| {
                                         st_dock_diff.update(cx, |s, cx| {
                                             s.store.right_dock_tab = RightDockTab::Diff;
+                                            s.refresh_live_git_diff(cx);
                                             cx.notify();
                                         });
                                     }),
                             )
-                            .child(
-                                Button::new("dock-tab-dev")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(LucideIcon::Bug))
-                                    .label("Dev Panel")
-                                    .bg(if right_dock_tab == RightDockTab::DevPanel {
-                                        palette.warning_soft
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        st_dock_dev.update(cx, |s, cx| {
-                                            s.store.right_dock_tab = RightDockTab::DevPanel;
-                                            s.store.refresh_db_stats();
-                                            cx.notify();
-                                        });
-                                    }),
-                            ),
+                            .when(show_dev_tools, |row| {
+                                row.child(
+                                    Button::new("dock-tab-dev")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::Bug))
+                                        .label("Dev Panel")
+                                        .bg(if right_dock_tab == RightDockTab::DevPanel {
+                                            palette.warning_soft
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            st_dock_dev.update(cx, |s, cx| {
+                                                s.store.right_dock_tab = RightDockTab::DevPanel;
+                                                s.store.refresh_db_stats();
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                            }),
                     )
                     .child(
                         Button::new("dock-close")
@@ -431,6 +435,9 @@ impl Render for DesktopShell {
             .on_action(cx.listener(|this, _: &ToggleDiffPanel, _, cx| {
                 this.app_state.update(cx, |s, cx| {
                     s.store.toggle_right_dock(RightDockTab::Diff);
+                    if s.store.right_dock_open && s.store.right_dock_tab == RightDockTab::Diff {
+                        s.refresh_live_git_diff(cx);
+                    }
                     cx.notify();
                 });
             }))

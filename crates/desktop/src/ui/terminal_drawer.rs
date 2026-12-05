@@ -53,86 +53,95 @@ pub fn render_terminal_drawer(
         .when(!right_dock_open, |this| this.rounded_br(radii.bottom_right))
         .border_t_1()
         .border_color(palette.border)
-        // Floating compact top-right pill cluster (Images 5, 6, 7)
+        // Clean flat 28px header bar (never overlaps line 0 of terminal output)
         .child(
             h_flex()
-                .absolute()
-                .top_2()
-                .right_3()
+                .h(px(28.0))
+                .px_3()
                 .items_center()
-                .gap_0p5()
-                .px_1()
-                .py(px(2.0))
-                .rounded_lg()
-                .bg(palette.bg_surface)
-                .border_1()
-                .border_color(palette.border)
-                .children(tab_titles.into_iter().map(|(idx, title)| {
-                    let is_active = idx == active_idx;
-                    let st_sel = app_state.clone();
-                    div()
-                        .id(ElementId::Name(format!("term-tab-{idx}").into()))
-                        .cursor_pointer()
-                        .px_1p5()
-                        .py(px(2.0))
-                        .rounded_sm()
-                        .text_size(px(10.5))
-                        .bg(if is_active {
-                            palette.bg_row_active
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .text_color(if is_active {
-                            palette.text_primary
-                        } else {
-                            palette.text_muted
-                        })
-                        .on_click(move |_, _, cx| {
-                            st_sel.update(cx, |s, cx| {
-                                s.store.active_terminal_idx = idx;
-                                cx.notify();
-                            });
-                        })
-                        .child(title)
-                }))
+                .justify_between()
+                .gap_2()
+                .bg(palette.bg_titlebar)
+                .border_b_1()
+                .border_color(palette.border_subtle)
                 .child(
-                    Button::new("term-add-tab")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(LucideIcon::Plus))
-                        .tooltip("New Terminal Tab")
-                        .on_click(move |_, _, cx| {
-                            st_add.update(cx, |s, cx| {
-                                s.store.add_terminal_tab();
-                                cx.notify();
-                            });
-                        }),
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .overflow_hidden()
+                        .children(tab_titles.into_iter().map(|(idx, title)| {
+                            let is_active = idx == active_idx;
+                            let st_sel = app_state.clone();
+                            div()
+                                .id(ElementId::Name(format!("term-tab-{idx}").into()))
+                                .cursor_pointer()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_sm()
+                                .text_size(px(11.0))
+                                .bg(if is_active {
+                                    palette.bg_row_active
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .text_color(if is_active {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_muted
+                                })
+                                .on_click(move |_, _, cx| {
+                                    st_sel.update(cx, |s, cx| {
+                                        s.store.active_terminal_idx = idx;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(title)
+                        })),
                 )
                 .child(
-                    Button::new("term-clear")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(LucideIcon::RefreshCw))
-                        .tooltip("Clear Terminal")
-                        .on_click(move |_, _, cx| {
-                            st_clear.update(cx, |s, cx| {
-                                s.store.run_terminal_command("clear");
-                                cx.notify();
-                            });
-                        }),
-                )
-                .child(
-                    Button::new("term-drawer-hide")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(LucideIcon::X))
-                        .tooltip("Hide Terminal (Ctrl+J)")
-                        .on_click(move |_, _, cx| {
-                            st_close.update(cx, |s, cx| {
-                                s.store.terminal_open = false;
-                                cx.notify();
-                            });
-                        }),
+                    h_flex()
+                        .items_center()
+                        .gap_0p5()
+                        .flex_shrink_0()
+                        .child(
+                            Button::new("term-add-tab")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::Plus))
+                                .tooltip("New Terminal Tab")
+                                .on_click(move |_, _, cx| {
+                                    st_add.update(cx, |s, cx| {
+                                        s.store.add_terminal_tab();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("term-clear")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::RefreshCw))
+                                .tooltip("Clear Terminal")
+                                .on_click(move |_, _, cx| {
+                                    st_clear.update(cx, |s, cx| {
+                                        s.store.run_terminal_command("clear");
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("term-drawer-hide")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::X))
+                                .tooltip("Hide Terminal (Ctrl+J)")
+                                .on_click(move |_, _, cx| {
+                                    st_close.update(cx, |s, cx| {
+                                        s.store.terminal_open = false;
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
                 ),
         )
         // Alacritty Terminal Cell Grid Viewport
@@ -191,8 +200,7 @@ pub fn render_terminal_drawer(
                             let cmd = inp_run.read(cx).value().to_string();
                             inp_run.update(cx, |i, cx| i.set_value("", window, cx));
                             st_run.update(cx, |s, cx| {
-                                s.store.run_terminal_command(&cmd);
-                                cx.notify();
+                                s.run_terminal_command_live(cmd, cx);
                             });
                         }),
                 ),

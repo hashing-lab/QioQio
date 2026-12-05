@@ -9,6 +9,9 @@ use uuid::Uuid;
 use crate::domain::*;
 use crate::infra::config::DesktopConfig;
 use crate::infra::db::{DbStats, DesktopDb};
+use crate::infra::git::{
+    WorkspaceGitSnapshot, detect_git_branch, inspect_workspace_git, resolve_existing_dir,
+};
 use crate::infra::http_client::{
     AgentHttpClient, CreateGatewayProviderRequest, ExtensionPairSession,
     GatewayCapabilitiesSummary, GatewayCapabilityApproval, GatewayProviderSummary, MockHttpMode,
@@ -18,6 +21,10 @@ use crate::infra::logging::TracingRingBuffer;
 use crate::infra::syntax::SyntaxHighlighter;
 use crate::infra::terminal::EmbeddedTerminal;
 use crate::state::harness_bridge::{HarnessSessionBridge, HarnessUiDelta};
+use crate::state::live_turn::{
+    LiveTurnEvent, LiveTurnHandle, LiveTurnRequest, find_qioqio_harness_bin,
+    spawn_live_harness_turn,
+};
 use crate::state::mock_engine::{MockStreamDelta, spawn_mock_turn_stream};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +202,7 @@ pub struct DesktopStore {
 
     // Live qioqiod runtime connections (optional; mock fallback when None)
     pub active_harness_bridge: Option<HarnessSessionBridge>,
+    pub active_live_turn: Option<LiveTurnHandle>,
     pub live_providers: Vec<GatewayProviderSummary>,
     pub live_providers_error: Option<String>,
     pub selected_provider_id: Option<String>,
@@ -427,6 +435,7 @@ impl DesktopStore {
             last_http_error: None,
             last_db_stats,
             active_harness_bridge: None,
+            active_live_turn: None,
             live_providers: Vec::new(),
             live_providers_error: None,
             selected_provider_id: initial_selected_provider,
@@ -462,6 +471,22 @@ impl DesktopStore {
             high_risk_confirm_id: None,
         };
         store.deduplicate_empty_draft_threads();
+        if let Ok(raw_proj) = std::env::var("QIOQIO_DESKTOP_OPEN_PROJECT")
+            && let Some(dir) = resolve_existing_dir(&raw_proj)
+        {
+            store.add_project_from_path(&dir);
+        }
+        if std::env::var("QIOQIO_DESKTOP_OPEN_DIFF")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+        {
+            store.right_dock_open = true;
+            store.right_dock_tab = RightDockTab::Diff;
+        }
+        if std::env::var("QIOQIO_DESKTOP_OPEN_TERMINAL")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+        {
+            store.terminal_open = true;
+        }
         store.refresh_discovered_sessions();
         store
     }
@@ -710,7 +735,50 @@ impl DesktopStore {
             }
             self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
             self.focused_timeline_item_id = None;
+            self.sync_terminal_cwd_to_active_project();
             self.refresh_db_stats();
+        }
+    }
+
+    fn sync_terminal_cwd_to_active_project(&mut self) {
+        if let Some(proj_root) = self.active_project().map(|p| p.root_path.clone())
+            && resolve_existing_dir(&proj_root).is_some()
+            && let Some(term) = self.terminals.get_mut(self.active_terminal_idx)
+            && term.cwd != proj_root
+        {
+            term.set_cwd(proj_root);
+        }
+    }
+
+    pub fn apply_git_snapshot(&mut self, thread_id: &str, snap: WorkspaceGitSnapshot) {
+        if !snap.is_git_repo {
+            return;
+        }
+        let proj_id = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.project_id.clone());
+        if let Some(pid) = proj_id
+            && let Some(p) = self.projects.iter_mut().find(|p| p.id == pid)
+        {
+            p.default_branch = snap.branch.clone();
+        }
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.diff_added = snap.total_added;
+            t.diff_removed = snap.total_removed;
+            let _ = self.db.upsert_thread(t);
+        }
+        let keep_sel = self.selected_diff_file_id.as_deref().and_then(|sel| {
+            snap.files
+                .iter()
+                .find(|f| f.id == sel)
+                .map(|f| f.id.clone())
+        });
+        let first_id = snap.files.first().map(|f| f.id.clone());
+        self.diffs.insert(thread_id.to_owned(), snap.files);
+        if self.active_thread_id.as_deref() == Some(thread_id) {
+            self.selected_diff_file_id = keep_sel.or(first_id);
         }
     }
 
@@ -743,27 +811,58 @@ impl DesktopStore {
     }
 
     pub fn add_project_from_path(&mut self, path: &std::path::Path) {
-        let name = path
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let root_str = canonical.display().to_string();
+        let name = canonical
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("local-project")
             .to_string();
-        let id = format!("proj-{}", &Uuid::new_v4().to_string()[..8]);
-        self.projects.push(Project {
-            id: id.clone(),
-            name: name.clone(),
-            root_path: path.display().to_string(),
-            default_branch: "main".into(),
-            git_remote: "origin/main".into(),
-            collapsed: false,
-        });
+        let detected_branch = detect_git_branch(&canonical).unwrap_or_else(|| "main".into());
+
+        let proj_id = if let Some(existing) =
+            self.projects.iter_mut().find(|p| p.root_path == root_str)
+        {
+            existing.default_branch = detected_branch.clone();
+            existing.collapsed = false;
+            existing.id.clone()
+        } else {
+            let id = format!("proj-{}", &Uuid::new_v4().to_string()[..8]);
+            self.projects.push(Project {
+                id: id.clone(),
+                name: name.clone(),
+                root_path: root_str.clone(),
+                default_branch: detected_branch.clone(),
+                git_remote: format!("origin/{detected_branch}"),
+                collapsed: false,
+            });
+            id
+        };
+
+        let tid = self.create_thread(Some(proj_id), Some("New thread".into()));
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+            t.workspace_strategy = WorkspaceStrategy::Local;
+            let _ = self.db.upsert_thread(t);
+        }
+
+        // Re-initialize active terminal inside the real local directory so `live shell` is ready immediately.
+        if let Some(slot) = self.terminals.get_mut(self.active_terminal_idx) {
+            *slot = EmbeddedTerminal::new(
+                slot.id.clone(),
+                format!("sh · {name}"),
+                root_str.clone(),
+            );
+        }
+
+        let snap = inspect_workspace_git(&canonical);
+        self.apply_git_snapshot(&tid, snap);
+
         let _ = self.db.seed_snapshot(&self.current_snapshot());
         self.refresh_db_stats();
-        self.create_thread(Some(id), Some("New thread".into()));
         self.push_toast(
             ToastLevel::Success,
             format!("Opened project `{name}`"),
-            Some(path.display().to_string()),
+            Some(root_str),
         );
     }
 
@@ -1297,6 +1396,9 @@ impl DesktopStore {
 
     pub fn stop_thread(&mut self, thread_id: &str) {
         self.sim_generation += 1;
+        if let Some(handle) = self.active_live_turn.take() {
+            handle.cancel();
+        }
         if let Some(bridge) = &self.active_harness_bridge {
             let _ = bridge.cancel_current_turn(None);
         }
@@ -1712,6 +1814,188 @@ impl DesktopStore {
         }
     }
 
+    /// Applies a live streaming event from a real local `qioqio-harness` subprocess turn.
+    pub fn apply_live_turn_event(&mut self, ev: LiveTurnEvent) {
+        match ev {
+            LiveTurnEvent::ThinkingDelta {
+                thread_id,
+                turn_id,
+                delta,
+            } => {
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            thinking: Some(tb),
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            tb.text.push_str(&delta);
+                            tb.is_active = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            LiveTurnEvent::MarkdownChunk {
+                thread_id,
+                turn_id,
+                chunk,
+            } => {
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            thinking,
+                            markdown,
+                            tokens_out,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            if let Some(tb) = thinking {
+                                tb.is_active = false;
+                            }
+                            markdown.push_str(&chunk);
+                            *tokens_out += (chunk.len() / 4).max(1) as u64;
+                            break;
+                        }
+                    }
+                }
+            }
+            LiveTurnEvent::ToolUpdate {
+                thread_id,
+                turn_id,
+                entry,
+            } => {
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.status = if entry.status == ToolStatus::Running {
+                        SessionStatus::RunningTools
+                    } else {
+                        SessionStatus::Streaming
+                    };
+                }
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn { id, work_log, .. } = item
+                            && *id == turn_id
+                        {
+                            if let Some(existing) = work_log.iter_mut().find(|e| e.id == entry.id) {
+                                *existing = entry;
+                            } else {
+                                work_log.push(entry);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            LiveTurnEvent::TurnComplete {
+                thread_id,
+                turn_id,
+                final_text,
+                tokens_in,
+                tokens_out,
+            } => {
+                self.active_live_turn = None;
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            is_streaming,
+                            thinking,
+                            work_log,
+                            markdown,
+                            tokens_in: t_in,
+                            tokens_out: t_out,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            *is_streaming = false;
+                            if let Some(tb) = thinking {
+                                tb.is_active = false;
+                                if tb.text.trim().is_empty() {
+                                    tb.expanded = false;
+                                }
+                            }
+                            for entry in work_log.iter_mut() {
+                                if entry.status == ToolStatus::Running {
+                                    entry.status = ToolStatus::Success;
+                                }
+                            }
+                            if markdown.trim().is_empty()
+                                && let Some(txt) = final_text
+                            {
+                                *markdown = txt;
+                            }
+                            if tokens_in > 0 {
+                                *t_in = tokens_in;
+                            }
+                            if tokens_out > 0 {
+                                *t_out = tokens_out;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.status = SessionStatus::Completed;
+                    let _ = self.db.upsert_thread(t);
+                }
+                self.refresh_db_stats();
+            }
+            LiveTurnEvent::TurnError {
+                thread_id,
+                turn_id,
+                message,
+            } => {
+                self.active_live_turn = None;
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            is_streaming,
+                            thinking,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            *is_streaming = false;
+                            if let Some(tb) = thinking {
+                                tb.is_active = false;
+                                tb.expanded = false;
+                            }
+                            break;
+                        }
+                    }
+                    items.push(TimelineItem::ErrorBanner {
+                        id: format!("live-err-{}", &Uuid::new_v4().to_string()[..6]),
+                        error_kind: if message.to_ascii_lowercase().contains("401")
+                            || message.to_ascii_lowercase().contains("api key")
+                            || message.to_ascii_lowercase().contains("auth")
+                        {
+                            ErrorKind::AuthExpired
+                        } else {
+                            ErrorKind::SandboxTimeout
+                        },
+                        title: "Live Harness Execution Failed".into(),
+                        detail: message.clone(),
+                        recoverable: true,
+                        dismissed: false,
+                    });
+                }
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.status = SessionStatus::Error;
+                    let _ = self.db.upsert_thread(t);
+                }
+                self.push_toast(ToastLevel::Error, "Live Harness Turn Failed", Some(message));
+                self.refresh_db_stats();
+            }
+        }
+    }
+
     pub fn remove_queued_message(&mut self, msg_id: &str) {
         if let Some(tid) = self.active_thread_id.clone()
             && let Some(list) = self.queued_messages.get_mut(&tid)
@@ -2078,6 +2362,7 @@ impl AppState {
         cx.notify();
 
         if let Some((thread_id, turn_id, prompt)) = maybe_job {
+            // Priority 1: Attached live `qioqiod` HarnessSessionBridge IPC
             if let Some(bridge) = self.store.active_harness_bridge.clone() {
                 if let Err(err) = bridge.send_follow_up(prompt, Vec::new()) {
                     self.store.push_toast(
@@ -2090,6 +2375,53 @@ impl AppState {
                 return;
             }
 
+            // Priority 2: Real local `qioqio-harness` subprocess against an existing local workspace
+            let live_dir = self
+                .store
+                .active_project()
+                .and_then(|p| resolve_existing_dir(&p.root_path));
+            let allow_live = !self.store.config.use_in_memory_db
+                || std::env::var("QIOQIO_DESKTOP_LIVE_HARNESS").is_ok();
+            if allow_live
+                && let Some(workdir) = live_dir
+                && let Some(harness_bin) = find_qioqio_harness_bin()
+            {
+                let rt = self.store.runtime.clone();
+                let model_id = self.store.active_thread().map(|t| t.model_id.clone());
+                let (handle, mut rx) = spawn_live_harness_turn(
+                    &rt,
+                    LiveTurnRequest {
+                        harness_bin,
+                        workdir,
+                        thread_id,
+                        turn_id,
+                        prompt,
+                        model_id,
+                        mock_script: None,
+                    },
+                );
+                self.store.active_live_turn = Some(handle);
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    while let Some(ev) = rx.recv().await {
+                        let is_complete = matches!(ev, LiveTurnEvent::TurnComplete { .. });
+                        let ok = weak.update(cx, |this, cx| {
+                            this.store.apply_live_turn_event(ev);
+                            if is_complete {
+                                this.refresh_live_git_diff(cx);
+                            }
+                            cx.notify();
+                        });
+                        if ok.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                return;
+            }
+
+            // Priority 3: Deterministic offline mock stream (demo presets & in-memory tests)
             let (rt, generation, delay_ms) = (
                 self.store.runtime.clone(),
                 self.store.sim_generation,
@@ -2114,6 +2446,86 @@ impl AppState {
                         break;
                     }
                 }
+            })
+            .detach();
+        }
+    }
+
+    /// Inspects the active project's real local Git repository on a background thread and updates
+    /// `DiffPanel` hunks, file counts, and branch name. Leaves virtual demo presets untouched.
+    pub fn refresh_live_git_diff(&self, cx: &mut Context<Self>) {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let Some(dir) = self
+            .store
+            .active_project()
+            .and_then(|p| resolve_existing_dir(&p.root_path))
+        else {
+            return;
+        };
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let snap = inspect_workspace_git(&dir);
+            let _ = tx.send(snap);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(snap) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.apply_git_snapshot(&tid, snap);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Executes a command in the active embedded terminal: uses a real local shell (`sh -lc`)
+    /// streaming ANSI bytes into `alacritty_terminal` when `cwd` exists on disk, falling back
+    /// to mock shell commands only for virtual demo paths.
+    pub fn run_terminal_command_live(&mut self, raw_cmd: String, cx: &mut Context<Self>) {
+        let idx = self.store.active_terminal_idx;
+        let is_real_dir = self
+            .store
+            .terminals
+            .get(idx)
+            .and_then(|t| resolve_existing_dir(&t.cwd))
+            .is_some();
+
+        if !is_real_dir {
+            self.store.run_terminal_command(&raw_cmd);
+            cx.notify();
+            return;
+        }
+
+        let rt = self.store.runtime.clone();
+        let maybe_rx = self
+            .store
+            .terminals
+            .get_mut(idx)
+            .and_then(|t| t.spawn_real_command(&rt, &raw_cmd));
+        cx.notify();
+
+        if let Some(mut rx) = maybe_rx {
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                while let Some(chunk) = rx.recv().await {
+                    let ok = weak.update(cx, |this, cx| {
+                        if let Some(term) = this.store.terminals.get_mut(idx) {
+                            term.feed_bytes(&chunk);
+                        }
+                        cx.notify();
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+                // Refresh live Git diff after shell command finishes in case files changed.
+                let _ = weak.update(cx, |this, cx| {
+                    this.refresh_live_git_diff(cx);
+                });
             })
             .detach();
         }

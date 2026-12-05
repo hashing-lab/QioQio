@@ -312,6 +312,11 @@ pub fn render_chat_header(
                                     .on_click(move |_, _, cx| {
                                         st_diff.update(cx, |s, cx| {
                                             s.store.toggle_right_dock(RightDockTab::Diff);
+                                            if s.store.right_dock_open
+                                                && s.store.right_dock_tab == RightDockTab::Diff
+                                            {
+                                                s.refresh_live_git_diff(cx);
+                                            }
                                             cx.notify();
                                         });
                                     })
