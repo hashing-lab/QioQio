@@ -1,0 +1,7 @@
+[sandbox]
+kind = "local"
+
+[plugins.config.m07_deterministic_verifier]
+stop_verify_commands = [
+  """python3 -c 'import json; from pathlib import Path; data = json.loads(Path("totals.json").read_text()); assert data["values"] == [2, 3]; assert data["total"] == sum(data["values"])'""",
+]

@@ -25,6 +25,7 @@ pub(super) struct ModelPreview {
     tools: HashMap<usize, ToolPreview>,
     emitted: bool,
     suppress_until_idle: bool,
+    cancelled: bool,
 }
 
 #[derive(Default)]
@@ -35,34 +36,19 @@ struct ToolPreview {
 }
 
 impl ModelPreview {
-    fn start(&mut self, request_id: EventId) {
-        self.finish();
-        self.request_id = Some(request_id);
-    }
-
-    fn finish(&mut self) {
+    fn finish(&mut self) -> bool {
         self.request_id = None;
         self.tools.clear();
-        self.emitted = false;
+        std::mem::take(&mut self.emitted)
     }
 
-    pub(super) fn project(
-        &mut self,
-        request_id: &EventId,
-        update: ModelStreamUpdate,
-    ) -> Option<StreamingDelta> {
-        if self.request_id.as_ref() != Some(request_id) {
-            return None;
-        }
-        let ModelStreamUpdate::Delta(delta) = update else {
-            self.tools.clear();
-            // The inline frontend appends deltas and clears its transient
-            // region on Idle. After a discarded visible preview, subsequent
-            // attempts still run, but only their validated blocks are shown.
-            self.suppress_until_idle |= self.emitted;
-            return None;
-        };
-        if self.suppress_until_idle {
+    pub(super) fn cancel(&mut self) {
+        self.finish();
+        self.cancelled = true;
+    }
+
+    fn project(&mut self, delta: LlmStreamChunk) -> Option<StreamingDelta> {
+        if self.cancelled || self.suppress_until_idle {
             return None;
         }
 
@@ -104,6 +90,28 @@ impl ModelPreview {
 }
 
 impl BridgeState {
+    pub(super) fn handle_model_stream(&mut self, request_id: &EventId, update: ModelStreamUpdate) {
+        if self.model_preview.request_id.as_ref() != Some(request_id) {
+            return;
+        }
+        match update {
+            ModelStreamUpdate::Delta(delta) => {
+                if let Some(delta) = self.model_preview.project(delta) {
+                    self.emit(UiEvent::StreamingDelta(delta));
+                }
+            }
+            ModelStreamUpdate::Discard => {
+                self.model_preview.tools.clear();
+                // A provider retry can reuse this request ID. After a visible
+                // attempt is discarded, show only validated blocks for this turn.
+                if std::mem::take(&mut self.model_preview.emitted) {
+                    self.model_preview.suppress_until_idle = true;
+                    self.emit(UiEvent::ClearStreamingPreview);
+                }
+            }
+        }
+    }
+
     pub(super) fn handle_observed_event(&mut self, env: &EventEnvelope) {
         self.snapshot.session_elapsed_secs = self.session_started.elapsed().as_secs();
         match &env.payload {
@@ -121,11 +129,16 @@ impl BridgeState {
                 // Reasoning for this exchange started now (flush any earlier
                 // unpaired request defensively).
                 self.thinking_start.get_or_insert_with(Instant::now);
-                self.model_preview.start(env.id.clone());
+                if self.model_preview.finish() {
+                    self.emit(UiEvent::ClearStreamingPreview);
+                }
+                self.model_preview.request_id = Some(env.id.clone());
                 self.push_snapshot();
             }
             qioqio_core::EventPayload::ModelResponse { model, usage, .. } => {
-                self.model_preview.finish();
+                if self.model_preview.finish() {
+                    self.emit(UiEvent::ClearStreamingPreview);
+                }
                 self.snapshot.note_model(model);
                 self.snapshot.note_input_tokens(usage.input_tokens, self.context_window_tokens);
                 if let Some(start) = self.thinking_start.take() {
@@ -146,11 +159,13 @@ impl BridgeState {
                     self.set_phase(TurnPhase::RunningTool);
                 }
                 self.push_snapshot();
-                self.emit(UiEvent::StreamingDelta(StreamingDelta::ToolCallProgress {
-                    call_id: call_id.as_str().to_owned(),
-                    tool_name: tool_name.clone(),
-                    concise_title: title,
-                }));
+                if !self.model_preview.cancelled {
+                    self.emit(UiEvent::StreamingDelta(StreamingDelta::ToolCallProgress {
+                        call_id: call_id.as_str().to_owned(),
+                        tool_name: tool_name.clone(),
+                        concise_title: title,
+                    }));
+                }
             }
             qioqio_core::EventPayload::ToolResult {
                 call_id,

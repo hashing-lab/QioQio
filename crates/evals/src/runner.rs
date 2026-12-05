@@ -261,9 +261,18 @@ impl EvalRunner {
                 None => None,
             };
 
+            let mut error = outcome.error;
+            if audit.is_none() && error.is_none() && !task.expected.required_events.is_empty() {
+                error = trajectory::check_required_events(
+                    &trial_dir.session_dir.join("events.jsonl"),
+                    &task.expected.required_events,
+                )
+                .await
+                .err()
+                .map(|err| err.to_string());
+            }
             let verification_ok = !task.expected.must_pass_verification || outcome.verified;
-            let legacy_passed =
-                outcome.error.is_none() && verification_ok && missing_files.is_empty();
+            let legacy_passed = error.is_none() && verification_ok && missing_files.is_empty();
             let passed = match &audit {
                 Some(summary) => summary.solve_passed,
                 None => legacy_passed,
@@ -278,7 +287,7 @@ impl EvalRunner {
                 total_tokens: outcome.total_tokens,
                 latency_ms: outcome.latency_ms,
                 termination_kind: outcome.termination_kind,
-                error: outcome.error,
+                error,
                 audit,
             });
         }

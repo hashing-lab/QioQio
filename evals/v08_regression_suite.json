@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "suite_name": "qioqio-v08-regression",
+  "tasks": [
+    {
+      "id": "v08_token_compaction_cjk_json",
+      "profile": "software-dev",
+      "model_profile": "claude",
+      "profile_overlay": "overlays/v08_token_compaction.toml",
+      "prompt": "将多语言工作记录写入 records.json，使用工具读回，再完成校验。",
+      "mock_script": "mocks/v08_token_compaction.json",
+      "expected": {
+        "must_pass_verification": true,
+        "required_files": [
+          "records.json"
+        ],
+        "required_events": [
+          {
+            "type": "compaction_checkpoint",
+            "retained_tool_call": "read-cjk-json",
+            "retained_result_contains": "제주 작업 기록입니다"
+          },
+          {
+            "type": "verification_result",
+            "verifier": "m07_deterministic_verifier",
+            "passed": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "v08_m07_multistep_self_heal",
+      "profile": "software-dev",
+      "model_profile": "claude",
+      "profile_overlay": "overlays/v08_m07_self_heal.toml",
+      "prompt": "Write and read back totals.json for the values 2 and 3. Correct any discrepancy reported by the verifier.",
+      "mock_script": "mocks/v08_m07_self_heal.json",
+      "expected": {
+        "must_pass_verification": true,
+        "required_files": [
+          "totals.json"
+        ],
+        "required_events": [
+          {
+            "type": "verification_result",
+            "verifier": "m07_deterministic_verifier",
+            "passed": false
+          },
+          {
+            "type": "stop_retry",
+            "plugin_id": "m07_deterministic_verifier"
+          },
+          {
+            "type": "verification_result",
+            "verifier": "m07_deterministic_verifier",
+            "passed": true
+          }
+        ]
+      }
+    }
+  ]
+}

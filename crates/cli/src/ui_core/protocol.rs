@@ -363,6 +363,8 @@ pub enum StreamingDelta {
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiEvent {
     StreamingDelta(StreamingDelta),
+    /// The transient preview was finalized or discarded.
+    ClearStreamingPreview,
     CommitBlock(SemanticBlock),
     /// Full untruncated `ToolCall` / `Thinking` payload cached for the `Ctrl+O` inline drawer.
     OutputExpandable(ExpandableOutputEntry),
