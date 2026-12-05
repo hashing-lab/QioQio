@@ -1,5 +1,6 @@
 # Build outputs
 /target/
+/.cargo/config.toml
 /dist/
 
 # Agent tooling session state
