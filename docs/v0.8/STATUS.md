@@ -40,7 +40,7 @@ Untouched & preserved:
 ## 4. Unverified / Known Limitations (Honest Disclosure)
 
 - **Real LLM API & Real ACP Delegation**: **User authorized (2026-12-05)** using cheapest models. Verified live against `claude-agent-acp` v0.113.0 (`haiku`) and `pi-acp` v0.0.35 (`glm-5.3`). Note: `pi-acp` v0.0.35 reported `input_tokens` only (`output_tokens: 0`). `codex app-server` real delegation remains pending C1.
-- **GPUI Desktop GUI Launch**: Headless Linux environment has no display server; only compile + unit tests verified so far.
+- **GPUI Desktop GUI Launch**: **Verified live on Linux KWin Wayland (`wayland-0` + Vulkan GPU)** via `qioqiod serve --mode unified --ephemeral-ports` + `qioqio-desktop` + `spectacle` automated window capture (`1480x920`, dark theme, Sidebar/Timeline/DevPanel rendered cleanly; 1 minor visual observation logged for M4 design pass: inline-code paragraph wrapping under `Summary of Changes` clips slightly on the right edge). **macOS GUI launch** remains pending macOS host testing.
 - **macOS Tauri Shell (`gateway/app/src-tauri`)**: Excluded from cross-platform workspace default build because `RunEvent::Reopen` is macOS-only; preserved intact for macOS verification until GPUI achieves parity.
 - **Linux Host `qioqio-platform` Loopback Cache Test**: `socket_process::tests::macos_resolver_live_loopback_uses_zero_ps_and_hits_caches` fails on Linux (`netstat_calls`: left `2` vs right `1`; 92/93 other `qioqio-platform` tests pass). Assertion kept intact pending Linux socket-attribution parity.
 - **Real OS System Proxy Takeover**: Not tested on live host network settings (policy/transaction unit & fake-backend tests only).

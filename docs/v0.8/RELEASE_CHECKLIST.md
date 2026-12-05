@@ -95,10 +95,11 @@ Every integrated parallel task (`B1`–`B4`, `C1`–`C4`, `D1`–`D3`) landed vi
 - Strict `cargo clippy --no-deps --all-targets -- -D warnings` on all unified Harness/Desktop/`qioqiod` crates: **PASS (0 errors)**
 - Offline unit & E2E suites (`qioqio-core`, `qioqio-llm`, `qioqio-profiles`, `qioqio-adapters`, `qioqio-daemon`, `qioqiod`, `qioqio-desktop`, `qioqio-evals` 284/284; `qioqio-cli` lib 249/249, `e2e_doctor_unified` 3/3, `e2e_auth_gateway_live` 2/2, `e2e_delta_modes_swarm` 30/30, `headless_ui_core_tests` 11/11; Python ACP 13/13; Browser Extension `bun test` 8/8): **PASS**
 - `evals/v08_regression_suite.json` (`2/2`, `Pass@1 = 1.0`, ordered trajectory checks) & `evals/core_regression_suite.json` (`7/7` tasks / `14/14` trials, `Pass@1 = 1.0`): **PASS**
+- Real Linux Wayland GPUI live launch & screenshot pipeline (`qioqiod serve --mode unified --ephemeral-ports` + `qioqio-desktop` on `wayland-0` + `spectacle -b -n -a`): **PASS** (window rendered cleanly; 1 minor inline-code paragraph right-edge wrap clipping noted for M4 design pass)
 - Real ACP live delegation (`claude-agent-acp` v0.113.0 `haiku` persistent fail→same-session-retry→pass + `pi-acp` v0.0.35 `glm-5.3` + first self-hosted bugfix `935e410`): **PASS**
 
 ### Pending / Requires Target Environment Verification (Honest Disclosure)
-- [ ] **macOS Real GUI Launch**: Visual inspection of `qioqio-desktop` window rendering, theme, and live interactions on macOS (headless Linux cannot launch GPU window).
+- [ ] **macOS Real GUI Launch**: Visual inspection of `qioqio-desktop` window rendering, theme, and live interactions on macOS (Linux Wayland live launch & screenshot already verified).
 - [ ] **macOS Real OS Keychain**: `SecurityCliKeychain` live read/write/migrate round-trip on macOS (Linux uses `FakeKeychain` / `QIOQIO_KEYCHAIN_FILE` opt-in).
 - [ ] **Real Online LLM Native Streaming & Multi-Endpoint Failover Smoke**: End-to-end live provider streaming check (all streaming/failover tests so far run against local loopback SSE servers).
 - [ ] **Real OS System Proxy Takeover & Rollback**: Host network proxy switch verification on macOS.
