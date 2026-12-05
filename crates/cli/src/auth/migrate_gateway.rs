@@ -391,7 +391,7 @@ fn rollback_inner(
     let mut report = MigrationRollbackReport::default();
     match previous_bytes {
         Some(bytes) => {
-            write_registry_bytes_private(registry_path, bytes)
+            write_private_file_atomic(registry_path, bytes)
                 .map_err(|err| format!("restore providers.json failed: {err}"))?;
             report.registry_restored = true;
         }
@@ -422,10 +422,13 @@ fn rollback_inner(
 fn write_providers_document_atomic(path: &Path, doc: &ProvidersDocument) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(doc)
         .map_err(|err| format!("serialize providers document failed: {err}"))?;
-    write_registry_bytes_private(path, &bytes)
+    write_private_file_atomic(path, &bytes)
 }
 
-fn write_registry_bytes_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Atomically writes `bytes` to `path` with 0600 permissions (best effort on
+/// non-Unix): tmp file + fsync + rename. Shared by the registry writer and the
+/// `auth` CLI's env-gated file keychain (task C3).
+pub(super) fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| format!("mkdir failed: {err}"))?;

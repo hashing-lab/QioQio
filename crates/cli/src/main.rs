@@ -534,6 +534,9 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
         Some(Commands::Completion(args)) => {
             print!("{}", wiring::completion::generate_completion_script(args.shell));
         }
+        Some(Commands::Auth(args)) => {
+            qioqio_cli::auth::auth_cli::exec_auth(args)?;
+        }
     }
     Ok(true)
 }

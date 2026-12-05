@@ -254,3 +254,45 @@ pub struct CompletionArgs {
     #[arg(value_enum)]
     pub shell: CompletionShell,
 }
+
+/// Unified credential authority inspection & migration (task C3,
+/// docs/v0.8/CONTRACTS.md §2 D12). Output is always secret-free.
+#[derive(Debug, Args)]
+pub struct AuthArgs {
+    #[command(subcommand)]
+    pub op: AuthSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthSubcommand {
+    /// Show the active credential authority (gateway vs legacy_fallback), the
+    /// resolved Gateway home, registered provider ids, and key presence flags
+    Status(AuthStatusArgs),
+    /// Preview (--dry-run, default) or execute (--apply) the one-way import of
+    /// legacy $QIOQIO_HOME/credentials.toml into the Gateway provider registry
+    /// + keychain; the legacy file is never deleted
+    MigrateGateway(AuthMigrateGatewayArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AuthStatusArgs {
+    /// Emit structured JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AuthMigrateGatewayArgs {
+    /// Preview only (default when neither flag is given): nothing is written
+    #[arg(long = "dry-run", conflicts_with = "apply")]
+    pub dry_run: bool,
+
+    /// Execute the migration (writes providers.json + keychain entries;
+    /// rolls back automatically on failure)
+    #[arg(long)]
+    pub apply: bool,
+
+    /// Emit structured JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}

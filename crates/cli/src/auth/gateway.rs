@@ -114,14 +114,36 @@ fn gateway_home_from_live_env() -> Option<PathBuf> {
 /// real backend (`SecurityCliKeychain`); other platforms (and all unit tests)
 /// stay keychain-less unless a backend is explicitly injected — the real OS
 /// keychain is never touched by CI.
+///
+/// Explicit `QIOQIO_KEYCHAIN_FILE` opt-in (task C3) overrides the platform
+/// backend with a local file-backed store so `auth status` / migration are
+/// exercisable on keychain-less platforms (see [`super::file_keychain`]).
 #[cfg(target_os = "macos")]
 fn platform_keychain() -> Option<Arc<dyn KeychainBackend>> {
+    if let Some(path) = super::file_keychain::file_keychain_override_path() {
+        return Some(Arc::new(super::file_keychain::FileKeychain::new(path)));
+    }
     Some(Arc::new(qioqio_platform::keychain::SecurityCliKeychain::new()))
 }
 
 #[cfg(not(target_os = "macos"))]
 fn platform_keychain() -> Option<Arc<dyn KeychainBackend>> {
-    None
+    super::file_keychain::file_keychain_override_path()
+        .map(|path| Arc::new(super::file_keychain::FileKeychain::new(path)) as Arc<dyn KeychainBackend>)
+}
+
+/// Keychain backend selection shared by the `auth` CLI commands (task C3):
+/// explicit `QIOQIO_KEYCHAIN_FILE` > platform OS keychain (macOS) > none.
+/// Returns the backend plus a stable label for status output
+/// (`"file"` / `"os_keychain"` / `"none"` — never secret material).
+pub fn cli_keychain_backend() -> (Option<Arc<dyn KeychainBackend>>, &'static str) {
+    if super::file_keychain::file_keychain_override_path().is_some() {
+        return (platform_keychain(), "file");
+    }
+    if cfg!(target_os = "macos") {
+        return (platform_keychain(), "os_keychain");
+    }
+    (None, "none")
 }
 
 /// Returns `true` when the `QIOQIO_GATEWAY_AUTH` kill-switch disables the

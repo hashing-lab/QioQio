@@ -53,3 +53,10 @@ rustyline = { workspace = true }
 unicode-segmentation = "1.13"
 unicode-width = { workspace = true }
 yaml_serde = { workspace = true }
+
+[dev-dependencies]
+# Task C3 e2e (crates/cli/tests/e2e_auth_gateway_live.rs): drive the real
+# unified daemon in GatewayOnly mode in-process for the live Control API <->
+# GatewayAuthority read-through proof. Test-only linkage; the harness lib/bin
+# never depends on qioqiod.
+qioqiod = { path = "../qioqiod" }

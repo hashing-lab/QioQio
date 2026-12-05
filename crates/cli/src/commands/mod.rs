@@ -59,6 +59,8 @@ pub enum Commands {
     Sessions(SessionsArgs),
     /// Diagnose local sandbox, network proxy, provider credentials, and adapters
     Doctor(DoctorCliArgs),
+    /// Inspect the unified credential authority and migrate legacy credentials into the Gateway
+    Auth(AuthArgs),
     /// Generate shell completion scripts for bash, zsh, or fish
     Completion(CompletionArgs),
 }
