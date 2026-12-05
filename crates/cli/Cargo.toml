@@ -44,5 +44,6 @@ futures = { workspace = true }
 iocraft = { workspace = true }
 syntect = { workspace = true }
 rustyline = { workspace = true }
+unicode-segmentation = "1.13"
 unicode-width = { workspace = true }
 yaml_serde = { workspace = true }

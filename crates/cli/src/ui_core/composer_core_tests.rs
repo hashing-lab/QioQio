@@ -156,3 +156,108 @@ fn move_home_goes_to_line_start() {
     assert_eq!(composer.cursor(), "first\n".len());
 }
 
+#[test]
+fn horizontal_movement_and_deletion_use_whole_graphemes() {
+    let mut composer = ComposerCore::new();
+    let text = "中👩🏽‍💻e\u{301}🇨🇳界";
+    composer.set_text(text);
+
+    for prefix in ["中👩🏽‍💻e\u{301}🇨🇳", "中👩🏽‍💻e\u{301}", "中👩🏽‍💻", "中", ""] {
+        assert!(composer.move_left());
+        assert_eq!(composer.cursor(), prefix.len());
+    }
+    assert!(!composer.move_left());
+    for prefix in ["中", "中👩🏽‍💻", "中👩🏽‍💻e\u{301}", "中👩🏽‍💻e\u{301}🇨🇳", text] {
+        assert!(composer.move_right());
+        assert_eq!(composer.cursor(), prefix.len());
+    }
+    assert!(!composer.move_right());
+
+    composer.move_left();
+    assert!(composer.backspace());
+    assert_eq!(composer.text(), "中👩🏽‍💻e\u{301}界");
+    composer.move_left();
+    assert!(composer.delete_char_forward());
+    composer.move_left();
+    assert!(composer.delete_char_forward());
+    assert_eq!(composer.text(), "中界");
+    assert_eq!(composer.cursor(), "中".len());
+}
+
+#[test]
+fn word_jumps_keep_combining_marks_and_cjk_together() {
+    let mut composer = ComposerCore::new();
+    composer.set_text("alpha_e\u{301} 🤝 中文，字");
+    for prefix in ["alpha_e\u{301} 🤝 中文，", "alpha_e\u{301} 🤝 ", ""] {
+        assert!(composer.move_word_left());
+        assert_eq!(composer.cursor(), prefix.len());
+    }
+    assert!(!composer.move_word_left());
+
+    for prefix in ["alpha_e\u{301}", "alpha_e\u{301} 🤝 中文", "alpha_e\u{301} 🤝 中文，字"] {
+        assert!(composer.move_word_right());
+        assert_eq!(composer.cursor(), prefix.len());
+    }
+    assert!(!composer.move_word_right());
+}
+
+#[test]
+fn edits_that_join_graphemes_leave_the_caret_at_a_boundary() {
+    let mut composer = ComposerCore::new();
+    composer.set_text("👩💻");
+    composer.move_left();
+    composer.insert_char('\u{200d}');
+    assert_eq!(composer.text(), "👩‍💻");
+    assert_eq!(composer.cursor(), composer.text().len());
+    assert!(composer.backspace());
+    assert_eq!(composer.text(), "");
+
+    composer.set_text("🇨-🇳");
+    composer.move_left();
+    assert!(composer.backspace());
+    assert_eq!(composer.text(), "🇨🇳");
+    assert_eq!(composer.cursor(), composer.text().len());
+    assert!(composer.move_left());
+    assert_eq!(composer.cursor(), 0);
+}
+
+#[test]
+fn vertical_movement_keeps_display_column_across_wide_and_short_lines() {
+    let mut composer = ComposerCore::new();
+    composer.insert_str("abcd\r\n中界e\u{301}\r短\r\n👩‍💻好終");
+    assert_eq!(composer.line_count(), 4);
+    assert!(composer.move_left());
+    assert_eq!(composer.cursor_row_col(), (3, 4));
+    assert!(composer.move_line_up());
+    assert_eq!(composer.cursor_row_col(), (2, 1));
+    assert!(composer.move_line_up());
+    assert_eq!(composer.cursor_row_col(), (1, 2));
+    assert!(composer.move_line_up());
+    assert_eq!(composer.cursor_row_col(), (0, 4));
+    assert!(!composer.move_line_up());
+    assert!(composer.move_line_down());
+    assert_eq!(composer.cursor_row_col(), (1, 2));
+
+    assert!(composer.move_left());
+    composer.newline();
+    assert_eq!(composer.cursor_row_col(), (2, 0));
+    assert!(composer.move_left());
+    assert_eq!(composer.cursor_row_col(), (1, 1));
+    assert!(composer.delete_char_forward());
+    assert_eq!(composer.text(), "abcd\n中界e\u{301}\n短\n👩‍💻好終");
+}
+
+#[test]
+fn vertical_movement_clamps_before_a_wide_grapheme_and_recovers_column() {
+    let mut composer = ComposerCore::new();
+    composer.set_text("abc\r\n中界\r\nabc");
+    assert!(composer.move_line_up());
+    assert_eq!(composer.cursor_row_col(), (1, 1));
+    assert!(composer.move_line_up());
+    assert_eq!(composer.cursor_row_col(), (0, 3));
+    assert_eq!(composer.cursor(), "abc".len());
+    assert!(composer.move_right());
+    assert_eq!(composer.cursor(), "abc\r\n".len());
+    assert!(composer.backspace());
+    assert_eq!(composer.text(), "abc中界\r\nabc");
+}

@@ -268,6 +268,7 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
             .config
             .m05_context_hygiene
             .compaction_target_tokens,
+        ..EngineConfig::default()
     };
 
     let dispatcher: Arc<dyn qioqio_core::ToolDispatcher> = Arc::new(

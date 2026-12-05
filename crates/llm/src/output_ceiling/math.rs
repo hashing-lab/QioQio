@@ -4,7 +4,6 @@
 use std::time::Duration;
 
 use qioqio_core::{LlmRequest, ReasoningEffort};
-use serde_json::Value;
 
 /// Lifetime of a learned record.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -36,54 +35,13 @@ const LEGACY_FIXED_OUTPUT: &[(&str, u32)] = &[
     ("claude-3-5-sonnet", 8_192),
 ];
 
-const REQUEST_FRAMING_UNITS: u64 = 4;
-const MESSAGE_FRAMING_UNITS: u64 = 4;
-const TOOL_CALL_FRAMING_UNITS: u64 = 4;
-const TOOL_SPEC_FRAMING_UNITS: u64 = 8;
-
-/// Units of one character for estimation: ASCII counts once, everything else four times
-/// (CJK is roughly a token per character, so this errs on the safe side).
-pub fn text_token_units(text: &str) -> u64 {
-    text.chars()
-        .map(|c| if c.is_ascii() { 1 } else { 4 })
-        .sum()
-}
-
-fn json_token_units(value: &Value) -> u64 {
-    serde_json::to_string(value)
-        .map(|s| text_token_units(&s))
-        .unwrap_or(0)
-}
-
-/// Conservative token estimate of everything a request sends as input.
+/// Estimate input tokens from the message history, system prefix and visible tool schemas.
 pub fn estimate_input_tokens(req: &LlmRequest) -> u64 {
-    let mut units = REQUEST_FRAMING_UNITS + text_token_units(&req.static_system_prefix);
-    for msg in &req.messages {
-        units += MESSAGE_FRAMING_UNITS + text_token_units(&msg.content);
-        if let Some(reasoning) = &msg.reasoning_content {
-            units += text_token_units(reasoning);
-        }
-        if let Some(tool_name) = &msg.tool_name {
-            units += text_token_units(tool_name);
-        }
-        for call in &msg.tool_calls {
-            units += TOOL_CALL_FRAMING_UNITS
-                + text_token_units(&call.name)
-                + json_token_units(&call.arguments);
-        }
-    }
-    for tool in req.effective_tools() {
-        units += TOOL_SPEC_FRAMING_UNITS
-            + text_token_units(&tool.name)
-            + text_token_units(&tool.description)
-            + json_token_units(&Value::Object(
-                tool.parameters_schema
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            ));
-    }
-    units.div_ceil(4)
+    qioqio_core::engine::estimate_input_tokens(
+        &req.static_system_prefix,
+        &req.messages,
+        req.effective_tools(),
+    )
 }
 
 /// `headroom = window - (estimated_input + 1024)`, never below `1024`.

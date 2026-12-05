@@ -278,6 +278,7 @@ fn build_native_role_executor(rt: &TurnRuntime, role: &str) -> Result<Arc<dyn Ag
                 compaction_message_threshold: m05.compaction_message_threshold,
                 compaction_keep_recent: m05.compaction_keep_recent,
                 compaction_target_tokens: m05.compaction_target_tokens,
+                ..EngineConfig::default()
             };
             let dispatcher: Arc<dyn ToolDispatcher> = Arc::new(
                 crate::policy::SafetyObservingDispatcher::new(

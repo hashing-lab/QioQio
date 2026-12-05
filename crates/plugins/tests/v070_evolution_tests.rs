@@ -327,6 +327,7 @@ fn compact_engine(plugins: Arc<PluginManager>, keep_recent: usize, target_tokens
         compaction_message_threshold: None,
         compaction_keep_recent: keep_recent,
         compaction_target_tokens: target_tokens,
+        ..EngineConfig::default()
     })
 }
 
