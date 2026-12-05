@@ -6,7 +6,7 @@ use qioqio_core::{
 use serde_json::json;
 
 use crate::commands::ReplayArgs;
-use super::commands::{exec_replay, format_replay_stats_text};
+use super::commands::{compute_replay_stats, exec_replay, format_replay_stats_text};
 use super::tests::TestTempDir;
 
 #[tokio::test]
@@ -283,4 +283,55 @@ async fn replay_stats_zero_input_tokens_and_preserves_default_non_stats_output()
         default_val["events"].as_array().map(Vec::len),
         Some(4)
     );
+}
+
+#[test]
+fn replay_stats_accumulates_final_acp_usage_stream_and_ignores_non_final() {
+    use qioqio_core::AgentId;
+
+    let agent = AgentId::from_string("acp-worker");
+    let acp = ExecutorKind::Acp { adapter: "acp".to_owned() };
+
+    let non_final_usage =
+        r#"{"input_tokens":400,"output_tokens":80,"cached_tokens":20,"cache_creation_tokens":5,"reasoning_tokens":3}"#;
+    let malformed_final_usage = "not-valid-usage-json";
+    let final_usage =
+        r#"{"input_tokens":300,"output_tokens":60,"cached_tokens":150,"cache_creation_tokens":30,"reasoning_tokens":12}"#;
+
+    let external_output = |stream: &str, content: &str, is_final: bool| {
+        EventEnvelope::new(
+            None,
+            agent.clone(),
+            acp.clone(),
+            EventPayload::ExternalAgentOutput {
+                executor_id: "acp-agent".to_owned(),
+                stream: stream.to_owned(),
+                content: content.to_owned(),
+                is_final,
+            },
+        )
+    };
+
+    let events = vec![
+        // Non-final usage update: must be ignored.
+        external_output("usage", non_final_usage, false),
+        // Final output on a non-usage stream: must be ignored.
+        external_output("stdout", "partial stdout", true),
+        // Final usage with malformed JSON: parse error must be ignored.
+        external_output("usage", malformed_final_usage, true),
+        // Final usage update: must be accumulated.
+        external_output("usage", final_usage, true),
+    ];
+
+    let stats = compute_replay_stats(&events);
+
+    assert_eq!(stats["total_events"], json!(4));
+    assert_eq!(stats["event_type_counts"]["external_agent_output"], json!(4));
+    assert_eq!(stats["usage"]["input_tokens"], json!(300));
+    assert_eq!(stats["usage"]["output_tokens"], json!(60));
+    assert_eq!(stats["usage"]["cached_tokens"], json!(150));
+    assert_eq!(stats["usage"]["cache_creation_tokens"], json!(30));
+    assert_eq!(stats["usage"]["reasoning_tokens"], json!(12));
+    let hit_rate = stats["cache_hit_rate"].as_f64().expect("cache_hit_rate f64");
+    assert!((hit_rate - 0.5).abs() < 1e-9);
 }

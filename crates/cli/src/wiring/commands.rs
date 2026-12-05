@@ -82,6 +82,19 @@ pub(crate) fn compute_replay_stats(events: &[EventEnvelope]) -> Value {
             EventPayload::ModelResponse { usage: resp_usage, .. } => {
                 usage.accumulate(resp_usage);
             }
+            // ACP agents report final usage via ExternalAgentOutput on the "usage" stream
+            // (JSON-serialized TokenUsage); parse failures are ignored so malformed
+            // agent payloads never break replay stats.
+            EventPayload::ExternalAgentOutput {
+                stream,
+                content,
+                is_final: true,
+                ..
+            } if stream == "usage" => {
+                if let Ok(agent_usage) = serde_json::from_str::<TokenUsage>(content) {
+                    usage.accumulate(&agent_usage);
+                }
+            }
             _ => {}
         }
     }
