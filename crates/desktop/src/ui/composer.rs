@@ -37,6 +37,7 @@ pub fn render_composer(
     let chips = store.composer_chips.clone();
     let queued = store.active_queued().to_vec();
     let popup = store.composer_popup;
+    let has_prompt_history = !store.prompt_history.is_empty();
 
     let (
         is_working,
@@ -95,9 +96,11 @@ pub fn render_composer(
 
     let st_ws = app_state.clone();
     let st_attach = app_state.clone();
+    let st_hist_prev = app_state.clone();
     let st_stop = app_state.clone();
     let st_send = app_state.clone();
     let input_for_send = composer_input.clone();
+    let input_for_hist = composer_input.clone();
 
     let send_bg = if palette.is_dark {
         rgb(0xf1f3f7)
@@ -193,6 +196,7 @@ pub fn render_composer(
                                 composer_input,
                                 kind,
                                 palette,
+                                cx,
                             )),
                     )
                 })
@@ -269,62 +273,89 @@ pub fn render_composer(
                                 .justify_between()
                                 .pt_1()
                                 .child(
-                                    Button::new("cmp-attach-btn")
-                                        .ghost()
-                                        .small()
-                                        .icon(Icon::new(LucideIcon::Paperclip))
-                                        .tooltip("Attach files from file browser")
-                                        .on_click(move |_, _, cx| {
-                                            let rx = cx.prompt_for_paths(PathPromptOptions {
-                                                files: true,
-                                                directories: false,
-                                                multiple: true,
-                                                prompt: Some("Select files to attach".into()),
-                                            });
-                                            let weak = st_attach.downgrade();
-                                            cx.spawn(async move |cx| match rx.await {
-                                                Ok(Ok(Some(paths))) => {
-                                                    let _ = weak.update(cx, |s, cx| {
-                                                        let count = paths.len();
-                                                        for path in paths {
-                                                            let name = path
-                                                                .file_name()
-                                                                .and_then(|n| n.to_str())
-                                                                .map(str::to_string)
-                                                                .unwrap_or_else(|| {
-                                                                    path.display().to_string()
-                                                                });
-                                                            s.store.add_composer_chip(
-                                                                ContextChipKind::File,
-                                                                &name,
-                                                                &path.display().to_string(),
-                                                            );
-                                                        }
-                                                        if count > 0 {
-                                                            s.store.push_toast(
-                                                                ToastLevel::Success,
-                                                                format!(
-                                                                    "Attached {count} file(s)"
-                                                                ),
-                                                                None,
-                                                            );
-                                                        }
-                                                        cx.notify();
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("cmp-attach-btn")
+                                                .ghost()
+                                                .small()
+                                                .icon(Icon::new(LucideIcon::Paperclip))
+                                                .tooltip("Attach files from file browser")
+                                                .on_click(move |_, _, cx| {
+                                                    let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                        files: true,
+                                                        directories: false,
+                                                        multiple: true,
+                                                        prompt: Some(
+                                                            "Select files to attach".into(),
+                                                        ),
                                                     });
-                                                }
-                                                Ok(Err(err)) => {
-                                                    let _ = weak.update(cx, |s, cx| {
-                                                        s.store.push_toast(
-                                                            ToastLevel::Error,
-                                                            "File picker unavailable",
-                                                            Some(err.to_string()),
-                                                        );
-                                                        cx.notify();
-                                                    });
-                                                }
-                                                _ => {}
-                                            })
-                                            .detach();
+                                                    let weak = st_attach.downgrade();
+                                                    cx.spawn(async move |cx| match rx.await {
+                                                        Ok(Ok(Some(paths))) => {
+                                                            let _ = weak.update(cx, |s, cx| {
+                                                                let count = paths.len();
+                                                                for path in paths {
+                                                                    let name = path
+                                                                        .file_name()
+                                                                        .and_then(|n| n.to_str())
+                                                                        .map(str::to_string)
+                                                                        .unwrap_or_else(|| {
+                                                                            path.display()
+                                                                                .to_string()
+                                                                        });
+                                                                    s.store.add_composer_chip(
+                                                                        ContextChipKind::File,
+                                                                        &name,
+                                                                        &path.display().to_string(),
+                                                                    );
+                                                                }
+                                                                if count > 0 {
+                                                                    s.store.push_toast(
+                                                                        ToastLevel::Success,
+                                                                        format!(
+                                                                            "Attached {count} file(s)"
+                                                                        ),
+                                                                        None,
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                        Ok(Err(err)) => {
+                                                            let _ = weak.update(cx, |s, cx| {
+                                                                s.store.push_toast(
+                                                                    ToastLevel::Error,
+                                                                    "File picker unavailable",
+                                                                    Some(err.to_string()),
+                                                                );
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                        _ => {}
+                                                    })
+                                                    .detach();
+                                                }),
+                                        )
+                                        .when(has_prompt_history, |row| {
+                                            row.child(
+                                                Button::new("cmp-history-prev")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(Icon::new(LucideIcon::RotateCcw))
+                                                    .tooltip("Recall previous prompt")
+                                                    .on_click(move |_, window, cx| {
+                                                        let prev = st_hist_prev.update(cx, |s, _| {
+                                                            s.store.prompt_history_prev()
+                                                        });
+                                                        if let Some(txt) = prev {
+                                                            input_for_hist.update(cx, |i, cx| {
+                                                                i.set_value(txt, window, cx);
+                                                            });
+                                                        }
+                                                    }),
+                                            )
                                         }),
                                 )
                                 .child(
@@ -800,9 +831,19 @@ fn render_composer_popup(
     composer_input: &Entity<TextareaState>,
     kind: ComposerPopupKind,
     palette: &T3Palette,
+    cx: &App,
 ) -> impl IntoElement {
+    let store = &app_state.read(cx).store;
+    let query = store.composer_popup_query.trim().to_ascii_lowercase();
+    let real_files = store.workspace_files.clone();
     let header = match kind {
-        ComposerPopupKind::MentionFile => "Files (@)",
+        ComposerPopupKind::MentionFile => {
+            if real_files.is_empty() {
+                "Files (@)"
+            } else {
+                "Workspace Files (@)"
+            }
+        }
         ComposerPopupKind::SlashCommand => "Commands (/)",
         ComposerPopupKind::PullRequest => "Pull Requests (#)",
     };
@@ -827,8 +868,40 @@ fn render_composer_popup(
 
     match kind {
         ComposerPopupKind::MentionFile => {
-            for (path, desc) in mention_files() {
+            let candidates: Vec<(String, String)> = if !real_files.is_empty() {
+                real_files
+                    .into_iter()
+                    .filter(|p| query.is_empty() || p.to_ascii_lowercase().contains(&query))
+                    .take(10)
+                    .map(|p| (p, "Workspace file".to_string()))
+                    .collect()
+            } else {
+                mention_files()
+                    .into_iter()
+                    .filter(|(p, d)| {
+                        query.is_empty()
+                            || p.to_ascii_lowercase().contains(&query)
+                            || d.to_ascii_lowercase().contains(&query)
+                    })
+                    .map(|(p, d)| (p.to_string(), d.to_string()))
+                    .collect()
+            };
+
+            if candidates.is_empty() {
+                container = container.child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("No matching files"),
+                );
+            }
+            for (path, desc) in candidates {
                 let st = app_state.clone();
+                let inp = composer_input.clone();
+                let p_chip = path.clone();
+                let d_chip = desc.clone();
                 container = container.child(
                     h_flex()
                         .id(ElementId::Name(format!("mf-{path}").into()))
@@ -837,15 +910,27 @@ fn render_composer_popup(
                         .py_1p5()
                         .rounded_lg()
                         .justify_between()
+                        .gap_2()
                         .hover(|s| s.bg(palette.bg_row_hover))
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
+                            inp.update(cx, |i, cx| {
+                                let cur = i.value().to_string();
+                                let trimmed = cur
+                                    .rsplit_once('@')
+                                    .map(|(prefix, _)| prefix.to_string())
+                                    .unwrap_or(cur);
+                                i.set_value(trimmed, window, cx);
+                            });
+                            let p = p_chip.clone();
+                            let d = d_chip.clone();
                             st.update(cx, |s, cx| {
                                 s.store.add_composer_chip(
                                     ContextChipKind::File,
-                                    &format!("@{path}"),
-                                    desc,
+                                    &format!("@{p}"),
+                                    &d,
                                 );
                                 s.store.composer_popup = None;
+                                s.store.composer_popup_query.clear();
                                 cx.notify();
                             });
                         })
@@ -853,10 +938,12 @@ fn render_composer_popup(
                             div()
                                 .text_xs()
                                 .text_color(palette.text_primary)
+                                .truncate()
                                 .child(format!("@{path}")),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(px(11.0))
                                 .text_color(palette.text_muted)
                                 .child(desc),
@@ -865,12 +952,36 @@ fn render_composer_popup(
             }
         }
         ComposerPopupKind::SlashCommand => {
-            for sc in slash_commands() {
+            let mut cmds: Vec<(&'static str, &'static str, Option<&'static str>)> = slash_commands()
+                .into_iter()
+                .map(|sc| (sc.command, sc.description, sc.shortcut))
+                .collect();
+            cmds.push((
+                "/commit",
+                "Open Git modal or commit staged changes (`/commit <msg>`)",
+                None,
+            ));
+            cmds.push((
+                "/daemon",
+                "Start or connect local unified `qioqiod` daemon",
+                None,
+            ));
+            cmds.push((
+                "/status",
+                "Refresh Git diff, Gateway health, and hosted sessions",
+                None,
+            ));
+
+            for (command, description, shortcut) in cmds.into_iter().filter(|(c, d, _)| {
+                query.is_empty()
+                    || c.to_ascii_lowercase().contains(&query)
+                    || d.to_ascii_lowercase().contains(&query)
+            }) {
                 let st = app_state.clone();
                 let inp = composer_input.clone();
                 container = container.child(
                     h_flex()
-                        .id(ElementId::Name(format!("sc-{}", sc.command).into()))
+                        .id(ElementId::Name(format!("sc-{command}").into()))
                         .cursor_pointer()
                         .px_2p5()
                         .py_1p5()
@@ -883,7 +994,8 @@ fn render_composer_popup(
                             });
                             st.update(cx, |s, cx| {
                                 s.store.composer_popup = None;
-                                s.submit_prompt_and_stream(sc.command.to_string(), cx);
+                                s.store.composer_popup_query.clear();
+                                s.submit_prompt_and_stream(command.to_string(), cx);
                             });
                         })
                         .child(
@@ -894,16 +1006,16 @@ fn render_composer_popup(
                                         .text_xs()
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.accent)
-                                        .child(sc.command),
+                                        .child(command),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(palette.text_secondary)
-                                        .child(sc.description),
+                                        .child(description),
                                 ),
                         )
-                        .when_some(sc.shortcut, |row, key| {
+                        .when_some(shortcut, |row, key| {
                             row.child(
                                 div()
                                     .text_size(px(10.5))

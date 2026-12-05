@@ -2,6 +2,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
@@ -34,6 +35,7 @@ pub fn render_git_modal(
         })
         .unwrap_or_else(|| "main".to_string());
     let files = store.active_diffs().to_vec();
+    let branches = store.git_branches.clone();
     let staged_count = files.iter().filter(|f| f.staged).count();
 
     let st_bg = app_state.clone();
@@ -103,6 +105,62 @@ pub fn render_git_modal(
                                 }),
                         ),
                 )
+                .when(is_real_repo && !branches.is_empty(), |card| {
+                    let cur_branch = branch.clone();
+                    card.child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(format!("Local branches ({})", branches.len())),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .children(branches.into_iter().take(12).map(|b| {
+                                        let is_cur = b == cur_branch;
+                                        let st_br = app_state.clone();
+                                        let br_name = b.clone();
+                                        div()
+                                            .id(ElementId::Name(format!("git-br-{b}").into()))
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .text_size(px(11.0))
+                                            .border_1()
+                                            .border_color(if is_cur {
+                                                palette.accent
+                                            } else {
+                                                palette.border_subtle
+                                            })
+                                            .bg(if is_cur {
+                                                palette.bg_row_active
+                                            } else {
+                                                palette.bg_surface
+                                            })
+                                            .text_color(if is_cur {
+                                                palette.text_primary
+                                            } else {
+                                                palette.text_secondary
+                                            })
+                                            .hover(|s| s.bg(palette.bg_row_hover))
+                                            .on_click(move |_, _, cx| {
+                                                if !is_cur {
+                                                    let target = br_name.clone();
+                                                    st_br.update(cx, |s, cx| {
+                                                        s.checkout_branch_live(target, cx);
+                                                    });
+                                                }
+                                            })
+                                            .child(b)
+                                    })),
+                            ),
+                    )
+                })
                 .child(
                     v_flex()
                         .gap_1()

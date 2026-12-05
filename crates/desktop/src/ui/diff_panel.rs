@@ -402,8 +402,7 @@ fn render_diff_file_hunks(
                                 let f = fid.clone();
                                 let h = hid.clone();
                                 st_hunk.update(cx, |s, cx| {
-                                    s.store.toggle_hunk_staged(&f, &h);
-                                    cx.notify();
+                                    s.toggle_hunk_staged_live(f, h, cx);
                                 });
                             }),
                         ),
@@ -437,7 +436,8 @@ fn render_diff_file_hunks(
                                 .text_size(px(11.5))
                                 .child(
                                     div()
-                                        .w(px(26.0))
+                                        .w(px(36.0))
+                                        .flex_shrink_0()
                                         .text_right()
                                         .text_color(palette.text_muted)
                                         .child(
@@ -448,7 +448,8 @@ fn render_diff_file_hunks(
                                 )
                                 .child(
                                     div()
-                                        .w(px(26.0))
+                                        .w(px(36.0))
+                                        .flex_shrink_0()
                                         .text_right()
                                         .text_color(palette.text_muted)
                                         .child(
@@ -457,7 +458,13 @@ fn render_diff_file_hunks(
                                                 .unwrap_or_default(),
                                         ),
                                 )
-                                .child(div().w(px(10.0)).text_color(sign_color).child(sign))
+                                .child(
+                                    div()
+                                        .w(px(10.0))
+                                        .flex_shrink_0()
+                                        .text_color(sign_color)
+                                        .child(sign),
+                                )
                                 .child(h_flex().flex_1().overflow_hidden().children(
                                     tokens.into_iter().map(|tok| {
                                         div()

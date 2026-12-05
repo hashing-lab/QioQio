@@ -479,6 +479,9 @@ pub fn render_chat_header(
                                     .on_click(move |_, _, cx| {
                                         st_term.update(cx, |s, cx| {
                                             s.store.terminal_open = !s.store.terminal_open;
+                                            if s.store.terminal_open {
+                                                s.ensure_active_terminal_pty(cx);
+                                            }
                                             cx.notify();
                                         });
                                     }),

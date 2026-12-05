@@ -10,8 +10,9 @@ use crate::domain::*;
 use crate::infra::config::DesktopConfig;
 use crate::infra::db::{DbStats, DesktopDb};
 use crate::infra::git::{
-    WorkspaceGitSnapshot, detect_git_branch, git_commit_staged, git_stage_file,
-    inspect_workspace_git, resolve_existing_dir,
+    WorkspaceGitSnapshot, detect_git_branch, git_checkout_branch, git_commit_staged,
+    git_list_branches, git_stage_file, git_stage_hunk, inspect_workspace_git, list_workspace_files,
+    resolve_existing_dir,
 };
 use crate::infra::http_client::{
     AgentHttpClient, CreateGatewayProviderRequest, ExtensionPairSession,
@@ -189,6 +190,11 @@ pub struct DesktopStore {
     pub onboarding_import_projects: bool,
     pub model_picker_open: bool,
     pub composer_popup: Option<ComposerPopupKind>,
+    pub composer_popup_query: String,
+    pub workspace_files: Vec<String>,
+    pub git_branches: Vec<String>,
+    pub prompt_history: Vec<String>,
+    pub prompt_history_cursor: Option<usize>,
     pub toasts: Vec<ToastMessage>,
 
     // Developer Panel & Simulator controls
@@ -427,6 +433,11 @@ impl DesktopStore {
             onboarding_import_projects: true,
             model_picker_open: false,
             composer_popup: None,
+            composer_popup_query: String::new(),
+            workspace_files: Vec::new(),
+            git_branches: Vec::new(),
+            prompt_history: Vec::new(),
+            prompt_history_cursor: None,
             toasts: Vec::new(),
             sim_generation: 1,
             sim_paused: false,
@@ -1434,13 +1445,38 @@ impl DesktopStore {
         }
     }
 
+    pub fn prompt_history_prev(&mut self) -> Option<String> {
+        if self.prompt_history.is_empty() {
+            return None;
+        }
+        let next_idx = match self.prompt_history_cursor {
+            None => self.prompt_history.len() - 1,
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        self.prompt_history_cursor = Some(next_idx);
+        self.prompt_history.get(next_idx).cloned()
+    }
+
+    pub fn prompt_history_next(&mut self) -> Option<String> {
+        let cur = self.prompt_history_cursor?;
+        if cur + 1 >= self.prompt_history.len() {
+            self.prompt_history_cursor = None;
+            return Some(String::new());
+        }
+        let next_idx = cur + 1;
+        self.prompt_history_cursor = Some(next_idx);
+        self.prompt_history.get(next_idx).cloned()
+    }
+
     /// Submits composer text; returns `Some((thread_id, turn_id, prompt))` when a
-    /// live mock stream should be started.
+    /// live stream should be started.
     pub fn submit_composer_text(&mut self, raw_text: &str) -> Option<(String, String, String)> {
         let text = raw_text.trim();
         if text.is_empty() {
             return None;
         }
+        self.prompt_history_cursor = None;
 
         // Handle slash commands directly
         if let Some(cmd) = text.split_whitespace().next()
@@ -1466,7 +1502,7 @@ impl DesktopStore {
                     self.toggle_right_dock(RightDockTab::Diff);
                     return None;
                 }
-                "/terminal" => {
+                "/terminal" | "/term" => {
                     self.terminal_open = !self.terminal_open;
                     return None;
                 }
@@ -1490,6 +1526,13 @@ impl DesktopStore {
             }
         }
 
+        if self.prompt_history.last().map(String::as_str) != Some(text) {
+            self.prompt_history.push(text.to_string());
+            if self.prompt_history.len() > 50 {
+                self.prompt_history.remove(0);
+            }
+        }
+
         let thread_id = match self.active_thread_id.clone() {
             Some(id) => id,
             None => self.create_thread(None, Some(text.chars().take(48).collect())),
@@ -1510,6 +1553,23 @@ impl DesktopStore {
         }
 
         let chips = std::mem::take(&mut self.composer_chips);
+        let context_header = if chips.is_empty() {
+            String::new()
+        } else {
+            let refs: Vec<String> = chips
+                .iter()
+                .map(|c| {
+                    let clean = c.label.trim_start_matches('@');
+                    if c.detail.is_empty() || c.detail == clean || c.detail == "Workspace file" {
+                        clean.to_string()
+                    } else {
+                        format!("{clean} ({})", c.detail)
+                    }
+                })
+                .collect();
+            format!("[Attached context: {}]\n\n", refs.join(", "))
+        };
+        let prompt_for_agent = format!("{context_header}{text}");
         let model_id = self
             .active_thread()
             .map(|t| t.model_id.clone())
@@ -1553,7 +1613,7 @@ impl DesktopStore {
         }
 
         self.sim_generation += 1;
-        Some((thread_id, turn_id, text.to_string()))
+        Some((thread_id, turn_id, prompt_for_agent))
     }
 
     pub fn apply_stream_delta(&mut self, delta: MockStreamDelta) {
@@ -2359,7 +2419,70 @@ impl AppState {
     }
 
     pub fn submit_prompt_and_stream(&mut self, raw_text: String, cx: &mut Context<Self>) {
+        let trimmed = raw_text.trim();
+        if let Some(cmd) = trimmed.split_whitespace().next() {
+            match cmd {
+                "/daemon" => {
+                    self.start_or_connect_qioqiod(cx);
+                    return;
+                }
+                "/status" => {
+                    self.refresh_live_git_diff(cx);
+                    self.store.refresh_discovered_sessions();
+                    if self.store.http_client.gateway_config().is_some() {
+                        self.refresh_gateway_control(cx);
+                    }
+                    let branch = self
+                        .store
+                        .active_project()
+                        .map(|p| p.default_branch.clone())
+                        .unwrap_or_else(|| "none".to_string());
+                    let gw = if self.store.http_client.gateway_config().is_some() {
+                        "Gateway connected"
+                    } else {
+                        "Gateway offline"
+                    };
+                    self.store.push_toast(
+                        ToastLevel::Info,
+                        format!("Workspace status · {branch}"),
+                        Some(format!(
+                            "{gw} · {} diff file(s) · {} hosted session(s)",
+                            self.store.active_diffs().len(),
+                            self.store.discovered_sessions.len()
+                        )),
+                    );
+                    cx.notify();
+                    return;
+                }
+                "/commit" => {
+                    let msg = trimmed.strip_prefix("/commit").unwrap_or("").trim();
+                    if msg.is_empty() {
+                        self.store.git_modal_open = true;
+                        self.refresh_live_git_diff(cx);
+                        cx.notify();
+                    } else {
+                        self.commit_active_project_live(msg.to_string(), cx);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         let maybe_job = self.store.submit_composer_text(&raw_text);
+        if matches!(trimmed.split_whitespace().next(), Some("/diff"))
+            && self.store.right_dock_open
+            && self.store.right_dock_tab == RightDockTab::Diff
+        {
+            self.refresh_live_git_diff(cx);
+        }
+        if matches!(
+            trimmed.split_whitespace().next(),
+            Some("/terminal" | "/term")
+        ) && self.store.terminal_open
+        {
+            self.ensure_active_terminal_pty(cx);
+        }
         cx.notify();
 
         if let Some((thread_id, turn_id, prompt)) = maybe_job {
@@ -2388,7 +2511,17 @@ impl AppState {
                 && let Some(harness_bin) = find_qioqio_harness_bin()
             {
                 let rt = self.store.runtime.clone();
-                let model_id = self.store.active_thread().map(|t| t.model_id.clone());
+                let (model_id, work_mode) = self
+                    .store
+                    .active_thread()
+                    .map(|t| (Some(t.model_id.clone()), t.work_mode))
+                    .unwrap_or((None, self.store.config.default_work_mode));
+                let effective_prompt = match work_mode {
+                    WorkMode::Plan => format!(
+                        "[Mode: Plan — inspect and propose a concrete plan before modifying files]\n\n{prompt}"
+                    ),
+                    WorkMode::Act | WorkMode::Auto => prompt,
+                };
                 let (handle, mut rx) = spawn_live_harness_turn(
                     &rt,
                     LiveTurnRequest {
@@ -2396,7 +2529,7 @@ impl AppState {
                         workdir,
                         thread_id,
                         turn_id,
-                        prompt,
+                        prompt: effective_prompt,
                         model_id,
                         mock_script: None,
                     },
@@ -2453,7 +2586,7 @@ impl AppState {
     }
 
     /// Inspects the active project's real local Git repository on a background thread and updates
-    /// `DiffPanel` hunks, file counts, and branch name. Leaves virtual demo presets untouched.
+    /// `DiffPanel` hunks, file counts, branch name, local branches, and `@file` workspace index.
     pub fn refresh_live_git_diff(&self, cx: &mut Context<Self>) {
         let Some(tid) = self.store.active_thread_id.clone() else {
             return;
@@ -2469,13 +2602,133 @@ impl AppState {
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn_blocking(move || {
             let snap = inspect_workspace_git(&dir);
-            let _ = tx.send(snap);
+            let files = list_workspace_files(&dir, 500);
+            let branches = git_list_branches(&dir);
+            let _ = tx.send((snap, files, branches));
         });
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            if let Ok(snap) = rx.await {
+            if let Ok((snap, files, branches)) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
                     this.store.apply_git_snapshot(&tid, snap);
+                    this.store.workspace_files = files;
+                    this.store.git_branches = branches;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Stages or unstages an individual unified diff hunk via `git apply --cached [--reverse]`,
+    /// falling back to in-memory toggle for virtual demo presets.
+    pub fn toggle_hunk_staged_live(
+        &mut self,
+        file_id: String,
+        hunk_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let maybe_real = self
+            .store
+            .active_project()
+            .and_then(|p| resolve_existing_dir(&p.root_path))
+            .filter(|d| detect_git_branch(d).is_some());
+        let maybe_target = self
+            .store
+            .active_diffs()
+            .iter()
+            .find(|f| f.id == file_id)
+            .and_then(|f| {
+                f.hunks
+                    .iter()
+                    .find(|h| h.id == hunk_id)
+                    .map(|h| (f.path.clone(), h.clone(), h.staged))
+            });
+
+        let (Some(dir), Some((rel_path, hunk, was_staged))) = (maybe_real, maybe_target) else {
+            self.store.toggle_hunk_staged(&file_id, &hunk_id);
+            cx.notify();
+            return;
+        };
+
+        let rt = self.store.runtime.clone();
+        let path_for_toast = rel_path.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = git_stage_hunk(&dir, &rel_path, &hunk, was_staged);
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.toggle_hunk_staged(&file_id, &hunk_id);
+                            this.refresh_live_git_diff(cx);
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                if was_staged {
+                                    "Unstaged hunk"
+                                } else {
+                                    "Staged hunk"
+                                },
+                                Some(path_for_toast),
+                            );
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Hunk stage operation failed",
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Switches the active real Git repository to `branch` and refreshes diffs/branches.
+    pub fn checkout_branch_live(&mut self, branch: String, cx: &mut Context<Self>) {
+        let Some(dir) = self
+            .store
+            .active_project()
+            .and_then(|p| resolve_existing_dir(&p.root_path))
+            .filter(|d| detect_git_branch(d).is_some())
+        else {
+            return;
+        };
+        let rt = self.store.runtime.clone();
+        let branch_clone = branch.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = git_checkout_branch(&dir, &branch_clone);
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.refresh_live_git_diff(cx);
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Switched branch to {branch}"),
+                                None,
+                            );
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Failed switching to {branch}"),
+                                Some(err),
+                            );
+                        }
+                    }
                     cx.notify();
                 });
             }
@@ -2598,9 +2851,80 @@ impl AppState {
         .detach();
     }
 
-    /// Executes a command in the active embedded terminal: uses a real local shell (`sh -lc`)
-    /// streaming ANSI bytes into `alacritty_terminal` when `cwd` exists on disk, falling back
-    /// to mock shell commands only for virtual demo paths.
+    /// Ensures the active terminal tab has a live persistent interactive PTY shell (`$SHELL`)
+    /// when its `cwd` exists on disk, draining raw PTY output bytes into `alacritty_terminal`.
+    pub fn ensure_active_terminal_pty(&mut self, cx: &mut Context<Self>) {
+        let idx = self.store.active_terminal_idx;
+        let rt = self.store.runtime.clone();
+        let started = self.store.terminals.get_mut(idx).and_then(|term| {
+            let term_id = term.id.clone();
+            term.start_pty_session(&rt).map(|rx| (term_id, rx))
+        });
+
+        if let Some((term_id, mut rx)) = started {
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                while let Some(chunk) = rx.recv().await {
+                    let ok = weak.update(cx, |this, cx| {
+                        if let Some(term) = this
+                            .store
+                            .terminals
+                            .iter_mut()
+                            .find(|t| t.id == term_id)
+                        {
+                            term.feed_bytes(&chunk);
+                        }
+                        cx.notify();
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+                let _ = weak.update(cx, |_, cx| {
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+        }
+    }
+
+    pub fn add_terminal_tab_live(&mut self, cx: &mut Context<Self>) {
+        self.store.add_terminal_tab();
+        self.ensure_active_terminal_pty(cx);
+        cx.notify();
+    }
+
+    pub fn restart_active_terminal_pty(&mut self, cx: &mut Context<Self>) {
+        let idx = self.store.active_terminal_idx;
+        if let Some(term) = self.store.terminals.get_mut(idx) {
+            term.stop_pty();
+            term.clear();
+        }
+        self.ensure_active_terminal_pty(cx);
+        cx.notify();
+    }
+
+    pub fn send_terminal_pty_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.ensure_active_terminal_pty(cx);
+        let idx = self.store.active_terminal_idx;
+        if let Some(term) = self.store.terminals.get(idx) {
+            let _ = term.write_pty_bytes(bytes);
+        }
+    }
+
+    pub fn send_terminal_ctrl_c(&mut self, cx: &mut Context<Self>) {
+        let idx = self.store.active_terminal_idx;
+        if let Some(term) = self.store.terminals.get(idx)
+            && term.send_ctrl_c()
+        {
+            cx.notify();
+        }
+    }
+
+    /// Executes a command in the active embedded terminal: uses the persistent interactive PTY
+    /// shell (`rightkit-pty` + `$SHELL`) when `cwd` exists on disk, falling back to mock shell
+    /// commands only for virtual demo paths.
     pub fn run_terminal_command_live(&mut self, raw_cmd: String, cx: &mut Context<Self>) {
         let idx = self.store.active_terminal_idx;
         let is_real_dir = self
@@ -2616,29 +2940,24 @@ impl AppState {
             return;
         }
 
-        let rt = self.store.runtime.clone();
-        let maybe_rx = self
-            .store
-            .terminals
-            .get_mut(idx)
-            .and_then(|t| t.spawn_real_command(&rt, &raw_cmd));
+        self.ensure_active_terminal_pty(cx);
+        let trimmed = raw_cmd.trim();
+        if let Some(term) = self.store.terminals.get_mut(idx) {
+            if trimmed == "clear" || trimmed == "cls" {
+                term.clear();
+                let _ = term.send_pty_line("clear");
+            } else {
+                let _ = term.send_pty_line(&raw_cmd);
+            }
+        }
         cx.notify();
 
-        if let Some(mut rx) = maybe_rx {
+        if !trimmed.is_empty() {
             let weak = cx.entity().downgrade();
             cx.spawn(async move |_, cx| {
-                while let Some(chunk) = rx.recv().await {
-                    let ok = weak.update(cx, |this, cx| {
-                        if let Some(term) = this.store.terminals.get_mut(idx) {
-                            term.feed_bytes(&chunk);
-                        }
-                        cx.notify();
-                    });
-                    if ok.is_err() {
-                        break;
-                    }
-                }
-                // Refresh live Git diff after shell command finishes in case files changed.
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(750))
+                    .await;
                 let _ = weak.update(cx, |this, cx| {
                     this.refresh_live_git_diff(cx);
                 });
@@ -3272,6 +3591,47 @@ impl AppState {
                             );
                         }
                     }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Starts (or connects to) a local unified `qioqiod` daemon, discovers its Gateway endpoint
+    /// and hosted Harness sessions, and refreshes Desktop live state.
+    pub fn start_or_connect_qioqiod(&self, cx: &mut Context<Self>) {
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = crate::infra::service::start_local_qioqiod_blocking();
+            let discovered = crate::infra::service::discover_local_gateway_endpoint();
+            let _ = tx.send((res, discovered));
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok((res, discovered)) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(ep) = discovered {
+                        this.store.http_client.configure_gateway(Some(ep));
+                        this.refresh_gateway_providers(cx);
+                        this.refresh_gateway_control(cx);
+                        this.refresh_gateway_integrations(cx);
+                    }
+                    this.store.refresh_discovered_sessions();
+                    this.store.push_toast(
+                        if res.ok {
+                            ToastLevel::Success
+                        } else {
+                            ToastLevel::Warning
+                        },
+                        if res.ok {
+                            "Local qioqiod connected"
+                        } else {
+                            "Could not start qioqiod"
+                        },
+                        Some(res.detail),
+                    );
                     cx.notify();
                 });
             }

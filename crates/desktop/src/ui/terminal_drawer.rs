@@ -6,21 +6,23 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, ClipboardItem, ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px,
 };
 
 use crate::domain::ToastLevel;
-use crate::infra::terminal::TerminalColor;
+use crate::infra::terminal::{TerminalColor, encode_keystroke_to_pty};
 use crate::state::AppState;
 use crate::theme::T3Palette;
 
 /// Minimalist Mac T3 Code `ThreadTerminalDrawer` (Images 5, 6, 7):
-/// clean top hairline divider, floating compact top-right control pill
-/// (`tabs | clear | + | close`), real `alacritty_terminal` ANSI grid, and minimal prompt.
+/// clean top hairline divider, flat 28px header (`tabs | PTY status | ^C | restart | clear | + | close`),
+/// real `alacritty_terminal` ANSI grid backed by persistent `rightkit-pty`, and minimal prompt.
 pub fn render_terminal_drawer(
     app_state: &Entity<AppState>,
     terminal_input: &Entity<InputState>,
+    terminal_focus: &FocusHandle,
     palette: &T3Palette,
     window: &mut Window,
     cx: &App,
@@ -30,6 +32,12 @@ pub fn render_terminal_drawer(
     let sidebar_open = store.sidebar_open;
     let right_dock_open = store.right_dock_open;
     let active_idx = store.active_terminal_idx;
+    let pty_shell = store
+        .terminals
+        .get(active_idx)
+        .and_then(|t| t.pty_shell_name().map(str::to_string));
+    let is_live_pty = pty_shell.is_some();
+    let grid_focused = terminal_focus.is_focused(window);
     let tab_titles: Vec<(usize, String)> = store
         .terminals
         .iter()
@@ -49,13 +57,23 @@ pub fn render_terminal_drawer(
     let tab_count = store.terminals.len();
 
     let st_add = app_state.clone();
+    let st_ctrl_c = app_state.clone();
+    let st_restart = app_state.clone();
     let st_clear = app_state.clone();
     let st_close = app_state.clone();
     let st_run = app_state.clone();
     let st_term_ctx = app_state.clone();
+    let st_key = app_state.clone();
+    let st_paste_mid = app_state.clone();
     let inp_run = terminal_input.clone();
     let inp_paste_mid = terminal_input.clone();
     let inp_paste_ctx = terminal_input.clone();
+    let focus_click = terminal_focus.clone();
+    let hide_tip = if cfg!(target_os = "macos") {
+        "Hide Terminal (⌘J)"
+    } else {
+        "Hide Terminal (Ctrl+J)"
+    };
 
     v_flex()
         .relative()
@@ -106,6 +124,7 @@ pub fn render_terminal_drawer(
                                 .on_click(move |_, _, cx| {
                                     st_sel.update(cx, |s, cx| {
                                         s.store.active_terminal_idx = idx;
+                                        s.ensure_active_terminal_pty(cx);
                                         cx.notify();
                                     });
                                 })
@@ -124,8 +143,7 @@ pub fn render_terminal_drawer(
                                             .icon(Icon::new(LucideIcon::Plus))
                                             .on_click(move |_, _, cx| {
                                                 st_new.update(cx, |s, cx| {
-                                                    s.store.add_terminal_tab();
-                                                    cx.notify();
+                                                    s.add_terminal_tab_live(cx);
                                                 });
                                             }),
                                     )
@@ -134,8 +152,7 @@ pub fn render_terminal_drawer(
                                             .icon(Icon::new(LucideIcon::RefreshCw))
                                             .on_click(move |_, _, cx| {
                                                 st_clr.update(cx, |s, cx| {
-                                                    s.store.run_terminal_command("clear");
-                                                    cx.notify();
+                                                    s.run_terminal_command_live("clear".into(), cx);
                                                 });
                                             }),
                                     )
@@ -158,8 +175,61 @@ pub fn render_terminal_drawer(
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_0p5()
+                        .gap_1()
                         .flex_shrink_0()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .pr_1()
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(if is_live_pty {
+                                            palette.success
+                                        } else {
+                                            palette.text_muted
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(palette.text_muted)
+                                        .child(
+                                            pty_shell
+                                                .map(|s| format!("PTY · {s}"))
+                                                .unwrap_or_else(|| "Demo".to_string()),
+                                        ),
+                                ),
+                        )
+                        .when(is_live_pty, |row| {
+                            row.child(
+                                Button::new("term-ctrl-c")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("^C")
+                                    .tooltip("Interrupt foreground process (Ctrl+C)")
+                                    .on_click(move |_, _, cx| {
+                                        st_ctrl_c.update(cx, |s, cx| {
+                                            s.send_terminal_ctrl_c(cx);
+                                        });
+                                    }),
+                            )
+                        })
+                        .child(
+                            Button::new("term-restart-pty")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::RotateCcw))
+                                .tooltip("Restart interactive PTY shell")
+                                .on_click(move |_, _, cx| {
+                                    st_restart.update(cx, |s, cx| {
+                                        s.restart_active_terminal_pty(cx);
+                                    });
+                                }),
+                        )
                         .child(
                             Button::new("term-add-tab")
                                 .ghost()
@@ -168,8 +238,7 @@ pub fn render_terminal_drawer(
                                 .tooltip("New Terminal Tab")
                                 .on_click(move |_, _, cx| {
                                     st_add.update(cx, |s, cx| {
-                                        s.store.add_terminal_tab();
-                                        cx.notify();
+                                        s.add_terminal_tab_live(cx);
                                     });
                                 }),
                         )
@@ -181,8 +250,7 @@ pub fn render_terminal_drawer(
                                 .tooltip("Clear Terminal")
                                 .on_click(move |_, _, cx| {
                                     st_clear.update(cx, |s, cx| {
-                                        s.store.run_terminal_command("clear");
-                                        cx.notify();
+                                        s.run_terminal_command_live("clear".into(), cx);
                                     });
                                 }),
                         )
@@ -191,7 +259,7 @@ pub fn render_terminal_drawer(
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(LucideIcon::X))
-                                .tooltip("Hide Terminal (Ctrl+J)")
+                                .tooltip(hide_tip)
                                 .on_click(move |_, _, cx| {
                                     st_close.update(cx, |s, cx| {
                                         s.store.terminal_open = false;
@@ -201,26 +269,76 @@ pub fn render_terminal_drawer(
                         ),
                 ),
         )
-        // Alacritty Terminal Cell Grid Viewport (Right-click menu + Middle-click paste)
+        // Alacritty Terminal Cell Grid Viewport (Direct PTY keyboard focus + Right-click + Middle-click paste)
         .child(
             v_flex()
                 .id("alacritty-grid-wrap")
+                .track_focus(terminal_focus)
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
+                .when(grid_focused, |this| {
+                    this.border_l_2().border_color(palette.accent)
+                })
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    window.focus(&focus_click, cx);
+                })
+                .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                    // Let macOS Cmd shortcuts (Cmd+J, Cmd+C, Cmd+K, etc.) bubble normally;
+                    // support Cmd+V / Ctrl+Shift+V paste straight into the live PTY.
+                    if ev.keystroke.modifiers.platform {
+                        if ev.keystroke.key == "v"
+                            && let Some(txt) = cx.read_from_clipboard().and_then(|c| c.text())
+                        {
+                            st_key.update(cx, |s, cx| {
+                                s.send_terminal_pty_bytes(txt.as_bytes(), cx);
+                            });
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+                    if ev.keystroke.modifiers.control
+                        && ev.keystroke.modifiers.shift
+                        && ev.keystroke.key.eq_ignore_ascii_case("v")
+                        && let Some(txt) = cx.read_from_clipboard().and_then(|c| c.text())
+                    {
+                        st_key.update(cx, |s, cx| {
+                            s.send_terminal_pty_bytes(txt.as_bytes(), cx);
+                        });
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if let Some(bytes) = encode_keystroke_to_pty(
+                        &ev.keystroke.key,
+                        ev.keystroke.key_char.as_deref(),
+                        ev.keystroke.modifiers.control,
+                        ev.keystroke.modifiers.alt,
+                    ) {
+                        st_key.update(cx, |s, cx| {
+                            s.send_terminal_pty_bytes(&bytes, cx);
+                        });
+                        cx.stop_propagation();
+                    }
+                })
                 .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
                     let clip = cx
                         .read_from_primary()
                         .or_else(|| cx.read_from_clipboard())
                         .and_then(|c| c.text());
                     if let Some(txt) = clip {
-                        let single_line = txt.replace(['\r', '\n'], " ");
-                        inp_paste_mid.update(cx, |i, cx| {
-                            let mut cur = i.value().to_string();
-                            cur.push_str(&single_line);
-                            i.set_value(cur, window, cx);
-                        });
+                        if is_live_pty {
+                            st_paste_mid.update(cx, |s, cx| {
+                                s.send_terminal_pty_bytes(txt.as_bytes(), cx);
+                            });
+                        } else {
+                            let single_line = txt.replace(['\r', '\n'], " ");
+                            inp_paste_mid.update(cx, |i, cx| {
+                                let mut cur = i.value().to_string();
+                                cur.push_str(&single_line);
+                                i.set_value(cur, window, cx);
+                            });
+                        }
                     }
                 })
                 .context_menu(move |menu, _, _| {
@@ -267,8 +385,7 @@ pub fn render_terminal_drawer(
                             .icon(Icon::new(LucideIcon::RefreshCw))
                             .on_click(move |_, _, cx| {
                                 st_clr.update(cx, |s, cx| {
-                                    s.store.run_terminal_command("clear");
-                                    cx.notify();
+                                    s.run_terminal_command_live("clear".into(), cx);
                                 });
                             }),
                     )

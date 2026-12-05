@@ -2591,6 +2591,20 @@ pub fn render_settings_view(
                                                             }),
                                                     )
                                                     .child(
+                                                        Button::new("set-net-start-qioqiod")
+                                                            .ghost()
+                                                            .small()
+                                                            .label("Start / Connect qioqiod")
+                                                            .on_click({
+                                                                let st_start = st_restart_svc.clone();
+                                                                move |_, _, cx| {
+                                                                    st_start.update(cx, |s, cx| {
+                                                                        s.start_or_connect_qioqiod(cx);
+                                                                    });
+                                                                }
+                                                            }),
+                                                    )
+                                                    .child(
                                                         Button::new("set-net-restart-svc")
                                                             .ghost()
                                                             .small()

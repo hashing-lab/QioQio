@@ -33,6 +33,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 alacritty_terminal = "0.26"
+rightkit-pty = "0.1.3"
 pulldown-cmark = "0.13"
 tree-sitter = "0.26"
 tree-sitter-rust = "0.24"
