@@ -335,3 +335,53 @@ fn replay_stats_accumulates_final_acp_usage_stream_and_ignores_non_final() {
     let hit_rate = stats["cache_hit_rate"].as_f64().expect("cache_hit_rate f64");
     assert!((hit_rate - 0.5).abs() < 1e-9);
 }
+
+#[test]
+fn replay_stats_deduplicates_acp_usage_when_verified_model_response_also_emitted() {
+    use qioqio_core::{AgentId, FinishReason};
+
+    let agent = AgentId::from_string("acp-worker");
+    let acp = ExecutorKind::Acp {
+        adapter: "claude-agent-acp".to_owned(),
+    };
+    let turn_usage = TokenUsage {
+        input_tokens: 1000,
+        output_tokens: 200,
+        cached_tokens: 500,
+        cache_creation_tokens: 0,
+        reasoning_tokens: 0,
+    };
+
+    // Post-C1 verified ACP turn emits BOTH ExternalAgentOutput(usage, is_final=true)
+    // AND ModelResponse with the same turn's TokenUsage — must count once, not 2x.
+    let events = vec![
+        EventEnvelope::new(
+            None,
+            agent.clone(),
+            acp.clone(),
+            EventPayload::ExternalAgentOutput {
+                executor_id: "acp-worker".to_owned(),
+                stream: "usage".to_owned(),
+                content: serde_json::to_string(&turn_usage).expect("json"),
+                is_final: true,
+            },
+        ),
+        EventEnvelope::new(
+            None,
+            agent,
+            acp,
+            EventPayload::ModelResponse {
+                model: "haiku".to_owned(),
+                content: "done".to_owned(),
+                tool_calls: Vec::new(),
+                usage: turn_usage,
+                finish_reason: FinishReason::Stop,
+            },
+        ),
+    ];
+
+    let stats = compute_replay_stats(&events);
+    assert_eq!(stats["usage"]["input_tokens"], json!(1000));
+    assert_eq!(stats["usage"]["output_tokens"], json!(200));
+    assert_eq!(stats["usage"]["cached_tokens"], json!(500));
+}

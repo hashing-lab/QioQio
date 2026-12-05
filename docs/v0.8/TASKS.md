@@ -80,8 +80,40 @@ Return: commit SHA(s), diff summary, exact test commands + exit codes + counts, 
 
 ## Task Card C1 — ZCode (Recommended): Real ACP Interoperability & Bootstrap Readiness
 
-- **Task ID**: `C1`
-- **Owner**: ZCode (independent research + implementation; Antigravity integrates & verifies)
+- **Task ID**: `C1` — **MERGED & VERIFIED** (`21ec892` + `3597251` merged via `3227e7c` on `qioqio_v08_unified_architecture`)
+- **Owner**: ZCode (implemented & real-verified) / Antigravity (reviewed, merged, resolved ACP usage replay dedup, post-merge re-verified)
+
+---
+
+## Task Card C2 — ZCode (Recommended): Unified Provider/Credential Read Authority (M2 / M5)
+
+- **Task ID**: `C2`
+- **Owner**: ZCode (independent design & implementation; Antigravity integrates & verifies)
+- **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after C1 integration & dedup commit)
+- **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-c2-unified-resources`
+- **Shared Contract**: `docs/v0.8/CONTRACTS.md` §2 (Data Ownership — D12)
+
+### Objective & Acceptance Criteria
+1. **Unify Provider & Credential Discovery Without Dual Writable Authorities**:
+   - Inspect Harness auth (`crates/cli/src/auth/{mod.rs,store.rs,scanner.rs}`) vs Gateway provider/keychain (`gateway/crates/qioqio-policy/src/providers.rs`, `gateway/crates/qioqio-platform/src/keychain.rs`, `gateway/crates/qioqio-daemon/src/providers.rs`).
+   - Implement a read-through adapter in `crates/cli/src/auth/` (or a thin shared reader using `qioqio-contract` + `qioqio-platform::keychain`) so Harness can resolve Provider metadata (`base_url`, `protocol`, `models`) and API keys stored by Gateway (`KeychainKeyStore` / `providers.json`), while preserving fallback compatibility with legacy `$QIOQIO_HOME/credentials.toml` (migration-safe, zero breaking change for existing CLI users).
+2. **Prevent Secret Leakage & Cross-Scanner Divergence**:
+   - Ensure resolved secrets are NEVER logged, persisted into `events.jsonl`, or leaked into error strings.
+   - Add an explicit one-way import/migration helper (with dry-run preview and rollback safety) to import legacy `credentials.toml` entries into Gateway `ProviderRegistry` + `KeychainBackend` (using in-memory `FakeKeychain` in unit tests so real OS Keychain is never touched by CI).
+3. **ACP Persistent Opt-In Profile Wiring**:
+   - Wire `persistent_session` cleanly into `RoleBinding` / `AcpTemplate` schema (`crates/profiles/`) and `crates/cli/src/wiring/acp_exec.rs` (complementing C1's `QIOQIO_ACP_PERSISTENT_SESSION` env toggle) with unit tests.
+
+### Code Anchors & Boundaries
+- **In Scope**: `crates/cli/src/auth/`, `crates/cli/src/wiring/acp_exec.rs`, `crates/profiles/src/schema/`, and unit/integration tests (may add read-only deps on `qioqio-contract` / `qioqio-platform` / `qioqio-policy` in `crates/cli/Cargo.toml`).
+- **Out of Scope**: Do NOT modify `crates/core/src/engine.rs`, `crates/llm/src/output_ceiling/`, `crates/cli/src/ui_core/composer_core*.rs` (owned by B2), `crates/desktop/`, `crates/qioqiod/`, or `gateway/` business logic.
+
+### Required Verification Commands
+```bash
+RUSTC_WRAPPER="" cargo check --workspace --all-targets
+RUSTC_WRAPPER="" cargo test -p qioqio-profiles -p qioqio-adapters
+RUSTC_WRAPPER="" cargo test -p qioqio-cli --lib auth
+RUSTC_WRAPPER="" cargo test -p qioqio-cli --test e2e_delta_modes_swarm
+```
 - **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after A1 unified workspace commits)
 - **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-c1-real-acp-bootstrap`
 - **Shared Contract**: `docs/v0.8/CONTRACTS.md` §5

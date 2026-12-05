@@ -66,6 +66,9 @@ pub(crate) fn compute_replay_stats(events: &[EventEnvelope]) -> Value {
     let mut tool_results: usize = 0;
     let mut tool_duration_ms_total: u64 = 0;
     let mut usage = TokenUsage::default();
+    // Pending final ACP usage per agent_id; cleared if the same ACP turn immediately
+    // commits a verified `ModelResponse` carrying the same turn's usage (prevents 2x count).
+    let mut pending_acp_usage: BTreeMap<String, TokenUsage> = BTreeMap::new();
 
     for ev in events {
         let type_name = event_payload_type_name(&ev.payload);
@@ -80,11 +83,14 @@ pub(crate) fn compute_replay_stats(events: &[EventEnvelope]) -> Value {
                 tool_duration_ms_total = tool_duration_ms_total.saturating_add(*duration_ms);
             }
             EventPayload::ModelResponse { usage: resp_usage, .. } => {
+                if matches!(ev.executor_kind, qioqio_core::ExecutorKind::Acp { .. }) {
+                    pending_acp_usage.remove(ev.agent_id.as_str());
+                }
                 usage.accumulate(resp_usage);
             }
             // ACP agents report final usage via ExternalAgentOutput on the "usage" stream
-            // (JSON-serialized TokenUsage); parse failures are ignored so malformed
-            // agent payloads never break replay stats.
+            // (JSON-serialized TokenUsage); stash per agent so a subsequent verified
+            // ModelResponse on the same turn replaces it instead of double-counting.
             EventPayload::ExternalAgentOutput {
                 stream,
                 content,
@@ -92,11 +98,19 @@ pub(crate) fn compute_replay_stats(events: &[EventEnvelope]) -> Value {
                 ..
             } if stream == "usage" => {
                 if let Ok(agent_usage) = serde_json::from_str::<TokenUsage>(content) {
-                    usage.accumulate(&agent_usage);
+                    if let Some(prev) =
+                        pending_acp_usage.insert(ev.agent_id.as_str().to_owned(), agent_usage)
+                    {
+                        usage.accumulate(&prev);
+                    }
                 }
             }
             _ => {}
         }
+    }
+
+    for leftover in pending_acp_usage.values() {
+        usage.accumulate(leftover);
     }
 
     let cache_hit_rate = if usage.input_tokens == 0 {
