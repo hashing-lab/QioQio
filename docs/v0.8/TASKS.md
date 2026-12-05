@@ -1,0 +1,109 @@
+# QioQio v0.8 — Parallel Task Cards (Batch 1)
+
+All write tasks MUST run in an isolated git worktree/branch branched from the recorded base SHA. Maintainer (Antigravity) owns serial integration, contract alignment, and post-merge re-verification.
+
+---
+
+## Task Card B1 — Codex (Recommended): Native Streaming Pipeline & Provider Stream Integrity
+
+- **Task ID**: `B1`
+- **Owner**: Codex (independent implementation; Antigravity integrates & verifies)
+- **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after A1 unified workspace commits)
+- **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-b1-native-streaming`
+- **Shared Contract**: `docs/v0.8/CONTRACTS.md` §4
+
+### Objective & Acceptance Criteria
+1. Wire true token-by-token native streaming end-to-end from `LlmProvider::stream()` through `HarnessEngine::run_agent_loop()` to `UiController` (`UiEvent::StreamingDelta`), removing the `complete()` bottleneck documented at `crates/core/src/engine.rs:616-622` and `crates/cli/src/ui_core/protocol.rs:341-346`.
+2. Fix `crates/llm/src/policy_filter.rs` (`ContentPolicyFilterProvider`) to override `LlmProvider::stream()` (it currently falls back to `LlmProvider::stream()` default -> `complete()`, which silently breaks streaming in production via `crates/cli/src/wiring/llm.rs:262`).
+3. Verify `FailoverProviderPool::stream()` and `PrefixStabilityGuard::stream()` preserve prefix/cache discipline and never concatenate partial deltas across retries.
+4. Acceptance gates:
+   - Incremental `TextDelta` and `ReasoningDelta` arrive at `UiEvent::StreamingDelta` **before** model completion.
+   - `ToolCallDelta` does not trigger execution of incomplete tool arguments; tools execute only from the finalized `LlmResponse`.
+   - Final `EventPayload::ModelResponse` is persisted **exactly once** and matches `replay` / `tree`.
+   - Mid-stream cancellation (`CancellationToken`) aborts cleanly with no fake completed `ModelResponse`.
+   - All existing hooks (`before_model`, `wrap_model_call`, `after_model`, `m10_safety_guard`, `m07_deterministic_verifier`) continue to run.
+   - If time permits after streaming is green, inspect `crates/cli/src/wiring/llm.rs:221-226` (same-endpoint failover fallback) and record or fix separately.
+
+### Code Anchors & Boundaries
+- **In Scope**:
+  - `crates/core/src/{engine.rs,executor.rs,model.rs}` (keep `qioqio-core` dependency-free and backward-compatible; additive optional stream callback/channel only)
+  - `crates/llm/src/{policy_filter.rs,failover.rs,prefix_guard.rs,mock.rs}`
+  - `crates/cli/src/interactive/{controller*.rs,turn_exec.rs}`
+  - `crates/cli/src/ui_core/{controller*.rs,protocol.rs}`
+  - Unit & integration tests in `crates/core`, `crates/llm`, `crates/cli`
+- **Out of Scope**:
+  - Do NOT modify `gateway/`, `crates/desktop/`, `crates/qioqiod/`, or root `Cargo.toml` workspace membership.
+  - Do NOT invent a second parallel event log or bypass `PluginManager::dispatch_model_call`.
+
+### Required Verification Commands
+```bash
+RUSTC_WRAPPER="" cargo check --workspace --all-targets
+RUSTC_WRAPPER="" cargo test -p qioqio-core -p qioqio-llm
+RUSTC_WRAPPER="" cargo test -p qioqio-cli --test e2e_delta_modes_swarm
+```
+
+### Delivery Report Format
+Return: commit SHA(s), diff summary, exact test commands + exit codes + counts, any real-model test notes/limitations, and rollback note.
+
+---
+
+## Task Card C1 — ZCode (Recommended): Real ACP Interoperability & Bootstrap Readiness
+
+- **Task ID**: `C1`
+- **Owner**: ZCode (independent research + implementation; Antigravity integrates & verifies)
+- **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after A1 unified workspace commits)
+- **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-c1-real-acp-bootstrap`
+- **Shared Contract**: `docs/v0.8/CONTRACTS.md` §5
+
+### Objective & Acceptance Criteria
+1. Audit and harden real ACP delegation using the existing `crates/adapters/src/acp/` + `crates/cli/src/wiring/acp_exec.rs` + `m11_multi_agent_orchestrator` stack against real locally installed adapters:
+   - `claude-agent-acp` (`/home/hunter/.nvm/versions/node/v24.22.2/bin/claude-agent-acp`)
+   - `pi-acp` (`/home/hunter/.nvm/versions/node/v24.22.2/bin/pi-acp`)
+   - `codex` (`codex app-server` / `codex exec`)
+2. Inspect `backup/h-wip-stash-7ab761f` (specifically `crates/adapters/src/acp/persistent.rs` and `crates/adapters/src/codex_app_server.rs` in commit `c39c2589` / `7ab761f`) and selectively port only clean, tested persistent-session / capability-negotiation / cancellation / subprocess-cleanup improvements (using `acpx` purely as an engineering checklist for single-owner queuing, cancel races, and zombie cleanup — NEVER as a runtime dependency).
+3. Add an offline regression test in `crates/adapters` / `evals` covering the 3-stage delegation loop (`delegate -> fail -> retry -> pass`) using `tests/fixtures/mock_acp_agent.py`.
+4. **Real Delegation Verification (requires user quota confirmation if not already authorized)**:
+   - Run a real delegated task in an isolated temporary git clone (e.g. a small code fix + `cargo test`) via at least one real authorized ACP adapter (`claude-agent-acp` and/or `pi-acp`), verifying: session creation, multi-turn follow-up, permission policy enforcement, cancellation/subprocess cleanup, real git diff inspection, build/test verification, and failure-retry recovery.
+   - Honestly mark any adapter lacking auth/quota as `BLOCKED (auth/quota)` — never claim untested compatibility.
+
+### Code Anchors & Boundaries
+- **In Scope**:
+  - `crates/adapters/src/{acp/*,codex_app_server.rs,lib.rs}`
+  - `crates/plugins/src/m11_multi_agent_orchestrator/`
+  - `crates/tools/src/subagent.rs`
+  - `crates/cli/src/wiring/{acp_exec.rs,acp_guard.rs}`
+  - `profiles/` (ACP adapter templates if needed) & `tests/fixtures/`
+- **Out of Scope**:
+  - Do NOT touch `crates/core/src/engine.rs` (owned by B1), `gateway/`, `crates/desktop/`, or root `Cargo.toml` workspace membership.
+  - Do NOT rewrite `AcpAgentAdapter` from scratch or add `acpx` as a dependency.
+
+### Required Verification Commands
+```bash
+RUSTC_WRAPPER="" cargo check --workspace --all-targets
+RUSTC_WRAPPER="" cargo test -p qioqio-adapters -p qioqio-tools
+python3 -m unittest discover -s tests/fixtures -p 'test_*.py' -v
+```
+
+### Delivery Report Format
+Return: commit SHA(s), inspected adapter versions/capabilities matrix, sanitized real-session transcript/diff/test evidence (or explicit `BLOCKED` reason per adapter), offline test results, and risks.
+
+---
+
+## Task Card D1 — Queued (After A1 + B1): GPUI Desktop Minimal Real Wiring
+
+- **Task ID**: `D1`
+- **Dependencies**: A1 (`qioqiod` + `MultiSessionManager`) & B1 (Native Streaming events)
+- **Scope**:
+  1. Add `qioqio-daemon` & `qioqio-contract` dependencies to `crates/desktop/Cargo.toml`.
+  2. Replace `spawn_mock_turn_stream` (`crates/desktop/src/state/mock_engine.rs`) with real `qioqio_daemon::attach_session` / `DaemonClient` streaming (`EventDelta`, `PendingHitl`, cancel/approve/deny).
+  3. Replace `AgentHttpClient` mock probes (`crates/desktop/src/infra/http_client.rs`) with real authenticated calls to `qioqiod` Gateway Control API (`127.0.0.1:18082`) for Provider CRUD + health/usage.
+  4. Keep mock mode behind an explicit dev/offline flag for unit tests; never treat `DesktopDb` as runtime session authority.
+
+---
+
+## Task Card A2 — Queued (After C1): First Real Self-Hosting Bootstrap Run
+
+- **Task ID**: `A2`
+- **Owner**: Antigravity (using Stable `qioqio-harness` binary in isolated Candidate worktree)
+- **Dependencies**: C1 minimal real ACP pass
+- **Scope**: Launch Stable `qioqio-harness` against an isolated Candidate worktree to complete a real small v0.8 bugfix/feature via real ACP delegation -> diff audit -> `cargo test` -> failure retry if needed -> promote only after independent verification. Record success rate, manual interventions, token/cost, and regressions honestly.
