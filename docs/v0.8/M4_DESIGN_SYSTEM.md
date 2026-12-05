@@ -1,161 +1,235 @@
-# QioQio M4 Unified Desktop — Visual Direction, IA, Design System & Tauri Removal Spec
+# QioQio M4.0 Unified Desktop Design Specification (Rev 2)
 
-Status: **DRAFT — Awaiting User Sign-Off (Design-First Gate before M4 Coding)**
-Date: 2026-12-05 | Owner: Antigravity (Maintainer)
-
-> Per project policy (2026-12-05): Tauri Dashboard migration, GPUI real-data wiring, visual refinement, and full Tauri dependency removal are executed as **one unified product design process** — no "migrate first, rewrite UI later".
+Status: **REVISED FOR DESIGN REVIEW — No large-scale production UI coding until approved**
+Date: 2026-12-05 | Maintainer: Antigravity | Runtime Baseline: `gpui-kit = "=0.11.0"` (unchanged)
 
 ---
 
-## 1. Visual Direction ("Quiet Instrument Panel")
+## 1. Product Positioning & Revised Information Architecture (IA)
 
-Unify the existing T3 Code GPUI Workbench (`crates/desktop/src/theme/t3_theme.rs`) and Gateway Control Panel (`gateway/app/DESIGN.md`) under a single visual language:
+QioQio's product identity is an **All-in-One AI Workspace**, NOT a network control panel with an attached coding chat. Features are organized by **user intent**, never by whether the backing API lives in Harness or Gateway.
 
-1. **Precision Dark-First, Native Light Parity**:
-   - **Dark (Default)**: True `#000000` canvas & rail, `#111113` primary card surface, `#161619` elevated modal/drawer surface, `white/8%` (`rgba(255,255,255,0.08)`) hairline borders, `#3b63f6` action accent.
-   - **Light**: `#ffffff` canvas, `#fafafa` rail/sidebar, `#f4f4f5` primary surface, `#e4e4e7` borders, `#3b63f6` accent.
-2. **Calm When Healthy, Unmistakable When Degraded** (inherited from `gateway/app/DESIGN.md`):
-   - Normal Gateway / Proxy / Upstream health compresses into **one compact 3-dot status pill** in the 48px top chrome (`GW · Proxy · Net`).
-   - Only when a subsystem degrades, an unauthorized proxy change occurs, or a high-risk approval is pending does a **global top Anomaly / Action Banner** slide in with one-click recovery.
-3. **Honest Telemetry & Zero Fabricated Numbers**:
-   - Unknown pricing renders `unpriced` (never `$0.00`).
-   - Unattributed network traffic renders `Unknown Source` (never guessed).
-   - Unavailable platform features (e.g., per-process bypass under system proxy) render disabled with a concrete one-line reason and direct alternative link.
-4. **Known Visual Defect Logged for Fix in M4 Phase 4.1**:
-   - Observed in live Wayland screenshot (`qioqio_desktop_linux_live.png`): inline-code paragraphs inside `messages_timeline.rs` slightly clip at the right container boundary (`...diff viewport accordin`). Fix via proper `min_w_0()` + `flex_wrap()` / soft-wrap container constraints in the unified Markdown renderer.
+### 1.1 Single Primary Navigation (Left Icon Rail Only — Zero Duplicate TitleBar Switcher)
 
----
+The collapsible Left Icon Rail (default `48px`, hideable) is the **sole primary switcher**, containing **4 calm top-level destinations**:
 
-## 2. Unified Information Architecture (IA)
-
-Replace ad-hoc Gateway controls buried inside `SettingsModal` / `DevPanel` with **one coherent multi-surface workspace** inside the single `qioqio-desktop` window:
-
-```text
-+---------------------------------------------------------------------------------+
-| 48px Unified TitleBar: [Mode Switcher]  Context Breadcrumb   [GW·Proxy·Net Pill] [⌘K] [Dock] |
-+---------------------------------------------------------------------------------+
-| [Global Anomaly / Pending Approval Banner — hidden when healthy]                |
-+--------+------------------+------------------------------------+----------------+
-| 48px   | 260px Context    | Primary Canvas (flex_1, min_w_0)   | Optional 360px |
-| Icon   | Sidebar          |                                    | Right Dock     |
-| Rail   |                  |                                    |                |
-|        | (Mode-scoped)    |                                    |                |
-| [Code] | • Live qioqiod   | • Chat Timeline + WorkLog +        | • Diff Panel   |
-|        |   Sessions       |   Composer + Inline HITL Cards     | • Terminal     |
-|        | • Projects &     |                                    | • Dev Panel    |
-|        |   Threads        |                                    |   (dev flag)   |
-|        |                  |                                    |                |
-| [Net]  | • Control Center | • Agent Dock + Live Traffic Table  | • Agent/Rule/  |
-|        | • Traffic & Cost | • Routing Rules (ordered + test)   |   Request      |
-|        | • Routing Rules  | • Providers & Models (master/det.) |   Inspector    |
-|        | • Providers      | • Agents / Endpoints / Bypass      |   Drawer       |
-|        | • Agents/Access  | • Network Diagnostics & Recovery   |                |
-|        | • Diagnostics    |                                    |                |
-|        |                  |                                    |                |
-| [Appr] | • Pending Queue  | • Shared Approval Center (D12):    | • Payload &    |
-|        | • Recent History |   Harness Tool HITL + Gateway      |   Policy Trace |
-|        |                  |   Capability Ask in one unified    |                |
-|        |                  |   AllowOnce / Session / Deny queue |                |
-|        |                  |                                    |                |
-| [Cfg]  | • Appearance     | • General, Auth Migration Status,  |                |
-|        | • Auth & Keys    |   Gateway Ports, Privacy/Logs,     |                |
-|        | • Storage/TOML   |   Worktrees, Advanced (collapsed)  |                |
-+--------+------------------+------------------------------------+----------------+
-```
-
-### Key IA Rules
-- **No Dual Sidebar Clutter**: The 48px left Icon Rail switches primary workspace (`Code` / `Network` / `Approvals` / `Settings`). Each mode owns its 260px context sidebar cleanly.
-- **Zero-Click Awareness Across Modes**:
-  - `Approvals` rail icon shows an amber numeric badge whenever *either* Harness HITL or Gateway capability approvals are pending.
-  - Top bar `GW · Proxy · Net` pill is always visible across all modes and jumps directly to `Network -> Diagnostics` on click.
-  - `DevPanel` moves behind an explicit developer toggle (`Ctrl+Shift+D` / `dev_panel_open_on_start = false` by default for production users, kept enabled for dev presets).
-
----
-
-## 3. Lightweight Design System Tokens (`crates/desktop/src/theme/tokens.rs`)
-
-Keep the Design System intentionally small and strict — **no arbitrary one-off pixel values or raw hex colors in page views**:
-
-### 3.1 Color Tokens (`QioQioPalette`, evolving `T3Palette`)
-- **Surfaces**: `bg_canvas`, `bg_rail`, `bg_sidebar`, `bg_surface`, `bg_surface_elevated`, `bg_code`, `bg_row_hover`, `bg_row_active`
-- **Borders**: `border_subtle` (dividers), `border` (cards/inputs), `border_focus` (active ring)
-- **Typography**: `text_primary`, `text_secondary`, `text_muted`
-- **Semantic Status**: `accent`/`accent_soft` (active/streaming), `success`/`success_soft` (healthy/verified), `warning`/`warning_soft` (approval/degraded), `danger`/`danger_soft` (error/high-risk/blocked), `purple`/`purple_soft` (thinking/plan)
-
-### 3.2 Spacing & Radius Scale
-| Token | Value | Use |
-|---|---|---|
-| `SPACE_XS` / `SM` / `MD` / `LG` / `XL` | `4 / 8 / 12 / 16 / 24 px` | Element gaps, card padding, section rhythm |
-| `RADIUS_SM` / `MD` / `LG` / `PILL` | `4 / 6 / 10 / 999 px` | Inline badges, buttons/rows, cards/modals, pills |
-| `CHROME_HEIGHT` | `48 px` | Unified TitleBar & sidebar top header |
-| `RAIL_WIDTH` | `48 px` | Primary workspace Icon Rail |
-| `INSPECTOR_WIDTH` | `360 px` | Right detail/diff/inspector dock |
-
-### 3.3 Typography Scale
-| Role | Size | Weight | Font |
+| # | Primary Mode | Sub-Navigation (Context Sidebar, resizable default `260px`) | Product Scope & Future Extension Hooks |
 |---|---|---|---|
-| `PageTitle` | `15 px` | Semibold | UI Sans |
-| `SectionHeading` | `12 px` | Semibold (uppercase muted `10.5 px` for micro-labels) | UI Sans |
-| `Body` | `13 px` | Regular | UI Sans |
-| `Meta / Caption` | `11 px` | Regular / Medium | UI Sans |
-| `Code / Telemetry` | `12 px` | Regular (tabular alignment for ports/tokens/ms) | Monospace |
+| 1 | **Workspace** | • **Live `qioqiod` Sessions** (auto-discovered)<br>• **Projects & Threads** (Workbench / Tree)<br>• *(Future IA slot: General AI Chat, Super Goals — reserved structurally, NOT built in M4)* | Primary Agent Coding Workbench: Chat Timeline, Composer, Tool Calls, WorkLog, inline HITL approvals, Diff Panel, Embedded Terminal |
+| 2 | **Resources** | • **Providers & Accounts** (Gateway registry, Keychain status, Coding Plans / Subscriptions)<br>• **Models & Routing** (Model Catalog, Aliases, Ordered Routing Rules + Dry-Run)<br>• **Usage & Cost** (Token/Request analytics, honest `unpriced` reporting, Request Log) | All model supply, credentials, routing policies, and cost/traffic observability — unified regardless of Harness vs Gateway backend |
+| 3 | **Integrations** | • **External Agents** (Detected apps/CLIs, Agent Dock / Policy, Unknown Sources)<br>• **Skills & MCP** (Local/Gateway skills, External MCP servers, Capability governance)<br>• **Browser Extension** (Pairing status, tab bridge, workspace disclosure boundary)<br>• **Endpoints & Bypass** (LLM Endpoint whitelist, Domain bypass list) | Everything connecting QioQio to external tools, agents, and browsers |
+| 4 | **Settings** | • **General & Appearance** (QioQio Midnight / Cream, density, layout reset)<br>• **Security & Approvals** (Unified Auth authority/migration + **Full Approvals History**)<br>• **System Service** (`qioqiod` mode, launchd/systemd status, restart, close-to-tray behavior)<br>• **Network & Diagnostics** (Optional System Proxy takeover, CA status, 7-point health checks, proxy snapshot diff & guarded recovery)<br>• **Advanced & Storage** (Collapsed by default: ports, TOML, SQLite cache stats, Dev Panel toggle) | System-level configuration, safety controls, optional network takeover, and diagnostics |
+
+### 1.2 Independent Judgment on Approvals & TitleBar Layout
+
+- **Why Approvals is NOT a 5th Top-Level Rail Item**:
+  Approvals are interrupt-driven actionable tasks, not a static browsing destination. Giving Approvals a permanent rail slot either sits empty 95% of the time or pulls users out of their active session. Instead, we use a **3-point approval pattern**:
+  1. **In-Session Inline Approval Card**: Harness tool HITL renders directly inside the active Workspace thread timeline where context lives.
+  2. **Global Pending Approvals Trigger (TitleBar)**: A compact amber pill (`N Pending`) appears in the TitleBar whenever *either* Harness HITL or Gateway capability approvals are pending, opening a non-destructive right **Approvals Sheet** (`gpui_kit::component::sheet::Sheet`) without losing the current screen.
+  3. **Full Approvals History Page**: Permanently reachable under `Settings -> Security & Approvals` (and via `"View History →"` at the bottom of the Approvals Sheet).
+- **Zero Duplicate Navigation in TitleBar (`44px–48px`)**:
+  - **Left**: Brand mark (only when Rail collapsed) + Context Breadcrumb (`Workspace / Project / Thread`, or `Resources / Providers`). **No Mode Switcher tabs in TitleBar.**
+  - **Right**: `[Pending Approvals Pill (only when >0)]` · `[Compact Health Triplet Pill]` · `[⌘K Command Palette]` · `[Right Dock / Terminal Toggles]`.
 
 ---
 
-## 4. Shared GPUI Component Specification (`crates/desktop/src/ui/kit/`)
+## 2. Brand Identity & Visual Direction — "Warm Native Tech"
 
-All migrated Gateway views AND refreshed Code views MUST compose from these 8 shared primitives (built on `gpui-kit 0.11.0`, zero inline ad-hoc card/badge duplication):
+Anchored directly to the existing **QioQio Cat-Q Logo** (`gateway/app/src-tauri/icons/icon.png`), shifting away from stark `#000000` OLED black + generic high-saturation `#3b63f6` tech blue toward a **warm, restrained, native-grade workbench** (referencing Zed's native crispness, Linear's visual consistency, Raycast's tactile interaction detail, and Bear's restrained warmth).
 
-1. **`SurfaceCard`**: Standard bordered card (`bg_surface`, `border`, `RADIUS_LG`, `SPACE_MD` padding) with optional header row (`title`, `subtitle`, `trailing actions`).
-2. **`StatusBadge` & `HealthTripletPill`**:
-   - `StatusBadge(Tone::{Neutral, Accent, Success, Warning, Danger}, label)`
-   - `HealthTripletPill`: The 3-independent-dot `GW · Proxy · Net` pill (never collapses 3 independent failure modes into 1 green dot).
-3. **`AnomalyBanner`**: Global full-width warning/danger strip with message + primary recovery CTA + dismiss/details link.
-4. **`ListRow`**: Unified clickable/hoverable row (`bg_row_hover` / `bg_row_active`, leading icon/dot, title + subtitle with `.min_w_0().truncate()`, trailing status + action slot).
-5. **`KeyValueGrid`**: Clean 2-column metadata grid for Inspector drawers (ports, PID, protocol, model, latency, token counts).
-6. **`FilterBar`**: Compact search + segmented filter pills (`All`, `Modified`, `Errors`, etc.) for Traffic, Rules, and Threads.
-7. **`ApprovalActionCard`**: Shared D12 approval card rendering both Harness tool HITL (`PendingHitl`) and Gateway capability asks (`GatewayCapabilityApproval`) with unified `Allow Once` / `Allow Session` / `Deny` actions and explicit risk/side-effect callout.
-8. **`EmptyState`**: Consistent centered icon + explanation + primary CTA when a list (sessions, providers, rules, approvals) is empty or `qioqiod` is not running.
+### 2.1 Logo & Asset Governance
+- **Preserve the official Cat-Q logo untouched** — never redraw or stylize it into cartoon/mascot illustrations.
+- **Asset migration in M4.3** (`gateway/app/src-tauri/icons/` → `crates/desktop/assets/`):
+  - App Icons: `icon.png`, `icon.icns`, `icon.ico`, `32x32.png`, `128x128.png`, `128x128@2x.png`
+  - Monochrome Tray Templates: `tray-template.svg`, `tray-template.png`, `tray/{idle,sleep,alert}.png` + animation frames
+- **Restraint Rule**: Brand Mocha (`#7D5C51`/`#B39583`) and Brand Peach (`#F1B1A4`/`#EAB0A3`) are strictly micro-accents (onboarding welcome mark, subtle highlight dots, brand badges). **Never** flood work surfaces with pink/brown or use Peach for errors.
 
----
+### 2.2 Visual Direction Comparison (Before vs M4 Warm Native Tech)
 
-## 5. Legacy Tauri Dashboard Migration & Complete Tauri Removal Plan
-
-### 5.1 Page-by-Page Disposition (`gateway/app/src/pages/` -> `crates/desktop/`)
-
-| Legacy Tauri Page | Disposition in M4 GPUI | Live Backend API (Already Exists in `qioqiod`) |
+| Dimension | Legacy v0.7/D1–D3 (T3 Code Clone) | M4 Revised (**Warm Native Tech**) |
 |---|---|---|
-| `Home.tsx` (Control Center + Agent Dock + Recent Requests) | **Migrate → `Network -> Control Center`** | `GET /api/status`, `/api/discovery`, `/api/requests?limit=12`, `/api/rules` |
-| `Traffic.tsx` (Requests + Usage) | **Migrate → `Network -> Traffic & Cost`** | `GET /api/requests`, `/api/requests/{id}`, `/api/usage` |
-| `Routing.tsx` (Ordered Rules + Dry-Run) | **Migrate → `Network -> Routing Rules`** | `GET/POST/PATCH/DELETE /api/rules`, `POST /api/rules/reorder`, `/api/rules/dry-run` |
-| `Providers.tsx` (Providers + Models + Keychain status) | **Migrate → `Network -> Providers`** | `GET/POST/PATCH/DELETE /api/providers`, `PUT/DELETE /api/providers/{id}/key`, `POST .../test`, `/api/models` |
-| `Agents.tsx` (Agents / Unknown / Endpoints / Bypass) | **Migrate → `Network -> Agents & Access`** | `/api/discovery`, `/api/agents/unknown`, `/api/endpoints`, `/api/bypass` |
-| `Capabilities.tsx` (Tools / Skills / Approvals) | **Split → `Approvals` (shared queue) + `Network -> Capabilities`** | `/api/capabilities/snapshot`, `/api/capabilities/approvals`, `/api/capabilities/approvals/{id}/decide` |
-| `Diagnostics.tsx` (Health / Proxy Diff / Checks / Recovery) | **Migrate → `Network -> Diagnostics`** | `GET /api/status`, `/api/diagnostics/checks`, `/api/diagnostics/events`, `/api/ingress` |
-| `Settings.tsx` | **Merge → Unified `Settings` mode** | `GET/PATCH /api/settings`, `DesktopConfig`, `auth status` |
-| `DesignNotes.tsx` | **Retire** (superseded by this spec) | — |
+| Dark Canvas / Surface | Pure `#000000` / `#111113` (harsh cold contrast) | **QioQio Midnight**: `#15181D` / `#20242B` (ink-charcoal with warm ivory text `#F3ECE3`) |
+| Light Canvas / Surface | Generic `#FFFFFF` / `#F4F4F5` (cool zinc) | **QioQio Cream**: `#FAF7F2` / `#FFFCF8` (warm paper cream with ink text `#22252C`) |
+| Primary Interactive Accent | Generic `#3B63F6` neon blue | Logo **Qio Cat-Eye Blue**: `#78B4E5` (Midnight, `OnAccent #141A20`) / `#326DA0` (Cream, `OnAccent #FFFFFF`) |
+| Theme Engine | Parallel `T3Palette` struct duplicating colors | **Native `gpui-kit 0.11.0` `ThemeColor`** as primary authority + minimal `QioQioBrandExt` (8 tokens) |
+| Navigation | Gateway buried in `SettingsModal` & `DevPanel` | Unified 4-mode AI Workspace (`Workspace` / `Resources` / `Integrations` / `Settings`) |
 
-### 5.2 Complete Tauri Dependency Removal (M4 Phase 4.2 Exit Gate)
+### 2.3 QioQio Signature Themes (Mapped Directly onto `gpui-kit 0.11.0` `ThemeColor`)
 
-Once every row marked **Migrate** above is live-wired in GPUI, verified via automated Wayland screenshot pipeline (`scripts/ui_screenshot_suite.sh` capturing all 4 modes + dark/light themes), and verified on macOS:
+All primary text/surface pairings verified to exceed **WCAG AA (≥4.5:1)**, with primary copy at **AAA (≥14:1)**:
 
-1. **Remove Legacy Tauri Crate & Web Frontend**:
-   - Remove `gateway/app/src-tauri/` (`tauri = "2"`, `tauri-build = "2"`, `tauri-plugin-log = "2"`).
-   - Remove `gateway/app/` React/Vite/Tauri shell (preserving `gateway/extension/` MV3 browser extension untouched!).
-2. **Clean Workspace & Packaging**:
-   - Remove `gateway/app/src-tauri` from root `Cargo.toml` `exclude` list.
-   - Update `gateway/packaging/` build scripts (`build-app.sh`, `build-release.sh`, `dev-app.sh`) to bundle `qioqio-desktop` + `qioqiod` + `qioqio-harness` directly with zero Tauri/WebView dependencies.
-3. **Verification Gate for Tauri Removal**:
-   - `rg -n "tauri" Cargo.toml crates/ gateway/crates/ .github/` returns **zero active build/runtime dependencies** (historical docs/CHANGELOG references excluded).
-   - Full `cargo check --workspace --all-targets`, `cargo clippy`, `cargo test`, and automated GPUI multi-screen screenshot checks pass 100%.
+| Semantic Role | `gpui-kit` `ThemeColor` Field | **QioQio Midnight** (Default Dark) | **QioQio Cream** (Light) | Contrast Check |
+|---|---|---|---|---|
+| Canvas | `background` | `#15181D` | `#FAF7F2` | Base |
+| Sidebar / Rail | `sidebar`, `title_bar` | `#191C21` | `#F1ECE5` | Base |
+| Card / Surface | `group_box`, `secondary`, `list` | `#20242B` | `#FFFCF8` | Elevated |
+| Elevated Popover | `popover` | `#292E36` | `#FFFFFF` | Floating |
+| Hover / Active Row | `list_hover`, `accent` | `#252A31` | `#EAE5DD` | Subtle lift |
+| Primary Border | `border`, `input`, `sidebar_border` | `#3D424B` | `#DCD3C9` | Clear hairline |
+| Primary Text | `foreground`, `sidebar_foreground` | `#F3ECE3` | `#22252C` | ~15.1:1 / ~14.4:1 (AAA) |
+| Muted Text | `muted_foreground` | `#969BA3` | `#62666C` | ~5.6:1 / ~5.6:1 (AA+) |
+| Primary Accent | `primary`, `button_primary`, `ring` | `#78B4E5` | `#326DA0` | ~8.3:1 / ~5.4:1 (AA+/AAA) |
+| On Primary Accent | `primary_foreground`, `button_primary_foreground` | `#141A20` | `#FFFFFF` | Paired above |
+| **Semantic: Success** | `success` | `#4ADE80` | `#15803D` | Independent of brand |
+| **Semantic: Warning** | `warning` | `#FBBF24` | `#B45309` | Independent of brand |
+| **Semantic: Danger** | `danger` | `#F87171` | `#DC2626` | Clearly distinct from Peach |
+| **Semantic: Info** | `info` | `#78B4E5` | `#326DA0` | Aligns with Qio Blue |
+
+**Minimal Product-Only Extension (`QioQioBrandExt`, 10 fields only — no parallel theme engine)**:
+- `code_bg`: `#111419` (Midnight) / `#F0EBE4` (Cream)
+- `subtle_border`: `#2B3037` / `#E9E2D9`
+- `secondary_text`: `#BFC1C6` / `#545B65` (~8.6:1 / ~6.7:1)
+- `accent_soft`: `#263748` / `#E3EDF5`
+- `brand_peach`: `#EAB0A3` / `#F1B1A4` *(brand micro-accent only, NEVER danger/error)*
+- `brand_mocha`: `#B39583` / `#805D50` *(brand micro-accent only)*
+- `thinking`: `#C084FC` / `#7E22CE` (independent reasoning state)
+- `streaming`: `#78B4E5` / `#326DA0` (active token stream)
+- `diff_add_bg/fg`, `diff_del_bg/fg`: tuned softly to Midnight & Cream surfaces.
 
 ---
 
-## 6. Execution Phases & Multi-Agent Parallel Split (After Sign-Off)
+## 3. Primary Workbench Experience & Responsive Layout
 
-| Phase | Scope | Owner(s) |
+### 3.1 Flexible, Resizable, Persistent Layout (Using `gpui-kit::component::resizable`)
+- **Candidate Defaults (NOT locked constants)**:
+  - Left Rail: `48px` (collapsible via `Ctrl+Shift+R`)
+  - Context Sidebar: `260px` default, draggable `200px–380px`, collapsible (`Ctrl+B`)
+  - Right Dock / Inspector: `360px` default (`420px` for Diff), draggable `280px–640px`, collapsible
+  - Bottom Terminal Drawer: `220px` default, draggable `140px–480px`, collapsible (`Ctrl+J`)
+- **Minimum Main Canvas Guarantee**: Primary workspace canvas enforces `min_w(px(480.0))`. Below `1120px` window width, Right Inspector automatically converts to a non-blocking overlay `Sheet` so Chat/Tables never crush.
+- **Persistence**: Widths, collapsed states, active theme (`Midnight`/`Cream`), density, and terminal height persist cleanly to `DesktopConfig` (`desktop.toml`).
+
+### 3.2 Agent Coding Workbench Priorities (Not Just Gateway Migration)
+1. **Chat Timeline & Long-Session Scrolling**:
+   - Use `gpui_kit::component::virtual_list` / `message_scroller` for smooth 1000+ item long-session scrolling without frame drops, with sticky "Jump to Latest" button when scrolled up.
+   - **Fix Inline-Code / CJK Wrapping Defect**: Replace unrestrained horizontal flex spans in `messages_timeline.rs` with `TextView::markdown` or properly wrapped `min_w_0()` text blocks so Chinese/English mixed paragraphs with inline code never clip at the right edge (verified via Wayland screenshot!).
+2. **Streaming Output & Reasoning**:
+   - Live `Thinking` accordion (collapsible, violet `thinking` indicator, elapsed timer) + live `Streaming` markdown body (cat-eye blue pulse dot) with zero duplicate commit when finalized.
+3. **Tool Call & WorkLog**:
+   - Compact collapsible step rows (`Read`, `Search`, `Edit +18 -5`, `Bash` duration ms) with expandable output drawer and direct `"Open in Diff"` / `"Open in Terminal"` links.
+4. **Composer**:
+   - Multi-line CJK/grapheme-safe input with `@file` / `$skill` / `/command` popups, context chips, model/effort/work-mode selectors, queued follow-up pill strip while streaming, and instant `Cancel` button.
+5. **Diff & Embedded Terminal**:
+   - Reuse `gpui_kit::component::diff` / existing unified/split diff scoped by turn checkpoints; keep real `alacritty_terminal` drawer synced to QioQio Midnight/Cream ANSI palettes.
+
+---
+
+## 4. `gpui-kit 0.11.0` Reuse Inventory vs Necessary Product Extensions
+
+Verified directly against `gpui-kit 0.11.0` (`gpui-component 0.11.0`) in the workspace Cargo registry — **zero dependency upgrades, zero parallel widget rewrites**:
+
+| Need | Reuse Directly from `gpui-kit 0.11.0` | Thin Product Wrapper Needed? |
 |---|---|---|
-| **M4.0 (This Doc)** | Visual Direction, IA, Design System, Component Spec & Tauri Removal Plan | Antigravity → **User Sign-Off** |
-| **M4.1 Foundation** | `theme/tokens.rs` + `ui/kit/` 8 shared primitives + 48px Icon Rail + Global `HealthTripletPill` & `AnomalyBanner` + Markdown wrap fix + automated Wayland screenshot script | Antigravity (Mainline) |
-| **M4.2 Network Views** | Migrate Control Center, Traffic & Cost, Routing Rules, Providers, Agents/Access, Diagnostics onto `ui/kit/` + live `qioqiod` APIs | Parallelizable across Antigravity / Codex / ZCode (clean per-page file ownership) |
-| **M4.3 Shared Approvals & Tauri Removal** | Unified `Approvals` mode (Harness HITL + Gateway Ask), packaging update, delete `gateway/app/` + `src-tauri`, zero-Tauri CI gate + full multi-screen Wayland & macOS verification | Antigravity (Maintainer) |
+| Theme & Dark/Light Mode | `component::theme::{Theme, ThemeColor, ThemeMode, ActiveTheme}` | **Only** `apply_qioqio_theme()` + 10-field `QioQioBrandExt` |
+| Resizable Split Panes | `component::resizable::{h_resizable, v_resizable, ResizablePanel, ResizableState}` | None (persist widths to `DesktopConfig`) |
+| Cards / Sections | `component::group_box::{GroupBox, GroupBoxVariants}` | None |
+| Global Banners / Alerts | `component::alert::{Alert, AlertVariant}` (`.banner()`) | Thin `HealthBanner` binding 7-state model |
+| Badges / Status Tags | `component::tag::{Tag, TagVariant}`, `component::badge::Badge` | Thin `HealthTripletPill` (3 independent status dots) |
+| Tabs / Segmented Controls | `component::tab::{TabBar, Tab, TabVariant}` | None |
+| Tables & Virtual Lists | `component::table::Table`, `component::list::List`, `component::virtual_list` | None |
+| Key-Value Metadata | `component::description_list::{DescriptionList, DescriptionItem}` | None |
+| Drawers / Modals / Palette | `component::sheet::Sheet`, `component::dialog::Dialog`, `component::command::Command` | None |
+| Forms & Settings | `component::form`, `component::setting`, `component::input`, `component::switch`, `component::select`, `component::button` | None |
+| Empty / Loading States | `component::empty::Empty`, `component::skeleton`, `component::spinner::Spinner` | None |
+| Markdown / Code / Diff | `component::text::TextView`, `component::diff`, `component::highlighter` | Domain renderer for `WorkLog` & `ApprovalCard` |
+| **Product-Specific Only** | — | 1) `HealthTripletPill` (7-state semantics)<br>2) `UnifiedApprovalCard` (distinct Harness vs Gateway badges/scope/TTL)<br>3) `AgentWorkLogCard` (Harness step + diff jump)<br>4) `BrandMark` (official unredrawn Cat-Q PNG) |
+
+---
+
+## 5. Health State & Unified Approval Semantics
+
+### 5.1 Seven-State Health Model (Never Collapse Optional/Off Into Fault!)
+
+Every subsystem (`Gateway`, `System Proxy`, `Upstream Network`, `qioqiod Harness`) reports one of **7 explicit states**:
+
+| State | Visual Indicator | Triggers Global Banner? | Meaning |
+|---|---|---|---|
+| `Healthy` | Green dot (`success`) | Never | Running and verified |
+| `OffByUser` | Neutral hollow dot (`muted`) | Never | User explicitly paused/stopped (e.g. proxy off) |
+| `NotEnabled` | Neutral dim dot (`muted`) | **Never** | Optional feature not enabled (e.g. Harness-only mode without system proxy) |
+| `Initializing` | Blue spinner/pulse (`info`) | Never | Starting up / binding ports / loading |
+| `Degraded` | Amber dot (`warning`) | Only if actionable | Partial failure (e.g. one upstream failing, proxy tampered externally) |
+| `Fault` | Red dot (`danger`) | **Yes** | Process crashed, port conflict, or proxy broken |
+| `Unknown` | Gray `?` dot (`muted`) | Only if `qioqiod` expected | Daemon unreachable / telemetry stale |
+
+- **Guarded One-Click Recovery**: Recovery actions in banners/Diagnostics strictly respect existing snapshot diff preview + confirmation + rollback safety (`inspect_local_proxy_recovery` / `emergency_restore_proxy_local` when daemon is down).
+
+### 5.2 Unified Approval Display — Preserving Distinct Execution Semantics
+
+Both Harness and Gateway approvals share **one visual card layout** (`UnifiedApprovalCard`) and appear in the **same global Pending Queue**, while explicitly preserving their different trust/lifetime contracts (never flattened into one fake permission model):
+
+| Attribute | Harness Tool HITL (`PendingHitl`) | Gateway Capability Ask (`GatewayCapabilityApproval`) |
+|---|---|---|
+| Origin Badge | `Harness · Tool` (Qio Blue) | `Gateway · Capability` (Brand Mocha) |
+| Scope & Target | Session ID, tool name, command/path diff preview, high-risk reason | Capability kind/name, agent/site domain, side-effects hint, immutable capability version + revision |
+| Valid Decisions | `Allow Once`, `Allow Session` (where policy permits), `Deny` | `Allow Once`, `Allow Session`, `Allow Persist`, `Deny Once`, `Deny Persist` |
+| Timeout / Fail-Closed | Blocks active agent turn until decided or cancelled | Server-enforced expiry (`expires_at`); fails closed if expired/cancelled/policy-revoked |
+
+---
+
+## 6. Comprehensive Tauri Migration & Removal Acceptance Matrix (M4.3 Gate)
+
+### 6.1 UI Page & Split/Merge Completeness
+
+| Legacy Tauri Page (`gateway/app/src/pages/`) | Disposition | Target in GPUI Desktop | Functional Verification Criteria (Not Screenshot-Only) |
+|---|---|---|---|
+| `Home.tsx` | **Split** | `Integrations -> External Agents` (Agent Dock) + `Resources -> Usage & Cost` (Recent Requests) + TitleBar `HealthTripletPill` | Live `GET /api/discovery`, `/api/status`, `/api/requests`, quick policy override → `Saved -> Verified` loop |
+| `Traffic.tsx` | **Migrate** | `Resources -> Usage & Cost` (Requests Table + Detail Drawer + Usage) | Filter/search/detail fetch (`GET /api/requests`, `/api/requests/{id}`, `/api/usage`), honest `unpriced` |
+| `Routing.tsx` | **Migrate** | `Resources -> Models & Routing` | Create/edit/enable/disable/reorder/delete rules + live `POST /api/rules/dry-run` |
+| `Providers.tsx` | **Migrate** | `Resources -> Providers & Accounts` | CRUD providers, write/delete Keychain key (never echo plaintext), `POST .../test`, model catalog & subscriptions |
+| `Agents.tsx` | **Migrate** | `Integrations -> External Agents` & `Endpoints & Bypass` | Agent profiles, unknown-agent convert/ignore, Endpoint whitelist CRUD, Bypass list CRUD |
+| `Capabilities.tsx` | **Split** | `Integrations -> Skills & MCP` + Global Approvals Sheet / `Settings -> Security & Approvals` | Capability scan/toggle, MCP connect/disconnect, live approval decide (`allow_once`/`deny_once`) |
+| `Diagnostics.tsx` | **Merge** | `Settings -> Network & Diagnostics` | Live 7-point `POST /api/diagnostics/checks`, proxy current-vs-backup diff, guarded restore |
+| `Settings.tsx` | **Merge** | `Settings -> General / System Service / Advanced` | `GET/PATCH /api/settings`, `closeBehavior`, ports, privacy/storage clear, `auth status` & migration |
+| `DesignNotes.tsx` | **Retire** | Superseded by `docs/v0.8/M4_DESIGN_SYSTEM.md` | N/A |
+
+### 6.2 Non-Page Tauri Responsibilities (`gateway/app/src-tauri/src/` & `gateway/packaging/`)
+
+Every non-UI duty previously owned by `qioqio-app` MUST be cleanly owned before deleting `src-tauri`:
+
+| Non-Page Responsibility | Legacy Tauri Owner | M4.3 Unified Native Owner & Verification |
+|---|---|---|
+| Single-instance lock (`fs2`) | `src-tauri/src/instance.rs` | Port cleanly into `crates/desktop/src/infra/instance.rs` (same lock file semantics; unit-tested) |
+| Daemon token & bridge discovery | `refresh_bridge` in `src-tauri/src/lib.rs` | Already in `DesktopConfig::resolve_gateway_endpoint()` + `qioqiod-sessions.json` auto-discovery; extend to read daemon `settings.json` read-only |
+| Window `closeBehavior` (`hide` vs `quit`) | `src-tauri/src/lib.rs` | Handle GPUI window close request honoring `closeBehavior`; closing UI never kills `qioqiod` |
+| System tray / menu bar (`tray-icon`) | `src-tauri/src/tray_animator.rs` | Move `tray_animator` + `tray-icon` integration into `crates/desktop/src/infra/tray.rs` (feature-gated/platform-safe; reuses official `tray-template.png` & frames in `crates/desktop/assets/`) |
+| Offline emergency proxy recovery | `inspect_local_proxy_recovery`, `emergency_restore_proxy_local` | Direct Rust call from `crates/desktop` to `qioqio-platform` (works even when `qioqiod` is dead; tested against `FakeSystemProxyBackend`) |
+| Native file / folder pickers | `pick_agent_path`, `pick_workspace_directory` | Native GPUI `cx.prompt_for_paths(...)` (already built into GPUI!) |
+| Daemon service restart (`launchctl`/`systemctl`) | `restart_daemon` | Move helper to `crates/desktop/src/infra/service.rs` (platform-guarded; tested dry-run) |
+| Browser extension OAuth / pairing handoff | `take_pending_extension_login` + `/api/extension/pair/*` | Wire pairing UI in `Integrations -> Browser Extension` against `qioqiod` Control API; `gateway/extension` `bun test` stays 100% green |
+| Brand & tray icon assets | `gateway/app/src-tauri/icons/` | Relocate intact into `crates/desktop/assets/icons/` before deleting `src-tauri` |
+| Build, install, upgrade & uninstall scripts | `gateway/packaging/*.sh`, `launchd/` | Update `build-app.sh` / `build-release.sh` / `dev-app.sh` / `verify-bundle.sh` to package `qioqio-desktop` + `qioqiod` + `qioqio-harness` |
+
+### 6.3 M4.3 Hard Removal & Rollback Gates
+1. **Explicit Pre-Removal Rollback Anchor**: Tag/branch `backup/pre-tauri-removal-<sha>` before deleting `gateway/app/`.
+2. **Real Dependency Tree & Artifact Verification** (not just string grep):
+   - `cargo tree --workspace` contains **zero** `tauri`, `tauri-build`, `tauri-runtime`, `wry`, or `tao` nodes.
+   - Root `Cargo.toml` removes `gateway/app/src-tauri` from `exclude`.
+   - Built release binaries (`qioqio-desktop`, `qioqiod`, `qioqio-harness`) and packaging bundles contain zero WebView/Tauri runtime artifacts.
+3. **Browser Extension Integrity Gate**: `(cd gateway/extension && bun test)` passes 100% unchanged.
+4. **Functional + Visual Acceptance**: All automated Rust/E2E/eval suites pass AND multi-screen GPUI screenshot verification passes across Midnight & Cream.
+
+---
+
+## 7. Continuous Visual Feedback Loop (Daily Development Standard)
+
+Real GPUI screenshot capture is built into **daily M4 development**, not left to the end:
+
+1. **Automated Capture Harness (`scripts/ui_visual_check.sh`)**:
+   - Boots isolated `qioqiod` (`--ephemeral-ports --insecure-test-keychain`) + `qioqio-desktop` on Linux KWin Wayland (`wayland-0`), drives deterministic preview/fixture states, and captures PNGs via `spectacle -b -n -a -o`.
+2. **Required Visual Coverage Matrix**:
+   - **Themes**: `QioQio Midnight` AND `QioQio Cream`
+   - **Window Sizes**: `1440×900` (standard desktop) AND `1080×720` (compact / inspector-as-sheet breakpoint)
+   - **Content & Edge States**: Chinese/English long text & inline code wrapping, live streaming/thinking, WorkLog + Tool Calls, Diff + Terminal, empty state, loading state, disconnected daemon (`Unknown`/`NotEnabled`), error/degraded anomaly banner, and active Harness + Gateway approval cards.
+3. **Independent Visual Review Loop**: After every M4 UI milestone, inspect rendered PNGs directly, log defects (clipping, contrast, spacing, alignment), fix them, and re-capture before merging.
+
+---
+
+## 8. Revised M4.1–M4.3 Implementation Plan (Starts ONLY After User Sign-Off)
+
+| Phase | Core Deliverables | Parallelism & Exit Gate |
+|---|---|---|
+| **M4.0 (Current)** | Revised Design Spec + **Native GPUI Visual Preview** (`examples/m4_theme_preview.rs`) rendered in Midnight & Cream on Wayland for user inspection | **Exit**: User approves visual direction, IA & themes |
+| **M4.1 — Foundation & Workbench Polish** | • Replace `T3Palette` with `gpui-kit 0.11.0` `ThemeColor` (`QioQio Midnight` & `QioQio Cream`) + `QioQioBrandExt`<br>• Migrate official Cat-Q icon assets to `crates/desktop/assets/icons/`<br>• Implement 4-mode Left Rail + TitleBar (`HealthTripletPill` + Pending Approvals Pill, no duplicate tabs) + `h_resizable`/`v_resizable` persistent layout<br>• Fix Markdown/CJK wrapping, upgrade Workspace Chat/Composer/WorkLog/Diff/Terminal<br>• Land `scripts/ui_visual_check.sh` daily screenshot harness | Maintainer mainline; exit verified with Midnight & Cream Wayland screenshots + `cargo test` |
+| **M4.2 — Resources, Integrations & Settings Migration** | • Migrate **Resources** (Providers/Accounts, Models/Routing + Dry-Run, Usage & Traffic + Request Detail)<br>• Migrate **Integrations** (External Agents/Dock, Skills & MCP, Browser Extension pairing, Endpoints & Bypass)<br>• Migrate **Settings** (Appearance, Security & Approvals History, System Service, Network & Diagnostics + 7-state model) | Clean per-page parallel split across Antigravity / Codex / ZCode; each page verified functionally against live `qioqiod` + visually via screenshots |
+| **M4.3 — Non-Page Parity & Final Tauri Removal** | • Port non-page duties (`instance.rs` single-instance lock, `tray.rs` tray animator, offline emergency proxy recovery, `service.rs` daemon restart, GPUI native file pickers)<br>• Create `backup/pre-tauri-removal-<sha>` anchor<br>• Delete `gateway/app/` + `gateway/app/src-tauri/`, update `gateway/packaging/`<br>• Verify `cargo tree` zero-Tauri, full workspace tests, `gateway/extension` `bun test`, and multi-state Wayland screenshots (plus macOS checklist) | Maintainer-led final consolidation & verification |
