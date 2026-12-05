@@ -249,6 +249,7 @@ impl ActorState {
             compaction_message_threshold: m05.compaction_message_threshold,
             compaction_keep_recent: m05.compaction_keep_recent,
             compaction_target_tokens: target,
+            ..EngineConfig::default()
         };
         let mut extra_guards = Vec::new();
         Ok(build_compact_engine(
@@ -406,6 +407,7 @@ impl ActorState {
                 compaction_message_threshold: m05.compaction_message_threshold,
                 compaction_keep_recent: m05.compaction_keep_recent,
                 compaction_target_tokens: m05.compaction_target_tokens,
+                ..EngineConfig::default()
             };
             let compact_llm = self
                 .role_llms
@@ -459,6 +461,7 @@ impl ActorState {
                 compaction_message_threshold: m05.compaction_message_threshold,
                 compaction_keep_recent: m05.compaction_keep_recent,
                 compaction_target_tokens: m05.compaction_target_tokens,
+                ..EngineConfig::default()
             };
             let def_role = self.profile.scenario.default_role.clone();
             self.role_executors = build_role_executors_with_guards(

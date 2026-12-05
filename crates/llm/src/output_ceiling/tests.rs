@@ -3,7 +3,7 @@
 
 use qioqio_core::{
     ChatMessage, FinishReason, LlmRequest, LlmResponse, ReasoningEffort, TokenUsage,
-    ToolCallId, ToolCallSpec,
+    ToolCallId, ToolCallSpec, ToolSpec,
 };
 use serde_json::{Value, json};
 
@@ -280,6 +280,49 @@ fn token_estimate_is_conservative_and_deterministic() {
     assert_eq!(ascii, 192_000);
     let cjk = estimate_input_tokens(&plain_request("m", &"中".repeat(100)));
     assert_eq!(cjk, 102);
+}
+
+#[test]
+fn token_estimate_counts_unicode_width_and_dense_ascii() {
+    let estimate = |text: &str| estimate_input_tokens(&plain_request("m", &text.repeat(40)));
+    assert_eq!(estimate("a"), 12);
+    assert_eq!(estimate("1"), 22);
+    assert_eq!(estimate("é"), 32);
+    assert_eq!(estimate("文"), 42);
+    assert_eq!(estimate("💻"), 82);
+    assert!(estimate("{\"x\":123}") > estimate("some words"));
+}
+
+#[test]
+fn token_estimate_counts_tool_arguments_results_and_effective_schemas() {
+    let mut request = plain_request("m", "");
+    let baseline = estimate_input_tokens(&request);
+    request.static_system_prefix = "系统".repeat(100);
+    assert_eq!(estimate_input_tokens(&request), baseline + 200);
+
+    let call = ToolCallId::from_string("call-123");
+    let repeated = "漢字💻\"\n".repeat(100);
+    request.messages.push(ChatMessage::assistant_tool_calls(
+        "",
+        vec![ToolCallSpec::new(call.clone(), "check", json!({"input": &repeated}))],
+    ));
+    let with_arguments = estimate_input_tokens(&request);
+    assert!(with_arguments > baseline + 600);
+    request.messages.push(ChatMessage::tool_result(call, "check", json!(&repeated).to_string()));
+    let with_result = estimate_input_tokens(&request);
+    assert!(with_result > with_arguments + 400);
+
+    request.tools.push(
+        ToolSpec::new(
+            "check",
+            "Check the input",
+            [("description".to_owned(), json!(&repeated))].into(),
+        )
+        .with_deferred(true),
+    );
+    assert_eq!(estimate_input_tokens(&request), with_result);
+    request.visible_tool_mask = Some(["check".to_owned()].into());
+    assert!(estimate_input_tokens(&request) > with_result + 400);
 }
 
 #[test]

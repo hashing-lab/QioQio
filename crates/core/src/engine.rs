@@ -20,11 +20,13 @@ use crate::tool::{
     DefaultToolDispatcher, ToolContext, ToolDispatcher, ToolOutput, ToolRegistry, ToolResult,
     ToolRunner,
 };
-use crate::types::{EventId, ExecutorKind, HookStage, TokenUsage, fnv1a_hex};
+use crate::types::{EventId, ExecutorKind, HookStage, TokenUsage, ToolCallId, fnv1a_hex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
     pub compaction_message_threshold: Option<usize>,
+    /// Compact when estimated input exceeds this budget, independently of message count.
+    pub compaction_token_threshold: Option<u64>,
     pub compaction_keep_recent: usize,
     pub compaction_target_tokens: usize,
 }
@@ -33,10 +35,81 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             compaction_message_threshold: None,
+            compaction_token_threshold: None,
             compaction_keep_recent: 6,
             compaction_target_tokens: 4000,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompactionTrigger {
+    Manual,
+    MessageCount,
+    TokenBudget,
+}
+
+/// Estimate prompt tokens without a model-specific tokenizer. The same estimate is used
+/// by the engine's compaction gate and the provider's output headroom clamp.
+pub fn estimate_input_tokens<'a>(
+    static_system_prefix: &str,
+    messages: &[ChatMessage],
+    tools: impl IntoIterator<Item = &'a ToolSpec>,
+) -> u64 {
+    let mut units = 4 + text_token_units(static_system_prefix) + message_token_units(messages);
+    for tool in tools {
+        units += 8
+            + text_token_units(&tool.name)
+            + text_token_units(&tool.description)
+            + json_token_units(&tool.parameters_schema);
+    }
+    units.div_ceil(4)
+}
+
+// Quarter-token units. Punctuation and digits in code/JSON are usually denser than
+// prose; three-byte scalars cover most CJK text, and supplementary scalars often split.
+fn text_token_units(text: &str) -> u64 {
+    text.chars()
+        .map(|ch| match ch {
+            'a'..='z' | 'A'..='Z' | ' ' => 1,
+            '\0'..='\u{7f}' => 2,
+            '\u{80}'..='\u{7ff}' => 3,
+            '\u{800}'..='\u{ffff}' => 4,
+            _ => 8,
+        })
+        .sum()
+}
+
+fn json_token_units(value: &impl serde::Serialize) -> u64 {
+    serde_json::to_string(value)
+        .map(|json| text_token_units(&json))
+        .unwrap_or_default()
+}
+
+fn message_token_units(messages: &[ChatMessage]) -> u64 {
+    messages
+        .iter()
+        .map(|message| {
+            let mut units = 4 + text_token_units(&message.content);
+            for text in [
+                message.reasoning_content.as_deref(),
+                message.tool_name.as_deref(),
+                message.tool_call_id.as_ref().map(ToolCallId::as_str),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                units += text_token_units(text);
+            }
+            for call in &message.tool_calls {
+                units += 4
+                    + text_token_units(call.call_id.as_str())
+                    + text_token_units(&call.name)
+                    + json_token_units(&call.arguments);
+            }
+            units
+        })
+        .sum()
 }
 
 pub struct HarnessEngine {
@@ -126,8 +199,13 @@ impl HarnessEngine {
         session: &dyn SessionState,
         messages: &mut Vec<ChatMessage>,
     ) -> CoreResult<()> {
-        self.compact_messages_inner(plugin_ctx, session, messages, false)
-            .await
+        self.compact_messages_inner(
+            plugin_ctx,
+            session,
+            messages,
+            CompactionTrigger::Manual,
+        )
+        .await
     }
 
     async fn compact_messages_inner(
@@ -135,14 +213,21 @@ impl HarnessEngine {
         plugin_ctx: &PluginContext,
         session: &dyn SessionState,
         messages: &mut Vec<ChatMessage>,
-        require_shrink: bool,
+        trigger: CompactionTrigger,
     ) -> CoreResult<()> {
-        let keep_recent = self.config.compaction_keep_recent.min(messages.len());
+        let keep_recent = match trigger {
+            CompactionTrigger::TokenBudget => self.config.compaction_keep_recent.max(1),
+            _ => self.config.compaction_keep_recent,
+        }
+        .min(messages.len());
         let mut split_at = messages.len().saturating_sub(keep_recent);
         while split_at > 0 && messages.get(split_at).is_some_and(|m| m.role == Role::Tool) {
             split_at -= 1;
         }
-        if split_at == 0 {
+        if split_at == 0
+            || (trigger == CompactionTrigger::TokenBudget
+                && messages[..split_at].iter().all(|m| m.role == Role::System))
+        {
             return Ok(());
         }
 
@@ -150,7 +235,7 @@ impl HarnessEngine {
         let retained_len = messages.len().saturating_sub(split_at);
         let min_projected_len =
             usize::from(!pinned_constraints.is_empty()) + 1 + retained_len;
-        if require_shrink && min_projected_len >= messages.len() {
+        if trigger == CompactionTrigger::MessageCount && min_projected_len >= messages.len() {
             return Ok(());
         }
 
@@ -179,13 +264,27 @@ impl HarnessEngine {
 
         let projected_len =
             usize::from(!compact_ctx.pinned_constraints.is_empty()) + 1 + retained_len;
-        if require_shrink && projected_len >= messages.len() {
+        if trigger == CompactionTrigger::MessageCount && projected_len >= messages.len() {
             return Ok(());
         }
 
         let summary = compact_ctx
             .compacted_summary
             .unwrap_or_else(|| format!("Compacted {split_at} earlier messages."));
+
+        let mut projected = Vec::with_capacity(projected_len);
+        if !compact_ctx.pinned_constraints.is_empty() {
+            projected.push(ChatMessage::system(format!(
+                "Pinned constraints:\n{}",
+                compact_ctx.pinned_constraints.join("\n")
+            )));
+        }
+        projected.push(ChatMessage::system(format!("Compaction summary:\n{summary}")));
+        if trigger == CompactionTrigger::TokenBudget
+            && message_token_units(&projected) >= message_token_units(&messages[..split_at])
+        {
+            return Ok(());
+        }
 
         let pinned_hash = fnv1a_hex(compact_ctx.pinned_constraints.join("\n").as_bytes());
         let pruned_up_to = compact_ctx
@@ -207,16 +306,6 @@ impl HarnessEngine {
             ))
             .await?;
 
-        let mut projected = Vec::with_capacity(projected_len);
-        if !compact_ctx.pinned_constraints.is_empty() {
-            projected.push(ChatMessage::system(format!(
-                "Pinned constraints:\n{}",
-                compact_ctx.pinned_constraints.join("\n")
-            )));
-        }
-        projected.push(ChatMessage::system(format!(
-            "Compaction summary:\n{summary}"
-        )));
         projected.extend(messages.split_off(split_at));
         *messages = projected;
         Ok(())
@@ -565,14 +654,34 @@ impl HarnessEngine {
                     messages.push(ChatMessage::user(steer.content));
                 }
 
-                if let Some(threshold) = self.config.compaction_message_threshold
-                    && messages.len() > threshold
+                let tool_specs = self.snapshot_tool_specs()?;
+                let trigger = if self.config.compaction_token_threshold.is_some_and(|threshold| {
+                    estimate_input_tokens(
+                        &frozen_prefix,
+                        &messages,
+                        tool_specs.iter().filter(|tool| !tool.deferred),
+                    ) > threshold
+                }) {
+                    Some(CompactionTrigger::TokenBudget)
+                } else if self
+                    .config
+                    .compaction_message_threshold
+                    .is_some_and(|threshold| messages.len() > threshold)
                 {
-                    self.compact_messages_inner(plugin_ctx, ctx.session.as_ref(), &mut messages, true)
-                        .await?;
+                    Some(CompactionTrigger::MessageCount)
+                } else {
+                    None
+                };
+                if let Some(trigger) = trigger {
+                    self.compact_messages_inner(
+                        plugin_ctx,
+                        ctx.session.as_ref(),
+                        &mut messages,
+                        trigger,
+                    )
+                    .await?;
                 }
 
-                let tool_specs = self.snapshot_tool_specs()?;
                 let pinned = ctx.session.pinned_constraints().await;
                 let mut turn_messages = messages.clone();
                 let mut visible_tool_mask: Option<BTreeSet<String>> = None;
@@ -1056,7 +1165,7 @@ mod tests {
     use crate::plugin::{HarnessPlugin, ModelCallNext, PluginContext, ToolCallNext};
     use crate::session::{DefaultSessionState, FollowUpTask, SteeringMessage};
     use crate::tool::Tool;
-    use crate::types::{AgentId, BudgetLimits, Durability, PluginMetadata, SessionId, TaskId, ToolCallId};
+    use crate::types::{AgentId, BudgetLimits, Durability, PluginMetadata, SessionId, TaskId};
     use serde_json::{Value, json};
     use std::collections::VecDeque;
     use std::path::PathBuf;
@@ -1737,6 +1846,7 @@ mod tests {
             compaction_message_threshold: Some(2),
             compaction_keep_recent: 1,
             compaction_target_tokens: 500,
+            ..Default::default()
         });
 
         let plugin_ctx = PluginContext {
@@ -1797,6 +1907,7 @@ mod tests {
             compaction_message_threshold: None,
             compaction_keep_recent: 2,
             compaction_target_tokens: 500,
+            ..Default::default()
         });
 
         let plugin_ctx = PluginContext {
@@ -1897,6 +2008,7 @@ mod tests {
             compaction_message_threshold: Some(2),
             compaction_keep_recent: 1,
             compaction_target_tokens: 500,
+            ..Default::default()
         });
 
         let outcome = engine
@@ -1913,6 +2025,137 @@ mod tests {
             .filter(|e| matches!(e.payload, EventPayload::CompactionCheckpoint { .. }))
             .collect();
         assert_eq!(checkpoints.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn compaction_token_threshold_is_opt_in_and_strictly_exceeded() {
+        let prompt = "旧上下文".repeat(100);
+        let latest = ChatMessage::user("Keep this steering message.");
+        let task = make_task(&prompt, BudgetLimits::default());
+        let threshold = estimate_input_tokens(
+            &task.static_system_prefix,
+            &[ChatMessage::user(&prompt), latest.clone()],
+            [],
+        );
+
+        for (ceiling, compacted) in [
+            (None, false),
+            (Some(threshold), false),
+            (Some(threshold - 1), true),
+        ] {
+            let log = Arc::new(InMemoryEventLog::new());
+            let session = Arc::new(DefaultSessionState::new(
+                SessionId::new(),
+                log.clone(),
+                BudgetLimits::default(),
+                vec!["Keep pinned rules".to_owned()],
+            ));
+            session
+                .push_steering(SteeringMessage::new(&latest.content, "user"))
+                .await
+                .unwrap();
+            let llm = Arc::new(ScriptedMockLlm::new(vec![text_resp("done")]));
+            let engine = HarnessEngine::with_default_dispatcher(
+                llm.clone(),
+                Arc::new(PluginManager::new(2)),
+                Arc::new(RwLock::new(ToolRegistry::new())),
+            )
+            .with_config(EngineConfig {
+                compaction_message_threshold: Some(40),
+                compaction_token_threshold: ceiling,
+                compaction_keep_recent: 0,
+                ..Default::default()
+            });
+
+            engine.run(task.clone(), &make_ctx(session)).await.unwrap();
+            let requests = llm.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].messages.last(), Some(&latest));
+            let events = log.all_events().await.unwrap();
+            let checkpoints: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &event.payload {
+                    EventPayload::CompactionCheckpoint { kept_messages, .. } => Some(kept_messages),
+                    _ => None,
+                })
+                .collect();
+            if compacted {
+                assert_eq!(checkpoints.len(), 1);
+                assert_eq!(checkpoints[0], std::slice::from_ref(&latest));
+                assert!(requests[0].messages[0].content.contains("Keep pinned rules"));
+                assert!(requests[0].messages[1].content.contains("Compaction summary:"));
+                assert!(
+                    requests[0].messages.len() > 2,
+                    "can shrink tokens while growing the count"
+                );
+            } else {
+                assert!(checkpoints.is_empty());
+                assert_eq!(requests[0].messages[0].content, prompt);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn token_compaction_preserves_recent_tool_pairs_and_skips_non_shrinking_projection() {
+        let log = Arc::new(InMemoryEventLog::new());
+        let session = Arc::new(DefaultSessionState::new(
+            SessionId::new(),
+            log.clone(),
+            BudgetLimits::default(),
+            vec![],
+        ));
+        let tool = Arc::new(SimpleTool {
+            name: "read".to_owned(),
+            safe: true,
+        });
+        let mut registry = ToolRegistry::new();
+        registry.register_builtin(tool).unwrap();
+        let old_call = ToolCallSpec::new(
+            ToolCallId::from_string("old-call"),
+            "read",
+            json!({"query": "検索🧪".repeat(100)}),
+        );
+        let new_call = ToolCallSpec::new(
+            ToolCallId::from_string("new-call"),
+            "read",
+            json!({}),
+        );
+        let llm = Arc::new(ScriptedMockLlm::new(vec![
+            tool_resp(vec![old_call]),
+            tool_resp(vec![new_call.clone()]),
+            text_resp("done"),
+        ]));
+        let engine = HarnessEngine::with_default_dispatcher(
+            llm.clone(),
+            Arc::new(PluginManager::new(2)),
+            Arc::new(RwLock::new(registry)),
+        )
+        .with_config(EngineConfig {
+            compaction_token_threshold: Some(100),
+            compaction_keep_recent: 1,
+            ..Default::default()
+        });
+
+        engine
+            .run(make_task("go", BudgetLimits::default()), &make_ctx(session))
+            .await
+            .unwrap();
+        let requests = llm.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].messages[0], ChatMessage::user("go"));
+        let messages = &requests[2].messages;
+        assert_eq!(messages.len(), 3);
+        assert!(messages[0].content.contains("Compaction summary:"));
+        assert_eq!(messages[1].tool_calls, vec![new_call.clone()]);
+        assert_eq!(messages[2].tool_call_id.as_ref(), Some(&new_call.call_id));
+        let events = log.all_events().await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.payload, EventPayload::CompactionCheckpoint { .. }))
+                .count(),
+            1
+        );
     }
 
     struct AlwaysRetryBeforeModelPlugin {
@@ -2210,6 +2453,7 @@ mod tests {
             compaction_message_threshold: Some(1),
             compaction_keep_recent: 0,
             compaction_target_tokens: 500,
+            ..Default::default()
         });
 
         let plugin_ctx = PluginContext {
@@ -2729,6 +2973,7 @@ mod tests {
                 compaction_message_threshold: Some(3),
                 compaction_keep_recent: 1,
                 compaction_target_tokens: 500,
+                ..Default::default()
             });
 
             let err = engine

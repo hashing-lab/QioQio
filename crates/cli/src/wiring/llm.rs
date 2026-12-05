@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use qioqio_core::LlmProvider;
 use qioqio_llm::{
     ContentPolicyFilterProvider, EndpointOverride, FailoverConfig, FailoverProviderPool,
@@ -10,12 +10,13 @@ use qioqio_llm::{
 };
 use qioqio_profiles::{ProfileConfig, QioqioHome};
 
-use crate::auth::is_known_genai_adapter;
+use crate::auth::{ResolvedAuth, canonical_provider_name, is_known_genai_adapter};
 use crate::auth::scanner::ScannerEnv;
 use crate::auth::store::resolve_provider_auth;
 use crate::mock_script::ScriptedMockLlm;
 use super::profile::{has_provider_api_key_with, is_offline_env, normalize_v1_base_url};
 
+#[cfg(test)]
 pub(super) fn build_genai_provider_config_with(
     profile: &ProfileConfig,
     is_offline: bool,
@@ -37,14 +38,31 @@ pub(crate) fn build_genai_provider_config_with_auth(
         );
     }
 
-    let provider_lower = profile.model.provider.trim().to_ascii_lowercase();
-    let has_env_key = has_provider_api_key_with(&profile.model.provider, &get_env);
-    let stored_auth = if let (Some(home), Some(env)) = (qioqio_home, scanner_env) {
-        resolve_provider_auth(Some(home), &profile.model.provider, env)?
-    } else if let Some(env) = scanner_env {
-        resolve_provider_auth(None, &profile.model.provider, env)?
-    } else {
-        None
+    let provider = &profile.model.provider;
+    let stored_auth = scanner_env
+        .map(|env| resolve_provider_auth(qioqio_home, provider, env))
+        .transpose()?
+        .flatten();
+    genai_config_for_provider(profile, provider, get_env, stored_auth)
+}
+
+fn genai_config_for_provider(
+    profile: &ProfileConfig,
+    provider: &str,
+    get_env: impl Fn(&str) -> Option<String>,
+    stored_auth: Option<ResolvedAuth>,
+) -> Result<GenaiProviderConfig> {
+    let provider_lower = canonical_provider_name(provider);
+    let provider_key = match provider_lower.as_str() {
+        "openai_resp" => Some("OPENAI_API_KEY"),
+        "xai" => Some("XAI_API_KEY"),
+        "cohere" => Some("COHERE_API_KEY"),
+        "mistral" => Some("MISTRAL_API_KEY"),
+        _ => None,
+    };
+    let has_env_key = match provider_key {
+        Some(key) => get_env(key).is_some_and(|value| !value.trim().is_empty()),
+        None => has_provider_api_key_with(provider, &get_env),
     };
     let has_stored_key = stored_auth
         .as_ref()
@@ -54,7 +72,7 @@ pub(crate) fn build_genai_provider_config_with_auth(
     if !has_env_key && !has_stored_key && provider_lower != "ollama" {
         bail!(
             "fail-closed: no API key found for provider '{}' (set env API key, import via /setup or /login, or pass --mock-script <path>)",
-            profile.model.provider
+            provider
         );
     }
 
@@ -67,12 +85,12 @@ pub(crate) fn build_genai_provider_config_with_auth(
         None
     };
 
-    let mut cfg = GenaiProviderConfig::new(profile.model.provider.clone());
+    let mut cfg = GenaiProviderConfig::new(provider);
     if let Some(hint) = cache_hint {
         cfg = cfg.with_default_cache_hint(hint);
     }
 
-    if matches!(provider_lower.as_str(), "openrouter" | "open_router") {
+    if provider_lower == "openrouter" {
         let api_key = get_env("OPENROUTER_API_KEY")
             .filter(|v| !v.trim().is_empty())
             .or_else(|| get_env("OPEN_ROUTER_API_KEY").filter(|v| !v.trim().is_empty()))
@@ -80,7 +98,7 @@ pub(crate) fn build_genai_provider_config_with_auth(
             .ok_or_else(|| {
                 anyhow!(
                     "fail-closed: no API key environment variable found for provider '{}' (set OPENROUTER_API_KEY)",
-                    profile.model.provider
+                    provider
                 )
             })?;
         let base_url = stored_auth
@@ -97,6 +115,7 @@ pub(crate) fn build_genai_provider_config_with_auth(
     } else if provider_lower == "anthropic"
         && (get_env("ANTHROPIC_BASE_URL").is_some_and(|v| !v.trim().is_empty())
             || (!has_env_key && has_stored_key)
+            || get_env("ANTHROPIC_AUTH_TOKEN").is_some_and(|v| !v.trim().is_empty())
             || stored_auth.as_ref().is_some_and(|a| a.base_url.is_some()))
     {
         let raw_base_url = get_env("ANTHROPIC_BASE_URL")
@@ -109,7 +128,7 @@ pub(crate) fn build_genai_provider_config_with_auth(
             .ok_or_else(|| {
                 anyhow!(
                     "fail-closed: no API key environment variable found for provider '{}' (set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN)",
-                    profile.model.provider
+                    provider
                 )
             })?;
         let mut ep = EndpointOverride::new()
@@ -133,7 +152,7 @@ pub(crate) fn build_genai_provider_config_with_auth(
             .ok_or_else(|| {
                 anyhow!(
                     "fail-closed: no API key environment variable found for provider '{}' (set OPENAI_API_KEY)",
-                    profile.model.provider
+                    provider
                 )
             })?;
         let mut ep = EndpointOverride::new()
@@ -185,7 +204,13 @@ pub(crate) fn build_genai_provider_config_with_auth(
         cfg = cfg.with_endpoint(ep);
     }
 
-    cfg.output_ceiling = output_ceiling_for(profile, !cfg!(test));
+    let persist = !cfg!(test);
+    cfg.output_ceiling = if provider == profile.model.provider {
+        output_ceiling_for(profile, persist)
+    } else {
+        // The profile describes the primary's window. Learn the alternate's independently.
+        output_ceiling_with_context(None, persist)
+    };
     Ok(cfg)
 }
 
@@ -198,8 +223,12 @@ pub(crate) fn build_genai_provider_config_with_auth(
 /// `$QIOQIO_HOME/cache/learned_model_limits.json`; unit tests keep it in memory so they can
 /// never write to the real home directory.
 pub(crate) fn output_ceiling_for(profile: &ProfileConfig, persist: bool) -> OutputCeiling {
+    output_ceiling_with_context(profile.model.context_window, persist)
+}
+
+fn output_ceiling_with_context(context_window: Option<u64>, persist: bool) -> OutputCeiling {
     OutputCeiling::with_policy(OutputCeilingPolicy {
-        context_window: profile.model.context_window,
+        context_window,
         cache_dir: persist.then(|| QioqioHome::resolve(None).join("cache")),
         ..OutputCeilingPolicy::default()
     })
@@ -210,64 +239,151 @@ pub(crate) type RoleLlmWithGuard = (Arc<dyn LlmProvider>, Option<Arc<PrefixStabi
 fn wrap_with_failover(
     profile: &ProfileConfig,
     pool_name: String,
-    guard: Arc<PrefixStabilityGuard>,
+    primary: Arc<dyn LlmProvider>,
+    fallbacks: Vec<FailoverTarget>,
     rate_limit_tracker: Option<Arc<RateLimitTracker>>,
 ) -> Result<RoleLlmWithGuard> {
-    let primary: Arc<dyn LlmProvider> = Arc::clone(&guard) as Arc<dyn LlmProvider>;
-    if profile.model.fallback_models.is_empty() && rate_limit_tracker.is_none() {
-        return Ok((primary, Some(guard)));
+    let provider = if fallbacks.is_empty() && rate_limit_tracker.is_none() {
+        primary
+    } else {
+        let targets = std::iter::once(FailoverTarget::new(primary))
+            .chain(fallbacks)
+            .collect();
+        let mut pool = FailoverProviderPool::new(
+            pool_name,
+            targets,
+            FailoverConfig {
+                cooldown: std::time::Duration::from_secs(profile.model.failover.cooldown_secs),
+                fail_over_on_all_model_errors: false,
+            },
+        )?;
+        if let Some(tracker) = rate_limit_tracker {
+            pool = pool.with_rate_limit_tracker(tracker);
+        }
+        Arc::new(pool)
+    };
+    // All targets receive the same logical prefix. Keep one baseline so session
+    // resets also cover alternate endpoints and whichever target is tried first.
+    let guard = Arc::new(PrefixStabilityGuard::new(provider));
+    Ok((guard.clone(), Some(guard)))
+}
+
+fn build_live_provider(cfg: GenaiProviderConfig) -> Result<Arc<dyn LlmProvider>> {
+    // Content-filter refusals surface as `[policy:content_filter]` errors so the session
+    // repair path can react without cooling down the (healthy) provider node.
+    let provider = GenaiLlmProvider::new(cfg)?;
+    Ok(Arc::new(ContentPolicyFilterProvider::new(Arc::new(provider))))
+}
+
+fn builtin_adapter(provider: &str) -> &str {
+    match provider {
+        "codex" => "openai",
+        "openrouter" => "open_router",
+        _ => provider,
+    }
+}
+
+fn live_failover_target(
+    profile: &ProfileConfig,
+    primary: &Arc<dyn LlmProvider>,
+    selector: &str,
+    get_env: &impl Fn(&str) -> Option<String>,
+    qioqio_home: Option<&Path>,
+    scanner_env: Option<&ScannerEnv>,
+) -> Result<FailoverTarget> {
+    let same_provider = |model: &str| FailoverTarget::new(primary.clone()).with_model_override(model);
+    let Some((provider, model)) = selector.split_once('/') else {
+        return Ok(same_provider(selector));
+    };
+
+    let provider = canonical_provider_name(provider);
+    let is_primary = provider == canonical_provider_name(&profile.model.provider);
+    let builtin = is_known_genai_adapter(&provider) || provider == "codex";
+    let stored_auth = if is_primary {
+        None
+    } else {
+        scanner_env
+            .map(|env| resolve_provider_auth(qioqio_home, &provider, env))
+            .transpose()?
+            .flatten()
+    };
+    if !(is_primary || builtin) && stored_auth.is_none() {
+        // A slash can be part of a model ID on providers such as OpenRouter.
+        return Ok(same_provider(selector));
+    }
+    if model.trim().is_empty() {
+        bail!("missing model after provider '{provider}/'");
+    }
+    if is_primary {
+        let model = if builtin {
+            format!("{}::{model}", builtin_adapter(&provider))
+        } else {
+            model.to_owned()
+        };
+        return Ok(same_provider(&model));
     }
 
-    let mut targets = vec![FailoverTarget::new(Arc::clone(&primary))];
-    for fb_model in &profile.model.fallback_models {
-        targets.push(
-            FailoverTarget::new(Arc::clone(&primary)).with_model_override(fb_model.clone()),
-        );
+    let mut cfg = genai_config_for_provider(profile, &provider, get_env, stored_auth)?;
+    let endpoint = cfg
+        .default_endpoint
+        .get_or_insert_with(EndpointOverride::new);
+    if !builtin && endpoint.base_url.is_none() {
+        bail!("no endpoint configured for failover provider '{provider}'");
     }
-    let mut pool = FailoverProviderPool::new(
-        pool_name,
-        targets,
-        FailoverConfig {
-            cooldown: std::time::Duration::from_secs(profile.model.failover.cooldown_secs),
-            fail_over_on_all_model_errors: false,
-        },
-    )?;
-    if let Some(tracker) = rate_limit_tracker {
-        pool = pool.with_rate_limit_tracker(tracker);
-    }
-    Ok((Arc::new(pool), Some(guard)))
+    let adapter = endpoint
+        .adapter_kind
+        .as_deref()
+        .unwrap_or_else(|| builtin_adapter(&provider));
+    // GenAI seeds the endpoint and auth from the namespace before running the
+    // resolver. Restore the model ID there so the routing prefix stays internal.
+    let qualified_model = format!("{adapter}::{model}");
+    endpoint.model_override = Some(model.to_owned());
+    let provider = build_live_provider(cfg)?;
+    Ok(FailoverTarget::new(provider).with_model_override(qualified_model))
+}
+
+fn build_live_pool(
+    profile: &ProfileConfig,
+    rate_limit_tracker: Option<Arc<RateLimitTracker>>,
+    is_offline: bool,
+    get_env: impl Fn(&str) -> Option<String>,
+    home: Option<&Path>,
+    scanner_env: Option<&ScannerEnv>,
+) -> Result<RoleLlmWithGuard> {
+    let cfg =
+        build_genai_provider_config_with_auth(profile, is_offline, &get_env, home, scanner_env)?;
+    let primary = build_live_provider(cfg)?;
+    let fallbacks = profile
+        .model
+        .fallback_models
+        .iter()
+        .map(|selector| {
+            live_failover_target(profile, &primary, selector, &get_env, home, scanner_env)
+                .with_context(|| format!("invalid fallback model '{selector}'"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    wrap_with_failover(
+        profile,
+        format!("{}-pool", profile.model.provider),
+        primary,
+        fallbacks,
+        rate_limit_tracker,
+    )
 }
 
 fn build_live_llm_provider_with_guard(
     profile: &ProfileConfig,
     rate_limit_tracker: Option<Arc<RateLimitTracker>>,
 ) -> Result<RoleLlmWithGuard> {
-    let cfg = if cfg!(test) {
-        build_genai_provider_config_with(profile, is_offline_env(), |var| {
-            std::env::var(var).ok()
-        })?
-    } else {
-        let home = QioqioHome::resolve(None);
-        let env = ScannerEnv::from_env();
-        build_genai_provider_config_with_auth(
-            profile,
-            is_offline_env(),
-            |var| std::env::var(var).ok(),
-            Some(&home),
-            Some(&env),
-        )?
-    };
-    // Content-filter refusals surface as `[policy:content_filter]` errors so the session
-    // repair path can react without cooling down the (healthy) provider node.
-    let base: Arc<dyn LlmProvider> = Arc::new(ContentPolicyFilterProvider::new(Arc::new(
-        GenaiLlmProvider::new(cfg)?,
-    )));
-    let guard = Arc::new(PrefixStabilityGuard::new(base));
-    wrap_with_failover(
+    let home = (!cfg!(test)).then(|| QioqioHome::resolve(None));
+    let env = (!cfg!(test)).then(ScannerEnv::from_env);
+    build_live_pool(
         profile,
-        format!("{}-pool", profile.model.provider),
-        guard,
         rate_limit_tracker,
+        is_offline_env(),
+        |var| std::env::var(var).ok(),
+        home.as_deref(),
+        env.as_ref(),
     )
 }
 
@@ -278,9 +394,20 @@ pub(crate) fn build_llm_for_role_with_guard_and_tracker(
     rate_limit_tracker: Option<Arc<RateLimitTracker>>,
 ) -> Result<RoleLlmWithGuard> {
     if let Some(script) = mock_script {
-        let base = script.provider_for_role(role);
-        let guard = Arc::new(PrefixStabilityGuard::new(base));
-        return wrap_with_failover(profile, format!("mock-{role}-pool"), guard, rate_limit_tracker);
+        let primary = script.provider_for_role(role);
+        let fallbacks = profile
+            .model
+            .fallback_models
+            .iter()
+            .map(|model| FailoverTarget::new(primary.clone()).with_model_override(model.clone()))
+            .collect();
+        return wrap_with_failover(
+            profile,
+            format!("mock-{role}-pool"),
+            primary,
+            fallbacks,
+            rate_limit_tracker,
+        );
     }
     build_live_llm_provider_with_guard(profile, rate_limit_tracker)
 }
@@ -299,4 +426,193 @@ pub(crate) fn build_llm_for_role(
     mock_script: Option<&Arc<ScriptedMockLlm>>,
 ) -> Result<Arc<dyn LlmProvider>> {
     build_llm_for_role_with_guard(profile, role, mock_script).map(|(provider, _)| provider)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qioqio_core::{ChatMessage, LlmRequest, LlmStreamChunk};
+    use serde_json::Value;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    use crate::auth::{CredentialsFile, StoredProviderEntry, store::save_credentials};
+    use crate::wiring::tests::TestTempDir;
+
+    #[test]
+    fn qualified_targets_select_the_adapter_and_plain_models_share_the_primary() {
+        let mut profile = ProfileConfig::default();
+        profile.model.provider = "openai".to_owned();
+        let get_env = |key: &str| match key {
+            "OPENAI_API_KEY" | "ANTHROPIC_API_KEY" => Some("test-key".to_owned()),
+            _ => None,
+        };
+        let cfg = build_genai_provider_config_with(&profile, false, get_env).unwrap();
+        let primary = build_live_provider(cfg).unwrap();
+
+        for (selector, expected_model) in [
+            ("gpt-4o-mini", "gpt-4o-mini"),
+            ("OpenAI/gpt-4o", "openai::gpt-4o"),
+            ("vendor/model", "vendor/model"),
+        ] {
+            let target = live_failover_target(&profile, &primary, selector, &get_env, None, None)
+                .unwrap();
+            assert!(Arc::ptr_eq(&primary, &target.provider));
+            assert_eq!(target.model_override.as_deref(), Some(expected_model));
+        }
+
+        let target = live_failover_target(
+            &profile, &primary, "anthropic/private-model", &get_env, None, None,
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(&primary, &target.provider));
+        assert_eq!(target.provider.provider_id(), "anthropic");
+        assert_eq!(target.model_override.as_deref(), Some("anthropic::private-model"));
+        assert!(
+            live_failover_target(&profile, &primary, "anthropic/model", &|_| None, None, None)
+                .is_err()
+        );
+    }
+
+    async fn serve_once(
+        listener: TcpListener,
+        status: &str,
+        mime: &str,
+        body: &str,
+    ) -> (String, Value) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut headers = Vec::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            headers.push(line);
+        }
+        let length = headers
+            .iter()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().unwrap())
+            })
+            .unwrap();
+        let mut request = vec![0; length];
+        socket.read_exact(&mut request).await.unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+        (
+            headers.concat().to_ascii_lowercase(),
+            serde_json::from_slice(&request).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn stream_failover_uses_configured_endpoint_credentials_and_model() {
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}", primary.local_addr().unwrap());
+        let backup_url = format!("http://{}", backup.local_addr().unwrap());
+        let home = TestTempDir::new("failover");
+        let scanner = ScannerEnv::with_home(home.path());
+        save_credentials(
+            home.path(),
+            &CredentialsFile {
+                providers: [(
+                    "backup-local".to_owned(),
+                    StoredProviderEntry {
+                        api_key: Some("backup-test-key".to_owned()),
+                        base_url: Some(backup_url),
+                        adapter_kind: Some("openai".to_owned()),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+            },
+        )
+        .unwrap();
+        let mut profile = ProfileConfig::default();
+        profile.model.provider = "openai".to_owned();
+        profile.model.fallback_models = vec!["backup-local/private-model".to_owned()];
+        let (pool, guard) = build_live_pool(
+            &profile,
+            None,
+            false,
+            |name| match name {
+                "OPENAI_API_KEY" => Some("primary-test-key".to_owned()),
+                "OPENAI_BASE_URL" => Some(primary_url.clone()),
+                _ => None,
+            },
+            Some(home.path()),
+            Some(&scanner),
+        )
+        .unwrap();
+
+        let primary = tokio::spawn(serve_once(
+            primary,
+            "503 Service Unavailable",
+            "application/json",
+            r#"{"error":{"message":"temporarily unavailable"}}"#,
+        ));
+        let backup = tokio::spawn(serve_once(
+            backup,
+            "200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"id\":\"backup\",\"model\":\"private-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"backup response\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"backup\",\"model\":\"private-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut stream = pool
+                .stream(LlmRequest {
+                    model: "gpt-4o-mini".to_owned(),
+                    static_system_prefix: String::new(),
+                    messages: vec![ChatMessage::user("test")],
+                    tools: Vec::new(),
+                    visible_tool_mask: None,
+                    reasoning_effort: None,
+                    cache_hint: None,
+                    temperature: None,
+                    max_tokens: Some(32),
+                    timeout_ms: Some(3_000),
+                })
+                .await
+                .unwrap();
+            let mut final_response = None;
+            while let Some(chunk) = stream.recv().await {
+                if let LlmStreamChunk::Done(response) = chunk.unwrap() {
+                    final_response = Some(response);
+                }
+            }
+            let response = final_response.expect("fallback produces a final response");
+            assert_eq!(response.content, "backup response");
+            assert_eq!(response.model, "private-model");
+            let guard = guard.unwrap();
+            assert!(guard.baseline_hash().is_some());
+            guard.reset();
+            assert!(guard.baseline_hash().is_none());
+
+            let (primary_headers, primary_body) = primary.await.unwrap();
+            let (backup_headers, backup_body) = backup.await.unwrap();
+            for headers in [&primary_headers, &backup_headers] {
+                assert!(headers.starts_with("post /v1/chat/completions "));
+            }
+            assert!(primary_headers.contains("authorization: bearer primary-test-key"));
+            assert!(backup_headers.contains("authorization: bearer backup-test-key"));
+            assert_eq!(primary_body["model"], "gpt-4o-mini");
+            assert_eq!(backup_body["model"], "private-model");
+            assert_eq!(backup_body["stream"], true);
+        })
+        .await
+        .expect("both loopback endpoints complete");
+    }
 }
