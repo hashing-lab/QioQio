@@ -594,7 +594,7 @@ impl Render for DesktopShell {
                     .child(primary_surface)
                     // Global Non-Blocking Approvals Drawer (available from any primary surface)
                     .when(approvals_drawer_open, |row| {
-                        row.child(render_approvals_drawer(&self.app_state, &palette, cx))
+                        row.child(render_approvals_drawer(&self.app_state, &palette, window, cx))
                     }),
             );
 
@@ -638,7 +638,7 @@ impl Render for DesktopShell {
             .overflow_hidden()
             // Far-Left: 48px QioQio Primary Icon Rail (Workspace / Resources / Integrations + bottom Settings)
             .when(rail_open, |this| {
-                this.child(render_primary_rail(&self.app_state, &palette, cx))
+                this.child(render_primary_rail(&self.app_state, &palette, window, cx))
             })
             // Resizable Workspace Split (Sidebar | Chat + Terminal + Right Dock)
             .child(

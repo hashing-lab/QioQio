@@ -58,7 +58,6 @@ pub fn render_diff_panel(
         .min_h_0()
         .w_full()
         .overflow_hidden()
-        .bg(palette.bg_sidebar)
         // Diff Toolbar
         .child(
             h_flex()

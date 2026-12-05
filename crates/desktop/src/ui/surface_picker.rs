@@ -32,7 +32,6 @@ pub fn render_surface_picker(
         .items_center()
         .justify_center()
         .p_6()
-        .bg(palette.bg_sidebar)
         .child(
             v_flex()
                 .w(px(270.0))

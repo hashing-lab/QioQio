@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::{Icon, v_flex};
+use gpui_kit::component::{Icon, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, img, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, img, px,
 };
 
 use crate::state::{AppState, PrimaryMode};
@@ -35,6 +35,7 @@ pub(crate) fn brand_logo_path() -> PathBuf {
 pub fn render_primary_rail(
     app_state: &Entity<AppState>,
     palette: &T3Palette,
+    window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let active = app_state.read(cx).store.primary_mode;
@@ -103,6 +104,7 @@ pub fn render_primary_rail(
     };
 
     let unified_top = use_unified_top_titlebar();
+    let radii = window_corner_radii(window, cx);
 
     v_flex()
         .w(px(48.0))
@@ -111,6 +113,8 @@ pub fn render_primary_rail(
         .pb_2p5()
         .items_center()
         .bg(palette.bg_sidebar)
+        .when(!unified_top, |this| this.rounded_tl(radii.top_left))
+        .rounded_bl(radii.bottom_left)
         .border_r_1()
         .border_color(palette.border_subtle)
         // On non-macOS (split header mode), render a 48px draggable brand header matching the TitleBar.
