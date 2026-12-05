@@ -1,0 +1,70 @@
+{
+  "turns": [
+    {
+      "action": "response",
+      "response": {
+        "content": "",
+        "tool_calls": [
+          {
+            "call_id": "write-invalid-totals",
+            "name": "write",
+            "arguments": {
+              "path": "totals.json",
+              "content": "{\"values\":[2,3],\"total\":1}\n"
+            }
+          }
+        ],
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "action": "response",
+      "response": {
+        "content": "",
+        "tool_calls": [
+          {
+            "call_id": "read-invalid-totals",
+            "name": "read",
+            "arguments": {
+              "path": "totals.json"
+            }
+          }
+        ],
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "action": "response",
+      "response": {
+        "content": "The totals file is ready for verification.",
+        "tool_calls": [],
+        "finish_reason": "stop"
+      }
+    },
+    {
+      "action": "response",
+      "response": {
+        "content": "",
+        "tool_calls": [
+          {
+            "call_id": "fix-totals",
+            "name": "write",
+            "arguments": {
+              "path": "totals.json",
+              "content": "{\"values\":[2,3],\"total\":5}\n"
+            }
+          }
+        ],
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "action": "response",
+      "response": {
+        "content": "Corrected the reported total.",
+        "tool_calls": [],
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

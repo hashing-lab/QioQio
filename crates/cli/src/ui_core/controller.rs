@@ -205,6 +205,10 @@ impl BridgeState {
                 // bare cancel flag can never take effect while it is pending.
                 // Dropping / failing the replies unblocks it fail-closed
                 // (same contract as `Quit` and the legacy TUI's Esc path).
+                if self.snapshot.turn_phase != TurnPhase::Idle {
+                    self.model_preview.cancel();
+                    self.emit(UiEvent::ClearStreamingPreview);
+                }
                 self.fail_close_turn_interactions("cancelled by operator");
                 let _ = self.controller.cancel_turn().await;
             }
@@ -512,6 +516,12 @@ impl BridgeState {
                     // instead of leaving a resolvable ghost that could dial
                     // the phase back or grant a stale session scope.
                     self.model_preview = ModelPreview::default();
+                    self.aggregator = ToolCallAggregator::default();
+                    self.thinking_start = None;
+                    for tool in &mut self.snapshot.tool_activity {
+                        tool.running = 0;
+                    }
+                    self.snapshot.subagent_activity.retain(|agent| !agent.running);
                     self.fail_close_turn_interactions("turn ended");
                     self.set_phase(TurnPhase::Idle);
                     self.sync_telemetry_counts().await;
@@ -566,9 +576,7 @@ impl BridgeState {
             }
             ControllerEvent::EventObserved(env) => self.handle_observed_event(&env),
             ControllerEvent::ModelStream { request_id, update } => {
-                if let Some(delta) = self.model_preview.project(&request_id, update) {
-                    self.emit(UiEvent::StreamingDelta(delta));
-                }
+                self.handle_model_stream(&request_id, update);
             }
             ControllerEvent::MetricsUpdated(metrics) => {
                 self.snapshot.note_model(&metrics.model);
@@ -593,6 +601,9 @@ impl BridgeState {
                 self.push_snapshot();
             }
             ControllerEvent::HistoryReplaced(entries) => {
+                self.model_preview = ModelPreview::default();
+                self.aggregator = ToolCallAggregator::default();
+                self.thinking_start = None;
                 self.snapshot.tool_activity.clear();
                 self.snapshot.subagent_activity.clear();
                 self.snapshot.todo_progress = None;

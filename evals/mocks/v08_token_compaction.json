@@ -1,0 +1,45 @@
+{
+  "turns": [
+    {
+      "action": "response",
+      "response": {
+        "content": "",
+        "tool_calls": [
+          {
+            "call_id": "write-cjk-json",
+            "name": "write",
+            "arguments": {
+              "path": "records.json",
+              "content": "{\"标题\":\"离线回归\",\"记录\":[\"東京の作業記録：週次の集計が完了しました。品目別の件数と合計を確認します。\",\"上海数据工单：目录、编码和标点需要原样保留。复核结果将写入本地工作区。\",\"서울에서 받은 기록입니다. 항목의 순서와 내용을 확인하고 요약합니다.\",\"京都の入荷記録：小計の照合と文字コードの確認が終わりました。\",\"北京归档清单：订单状态已确认，附件和记录必须使用统一的字段名称。\",\"부산 창고 기록입니다. 품목 이름과 재고 수량을 다시 확인합니다.\",\"大阪の検品記録：破損の有無と到着時刻を一覧にまとめました。\",\"广州复核说明：各业务单据均须按顺序处理，缺失项应另行登记。\",\"제주 작업 기록입니다. 문서의 제목과 승인 상태를 점검합니다.\"],\"状态\":{\"通过\":true,\"数量\":9}}\n"
+            }
+          }
+        ],
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "action": "response",
+      "response": {
+        "content": "",
+        "tool_calls": [
+          {
+            "call_id": "read-cjk-json",
+            "name": "read",
+            "arguments": {
+              "path": "records.json"
+            }
+          }
+        ],
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "action": "response",
+      "response": {
+        "content": "已写入并读回 records.json，可以执行校验。",
+        "tool_calls": [],
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

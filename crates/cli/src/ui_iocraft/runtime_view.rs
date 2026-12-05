@@ -148,6 +148,14 @@ pub fn render_bottom_viewport_with_drawer(
     .into_any()
 }
 
+fn clear_streaming_preview(live: &mut LiveStreamView, thinking_started: &mut Option<Instant>) {
+    *thinking_started = None;
+    live.thinking_elapsed_ms = 0;
+    live.thinking_text.clear();
+    live.streaming_markdown.clear();
+    live.active_tools.clear();
+}
+
 pub(super) async fn apply_ui_event(
     ev: UiEvent,
     ui_state: &mut State<InlineUiState>,
@@ -237,6 +245,10 @@ pub(super) async fn apply_ui_event(
             }
             false
         }
+        UiEvent::ClearStreamingPreview => {
+            clear_streaming_preview(&mut ui_state.write().live, thinking_started);
+            false
+        }
         UiEvent::TurnPhase(phase) => {
             let mut st = ui_state.write();
             st.live.turn_phase = phase;
@@ -245,11 +257,7 @@ pub(super) async fn apply_ui_event(
                     thinking_started.get_or_insert_with(Instant::now);
                 }
                 TurnPhase::Idle => {
-                    *thinking_started = None;
-                    st.live.thinking_elapsed_ms = 0;
-                    st.live.thinking_text.clear();
-                    st.live.streaming_markdown.clear();
-                    st.live.active_tools.clear();
+                    clear_streaming_preview(&mut st.live, thinking_started);
                 }
                 _ => {}
             }
@@ -302,6 +310,7 @@ pub(super) async fn apply_ui_event(
             let canvas = Arc::new(render_block_to_canvas(&notice, cw));
             let mut st = ui_state.write();
             st.live = LiveStreamView::default();
+            *thinking_started = None;
             st.drawer.clear();
             st.transcript.clear();
             st.transcript.push_rendered(notice, canvas, w);
@@ -311,5 +320,50 @@ pub(super) async fn apply_ui_event(
             ui_state.write().should_exit = true;
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui_iocraft::theme::render_element_to_plain;
+
+    #[test]
+    fn clearing_streaming_preview_removes_all_rendered_content() {
+        let mut live = LiveStreamView {
+            turn_phase: TurnPhase::Streaming,
+            thinking_elapsed_ms: 20,
+            thinking_text: "reasoning fragment".to_owned(),
+            streaming_markdown: "assistant fragment".to_owned(),
+            active_tools: vec![ActiveToolEntry {
+                call_id: "read-1".to_owned(),
+                tool_name: "read".to_owned(),
+                concise_title: "Read records.json".to_owned(),
+            }],
+            detailed_transcript: true,
+            ..LiveStreamView::default()
+        };
+        let mut started = Some(Instant::now());
+        let width = 72;
+        let before = render_element_to_plain(&mut render_live_stream_element(&live, width), width);
+        let fragments = [
+            "reasoning fragment",
+            "assistant fragment",
+            "Read(records.json)",
+        ];
+        for fragment in fragments {
+            assert!(before.contains(fragment), "{before}");
+        }
+
+        clear_streaming_preview(&mut live, &mut started);
+
+        let after = render_element_to_plain(&mut render_live_stream_element(&live, width), width);
+        for fragment in fragments {
+            assert!(!after.contains(fragment), "{after}");
+        }
+        assert!(started.is_none());
+        assert_eq!(live.thinking_elapsed_ms, 0);
+        assert_eq!(live.turn_phase, TurnPhase::Streaming);
+        assert!(live.detailed_transcript);
     }
 }

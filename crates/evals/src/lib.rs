@@ -36,9 +36,9 @@ pub use runner::{
     EvalRunOptions, EvalRunner, EvalTrialExecutor, EvalTrialOutcome, EvalTrialRequest,
 };
 pub use suite::{
-    CURRENT_EVAL_SCHEMA_VERSION, EvalExpected, EvalSuiteManifest, EvalTaskManifest, MockErrorKind,
-    MockErrorSpec, MockResponseSpec, MockScript, MockToolCallSpec, MockTurn, MockTurnAction,
-    SkillAblationSpec, SkillVariant,
+    CURRENT_EVAL_SCHEMA_VERSION, EvalExpected, EvalSuiteManifest, EvalTaskManifest,
+    ExpectedTrajectoryEvent, MockErrorKind, MockErrorSpec, MockResponseSpec, MockScript,
+    MockToolCallSpec, MockTurn, MockTurnAction, SkillAblationSpec, SkillVariant,
 };
 pub use trajectory::TrajectoryStats;
 
@@ -155,6 +155,7 @@ mod tests {
                 expected: EvalExpected {
                     must_pass_verification: true,
                     required_files: vec!["out.txt".to_owned()],
+                    ..EvalExpected::default()
                 },
             }],
         };
@@ -213,6 +214,7 @@ mod tests {
                 expected: EvalExpected {
                     must_pass_verification: true,
                     required_files: vec!["never_created.txt".to_owned()],
+                    ..EvalExpected::default()
                 },
             }],
         };
@@ -254,6 +256,7 @@ mod tests {
                 expected: EvalExpected {
                     must_pass_verification: true,
                     required_files: vec!["out.txt".to_owned()],
+                    ..EvalExpected::default()
                 },
             }],
         };
@@ -303,6 +306,7 @@ mod tests {
                 expected: EvalExpected {
                     must_pass_verification: true,
                     required_files: vec!["out.txt".to_owned()],
+                    ..EvalExpected::default()
                 },
             }],
         };

@@ -15,7 +15,7 @@ fn audit_task(case: &str) -> EvalTaskManifest {
         repeats: 1,
         expected: EvalExpected {
             must_pass_verification: false,
-            required_files: vec![],
+            ..EvalExpected::default()
         },
         audit: Some(AuditCaseRef {
             case: case.to_owned(),
