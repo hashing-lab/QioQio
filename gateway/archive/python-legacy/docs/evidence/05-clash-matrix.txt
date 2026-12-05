@@ -1,0 +1,71 @@
+=== environment ===
+system proxy: http://127.0.0.1:7890
+TUN routes:
+1                  11.18.0.1          UGSc                utun5       
+2/7                11.18.0.1          UGSc                utun5       
+4/6                11.18.0.1          UGSc                utun5       
+8/7                11.18.0.1          UGSc                utun5       
+11                 11.18.0.1          UGSc                utun5       
+12/6               11.18.0.1          UGSc                utun5       
+16/4               11.18.0.1          UGSc                utun5       
+32/3               11.18.0.1          UGSc                utun5       
+64/3               11.18.0.1          UGSc                utun5       
+96/4               11.18.0.1          UGSc                utun5       
+112/5              11.18.0.1          UGSc                utun5       
+120/6              11.18.0.1          UGSc                utun5       
+124/7              11.18.0.1          UGSc                utun5       
+126                11.18.0.1          UGSc                utun5       
+Clash/Mihomo processes:
+  528 /Applications/FlClash.app/Contents/MacOS/FlClash
+  750 /Applications/FlClash.app/Contents/MacOS/FlClashCore
+
+=== A. no Clash ===
+NOT TESTED: Clash/Mihomo or TUN is active; stop it manually before testing this row
+  steps: quit FlClash/Clash Verge; verify scutil --proxy has no HTTP/HTTPS/SOCKS entries
+         and netstat -rn has no utun routes; then run ./scripts/clash_matrix.sh again
+
+=== B. Clash system HTTP/SOCKS proxy mode ===
+BLOCKED: target using the system proxy was not captured
+  reason: macOS NetworkExtension does not deliver loopback flows (127.0.0.1:7890)
+          to NETransparentProxyProvider; the agent's CONNECT to Clash never reaches mitmproxy.
+  workaround: explicit per-process proxy mode (row D), which chains upstream through Clash.
+
+=== C. Clash/Mihomo TUN mode (direct agent connections) ===
+PASS: direct target connections are captured while TUN is active
+  DNS and non-LLM passthrough are covered by scripts/test_curl_local.sh step 6.
+
+=== D. explicit proxy fallback chained through Clash ===
+PASS: LLM request through local proxy was mocked
+PASS: non-LLM request through local proxy reached the internet via Clash (status=200)
+
+=== E. gateway process egress through Clash ===
+PASS: gateway-side egress probe reached provider hosts through the system proxy
+{
+  "results": [
+    {
+      "url": "https://api.anthropic.com/",
+      "proxy": "http://127.0.0.1:7890",
+      "status": 404,
+      "reachable": true,
+      "elapsed_ms": 1130.396,
+      "error": null
+    },
+    {
+      "url": "https://api.openai.com/",
+      "proxy": "http://127.0.0.1:7890",
+      "status": 421,
+      "reachable": true,
+      "elapsed_ms": 617.736,
+      "error": null
+    }
+  ]
+}
+
+=== summary ===
+A no Clash:                     NOT TESTED (Clash running)
+B system HTTP/SOCKS proxy:      transparent capture blocked by loopback exclusion; explicit proxy workaround tested
+C TUN mode direct connections:  tested
+D explicit proxy -> Clash:      tested
+E gateway egress through Clash: tested
+
+No Clash configuration or system proxy setting was modified.

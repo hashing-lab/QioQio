@@ -1,0 +1,207 @@
+Codex 0.171.0 — native Responses WebSocket protocol evidence
+================================================================
+
+Date: 2026-11-20 (Asia/Shanghai)
+Codex binary: codex-cli 0.171.0 (Homebrew cask, /opt/homebrew/bin/codex)
+mitmproxy: 12.3.1 binary
+Source snapshot: openai/codex commit 0e8c7683c4a85f00667bd762265358a407124f2e
+Note: in that snapshot the Rust workspace is at repository root `codex-rs/`,
+not `codex/codex-rs/`.
+
+1. URL construction
+-------------------
+codex-rs/codex-client/src/provider.rs:91-105
+    pub fn websocket_url_for_path(&self, path: &str) -> Result<Url, url::ParseError> {
+        let mut url = Url::parse(&self.url_for_path(path))?;
+        let scheme = match url.scheme() {
+            "http" => "ws",
+            "https" => "wss",
+            "ws" | "wss" => return Ok(url),
+            _ => return Ok(url),
+        };
+        let _ = url.set_scheme(scheme);
+        Ok(url)
+    }
+
+codex-rs/codex-api/src/lib.rs:19
+    pub const RESPONSES_PATH: &str = "/responses";
+
+Observed default provider base URL: https://api.openai.com/v1
+Therefore the default OpenAI WebSocket URL is:
+    wss://api.openai.com/v1/responses
+
+2. Handshake
+------------
+codex-rs/codex-api/src/endpoint/responses_websocket.rs:639-721
+  - Builds a standard HTTP/1.1 WebSocket request with tokio-tungstenite
+    (`url.as_str().into_client_request()`), then extends it with provider and
+    auth headers (`merge_request_headers` + `auth.apply_auth_headers`).
+  - Enables permessage-deflate:
+        extensions.permessage_deflate = Some(DeflateConfig::default());
+  - Reads these response headers when present:
+        x-codex-websocket-max-message-bytes
+        x-reasoning-included
+        openai-model
+        x-codex-turn-state
+  - There is no Sec-WebSocket-Protocol negotiation in this path.
+
+Observed local handshake (addon metadata, credentials removed):
+    GET /v1/responses HTTP/1.1
+    Host: api.openai.com
+    Upgrade: websocket
+    Connection: Upgrade
+    Sec-WebSocket-Version: 13
+    Sec-WebSocket-Key: <client random>
+    Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits
+    ... provider/auth headers (never logged by this project) ...
+
+Gateway response:
+    HTTP/1.1 101 Switching Protocols
+    Upgrade: websocket
+    Connection: Upgrade
+    Sec-WebSocket-Accept: <RFC 6455 value>
+    (no Sec-WebSocket-Extensions, so no compression is negotiated)
+    (no subprotocol, because the client offered none)
+
+Codex accepts a 101 without permessage-deflate.  In the tested runs it did not
+send a subprotocol; the gateway echoes the first offered subprotocol if one is
+present.
+
+3. Client -> server messages
+----------------------------
+codex-rs/codex-api/src/common.rs:527-533
+    #[serde(tag = "type")]
+    pub enum ResponsesWsRequest<'a> {
+        #[serde(rename = "response.create")]
+        ResponseCreate(ResponseCreateWsRequest<'a>),
+    }
+
+ResponseCreateWsRequest fields (common.rs:466-503, serialized in declaration
+order, `type` added by the enum tag):
+    type = "response.create"
+    model, stream, service_tier?, previous_response_id?, input[], tools?,
+    tool_choice, parallel_tool_calls, reasoning?, store, stream_options?,
+    include[], prompt_cache_key?, prompt_cache_options?, text?, generate?,
+    client_metadata?, access_programs?, request_country
+
+Observed warmup (first request on a fresh connection):
+    type=response.create
+    model=gpt-5
+    stream=true
+    generate=false
+    input=[one context message]
+    prompt_chars=16979
+    tools=9
+    message_count=1
+
+Observed first real turn:
+    type=response.create
+    previous_response_id=resp_ws_warm_...
+    input=[3 items]
+    prompt_chars=3051
+    tools=9
+
+Observed follow-up after the tool result:
+    type=response.create
+    previous_response_id=resp_mock_...
+    input=[{"type":"function_call_output","call_id":"...","output":"..."}]
+    message_count=0
+    prompt_chars=126
+
+Interrupt (responses_websocket.rs:900-919):
+    {"type":"response.interrupt","response_id":"resp_...",
+     "mode":"discard_partial_items"}
+
+4. Server -> client messages
+----------------------------
+Codex parses every text frame with the same ResponsesStreamEvent parser used
+for SSE (codex-rs/codex-api/src/sse/responses.rs:163-181 and 400-588):
+    type, headers, metadata, response, response_id, error, item, item_id,
+    call_id, delta, text, summary_index, content_index, safety_buffering
+
+Events the client actually consumes:
+    response.created              -> ResponseEvent::Created (response.id)
+    response.output_item.added    -> OutputItemAdded
+    response.output_item.done     -> OutputItemDone (message/function_call)
+    response.output_text.delta    -> OutputTextDelta
+    response.function_call_arguments.delta/done -> ignored by this version
+    response.completed            -> Completed (id + usage)
+    response.incomplete           -> Completed with end_turn=false;
+                                     reason="interrupted" is the cancel path
+    response.failed               -> ApiError
+    error                         -> ApiError
+    response.interrupt.accepted   -> acknowledgement for a Cancel
+    response.interrupt.failed     -> interruption rejected
+
+Gateway event sequence for a text turn (17-18 events observed):
+    response.created
+    response.in_progress
+    response.output_item.added
+    response.content_part.added
+    response.output_text.delta (chunked)
+    response.output_text.done
+    response.content_part.done
+    response.output_item.done
+    response.completed
+
+Gateway event sequence for a tool turn (9 events observed):
+    response.created
+    response.in_progress
+    response.output_item.added
+    response.function_call_arguments.delta (chunked)
+    response.function_call_arguments.done
+    response.output_item.done  (item.type=function_call)
+    response.completed
+
+Warmup response (2 events):
+    response.created
+    response.completed
+The response id becomes the next turn's previous_response_id.
+
+5. Tool round-trip
+------------------
+codex-rs/core/src/tools/handlers/shell_spec.rs:8-85
+  exec_command is a Responses API function tool with required parameter `cmd`.
+
+Observed function_call item generated by the gateway:
+    {"type":"function_call","call_id":"call_mock_...",
+     "name":"exec_command",
+     "arguments":"{\"cmd\":\"echo AGENT_ROUTER_WS_TOOL_OK\"}"}
+
+Codex really executed:
+    /bin/zsh -lc 'echo AGENT_ROUTER_WS_TOOL_OK'
+    -> AGENT_ROUTER_WS_TOOL_OK
+
+The next response.create carried:
+    {"type":"function_call_output","call_id":"call_mock_...",
+     "output":"AGENT_ROUTER_WS_TOOL_OK"}
+
+6. Transport selection and fallback
+-----------------------------------
+codex-rs/model-provider-info/src/lib.rs:611-612
+  The built-in OpenAI provider sets supports_websockets: true.
+
+codex-rs/core/src/client.rs:1417-1427
+  responses_websocket_enabled() is true when the provider supports sockets and
+  the session has not set disable_websockets (fallback state).
+
+codex-rs/core/src/client.rs:866-884
+  force_http_fallback() logs `falling back to HTTP` and sets the fallback flag.
+
+The addon no longer returns 426.  In the final runs Codex stderr contained no
+`falling back to HTTP`, and the gateway received no HTTP POST for the same
+turns.
+
+7. Unsupported / not exercised
+------------------------------
+- reasoning items/deltas (`response.reasoning_*`) are not emitted.
+- rate-limit events (`codex.rate_limits`), model metadata
+  (`codex.response.metadata`), `response.metadata`, and `x-codex-turn-state`
+  are not emitted.
+- `response.done` (legacy event used by Codex's own mock script) is not emitted;
+  Codex accepts `response.completed`.
+- WebSocket upstream (WS -> WS) is not implemented; only WS -> HTTP SSE.
+- permessage-deflate is declined, not negotiated.
+- binary frames are rejected (1003).
+- server-side ping timeout/reconnect policy and the 60-minute connection limit
+  are not simulated.

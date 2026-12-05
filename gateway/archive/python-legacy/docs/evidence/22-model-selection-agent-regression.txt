@@ -1,0 +1,22 @@
+Model selection and agent protocol regression evidence
+
+== model selection tests ==
+....                                                                     [100%]
+
+== gateway manual model test ==
+.                                                                        [100%]
+
+== Codex native WebSocket through router frontend ==
+WS mock marker count: 3
+WS tool output count: 2
+
+== Claude Code HTTP/SSE + tool through router frontend ==
+HTTP mock marker count: 1
+Anthropic tool output count: 1
+
+== gateway protocol metadata ==
+{"event": "websocket_request", "protocol": "openai_responses", "application": "codex", "application_source": "socket_attribution", "application_confidence": "best_effort", "endpoint_id": "openai-responses", "tool_name": "", "routed_model": "mock-strong", "reason": "manual_model_selection", "launch_session_id": ""}
+{"event": "websocket_request", "protocol": "openai_responses", "application": "codex", "application_source": "socket_attribution", "application_confidence": "best_effort", "endpoint_id": "openai-responses", "tool_name": "exec_command", "routed_model": "mock-strong", "reason": "manual_model_selection", "launch_session_id": ""}
+{"event": "websocket_request", "protocol": "openai_responses", "application": "codex", "application_source": "socket_attribution", "application_confidence": "best_effort", "endpoint_id": "openai-responses", "tool_name": "", "routed_model": "mock-strong", "reason": "manual_model_selection", "launch_session_id": ""}
+{"event": "request", "protocol": "anthropic_messages", "application": "claude", "application_source": "socket_attribution", "application_confidence": "best_effort", "endpoint_id": "anthropic-messages", "tool_name": "Bash", "routed_model": "mock-fast", "reason": "manual_model_selection", "launch_session_id": ""}
+{"event": "request", "protocol": "anthropic_messages", "application": "claude", "application_source": "socket_attribution", "application_confidence": "best_effort", "endpoint_id": "anthropic-messages", "tool_name": "", "routed_model": "mock-fast", "reason": "manual_model_selection", "launch_session_id": ""}

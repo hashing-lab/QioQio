@@ -1,0 +1,16 @@
+[package]
+name = "qioqio-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "qioqio 公共类型：配置、错误、常量"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

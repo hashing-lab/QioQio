@@ -1,0 +1,30 @@
+Network reliability, watchdog and rollback evidence
+
+== watchdog: control SIGKILL, proxy restored, children cleaned ==
+watchdog log:
+{"ts":1795175972.254875,"event":"owner_exited"}
+journal:
+{'phase': 'restored', 'ownerPid': 93483, 'expectedPort': 18080, 'restoredAt': 1795175974.436607, 'note': None, 'error': None}
+
+== stale journal / simulated reboot recovery ==
+{'recovered': True, 'phaseBefore': 'active', 'expectedPort': 18080, 'externalChange': False, 'proxyRestored': True, 'upstreamReachable': True, 'internetReachable': True}
+
+== external proxy change is not overwritten ==
+{"ts":1795175254.734839,"event":"external_change"}
+{'phase': 'external_change', 'reason': 'system_proxy_changed_by_other_program', 'detectedAt': 1795175254.733728}
+
+== upstream provider failure -> watchdog rollback ==
+{"ts":1795175305.6139362,"event":"upstream_unreachable"}
+{'phase': 'restored', 'note': None, 'error': None}
+
+== gateway crash: ordinary HTTPS still works ==
+github/registry returned 200 while gateway was SIGKILLed (see SYSTEM-PROXY report)
+
+== automated system proxy takeover/restore ==
+PASS: takeover started
+PASS: System Proxy points at the frontend (18080)
+PASS: LLM through macOS system proxy was mocked
+PASS: ordinary HTTPS through system proxy works
+PASS: restore completed
+PASS: original proxy snapshot verified
+=== summary: PASS=6 FAIL=0 ===

@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "default": {"provider": "mock", "model": "mock-fast"},
+  "endpoints": {
+    "openai-responses": {"provider": "mock", "model": "mock-strong"},
+    "openai-codex-backend": {"provider": "mock", "model": "mock-strong"}
+  },
+  "applications": {},
+  "sessions": {},
+  "allowed_models": ["mock-fast", "mock-strong"]
+}

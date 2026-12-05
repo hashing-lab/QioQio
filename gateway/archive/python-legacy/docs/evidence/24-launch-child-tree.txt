@@ -1,0 +1,23 @@
+Console launch parent/child process-tree evidence
+
+rootPid/descendants from launch registry:
+{
+  "launchSessionId": "launch-20261120-200414-4a1882",
+  "name": "tree-agent",
+  "rootPid": 94302,
+  "processStartTime": 1795176254.0,
+  "proxyPort": 64630,
+  "status": "exited",
+  "exitCode": 2,
+  "descendants": [
+    94306
+  ],
+  "source": "console_launch",
+  "confidence": "authoritative"
+}
+
+frontend decision:
+{"ts":1795176255.02418,"event":"decision","phase":"pre_tls","decision":"gateway","reason":"known_endpoint_mitm","host":"api.openai.com","port":443,"app":"tree-agent","pid":94302,"launch_session_id":"launch-20261120-200414-4a1882","source":"console_launch","confidence":"authoritative","request_modified":false,"endpoint_id":"openai-responses"}
+
+gateway request:
+{"ts":1795176255.046413,"event":"request","request_id":"5d7a6114af204a21","protocol":"openai_chat","host":"api.openai.com","path":"/v1/chat/completions","method":"POST","pid":"94302","process":"python3.15","original_model":"gpt-4o-mini","routed_model":"mock-fast","score":0.0,"reason":"model_hint:fast","stream":false,"message_count":1,"prompt_chars":42,"tool_count":0,"tool_names":[],"capture_mode":"system_proxy","tool_mode":"off","tool_name":"","application":"tree-agent","application_source":"console_launch","application_confidence":"authoritative","launch_session_id":"launch-20261120-200414-4a1882","endpoint_id":"openai-chat","decision":"known_endpoint","request_modified":true,"status":200,"duration_ms":0.265,"client_disconnected":false,"bytes_sent":563}

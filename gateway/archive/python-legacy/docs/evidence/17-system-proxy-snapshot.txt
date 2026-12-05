@@ -1,0 +1,275 @@
+macOS System Proxy snapshot (read-only)
+Date: Fri Nov 20 20:01:40 CST 2026
+
+== scutil --proxy ==
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : *zhihu.com
+    1 : *zhimg.com
+    2 : *jd.com
+    3 : 100ime-iat-api.xfyun.cn
+    4 : *360buyimg.com
+    5 : localhost
+    6 : *.local
+    7 : 127.*
+    8 : 10.*
+    9 : 172.16.*
+    10 : 172.17.*
+    11 : 172.18.*
+    12 : 172.19.*
+    13 : 172.2*
+    14 : 172.30.*
+    15 : 172.31.*
+    16 : 192.168.*
+  }
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+  ProxyAutoConfigEnable : 0
+  ProxyAutoDiscoveryEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 7890
+  SOCKSProxy : 127.0.0.1
+}
+
+== networksetup -listallnetworkservices ==
+An asterisk (*) denotes that a network service is disabled.
+AX88179A
+USB 10/100/1000 LAN
+Thunderbolt Bridge
+Wi-Fi
+iPhone USB
+Tailscale
+
+== networksetup -listnetworkserviceorder ==
+An asterisk (*) denotes that a network service is disabled.
+(1) AX88179A
+(Hardware Port: AX88179A, Device: en5)
+
+(2) USB 10/100/1000 LAN
+(Hardware Port: USB 10/100/1000 LAN, Device: en6)
+
+(3) Thunderbolt Bridge
+(Hardware Port: Thunderbolt Bridge, Device: bridge0)
+
+(4) Wi-Fi
+(Hardware Port: Wi-Fi, Device: en0)
+
+(5) iPhone USB
+(Hardware Port: iPhone USB, Device: en7)
+
+(6) Tailscale
+(Hardware Port: io.tailscale.ipn.macsys, Device: )
+
+
+== Wi-Fi ==
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+URL: 
+Enabled: No
+Auto Proxy Discovery: Off
+*zhihu.com
+*zhimg.com
+*jd.com
+100ime-iat-api.xfyun.cn
+*360buyimg.com
+localhost
+*.local
+127.*
+10.*
+172.16.*
+172.17.*
+172.18.*
+172.19.*
+172.2*
+172.30.*
+172.31.*
+192.168.*
+
+== AX88179A ==
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+URL: http://127.0.0.1:33331/commands/pac
+Enabled: No
+Auto Proxy Discovery: Off
+*zhihu.com
+*zhimg.com
+*jd.com
+100ime-iat-api.xfyun.cn
+*360buyimg.com
+localhost
+*.local
+127.*
+10.*
+172.16.*
+172.17.*
+172.18.*
+172.19.*
+172.2*
+172.30.*
+172.31.*
+192.168.*
+
+== USB 10/100/1000 LAN ==
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+URL: (null)
+Enabled: No
+Auto Proxy Discovery: Off
+*zhihu.com
+*zhimg.com
+*jd.com
+100ime-iat-api.xfyun.cn
+*360buyimg.com
+localhost
+*.local
+127.*
+10.*
+172.16.*
+172.17.*
+172.18.*
+172.19.*
+172.2*
+172.30.*
+172.31.*
+192.168.*
+
+== Thunderbolt Bridge ==
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+URL: (null)
+Enabled: No
+Auto Proxy Discovery: Off
+*zhihu.com
+*zhimg.com
+*jd.com
+100ime-iat-api.xfyun.cn
+*360buyimg.com
+localhost
+*.local
+127.*
+10.*
+172.16.*
+172.17.*
+172.18.*
+172.19.*
+172.2*
+172.30.*
+172.31.*
+192.168.*
+
+== iPhone USB ==
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+URL: (null)
+Enabled: No
+Auto Proxy Discovery: Off
+*zhihu.com
+*zhimg.com
+*jd.com
+100ime-iat-api.xfyun.cn
+*360buyimg.com
+localhost
+*.local
+127.*
+10.*
+172.16.*
+172.17.*
+172.18.*
+172.19.*
+172.2*
+172.30.*
+172.31.*
+192.168.*
+
+== Tailscale ==
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+Enabled: Yes
+Server: 127.0.0.1
+Port: 7890
+Authenticated Proxy Enabled: 0
+URL: (null)
+Enabled: No
+Auto Proxy Discovery: Off
+*zhihu.com
+*zhimg.com
+*jd.com
+100ime-iat-api.xfyun.cn
+*360buyimg.com
+localhost
+*.local
+127.*
+10.*
+172.16.*
+172.17.*
+172.18.*
+172.19.*
+172.2*
+172.30.*
+172.31.*
+192.168.*
+
+== SCDynamicStore/SCPreferences helper summary ==
+capturedAt 2026-11-20T12:01:41Z
+active keys ['ExceptionsList', 'HTTPEnable', 'HTTPPort', 'HTTPProxy', 'HTTPSEnable', 'HTTPSPort', 'HTTPSProxy', 'ProxyAutoConfigEnable', 'ProxyAutoDiscoveryEnable', 'SOCKSEnable', 'SOCKSPort', 'SOCKSProxy', '__SCOPED__']
+services [('USB 10/100/1000 LAN', 'en6', ['ExceptionsList', 'HTTPEnable', 'HTTPPort', 'HTTPProxy', 'HTTPSEnable', 'HTTPSPort', 'HTTPSProxy', 'ProxyAutoConfigEnable', 'ProxyAutoDiscoveryEnable', 'SOCKSEnable', 'SOCKSPort', 'SOCKSProxy']), ('Tailscale', None, ['ExceptionsList', 'ExcludeSimpleHostnames', 'FTPEnable', 'FTPPassive', 'GopherEnable', 'HTTPEnable', 'HTTPPort', 'HTTPProxy', 'HTTPSEnable', 'HTTPSPort', 'HTTPSProxy', 'ProxyAutoConfigEnable', 'ProxyAutoDiscoveryEnable', 'RTSPEnable', 'SOCKSEnable', 'SOCKSPort', 'SOCKSProxy']), ('Thunderbolt Bridge', 'bridge0', ['ExceptionsList', 'HTTPEnable', 'HTTPPort', 'HTTPProxy', 'HTTPSEnable', 'HTTPSPort', 'HTTPSProxy', 'ProxyAutoConfigEnable', 'ProxyAutoDiscoveryEnable', 'SOCKSEnable', 'SOCKSPort', 'SOCKSProxy']), ('AX88179A', 'en5', ['ExceptionsList', 'HTTPEnable', 'HTTPPort', 'HTTPProxy', 'HTTPSEnable', 'HTTPSPort', 'HTTPSProxy', 'ProxyAutoConfigEnable', 'ProxyAutoConfigURLString', 'ProxyAutoDiscoveryEnable', 'SOCKSEnable', 'SOCKSPort', 'SOCKSProxy']), ('Ethernet Adapter (en3)', 'en3', []), ('Wi-Fi', 'en0', ['ExceptionsList', 'HTTPEnable', 'HTTPPort', 'HTTPProxy', 'HTTPSEnable', 'HTTPSPort', 'HTTPSProxy', 'ProxyAutoConfigEnable', 'ProxyAutoConfigURLString', 'ProxyAutoDiscoveryEnable', 'SOCKSEnable', 'SOCKSPort', 'SOCKSProxy']), ('iPhone USB', 'en7', ['ExceptionsList', 'FTPPassive', 'HTTPEnable', 'HTTPPort', 'HTTPProxy', 'HTTPSEnable', 'HTTPSPort', 'HTTPSProxy', 'ProxyAutoConfigEnable', 'ProxyAutoDiscoveryEnable', 'SOCKSEnable', 'SOCKSPort', 'SOCKSProxy']), ('Ethernet Adapter (en4)', 'en4', [])]

@@ -1,0 +1,28 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Frontend
+node_modules/
+app/dist/
+
+# Tauri 生成物
+app/src-tauri/target/
+app/src-tauri/gen/schemas/
+
+# macOS
+.DS_Store
+
+# 环境与日志
+.env
+.env.*
+*.log
+.dev-app.pid
+.dev-app.log
+
+# 任务输入副本（实施 Prompt Pack，原始文件不在仓库中）
+.qioqio-pack/
+
+# Python 旧实现的未跟踪运行产物（已跟踪文件已迁至 archive/python-legacy；
+# 残留 .venv/.runtime*/__pycache__ 等仅供 legacy pytest 对照，不进仓库）
+/macos-agent-router-mvp/

@@ -1,0 +1,112 @@
+# Environment and authorization evidence (generated 2026-11-20T09:37:27Z)
+
+## OS / hardware
+ProductName:		macOS
+ProductVersion:		15.6
+BuildVersion:		24G84
+Darwin JaylindeMacBook-Air-2.local 24.6.0 Darwin Kernel Version 24.6.0: Mon Jul 14 11:30:40 PDT 2025; root:xnu-11417.140.69~1/RELEASE_ARM64_T8132 arm64
+
+## SIP / Xcode
+System Integrity Protection status: enabled.
+Xcode 26.3
+Build version 17C529
+
+## mitmproxy / agents
+Mitmproxy: 12.3.1 binary
+Python:    3.15.1
+OpenSSL:   OpenSSL 4.0.3 29 Sep 2026
+Platform:  macOS-15.6-arm64-arm-64bit-Mach-O
+2.1.311 (Claude Code)
+codex-cli 0.171.0
+
+## System Extension state (after user approval)
+--- com.apple.system_extension.network_extension (Go to 'System Settings > General > Login Items & Extensions > Network Extensions' to modify these system extension(s))
+*	*	S8XHQB96PW	org.mitmproxy.macos-redirector.network-extension (2.0/1)	network-extension	[activated enabled]
+*	*	W5364U7YZB	io.tailscale.ipn.macsys.network-extension (1.104.4/101.104.4)	Tailscale Network Extension	[activated enabled]
+
+## Redirector app location
+drwxr-xr-x@ 3 jay  admin  96 Nov 20 16:33 /Applications/Mitmproxy Redirector.app
+
+## Redirector Info.plist (LSUIElement)
+  "CFBundleIdentifier" => "org.mitmproxy.macos-redirector"
+  "CFBundleShortVersionString" => "2.0"
+  "LSMinimumSystemVersion" => "12.0"
+  "LSUIElement" => 1
+
+## Signature / notarization
+Identifier=org.mitmproxy.macos-redirector
+Authority=Developer ID Application: Maximilian Hils (S8XHQB96PW)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+Timestamp=Oct 22, 2026 at 08:43:15
+Notarization Ticket=stapled
+TeamIdentifier=S8XHQB96PW
+Runtime Version=26.5.0
+/Applications/Mitmproxy Redirector.app: accepted
+source=Notarized Developer ID
+origin=Developer ID Application: Maximilian Hils (S8XHQB96PW)
+Processing: /Applications/Mitmproxy Redirector.app
+The validate action worked!
+
+## Host app entitlements
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>com.apple.application-identifier</key><string>S8XHQB96PW.org.mitmproxy.macos-redirector</string><key>com.apple.developer.networking.networkextension</key><array><string>app-proxy-provider-systemextension</string></array><key>com.apple.developer.system-extension.install</key><true/><key>com.apple.developer.team-identifier</key><string>S8XHQB96PW</string></dict></plist>
+
+## Network extension entitlements
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>com.apple.application-identifier</key><string>S8XHQB96PW.org.mitmproxy.macos-redirector.network-extension</string><key>com.apple.developer.networking.networkextension</key><array><string>app-proxy-provider-systemextension</string></array><key>com.apple.developer.team-identifier</key><string>S8XHQB96PW</string></dict></plist>
+
+## Current system proxy (Clash/FlClash)
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : *zhihu.com
+    1 : *zhimg.com
+    2 : *jd.com
+    3 : 100ime-iat-api.xfyun.cn
+    4 : *360buyimg.com
+    5 : localhost
+    6 : *.local
+    7 : 127.*
+    8 : 10.*
+    9 : 172.16.*
+    10 : 172.17.*
+    11 : 172.18.*
+    12 : 172.19.*
+    13 : 172.2*
+    14 : 172.30.*
+    15 : 172.31.*
+    16 : 192.168.*
+  }
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+  ProxyAutoConfigEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 7890
+  SOCKSProxy : 127.0.0.1
+}
+
+## TUN routes
+1                  11.18.0.1          UGSc                utun5       
+2/7                11.18.0.1          UGSc                utun5       
+4/6                11.18.0.1          UGSc                utun5       
+8/7                11.18.0.1          UGSc                utun5       
+11                 11.18.0.1          UGSc                utun5       
+12/6               11.18.0.1          UGSc                utun5       
+16/4               11.18.0.1          UGSc                utun5       
+32/3               11.18.0.1          UGSc                utun5       
+64/3               11.18.0.1          UGSc                utun5       
+96/4               11.18.0.1          UGSc                utun5       
+112/5              11.18.0.1          UGSc                utun5       
+120/6              11.18.0.1          UGSc                utun5       
+124/7              11.18.0.1          UGSc                utun5       
+126                11.18.0.1          UGSc                utun5       
+
+## Clash/FlClash processes
+  528 /Applications/FlClash.app/Contents/MacOS/FlClash
+  750 /Applications/FlClash.app/Contents/MacOS/FlClashCore
+
+## Project-local CA
+subject=O=Agent Router MVP, CN=Agent Router MVP CA
+sha256 Fingerprint=42:10:F5:48:0D:34:DE:A8:FA:08:C2:44:2E:D2:3B:D8:E3:5E:E0:2F:B4:C9:02:48:25:25:13:5D:35:E5:3A:CA
