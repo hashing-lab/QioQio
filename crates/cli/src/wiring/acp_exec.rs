@@ -93,7 +93,11 @@ impl ScopingAcpExecutor {
         .with_supported_roles(vec![self.role_name.clone()])
         .with_permission_policy(perm_policy)
         .with_auto_inject_blackboard_mcp(supports_mcp_injection)
-        .with_mcp_injection_mode(mcp_injection_mode);
+        .with_mcp_injection_mode(mcp_injection_mode)
+        // Profile-schema opt-in (role > acp_template); still complements the
+        // C1 `QIOQIO_ACP_PERSISTENT_SESSION` env toggle checked in the
+        // adapter executor (`config || env`).
+        .with_persistent_session(self.resolved_binding.effective_persistent_session());
 
         for (k, v) in &self.resolved_binding.env {
             cfg = cfg.with_env(k.clone(), expand_env_template(v));

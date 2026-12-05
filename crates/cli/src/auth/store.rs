@@ -230,11 +230,37 @@ pub fn resolve_external_ref(
 
 /// Resolves authentication for `provider` across env vars, `$QIOQIO_HOME/credentials.toml`,
 /// `external_ref` (fail-closed if dangling), `ollama`, and scanned host credentials.
+///
+/// Gateway-first read-through: when the Gateway authoritative storage
+/// (`providers.json` + OS keychain, see [`super::gateway`]) has an enabled
+/// provider with a readable key, it wins over the legacy chain (D12: single
+/// read authority, no dual-write divergence). Any Gateway miss (missing file,
+/// unknown provider, unreadable keychain) transparently falls back to the
+/// legacy resolution below.
 pub fn resolve_provider_auth(
     home: Option<&Path>,
     provider: &str,
     env: &ScannerEnv,
 ) -> Result<Option<ResolvedAuth>> {
+    let gateway = super::gateway::GatewayAuthority::open();
+    resolve_provider_auth_with_gateway(home, provider, env, gateway.as_ref())
+}
+
+/// Explicit-injection variant of [`resolve_provider_auth`] for callers (and
+/// tests) that manage the [`super::gateway::GatewayAuthority`] lifecycle
+/// themselves. `gateway: None` reproduces the pure legacy resolution chain.
+pub fn resolve_provider_auth_with_gateway(
+    home: Option<&Path>,
+    provider: &str,
+    env: &ScannerEnv,
+    gateway: Option<&super::gateway::GatewayAuthority>,
+) -> Result<Option<ResolvedAuth>> {
+    if let Some(authority) = gateway
+        && let Some(resolved) = authority.resolve_auth(provider)
+    {
+        return Ok(Some(resolved));
+    }
+
     let canon = canonical_provider_name(provider);
 
     if let Some(h) = home
@@ -341,9 +367,27 @@ pub fn resolve_provider_auth(
 }
 
 /// Collects all active raw secret literals from `credentials.toml` (including resolved
-/// `external_ref` targets) and host agent scan results for immediate `Redactor` registration.
+/// `external_ref` targets), the Gateway keychain (read-through), and host agent scan
+/// results for immediate `Redactor` registration.
 pub fn collect_active_secret_literals(home: Option<&Path>, env: &ScannerEnv) -> Vec<String> {
+    let gateway = super::gateway::GatewayAuthority::open();
+    collect_active_secret_literals_with_gateway(home, env, gateway.as_ref())
+}
+
+/// Explicit-injection variant of [`collect_active_secret_literals`].
+pub fn collect_active_secret_literals_with_gateway(
+    home: Option<&Path>,
+    env: &ScannerEnv,
+    gateway: Option<&super::gateway::GatewayAuthority>,
+) -> Vec<String> {
     let mut secrets = super::scanner::scan_all_secret_literals(env);
+    if let Some(authority) = gateway {
+        for provider in authority.list_providers() {
+            if let Some(key) = authority.load_provider_key(&provider.id) {
+                secrets.push(key);
+            }
+        }
+    }
     if let Some(h) = home
         && let Ok(creds) = load_credentials(h)
     {

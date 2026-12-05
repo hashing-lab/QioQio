@@ -22,6 +22,12 @@ qioqio-plugins = { workspace = true }
 qioqio-profiles = { workspace = true }
 qioqio-evals = { workspace = true }
 qioqio-daemon = { path = "../daemon" }
+# Gateway read-only authority (docs/v0.8/CONTRACTS.md §2 D12): provider metadata
+# (`providers.json` via qioqio-policy) + OS keychain credential reads via
+# qioqio-platform. Harness never writes gateway state through these deps.
+qioqio-contract = { workspace = true }
+qioqio-policy = { workspace = true }
+qioqio-platform = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true }

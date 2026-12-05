@@ -1,9 +1,13 @@
+pub mod gateway;
+pub mod migrate_gateway;
 pub mod model_discovery;
 pub mod scanner;
 mod scanner_agents;
 pub mod store;
 #[cfg(test)]
 mod tests_auth;
+#[cfg(test)]
+mod tests_gateway;
 
 use std::collections::BTreeMap;
 use std::fmt;
