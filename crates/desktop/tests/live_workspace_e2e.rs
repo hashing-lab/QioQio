@@ -158,6 +158,7 @@ fn real_local_project_shell_git_diff_and_live_harness_subprocess_e2e() {
             turn_id: turn_id.clone(),
             prompt,
             model_id: None,
+            executor: None,
             mock_script: Some(mock_script_path),
         },
     );

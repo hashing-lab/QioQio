@@ -20,6 +20,7 @@ use crate::infra::http_client::{
     ProbeResponse,
 };
 use crate::infra::logging::TracingRingBuffer;
+use crate::infra::service::{AcpBackendStatus, AgentBackend, probe_local_acp_backends};
 use crate::infra::syntax::SyntaxHighlighter;
 use crate::infra::terminal::EmbeddedTerminal;
 use crate::state::harness_bridge::{HarnessSessionBridge, HarnessUiDelta};
@@ -195,6 +196,8 @@ pub struct DesktopStore {
     pub git_branches: Vec<String>,
     pub prompt_history: Vec<String>,
     pub prompt_history_cursor: Option<usize>,
+    pub active_agent_backend: AgentBackend,
+    pub local_acp_backends: Vec<AcpBackendStatus>,
     pub toasts: Vec<ToastMessage>,
 
     // Developer Panel & Simulator controls
@@ -438,6 +441,8 @@ impl DesktopStore {
             git_branches: Vec::new(),
             prompt_history: Vec::new(),
             prompt_history_cursor: None,
+            active_agent_backend: AgentBackend::Native,
+            local_acp_backends: probe_local_acp_backends(),
             toasts: Vec::new(),
             sim_generation: 1,
             sim_paused: false,
@@ -2422,6 +2427,31 @@ impl AppState {
         let trimmed = raw_text.trim();
         if let Some(cmd) = trimmed.split_whitespace().next() {
             match cmd {
+                "/agent" => {
+                    let arg = trimmed.strip_prefix("/agent").unwrap_or("").trim();
+                    if let Some(backend) = AgentBackend::from_alias(arg) {
+                        self.store.active_agent_backend = backend;
+                        self.store.push_toast(
+                            ToastLevel::Success,
+                            format!("Execution backend -> {}", backend.display_name()),
+                            Some(backend.command_summary().to_string()),
+                        );
+                    } else {
+                        self.store.push_toast(
+                            ToastLevel::Info,
+                            format!(
+                                "Current backend: {}",
+                                self.store.active_agent_backend.display_name()
+                            ),
+                            Some(
+                                "Usage: /agent native|claude|codex|antigravity|zcode|pi"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                    cx.notify();
+                    return;
+                }
                 "/daemon" => {
                     self.start_or_connect_qioqiod(cx);
                     return;
@@ -2522,6 +2552,11 @@ impl AppState {
                     ),
                     WorkMode::Act | WorkMode::Auto => prompt,
                 };
+                let executor = self
+                    .store
+                    .active_agent_backend
+                    .executor_flag()
+                    .map(str::to_string);
                 let (handle, mut rx) = spawn_live_harness_turn(
                     &rt,
                     LiveTurnRequest {
@@ -2531,6 +2566,7 @@ impl AppState {
                         turn_id,
                         prompt: effective_prompt,
                         model_id,
+                        executor,
                         mock_script: None,
                     },
                 );
@@ -3591,6 +3627,25 @@ impl AppState {
                             );
                         }
                     }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Re-scans local host PATH / Homebrew / nvm for all 5 ACP coding agent binaries.
+    pub fn refresh_local_acp_backends(&mut self, cx: &mut Context<Self>) {
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let _ = tx.send(probe_local_acp_backends());
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(statuses) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.local_acp_backends = statuses;
                     cx.notify();
                 });
             }

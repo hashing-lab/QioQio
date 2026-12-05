@@ -201,6 +201,7 @@ pub struct LiveTurnRequest {
     pub turn_id: String,
     pub prompt: String,
     pub model_id: Option<String>,
+    pub executor: Option<String>,
     pub mock_script: Option<PathBuf>,
 }
 
@@ -216,6 +217,7 @@ pub fn spawn_live_harness_turn(
         turn_id,
         prompt,
         model_id,
+        executor,
         mock_script,
     } = req;
     let (tx, rx) = mpsc::unbounded_channel();
@@ -237,6 +239,9 @@ pub fn spawn_live_harness_turn(
 
         if let Some(m) = model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             cmd.arg("--model").arg(m);
+        }
+        if let Some(exec) = executor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg("--executor").arg(exec);
         }
         let resolved_mock = mock_script.or_else(|| {
             std::env::var("QIOQIO_DESKTOP_HARNESS_MOCK_SCRIPT")

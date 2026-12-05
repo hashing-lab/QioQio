@@ -14,6 +14,7 @@ use crate::domain::{
     ContextChipKind, ReasoningEffort, ToastLevel, WorkMode, catalog_models, mention_files,
     sample_prs, slash_commands,
 };
+use crate::infra::service::{AcpBackendStatus, AgentBackend};
 use crate::state::{AppState, ComposerPopupKind};
 use crate::theme::T3Palette;
 
@@ -38,6 +39,8 @@ pub fn render_composer(
     let queued = store.active_queued().to_vec();
     let popup = store.composer_popup;
     let has_prompt_history = !store.prompt_history.is_empty();
+    let active_backend = store.active_agent_backend;
+    let acp_backends = store.local_acp_backends.clone();
 
     let (
         is_working,
@@ -115,6 +118,8 @@ pub fn render_composer(
 
     let model_popover = build_model_popover(app_state, &model_id, &active_model_label, *palette);
     let effort_popover = build_effort_popover(app_state, effort, *palette);
+    let backend_popover =
+        build_backend_popover(app_state, active_backend, acp_backends, *palette);
     let mode_popover = build_mode_popover(app_state, work_mode, mode_text, *palette);
     let ctx_ring_popover =
         build_context_ring_popover(app_state, ctx_pct, ctx_used, ctx_limit, *palette);
@@ -479,6 +484,7 @@ pub fn render_composer(
                                                 .child(branch_label),
                                         ),
                                 )
+                                .child(backend_popover)
                                 .child(mode_popover),
                         ),
                 ),
@@ -570,6 +576,128 @@ fn build_model_popover(
                                 .text_size(px(10.5))
                                 .text_color(palette.text_muted)
                                 .child(format!("{}k", m.context_limit / 1000)),
+                        )
+                }))
+        })
+}
+
+/// Anchored directly above the reasoning effort trigger button.
+fn build_backend_popover(
+    app_state: &Entity<AppState>,
+    current: AgentBackend,
+    statuses: Vec<AcpBackendStatus>,
+    palette: T3Palette,
+) -> Popover {
+    let app = app_state.clone();
+    Popover::new("cmp-backend-popover")
+        .anchor(Anchor::BottomRight)
+        .offset(px(6.0))
+        .p_1()
+        .trigger(
+            Button::new("cmp-backend-btn")
+                .ghost()
+                .xsmall()
+                .label(current.short_label()),
+        )
+        .content(move |_, _, cx| {
+            let pop = cx.entity();
+            let list = if statuses.is_empty() {
+                AgentBackend::ALL
+                    .into_iter()
+                    .map(|b| AcpBackendStatus {
+                        backend: b,
+                        installed: b == AgentBackend::Native,
+                        via_npx_fallback: false,
+                        binary_path: None,
+                    })
+                    .collect()
+            } else {
+                statuses.clone()
+            };
+            v_flex()
+                .w(px(290.0))
+                .gap_0p5()
+                .children(list.into_iter().map(|st_item| {
+                    let b = st_item.backend;
+                    let selected = b == current;
+                    let st = app.clone();
+                    let pop_close = pop.clone();
+                    let (dot_color, badge_txt) = if st_item.installed {
+                        (palette.success, "Ready")
+                    } else if st_item.via_npx_fallback {
+                        (palette.warning, "npx")
+                    } else {
+                        (palette.text_muted, "Not found")
+                    };
+                    h_flex()
+                        .id(ElementId::Name(format!("pop-backend-{b:?}").into()))
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .bg(if selected {
+                            palette.bg_row_active
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .on_click(move |_, window, cx| {
+                            st.update(cx, |s, cx| {
+                                s.store.active_agent_backend = b;
+                                s.store.push_toast(
+                                    ToastLevel::Info,
+                                    format!("Execution backend -> {}", b.display_name()),
+                                    Some(b.command_summary().to_string()),
+                                );
+                                cx.notify();
+                            });
+                            pop_close.update(cx, |p, cx| p.dismiss(window, cx));
+                        })
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(dot_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .child(b.display_name()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .pl_3()
+                                        .text_size(px(10.5))
+                                        .text_color(palette.text_muted)
+                                        .truncate()
+                                        .child(b.command_summary()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .text_color(if selected {
+                                    palette.accent
+                                } else {
+                                    palette.text_muted
+                                })
+                                .child(if selected { "Active" } else { badge_txt }),
                         )
                 }))
         })
@@ -956,6 +1084,11 @@ fn render_composer_popup(
                 .into_iter()
                 .map(|sc| (sc.command, sc.description, sc.shortcut))
                 .collect();
+            cmds.push((
+                "/agent",
+                "Switch backend (`/agent native|claude|codex|antigravity|zcode|pi`)",
+                None,
+            ));
             cmds.push((
                 "/commit",
                 "Open Git modal or commit staged changes (`/commit <msg>`)",

@@ -535,6 +535,192 @@ pub fn start_local_qioqiod_blocking() -> DaemonRestartResult {
     }
 }
 
+/// Execution backend selectable from Desktop Composer and `Integrations -> Agents`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AgentBackend {
+    #[default]
+    Native,
+    AcpClaudeCode,
+    AcpCodex,
+    AcpAntigravity,
+    AcpZcode,
+    AcpPi,
+}
+
+impl AgentBackend {
+    pub const ALL: [Self; 6] = [
+        Self::Native,
+        Self::AcpClaudeCode,
+        Self::AcpCodex,
+        Self::AcpAntigravity,
+        Self::AcpZcode,
+        Self::AcpPi,
+    ];
+
+    #[must_use]
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Native => "QioQio Native",
+            Self::AcpClaudeCode => "Claude Code ACP",
+            Self::AcpCodex => "Codex ACP",
+            Self::AcpAntigravity => "Antigravity ACP",
+            Self::AcpZcode => "ZCode ACP",
+            Self::AcpPi => "Pi Agent ACP",
+        }
+    }
+
+    #[must_use]
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Native => "Native",
+            Self::AcpClaudeCode => "Claude ACP",
+            Self::AcpCodex => "Codex ACP",
+            Self::AcpAntigravity => "Antigravity",
+            Self::AcpZcode => "ZCode ACP",
+            Self::AcpPi => "Pi ACP",
+        }
+    }
+
+    /// `--executor` flag passed to `qioqio-harness chat`. `None` means native harness loop.
+    #[must_use]
+    pub fn executor_flag(self) -> Option<&'static str> {
+        match self {
+            Self::Native => None,
+            Self::AcpClaudeCode => Some("acp:claude_code"),
+            Self::AcpCodex => Some("acp:codex"),
+            Self::AcpAntigravity => Some("acp:antigravity"),
+            Self::AcpZcode => Some("acp:zcode"),
+            Self::AcpPi => Some("acp:pi_agent"),
+        }
+    }
+
+    #[must_use]
+    pub fn primary_binary(self) -> &'static str {
+        match self {
+            Self::Native => "qioqio-harness",
+            Self::AcpClaudeCode => "claude-agent-acp",
+            Self::AcpCodex => "codex-acp",
+            Self::AcpAntigravity => "agy",
+            Self::AcpZcode => "zcode-acp-server",
+            Self::AcpPi => "pi-acp",
+        }
+    }
+
+    #[must_use]
+    pub fn command_summary(self) -> &'static str {
+        match self {
+            Self::Native => "qioqio-harness (built-in Rust engine)",
+            Self::AcpClaudeCode => "claude-agent-acp / npx -y @agentclientprotocol/claude-agent-acp",
+            Self::AcpCodex => "codex-acp / npx -y @agentclientprotocol/codex-acp",
+            Self::AcpAntigravity => "agy acp",
+            Self::AcpZcode => "zcode-acp-server",
+            Self::AcpPi => "pi-acp",
+        }
+    }
+
+    #[must_use]
+    pub fn install_hint(self) -> &'static str {
+        match self {
+            Self::Native => "Bundled with QioQio",
+            Self::AcpClaudeCode => "npm install -g @agentclientprotocol/claude-agent-acp",
+            Self::AcpCodex => "npm install -g @agentclientprotocol/codex-acp",
+            Self::AcpAntigravity => "Install google-antigravity/antigravity-cli (`agy`)",
+            Self::AcpZcode => "npm install -g zcode-acp-server",
+            Self::AcpPi => "npm install -g pi-acp",
+        }
+    }
+
+    #[must_use]
+    pub fn supports_npx_fallback(self) -> bool {
+        matches!(self, Self::AcpClaudeCode | Self::AcpCodex)
+    }
+
+    #[must_use]
+    pub fn from_alias(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase();
+        let norm = norm.strip_prefix("acp:").unwrap_or(norm.as_str());
+        match norm {
+            "native" | "qioqio" | "harness" => Some(Self::Native),
+            "claude" | "claude_code" | "claude-code" | "claude-agent-acp" => {
+                Some(Self::AcpClaudeCode)
+            }
+            "codex" | "codex-acp" | "codex_acp" => Some(Self::AcpCodex),
+            "antigravity" | "agy" | "antigravity-acp" | "antigravity-cli" => {
+                Some(Self::AcpAntigravity)
+            }
+            "zcode" | "zcode-acp" | "zcode-acp-server" => Some(Self::AcpZcode),
+            "pi" | "pi_agent" | "pi-acp" => Some(Self::AcpPi),
+            _ => None,
+        }
+    }
+}
+
+/// Host readiness probe result for one desktop execution backend.
+#[derive(Clone, Debug)]
+pub struct AcpBackendStatus {
+    pub backend: AgentBackend,
+    pub installed: bool,
+    pub via_npx_fallback: bool,
+    pub binary_path: Option<PathBuf>,
+}
+
+fn find_tool_binary(bin: &str) -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let mut extra_dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        let home_path = PathBuf::from(home);
+        extra_dirs.push(home_path.join(".local/bin"));
+        extra_dirs.push(home_path.join(".cargo/bin"));
+        let nvm_versions = home_path.join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(nvm_versions) {
+            for entry in entries.flatten() {
+                extra_dirs.push(entry.path().join("bin"));
+            }
+        }
+    }
+    for dir in extra_dirs {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Probes local availability of QioQio Native and all 5 ACP coding agent backends.
+#[must_use]
+pub fn probe_local_acp_backends() -> Vec<AcpBackendStatus> {
+    let has_npx = find_tool_binary("npx").is_some();
+    AgentBackend::ALL
+        .into_iter()
+        .map(|backend| {
+            let binary_path = if backend == AgentBackend::Native {
+                crate::state::live_turn::find_qioqio_harness_bin()
+            } else {
+                find_tool_binary(backend.primary_binary())
+            };
+            let installed = binary_path.is_some();
+            let via_npx_fallback = !installed && backend.supports_npx_fallback() && has_npx;
+            AcpBackendStatus {
+                backend,
+                installed,
+                via_npx_fallback,
+                binary_path,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,5 +748,30 @@ mod tests {
         assert_eq!(res.status, "already_clean");
         assert!(res.proxy_restored);
         assert!(!res.external_change);
+    }
+
+    #[test]
+    fn agent_backend_aliases_cover_all_five_acp_adapters() {
+        assert_eq!(AgentBackend::from_alias("native"), Some(AgentBackend::Native));
+        assert_eq!(
+            AgentBackend::from_alias("acp:claude_code"),
+            Some(AgentBackend::AcpClaudeCode)
+        );
+        assert_eq!(
+            AgentBackend::from_alias("codex-acp"),
+            Some(AgentBackend::AcpCodex)
+        );
+        assert_eq!(
+            AgentBackend::from_alias("agy"),
+            Some(AgentBackend::AcpAntigravity)
+        );
+        assert_eq!(
+            AgentBackend::from_alias("zcode-acp-server"),
+            Some(AgentBackend::AcpZcode)
+        );
+        assert_eq!(AgentBackend::from_alias("pi-acp"), Some(AgentBackend::AcpPi));
+        assert_eq!(AgentBackend::AcpAntigravity.command_summary(), "agy acp");
+        assert_eq!(AgentBackend::AcpZcode.primary_binary(), "zcode-acp-server");
+        assert_eq!(probe_local_acp_backends().len(), 6);
     }
 }

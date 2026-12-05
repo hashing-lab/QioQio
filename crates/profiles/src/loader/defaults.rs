@@ -74,11 +74,23 @@ ANTHROPIC_API_KEY = "${ANTHROPIC_API_KEY:-}"
 [acp_templates.codex]
 adapter_name = "codex-acp"
 acp_command = "npx"
-acp_args = ["-y", "@zed-industries/codex-acp"]
+acp_args = ["-y", "@agentclientprotocol/codex-acp"]
 supports_mcp_injection = true
 
 [acp_templates.codex.env]
 OPENAI_API_KEY = "${OPENAI_API_KEY:-}"
+
+[acp_templates.antigravity]
+adapter_name = "antigravity-acp"
+acp_command = "agy"
+acp_args = ["acp"]
+supports_mcp_injection = true
+
+[acp_templates.zcode]
+adapter_name = "zcode-acp"
+acp_command = "zcode-acp-server"
+acp_args = []
+supports_mcp_injection = true
 
 [acp_templates.gemini_cli]
 adapter_name = "gemini-cli"

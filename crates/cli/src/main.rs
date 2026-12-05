@@ -55,6 +55,29 @@ async fn run_chat_or_print(
     if let Some(eff) = args.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         set_overrides.push(format!("model.reasoning_effort=\"{eff}\""));
     }
+    if let Some(exec_raw) = args.executor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let base = qioqio_profiles::ProfileConfig::default();
+        if let Some((kind, tpl)) =
+            qioqio_cli::interactive::settings::resolve_acp_executor_alias(exec_raw, &base)
+        {
+            match kind {
+                qioqio_profiles::ExecutorKindTag::Native => {
+                    set_overrides.push("roles.worker.executor=\"native\"".to_owned());
+                }
+                qioqio_profiles::ExecutorKindTag::Acp => {
+                    set_overrides.push("roles.worker.executor=\"acp\"".to_owned());
+                    if let Some(t) = tpl {
+                        set_overrides.push(format!("roles.worker.acp_template=\"{t}\""));
+                    }
+                }
+                qioqio_profiles::ExecutorKindTag::GenericCli => {}
+            }
+        } else {
+            anyhow::bail!(
+                "unknown --executor '{exec_raw}' (expected native, acp:claude_code, acp:codex, acp:antigravity, acp:zcode, acp:pi_agent)"
+            );
+        }
+    }
     let sandbox = if args.worktree && args.sandbox.is_none() {
         Some("git_worktree".to_owned())
     } else {
@@ -349,6 +372,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 effort: None,
                 worktree: false,
                 append_system_prompt: None,
+                executor: None,
             };
             qioqio_cli::interactive::run_chat(chat_args, log_sink).await?;
         }
@@ -407,6 +431,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 effort: None,
                 worktree: false,
                 append_system_prompt: None,
+                executor: None,
             };
             qioqio_cli::interactive::run_chat(chat_args, log_sink).await?;
         }
