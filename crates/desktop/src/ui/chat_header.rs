@@ -3,17 +3,19 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _, TitleBar, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, img, px,
 };
 
 use crate::domain::RightDockTab;
 use crate::state::{AppState, PrimaryMode, SettingsTab};
 use crate::theme::T3Palette;
+use crate::ui::rail::brand_logo_path;
 use crate::ui::sidebar::project_folder_icon;
+use crate::ui::window_drag::use_unified_top_titlebar;
 
 /// Ultra-clean Mac T3 Code 48px unified top bar (Images 3–7):
-/// Left: `[Folder] Project / Thread`
+/// Left: `[Folder] Project / Thread` (plus brand mark & Sidebar/Nav controls in macOS unified mode)
 /// Right: 4 uncluttered icon controls (Git/Diff, Bottom Terminal, Right Surface, Dev Panel)
 pub fn render_chat_header(
     app_state: &Entity<AppState>,
@@ -25,17 +27,45 @@ pub fn render_chat_header(
     let primary_mode = store.primary_mode;
     let rail_open = store.rail_open;
     let sidebar_open = store.sidebar_open;
+    let can_back = store.can_navigate_back();
+    let can_fwd = store.can_navigate_forward();
+    let unified_top = use_unified_top_titlebar();
     let viewport_w = f32::from(window.viewport_size().width);
-    let left_chrome_w = (if rail_open { 48.0 } else { 0.0 })
-        + (if primary_mode == PrimaryMode::Workspace && sidebar_open {
-            258.0
-        } else {
-            0.0
-        });
-    // Reserve space for platform window controls (- [] x) + TitleBar left inset so gpui-kit
-    // TitleBar's `flex_shrink_0` inner bar never pushes window buttons past the right edge.
-    let window_controls_reserve = if cfg!(target_os = "macos") { 24.0 } else { 164.0 };
+    let left_chrome_w = if unified_top {
+        0.0
+    } else {
+        (if rail_open { 48.0 } else { 0.0 })
+            + (if primary_mode == PrimaryMode::Workspace && sidebar_open {
+                258.0
+            } else {
+                0.0
+            })
+    };
+    // Reserve space for platform window controls:
+    // - macOS: gpui-kit TitleBar adds 80px left inset for native traffic lights.
+    // - Linux/Windows: right-side `- [] x` controls + 12px left inset.
+    let window_controls_reserve = if cfg!(target_os = "macos") {
+        if window.is_fullscreen() { 24.0 } else { 88.0 }
+    } else {
+        164.0
+    };
     let bar_max_w = (viewport_w - left_chrome_w - window_controls_reserve).max(260.0);
+    let mod_key = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl+"
+    };
+    let sb_toggle_tip = if sidebar_open {
+        format!("Hide Sidebar ({mod_key}B)")
+    } else {
+        format!("Show Sidebar ({mod_key}B)")
+    };
+    let term_tip = format!("Toggle Terminal Drawer ({mod_key}J)");
+    let dev_tip = if cfg!(target_os = "macos") {
+        "Developer Panel (⌘⇧D)".to_string()
+    } else {
+        "Developer Panel (Ctrl+Shift+D)".to_string()
+    };
     let right_dock_open = store.right_dock_open;
     let diff_open = right_dock_open && store.right_dock_tab == RightDockTab::Diff;
     let dev_open = right_dock_open && store.right_dock_tab == RightDockTab::DevPanel;
@@ -65,6 +95,8 @@ pub fn render_chat_header(
         .unwrap_or_else(|| ("New thread".to_string(), 0, 0));
 
     let st_sb = app_state.clone();
+    let st_back = app_state.clone();
+    let st_fwd = app_state.clone();
     let st_new_in_proj = app_state.clone();
     let st_appr = app_state.clone();
     let st_health = app_state.clone();
@@ -72,6 +104,7 @@ pub fn render_chat_header(
     let st_term = app_state.clone();
     let st_right = app_state.clone();
     let st_dev = app_state.clone();
+    let logo_path = brand_logo_path();
 
     TitleBar::new()
         .h(px(48.0))
@@ -93,7 +126,7 @@ pub fn render_chat_header(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                // Left: Sidebar open (if hidden) + `[Monogram] Project / Thread`
+                // Left: Brand/Sidebar controls (unified macOS bar) + `[Folder] Project / Thread`
                 .child(
                     h_flex()
                         .items_center()
@@ -101,21 +134,98 @@ pub fn render_chat_header(
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .when(primary_mode == PrimaryMode::Workspace && !sidebar_open, |this| {
+                        .when(unified_top, |this| {
                             this.child(
-                                Button::new("hdr-open-sb")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(LucideIcon::PanelLeftOpen))
-                                    .tooltip("Show Sidebar (Ctrl+B)")
-                                    .on_click(move |_, _, cx| {
-                                        st_sb.update(cx, |s, cx| {
-                                            s.store.sidebar_open = true;
-                                            cx.notify();
-                                        });
-                                    }),
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded_md()
+                                    .overflow_hidden()
+                                    .child(img(logo_path.clone()).size(px(22.0))),
+                            )
+                            .when(primary_mode == PrimaryMode::Workspace, |row| {
+                                row.child(
+                                    Button::new("hdr-toggle-sb")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(if sidebar_open {
+                                            LucideIcon::PanelLeftClose
+                                        } else {
+                                            LucideIcon::PanelLeftOpen
+                                        }))
+                                        .tooltip(sb_toggle_tip.clone())
+                                        .on_click(move |_, _, cx| {
+                                            st_sb.update(cx, |s, cx| {
+                                                s.store.sidebar_open = !s.store.sidebar_open;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("hdr-nav-back")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::ArrowLeft))
+                                        .tooltip("Previous thread")
+                                        .text_color(if can_back {
+                                            palette.text_secondary
+                                        } else {
+                                            palette.border_focus
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            st_back.update(cx, |s, cx| {
+                                                s.store.navigate_back();
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("hdr-nav-fwd")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::ArrowRight))
+                                        .tooltip("Next thread")
+                                        .text_color(if can_fwd {
+                                            palette.text_secondary
+                                        } else {
+                                            palette.border_focus
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            st_fwd.update(cx, |s, cx| {
+                                                s.store.navigate_forward();
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(1.0))
+                                    .h(px(14.0))
+                                    .bg(palette.border_subtle),
                             )
                         })
+                        .when(
+                            !unified_top && primary_mode == PrimaryMode::Workspace && !sidebar_open,
+                            |this| {
+                                let st_sb_open = app_state.clone();
+                                this.child(
+                                    Button::new("hdr-open-sb")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::PanelLeftOpen))
+                                        .tooltip(sb_toggle_tip.clone())
+                                        .on_click(move |_, _, cx| {
+                                            st_sb_open.update(cx, |s, cx| {
+                                                s.store.sidebar_open = true;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                            },
+                        )
                         .when(primary_mode == PrimaryMode::Workspace, |this| {
                             this.child(
                                 h_flex()
@@ -128,6 +238,9 @@ pub fn render_chat_header(
                                     .py_0p5()
                                     .rounded_md()
                                     .hover(|s| s.bg(palette.bg_row_hover))
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default();
+                                    })
                                     .on_click(move |_, _, cx| {
                                         st_new_in_proj.update(cx, |s, cx| {
                                             s.store.create_thread(None, None);
@@ -194,6 +307,9 @@ pub fn render_chat_header(
                                 .items_center()
                                 .rounded_md()
                                 .hover(|s| s.bg(palette.bg_row_hover))
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.prevent_default();
+                                })
                                 .on_click(move |_, _, cx| {
                                     st_health.update(cx, |s, cx| {
                                         s.store.primary_mode = PrimaryMode::Settings;
@@ -265,6 +381,9 @@ pub fn render_chat_header(
                                     gpui_kit::transparent_black()
                                 })
                                 .hover(|s| s.bg(palette.bg_row_hover))
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.prevent_default();
+                                })
                                 .on_click(move |_, _, cx| {
                                     st_appr.update(cx, |s, cx| {
                                         s.store.approvals_drawer_open =
@@ -309,6 +428,9 @@ pub fn render_chat_header(
                                         gpui_kit::transparent_black()
                                     })
                                     .hover(|s| s.bg(palette.bg_row_hover))
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default();
+                                    })
                                     .on_click(move |_, _, cx| {
                                         st_diff.update(cx, |s, cx| {
                                             s.store.toggle_right_dock(RightDockTab::Diff);
@@ -352,7 +474,7 @@ pub fn render_chat_header(
                                     .ghost()
                                     .small()
                                     .icon(Icon::new(LucideIcon::PanelBottom))
-                                    .tooltip("Toggle Terminal Drawer (Ctrl+J)")
+                                    .tooltip(term_tip)
                                     .when(terminal_open, |b| b.bg(palette.bg_row_active))
                                     .on_click(move |_, _, cx| {
                                         st_term.update(cx, |s, cx| {
@@ -387,7 +509,7 @@ pub fn render_chat_header(
                                         .ghost()
                                         .small()
                                         .icon(Icon::new(LucideIcon::Bug))
-                                        .tooltip("Developer Panel (Ctrl+Shift+D)")
+                                        .tooltip(dev_tip)
                                         .when(dev_open, |b| {
                                             b.bg(palette.warning_soft).text_color(palette.warning)
                                         })

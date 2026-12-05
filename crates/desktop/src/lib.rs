@@ -1,5 +1,4 @@
-//! `qioqio-desktop` — GPUI desktop client faithfully replicating the T3 Code UI
-//! with a complete mock state engine and interactive Developer Panel.
+//! `qioqio-desktop` — Pure Rust GPUI unified desktop workbench for QioQio.
 
 pub mod domain;
 pub mod infra;
@@ -10,37 +9,204 @@ pub mod ui;
 use std::sync::Arc;
 
 use gpui_kit::component::TitleBar;
+use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::{
-    AppContext as _, Bounds, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowOptions, px, size,
+    App, AppContext as _, Bounds, Entity, Global, Menu, MenuItem, OsAction, SystemMenuType,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, px, size,
 };
 
+use crate::domain::ToastLevel;
 use crate::infra::config::DesktopConfig;
-use crate::infra::instance::{AcquireOutcome, AppInstanceLock};
+use crate::infra::instance::{
+    AcquireOutcome, AppInstanceLock, parse_extension_login_uri,
+};
 use crate::infra::logging::init_desktop_tracing;
 use crate::infra::service;
-use crate::state::{AppState, DesktopStore};
+use crate::state::{AppState, DesktopStore, IntegrationsTab, PrimaryMode};
 use crate::theme::apply_t3_theme;
-use crate::ui::{DesktopShell, bind_global_keys};
+use crate::ui::{
+    CloseWindow, DesktopShell, HideApp, HideOthers, MinimizeWindow, NewThread, OpenSettings,
+    QuitApp, ShowAllApps, ToggleCommandPalette, ToggleDiffPanel, ToggleSidebar,
+    ToggleTerminalDrawer, ZoomWindow, bind_global_keys,
+};
 
 pub fn crate_name() -> &'static str {
     "qioqio-desktop"
 }
 
+struct MainAppStateGlobal(Entity<AppState>);
+impl Global for MainAppStateGlobal {}
+
+fn extract_launch_command<I, S>(args: I) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter()
+        .skip(1)
+        .find_map(|arg| {
+            let trimmed = arg.as_ref().trim();
+            trimmed
+                .starts_with("qioqio://")
+                .then(|| trimmed.to_string())
+        })
+        .unwrap_or_else(|| "show".to_string())
+}
+
+pub fn build_app_menus() -> Vec<Menu> {
+    vec![
+        Menu::new("QioQio").items(vec![
+            MenuItem::action("Settings...", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide QioQio", HideApp),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAllApps),
+            MenuItem::separator(),
+            MenuItem::action("Quit QioQio", QuitApp),
+        ]),
+        Menu::new("File").items(vec![
+            MenuItem::action("New Thread", NewThread),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", CloseWindow),
+        ]),
+        Menu::new("Edit").items(vec![
+            MenuItem::os_action("Undo", Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("View").items(vec![
+            MenuItem::action("Command Palette...", ToggleCommandPalette),
+            MenuItem::separator(),
+            MenuItem::action("Toggle Sidebar", ToggleSidebar),
+            MenuItem::action("Toggle Diff Panel", ToggleDiffPanel),
+            MenuItem::action("Toggle Terminal", ToggleTerminalDrawer),
+        ]),
+        Menu::new("Window").items(vec![
+            MenuItem::action("Minimize", MinimizeWindow),
+            MenuItem::action("Zoom", ZoomWindow),
+        ]),
+    ]
+}
+
+fn build_main_window_options(cx: &App) -> WindowOptions {
+    let (win_w, win_h) = std::env::var("QIOQIO_DESKTOP_WINDOW_SIZE")
+        .ok()
+        .and_then(|raw| {
+            let (w, h) = raw.trim().split_once('x')?;
+            Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
+        })
+        .unwrap_or((1440.0, 900.0));
+    let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+
+    let mut titlebar = TitleBar::title_bar_options();
+    titlebar.title = Some("QioQio".into());
+    #[cfg(target_os = "macos")]
+    {
+        // Center macOS's 14px traffic lights vertically inside our 48px unified TitleBar
+        // (14 + 17 + 17 = 48px; green right edge ≈ 68px, safely within TitleBar's 80px left inset).
+        titlebar.traffic_light_position = Some(gpui_kit::point(px(14.0), px(17.0)));
+    }
+
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(1024.0), px(680.0))),
+        window_decorations: Some(WindowDecorations::Client),
+        window_background: WindowBackgroundAppearance::Transparent,
+        titlebar: Some(titlebar),
+        ..TitleBar::window_options()
+    }
+}
+
+fn open_or_activate_main_window(cx: &mut App) {
+    if let Some(existing) = cx.windows().into_iter().next() {
+        let _ = existing.update(cx, |_, window, _| {
+            window.activate_window();
+        });
+        cx.activate(true);
+        return;
+    }
+
+    let Some(app_state) = cx
+        .try_global::<MainAppStateGlobal>()
+        .map(|g| g.0.clone())
+    else {
+        return;
+    };
+
+    let options = build_main_window_options(cx);
+    if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| DesktopShell::new(app_state, window, cx))
+    }) {
+        tracing::error!(%err, "failed reopening qioqio-desktop window");
+        return;
+    }
+    cx.activate(true);
+}
+
+fn handle_activation_command(raw: &str, cx: &mut App) {
+    open_or_activate_main_window(cx);
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("qioqio://") {
+        return;
+    }
+    let Some(app_state) = cx
+        .try_global::<MainAppStateGlobal>()
+        .map(|g| g.0.clone())
+    else {
+        return;
+    };
+
+    if let Some(link) = parse_extension_login_uri(trimmed) {
+        app_state.update(cx, |s, cx| {
+            s.store.primary_mode = PrimaryMode::Integrations;
+            s.store.integrations_tab = IntegrationsTab::Browser;
+            if s.store.http_client.gateway_config().is_some() {
+                s.refresh_gateway_integrations(cx);
+            }
+            s.store.push_toast(
+                ToastLevel::Info,
+                "Extension pairing link received",
+                Some(format!("Pair ID: {}", link.pair_id)),
+            );
+            cx.notify();
+        });
+    } else {
+        app_state.update(cx, |s, cx| {
+            s.store.push_toast(
+                ToastLevel::Warning,
+                "Ignored unrecognized QioQio link",
+                Some("Expected qioqio://extension/login?pairId=<id>".to_string()),
+            );
+            cx.notify();
+        });
+    }
+}
+
 pub fn run_desktop_app() {
     let logs = init_desktop_tracing();
+    let launch_command = extract_launch_command(std::env::args());
 
     // Enforce foreground single-instance lock (skip only when explicitly allowed for parallel tests).
     let allow_multi = std::env::var("QIOQIO_DESKTOP_ALLOW_MULTI")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
         .unwrap_or(false);
-    let _instance_lock = if allow_multi {
+    let mut instance_lock = if allow_multi {
         None
     } else {
-        match AppInstanceLock::acquire(&service::qioqio_home_dir()) {
+        match AppInstanceLock::acquire_with_command(&service::qioqio_home_dir(), &launch_command) {
             Ok(AcquireOutcome::Primary(lock)) => Some(lock),
             Ok(AcquireOutcome::AlreadyRunning { pid, activated }) => {
-                tracing::info!(pid, activated, "qioqio-desktop already running; exiting duplicate launch");
+                tracing::info!(
+                    pid,
+                    activated,
+                    "qioqio-desktop already running; forwarded activation and exiting duplicate launch"
+                );
                 return;
             }
             Err(err) => {
@@ -49,6 +215,31 @@ pub fn run_desktop_app() {
             }
         }
     };
+
+    let (activation_tx, mut activation_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    if launch_command.starts_with("qioqio://") {
+        let _ = activation_tx.send(launch_command);
+    }
+
+    #[cfg(unix)]
+    if let Some(listener) = instance_lock
+        .as_mut()
+        .and_then(AppInstanceLock::take_activation_listener)
+    {
+        let sock_tx = activation_tx.clone();
+        std::thread::Builder::new()
+            .name("qioqio-instance-wakeup".to_string())
+            .spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    if let Some(cmd) = crate::infra::instance::read_activation_command(stream)
+                        && sock_tx.send(cmd).is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .ok();
+    }
 
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -67,42 +258,72 @@ pub fn run_desktop_app() {
     }
     let initial_theme = store.config.theme_mode;
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            apply_t3_theme(initial_theme, cx);
-            bind_global_keys(cx);
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    app.on_reopen(|cx| {
+        open_or_activate_main_window(cx);
+    });
+    let url_tx = activation_tx.clone();
+    app.on_open_urls(move |urls| {
+        for url in urls {
+            let _ = url_tx.send(url);
+        }
+    });
 
-            let app_state = cx.new(|_| AppState::new(store));
-            if app_state.read(cx).store.http_client.gateway_config().is_some() {
-                app_state.update(cx, |s, cx| {
-                    s.refresh_gateway_providers(cx);
-                    s.refresh_gateway_control(cx);
-                    s.refresh_gateway_integrations(cx);
-                });
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        apply_t3_theme(initial_theme, cx);
+        bind_global_keys(cx);
+        cx.on_action(|_: &QuitApp, cx| cx.quit());
+        cx.on_action(|_: &HideApp, cx| cx.hide());
+        cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
+        cx.set_menus(build_app_menus());
+
+        let app_state = cx.new(|_| AppState::new(store));
+        cx.set_global(MainAppStateGlobal(app_state.clone()));
+
+        if app_state.read(cx).store.http_client.gateway_config().is_some() {
+            app_state.update(cx, |s, cx| {
+                s.refresh_gateway_providers(cx);
+                s.refresh_gateway_control(cx);
+                s.refresh_gateway_integrations(cx);
+            });
+        }
+
+        open_or_activate_main_window(cx);
+
+        cx.spawn(async move |cx| {
+            while let Some(cmd) = activation_rx.recv().await {
+                cx.update(|cx| handle_activation_command(&cmd, cx));
             }
-            let (win_w, win_h) = std::env::var("QIOQIO_DESKTOP_WINDOW_SIZE")
-                .ok()
-                .and_then(|raw| {
-                    let (w, h) = raw.trim().split_once('x')?;
-                    Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
-                })
-                .unwrap_or((1440.0, 900.0));
-            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(1024.0), px(680.0))),
-                window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..TitleBar::window_options()
-            };
+        })
+        .detach();
+    });
+    drop(instance_lock);
+}
 
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| DesktopShell::new(app_state, window, cx))
-            })
-            .expect("failed opening qioqio-desktop window");
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-            cx.activate(true);
-        });
+    #[test]
+    fn extract_launch_command_defaults_to_show_and_forwards_deeplink() {
+        assert_eq!(extract_launch_command(["qioqio-desktop"]), "show");
+        assert_eq!(
+            extract_launch_command([
+                "qioqio-desktop",
+                "--flag",
+                "qioqio://extension/login?pairId=pair-1234",
+            ]),
+            "qioqio://extension/login?pairId=pair-1234"
+        );
+    }
+
+    #[test]
+    fn app_menus_include_standard_platform_entries() {
+        let menus = build_app_menus();
+        let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
+        assert_eq!(names, vec!["QioQio", "File", "Edit", "View", "Window"]);
+        assert!(menus.iter().all(|m| !m.items.is_empty()));
+    }
 }
