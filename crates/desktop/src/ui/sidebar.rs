@@ -2,14 +2,14 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
-use crate::domain::{Project, RightDockTab, SessionStatus, SidebarViewMode, ThemePreference, Thread};
+use crate::domain::{Project, RightDockTab, SessionStatus, SidebarViewMode, Thread};
 use crate::state::AppState;
 use crate::theme::{T3Palette, apply_t3_theme};
 
@@ -33,10 +33,9 @@ pub fn render_sidebar(
     app_state: &Entity<AppState>,
     search_input: &Entity<InputState>,
     palette: &T3Palette,
-    window: &mut Window,
+    _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
-    let radii = window_corner_radii(window, cx);
     let store = &app_state.read(cx).store;
     let query = store.sidebar_search.trim().to_ascii_lowercase();
     let view_mode = store.sidebar_view_mode;
@@ -46,6 +45,7 @@ pub fn render_sidebar(
     let can_fwd = store.can_navigate_forward();
     let theme_mode = store.config.theme_mode;
     let dev_open = store.right_dock_open && store.right_dock_tab == RightDockTab::DevPanel;
+    let show_dev_tools = store.config.show_developer_tools || dev_open;
     let discovered_sessions = store.discovered_sessions.clone();
     let attached_sid = store
         .active_harness_bridge
@@ -92,7 +92,6 @@ pub fn render_sidebar(
     let st_new = app_state.clone();
     let st_settled_toggle = app_state.clone();
     let st_add_proj = app_state.clone();
-    let st_settings = app_state.clone();
     let st_git = app_state.clone();
     let st_welcome = app_state.clone();
     let st_dev = app_state.clone();
@@ -100,18 +99,18 @@ pub fn render_sidebar(
 
     v_flex()
         .size_full()
-        .rounded_tl(radii.top_left)
-        .rounded_bl(radii.bottom_left)
         .bg(palette.bg_sidebar)
         .border_r_1()
-        .border_color(palette.border)
-        // Row 1: 48px Brand + Collapse + History Back/Forward (Image 3)
+        .border_color(palette.border_subtle)
+        // Row 1: 48px Workspace Header + Collapse + History Back/Forward
         .child(
             h_flex()
                 .h(px(48.0))
                 .px_3()
                 .items_center()
                 .justify_between()
+                .border_b_1()
+                .border_color(palette.border_subtle)
                 .child(
                     h_flex()
                         .items_center()
@@ -134,13 +133,7 @@ pub fn render_sidebar(
                                 .text_size(px(13.0))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
-                                .child("QioQio"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(palette.text_muted)
-                                .child("Code"),
+                                .child("Workspace"),
                         ),
                 )
                 .child(
@@ -376,20 +369,27 @@ pub fn render_sidebar(
                     this.child(
                         v_flex()
                             .gap_1()
-                            .p_1p5()
-                            .rounded_md()
-                            .bg(palette.bg_surface)
-                            .border_1()
-                            .border_color(palette.border)
+                            .px_1p5()
+                            .pb_2()
+                            .border_b_1()
+                            .border_color(palette.border_subtle)
                             .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(palette.success)
-                                    .child(format!(
-                                        "LIVE QIOQIOD SESSIONS ({})",
-                                        discovered_sessions.len()
-                                    )),
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(palette.text_muted)
+                                            .child("Live sessions"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(palette.text_muted)
+                                            .child(discovered_sessions.len().to_string()),
+                                    ),
                             )
                             .children(discovered_sessions.into_iter().take(4).map(|sess| {
                                 let is_attached =
@@ -424,12 +424,10 @@ pub fn render_sidebar(
                                             .xsmall()
                                             .label(if is_attached { "Live" } else { "Attach" })
                                             .on_click(move |_, _, cx| {
-                                                let entity = st_att.clone();
                                                 let session_id = sid.clone();
                                                 let target_str = ipc_target.clone();
-                                                st_att.update(cx, |_, cx| {
-                                                    AppState::attach_discovered_session(
-                                                        entity,
+                                                st_att.update(cx, |s, cx| {
+                                                    s.attach_discovered_session(
                                                         session_id,
                                                         target_str,
                                                         cx,
@@ -713,19 +711,6 @@ pub fn render_sidebar(
                         .items_center()
                         .gap_1()
                         .child(
-                            Button::new("sb-ic-settings")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(LucideIcon::Settings))
-                                .tooltip("Settings (Ctrl+,)")
-                                .on_click(move |_, _, cx| {
-                                    st_settings.update(cx, |s, cx| {
-                                        s.store.settings_open = true;
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                        .child(
                             Button::new("sb-ic-git")
                                 .ghost()
                                 .small()
@@ -751,30 +736,36 @@ pub fn render_sidebar(
                                     });
                                 }),
                         )
-                        .child(
-                            Button::new("sb-ic-dev")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(LucideIcon::Activity))
-                                .tooltip("Developer Mock Panel (Ctrl+Shift+D)")
-                                .when(dev_open, |b| b.text_color(palette.warning))
-                                .on_click(move |_, _, cx| {
-                                    st_dev.update(cx, |s, cx| {
-                                        s.store.toggle_right_dock(RightDockTab::DevPanel);
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
+                        .when(show_dev_tools, |row| {
+                            row.child(
+                                Button::new("sb-ic-dev")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(LucideIcon::Activity))
+                                    .tooltip("Developer Panel (Ctrl+Shift+D)")
+                                    .when(dev_open, |b| b.text_color(palette.warning))
+                                    .on_click(move |_, _, cx| {
+                                        st_dev.update(cx, |s, cx| {
+                                            s.store.toggle_right_dock(RightDockTab::DevPanel);
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                        }),
                 )
                 .child(
                     Button::new("sb-ic-theme")
                         .ghost()
                         .small()
-                        .icon(Icon::new(match theme_mode {
-                            ThemePreference::Dark => LucideIcon::Sun,
-                            ThemePreference::Light => LucideIcon::Moon,
+                        .icon(Icon::new(if palette.is_dark {
+                            LucideIcon::Sun
+                        } else {
+                            LucideIcon::Moon
                         }))
-                        .tooltip("Toggle Light / Dark Theme")
+                        .tooltip(format!(
+                            "Theme: {} (click to switch)",
+                            theme_mode.label()
+                        ))
                         .on_click(move |_, _, cx| {
                             let next = st_theme.update(cx, |s, cx| {
                                 s.store.toggle_theme();

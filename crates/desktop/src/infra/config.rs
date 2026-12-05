@@ -30,6 +30,7 @@ pub struct DesktopConfig {
     pub mock_network_latency_ms: u64,
     pub default_preset: PresetId,
     pub dev_panel_open_on_start: bool,
+    pub show_developer_tools: bool,
     pub use_in_memory_db: bool,
     /// Optional live `qioqiod` Gateway Control API base URL (e.g. `http://127.0.0.1:18082`).
     pub gateway_base_url: Option<String>,
@@ -44,8 +45,8 @@ pub struct DesktopConfig {
 impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
-            theme_mode: ThemePreference::Dark,
-            accent_hex: "#6366f1".to_string(),
+            theme_mode: ThemePreference::System,
+            accent_hex: "#326DA0".to_string(),
             density: UiDensity::Comfortable,
             font_size_ui: 13.0,
             font_size_code: 12.5,
@@ -61,7 +62,8 @@ impl Default for DesktopConfig {
             mock_stream_delay_ms: 45,
             mock_network_latency_ms: 120,
             default_preset: PresetId::IdleWorkspace,
-            dev_panel_open_on_start: true,
+            dev_panel_open_on_start: false,
+            show_developer_tools: false,
             use_in_memory_db: false,
             gateway_base_url: None,
             gateway_token_path: None,

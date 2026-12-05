@@ -302,11 +302,8 @@ fn render_settings_tab_body(
                                                 .xsmall()
                                                 .label("Refresh")
                                                 .on_click(move |_, _, cx| {
-                                                    let entity = st_refresh.clone();
-                                                    st_refresh.update(cx, |_, cx| {
-                                                        AppState::refresh_gateway_providers(
-                                                            entity, cx,
-                                                        );
+                                                    st_refresh.update(cx, |s, cx| {
+                                                        s.refresh_gateway_providers(cx);
                                                     });
                                                 }),
                                         )
@@ -316,7 +313,6 @@ fn render_settings_tab_body(
                                                 .xsmall()
                                                 .label("+ Local Ollama")
                                                 .on_click(move |_, _, cx| {
-                                                    let entity = st_add_local.clone();
                                                     let req = CreateGatewayProviderRequest {
                                                         id: "local-ollama".to_owned(),
                                                         name: "Local Ollama".to_owned(),
@@ -325,10 +321,8 @@ fn render_settings_tab_body(
                                                         protocol: "openai-compat".to_owned(),
                                                         local: true,
                                                     };
-                                                    st_add_local.update(cx, |_, cx| {
-                                                        AppState::create_gateway_provider(
-                                                            entity, req, cx,
-                                                        );
+                                                    st_add_local.update(cx, |s, cx| {
+                                                        s.create_gateway_provider(req, cx);
                                                     });
                                                 }),
                                         ),
@@ -353,7 +347,7 @@ fn render_settings_tab_body(
                         .children(live_providers.into_iter().map(|prov| {
                             let pid = prov.id.clone();
                             let st_del = app_state.clone();
-                            let key_badge = if prov.has_key { "key" } else { "no-key" };
+                            let key_badge = if prov.key_stored { "key" } else { "no-key" };
                             h_flex()
                                 .id(ElementId::Name(format!("set-prov-{}", prov.id).into()))
                                 .p_2()
@@ -391,10 +385,9 @@ fn render_settings_tab_body(
                                     .xsmall()
                                     .label("Delete")
                                     .on_click(move |_, _, cx| {
-                                        let entity = st_del.clone();
                                         let id = pid.clone();
-                                        st_del.update(cx, |_, cx| {
-                                            AppState::delete_gateway_provider(entity, id, cx);
+                                        st_del.update(cx, |s, cx| {
+                                            s.delete_gateway_provider(id, cx);
                                         });
                                     }),
                                 )
@@ -526,9 +519,8 @@ fn render_settings_tab_body(
                                 .xsmall()
                                 .label("Refresh")
                                 .on_click(move |_, _, cx| {
-                                    let entity = st_refresh.clone();
-                                    st_refresh.update(cx, |_, cx| {
-                                        AppState::refresh_gateway_control(entity, cx);
+                                    st_refresh.update(cx, |s, cx| {
+                                        s.refresh_gateway_control(cx);
                                     });
                                 }),
                         ),
@@ -625,11 +617,10 @@ fn render_settings_tab_body(
                                     if is_default {
                                         return;
                                     }
-                                    let entity = st_toggle.clone();
                                     let id = rid.clone();
                                     let next = *v;
-                                    st_toggle.update(cx, |_, cx| {
-                                        AppState::toggle_gateway_rule(entity, id, next, cx);
+                                    st_toggle.update(cx, |s, cx| {
+                                        s.toggle_gateway_rule(id, next, cx);
                                     });
                                 }),
                         )
@@ -688,15 +679,9 @@ fn render_settings_tab_body(
                                     .xsmall()
                                     .label("Allow Once")
                                     .on_click(move |_, _, cx| {
-                                        let entity = st_allow.clone();
                                         let id = aid_allow.clone();
-                                        st_allow.update(cx, |_, cx| {
-                                            AppState::decide_gateway_approval(
-                                                entity,
-                                                id,
-                                                "allow_once",
-                                                cx,
-                                            );
+                                        st_allow.update(cx, |s, cx| {
+                                            s.decide_gateway_approval(id, "allow_once", cx);
                                         });
                                     }),
                                 )
@@ -708,15 +693,9 @@ fn render_settings_tab_body(
                                     .xsmall()
                                     .label("Deny")
                                     .on_click(move |_, _, cx| {
-                                        let entity = st_deny.clone();
                                         let id = aid_deny.clone();
-                                        st_deny.update(cx, |_, cx| {
-                                            AppState::decide_gateway_approval(
-                                                entity,
-                                                id,
-                                                "deny_once",
-                                                cx,
-                                            );
+                                        st_deny.update(cx, |s, cx| {
+                                            s.decide_gateway_approval(id, "deny_once", cx);
                                         });
                                     }),
                                 ),

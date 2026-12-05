@@ -110,7 +110,135 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
             .list_providers()
             .await
             .expect("list live providers");
-        assert!(providers.iter().any(|p| p.id == "desktop-live-test"));
+        let created_prov = providers
+            .iter()
+            .find(|p| p.id == "desktop-live-test")
+            .expect("created provider present");
+        assert_eq!(created_prov.display_name(), "Desktop Live Test Provider");
+        assert!(!created_prov.key_stored);
+
+        // M4.2 real Keychain write, provider enable/disable toggle, and Keychain clear (zero secret leak!)
+        let test_secret = "sk-qioqio-live-keychain-secret-98765";
+        store
+            .http_client
+            .put_provider_key("desktop-live-test", test_secret)
+            .await
+            .expect("write provider key to live daemon keychain");
+        let after_key = store
+            .http_client
+            .list_providers()
+            .await
+            .expect("list after key write");
+        assert!(
+            after_key
+                .iter()
+                .find(|p| p.id == "desktop-live-test")
+                .expect("provider")
+                .key_stored,
+            "expected key_stored=true after PUT /api/providers/{{id}}/key"
+        );
+        assert!(
+            store
+                .http_client
+                .recent_traces()
+                .iter()
+                .all(|t| !t.note.contains(test_secret) && !t.endpoint.contains(test_secret)),
+            "API key must never appear in desktop HTTP trace logs"
+        );
+
+        store
+            .http_client
+            .set_provider_enabled("desktop-live-test", false)
+            .await
+            .expect("disable provider via PATCH");
+        let after_disable = store
+            .http_client
+            .list_providers()
+            .await
+            .expect("list after disable");
+        assert!(
+            !after_disable
+                .iter()
+                .find(|p| p.id == "desktop-live-test")
+                .expect("provider")
+                .enabled
+        );
+
+        store
+            .http_client
+            .delete_provider_key("desktop-live-test")
+            .await
+            .expect("clear provider key from keychain");
+        let after_clear = store
+            .http_client
+            .list_providers()
+            .await
+            .expect("list after key clear");
+        assert!(
+            !after_clear
+                .iter()
+                .find(|p| p.id == "desktop-live-test")
+                .expect("provider")
+                .key_stored
+        );
+
+        // M4.2 live Routing dry-run, Subscriptions, Model Catalog, Integrations & Diagnostics checks
+        let dry_run = store
+            .http_client
+            .dry_run_rule(&qioqio_contract::api::DryRunInput {
+                app_stable_key: None,
+                host: "api.anthropic.com".to_owned(),
+                port: 443,
+                path: Some("/v1/messages".to_owned()),
+                method: Some("POST".to_owned()),
+                ingress_mode: qioqio_contract::api::IngressMode::SystemProxy,
+            })
+            .await
+            .expect("live POST /api/rules/dry-run");
+        assert!(!dry_run.decision.is_empty());
+
+        let _subs = store
+            .http_client
+            .list_subscriptions()
+            .await
+            .expect("live GET /api/subscriptions");
+        let _catalog = store
+            .http_client
+            .list_model_catalog()
+            .await
+            .expect("live GET /api/models/catalog");
+        let _agents = store
+            .http_client
+            .list_discovered_agents()
+            .await
+            .expect("live GET /api/discovery");
+        let _caps = store
+            .http_client
+            .fetch_capabilities_snapshot()
+            .await
+            .expect("live GET /api/capabilities/snapshot");
+        let _ext_pairs = store
+            .http_client
+            .list_extension_pair_pending()
+            .await
+            .expect("live GET /api/extension/pair/pending");
+        let endpoints = store
+            .http_client
+            .list_endpoints()
+            .await
+            .expect("live GET /api/endpoints");
+        assert!(!endpoints.is_empty(), "expected builtin LLM endpoints");
+        let _bypass = store
+            .http_client
+            .fetch_bypass()
+            .await
+            .expect("live GET /api/bypass");
+        let diag_checks = store
+            .http_client
+            .run_diagnostics_checks()
+            .await
+            .expect("live POST /api/diagnostics/checks");
+        assert!(!diag_checks.is_empty(), "expected live diagnostic checks");
 
         let usage = store
             .http_client

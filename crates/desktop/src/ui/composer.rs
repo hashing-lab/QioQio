@@ -375,12 +375,9 @@ pub fn render_composer(
                                                     input_for_send.update(cx, |inp, cx| {
                                                         inp.set_value("", window, cx);
                                                     });
-                                                    let entity = st_send.clone();
                                                     st_send.update(cx, |s, cx| {
                                                         s.store.composer_popup = None;
-                                                        AppState::submit_prompt_and_stream(
-                                                            entity, raw, cx,
-                                                        );
+                                                        s.submit_prompt_and_stream(raw, cx);
                                                     });
                                                 })
                                                 .child(
@@ -884,14 +881,9 @@ fn render_composer_popup(
                             inp.update(cx, |i, cx| {
                                 i.set_value("", window, cx);
                             });
-                            let entity = st.clone();
                             st.update(cx, |s, cx| {
                                 s.store.composer_popup = None;
-                                AppState::submit_prompt_and_stream(
-                                    entity,
-                                    sc.command.to_string(),
-                                    cx,
-                                );
+                                s.submit_prompt_and_stream(sc.command.to_string(), cx);
                             });
                         })
                         .child(

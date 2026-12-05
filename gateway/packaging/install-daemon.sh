@@ -75,7 +75,6 @@ fi
 # 搜索顺序：--binary / QIOQIO_DAEMON_BIN → workspace release → workspace debug。
 if [[ -z "$BINARY_SRC" ]]; then
   for candidate in "$REPO_ROOT/target/release/qioqio-daemon" \
-                   "$REPO_ROOT/app/src-tauri/target/release/qioqio-daemon" \
                    "$REPO_ROOT/target/debug/qioqio-daemon"; do
     if [[ -x "$candidate" ]]; then BINARY_SRC="$candidate"; break; fi
   done

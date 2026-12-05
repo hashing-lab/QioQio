@@ -1179,29 +1179,43 @@ fn render_markdown_block(
 }
 
 fn render_spans_line(spans: Vec<TextSpan>, palette: &T3Palette) -> gpui_kit::Div {
-    h_flex()
-        .flex_wrap()
-        .items_baseline()
-        .gap_0p5()
-        .children(spans.into_iter().map(|span| {
-            let mut el = div().child(span.text);
-            if span.bold {
-                el = el.font_weight(gpui_kit::FontWeight::SEMIBOLD);
-            }
-            if span.code {
-                el = el
-                    .px_1()
-                    .rounded_sm()
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border_subtle)
-                    .text_size(px(12.0))
-                    .text_color(palette.text_primary);
-            } else if span.link_url.is_some() {
-                el = el.text_color(palette.accent);
-            }
-            el
-        }))
+    let mut full_text = String::new();
+    let mut highlights: Vec<(std::ops::Range<usize>, gpui_kit::HighlightStyle)> = Vec::new();
+    for span in spans {
+        let start = full_text.len();
+        if span.code {
+            full_text.push(' ');
+            full_text.push_str(&span.text);
+            full_text.push(' ');
+        } else {
+            full_text.push_str(&span.text);
+        }
+        let end = full_text.len();
+        if start == end {
+            continue;
+        }
+        let mut style = gpui_kit::HighlightStyle::default();
+        let mut has_style = false;
+        if span.bold {
+            style.font_weight = Some(gpui_kit::FontWeight::SEMIBOLD);
+            has_style = true;
+        }
+        if span.code {
+            style.background_color = Some(palette.bg_surface);
+            style.color = Some(palette.text_primary);
+            has_style = true;
+        } else if span.link_url.is_some() {
+            style.color = Some(palette.accent);
+            has_style = true;
+        }
+        if has_style {
+            highlights.push((start..end, style));
+        }
+    }
+    div()
+        .w_full()
+        .min_w_0()
+        .child(gpui_kit::StyledText::new(full_text).with_highlights(highlights))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1411,36 +1425,56 @@ fn render_approval_card(
                 h_flex()
                     .pt_1()
                     .gap_2()
-                    .child(
+                    .child(if is_high {
                         Button::new(ElementId::Name(format!("appr-deny-{id}").into()))
-                            .danger()
+                            .outline()
                             .small()
-                            .label(if is_high { "Deny (Default)" } else { "Deny" })
+                            .label("Deny (Safe default)")
                             .on_click(move |_, _, cx| {
                                 let cid = id_deny.clone();
                                 st_deny.update(cx, |s, cx| {
                                     s.store.resolve_approval(&cid, ApprovalDecision::Deny);
                                     cx.notify();
                                 });
-                            }),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("appr-once-{id}").into()))
-                            .primary()
-                            .small()
-                            .label(if is_high {
-                                "Confirm High-Risk Allow"
-                            } else {
-                                "Allow Once"
                             })
+                    } else {
+                        Button::new(ElementId::Name(format!("appr-deny-{id}").into()))
+                            .danger()
+                            .small()
+                            .label("Deny")
+                            .on_click(move |_, _, cx| {
+                                let cid = id_deny.clone();
+                                st_deny.update(cx, |s, cx| {
+                                    s.store.resolve_approval(&cid, ApprovalDecision::Deny);
+                                    cx.notify();
+                                });
+                            })
+                    })
+                    .child(if is_high {
+                        Button::new(ElementId::Name(format!("appr-once-{id}").into()))
+                            .danger()
+                            .small()
+                            .label("Confirm High-Risk Allow")
                             .on_click(move |_, _, cx| {
                                 let cid = id_once.clone();
                                 st_once.update(cx, |s, cx| {
                                     s.store.resolve_approval(&cid, ApprovalDecision::AllowOnce);
                                     cx.notify();
                                 });
-                            }),
-                    )
+                            })
+                    } else {
+                        Button::new(ElementId::Name(format!("appr-once-{id}").into()))
+                            .primary()
+                            .small()
+                            .label("Allow Once")
+                            .on_click(move |_, _, cx| {
+                                let cid = id_once.clone();
+                                st_once.update(cx, |s, cx| {
+                                    s.store.resolve_approval(&cid, ApprovalDecision::AllowOnce);
+                                    cx.notify();
+                                });
+                            })
+                    })
                     .when(!is_high, |row| {
                         row.child(
                             Button::new(ElementId::Name(format!("appr-sess-{id}").into()))
@@ -1787,11 +1821,9 @@ fn render_error_banner(
                             .icon(Icon::new(LucideIcon::RefreshCw))
                             .label("Retry")
                             .on_click(move |_, _, cx| {
-                                let entity = st_retry.clone();
                                 st_retry.update(cx, |s, cx| {
                                     s.store.set_active_status(SessionStatus::Idle);
-                                    AppState::submit_prompt_and_stream(
-                                        entity,
+                                    s.submit_prompt_and_stream(
                                         "Retry last turn after transient error".to_string(),
                                         cx,
                                     );

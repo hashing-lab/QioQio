@@ -69,8 +69,13 @@ impl GatewayEndpointConfig {
     }
 }
 
-/// Minimal provider summary returned by Gateway Control API `GET /api/providers`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+/// Typed provider summary returned by Gateway Control API `GET /api/providers`.
+/// Maps directly to canonical `qioqio_contract::api::ProviderConfig` (never carries raw secrets).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayProviderSummary {
     pub id: String,
@@ -80,8 +85,40 @@ pub struct GatewayProviderSummary {
     pub base_url: String,
     #[serde(default)]
     pub protocol: String,
+    #[serde(default, alias = "hasKey")]
+    pub key_stored: bool,
     #[serde(default)]
-    pub has_key: bool,
+    pub local: Option<bool>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub health: String,
+    #[serde(default)]
+    pub p50: Option<f64>,
+    #[serde(default)]
+    pub err_rate: Option<f64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub discovered_models: Option<Vec<String>>,
+    #[serde(default)]
+    pub auth_type: Option<String>,
+}
+
+impl GatewayProviderSummary {
+    pub fn display_name(&self) -> &str {
+        if !self.name.trim().is_empty() {
+            &self.name
+        } else {
+            &self.id
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.local.unwrap_or(false)
+            || self.base_url.contains("127.0.0.1")
+            || self.base_url.contains("localhost")
+    }
 }
 
 /// Payload for creating a provider via `POST /api/providers` (never carries plaintext API keys).
@@ -94,6 +131,69 @@ pub struct CreateGatewayProviderRequest {
     pub protocol: String,
     #[serde(default)]
     pub local: bool,
+}
+
+/// Lightweight decoded skill summary from `GET /api/capabilities/snapshot`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewaySkillSummary {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub source_label: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// Lightweight decoded MCP server summary from `GET /api/capabilities/snapshot`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayMcpSummary {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub source_label: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub command_or_url: String,
+    #[serde(default)]
+    pub connection_status: String,
+    #[serde(default)]
+    pub config_enabled: bool,
+}
+
+/// Decoded snapshot summary from `GET /api/capabilities/snapshot` & `POST /api/capabilities/scan`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayCapabilitiesSummary {
+    #[serde(default)]
+    pub last_scanned_at: u64,
+    #[serde(default)]
+    pub skills: Vec<GatewaySkillSummary>,
+    #[serde(default)]
+    pub mcp_servers: Vec<GatewayMcpSummary>,
+}
+
+/// Pending Browser Extension pairing request from `GET /api/extension/pair/pending`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionPairSession {
+    pub pair_id: String,
+    #[serde(default)]
+    pub extension_id: String,
+    #[serde(default)]
+    pub extension_origin: String,
+    #[serde(default)]
+    pub extension_name: Option<String>,
+    #[serde(default)]
+    pub browser_hint: Option<String>,
+    #[serde(default)]
+    pub status: String,
 }
 
 /// Summary of a pending/recent Gateway capability approval returned by `GET /api/capabilities/approvals`.
@@ -608,6 +708,472 @@ impl AgentHttpClient {
             ));
         }
         Ok(())
+    }
+
+    /// Writes a provider API key into the daemon's OS Keychain (`PUT /api/providers/{id}/key`).
+    /// Never echoes or logs the secret key.
+    pub async fn put_provider_key(&self, id: &str, key: &str) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/providers/{id}/key");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(
+                self.client
+                    .put(&url)
+                    .json(&serde_json::json!({ "key": key })),
+                &cfg,
+            )
+            .send()
+            .await
+            .with_context(|| format!("PUT {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("PUT", &endpoint, status, elapsed, "keychain write");
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("PUT {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        Ok(())
+    }
+
+    /// Removes a provider API key from the daemon's OS Keychain (`DELETE /api/providers/{id}/key`).
+    pub async fn delete_provider_key(&self, id: &str) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/providers/{id}/key");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.delete(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("DELETE {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("DELETE", &endpoint, status, elapsed, "keychain delete");
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "DELETE {endpoint} returned HTTP {status}: {err_text}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Updates a provider's enabled state or metadata (`PATCH /api/providers/{id}`).
+    pub async fn set_provider_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/providers/{id}");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(
+                self.client
+                    .patch(&url)
+                    .json(&serde_json::json!({ "enabled": enabled })),
+                &cfg,
+            )
+            .send()
+            .await
+            .with_context(|| format!("PATCH {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("PATCH", &endpoint, status, elapsed, id);
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("PATCH {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        Ok(())
+    }
+
+    /// Tests live upstream connectivity for a provider (`POST /api/providers/{id}/test`).
+    pub async fn test_provider(
+        &self,
+        id: &str,
+        model: Option<&str>,
+    ) -> Result<qioqio_contract::api::ProviderTestResult> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/providers/{id}/test");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let body = match model {
+            Some(m) if !m.trim().is_empty() => serde_json::json!({ "model": m }),
+            _ => serde_json::json!({}),
+        };
+        let resp = self
+            .auth_request(self.client.post(&url).json(&body), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("POST", &endpoint, status, elapsed, id);
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("POST {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        resp.json()
+            .await
+            .context("decode ProviderTestResult from /api/providers/{id}/test")
+    }
+
+    /// Discovers upstream models for a provider (`POST /api/providers/{id}/discover-models`).
+    pub async fn discover_provider_models(
+        &self,
+        id: &str,
+    ) -> Result<qioqio_contract::api::ProviderTestResult> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/providers/{id}/discover-models");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.post(&url).json(&serde_json::json!({})), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("POST", &endpoint, status, elapsed, id);
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("POST {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        resp.json()
+            .await
+            .context("decode ProviderTestResult from discover-models")
+    }
+
+    /// Lists connected subscription accounts (`GET /api/subscriptions`).
+    pub async fn list_subscriptions(
+        &self,
+    ) -> Result<Vec<qioqio_contract::api::SubscriptionAccount>> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/subscriptions";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.get(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            self.push_trace("GET", endpoint, status, elapsed, "failed");
+            return Err(anyhow!("GET {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        let body: Value = resp.json().await.context("parse /api/subscriptions")?;
+        let list = body
+            .get("subscriptions")
+            .cloned()
+            .map(serde_json::from_value::<Vec<qioqio_contract::api::SubscriptionAccount>>)
+            .transpose()
+            .context("decode subscriptions")?
+            .unwrap_or_default();
+        self.push_trace("GET", endpoint, status, elapsed, &format!("{} subs", list.len()));
+        Ok(list)
+    }
+
+    /// Lists canonical models in the Gateway catalog (`GET /api/models/catalog`).
+    pub async fn list_model_catalog(&self) -> Result<Vec<qioqio_contract::api::Model>> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/models/catalog";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.get(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            self.push_trace("GET", endpoint, status, elapsed, "failed");
+            return Err(anyhow!("GET {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        let body: Value = resp.json().await.context("parse /api/models/catalog")?;
+        let list = body
+            .get("models")
+            .cloned()
+            .map(serde_json::from_value::<Vec<qioqio_contract::api::Model>>)
+            .transpose()
+            .context("decode models catalog")?
+            .unwrap_or_default();
+        self.push_trace("GET", endpoint, status, elapsed, &format!("{} models", list.len()));
+        Ok(list)
+    }
+
+    /// Runs live routing policy dry-run (`POST /api/rules/dry-run`).
+    pub async fn dry_run_rule(
+        &self,
+        input: &qioqio_contract::api::DryRunInput,
+    ) -> Result<qioqio_contract::api::PolicyDecision> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/rules/dry-run";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.post(&url).json(input), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("POST", endpoint, status, elapsed, "dry-run");
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("POST {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        resp.json()
+            .await
+            .context("decode PolicyDecision from /api/rules/dry-run")
+    }
+
+    /// Lists discovered external agents (`GET /api/discovery`).
+    pub async fn list_discovered_agents(&self) -> Result<Vec<qioqio_contract::api::Agent>> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/discovery";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.get(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            self.push_trace("GET", endpoint, status, elapsed, "failed");
+            return Err(anyhow!("GET {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        let body: Value = resp.json().await.context("parse /api/discovery")?;
+        let list = body
+            .get("applications")
+            .cloned()
+            .map(serde_json::from_value::<Vec<qioqio_contract::api::Agent>>)
+            .transpose()
+            .context("decode discovered agents")?
+            .unwrap_or_default();
+        self.push_trace("GET", endpoint, status, elapsed, &format!("{} agents", list.len()));
+        Ok(list)
+    }
+
+    /// Fetches discovered skills and MCP servers (`GET /api/capabilities/snapshot`).
+    pub async fn fetch_capabilities_snapshot(&self) -> Result<GatewayCapabilitiesSummary> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/capabilities/snapshot";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.get(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("GET", endpoint, status, elapsed, "snapshot");
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("GET {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        resp.json()
+            .await
+            .context("decode GatewayCapabilitiesSummary")
+    }
+
+    /// Triggers a live scan of skills & MCP servers (`POST /api/capabilities/scan`).
+    pub async fn scan_capabilities(&self) -> Result<GatewayCapabilitiesSummary> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/capabilities/scan";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.post(&url).json(&serde_json::json!({})), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("POST", endpoint, status, elapsed, "scan");
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("POST {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        resp.json()
+            .await
+            .context("decode GatewayCapabilitiesSummary from scan")
+    }
+
+    /// Lists pending Browser Extension pairing requests (`GET /api/extension/pair/pending`).
+    pub async fn list_extension_pair_pending(&self) -> Result<Vec<ExtensionPairSession>> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/extension/pair/pending";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.get(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            self.push_trace("GET", endpoint, status, elapsed, "failed");
+            return Err(anyhow!("GET {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        let body: Value = resp.json().await.context("parse /api/extension/pair/pending")?;
+        let sessions = body
+            .get("sessions")
+            .cloned()
+            .map(serde_json::from_value::<Vec<ExtensionPairSession>>)
+            .transpose()
+            .context("decode extension pair sessions")?
+            .unwrap_or_default();
+        self.push_trace(
+            "GET",
+            endpoint,
+            status,
+            elapsed,
+            &format!("{} pending", sessions.len()),
+        );
+        Ok(sessions)
+    }
+
+    /// Approves or rejects a pending Browser Extension pairing request.
+    pub async fn decide_extension_pair(&self, pair_id: &str, approve: bool) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = if approve {
+            "/api/extension/pair/approve"
+        } else {
+            "/api/extension/pair/reject"
+        };
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(
+                self.client
+                    .post(&url)
+                    .json(&serde_json::json!({ "pairId": pair_id })),
+                &cfg,
+            )
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("POST", endpoint, status, elapsed, pair_id);
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("POST {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        Ok(())
+    }
+
+    /// Lists registered LLM endpoints (`GET /api/endpoints`).
+    pub async fn list_endpoints(&self) -> Result<Vec<qioqio_contract::api::EndpointConfig>> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/endpoints";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.get(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            self.push_trace("GET", endpoint, status, elapsed, "failed");
+            return Err(anyhow!("GET {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        let body: Value = resp.json().await.context("parse /api/endpoints")?;
+        let list = body
+            .get("endpoints")
+            .cloned()
+            .map(serde_json::from_value::<Vec<qioqio_contract::api::EndpointConfig>>)
+            .transpose()
+            .context("decode endpoints")?
+            .unwrap_or_default();
+        self.push_trace("GET", endpoint, status, elapsed, &format!("{} endpoints", list.len()));
+        Ok(list)
+    }
+
+    /// Fetches bypass rules snapshot (`GET /api/bypass`).
+    pub async fn fetch_bypass(&self) -> Result<qioqio_contract::api::BypassSnapshot> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/bypass";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.get(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("GET", endpoint, status, elapsed, "bypass");
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("GET {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        resp.json().await.context("decode BypassSnapshot")
+    }
+
+    /// Runs live `qioqiod` self-diagnostic checks (`POST /api/diagnostics/checks`).
+    pub async fn run_diagnostics_checks(
+        &self,
+    ) -> Result<Vec<qioqio_contract::api::DiagnosticsCheckResult>> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/diagnostics/checks";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.post(&url).json(&serde_json::json!({})), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("POST", endpoint, status, elapsed, "checks");
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("POST {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        let body: qioqio_contract::api::DiagnosticsCheckResponse = resp
+            .json()
+            .await
+            .context("decode DiagnosticsCheckResponse")?;
+        Ok(body.results)
+    }
+
+    /// Restores or re-applies system proxy via live `qioqiod` (`POST /api/proxy/restore|retake`).
+    pub async fn proxy_action(&self, restore: bool) -> Result<Value> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = if restore {
+            "/api/proxy/restore"
+        } else {
+            "/api/proxy/retake"
+        };
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.post(&url).json(&serde_json::json!({})), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("POST", endpoint, status, elapsed, "proxy");
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("POST {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        Ok(resp.json().await.unwrap_or(Value::Null))
     }
 
     pub async fn create_mock_pull_request(&self, branch: &str, title: &str) -> Result<String> {

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# UI 开发栈辅助（Stage 9）。tauri.conf.json 的 beforeDevCommand 恒为 `pnpm dev`
-# （只启动 Vite，绝不自动 cargo run -p qioqio-daemon）；需要 daemon 的 UI 开发
+# UI 开发栈辅助（v0.8 纯 Rust GPUI 架构）。需要 daemon 的 UI 开发
 # 用本脚本单独拉起，规则：
 #
 #   **先检测 daemon health：已运行就绝不 build/run。**
@@ -18,9 +17,9 @@
 #   ./packaging/dev-stack.sh stop                 # 优雅停止本脚本启动的 dev daemon
 #   ./packaging/dev-stack.sh status               # 只打印 health 与版本现状
 #
-# dev daemon 就绪后，另开终端运行 UI：
-#   export QIOQIO_APP_SUPPORT="$PWD/.runtime-dev"
-#   pnpm -C app tauri dev
+# dev daemon 就绪后，另开终端运行原生 GPUI 桌面：
+#   export QIOQIO_HOME="$PWD/.runtime-dev"
+#   cargo run -p qioqio-desktop
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -78,7 +77,7 @@ cmd_start() {
     echo "   daemon already healthy — 不构建、不启动、不动现有进程。"
     health_payload | sed 's/^/   /'
     echo
-    echo "   UI 开发：export QIOQIO_APP_SUPPORT=\"<该 daemon 的 QioQio home>\" && pnpm -C app tauri dev"
+    echo "   UI 开发：export QIOQIO_HOME=\"<该 daemon 的 QioQio home>\" && cargo run -p qioqio-desktop"
     exit 0
   fi
 
@@ -117,10 +116,9 @@ cmd_start() {
       echo "   stop   : ./packaging/dev-stack.sh stop"
       echo
       echo "   UI 开发（另开终端）："
-      echo "     export QIOQIO_APP_SUPPORT=\"$DEV_HOME\""
-      echo "     pnpm -C app tauri dev"
+      echo "     export QIOQIO_HOME=\"$DEV_HOME\""
+      echo "     cargo run -p qioqio-desktop"
       echo
-      echo "   注意：tauri.conf.json beforeDevCommand 恒为 pnpm dev（只起 Vite）；"
       echo "   dev daemon 恒 services-only，绝不自动接管系统代理。"
       exit 0
     fi

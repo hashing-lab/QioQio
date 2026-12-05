@@ -10,8 +10,9 @@ use gpui_kit::{
 };
 
 use crate::domain::{RightDockTab, ToastLevel};
-use crate::state::{AppState, ComposerPopupKind};
-use crate::theme::T3Palette;
+use crate::state::{AppState, ComposerPopupKind, PrimaryMode};
+use crate::theme::{T3Palette, apply_t3_theme_resolved};
+use crate::ui::approvals_drawer::render_approvals_drawer;
 use crate::ui::chat_header::render_chat_header;
 use crate::ui::command_palette::render_command_palette;
 use crate::ui::composer::render_composer;
@@ -19,11 +20,15 @@ use crate::ui::dev_panel::render_dev_panel;
 use crate::ui::diff_panel::render_diff_panel;
 use crate::ui::git_modal::render_git_modal;
 use crate::ui::messages_timeline::{render_empty_hero_header, render_messages_timeline};
+use crate::ui::rail::render_primary_rail;
 use crate::ui::settings_modal::render_settings_modal;
 use crate::ui::sidebar::render_sidebar;
 use crate::ui::surface_picker::render_surface_picker;
 use crate::ui::terminal_drawer::render_terminal_drawer;
 use crate::ui::welcome_view::render_welcome_view;
+use crate::ui::workspace_views::{
+    WorkspaceViewInputs, render_integrations_view, render_resources_view, render_settings_view,
+};
 
 actions!(
     qioqio_desktop,
@@ -88,6 +93,11 @@ pub struct DesktopShell {
     terminal_input: Entity<InputState>,
     palette_input: Entity<InputState>,
     commit_input: Entity<InputState>,
+    provider_name_input: Entity<InputState>,
+    provider_url_input: Entity<InputState>,
+    provider_key_input: Entity<InputState>,
+    dry_run_model_input: Entity<InputState>,
+    last_applied_dark: Option<bool>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -116,6 +126,17 @@ impl DesktopShell {
             InputState::new(window, cx)
                 .placeholder("feat(desktop): add T3 Code GPUI workspace")
         });
+        let provider_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Anthropic"));
+        let provider_url_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("https://api.anthropic.com"));
+        let provider_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Paste API key (stored in OS Keychain)")
+        });
+        let dry_run_model_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("api.anthropic.com"));
 
         let mut subs = Vec::new();
 
@@ -169,10 +190,9 @@ impl DesktopShell {
                         return;
                     }
                     input.update(cx, |i, cx| i.set_value("", window, cx));
-                    let entity = st_cmp.clone();
                     st_cmp.update(cx, |s, cx| {
                         s.store.composer_popup = None;
-                        AppState::submit_prompt_and_stream(entity, raw, cx);
+                        s.submit_prompt_and_stream(raw, cx);
                     });
                 }
                 _ => {}
@@ -219,6 +239,11 @@ impl DesktopShell {
             terminal_input,
             palette_input,
             commit_input,
+            provider_name_input,
+            provider_url_input,
+            provider_key_input,
+            dry_run_model_input,
+            last_applied_dark: None,
             _subscriptions: subs,
         }
     }
@@ -232,12 +257,30 @@ impl Focusable for DesktopShell {
 
 impl Render for DesktopShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let system_is_dark = matches!(
+            window.appearance(),
+            gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+        );
+        let resolved_dark = self
+            .app_state
+            .read(cx)
+            .store
+            .config
+            .theme_mode
+            .resolve_dark(system_is_dark);
+        if self.last_applied_dark != Some(resolved_dark) {
+            self.last_applied_dark = Some(resolved_dark);
+            apply_t3_theme_resolved(resolved_dark, cx);
+        }
         let store = &self.app_state.read(cx).store;
-        let palette = T3Palette::for_mode(store.config.theme_mode);
+        let palette = T3Palette::for_resolved_dark(resolved_dark);
+        let primary_mode = store.primary_mode;
+        let rail_open = store.rail_open;
         let sidebar_open = store.sidebar_open;
         let terminal_open = store.terminal_open;
         let right_dock_open = store.right_dock_open;
         let right_dock_tab = store.right_dock_tab;
+        let approvals_drawer_open = store.approvals_drawer_open;
         let command_palette_open = store.command_palette_open;
         let settings_open = store.settings_open;
         let git_modal_open = store.git_modal_open;
@@ -411,12 +454,14 @@ impl Render for DesktopShell {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.app_state.update(cx, |s, cx| {
-                    s.store.settings_open = true;
+                    s.store.primary_mode = PrimaryMode::Settings;
+                    s.store.settings_open = false;
                     cx.notify();
                 });
             }))
             .on_action(cx.listener(|this, _: &NewThread, _, cx| {
                 this.app_state.update(cx, |s, cx| {
+                    s.store.primary_mode = PrimaryMode::Workspace;
                     s.store.create_thread(None, None);
                     cx.notify();
                 });
@@ -431,6 +476,7 @@ impl Render for DesktopShell {
                 this.app_state.update(cx, |s, cx| {
                     s.store.command_palette_open = false;
                     s.store.settings_open = false;
+                    s.store.approvals_drawer_open = false;
                     s.store.git_modal_open = false;
                     s.store.onboarding_open = false;
                     s.store.model_picker_open = false;
@@ -438,8 +484,12 @@ impl Render for DesktopShell {
                     cx.notify();
                 });
             }))
-            // Left: Full-height Sidebar
-            .when(sidebar_open, |this| {
+            // Far-Left: 48px QioQio Primary Icon Rail (Workspace / Resources / Integrations + bottom Settings)
+            .when(rail_open, |this| {
+                this.child(render_primary_rail(&self.app_state, &palette, cx))
+            })
+            // Workspace Left Sidebar (preserved 1:1 T3 Code Workspace geometry)
+            .when(primary_mode == PrimaryMode::Workspace && sidebar_open, |this| {
                 this.child(
                     div()
                         .w(px(258.0))
@@ -454,7 +504,7 @@ impl Render for DesktopShell {
                         )),
                 )
             })
-            // Right: Single 48px Header + Main Workspace Body
+            // Right Column: Single 48px Header + Active Primary Surface + Optional Right Drawer/Dock
             .child(
                 v_flex()
                     .flex_1()
@@ -469,15 +519,13 @@ impl Render for DesktopShell {
                             .w_full()
                             .items_stretch()
                             .overflow_hidden()
-                            // Center Chat + Bottom Terminal Drawer
-                            .child(
-                                v_flex()
+                            .child(match primary_mode {
+                                PrimaryMode::Workspace => v_flex()
                                     .flex_1()
                                     .min_w_0()
                                     .h_full()
                                     .overflow_hidden()
                                     .child(if is_empty_thread {
-                                        // Centered Hero Composer on empty threads (Images 3 & 5)
                                         v_flex()
                                             .flex_1()
                                             .min_h_0()
@@ -531,10 +579,44 @@ impl Render for DesktopShell {
                                                     cx,
                                                 )),
                                         )
-                                    }),
+                                    })
+                                    .into_any_element(),
+                                PrimaryMode::Resources => render_resources_view(
+                                    &self.app_state,
+                                    WorkspaceViewInputs {
+                                        provider_name: &self.provider_name_input,
+                                        provider_url: &self.provider_url_input,
+                                        provider_key: &self.provider_key_input,
+                                        dry_run_model: &self.dry_run_model_input,
+                                    },
+                                    &palette,
+                                    window,
+                                    cx,
+                                )
+                                .into_any_element(),
+                                PrimaryMode::Integrations => {
+                                    render_integrations_view(&self.app_state, &palette, cx)
+                                        .into_any_element()
+                                }
+                                PrimaryMode::Settings => render_settings_view(
+                                    &self.app_state,
+                                    &palette,
+                                    system_is_dark,
+                                    cx,
+                                )
+                                .into_any_element(),
+                            })
+                            // Workspace Right Dock (DiffPanel / Developer Panel)
+                            .when(
+                                primary_mode == PrimaryMode::Workspace
+                                    && right_dock_open
+                                    && !approvals_drawer_open,
+                                |row| row.child(right_dock),
                             )
-                            // Right Dock (DiffPanel / Developer Panel)
-                            .when(right_dock_open, |row| row.child(right_dock)),
+                            // Global Non-Blocking Approvals Drawer (available from any primary surface)
+                            .when(approvals_drawer_open, |row| {
+                                row.child(render_approvals_drawer(&self.app_state, &palette, cx))
+                            }),
                     ),
             )
             // Floating Modal Overlays

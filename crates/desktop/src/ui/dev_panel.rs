@@ -350,11 +350,9 @@ fn render_state_tab(
                                 .icon(Icon::new(LucideIcon::Play))
                                 .label("Trigger Live Stream Turn")
                                 .on_click(move |_, _, cx| {
-                                    let entity = st_sim.clone();
                                     st_sim.update(cx, |s, cx| {
                                         s.store.set_active_status(SessionStatus::Idle);
-                                        AppState::submit_prompt_and_stream(
-                                            entity,
+                                        s.submit_prompt_and_stream(
                                             "Simulate full thinking + tool call + code stream turn".into(),
                                             cx,
                                         );
@@ -811,9 +809,8 @@ fn render_layout_tab(
                             "Send Mock Health Probe"
                         })
                         .on_click(move |_, _, cx| {
-                            let entity = st_probe.clone();
-                            st_probe.update(cx, |_, cx| {
-                                AppState::run_http_probe(entity, cx);
+                            st_probe.update(cx, |s, cx| {
+                                s.run_http_probe(cx);
                             });
                         }),
                 )
@@ -979,16 +976,10 @@ fn render_inspectors_tab(
                                 .outline()
                                 .label(if is_active { "Attached" } else { "Attach" })
                                 .on_click(move |_, _, cx| {
-                                    let entity = st_attach.clone();
                                     let session_id = sid.clone();
                                     let target_str = ipc_target.clone();
-                                    st_attach.update(cx, |_, cx| {
-                                        AppState::attach_discovered_session(
-                                            entity,
-                                            session_id,
-                                            target_str,
-                                            cx,
-                                        );
+                                    st_attach.update(cx, |s, cx| {
+                                        s.attach_discovered_session(session_id, target_str, cx);
                                     });
                                 }),
                             )
@@ -1018,9 +1009,8 @@ fn render_inspectors_tab(
                                 .xsmall()
                                 .label("Refresh")
                                 .on_click(move |_, _, cx| {
-                                    let entity = st_refresh_monitor.clone();
-                                    st_refresh_monitor.update(cx, |_, cx| {
-                                        AppState::refresh_gateway_providers(entity, cx);
+                                    st_refresh_monitor.update(cx, |s, cx| {
+                                        s.refresh_gateway_providers(cx);
                                     });
                                 }),
                         ),
