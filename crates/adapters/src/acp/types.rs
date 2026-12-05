@@ -272,6 +272,9 @@ pub struct AcpAgentAdapterConfig {
     pub blackboard_mcp_args: Vec<String>,
     pub permission_policy: AcpPermissionPolicy,
     pub cancel_grace_ms: u64,
+    /// When `true`, keeps the ACP child process and `sessionId` alive across
+    /// multiple `execute()` calls (Zed-style multi-turn ACP session).
+    pub persistent_session: bool,
 }
 
 impl AcpAgentAdapterConfig {
@@ -295,6 +298,7 @@ impl AcpAgentAdapterConfig {
             blackboard_mcp_args: Vec::new(),
             permission_policy: AcpPermissionPolicy::ApproveSafeOnly,
             cancel_grace_ms: 400,
+            persistent_session: false,
         }
     }
 
@@ -400,6 +404,11 @@ impl AcpAgentAdapterConfig {
 
     pub fn with_cancel_grace_ms(mut self, grace_ms: u64) -> Self {
         self.cancel_grace_ms = grace_ms;
+        self
+    }
+
+    pub fn with_persistent_session(mut self, enabled: bool) -> Self {
+        self.persistent_session = enabled;
         self
     }
 }

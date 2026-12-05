@@ -17,9 +17,11 @@ pub use acp::{
     AcpAgentAdapter, AcpAgentAdapterConfig, AcpAsyncPermissionCallback, AcpMcpInjectionMode,
     AcpMcpServerSpec, AcpPermissionCallback, AcpPermissionDecision, AcpPermissionOption,
     AcpPermissionOptionKind, AcpPermissionPolicy, AcpPermissionRequest, AcpWorkspacePolicyConfig,
-    is_safe_permission_request,
+    ENV_PERSISTENT_SESSION, is_safe_permission_request,
 };
 pub use blackboard_mcp::BlackboardMcpServer;
+#[doc(hidden)]
+pub use acp::test_support;
 pub use error::{AdapterError, AdapterResult};
 pub use generic_cli::{GenericCliAdapter, GenericCliConfig};
 pub use mcp_client::{McpClientManager, McpServerConfig, McpToolAdapter};

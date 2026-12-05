@@ -674,6 +674,65 @@ class TestMockAcpAgent(unittest.TestCase):
         rc, _, _ = h.close_and_wait()
         self.assertEqual(rc, 0)
 
+    def test_session_echo_mode_counts_prompts_per_session(self) -> None:
+        h = AcpHarness(mode="session_echo")
+
+        def init() -> None:
+            resp, _ = h.request(
+                "initialize",
+                {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}},
+            )
+            self.assertIn("result", resp)
+
+        def new_session() -> str:
+            sess_resp, _ = h.request(
+                "session/new",
+                {"cwd": str(self.root), "mcpServers": []},
+            )
+            self.assertIn("result", sess_resp)
+            return sess_resp["result"]["sessionId"]
+
+        def prompt(sid: str, text: str) -> dict[str, Any]:
+            resp, updates = h.request(
+                "session/prompt",
+                {"sessionId": sid, "prompt": [{"type": "text", "text": text}]},
+            )
+            self.assertEqual(resp["result"]["stopReason"], "end_turn")
+            return json.loads(
+                [
+                    u["params"]["update"]["content"]["text"]
+                    for u in updates
+                    if u["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                ][-1]
+            )
+
+        init()
+        sid = new_session()
+
+        first = prompt(sid, "turn one")
+        self.assertEqual(first["mode"], "session_echo")
+        self.assertEqual(first["sessionId"], sid)
+        self.assertEqual(first["sessionPrompts"], 1)
+        self.assertEqual(first["totalSessions"], 1)
+
+        # Same live session: the per-session counter must keep climbing while
+        # the total session count stays flat (no cold-start in between).
+        second = prompt(sid, "turn two")
+        self.assertEqual(second["sessionId"], sid)
+        self.assertEqual(second["sessionPrompts"], 2)
+        self.assertEqual(second["totalSessions"], 1)
+
+        # A brand-new session on the same subprocess bumps both counters.
+        sid2 = new_session()
+        self.assertNotEqual(sid2, sid)
+        third = prompt(sid2, "turn three on new session")
+        self.assertEqual(third["sessionId"], sid2)
+        self.assertEqual(third["sessionPrompts"], 1)
+        self.assertEqual(third["totalSessions"], 2)
+
+        rc, _, _ = h.close_and_wait()
+        self.assertEqual(rc, 0)
+
     def test_protocol_rejects_batch_and_string_version(self) -> None:
         h = AcpHarness(mode="echo")
         h.send_json([{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}])
