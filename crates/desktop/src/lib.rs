@@ -47,7 +47,20 @@ pub fn run_desktop_app() {
             bind_global_keys(cx);
 
             let app_state = cx.new(|_| AppState::new(store));
-            let bounds = Bounds::centered(None, size(px(1480.0), px(920.0)), cx);
+            if app_state.read(cx).store.http_client.gateway_config().is_some() {
+                app_state.update(cx, |s, cx| {
+                    s.refresh_gateway_providers(cx);
+                    s.refresh_gateway_control(cx);
+                });
+            }
+            let (win_w, win_h) = std::env::var("QIOQIO_DESKTOP_WINDOW_SIZE")
+                .ok()
+                .and_then(|raw| {
+                    let (w, h) = raw.trim().split_once('x')?;
+                    Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
+                })
+                .unwrap_or((1440.0, 900.0));
+            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(1024.0), px(680.0))),

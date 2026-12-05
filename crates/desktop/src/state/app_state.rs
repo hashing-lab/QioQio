@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::Utc;
-use gpui_kit::{Context, Entity};
+use gpui_kit::Context;
 use uuid::Uuid;
 
 use crate::domain::*;
@@ -24,6 +24,73 @@ pub enum ComposerPopupKind {
     MentionFile,
     SlashCommand,
     PullRequest,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrimaryMode {
+    #[default]
+    Workspace,
+    Resources,
+    Integrations,
+    Settings,
+}
+
+impl PrimaryMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Workspace => "Workspace",
+            Self::Resources => "Resources",
+            Self::Integrations => "Integrations",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResourcesTab {
+    #[default]
+    Providers,
+    Routing,
+    Usage,
+}
+
+impl ResourcesTab {
+    pub const ALL: [Self; 3] = [Self::Providers, Self::Routing, Self::Usage];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Providers => "Providers & Accounts",
+            Self::Routing => "Models & Routing",
+            Self::Usage => "Usage & Cost",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IntegrationsTab {
+    #[default]
+    Agents,
+    Capabilities,
+    Browser,
+    Endpoints,
+}
+
+impl IntegrationsTab {
+    pub const ALL: [Self; 4] = [
+        Self::Agents,
+        Self::Capabilities,
+        Self::Browser,
+        Self::Endpoints,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Agents => "External Agents",
+            Self::Capabilities => "Skills & MCP",
+            Self::Browser => "Browser Extension",
+            Self::Endpoints => "Endpoints & Bypass",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,6 +151,11 @@ pub struct DesktopStore {
     pub active_terminal_idx: usize,
 
     // Chrome & Panel state
+    pub primary_mode: PrimaryMode,
+    pub resources_tab: ResourcesTab,
+    pub integrations_tab: IntegrationsTab,
+    pub rail_open: bool,
+    pub approvals_drawer_open: bool,
     pub sidebar_open: bool,
     pub sidebar_view_mode: SidebarViewMode,
     pub sidebar_search: String,
@@ -146,7 +218,46 @@ impl DesktopStore {
         in_memory_db: bool,
         logs: TracingRingBuffer,
     ) -> Self {
-        let config = DesktopConfig::load_or_default(&config_path).unwrap_or_default();
+        let mut config = DesktopConfig::load_or_default(&config_path).unwrap_or_default();
+        if let Ok(raw_theme) = std::env::var("QIOQIO_DESKTOP_THEME") {
+            match raw_theme.trim().to_ascii_lowercase().as_str() {
+                "cream" | "light" => config.theme_mode = ThemePreference::Light,
+                "midnight" | "dark" => config.theme_mode = ThemePreference::Dark,
+                _ => {}
+            }
+        }
+        if let Ok(raw_dev) = std::env::var("QIOQIO_DESKTOP_DEV_PANEL") {
+            config.dev_panel_open_on_start = matches!(
+                raw_dev.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on"
+            );
+        }
+        let initial_mode = match std::env::var("QIOQIO_DESKTOP_MODE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "resources" => PrimaryMode::Resources,
+            "integrations" => PrimaryMode::Integrations,
+            "settings" => PrimaryMode::Settings,
+            _ => PrimaryMode::Workspace,
+        };
+        if let Ok(preset) = std::env::var("QIOQIO_DESKTOP_PRESET") {
+            match preset.trim().to_ascii_lowercase().as_str() {
+                "pending_approval" | "approval" => {
+                    config.default_preset = PresetId::PendingHighRiskApproval;
+                    config.use_in_memory_db = true;
+                }
+                "idle" => {
+                    config.default_preset = PresetId::IdleWorkspace;
+                }
+                _ => {}
+            }
+        }
+        let initial_approvals_open = std::env::var("QIOQIO_DESKTOP_APPROVALS")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+            .unwrap_or(false);
         let db = if in_memory_db || config.use_in_memory_db {
             DesktopDb::open_in_memory().expect("in-memory sqlite db")
         } else {
@@ -215,6 +326,11 @@ impl DesktopStore {
             composer_chips: Vec::new(),
             terminals,
             active_terminal_idx: 0,
+            primary_mode: initial_mode,
+            resources_tab: ResourcesTab::Providers,
+            integrations_tab: IntegrationsTab::Agents,
+            rail_open: true,
+            approvals_drawer_open: initial_approvals_open,
             sidebar_open: true,
             sidebar_view_mode: SidebarViewMode::Workbench,
             sidebar_search: String::new(),
@@ -265,6 +381,53 @@ impl DesktopStore {
         store.deduplicate_empty_draft_threads();
         store.refresh_discovered_sessions();
         store
+    }
+
+    /// Counts all currently pending approvals across both Harness tool HITL cards and Gateway
+    /// capability approvals (preserving their distinct execution semantics).
+    pub fn pending_approvals_count(&self) -> usize {
+        let harness_pending: usize = self
+            .timelines
+            .values()
+            .flat_map(|items| items.iter())
+            .filter(|item| {
+                matches!(
+                    item,
+                    TimelineItem::ApprovalCard {
+                        resolution: None,
+                        ..
+                    }
+                )
+            })
+            .count();
+        harness_pending + self.live_gateway_approvals.len()
+    }
+
+    /// Collects pending Harness tool HITL items `(thread_id, card_id, tool_name, command, reason)`.
+    pub fn pending_harness_approvals(&self) -> Vec<(ThreadId, String, String, String, String)> {
+        let mut out = Vec::new();
+        for (tid, items) in &self.timelines {
+            for item in items {
+                if let TimelineItem::ApprovalCard {
+                    id,
+                    tool_name,
+                    preview,
+                    reason,
+                    resolution: None,
+                    ..
+                } = item
+                {
+                    out.push((
+                        tid.clone(),
+                        id.clone(),
+                        tool_name.clone(),
+                        preview.clone(),
+                        reason.clone(),
+                    ));
+                }
+            }
+        }
+        out
     }
 
     pub fn active_thread(&self) -> Option<&Thread> {
@@ -1773,37 +1936,28 @@ impl AppState {
         Self { store }
     }
 
-    pub fn submit_prompt_and_stream(
-        entity: Entity<Self>,
-        raw_text: String,
-        cx: &mut Context<Self>,
-    ) {
-        let maybe_job = entity.update(cx, |this, cx| {
-            let job = this.store.submit_composer_text(&raw_text);
-            cx.notify();
-            job
-        });
+    pub fn submit_prompt_and_stream(&mut self, raw_text: String, cx: &mut Context<Self>) {
+        let maybe_job = self.store.submit_composer_text(&raw_text);
+        cx.notify();
 
         if let Some((thread_id, turn_id, prompt)) = maybe_job {
-            let live_bridge = entity.read(cx).store.active_harness_bridge.clone();
-            if let Some(bridge) = live_bridge {
+            if let Some(bridge) = self.store.active_harness_bridge.clone() {
                 if let Err(err) = bridge.send_follow_up(prompt, Vec::new()) {
-                    entity.update(cx, |this, cx| {
-                        this.store.push_toast(
-                            ToastLevel::Error,
-                            "Harness Follow-Up Failed",
-                            Some(err.to_string()),
-                        );
-                        cx.notify();
-                    });
+                    self.store.push_toast(
+                        ToastLevel::Error,
+                        "Harness Follow-Up Failed",
+                        Some(err.to_string()),
+                    );
+                    cx.notify();
                 }
                 return;
             }
 
-            let (rt, generation, delay_ms) = {
-                let s = &entity.read(cx).store;
-                (s.runtime.clone(), s.sim_generation, s.config.mock_stream_delay_ms)
-            };
+            let (rt, generation, delay_ms) = (
+                self.store.runtime.clone(),
+                self.store.sim_generation,
+                self.store.config.mock_stream_delay_ms,
+            );
             let mut rx = spawn_mock_turn_stream(
                 &rt,
                 generation,
@@ -1812,7 +1966,7 @@ impl AppState {
                 prompt,
                 delay_ms,
             );
-            let weak = entity.downgrade();
+            let weak = cx.entity().downgrade();
             cx.spawn(async move |_, cx| {
                 while let Some(delta) = rx.recv().await {
                     let ok = weak.update(cx, |this, cx| {
@@ -1828,17 +1982,14 @@ impl AppState {
         }
     }
 
-    pub fn run_http_probe(entity: Entity<Self>, cx: &mut Context<Self>) {
-        let (rt, client) = {
-            let s = &entity.read(cx).store;
-            (s.runtime.clone(), s.http_client.clone())
-        };
+    pub fn run_http_probe(&self, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
             let res = client.probe_health().await;
             let _ = tx.send(res);
         });
-        let weak = entity.downgrade();
+        let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             if let Ok(result) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
@@ -1908,11 +2059,8 @@ impl AppState {
     }
 
     /// Refreshes live provider list, typed usage report, and recent request logs from `qioqiod` Gateway Control API.
-    pub fn refresh_gateway_providers(entity: Entity<Self>, cx: &mut Context<Self>) {
-        let (rt, client) = {
-            let s = &entity.read(cx).store;
-            (s.runtime.clone(), s.http_client.clone())
-        };
+    pub fn refresh_gateway_providers(&self, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
             let providers = client.list_providers().await;
@@ -1920,28 +2068,17 @@ impl AppState {
             let recent_requests = client.fetch_recent_requests(10).await;
             let _ = tx.send((providers, usage_report, recent_requests));
         });
-        let weak = entity.downgrade();
+        let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             if let Ok((providers_res, usage_res, requests_res)) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
                     match providers_res {
                         Ok(list) => {
-                            let count = list.len();
                             this.store.live_providers = list;
                             this.store.live_providers_error = None;
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!("Loaded {count} Gateway providers"),
-                                None,
-                            );
                         }
                         Err(err) => {
                             this.store.live_providers_error = Some(err.to_string());
-                            this.store.push_toast(
-                                ToastLevel::Error,
-                                "Failed to load Gateway providers",
-                                Some(err.to_string()),
-                            );
                         }
                     }
                     match usage_res {
@@ -1966,29 +2103,24 @@ impl AppState {
 
     /// Switches to (or creates) a thread for a discovered `qioqiod` Harness session and attaches via local IPC.
     pub fn attach_discovered_session(
-        entity: Entity<Self>,
+        &mut self,
         session_id: String,
         ipc_target: String,
         cx: &mut Context<Self>,
     ) {
-        entity.update(cx, |this, cx| {
-            if let Some(prev) = this.store.active_harness_bridge.take() {
-                let _ = prev.detach();
-            }
-            this.store.ensure_live_session_thread(&session_id);
-            this.store.config.harness_ipc_target = Some(ipc_target.clone());
-            cx.notify();
-        });
+        if let Some(prev) = self.store.active_harness_bridge.take() {
+            let _ = prev.detach();
+        }
+        self.store.ensure_live_session_thread(&session_id);
+        self.store.config.harness_ipc_target = Some(ipc_target.clone());
+        cx.notify();
         let endpoint = qioqio_daemon::IpcEndpoint::from_target_string(&ipc_target);
-        Self::connect_harness_session(entity, qioqio_daemon::AttachTarget::Ipc(endpoint), None, cx);
+        self.connect_harness_session(qioqio_daemon::AttachTarget::Ipc(endpoint), None, cx);
     }
 
     /// Refreshes Gateway runtime status, canonical routing rules, and pending capability approvals.
-    pub fn refresh_gateway_control(entity: Entity<Self>, cx: &mut Context<Self>) {
-        let (rt, client) = {
-            let s = &entity.read(cx).store;
-            (s.runtime.clone(), s.http_client.clone())
-        };
+    pub fn refresh_gateway_control(&self, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
             let status = client.fetch_runtime_status().await;
@@ -1996,7 +2128,7 @@ impl AppState {
             let approvals = client.list_capability_approvals().await;
             let _ = tx.send((status, rules, approvals));
         });
-        let weak = entity.downgrade();
+        let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             if let Ok((status_res, rules_res, approvals_res)) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
@@ -2025,22 +2157,19 @@ impl AppState {
 
     /// Toggles a Gateway routing rule's `enabled` state and refreshes the rule list.
     pub fn toggle_gateway_rule(
-        entity: Entity<Self>,
+        &self,
         rule_id: String,
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        let (rt, client) = {
-            let s = &entity.read(cx).store;
-            (s.runtime.clone(), s.http_client.clone())
-        };
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
         let rid = rule_id.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
             let res = client.set_rule_enabled(&rid, enabled).await;
             let _ = tx.send(res);
         });
-        let weak = entity.downgrade();
+        let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             if let Ok(result) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
@@ -2054,9 +2183,7 @@ impl AppState {
                                 ),
                                 None,
                             );
-                            if let Some(strong) = weak.upgrade() {
-                                Self::refresh_gateway_control(strong, cx);
-                            }
+                            this.refresh_gateway_control(cx);
                         }
                         Err(err) => {
                             this.store.push_toast(
@@ -2075,15 +2202,12 @@ impl AppState {
 
     /// Submits a user decision (`allow_once` / `deny_once`) on a pending Gateway capability approval.
     pub fn decide_gateway_approval(
-        entity: Entity<Self>,
+        &self,
         approval_id: String,
         decision: &'static str,
         cx: &mut Context<Self>,
     ) {
-        let (rt, client) = {
-            let s = &entity.read(cx).store;
-            (s.runtime.clone(), s.http_client.clone())
-        };
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
         let aid = approval_id.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
@@ -2092,7 +2216,7 @@ impl AppState {
                 .await;
             let _ = tx.send(res);
         });
-        let weak = entity.downgrade();
+        let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             if let Ok(result) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
@@ -2103,9 +2227,7 @@ impl AppState {
                                 format!("Gateway approval '{approval_id}' -> {decision}"),
                                 None,
                             );
-                            if let Some(strong) = weak.upgrade() {
-                                Self::refresh_gateway_control(strong, cx);
-                            }
+                            this.refresh_gateway_control(cx);
                         }
                         Err(err) => {
                             this.store.push_toast(
@@ -2124,21 +2246,18 @@ impl AppState {
 
     /// Creates a provider on live `qioqiod` Gateway Control API and refreshes the provider list.
     pub fn create_gateway_provider(
-        entity: Entity<Self>,
+        &self,
         req: CreateGatewayProviderRequest,
         cx: &mut Context<Self>,
     ) {
-        let (rt, client) = {
-            let s = &entity.read(cx).store;
-            (s.runtime.clone(), s.http_client.clone())
-        };
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
         let provider_id = req.id.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
             let res = client.create_provider(&req).await;
             let _ = tx.send(res);
         });
-        let weak = entity.downgrade();
+        let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             if let Ok(result) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
@@ -2149,9 +2268,7 @@ impl AppState {
                                 format!("Created provider '{provider_id}'"),
                                 None,
                             );
-                            if let Some(strong) = weak.upgrade() {
-                                Self::refresh_gateway_providers(strong, cx);
-                            }
+                            this.refresh_gateway_providers(cx);
                         }
                         Err(err) => {
                             this.store.push_toast(
@@ -2170,21 +2287,18 @@ impl AppState {
 
     /// Deletes a provider from live `qioqiod` Gateway Control API and refreshes the provider list.
     pub fn delete_gateway_provider(
-        entity: Entity<Self>,
+        &self,
         provider_id: String,
         cx: &mut Context<Self>,
     ) {
-        let (rt, client) = {
-            let s = &entity.read(cx).store;
-            (s.runtime.clone(), s.http_client.clone())
-        };
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
         let pid = provider_id.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
             let res = client.delete_provider(&pid, true).await;
             let _ = tx.send(res);
         });
-        let weak = entity.downgrade();
+        let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             if let Ok(result) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
@@ -2195,9 +2309,7 @@ impl AppState {
                                 format!("Deleted provider '{provider_id}'"),
                                 None,
                             );
-                            if let Some(strong) = weak.upgrade() {
-                                Self::refresh_gateway_providers(strong, cx);
-                            }
+                            this.refresh_gateway_providers(cx);
                         }
                         Err(err) => {
                             this.store.push_toast(
@@ -2217,19 +2329,18 @@ impl AppState {
     /// Attaches GPUI Desktop to a live `qioqio-daemon` / `qioqiod` Harness session and streams
     /// incoming frames into `DesktopStore::apply_harness_delta`.
     pub fn connect_harness_session(
-        entity: Entity<Self>,
+        &self,
         target: qioqio_daemon::AttachTarget,
         auth_token: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let (rt, thread_id) = {
-            let s = &entity.read(cx).store;
-            let tid = s
+        let (rt, thread_id) = (
+            self.store.runtime.clone(),
+            self.store
                 .active_thread_id
                 .clone()
-                .unwrap_or_else(|| "live-thread".to_owned());
-            (s.runtime.clone(), tid)
-        };
+                .unwrap_or_else(|| "live-thread".to_owned()),
+        );
         let turn_id = format!("live-turn-{}", Uuid::new_v4());
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
@@ -2240,7 +2351,7 @@ impl AppState {
             let res = HarnessSessionBridge::connect(target, opts, thread_id, turn_id).await;
             let _ = tx.send(res);
         });
-        let weak = entity.downgrade();
+        let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let Ok(connect_res) = rx.await else {
                 return;

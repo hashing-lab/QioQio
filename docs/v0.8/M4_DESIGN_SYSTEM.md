@@ -225,11 +225,29 @@ Real GPUI screenshot capture is built into **daily M4 development**, not left to
 
 ---
 
-## 8. Revised M4.1–M4.3 Implementation Plan (Starts ONLY After User Sign-Off)
+## 8. Finalized Anti-AI UI Principles (User-Approved M4.0 Review)
+
+QioQio Desktop MUST feel like a mature native desktop tool (Zed / Linear / Raycast / legacy T3 Code), never an AI-generated Web Admin Dashboard:
+
+1. **Core Heuristics**:
+   - **Flat by default**: Use surface contrast and hairline dividers (`1px` subtle borders) instead of stacked bordered boxes (`GroupBox` / card-inside-card).
+   - **Text before badge**: Plain text, icons, and typographic hierarchy always win over rounded pills/tags. Never wrap file paths, model names, Git branches, worktree names, active session counts, `Keychain`, `unpriced`, or execution states in pills.
+   - **Space before border**: Prefer generous whitespace (`16px–24px` section rhythm, `12px–14px` row padding) over boxing every group.
+   - **Native before dashboard**: Keep the mature legacy T3 Code Workspace (`sidebar.rs`, `messages_timeline.rs`, `composer.rs`, `diff_panel.rs`, `terminal_drawer.rs`) intact; combine **Legacy mature Workspace UX + QioQio Midnight/Cream Themes + Unified 4-Mode IA**.
+   - **Neutral by default**: Ordinary metadata stays neutral; color is reserved for true accent focus (`#78B4E5` / `#326DA0`) and genuine warnings/errors.
+2. **Concrete Component Boundaries**:
+   - **Left Rail (48px)**: Official unredrawn Cat-Q logo aligned to the 48px TitleBar hairline, `Workspace` / `Resources` / `Integrations` at top, **`Settings` pinned at bottom**. Zero duplicate `Settings` gear in Sidebar footer; zero duplicate mode tabs in TitleBar.
+   - **TitleBar (48px)**: Breadcrumb (`Project / Thread` or `Mode / Subpage`) on left (responsive truncation so platform `- □ ×` window buttons never clip even at `1080×720`); compact flat `• GW  ○ Proxy` status dots + plain `Bell + count` approvals trigger on right.
+   - **Approvals Drawer & Buttons**: Flat hairline-separated list; distinct `Harness · Tool HITL` vs `Gateway · Capability` semantics; standard desktop buttons (`Allow Once` / `Allow Session` / `Deny`); `Deny` uses soft restrained danger styling, never loud saturated solid crimson.
+   - **7-State Health**: Optional System Proxy `Disabled` / `NotEnabled` renders as neutral hollow indicator (never yellow/red fault); never duplicate status banners across TitleBar and page bodies.
+
+---
+
+## 9. M4.1–M4.3 Execution Plan
 
 | Phase | Core Deliverables | Parallelism & Exit Gate |
 |---|---|---|
-| **M4.0 (Current)** | Revised Design Spec + **Native GPUI Visual Preview** (`examples/m4_theme_preview.rs`) rendered in Midnight & Cream on Wayland for user inspection | **Exit**: User approves visual direction, IA & themes |
-| **M4.1 — Foundation & Workbench Polish** | • Replace `T3Palette` with `gpui-kit 0.11.0` `ThemeColor` (`QioQio Midnight` & `QioQio Cream`) + `QioQioBrandExt`<br>• Migrate official Cat-Q icon assets to `crates/desktop/assets/icons/`<br>• Implement 4-mode Left Rail + TitleBar (`HealthTripletPill` + Pending Approvals Pill, no duplicate tabs) + `h_resizable`/`v_resizable` persistent layout<br>• Fix Markdown/CJK wrapping, upgrade Workspace Chat/Composer/WorkLog/Diff/Terminal<br>• Land `scripts/ui_visual_check.sh` daily screenshot harness | Maintainer mainline; exit verified with Midnight & Cream Wayland screenshots + `cargo test` |
-| **M4.2 — Resources, Integrations & Settings Migration** | • Migrate **Resources** (Providers/Accounts, Models/Routing + Dry-Run, Usage & Traffic + Request Detail)<br>• Migrate **Integrations** (External Agents/Dock, Skills & MCP, Browser Extension pairing, Endpoints & Bypass)<br>• Migrate **Settings** (Appearance, Security & Approvals History, System Service, Network & Diagnostics + 7-state model) | Clean per-page parallel split across Antigravity / Codex / ZCode; each page verified functionally against live `qioqiod` + visually via screenshots |
+| **M4.0 (Approved)** | Revised Design Spec + Anti-AI UI Principles + Native GPUI Theme Preview | **Done**: User approved 4-mode IA, Midnight/Cream themes & Anti-AI UI rules |
+| **M4.1 (Completed)** | • Native `gpui-kit 0.11.0` `ThemeColor` (`QioQio Midnight` & `QioQio Cream`) + official unredrawn Cat-Q assets (`crates/desktop/assets/icons/`)<br>• 48px Left Rail (`Workspace`/`Resources`/`Integrations` + bottom `Settings`), flat TitleBar, global non-blocking Approvals Drawer, flat `Resources`/`Integrations`/`Settings` shells wired to live `qioqiod`<br>• Fixed inline-code/CJK wrapping in `messages_timeline.rs`, fixed GPUI `AppState` re-entrancy panic on live Gateway/stream calls, fixed `1080×720` TitleBar truncation<br>• Verified via 5 real Wayland GPU screenshots (Midnight & Cream, `1440×900` & `1080×720`) | Maintainer mainline; exit verified with Midnight & Cream Wayland screenshots + strict clippy + `cargo test` |
+| **M4.2 — Full Live Gateway Views & Resizable Panes** | • Complete **Resources** (provider key write/test, routing CRUD + dry-run, traffic filter + detail drawer)<br>• Complete **Integrations** (External Agents/Dock + discovery, Skills & MCP, Browser Extension pairing, Endpoints & Bypass)<br>• Complete **Settings** (Diagnostics 7-checks + proxy diff/recovery + full Approvals History) + persistent `h_resizable`/`v_resizable` pane widths | Clean per-page parallel split across Antigravity / Codex / ZCode; each page verified functionally against live `qioqiod` + visually via screenshots |
 | **M4.3 — Non-Page Parity & Final Tauri Removal** | • Port non-page duties (`instance.rs` single-instance lock, `tray.rs` tray animator, offline emergency proxy recovery, `service.rs` daemon restart, GPUI native file pickers)<br>• Create `backup/pre-tauri-removal-<sha>` anchor<br>• Delete `gateway/app/` + `gateway/app/src-tauri/`, update `gateway/packaging/`<br>• Verify `cargo tree` zero-Tauri, full workspace tests, `gateway/extension` `bun test`, and multi-state Wayland screenshots (plus macOS checklist) | Maintainer-led final consolidation & verification |
