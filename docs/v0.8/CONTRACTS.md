@@ -72,9 +72,13 @@ Root workspace (`Cargo.toml`, `resolver = "3"`, `edition = "2024"`, `rust-versio
    - `codex` (`codex app-server` / `codex exec`)
 4. **Honest Evidence**: Offline `mock_acp_agent.py` (12/12) is regression-only. Real ACP interop requires sanitized logs of real session creation, multi-turn prompt, cancellation/cleanup, permission handling, and real repo diff + build/test + failure retry loop in a temporary git copy.
 
-## 6. GPUI Real Wiring Contract (D1)
+## 6. GPUI Real Wiring & M4 Product Design Gate Contract (D1–D3 / Future M4)
 
 - Replace `crates/desktop/src/state/mock_engine.rs` (`spawn_mock_turn_stream`) and `crates/desktop/src/infra/http_client.rs` mock paths with:
   1. Real Harness session transport via `qioqio-daemon` client (`attach_session` / `DaemonClient` or `qioqiod` local IPC), consuming real `ServerFrame::EventDelta` & `PendingHitl`.
   2. Real Gateway Control API client (`127.0.0.1:18082` + 0600 Bearer token) for Provider CRUD + health/usage (first migrated Dashboard slice).
 - Desktop SQLite (`DesktopDb`) becomes UI cache/preferences only — NEVER a competing source of truth against Harness `JsonlTreeEventLog` or Gateway `ProviderRegistry`.
+- **M4 Unified Desktop Future Product Design & Tauri Removal Gate (recorded 2026-12-05; does NOT alter current priority or start independent UI refactoring now)**:
+  1. Before formal M4 Unified Desktop UI expansion begins, first establish QioQio's overall visual direction, information architecture (IA), lightweight Design System, and shared GPUI component specification.
+  2. Execute Tauri Dashboard migration, GPUI real-data wiring, and overall UI visual refinement as **one unified product design process** (avoid migrating first and rewriting UI afterward).
+  3. Completely **remove Tauri dependencies** (and retire the legacy Tauri shell once parity & platform verification pass) during M4 so Tauri is never carried forward into future releases.

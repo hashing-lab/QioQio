@@ -91,12 +91,14 @@ RUSTC_WRAPPER="" cargo test -p qioqio-cli --test e2e_doctor_unified --test e2e_a
 
 ### Task Card D2 — Antigravity (Mainline): Unified `qioqiod` Control Surface & GPUI Desktop Dashboard Parity (Usage/Monitor + Session Picker) (M2 / M4)
 
-- **Task ID**: `D2`
-- **Owner**: Antigravity (Maintainer mainline, zero overlap with B3 & C3)
-- **Scope**:
-  1. **GPUI Desktop Live Usage & Request Monitor (`crates/desktop/`)**:
-     - Wire `AgentHttpClient::fetch_usage_summary()` to live `GET /api/usage` and `GET /api/providers` on `qioqiod`, surfacing real provider health, token/request counts, and latency metrics in GPUI (`SettingsModal` / `DevPanel` Inspector tab) without fabricating unknown costs.
-  2. **Unified `qioqiod` Harness Session Discovery Bridge (`crates/qioqiod/` + `crates/desktop/`)**:
-     - Add a clean programmatic & HTTP-ready snapshot API on `UnifiedDaemonRuntime` (`hosted_sessions_json()` / optional local management handle) and wire GPUI Desktop's `Sidebar` / `DevPanel` to list and attach to live hosted `qioqiod` Harness sessions (switching threads cleanly between hosted sessions).
-  3. **End-to-End Integration Tests (`crates/qioqiod/tests/` + `crates/desktop/tests/qioqiod_wiring.rs`)**:
-     - Verify multi-session hosting + usage summary fetch + live thread switching against a real `UnifiedDaemonRuntime` instance.
+- **Task ID**: `D2` / `D3` — **DONE & VERIFIED** (`ae3dba1`, `0a777be`)
+
+---
+
+## Queued Future Milestone Note — M4 Unified Desktop Product Design & Tauri Removal Gate
+
+> **Status**: Recorded for future M4 phase only (2026-12-05). **Does NOT change current R&D priority and does NOT trigger any standalone UI refactoring task right now.**
+
+1. **Design-First Gate Before Formal M4 UI Work**: Define QioQio's overall visual direction, information architecture (IA), lightweight Design System, and shared GPUI component specification before expanding formal M4 Desktop UI views.
+2. **Unified Migration & Polish Process**: Treat Tauri Dashboard migration, GPUI live data wiring, and overall UI visual refinement as a single unified product design workflow to avoid "migrate first, redo later" churn.
+3. **Full Tauri Dependency Removal in M4**: Remove all Tauri dependencies and retire `gateway/app/src-tauri` cleanly within M4 (after feature parity and required platform verification) so Tauri is never carried into subsequent milestones.
