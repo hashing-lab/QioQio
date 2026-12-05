@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -6,14 +7,18 @@ use async_trait::async_trait;
 use crate::error::{CoreError, CoreResult};
 use crate::event::{EventEnvelope, EventPayload};
 use crate::executor::{AgentRunOutcome, AgentTask, ExecutionContext, RunTermination};
-use crate::model::{ChatMessage, LlmProvider, LlmRequest, Role, ToolCallSpec, ToolSpec};
+use crate::model::{
+    ChatMessage, FinishReason, LlmProvider, LlmRequest, LlmResponse, LlmStreamChunk,
+    ModelStreamUpdate, Role, ToolCallSpec, ToolSpec,
+};
 use crate::plugin::{
     AgentStartContext, CompactContext, HookDecision, ModelHookContext, PluginContext,
     PluginManager, StopContext, StopVerdict,
 };
 use crate::session::{SessionState, SessionStatus};
 use crate::tool::{
-    DefaultToolDispatcher, ToolContext, ToolDispatcher, ToolOutput, ToolRegistry, ToolRunner,
+    DefaultToolDispatcher, ToolContext, ToolDispatcher, ToolOutput, ToolRegistry, ToolResult,
+    ToolRunner,
 };
 use crate::types::{EventId, ExecutorKind, HookStage, TokenUsage, fnv1a_hex};
 
@@ -361,6 +366,58 @@ impl HarnessEngine {
         }
     }
 
+    async fn stream_model_call(
+        &self,
+        ctx: &ExecutionContext,
+        plugin_ctx: &PluginContext,
+        request_id: &EventId,
+        req: LlmRequest,
+    ) -> CoreResult<LlmResponse> {
+        // Keep the entire stream inside wrap_model_call so wrappers still see
+        // the terminal response/error. Each call to next owns its own preview.
+        let preview_open = AtomicBool::new(false);
+        let discard_preview = || {
+            if preview_open.swap(false, Ordering::Relaxed) {
+                ctx.observe_model_stream(request_id, ModelStreamUpdate::Discard);
+            }
+        };
+        let call = self.plugins.dispatch_model_call(plugin_ctx, req, |request| {
+            Box::pin(async {
+                discard_preview();
+                let mut stream = self.llm.stream(request).await?;
+                loop {
+                    match stream.recv().await {
+                        Some(Ok(LlmStreamChunk::Done(response))) => return Ok(response),
+                        Some(Ok(delta)) => {
+                            preview_open.store(true, Ordering::Relaxed);
+                            ctx.observe_model_stream(request_id, ModelStreamUpdate::Delta(delta));
+                        }
+                        Some(Err(err)) => {
+                            discard_preview();
+                            return Err(err);
+                        }
+                        None => {
+                            discard_preview();
+                            return Err(CoreError::Model(
+                                "[transient:network] model stream closed before Done".to_owned(),
+                            ));
+                        }
+                    }
+                }
+            })
+        });
+
+        let result = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => Err(CoreError::Cancelled),
+            result = call => result,
+        };
+        if result.is_err() {
+            discard_preview();
+        }
+        result
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn run_agent_loop(
         &self,
@@ -597,7 +654,8 @@ impl HarnessEngine {
                     .into_iter()
                     .map(|t| t.name.clone())
                     .collect();
-                ctx.session
+                let request_id = ctx
+                    .session
                     .append_event(EventEnvelope::new(
                         None,
                         ctx.agent_id.clone(),
@@ -612,38 +670,22 @@ impl HarnessEngine {
                     ))
                     .await?;
 
-                let llm = Arc::clone(&self.llm);
-                let mut resp = self
-                    .plugins
-                    .dispatch_model_call(plugin_ctx, req, move |r| {
-                        let provider = Arc::clone(&llm);
-                        Box::pin(async move { provider.complete(r).await })
-                    })
-                    .await?;
+                let mut resp = self.stream_model_call(ctx, plugin_ctx, &request_id, req).await?;
 
                 ctx.session.increment_step().await?;
                 ctx.session.record_usage(&resp.usage).await?;
                 total_usage.accumulate(&resp.usage);
 
-                ctx.session
-                    .append_event(EventEnvelope::new(
-                        None,
-                        ctx.agent_id.clone(),
-                        executor_kind.clone(),
-                        EventPayload::ModelResponse {
-                            model: resp.model.clone(),
-                            content: resp.content.clone(),
-                            tool_calls: resp.tool_calls.clone(),
-                            usage: resp.usage,
-                            finish_reason: resp.finish_reason.clone(),
-                        },
-                    ))
-                    .await?;
-
-                let (am_plugin, am_decision) = self
-                    .plugins
-                    .dispatch_after_model(plugin_ctx, &mut resp)
-                    .await?;
+                let validation = self.plugins.dispatch_after_model(plugin_ctx, &mut resp);
+                let validation = tokio::select! {
+                    biased;
+                    _ = ctx.cancelled() => Err(CoreError::Cancelled),
+                    result = validation => result,
+                };
+                if !matches!(&validation, Ok((_, HookDecision::Continue))) {
+                    ctx.observe_model_stream(&request_id, ModelStreamUpdate::Discard);
+                }
+                let (am_plugin, am_decision) = validation?;
 
                 match am_decision {
                     HookDecision::Continue => {}
@@ -705,7 +747,8 @@ impl HarnessEngine {
                                     },
                                 ))
                                 .await?;
-                            let reject_output = ToolOutput::err("Rejected by after_model hook");
+                            let reject_output = ToolOutput::err("Rejected by after_model hook")
+                                .with_metadata("after_model_rejected", serde_json::Value::Bool(true));
                             ctx.session
                                 .append_event(EventEnvelope::new(
                                     None,
@@ -730,6 +773,25 @@ impl HarnessEngine {
                     }
                 }
 
+                if ctx.is_cancelled() {
+                    ctx.observe_model_stream(&request_id, ModelStreamUpdate::Discard);
+                    return Err(CoreError::Cancelled);
+                }
+                ctx.session
+                    .append_event(EventEnvelope::new(
+                        None,
+                        ctx.agent_id.clone(),
+                        executor_kind.clone(),
+                        EventPayload::ModelResponse {
+                            model: resp.model.clone(),
+                            content: resp.content.clone(),
+                            tool_calls: resp.tool_calls.clone(),
+                            usage: resp.usage,
+                            finish_reason: resp.finish_reason.clone(),
+                        },
+                    ))
+                    .await?;
+
                 last_response = Some(resp.content.clone());
                 messages.push(ChatMessage {
                     role: Role::Assistant,
@@ -745,6 +807,7 @@ impl HarnessEngine {
                     break;
                 }
 
+                let truncated = resp.finish_reason == FinishReason::Length;
                 let waves = self.partition_tool_waves(resp.tool_calls)?;
                 let mut steered = false;
 
@@ -823,10 +886,22 @@ impl HarnessEngine {
                             .await?;
                     }
 
-                    let results = self
-                        .tool_dispatcher
-                        .dispatch_batch(wave, &tool_ctx, &wrapped_runner)
-                        .await?;
+                    let results = if truncated {
+                        wave.into_iter()
+                            .map(|call| ToolResult {
+                                call_id: call.call_id,
+                                tool_name: call.name,
+                                output: ToolOutput::err(
+                                    "Model output limit reached before tool arguments completed",
+                                ),
+                                duration_ms: 0,
+                            })
+                            .collect()
+                    } else {
+                        self.tool_dispatcher
+                            .dispatch_batch(wave, &tool_ctx, &wrapped_runner)
+                            .await?
+                    };
 
                     for res in results {
                         messages.push(ChatMessage::tool_result(
@@ -2224,6 +2299,141 @@ mod tests {
         }
     }
 
+    struct ChannelLlm {
+        streams: Mutex<VecDeque<crate::LlmStream>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for ChannelLlm {
+        fn provider_id(&self) -> &str {
+            "channel"
+        }
+
+        async fn complete(&self, _request: LlmRequest) -> CoreResult<LlmResponse> {
+            panic!("the engine must consume stream()")
+        }
+
+        async fn stream(&self, _request: LlmRequest) -> CoreResult<crate::LlmStream> {
+            self.streams
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| CoreError::Model("test stream exhausted".to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn native_stream_cancellation_and_missing_done_do_not_commit_or_execute() {
+        let (cancelled_tx, cancelled_rx) = tokio::sync::mpsc::channel(1);
+        let (broken_tx, broken_rx) = tokio::sync::mpsc::channel(1);
+        let (success_tx, success_rx) = tokio::sync::mpsc::channel(2);
+        let llm = Arc::new(ChannelLlm {
+            streams: Mutex::new([cancelled_rx, broken_rx, success_rx].into()),
+        });
+        let log = Arc::new(InMemoryEventLog::new());
+        let session = Arc::new(DefaultSessionState::new(
+            SessionId::new(),
+            log.clone(),
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let executions = Arc::new(Mutex::new(0));
+        let mut tools = ToolRegistry::new();
+        tools.register_builtin(Arc::new(CountingTool {
+            name: "count".to_owned(),
+            executions: executions.clone(),
+        })).unwrap();
+        let engine = HarnessEngine::with_default_dispatcher(
+            llm,
+            Arc::new(PluginManager::new(0)),
+            Arc::new(RwLock::new(tools)),
+        );
+        let task = || make_task("run", BudgetLimits::default());
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut ctx = make_ctx(session.clone());
+        ctx.cancel_rx = Some(cancel_rx);
+
+        cancelled_tx.send(Ok(LlmStreamChunk::TextDelta("partial".to_owned()))).await.unwrap();
+        let cancel = async {
+            // The single queue slot frees only after the engine receives the delta.
+            let _slot = cancelled_tx.reserve().await.unwrap();
+            cancel_tx.send(true).unwrap();
+        };
+        let (outcome, ()) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            async { tokio::join!(engine.run(task(), &ctx), cancel) },
+        ).await.unwrap();
+        assert!(matches!(outcome, Err(CoreError::Cancelled)));
+        assert!(cancelled_tx.is_closed());
+        assert_eq!(session.status().await, SessionStatus::Cancelled);
+
+        broken_tx.send(Ok(LlmStreamChunk::ToolCallDelta {
+            index: 0,
+            call_id: Some("incomplete".to_owned()),
+            name: Some("count".to_owned()),
+            arguments_delta: r#"{"p":"#.to_owned(),
+        })).await.unwrap();
+        drop(broken_tx);
+        ctx.cancel_rx = None;
+        let err = engine.run(task(), &ctx).await.unwrap_err();
+        assert!(err.to_string().contains("closed before Done"));
+        assert!(!log.all_events().await.unwrap().iter().any(|event| matches!(
+            event.payload,
+            EventPayload::ModelResponse { .. } | EventPayload::ToolCall { .. }
+        )));
+        assert_eq!(*executions.lock().unwrap(), 0);
+
+        for text in ["recovered", "duplicate terminal"] {
+            success_tx.send(Ok(LlmStreamChunk::Done(text_resp(text)))).await.unwrap();
+        }
+        assert_eq!(engine.run(task(), &ctx).await.unwrap().final_output, "recovered");
+        let head = log.head().await.unwrap().unwrap();
+        let lineage = log.lineage(&head).await.unwrap();
+        let responses: Vec<_> = lineage.iter().filter_map(|event| {
+            if let EventPayload::ModelResponse { content, .. } = &event.payload {
+                Some(content.as_str())
+            } else {
+                None
+            }
+        }).collect();
+        assert_eq!(responses, ["recovered"]);
+    }
+
+    #[tokio::test]
+    async fn length_stop_never_dispatches_truncated_tool_calls() {
+        let executions = Arc::new(Mutex::new(0));
+        let mut tools = ToolRegistry::new();
+        tools.register_builtin(Arc::new(CountingTool {
+            name: "count".to_owned(),
+            executions: executions.clone(),
+        })).unwrap();
+        let mut truncated = tool_resp(vec![ToolCallSpec::new(
+            ToolCallId::from_string("cut"),
+            "count",
+            json!(r#"{"p":"#),
+        )]);
+        truncated.finish_reason = FinishReason::Length;
+        let llm = Arc::new(ScriptedMockLlm::new(vec![truncated, text_resp("recovered")]));
+        let engine = HarnessEngine::with_default_dispatcher(
+            llm.clone(),
+            Arc::new(PluginManager::new(0)),
+            Arc::new(RwLock::new(tools)),
+        );
+        let log = Arc::new(InMemoryEventLog::new());
+        let session = Arc::new(DefaultSessionState::new(
+            SessionId::new(),
+            log.clone(),
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let result = engine.run(make_task("run", BudgetLimits::default()), &make_ctx(session)).await.unwrap();
+        assert_eq!(result.final_output, "recovered");
+        assert_eq!(*executions.lock().unwrap(), 0);
+        assert!(llm.requests()[1].messages.iter().any(|message| {
+            message.role == Role::Tool && message.content.contains("output limit")
+        }));
+    }
+
     struct CountingTool {
         name: String,
         executions: Arc<Mutex<usize>>,
@@ -2344,6 +2554,11 @@ mod tests {
         assert_eq!(retry_msgs[4].content, "invalid tool arguments, retry");
 
         let events = log.all_events().await.unwrap();
+        let responses: Vec<_> = events.iter().filter_map(|event| match &event.payload {
+            EventPayload::ModelResponse { content, .. } => Some(content.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(responses, ["recovered without invalid tool call"]);
         let rejected_results: Vec<_> = events
             .iter()
             .filter(|e| {

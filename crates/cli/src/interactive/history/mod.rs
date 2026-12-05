@@ -552,7 +552,9 @@ fn push_message_from_payload(payload: &EventPayload, rebuilt: &mut Vec<ChatMessa
                 rebuilt.push(ChatMessage::assistant_tool_calls(content.clone(), tool_calls.clone()));
             }
         }
-        EventPayload::ToolResult { call_id, tool_name, output, .. } => {
+        EventPayload::ToolResult { call_id, tool_name, output, .. }
+            if output.metadata.get("after_model_rejected") != Some(&serde_json::Value::Bool(true)) =>
+        {
             rebuilt.push(ChatMessage::tool_result(call_id.clone(), tool_name.clone(), output.content.clone()));
         }
         _ => {}

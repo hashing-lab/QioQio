@@ -28,7 +28,7 @@ use crate::interactive::history::TranscriptKind;
 use crate::interactive::interception::format_interception_banner_plain;
 use crate::interactive::settings_persist::format_nl_diff_text;
 use crate::interactive::slash::{SlashCommand, SlashOutcome};
-use crate::ui_core::controller_loop::count_project_rule_files;
+use crate::ui_core::controller_loop::{ModelPreview, count_project_rule_files};
 use crate::ui_core::output_drawer::{ExpandableOutputEntry, ExpandableOutputKind};
 use crate::ui_core::protocol::{
     ApprovalDecision, ApprovalPrompt, ApprovalTier, AskUserPrompt, ConfirmKind, ConfirmPrompt,
@@ -100,6 +100,7 @@ pub(super) struct BridgeState {
     pub(super) context_window_tokens: u64,
     /// Local clock at the last observed `ModelRequest` (reasoning started).
     pub(super) thinking_start: Option<Instant>,
+    pub(super) model_preview: ModelPreview,
     /// Accumulated reasoning time across the active turn's model exchanges.
     pub(super) turn_thinking_ms: u64,
     /// Wall-clock start of the active session for the HUD stopwatch (`⏱`).
@@ -510,6 +511,7 @@ impl BridgeState {
                     // the turn future was dropped mid-cancel) — fail-close it
                     // instead of leaving a resolvable ghost that could dial
                     // the phase back or grant a stale session scope.
+                    self.model_preview = ModelPreview::default();
                     self.fail_close_turn_interactions("turn ended");
                     self.set_phase(TurnPhase::Idle);
                     self.sync_telemetry_counts().await;
@@ -563,6 +565,11 @@ impl BridgeState {
                 }
             }
             ControllerEvent::EventObserved(env) => self.handle_observed_event(&env),
+            ControllerEvent::ModelStream { request_id, update } => {
+                if let Some(delta) = self.model_preview.project(&request_id, update) {
+                    self.emit(UiEvent::StreamingDelta(delta));
+                }
+            }
             ControllerEvent::MetricsUpdated(metrics) => {
                 self.snapshot.note_model(&metrics.model);
                 self.snapshot.note_input_tokens(metrics.usage.input_tokens, self.context_window_tokens);

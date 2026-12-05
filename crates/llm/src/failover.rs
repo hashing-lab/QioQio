@@ -359,21 +359,31 @@ impl LlmProvider for FailoverProviderPool {
                     Some(Ok(first_chunk)) => {
                         self.rate_limit_tracker.reset();
                         let (tx, rx) = tokio::sync::mpsc::channel(64);
-                        if tx.send(Ok(first_chunk)).await.is_ok() {
-                            let tracker = Arc::clone(&self.rate_limit_tracker);
-                            tokio::spawn(async move {
-                                while let Some(item) = inner_rx.recv().await {
-                                    if let Err(err) = &item
-                                        && is_rate_limit_error(err)
-                                    {
-                                        tracker.observe_429();
-                                    }
-                                    if tx.send(item).await.is_err() {
-                                        break;
-                                    }
+                        // Once a chunk is forwarded, this attempt owns the
+                        // stream. Later errors are forwarded without failover.
+                        let tracker = Arc::clone(&self.rate_limit_tracker);
+                        tokio::spawn(async move {
+                            let mut item = Ok(first_chunk);
+                            loop {
+                                if let Err(err) = &item
+                                    && is_rate_limit_error(err)
+                                {
+                                    tracker.observe_429();
                                 }
-                            });
-                        }
+                                let terminal = matches!(&item, Ok(qioqio_core::LlmStreamChunk::Done(_)));
+                                if tx.send(item).await.is_err() || terminal {
+                                    break;
+                                }
+                                item = tokio::select! {
+                                    biased;
+                                    _ = tx.closed() => break,
+                                    next = inner_rx.recv() => match next {
+                                        Some(next) => next,
+                                        None => break,
+                                    },
+                                };
+                            }
+                        });
                         return Ok(rx);
                     }
                     Some(Err(err)) => {

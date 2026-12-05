@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 
 use crate::error::{CoreError, CoreResult};
 use crate::event::{EventEnvelope, EventLog};
+use crate::model::ModelStreamUpdate;
 use crate::types::{BudgetLimits, BudgetUsage, EventId, SessionId, TaskId, TokenUsage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -66,6 +67,8 @@ impl SteeringMessage {
 pub trait SessionState: Send + Sync {
     fn session_id(&self) -> &SessionId;
     fn event_log(&self) -> Arc<dyn EventLog>;
+    /// Optional transient observer for native model streaming.
+    fn observe_model_stream(&self, _request_id: &EventId, _update: ModelStreamUpdate) {}
     async fn status(&self) -> SessionStatus;
     async fn set_status(&self, status: SessionStatus) -> CoreResult<()>;
     async fn head_event(&self) -> CoreResult<Option<EventId>>;

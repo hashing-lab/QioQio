@@ -16,6 +16,7 @@ use crate::interactive::history::{
     resolve_resume_paths, restore_session_from_log, validate_event_log_integrity,
 };
 use crate::interactive::rewind::{build_rewind_timeline, ensure_session_dir_git_excluded, load_turn_snapshots};
+use crate::interactive::stream_session::ObservedSession;
 use crate::policy::EventEnrichingSession;
 use crate::wiring::{build_m06_sandbox_config, open_blackboard_store, resolve_blackboard_path};
 
@@ -543,10 +544,12 @@ async fn rebind_actor_session(
             &state.profile,
             &state.effective_default_role,
             secrets,
-        )
-        .with_event_observer(state.obs_tx.clone()),
+        ),
     );
-    let session: Arc<dyn SessionState> = Arc::clone(&enriching_session) as Arc<dyn SessionState>;
+    let session: Arc<dyn SessionState> = Arc::new(ObservedSession::new(
+        enriching_session.clone(),
+        state.obs_tx.clone(),
+    ));
     let blackboard = open_blackboard_store(state.bb_backend, &bb_path)?;
     let persistent_sandbox = Arc::new(
         PersistentSandboxPlugin::new(

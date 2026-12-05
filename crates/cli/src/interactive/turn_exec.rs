@@ -7,7 +7,7 @@ use qioqio_adapters::{NativeExecutor, NativeExecutorConfig};
 use qioqio_core::{
     AgentExecutor, AgentId, AgentRunOutcome, AgentTask, ChatMessage, EngineConfig, EventEnvelope,
     EventPayload, ExecutionContext, ExecutorKind, ExecutorKindTag, ExecutorRegistry, FinishReason,
-    FollowUpTask, PluginManager, RunTermination, SessionId, SessionState, TaskId, TokenUsage,
+    FollowUpTask, PluginManager, RunTermination, SessionId, TaskId, TokenUsage,
     ToolDispatcher, ToolRegistry, WorktreeMergeQueue,
 };
 use qioqio_plugins::m10_safety_guard::HitlApprover;
@@ -408,7 +408,8 @@ pub(crate) async fn execute_turn_once(
                     let agent_id = AgentId::from_string(rt.effective_default_role.clone());
                     let model = rt.profile.model.default_model.clone();
                     let ev_head = rt
-                        .enriching_session
+                        .base_ctx
+                        .session
                         .append_event(EventEnvelope::new(
                             None,
                             agent_id.clone(),

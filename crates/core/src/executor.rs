@@ -10,6 +10,7 @@ use tokio::sync::watch;
 use crate::blackboard::BlackboardStore;
 use crate::error::{CoreError, CoreResult};
 use crate::event::EventLog;
+use crate::model::ModelStreamUpdate;
 use crate::plugin::PluginManager;
 use crate::sandbox::{SandboxHandle, SandboxProvider};
 use crate::session::SessionState;
@@ -100,6 +101,20 @@ pub struct ExecutionContext {
 impl ExecutionContext {
     pub fn is_cancelled(&self) -> bool {
         self.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+
+    /// Sends a transient model update through the optional session observer.
+    pub fn observe_model_stream(&self, request_id: &EventId, update: ModelStreamUpdate) {
+        self.session.observe_model_stream(request_id, update);
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        if let Some(mut cancel) = self.cancel_rx.clone()
+            && cancel.wait_for(|cancelled| *cancelled).await.is_ok()
+        {
+            return;
+        }
+        std::future::pending().await
     }
 }
 

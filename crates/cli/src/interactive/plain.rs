@@ -503,7 +503,8 @@ fn handle_plain_event(
         ControllerEvent::HudUpdated(hud) => {
             loop_state.focused_lane = hud.focused_lane;
         }
-        ControllerEvent::EventObserved(_)
+        ControllerEvent::ModelStream { .. }
+        | ControllerEvent::EventObserved(_)
         | ControllerEvent::MetricsUpdated(_)
         | ControllerEvent::RewindTimelineUpdated(_)
         | ControllerEvent::NlDiffConfirmRequested(_)
