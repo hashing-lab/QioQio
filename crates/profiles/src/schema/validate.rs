@@ -44,6 +44,13 @@ impl ProfileConfig {
             ));
         }
 
+        if self.model.compaction_token_threshold == Some(0) {
+            return Err(ProfileError::validation(
+                "model.compaction_token_threshold",
+                "compaction_token_threshold must be > 0 when set",
+            ));
+        }
+
         if self.plugins.config.m11_multi_agent_orchestrator.max_debate_rounds > 2 {
             return Err(ProfileError::validation(
                 "plugins.config.m11_multi_agent_orchestrator.max_debate_rounds",
@@ -318,4 +325,32 @@ fn validate_cidr(cidr: &str) -> ProfileResult<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProfileConfig;
+
+    #[test]
+    fn compaction_token_threshold_toml_is_optional_and_positive() {
+        let defaults = toml::to_string(&ProfileConfig::default()).unwrap();
+        let profile: ProfileConfig = toml::from_str(&defaults).unwrap();
+        assert_eq!(profile.model.compaction_token_threshold, None);
+        profile.validate().unwrap();
+
+        for threshold in [8192, 0] {
+            let raw = defaults.replace(
+                "[model]\n",
+                &format!("[model]\ncompaction_token_threshold = {threshold}\n"),
+            );
+            let profile: ProfileConfig = toml::from_str(&raw).unwrap();
+            assert_eq!(profile.model.compaction_token_threshold, Some(threshold));
+            if threshold == 0 {
+                let err = profile.validate().unwrap_err();
+                assert!(err.to_string().contains("model.compaction_token_threshold"));
+            } else {
+                profile.validate().unwrap();
+            }
+        }
+    }
 }

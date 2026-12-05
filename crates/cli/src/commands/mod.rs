@@ -337,7 +337,7 @@ pub struct ChatArgs {
     #[arg(short = 'p', long = "print")]
     pub print: bool,
 
-    /// Output format when running with `-p/--print` (text | json)
+    /// Output format for `--print` (stream-json emits live NDJSON)
     #[arg(long = "output-format", value_enum, default_value_t = PrintOutputFormat::Text)]
     pub output_format: PrintOutputFormat,
 
