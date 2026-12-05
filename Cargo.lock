@@ -6679,6 +6679,7 @@ dependencies = [
  "qioqio-profiles",
  "qioqio-sandbox",
  "qioqio-tools",
+ "qioqiod",
  "regex",
  "reqwest",
  "rusqlite",
