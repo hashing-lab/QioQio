@@ -468,3 +468,86 @@ acp_permission_unknown = true
     );
     assert!(ProfileLoader::load(Some(&unknown_tpl_field), None, None, None).is_err());
 }
+
+#[test]
+fn persistent_session_opts_in_via_role_template_and_toml() {
+    let mut templates = AcpTemplate::builtin_presets();
+
+    // 1) Default is strictly opt-out (None -> effective false).
+    let plain = RoleBinding {
+        executor: ExecutorKindTag::Acp,
+        acp_template: Some("pi_agent".to_owned()),
+        acp_command: Some("pi-acp".to_owned()),
+        ..Default::default()
+    };
+    let resolved = plain.resolve_acp(&templates).unwrap();
+    assert_eq!(resolved.persistent_session, None);
+    assert!(!resolved.effective_persistent_session());
+
+    // 2) Template-level default is inherited by roles that do not set it.
+    templates.insert(
+        "persist_tpl".to_owned(),
+        AcpTemplate {
+            adapter_name: "persist-acp".to_owned(),
+            acp_command: "persist-acp".to_owned(),
+            persistent_session: Some(true),
+            ..Default::default()
+        },
+    );
+    let inherits = RoleBinding {
+        executor: ExecutorKindTag::Acp,
+        acp_template: Some("persist_tpl".to_owned()),
+        ..Default::default()
+    };
+    let resolved = inherits.resolve_acp(&templates).unwrap();
+    assert_eq!(resolved.persistent_session, Some(true));
+    assert!(resolved.effective_persistent_session());
+
+    // 3) Role-level value wins over the template default.
+    let overrides = RoleBinding {
+        executor: ExecutorKindTag::Acp,
+        acp_template: Some("persist_tpl".to_owned()),
+        persistent_session: Some(false),
+        ..Default::default()
+    };
+    let resolved = overrides.resolve_acp(&templates).unwrap();
+    assert_eq!(resolved.persistent_session, Some(false));
+    assert!(!resolved.effective_persistent_session());
+
+    // 4) Both layers parse from TOML overlays.
+    let overlay = ProfileSource::inline(
+        "persistent_session_overlay",
+        r#"
+[acp_templates.persist_toml]
+adapter_name = "persist-acp"
+acp_command = "persist-acp"
+persistent_session = true
+
+[roles.tpl_only]
+executor = "acp"
+acp_template = "persist_toml"
+
+[roles.role_wins]
+executor = "acp"
+acp_template = "persist_toml"
+persistent_session = false
+"#,
+    );
+    let cfg = ProfileLoader::load(Some(&overlay), None, None, None).unwrap();
+    let tpl_only = cfg.roles.get("tpl_only").unwrap().resolve_acp(&cfg.acp_templates).unwrap();
+    assert!(tpl_only.effective_persistent_session());
+    let role_wins = cfg.roles.get("role_wins").unwrap().resolve_acp(&cfg.acp_templates).unwrap();
+    assert!(!role_wins.effective_persistent_session());
+
+    // 5) Unknown fields are still rejected (schema stays deny_unknown_fields).
+    let bad = ProfileSource::inline(
+        "bad_acp_field",
+        r#"
+[roles.worker]
+executor = "acp"
+acp_command = "some-acp"
+persistent_sessions = true
+"#,
+    );
+    assert!(ProfileLoader::load(Some(&bad), None, None, None).is_err());
+}
