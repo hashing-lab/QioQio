@@ -231,6 +231,11 @@ pub struct DoctorCliArgs {
     /// Workspace directory
     #[arg(long, default_value = ".")]
     pub workdir: PathBuf,
+
+    /// Emit the structured unified v0.8 DoctorReport as JSON instead of
+    /// human-readable text (task C4)
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
